@@ -51,6 +51,7 @@ import { Dialog, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTit
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
+import { ConnectPhone } from "@/components/connect-phone";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import type { SendKey } from "@/lib/composer";
@@ -722,7 +723,7 @@ function Approve() {
   );
 }
 
-/** Your devices: CLIs and `anastroctl ui`, each its own key (§18.3). */
+/** Your devices: CLIs, `anastroctl ui` and the apps, each its own key (§18.3). */
 function Devices() {
   const qc = useQueryClient();
   const devices = useQuery(devicesQuery);
@@ -736,7 +737,8 @@ function Devices() {
     <SettingsSection
       title="Devices"
       icon={<Laptop className="size-4 text-muted-foreground" />}
-      description="Computers you've approved to use anastroctl as you."
+      description="Computers and phones you've approved to act as you: anastroctl, the desktop app, the phone app."
+      headerAction={<ConnectPhone />}
     >
       {devices.isPending ? (
         <SettingsLoading />

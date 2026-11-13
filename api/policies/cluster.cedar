@@ -236,6 +236,10 @@ permit (principal in Role::"cluster:operator", action == Action::"drain_host", r
 permit (principal, action == Action::"edit_queued", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("enroll_device:authenticated")
+permit (principal, action == Action::"enroll_device", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("finish_enrollment:public")
 permit (principal, action == Action::"finish_enrollment", resource);
 
@@ -1021,6 +1025,7 @@ forbid (
   principal is User,
   action in [
     Action::"approve_device_login",
+    Action::"enroll_device",
     Action::"approve_web_login",
     Action::"link_inference_account",
     Action::"reauth_inference_account",
@@ -1057,6 +1062,7 @@ forbid (
   principal,
   action in [
     Action::"create_api_token",
+    Action::"enroll_device",
     Action::"create_service_account_api_token",
     Action::"create_service_account_token",
     Action::"start_passkey_registration",

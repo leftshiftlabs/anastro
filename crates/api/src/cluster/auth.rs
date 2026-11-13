@@ -1,8 +1,8 @@
 //! Identity endpoints: who am I, device login and approval (§18.3).
 
 use anastro_api_types::{
-    ApproveDevice, Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, Problem,
-    StartDeviceLogin, WhoAmI,
+    ApproveDevice, ClientNode, Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus,
+    EnrollDevice, EnrolledDevice, Problem, SignedConfig, StartDeviceLogin, WhoAmI,
 };
 use anastro_db::auth::{self, Approve, LoginStatus, StartLogin};
 use anastro_iroh_transport::EndpointId;
@@ -22,7 +22,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(start_device_login))
         .routes(routes!(device_login_status))
         .routes(routes!(approve_device_login))
-        .routes(routes!(list_devices))
+        .routes(routes!(list_devices, enroll_device))
         .routes(routes!(revoke_device))
 }
 
@@ -236,6 +236,99 @@ async fn list_devices(
             })
             .collect(),
     ))
+}
+
+/// Enroll a key as one of your devices outright: the phone a signed-in
+/// browser shows a QR code to, carrying a key the browser made for it. A
+/// sensitive action, as approving a device login is (§18.2). The answer
+/// names the nodes for the device's client file.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/devices",
+    tag = "auth",
+    operation_id = "enroll_device",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    request_body = EnrollDevice,
+    responses(
+        (status = 201, body = EnrolledDevice),
+        (status = 400, body = Problem),
+        (status = 409, description = "The key is already enrolled", body = Problem),
+    )
+)]
+async fn enroll_device(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<EnrollDevice>,
+) -> Result<(StatusCode, Json<EnrolledDevice>), ApiError> {
+    let Principal::User { id: user, .. } = principal else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only users enroll devices",
+        ));
+    };
+    let endpoint_id: EndpointId = req.endpoint_id.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "endpoint_id is not an iroh endpoint ID",
+        )
+    })?;
+    let endpoint_id = endpoint_id.to_string();
+    let name = device_name(&req.name)?;
+    let expires_at = req
+        .expires_in_days
+        .map(|d| time::OffsetDateTime::now_utc() + time::Duration::days(d.into()));
+    let db = db(&state)?;
+    if !auth::enroll_device(db, user, &endpoint_id, name, expires_at).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that key is already enrolled",
+        ));
+    }
+    let relays = control_plane_relays(&state);
+    let nodes = auth::list_nodes(db)
+        .await?
+        .into_iter()
+        .map(|n| ClientNode {
+            relay: relays.get(&n.name).cloned(),
+            name: n.name,
+            node_id: n.endpoint_id,
+        })
+        .collect();
+    Ok((
+        StatusCode::CREATED,
+        Json(EnrolledDevice {
+            device: Device {
+                endpoint_id,
+                name: name.to_owned(),
+                approved_at: time::OffsetDateTime::now_utc(),
+                expires_at,
+                revoked_at: None,
+                current: false,
+            },
+            nodes,
+        }),
+    ))
+}
+
+/// The control-plane nodes' relays, from this node's signed config
+/// (`iroh.control_plane_relays`); none when `apid` wasn't told where it is.
+fn control_plane_relays(state: &AppState) -> std::collections::BTreeMap<String, String> {
+    let read = || -> Option<_> {
+        let text = std::fs::read_to_string(state.node_config.as_ref()?).ok()?;
+        let signed: SignedConfig = serde_json::from_str(&text).ok()?;
+        let config: toml::Table = toml::from_str(&signed.config).ok()?;
+        let relays = config
+            .get("iroh")?
+            .get("control_plane_relays")?
+            .as_table()?;
+        Some(
+            relays
+                .iter()
+                .filter_map(|(name, url)| Some((name.clone(), url.as_str()?.to_owned())))
+                .collect(),
+        )
+    };
+    read().unwrap_or_default()
 }
 
 /// Revoke one of your devices. It is disconnected from every node within seconds.

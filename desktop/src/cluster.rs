@@ -81,6 +81,14 @@ impl Cluster {
         self.inner.lock().unwrap().status.clone()
     }
 
+    /// Show `message` as why the window can't reach the cluster.
+    pub fn fail(&self, message: String) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.attempt += 1;
+        inner.proxy = None;
+        inner.status = Status::Failed { message };
+    }
+
     /// The context in use: the one picked, or the client file's `current`.
     pub fn context(&self) -> Option<String> {
         let picked = self.inner.lock().unwrap().context.clone();
@@ -140,10 +148,12 @@ impl Cluster {
         let result = async {
             let session =
                 Arc::new(Session::open(&self.client_file, context.as_deref(), As::Device).await?);
-            let connect = ui::connector(session);
+            let connect = ui::connector(session.clone());
             let client = connect().await?;
             let user = ui::user(&client).await?;
-            let proxy = Arc::new(Proxy::new(self.addr, connect, Some(client))?);
+            let proxy = Arc::new(
+                Proxy::new(self.addr, connect, Some(client))?.with_nodes(session.context()),
+            );
             anyhow::Ok((user, proxy))
         }
         .await;

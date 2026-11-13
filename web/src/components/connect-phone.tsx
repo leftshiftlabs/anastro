@@ -1,0 +1,98 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { Smartphone } from "lucide-react";
+import { useState } from "react";
+import { api, call, errorMessage, isStepUp } from "@/api/client";
+import { enrollLink, newDeviceKey, qrPath, reachableNodes } from "@/lib/phone-link";
+import { Button } from "./ui/button";
+import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPopup, DialogTitle } from "./ui/dialog";
+import { Spinner } from "./ui/spinner";
+
+type State = { step: "making" } | { step: "ready"; link: string; name: string } | { step: "failed"; message: string };
+
+/**
+ * A QR code that signs the Anastro app on a phone in as you: a key made in
+ * this browser and enrolled as one of your devices (§15.7), with the nodes
+ * to reach. Scanning it with the Camera opens the app with both.
+ */
+export function ConnectPhone() {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [state, setState] = useState<State>({ step: "making" });
+
+  const start = async () => {
+    setState({ step: "making" });
+    setOpen(true);
+    try {
+      if (!crypto.subtle) throw new Error("this browser can't make keys here (it needs HTTPS or localhost)");
+      const { seed, endpointId } = await newDeviceKey();
+      const name = "Phone";
+      const enrolled = await call(api.POST("/v1/auth/devices", { body: { endpoint_id: endpointId, name } }));
+      void qc.invalidateQueries({ queryKey: ["devices"] });
+      const nodes = await reachableNodes(enrolled.nodes);
+      if (!nodes.some((n) => n.relay)) throw new Error("the cluster's nodes name no relay for a phone to reach them by");
+      setState({ step: "ready", link: enrollLink(seed, "cluster", nodes), name });
+    } catch (e) {
+      // A stale sign-in: the step-up prompt asks, then the button again.
+      if (isStepUp(e)) setOpen(false);
+      else setState({ step: "failed", message: errorMessage(e) });
+    }
+  };
+
+  return (
+    <>
+      <Button variant="outline" size="sm" onClick={() => void start()}>
+        <Smartphone /> Connect a phone
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogPopup className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Connect a phone</DialogTitle>
+            <DialogDescription>Scan this with your phone's Camera. It opens the Anastro app, signed in as you.</DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col items-center gap-3 px-6 pb-2">
+            {state.step === "making" && (
+              <div className="flex size-64 items-center justify-center">
+                <Spinner className="size-5" />
+              </div>
+            )}
+            {state.step === "ready" && <QrCode text={state.link} />}
+            {state.step === "failed" && (
+              <p role="alert" className="text-sm text-destructive-foreground">
+                Couldn't make a code: {state.message}
+              </p>
+            )}
+            {state.step === "ready" && (
+              <a href={state.link} className="text-xs font-medium text-primary underline-offset-4 hover:underline">
+                Open in the app on this phone
+              </a>
+            )}
+            {state.step === "ready" && (
+              <p className="text-center text-xs text-muted-foreground">
+                Whoever scans it is signed in as you, so keep it to yourself. It's listed as “{state.name}” under Devices, to revoke there.
+              </p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button onClick={() => setOpen(false)}>Done</Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+    </>
+  );
+}
+
+function QrCode({ text }: { text: string }) {
+  const { size, path } = qrPath(text);
+  const quiet = 4;
+  return (
+    <svg
+      role="img"
+      aria-label="QR code to connect a phone"
+      viewBox={`${-quiet} ${-quiet} ${size + quiet * 2} ${size + quiet * 2}`}
+      className="size-64 rounded-lg bg-white"
+      shapeRendering="crispEdges"
+    >
+      <path d={path} fill="#000" />
+    </svg>
+  );
+}

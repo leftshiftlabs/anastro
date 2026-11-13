@@ -16,6 +16,7 @@ forbid (
   principal is User,
   action in [
     Action::"approve_device_login",
+    Action::"enroll_device",
     Action::"approve_web_login",
     Action::"link_inference_account",
     Action::"reauth_inference_account",
@@ -52,6 +53,7 @@ forbid (
   principal,
   action in [
     Action::"create_api_token",
+    Action::"enroll_device",
     Action::"create_service_account_api_token",
     Action::"create_service_account_token",
     Action::"start_passkey_registration",

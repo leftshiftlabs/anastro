@@ -108,7 +108,13 @@ export interface paths {
         /** Your devices, including revoked and expired ones. */
         get: operations["list_devices"];
         put?: never;
-        post?: never;
+        /**
+         * Enroll a key as one of your devices outright: the phone a signed-in
+         *     browser shows a QR code to, carrying a key the browser made for it. A
+         *     sensitive action, as approving a device login is (§18.2). The answer
+         *     names the nodes for the device's client file.
+         */
+        post: operations["enroll_device"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3835,6 +3841,13 @@ export interface components {
          * @enum {string}
          */
         ChecksState: "pending" | "success" | "failure";
+        /** @description A node as a client file names it (§5.5). */
+        ClientNode: {
+            name: string;
+            node_id: string;
+            /** @description Its `node.iroh.relay_url`, when this node's config knows it. */
+            relay?: string | null;
+        };
         /** @enum {string} */
         CommitSigning: "verified" | "unsigned";
         /** @description `POST /v1/threads/{id}/compact` (§14.6). */
@@ -4094,6 +4107,27 @@ export interface components {
          * @enum {string}
          */
         Effort: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+        /**
+         * @description A key enrolled outright as one of your devices: the phone a signed-in
+         *     browser shows a QR code to, with the key the browser made for it.
+         */
+        EnrollDevice: {
+            endpoint_id: string;
+            /**
+             * Format: int32
+             * @description The device stops working after this many days. Default: never.
+             */
+            expires_in_days?: number | null;
+            name: string;
+        };
+        EnrolledDevice: {
+            device: components["schemas"]["Device"];
+            /**
+             * @description The control-plane nodes the device reaches over iroh, for its client
+             *     file (§5.5).
+             */
+            nodes: components["schemas"]["ClientNode"][];
+        };
         /** @description What an invite or recovery link is for. */
         EnrollmentInfo: {
             email?: string | null;
@@ -6398,6 +6432,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Device"][];
+                };
+            };
+        };
+    };
+    enroll_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollDevice"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrolledDevice"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The key is already enrolled */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

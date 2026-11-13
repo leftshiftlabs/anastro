@@ -268,6 +268,56 @@
         "x-roles": [
           "authenticated"
         ]
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Enroll a key as one of your devices outright: the phone a signed-in\nbrowser shows a QR code to, carrying a key the browser made for it. A\nsensitive action, as approving a device login is (§18.2). The answer\nnames the nodes for the device's client file.",
+        "operationId": "enroll_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrolledDevice"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The key is already enrolled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
       }
     },
     "/v1/auth/devices/{endpoint_id}": {
@@ -13409,6 +13459,29 @@
           "failure"
         ]
       },
+      "ClientNode": {
+        "type": "object",
+        "description": "A node as a client file names it (§5.5).",
+        "required": [
+          "name",
+          "node_id"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "relay": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its `node.iroh.relay_url`, when this node's config knows it."
+          }
+        }
+      },
       "CommitSigning": {
         "type": "string",
         "enum": [
@@ -14122,6 +14195,50 @@
           "xhigh",
           "max"
         ]
+      },
+      "EnrollDevice": {
+        "type": "object",
+        "description": "A key enrolled outright as one of your devices: the phone a signed-in\nbrowser shows a QR code to, with the key the browser made for it.",
+        "required": [
+          "endpoint_id",
+          "name"
+        ],
+        "properties": {
+          "endpoint_id": {
+            "type": "string"
+          },
+          "expires_in_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The device stops working after this many days. Default: never.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "EnrolledDevice": {
+        "type": "object",
+        "required": [
+          "device",
+          "nodes"
+        ],
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/Device"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClientNode"
+            },
+            "description": "The control-plane nodes the device reaches over iroh, for its client\nfile (§5.5)."
+          }
+        }
       },
       "EnrollmentInfo": {
         "type": "object",

@@ -242,6 +242,99 @@ async fn new_device_login_approval_and_revocation(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_signed_in_device_enrolls_a_phone_with_the_nodes_to_reach(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let laptop = key();
+    let phone = key();
+    let node = key();
+    anastro_db::auth::bootstrap_admin(&db, "admin", &laptop.to_string())
+        .await
+        .unwrap();
+    anastro_db::auth::register_node(&db, "cp1", &node.to_string())
+        .await
+        .unwrap();
+    // machined's signed config, whose rendered `iroh` names each node's relay.
+    let dir = tempfile::tempdir().unwrap();
+    let node_config = dir.path().join("config.json");
+    std::fs::write(
+        &node_config,
+        json!({
+            "config": "[iroh.control_plane_relays]\ncp1 = \"https://relay.example.com\"\n",
+            "issued_at": 0,
+            "signer": "",
+            "signature": "",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let api = Api(app(
+        AppState {
+            db: Some(pool.clone().into()),
+            node_config: Some(node_config),
+            ..Default::default()
+        },
+        ServeOptions { ui_dir: None },
+    ));
+
+    let enroll = |id: String| json!({ "endpoint_id": id, "name": "phone" });
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices",
+            None,
+            Some(enroll(phone.to_string())),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "only a signed-in user enrolls"
+    );
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices",
+            Some(laptop),
+            Some(enroll("nope".into())),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, enrolled) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices",
+            Some(laptop),
+            Some(enroll(phone.to_string())),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(enrolled["device"]["name"], "phone");
+    assert_eq!(
+        enrolled["nodes"],
+        json!([{ "name": "cp1", "node_id": node.to_string(), "relay": "https://relay.example.com" }])
+    );
+    let (_, me) = api.get("/v1/auth/whoami", Some(phone)).await;
+    assert_eq!(
+        (me["kind"].as_str(), me["name"].as_str()),
+        (Some("user"), Some("admin"))
+    );
+
+    for taken in [phone, laptop, node] {
+        let (status, _) = api
+            .call(
+                Method::POST,
+                "/v1/auth/devices",
+                Some(laptop),
+                Some(enroll(taken.to_string())),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{taken} is enrolled already");
+    }
+    assert_eq!(count_events(&pool, "device.approved").await, 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn users_cannot_revoke_each_others_devices(pool: PgPool) {
     let db = Db::from(pool.clone());
     let admin = key();

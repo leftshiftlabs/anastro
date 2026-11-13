@@ -5,6 +5,7 @@
 //! device key in its own data directory, and no tray.
 
 mod cluster;
+mod enroll;
 #[cfg(desktop)]
 mod notify;
 #[cfg(desktop)]
@@ -268,6 +269,14 @@ fn link_path(url: &Url) -> Option<String> {
 }
 
 fn open_link(app: &AppHandle, url: &Url) {
+    // A phone takes the key and nodes a signed-in browser's QR code carries;
+    // a desktop has anastroctl's client file, which a link doesn't replace.
+    if url.scheme() == "anastro" && url.host_str() == Some("enroll") {
+        if cfg!(mobile) {
+            enroll::take(app, url);
+        }
+        return;
+    }
     if let Some(path) = link_path(url) {
         go(app, path);
     }
@@ -288,6 +297,7 @@ fn status(app: AppHandle) -> serde_json::Value {
     let mut v = serde_json::to_value(cluster.status()).unwrap_or_default();
     v["context"] = cluster.context().into();
     v["client_file"] = cluster.client_file.display().to_string().into();
+    v["mobile"] = cfg!(mobile).into();
     v
 }
 

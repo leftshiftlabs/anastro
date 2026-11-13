@@ -135,6 +135,33 @@ pub struct ApproveDevice {
     pub expires_in_days: Option<u16>,
 }
 
+/// A key enrolled outright as one of your devices: the phone a signed-in
+/// browser shows a QR code to, with the key the browser made for it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EnrollDevice {
+    pub endpoint_id: String,
+    pub name: String,
+    /// The device stops working after this many days. Default: never.
+    pub expires_in_days: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EnrolledDevice {
+    pub device: Device,
+    /// The control-plane nodes the device reaches over iroh, for its client
+    /// file (§5.5).
+    pub nodes: Vec<ClientNode>,
+}
+
+/// A node as a client file names it (§5.5).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ClientNode {
+    pub name: String,
+    pub node_id: String,
+    /// Its `node.iroh.relay_url`, when this node's config knows it.
+    pub relay: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Device {
     pub endpoint_id: String,

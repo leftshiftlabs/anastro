@@ -148,6 +148,7 @@ version = "0.1.0"
 dependencies = [
  "anastroctl",
  "anyhow",
+ "data-encoding",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -162,6 +163,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tokio",
+ "toml 1.2.1+spec-1.1.0",
 ]
 
 [[package]]

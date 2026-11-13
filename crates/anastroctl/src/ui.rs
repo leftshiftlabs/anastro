@@ -34,6 +34,9 @@ use crate::remote::{As, Session};
 
 /// The proxy's own page, where the printed link signs the browser in.
 const SIGN_IN: &str = "/.anastroctl/sign-in";
+/// The context's nodes as this device reaches them, for the UI to hand a
+/// phone it enrolls (the cluster knows only the relays its nodes name).
+const NODES: &str = "/.anastroctl/nodes";
 
 pub type Connect =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<Client>> + Send>> + Send + Sync>;
@@ -55,7 +58,7 @@ pub async fn ui(
         bail!("the UI listens on loopback only");
     }
     let session = Arc::new(Session::open(client_file, context, As::Device).await?);
-    let connect = connector(session);
+    let connect = connector(session.clone());
     let client = connect().await?;
     let name = user(&client).await?;
 
@@ -67,7 +70,7 @@ pub async fn ui(
     .with_context(|| format!("binding {listen}"))?;
     let first = listeners.remove(0);
     let addr = first.local_addr()?;
-    let proxy = Arc::new(Proxy::new(addr, connect, Some(client))?);
+    let proxy = Arc::new(Proxy::new(addr, connect, Some(client))?.with_nodes(session.context()));
     let link = proxy.link();
     println!(
         "the web UI as {name}, on http://localhost:{}/; Ctrl-C to stop",
@@ -182,6 +185,7 @@ pub struct Proxy {
     token: Mutex<Option<String>>,
     connect: Connect,
     client: tokio::sync::Mutex<Option<Client>>,
+    nodes: Option<String>,
 }
 
 fn random() -> anyhow::Result<String> {
@@ -211,7 +215,25 @@ impl Proxy {
             token: Mutex::new(None),
             connect,
             client: tokio::sync::Mutex::new(client),
+            nodes: None,
         })
+    }
+
+    /// Answer `GET /.anastroctl/nodes` with the context's nodes.
+    pub fn with_nodes(mut self, context: &crate::remote::Context) -> Self {
+        let nodes: Vec<_> = context
+            .nodes
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "name": n.name,
+                    "node_id": n.node_id.to_string(),
+                    "relay": n.relay.as_ref().map(|r| r.to_string()),
+                })
+            })
+            .collect();
+        self.nodes = Some(serde_json::Value::from(nodes).to_string());
+        self
     }
 
     /// The single-use sign-in link.
@@ -302,6 +324,18 @@ impl Proxy {
                 StatusCode::UNAUTHORIZED,
                 "Signed out. Open the link anastroctl ui printed, or run it again.",
             );
+        }
+        if req.method() == Method::GET && req.uri().path() == NODES {
+            return match &self.nodes {
+                Some(json) => Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Either::Right(Either::Left(Full::new(Bytes::from(
+                        json.clone(),
+                    )))))
+                    .expect("valid response"),
+                None => page(StatusCode::NOT_FOUND, "no nodes here"),
+            };
         }
         // Signing out of the UI ends this browser's turn with the proxy; the
         // device itself stays signed in.
@@ -535,6 +569,7 @@ mod tests {
     async fn stack() -> Stack {
         let node = bind(SecretKey::generate(), &local()).await.unwrap();
         let node_addr = EndpointAddr::new(node.id()).with_ip_addr(node.bound_sockets()[0]);
+        let node_id = node.id();
         let node =
             anastro_iroh_transport::serve(node, vec![(API_ALPN, Handler::Router(api()))], None);
         let key = SecretKey::generate();
@@ -546,7 +581,21 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let proxy = Arc::new(Proxy::new(addr, connect, None).unwrap());
+        let context = crate::remote::Context {
+            nodes: vec![crate::remote::NodeRef {
+                name: "cp1".into(),
+                node_id,
+                relay: Some("https://relay.example.com".parse().unwrap()),
+                addrs: vec![],
+            }],
+            https_api: None,
+            org: None,
+        };
+        let proxy = Arc::new(
+            Proxy::new(addr, connect, None)
+                .unwrap()
+                .with_nodes(&context),
+        );
         tokio::spawn(serve(proxy.clone(), listener, std::future::pending()));
         Stack {
             addr,
@@ -658,6 +707,22 @@ mod tests {
         let (status, headers, _) = s.get("/cookie", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!headers.contains_key("set-cookie"));
+    }
+
+    #[tokio::test]
+    async fn names_its_nodes_to_the_signed_in_browser() {
+        let s = stack().await;
+        assert_eq!(
+            s.get("/.anastroctl/nodes", &[]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let cookie = s.sign_in().await;
+        let (status, _, body) = s.get("/.anastroctl/nodes", &[("cookie", &cookie)]).await;
+        assert_eq!(status, StatusCode::OK);
+        let nodes: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(nodes[0]["name"], "cp1");
+        assert_eq!(nodes[0]["relay"], "https://relay.example.com/");
+        assert_eq!(nodes[0]["node_id"].as_str().unwrap().len(), 64);
     }
 
     #[tokio::test]

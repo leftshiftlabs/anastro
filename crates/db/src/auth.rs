@@ -422,6 +422,32 @@ pub async fn approve_device_login(
     Ok(Approve::Approved { endpoint_id, name })
 }
 
+/// Enroll `endpoint_id` as a device of `user_id` outright, as a signed-in
+/// browser does for the phone it shows a QR code to. False when the key is
+/// already a device's or a node's.
+pub async fn enroll_device(
+    db: &Db,
+    user_id: Uuid,
+    endpoint_id: &str,
+    name: &str,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    if !add_device(&mut tx, user_id, endpoint_id, name, expires_at).await? {
+        return Ok(false);
+    }
+    emit_event(
+        &mut *tx,
+        "device.approved",
+        &format!("user:{user_id}"),
+        serde_json::json!({ "device": endpoint_id, "name": name }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Crockford base32 without I, L, O and U, so codes read aloud unambiguously.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 6;

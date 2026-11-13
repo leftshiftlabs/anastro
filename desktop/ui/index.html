@@ -88,7 +88,9 @@
       const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
       const $ = (id) => document.getElementById(id);
 
-      function hint(message, file) {
+      function hint(message, file, mobile) {
+        if (mobile && /no such file|reading .*config\.toml|isn't signed in|doesn't know this device|not enrolled/i.test(message))
+          return "On a signed-in device, open Settings → Devices → Connect a phone, and scan its code with the Camera.";
         if (/no such file|reading .*config\.toml/i.test(message))
           return `No client file at <code>${file.replace(/[&<]/g, (c) => (c === "&" ? "&amp;" : "&lt;"))}</code>. Add a cluster with <code>anastroctl</code> first.`;
         if (/isn't signed in|doesn't know this device|not enrolled/i.test(message))
@@ -112,7 +114,7 @@
           $("detail").textContent = "";
           $("error").textContent = s.message;
           $("error").hidden = false;
-          const h = hint(s.message, s.client_file);
+          const h = hint(s.message, s.client_file, s.mobile);
           $("hint").innerHTML = h;
           $("hint").hidden = !h;
           $("retry").hidden = false;
