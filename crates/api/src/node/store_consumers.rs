@@ -140,9 +140,10 @@ async fn sync_from(
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        let release = client.release_consumer_rollout(node).await;
+        // A failed or timed-out systemctl may leave a restart job in flight.
+        // Keep the claim for this node's retry; only success releases it early.
         result?;
-        release?;
+        client.release_consumer_rollout(node).await?;
     }
     Ok(())
 }
@@ -297,6 +298,30 @@ mod tests {
             )
             .await
             .unwrap();
+        let marker = run.join("store-credentials/anastro-apid.service.versions");
+        let previous_marker = std::fs::read(&marker).unwrap();
+        std::fs::write(
+            &command,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{escaped}'\n[ \"$1\" != try-restart ]\n"),
+        )
+        .unwrap();
+        assert!(
+            super::sync_from(
+                &client, "node", &services, &run, &units, &bootstrap, &command,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), previous_marker);
+        assert!(
+            !client.claim_consumer_rollout("other-node").await.unwrap(),
+            "failed reload keeps other nodes out until retry or claim expiry"
+        );
+        std::fs::write(
+            &command,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{escaped}'\n"),
+        )
+        .unwrap();
         super::sync_from(
             &client, "node", &services, &run, &units, &bootstrap, &command,
         )
@@ -319,7 +344,7 @@ mod tests {
                 .lines()
                 .filter(|l| l.starts_with("try-restart"))
                 .count(),
-            3
+            4
         );
         task.abort();
     }
