@@ -360,6 +360,16 @@
   border: 1px solid color-mix(in srgb, var(--foreground) 10%, transparent);
 }
 
+/* The browser panel's loading bar: a stripe across under its toolbar. */
+@keyframes browser-loading {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
 @keyframes live-tool-shine {
   from {
     background-position:

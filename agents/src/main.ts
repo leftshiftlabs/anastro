@@ -1,6 +1,7 @@
 // The anastro-agents unit (§14.9): `machined` runs it on control-plane nodes.
 import { hostname } from "node:os";
 import { anastrod } from "./anastrod/client";
+import { openSocket } from "./browser";
 import { createApp } from "./app";
 import { Commands } from "./commands";
 import { connect } from "./db";
@@ -35,6 +36,12 @@ const host = new Host({
   defaultModel: env("ANASTRO_AGENTS_DEFAULT_MODEL", "gpt-5"),
   token: (thread, fresh) => tokens.get(thread, fresh),
   cluster: (thread) => anastrod({ baseUrl: apid, token: (fresh) => tokens.get(thread, fresh) }),
+  // A refused upgrade says nothing of why: a fresh token once, as the client does after a 401.
+  browser: async (thread, machine) => {
+    const url = `${apid.replace(/^http/, "ws")}/v1/machines/${machine}/browser`;
+    const open = async (fresh: boolean) => openSocket(url, { authorization: `Bearer ${await tokens.get(thread, fresh)}` });
+    return open(false).catch(() => open(true));
+  },
   onReport: (report) => console.error(`pi-durable ${report.kind}:`, report.error),
 });
 const commands = new Commands(sql, host);

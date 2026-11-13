@@ -41,6 +41,8 @@ import { PostgresStorage, type Fence } from "./storage";
 import { listTools, MCP_TOOLS_TTL_MS, mcpTools, toolsKey } from "./mcp";
 import { answer, BadAnswer, pendingQuestions, QuestionConflict, questionTools, QuestionsDoc, type Question, type QuestionsState } from "./questions";
 import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from "./tools";
+import { BROWSER_PROMPT, Browsers, browserTools } from "./browser";
+import type { Socket } from "./cdp";
 import { pullRequestTools } from "./pulls";
 import { notesTools } from "./notes";
 import { subagentTools, SUBAGENTS_PROMPT } from "./subagents";
@@ -146,6 +148,8 @@ export type HostOptions = {
   /** A thread token (§17.4): for model calls and the machine tools. `fresh` after a 401. */
   token(thread: string, fresh: boolean): Promise<string>;
   cluster(thread: string): Cluster;
+  /** A machine's browser's DevTools socket, as a thread (§15.3); without it the browser tools say they can't. */
+  browser?(thread: string, machine: string): Promise<Socket>;
   /** Defaults to reading `threads.allow_rules`. */
   allowRules?(project: string): Promise<AllowRule[]>;
   /** The model provider for a thread; defaults to the inference gateway. Tests swap in a fake. */
@@ -225,8 +229,13 @@ export class Host {
   private readonly queues = new Map<string, string>();
   private recoveryTimer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
+  private readonly browsers: Browsers;
 
-  constructor(private readonly opts: HostOptions) {}
+  constructor(private readonly opts: HostOptions) {
+    this.browsers = new Browsers((thread, machine) =>
+      opts.browser ? opts.browser(thread, machine) : Promise.reject(new Error("this sidecar can't reach machines")),
+    );
+  }
 
   private now() {
     return this.opts.now?.() ?? Date.now();
@@ -253,6 +262,7 @@ export class Host {
     this.stopped = true;
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
     for (const id of [...this.sessions.keys()]) await this.closeSession(id, true);
+    this.browsers.closeAll();
   }
 
   // Sessions
@@ -316,13 +326,14 @@ export class Host {
       allowRules: (project) => (this.opts.allowRules ?? ((p) => allowRules(sql, p)))(project),
     };
     registry.install(machineTools(deps));
+    registry.install(browserTools(deps, this.browsers));
     registry.install(questionTools());
     registry.install(todoTools());
     registry.install(pullRequestTools(deps));
     registry.install(subagentTools(deps));
     registry.install(notesTools(deps));
     registry.install(
-      defineExtension({ name: "anastro", sections: [section("anastro", () => `${MACHINES_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false })] }),
+      defineExtension({ name: "anastro", sections: [section("anastro", () => `${MACHINES_PROMPT}\n\n${BROWSER_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false })] }),
     );
     // A thread in fast mode asks for priority processing, and a Claude thread for its effort; the gateway puts
     // them as the provider takes them (§17.3).

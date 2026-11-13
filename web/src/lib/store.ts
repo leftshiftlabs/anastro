@@ -4,7 +4,7 @@ import type { SendKey } from "./composer";
 import { type TimestampFormat, setClock } from "./format";
 import type { ToolCallVisibility } from "./turns";
 
-export type InspectorTab = "diff" | "files" | "term" | "machine";
+export type InspectorTab = "diff" | "files" | "term" | "browser" | "machine";
 
 /**
  * A tab you opened in the panel (T3 Code's right panel surfaces): one of
@@ -177,6 +177,8 @@ type Ui = {
   proposeDiff(machine: string, actions: number): boolean;
   /** Show a tab, or hide the panel when it shows that tab already (T3 Code's mod+D and mod+J). */
   toggleTab(tab: InspectorTab): void;
+  /** Open the Browser tab on a machine, not as a choice of yours: the agent opened a page in it (§15.3). */
+  showBrowser(machine: string): void;
   /** Open the Diff tab on a machine at `{from, to}` (and scroll to `path`), or at its latest turn without one. */
   inspectDiff(machine: string, range?: { from: string; to?: string | null; path?: string }): void;
   /** Open a file on a machine in its own tab, in place of the Files tab, at `line` if given (T3 Code's openFile). */
@@ -381,6 +383,7 @@ export const useUi = create<Ui>()(
           update((s) => ({ ...open(s, kindTab("diff")), inspector: { tab: "diff", machine }, diff: undefined }), false);
           return true;
         },
+        showBrowser: (machine) => update((s) => ({ ...open(s, kindTab("browser")), inspector: { tab: "browser", machine } }), false),
         toggleTab: (tab) =>
           update((s) => (s.panel.open && s.inspector.tab === tab ? { panel: { ...s.panel, open: false } } : open(s, kindTab(tab)))),
         inspectDiff: (machine, range) =>

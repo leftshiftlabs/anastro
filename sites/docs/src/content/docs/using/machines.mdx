@@ -111,6 +111,21 @@ terminal are snapshotted once it has been quiet for 30 seconds, and when it clos
 is attached to a thread, each change is recorded in the thread's log, so the agent sees it at its
 next step and rollbacks include it.
 
+## The browser
+
+Every machine has a headless Chromium. The right panel's **Browser** tab (`⌘⇧J`) shows it: type a
+URL or a port such as `localhost:5173` in its address bar, and click, scroll and type in the page
+as you would in your own browser. Its `localhost` is the machine's, so a dev server running in the
+machine shows here.
+
+Agents use the same browser. When an agent starts a dev server it opens the page with
+`browser_open`, and the Browser tab opens on that machine; you see its cursor move and click as it
+reads the page and acts on it. Ask it to "open the app in the browser" if it doesn't on its own.
+In supervised mode, running JavaScript in the page (`browser_evaluate`) asks you first.
+
+The browser starts the first time something opens it and keeps its cookies in the machine. A page
+that opens a new window or tab isn't shown yet.
+
 ## Snapshots and history
 
 Every command that changes files snapshots the workspace. You can also take one by hand, list them,

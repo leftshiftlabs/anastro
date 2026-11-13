@@ -12,6 +12,11 @@
   agent,
   bashInteractive,
   cacert,
+  dejavu_fonts,
+  liberation_ttf,
+  makeFontsConf,
+  noto-fonts-color-emoji,
+  playwright-driver,
   coreutils,
   curl,
   diffutils,
@@ -35,11 +40,38 @@
 }:
 
 let
+  # What the browser renders text with: fontconfig reads /etc/fonts.
+  fontsConf = makeFontsConf {
+    fontDirectories = [
+      dejavu_fonts
+      liberation_ttf
+      noto-fonts-color-emoji
+    ];
+  };
+  # The machine's browser (§15.3), which the guest agent runs: Chromium's
+  # headless shell, a third of the full browser's size.
+  browser =
+    let
+      browsers = playwright-driver.browsers.override {
+        withChromium = false;
+        withChromiumHeadlessShell = true;
+        withFirefox = false;
+        withWebkit = false;
+        withFfmpeg = false;
+        fontconfig_file = fontsConf;
+      };
+    in
+    runCommand "anastro-browser" { } ''
+      mkdir -p $out/bin
+      ln -s ${browsers}/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell $out/bin/
+      test -x $out/bin/chrome-headless-shell
+    '';
   env = buildEnv {
     name = "anastro-guest-env";
     paths = [
       agent
       bashInteractive
+      browser
       coreutils
       curl
       diffutils
@@ -72,6 +104,7 @@ let
     rootPaths = [
       env
       cacert
+      fontsConf
     ];
   };
   # Git asks the host agent for credentials, per repository (§19.3).
@@ -125,7 +158,7 @@ runCommand "anastro-guest-rootfs.img"
     mkdir -p $root/nix/store $root/usr/share $root/etc/ssl/certs $root/etc/profile.d \
       $root/proc $root/sys $root/dev $root/run $root/tmp $root/root $root/home \
       $root/var/tmp $root/mnt $root/workspace $root/.anastro/rw $root/.anastro/root $root/.anastro/old \
-      $root/etc/nix $root/nix/var/nix/gcroots
+      $root/etc/nix $root/etc/fonts $root/nix/var/nix/gcroots
     xargs -a ${closure}/store-paths cp -a -t $root/nix/store
     # Nix knows the image's paths as valid, and keeps them from its GC.
     HOME=$TMPDIR NIX_REMOTE="local?root=$root" nix-store --load-db < ${closure}/registration
@@ -142,6 +175,7 @@ runCommand "anastro-guest-rootfs.img"
     cp ${profile} $root/etc/profile
     cp ${gitconfig} $root/etc/gitconfig
     cp ${nixConf} $root/etc/nix/nix.conf
+    ln -s ${fontsConf} $root/etc/fonts/fonts.conf
     printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/var/empty:/bin/false\n' > $root/etc/passwd
     printf 'root:x:0:\ntty:x:5:\nnogroup:x:65534:\n' > $root/etc/group
     printf 'ID=anastro-guest\nNAME="Anastro guest"\n' > $root/etc/os-release

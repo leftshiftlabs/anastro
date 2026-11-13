@@ -8,6 +8,7 @@ import {
   FileIcon,
   Files,
   GitPullRequestArrow,
+  Globe2,
   Hexagon,
   Link2,
   Maximize2,
@@ -58,6 +59,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 const Terminal = lazy(() => import("./terminal").then((m) => ({ default: m.Terminal })));
 const DiffPanel = lazy(() => import("./diff-panel").then((m) => ({ default: m.DiffPanel })));
 const FilesPanel = lazy(() => import("./files-panel").then((m) => ({ default: m.FilesPanel })));
+const BrowserPanel = lazy(() => import("./browser-panel").then((m) => ({ default: m.BrowserPanel })));
 const FileEntryIcon = lazy(() => import("./pierre").then((m) => ({ default: m.FileEntryIcon })));
 const PullRequestPanel = lazy(() => import("./pull-requests/pull-request-panel").then((m) => ({ default: m.PullRequestPanel })));
 const ThreadPullRequestsPanel = lazy(() =>
@@ -73,6 +75,7 @@ export const INSPECTOR_TABS: { id: InspectorTab; label: string; icon: LucideIcon
   { id: "diff", label: "Diff", icon: FileDiff, key: "D", shortcut: `${MOD}D` },
   { id: "files", label: "Files", icon: Files, key: "F" },
   { id: "term", label: "Terminal", icon: TerminalSquare, key: "T" },
+  { id: "browser", label: "Browser", icon: Globe2, key: "B", shortcut: shortcutLabel("preview.toggle") },
   { id: "machine", label: "Machine", icon: Hexagon, key: "M" },
 ];
 
@@ -104,6 +107,7 @@ export function useInspectorShortcuts() {
       const ui = useUi.getState();
       if (matches("rightPanel.toggle", e)) ui.togglePanel();
       else if (matches("diff.toggle", e)) ui.toggleTab("diff");
+      else if (matches("preview.toggle", e)) ui.toggleTab("browser");
       else if (matches("notes.toggle", e)) ui.toggleNotes();
       else if (matches("view.close", e) && ui.panel.open && ui.inspector.tab) {
         if (!e.repeat) ui.closeTab(ui.inspector.tab);
@@ -184,6 +188,7 @@ const SURFACE_NEEDS: Record<InspectorTab, { fits: (m: Machine) => boolean; hint:
   diff: { fits: (m) => !!m.workspace, hint: "Available for a machine with a workspace." },
   files: { fits: (m) => !!m.workspace, hint: "Available for a machine with a workspace." },
   term: { fits: (m) => m.state === "running", hint: "Available when a machine is running." },
+  browser: { fits: (m) => m.state === "running", hint: "Available when a machine is running." },
   machine: { fits: () => true, hint: "Available when the thread has a machine." },
 };
 
@@ -789,6 +794,8 @@ function MachinePane({ id, tab }: { id: string; tab: PanelTab }) {
         <FilesPanel key={tab.id} machine={m} path={tab.path} tab={tab.id} />
       ) : tab.kind === "files" ? (
         <FilesPanel key={tab.id} machine={m} />
+      ) : tab.kind === "browser" ? (
+        <BrowserTab machine={m} />
       ) : (
         <TerminalTab machine={m} />
       )}
@@ -804,23 +811,32 @@ function MachineTab({ machine: m }: { machine: Machine }) {
   return <MachineDetails machine={m} names={names} />;
 }
 
-function TerminalTab({ machine: m }: { machine: Machine }) {
+/** A machine that isn't running: what it is, and resuming it. */
+function NotRunning({ machine: m }: { machine: Machine }) {
   const act = useMachineAction();
+  return (
+    <Empty>
+      <div className="space-y-3">
+        <p>
+          {m.name} is {m.state}.
+        </p>
+        {m.desired_state !== "running" && m.state !== "destroyed" && (
+          <Button size="xs" variant="outline" onClick={() => act.mutate({ kind: "resume", machine: m })}>
+            Resume
+          </Button>
+        )}
+      </div>
+    </Empty>
+  );
+}
+
+function BrowserTab({ machine: m }: { machine: Machine }) {
+  if (m.state !== "running") return <NotRunning machine={m} />;
+  return <BrowserPanel key={m.id} machine={m} />;
+}
+
+function TerminalTab({ machine: m }: { machine: Machine }) {
   const thread = useUi((s) => s.thread);
-  if (m.state !== "running")
-    return (
-      <Empty>
-        <div className="space-y-3">
-          <p>
-            {m.name} is {m.state}.
-          </p>
-          {m.desired_state !== "running" && m.state !== "destroyed" && (
-            <Button size="xs" variant="outline" onClick={() => act.mutate({ kind: "resume", machine: m })}>
-              Resume
-            </Button>
-          )}
-        </div>
-      </Empty>
-    );
+  if (m.state !== "running") return <NotRunning machine={m} />;
   return <Terminal key={m.id} machine={m.id} thread={thread} panel />;
 }

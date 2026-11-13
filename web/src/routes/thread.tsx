@@ -39,6 +39,7 @@ import { bashDetails, contextTokens, type RawEntry, items as toItems, type ToolC
 import { onFindRequest, stepFindIndex } from "@/lib/find";
 import { runFailureText } from "@/lib/model-errors";
 import { ago } from "@/lib/format";
+import { useAgentBrowser } from "@/lib/agent-browser";
 import { useProactiveDiff } from "@/lib/proactive-diff";
 import { promptLink } from "@/lib/prompt-links";
 import { type Sent, sent, unacknowledged, withSent } from "@/lib/optimistic";
@@ -145,6 +146,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   // When it started working, for "Working for 12s".
   const status = detail.data?.thread.status;
   useProactiveDiff(threadId, status, entries.data?.entries, attached);
+  useAgentBrowser(threadId, entries.data?.entries, attached);
   const since = useRef<number | undefined>(undefined);
   if (status && busy(status)) since.current ??= Date.now();
   else since.current = undefined;

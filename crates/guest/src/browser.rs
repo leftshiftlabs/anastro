@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 
 /// The binaries tried, in this order, on the `PATH` it's given.
 const NAMES: &[&str] = &[
+    "chrome-headless-shell",
     "chromium",
     "chromium-browser",
     "google-chrome",

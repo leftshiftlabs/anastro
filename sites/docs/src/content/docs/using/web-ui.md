@@ -96,6 +96,7 @@ its letter while no tab is open.
 | Diff | `D` | A turn's changes, or the workspace's between two snapshots |
 | Files | `F` | The workspace at a snapshot; text files can be edited and saved |
 | Terminal | `T` | Terminals of its own on the machine |
+| Browser | `B` | The machine's browser, which you and the agent share ([The browser](/using/machines/#the-browser)) |
 | Machine | `M` | The machine's details, actions and recent snapshots |
 | Notes | `N` | The project's shared notes |
 | Pull request | `P` | One pull request linked to the thread |
@@ -176,6 +177,7 @@ changes are kept in that browser.
 |---|---|
 | `⌘⌥B` | Hide or show the right panel |
 | `⌘D` | Toggle the Diff tab |
+| `⌘⇧J` | Toggle the Browser tab |
 | `⌘⌥N` | Toggle project notes |
 | `⌘⌥T` | Open a tab |
 | `⌘⌥W` | Close the tab |

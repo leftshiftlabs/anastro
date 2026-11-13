@@ -154,7 +154,7 @@ async function streamed(
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** A machine by ID, or by name among the project's machines. */
-async function resolve(cluster: Cluster, info: ThreadInfo, machine: string, context: Context): Promise<string> {
+export async function resolve(cluster: Cluster, info: ThreadInfo, machine: string, context: Context): Promise<string> {
   if (UUID.test(machine)) return machine;
   const list = await unwrap(
     await cluster.GET("/v1/machines", { params: { query: { project: info.project } }, signal: context.abortSignal }),
