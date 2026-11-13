@@ -99,6 +99,21 @@ test("an OIDC sign-in is finished from the UI, then goes where it was headed", a
   expect(api.find("POST", "/v1/auth/oidc/finish")).toHaveLength(1);
 });
 
+test("an invalid stored OIDC return path falls back to the home page", async () => {
+  let finished = false;
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": () => (finished ? me : { kind: "anonymous" }),
+    "POST /v1/auth/oidc/finish": () => {
+      finished = true;
+      return { user: "u1", name: "frank", return_to: "/%252fattacker.example" };
+    },
+  });
+  const { router } = renderApp("/sign-in/finish");
+  await waitFor(() => expect(api.find("POST", "/v1/auth/oidc/finish")).toHaveLength(1));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+});
+
 test("a finish that fails says so", async () => {
   fakeApi({ ...signedIn, "POST /v1/auth/oidc/finish": () => problem(404, "that sign-in expired; try again") });
   renderApp("/sign-in/finish");

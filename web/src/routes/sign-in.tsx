@@ -13,6 +13,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { providerLabel, signInWithPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { clearSensitiveAccountState } from "@/lib/account-storage";
+import { sameOriginPath } from "@/lib/same-origin-path";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
 export { browserName };
@@ -110,7 +111,7 @@ export function SignInFinish() {
       } catch {
         // Nothing kept.
       }
-      router.history.replace(return_to.startsWith("/") && !return_to.startsWith("//") ? return_to : "/");
+      router.history.replace(sameOriginPath(return_to));
     },
   });
   const { mutate } = finish;

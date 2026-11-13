@@ -10,6 +10,7 @@ serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 utoipa.workspace = true
+url = "2"
 uuid.workspace = true
 
 [lints]

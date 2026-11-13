@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use anastro_api_types::Problem;
+use anastro_api_types::redirect::SameOriginPath;
 use anastro_api_types::sessions::{
     AuthMethods, OidcFinished, OidcIdentity, OidcProviderInfo, OidcRedirect, StartOidc,
     StartOidcEnrollment,
@@ -68,20 +69,13 @@ async fn auth_methods(State(state): State<AppState>) -> Json<AuthMethods> {
 }
 
 /// A path on the UI, so the callback can't redirect anywhere else.
-pub(crate) fn return_path(to: Option<&str>) -> Result<String, ApiError> {
-    let to = to.unwrap_or("/");
-    let ok = to.starts_with('/')
-        && !to.starts_with("//")
-        && !to.starts_with("/\\")
-        && to.len() <= 512
-        && !to.chars().any(|c| c.is_control() || c == '\\');
-    if !ok {
-        return Err(ApiError::new(
+pub(crate) fn return_path(to: Option<&str>) -> Result<SameOriginPath, ApiError> {
+    SameOriginPath::parse(to.unwrap_or("/")).ok_or_else(|| {
+        ApiError::new(
             StatusCode::BAD_REQUEST,
             "return_to must be a path on the UI",
-        ));
-    }
-    Ok(to.to_owned())
+        )
+    })
 }
 
 /// Who started a sign-in, and what it's for.
@@ -118,7 +112,7 @@ async fn start(
         .provider(provider)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such OIDC provider"))?;
     let name = browser_name(req.name.as_deref())?;
-    let return_to = return_path(req.return_to.as_deref())?;
+    let return_to = return_path(req.return_to.as_deref())?.into_string();
     let origin = state.auth.origin(headers)?;
     let redirect_uri = origin
         .url
@@ -352,13 +346,15 @@ struct Callback {
     error: Option<String>,
 }
 
-fn location(to: &str, error: Option<&str>) -> String {
+fn location(to: &str, fallback: &str, error: Option<&str>) -> String {
+    let to = SameOriginPath::parse(to)
+        .or_else(|| SameOriginPath::parse(fallback))
+        .expect("static fallback is a same-origin path");
     match error {
-        None => to.to_owned(),
+        None => to.into_string(),
         Some(e) => {
             let e: String = url::form_urlencoded::byte_serialize(e.as_bytes()).collect();
-            let sep = if to.contains('?') { '&' } else { '?' };
-            format!("{to}{sep}auth_error={e}")
+            to.with_encoded_query(&format!("auth_error={e}"))
         }
     }
 }
@@ -389,8 +385,9 @@ async fn oidc_callback(
     };
     let mut cookies = vec![session::oidc_binding(&headers, "", 0)];
     let to = match login {
-        Err(e) => location("/sign-in", e.detail.as_deref()),
+        Err(e) => location("/sign-in", "/sign-in", e.detail.as_deref()),
         Ok(None) => location(
+            "/sign-in",
             "/sign-in",
             Some("that sign-in expired or began in another browser; try again"),
         ),
@@ -401,7 +398,7 @@ async fn oidc_callback(
                 } else {
                     &login.return_to
                 };
-                location(to, Some(e))
+                location(to, "/", Some(e))
             };
             if let Some(e) = &q.error {
                 let e: String = e
@@ -420,7 +417,7 @@ async fn oidc_callback(
                         ));
                         "/sign-in/finish".to_owned()
                     }
-                    Ok(None) => login.return_to.clone(),
+                    Ok(None) => location(&login.return_to, "/", None),
                     Err(e) => failed(e.detail.as_deref().unwrap_or("sign-in failed")),
                 }
             }
@@ -651,7 +648,9 @@ async fn finish_oidc_sign_in(
     let mut res = Json(OidcFinished {
         user: h.user_id,
         name,
-        return_to: h.return_to,
+        return_to: SameOriginPath::parse(&h.return_to)
+            .map(SameOriginPath::into_string)
+            .unwrap_or_else(|| "/".to_owned()),
     })
     .into_response();
     let cookies = res.headers_mut();
@@ -720,5 +719,34 @@ async fn unlink_oidc_identity(
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(StatusCode::NOT_FOUND, "not one of yours"))
+    }
+}
+
+#[cfg(test)]
+mod return_path_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_stored_targets_use_the_requested_safe_default() {
+        for target in [
+            "//attacker.example",
+            "/\\attacker.example",
+            "/%2fattacker.example",
+            "/%252fattacker.example",
+            "/a/..//attacker.example",
+            "/%2e%2e//attacker.example",
+            "HtTpS://attacker.example",
+            "//user@attacker.example",
+        ] {
+            assert_eq!(location(target, "/sign-in", None), "/sign-in", "{target}");
+        }
+    }
+
+    #[test]
+    fn errors_keep_the_valid_query_and_fragment() {
+        assert_eq!(
+            location("/settings?tab=1#tokens", "/", Some("try again")),
+            "/settings?tab=1&auth_error=try+again#tokens"
+        );
     }
 }

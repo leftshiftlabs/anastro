@@ -13,6 +13,7 @@ use anastro_api_types::mcp::{
     AddMcpServer, CallMcpTool, ConnectMcpServer, McpAuthorization, McpCallResult, McpHeader,
     McpProbe, McpServer, McpTool, McpUnavailable, ProbeMcpServer, ThreadMcpTools,
 };
+use anastro_api_types::redirect::SameOriginPath;
 use anastro_db::Db;
 use anastro_db::integrations::SealedRow;
 use anastro_db::mcp::{self as store, Connection, Server};
@@ -910,7 +911,8 @@ async fn connect_mcp_server(
         return Err(bad(format!("{} needs no connection", s.name)));
     }
     let return_to =
-        crate::cluster::oidc::return_path(Some(req.return_to.as_deref().unwrap_or(SETTINGS)))?;
+        crate::cluster::oidc::return_path(Some(req.return_to.as_deref().unwrap_or(SETTINGS)))?
+            .into_string();
     let redirect_uri = redirect_uri(&state, &headers)?;
     let probed: Probed = serde_json::from_value(s.probe.clone()).unwrap_or_default();
     let d = i
@@ -1106,9 +1108,41 @@ struct Callback {
 }
 
 fn back_to(to: &str, key: &str, value: &str) -> String {
-    let sep = if to.contains('?') { '&' } else { '?' };
+    let to = SameOriginPath::parse(to)
+        .or_else(|| SameOriginPath::parse(SETTINGS))
+        .expect("static settings path is same-origin");
     let value: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
-    format!("{to}{sep}{key}={value}")
+    to.with_encoded_query(&format!("{key}={value}"))
+}
+
+#[cfg(test)]
+mod back_to_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_external_target_falls_back_to_settings() {
+        for target in [
+            "//attacker.example",
+            "/\\attacker.example",
+            "/%2fattacker.example",
+            "/%252fattacker.example",
+            "/a/..//attacker.example",
+        ] {
+            assert_eq!(
+                back_to(target, "mcp_error", "try again"),
+                "/settings/mcp?mcp_error=try+again",
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn result_query_precedes_a_fragment() {
+        assert_eq!(
+            back_to("/settings/mcp?tab=tools#server", "mcp_connected", "one"),
+            "/settings/mcp?tab=tools&mcp_connected=one#server"
+        );
+    }
 }
 
 /// Where the authorization server sends the browser back. Finishes the
@@ -1169,7 +1203,12 @@ async fn finish(
             "that authorization expired or was already used; connect again",
         ));
     };
-    let to = p.return_to.clone().unwrap_or_else(home);
+    let to = p
+        .return_to
+        .as_deref()
+        .and_then(SameOriginPath::parse)
+        .map(SameOriginPath::into_string)
+        .unwrap_or_else(home);
     if let Some(want) = &p.binding_hash {
         let have = session::cookie(headers, session::MCP_COOKIE).map(|c| state_hash(&c));
         if have.as_ref() != Some(want) {

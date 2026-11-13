@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use anastro_api_types::WhoAmI;
+use anastro_api_types::redirect::SameOriginPath;
 use anastro_iroh_transport::{API_ALPN, Client};
 use anyhow::{Context as _, bail};
 use http_body_util::{BodyExt, Either, Empty, Full};
@@ -630,7 +631,10 @@ pub fn page(status: StatusCode, text: &str) -> Response<Body> {
 /// carries the cookie. It shows nothing of the UI.
 fn again_from_here(uri: &hyper::Uri) -> Response<Body> {
     let to = uri.path_and_query().map_or("/", |p| p.as_str());
+    let to = SameOriginPath::parse(to)
+        .unwrap_or_else(|| SameOriginPath::parse("/").expect("static root path is same-origin"));
     let to = to
+        .as_str()
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
@@ -1232,6 +1236,28 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn return_bridge_falls_back_instead_of_rendering_an_external_target() {
+        for target in [
+            "//attacker.example",
+            "/%2f%2fattacker.example",
+            "/%252fattacker.example",
+            "/%5cattacker.example",
+            "/a/..//attacker.example",
+            "/%2e%2e//attacker.example",
+        ] {
+            let uri = hyper::Uri::builder()
+                .path_and_query(target)
+                .build()
+                .unwrap();
+            let response = again_from_here(&uri);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains(r#"content="0; url=/">"#), "{target}: {body}");
+            assert!(!body.contains("attacker.example"), "{target}: {body}");
+        }
     }
 
     #[tokio::test]

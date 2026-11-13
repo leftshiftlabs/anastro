@@ -234,6 +234,7 @@ dependencies = [
  "serde",
  "serde_json",
  "time",
+ "url",
  "utoipa",
  "uuid",
 ]
