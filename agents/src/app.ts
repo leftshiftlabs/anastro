@@ -1,7 +1,8 @@
 // Internal API of the Pi Durable sidecar (§14.9), described by api/openapi/agents.json.
-// Only apid calls it, on the same node, and has already authorized the caller:
-// the API trusts its requests (the unit listens on loopback only).
+// Only apid calls it, on the same node, with a per-boot bearer credential.
+import { timingSafeEqual } from "node:crypto";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
+import type { MiddlewareHandler } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { Approval } from "./approvals";
 import type { Question } from "./questions";
@@ -503,14 +504,28 @@ const stateOut = (s: ThreadState) => {
 };
 
 function problem(status: number, detail: string) {
-  const titles: Record<number, string> = { 400: "Bad Request", 404: "Not Found", 409: "Conflict", 503: "Service Unavailable" };
+  const titles: Record<number, string> = {
+    401: "Unauthorized",
+    400: "Bad Request",
+    404: "Not Found",
+    409: "Conflict",
+    503: "Service Unavailable",
+  };
   return new Response(JSON.stringify({ title: titles[status] ?? "Error", status, detail }), {
     status,
     headers: { "content-type": "application/problem+json" },
   });
 }
 
-export function createApp(host?: Host, commands?: Commands) {
+function credentialMatches(header: string | undefined, credential: string) {
+  const presented = header?.match(/^Bearer ([^\s]+)$/i)?.[1];
+  if (presented === undefined) return false;
+  const actual = Buffer.from(presented);
+  const expected = Buffer.from(credential);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+export function createApp(host?: Host, commands?: Commands, credential?: string) {
   const app = new OpenAPIHono({
     defaultHook: (result) => {
       if (!result.success) return problem(400, result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
@@ -526,6 +541,15 @@ export function createApp(host?: Host, commands?: Commands) {
 
   app.openapi(routes.health, (c) => c.json({ status: "ok" as const }, 200));
   if (host === undefined) return app;
+  if (credential === undefined || credential.length < 32 || !/^[\x21-\x7e]+$/.test(credential)) {
+    throw new Error("the agents sidecar needs a strong API credential");
+  }
+  const authenticate: MiddlewareHandler = async (c, next) => {
+    if (!credentialMatches(c.req.header("authorization"), credential)) return problem(401, "missing or invalid sidecar credential");
+    await next();
+  };
+  app.use("/threads", authenticate);
+  app.use("/threads/*", authenticate);
   const dispatch = commands ?? { dispatch: (c: Parameters<typeof run>[1]) => run(host, c) };
 
   app.openapi(routes.create, async (c) => c.json(stateOut(await host.create(c.req.valid("json"))), 200));
@@ -662,7 +686,7 @@ export function createApp(host?: Host, commands?: Commands) {
 }
 
 export function openapiDocument() {
-  return createApp({} as Host).getOpenAPI31Document({
+  return createApp({} as Host, undefined, "openapi-generation-only-credential").getOpenAPI31Document({
     openapi: "3.1.0",
     info: { title: "Anastro agents (internal)", version: "0.1.0" },
   });

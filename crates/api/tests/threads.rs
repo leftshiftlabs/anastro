@@ -371,7 +371,7 @@ impl Api {
         let state = AppState {
             db: Some(pool.into()),
             agents: url.map(|url| Agents {
-                client: anastro_agents_client::Client::new(url),
+                client: anastro_agents_client::Client::new(url, "0123456789abcdef0123456789abcdef"),
                 default_access: ThreadAccess::Supervised,
             }),
             ..Default::default()

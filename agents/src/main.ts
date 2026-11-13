@@ -20,6 +20,7 @@ const env = (name: string, fallback?: string) => {
 
 const port = Number(env("ANASTRO_AGENTS_PORT", "7445"));
 const listen = env("ANASTRO_AGENTS_HOST", "127.0.0.1");
+const credential = env("ANASTRO_AGENTS_TOKEN");
 // apid's HTTP listener on this node: the cluster API and the inference gateway.
 const apid = env("ANASTRO_APID_URL", "http://127.0.0.1:7443");
 // apid's socket for the sidecar: thread tokens are minted there (§17.4).
@@ -53,7 +54,7 @@ const commands = new Commands(sql, host);
 await commands.start();
 host.startRecovery();
 
-const server = serve({ port, hostname: listen, fetch: createApp(host, commands).fetch }, (info) =>
+const server = serve({ port, hostname: listen, fetch: createApp(host, commands, credential).fetch }, (info) =>
   console.log(`anastro-agents listening on http://${listen}:${info.port}`),
 ) as Server;
 

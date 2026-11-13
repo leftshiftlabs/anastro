@@ -35,13 +35,17 @@ db-reset: db-down
 # The device ID in .data/iroh/bootstrap-admin (if any) becomes the first admin.
 apid: db-up
     mkdir -p "{{justfile_directory()}}/.data/run"
+    test -s "{{justfile_directory()}}/.data/run/agents.token" || (umask 077 && openssl rand -hex 32 > "{{justfile_directory()}}/.data/run/agents.token")
     cargo run -p anastrod -- apid --database-url "{{db_url}}" \
       --socket "{{justfile_directory()}}/.data/run/apid.sock" \
       --agent-socket "{{justfile_directory()}}/.data/run/agent.sock" \
       --host-dial-socket "{{justfile_directory()}}/.data/run/host-dial.sock" \
       --node-name local --node-id-file "{{justfile_directory()}}/.data/iroh/node.id" \
       --identities-file "{{justfile_directory()}}/.data/iroh/identities.json" \
-      --bootstrap-admin-file "{{justfile_directory()}}/.data/iroh/bootstrap-admin"
+      --bootstrap-admin-file "{{justfile_directory()}}/.data/iroh/bootstrap-admin" \
+      --agents-url "http://127.0.0.1:7445" \
+      --agents-token "$$(cat "{{justfile_directory()}}/.data/run/agents.token")" \
+      --agents-socket "{{justfile_directory()}}/.data/run/apid-agents.sock"
 
 # The node's iroh endpoint on 127.0.0.1:7444: the node API, and apid's API forwarded.
 machined:
@@ -75,7 +79,9 @@ dev-machine machine context="" checkout="/workspace/anastro":
     node web/dev-machine.mjs "{{machine}}" "{{context}}" "{{checkout}}"
 
 agents:
-    cd agents && pnpm dev
+    mkdir -p "{{justfile_directory()}}/.data/run"
+    test -s "{{justfile_directory()}}/.data/run/agents.token" || (umask 077 && openssl rand -hex 32 > "{{justfile_directory()}}/.data/run/agents.token")
+    cd agents && ANASTRO_AGENTS_TOKEN="$$(cat ../.data/run/agents.token)" ANASTRO_APID_AGENTS_SOCKET="../.data/run/apid-agents.sock" pnpm dev
 
 # The desktop app (desktop/, Tauri) on the client file's cluster. `just desktop web` serves the UI
 # from a local build (web/dist) instead of the cluster's, with only the API from the cluster.

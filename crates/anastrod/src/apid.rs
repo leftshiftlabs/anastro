@@ -142,8 +142,12 @@ pub struct Args {
 
     /// The anastro-agents sidecar on this node, which runs threads (§14.9).
     /// Without it the thread API answers 503.
-    #[arg(long, env = "ANASTRO_AGENTS_URL")]
+    #[arg(long, env = "ANASTRO_AGENTS_URL", requires = "agents_token")]
     agents_url: Option<String>,
+
+    /// Per-boot credential shared with the agents sidecar.
+    #[arg(long, env = "ANASTRO_AGENTS_TOKEN", value_parser = agents_token)]
+    agents_token: Option<String>,
 
     /// Unix socket for the agents sidecar: it mints thread tokens here (§17.4).
     /// Whoever can connect is trusted as the sidecar, so only its group may.
@@ -328,7 +332,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .agents_url
             .as_ref()
             .map(|url| anastro_api::cluster::threads::Agents {
-                client: anastro_agents_client::Client::new(url),
+                client: anastro_agents_client::Client::new(
+                    url,
+                    args.agents_token.as_deref().expect("required by clap"),
+                ),
                 default_access: if args.threads_default_access == "full" {
                     anastro_api_types::threads::ThreadAccess::Full
                 } else {
@@ -523,6 +530,15 @@ async fn migrate_later(db: anastro_db::Db) {
 fn duration(s: &str) -> Result<Duration, String> {
     humantime::parse_duration(s).map_err(|e| e.to_string())
 }
+
+fn agents_token(s: &str) -> Result<String, String> {
+    if s.len() >= 32 && s.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(s.to_owned())
+    } else {
+        Err("must be at least 32 printable ASCII characters".into())
+    }
+}
+
 /// A Unix socket in a directory only apid and the agents sidecar can enter
 /// (the directory's mode and group decide; the socket itself is open).
 fn bind_shared(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {

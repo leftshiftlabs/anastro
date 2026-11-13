@@ -1494,7 +1494,7 @@ async fn threads_call_each_model_on_the_dialect_its_account_takes(pool: PgPool) 
             db: Some(pool.clone().into()),
             inference: Some(c.inference[0].clone()),
             agents: Some(anastro_api::cluster::threads::Agents {
-                client: anastro_agents_client::Client::new(url),
+                client: anastro_agents_client::Client::new(url, "0123456789abcdef0123456789abcdef"),
                 default_access: anastro_api_types::threads::ThreadAccess::Full,
             }),
             ..Default::default()
@@ -1757,7 +1757,7 @@ async fn a_thread_is_named_from_its_first_messages(pool: PgPool) {
             db: Some(pool.clone().into()),
             inference: Some(c.inference[0].clone()),
             agents: Some(anastro_api::cluster::threads::Agents {
-                client: anastro_agents_client::Client::new(url),
+                client: anastro_agents_client::Client::new(url, "0123456789abcdef0123456789abcdef"),
                 default_access: anastro_api_types::threads::ThreadAccess::Full,
             }),
             ..Default::default()

@@ -205,7 +205,7 @@ fn operation(
     );
     let _ = writeln!(
         out,
-        "        let {}req = self.http.request(reqwest::Method::{}, format!(\"{{}}{{}}\", self.base, {url}));",
+        "        let {}req = self.http.request(reqwest::Method::{}, format!(\"{{}}{{}}\", self.base, {url})).bearer_auth(&self.token);",
         if query.is_empty() && body.is_null() {
             ""
         } else {

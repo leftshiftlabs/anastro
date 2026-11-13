@@ -220,26 +220,30 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
     };
 
-    let layout = args.manage_services.then(|| Layout {
-        run_dir: args.run_dir.clone(),
-        secrets_dir: args.secrets_dir.clone(),
-        postgres_bin: args.postgres_bin.clone().expect("required"),
-        postgres_majors: args.postgres_majors.clone(),
-        postgres_conf: args.postgres_conf.clone().expect("required"),
-        postgres_state: args.config_state.with_file_name("postgres.json"),
-        post_bootstrap: args.post_bootstrap.clone().expect("required"),
-        walg: args.walg.clone().expect("required"),
-        sysupdate: args.sysupdate.clone().expect("required"),
-        downloads: args.config_state.with_file_name("release"),
-        restore_hold: args.config_state.with_file_name("restore-hold"),
-        unit_dir: "/run/systemd/system".into(),
-        network_dir: "/run/systemd/network".into(),
-        apid_control: args.apid_control_socket.clone(),
-        meminfo: "/proc/meminfo".into(),
-        dwfsd: Path::new("/etc/systemd/system")
-            .join(services::DWFSD)
-            .exists(),
-        patroni_watchdog: args.patroni_watchdog,
+    let layout = args.manage_services.then(|| {
+        let agents_token = data_encoding::HEXLOWER.encode(&SecretKey::generate().to_bytes());
+        Layout {
+            run_dir: args.run_dir.clone(),
+            agents_token,
+            secrets_dir: args.secrets_dir.clone(),
+            postgres_bin: args.postgres_bin.clone().expect("required"),
+            postgres_majors: args.postgres_majors.clone(),
+            postgres_conf: args.postgres_conf.clone().expect("required"),
+            postgres_state: args.config_state.with_file_name("postgres.json"),
+            post_bootstrap: args.post_bootstrap.clone().expect("required"),
+            walg: args.walg.clone().expect("required"),
+            sysupdate: args.sysupdate.clone().expect("required"),
+            downloads: args.config_state.with_file_name("release"),
+            restore_hold: args.config_state.with_file_name("restore-hold"),
+            unit_dir: "/run/systemd/system".into(),
+            network_dir: "/run/systemd/network".into(),
+            apid_control: args.apid_control_socket.clone(),
+            meminfo: "/proc/meminfo".into(),
+            dwfsd: Path::new("/etc/systemd/system")
+                .join(services::DWFSD)
+                .exists(),
+            patroni_watchdog: args.patroni_watchdog,
+        }
     });
     // The network first: a sealed node must be reachable to be unsealed.
     if let (Some(cfg), Some(layout)) = (&config, &layout) {

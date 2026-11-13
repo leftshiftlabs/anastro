@@ -48,6 +48,7 @@ async function until(what: string, ok: () => Promise<boolean>, ms = 60_000) {
 
 export default async function stack() {
   const tmp = mkdtempSync(join(tmpdir(), "anastro-web-e2e-"));
+  const agentsToken = `${crypto.randomUUID()}${crypto.randomUUID()}`;
   const pg = ["-h", pgdir, "-U", "anastro"];
   execFileSync("dropdb", [...pg, "--if-exists", "--force", DATABASE]);
   execFileSync("createdb", [...pg, DATABASE]);
@@ -73,6 +74,8 @@ export default async function stack() {
     join(tmp, "bootstrap-admin"),
     "--agents-url",
     `http://127.0.0.1:${AGENTS_PORT}`,
+    "--agents-token",
+    agentsToken,
     "--agents-socket",
     join(tmp, "apid-agents.sock"),
   ]);
@@ -86,6 +89,7 @@ export default async function stack() {
     ["dist/main.js"],
     {
       ANASTRO_AGENTS_PORT: String(AGENTS_PORT),
+      ANASTRO_AGENTS_TOKEN: agentsToken,
       ANASTRO_APID_URL: apid,
       ANASTRO_APID_AGENTS_SOCKET: join(tmp, "apid-agents.sock"),
       ANASTRO_DATABASE_URL: databaseUrl,

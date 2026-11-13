@@ -9,6 +9,7 @@
 mod accounts;
 pub(crate) mod agent;
 mod gateway;
+mod reach;
 
 pub(crate) use gateway::{OnBehalf, Serving, complete, serving};
 
@@ -66,10 +67,7 @@ impl Inference {
             kek,
             signer,
             codex: CodexConfig::pinned(),
-            http: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .expect("http client builds"),
+            http: reach::client(false),
             personal_max: PERSONAL_MAX,
             allow_machine_tokens: false,
             kinds: Vec::new(),
@@ -102,6 +100,7 @@ impl Inference {
 
     pub fn with_http_base_urls(mut self, allow: bool) -> Self {
         self.allow_http_base_urls = allow;
+        self.http = reach::client(allow);
         self
     }
 

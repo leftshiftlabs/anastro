@@ -7,10 +7,26 @@ import { providerId } from "./models";
 import { FakeAnastrod } from "./testing/fake-anastrod";
 import { DATABASE_URL, type Scratch, scratchDatabase } from "./testing/pg";
 
+const CREDENTIAL = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const authorization = { authorization: `Bearer ${CREDENTIAL}` };
+
 test("healthz", async () => {
   const res = await createApp().request("/healthz");
   expect(res.status).toBe(200);
   expect(await res.json()).toEqual({ status: "ok" });
+});
+
+test("thread routes reject unauthenticated callers", async () => {
+  const app = createApp({} as Host, undefined, CREDENTIAL);
+  for (const [method, path] of [
+    ["GET", `/threads/${crypto.randomUUID()}`],
+    ["POST", "/threads"],
+  ]) {
+    const res = await app.request(path, { method });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject({ title: "Unauthorized", status: 401 });
+  }
+  expect((await app.request("/healthz")).status).toBe(200);
 });
 
 test("every route is in the OpenAPI document", () => {
@@ -72,7 +88,7 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
     await c.start();
     hosts.push(host);
     commands.push(c);
-    return createApp(host, c);
+    return createApp(host, c, CREDENTIAL);
   };
 
   const until = async (f: () => Promise<true | undefined>) => {
@@ -87,7 +103,9 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
   const call = async (app: ReturnType<typeof createApp>, method: string, path: string, body?: unknown) => {
     const res = await app.request(path, {
       method,
-      ...(body !== undefined ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {}),
+      ...(body !== undefined
+        ? { body: JSON.stringify(body), headers: { ...authorization, "content-type": "application/json" } }
+        : { headers: authorization }),
     });
     return { status: res.status, body: (await res.json()) as Record<string, unknown> };
   };
@@ -95,7 +113,7 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
   test("creates a thread, streams its events, and serves its log", async () => {
     const app = await sidecar(["hello"]);
     const thread = crypto.randomUUID();
-    const events = await app.request(`/threads/${thread}/events`);
+    const events = await app.request(`/threads/${thread}/events`, { headers: authorization });
     expect(events.status).toBe(404);
 
     const created = await call(app, "POST", "/threads", {
@@ -106,7 +124,7 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
     expect(created.status).toBe(200);
     expect(created.body).toMatchObject({ thread_id: thread, status: "idle", pending_approvals: [], pending_questions: [], branches: [] });
 
-    const stream = await app.request(`/threads/${thread}/events?after=0`);
+    const stream = await app.request(`/threads/${thread}/events?after=0`, { headers: authorization });
     expect(stream.headers.get("content-type")).toContain("text/event-stream");
     const reader = stream.body!.getReader();
     expect((await call(app, "POST", `/threads/${thread}/submit`, { message: "hi", mode: "queue" })).status).toBe(200);
@@ -130,7 +148,7 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
     const res = await app.request("/threads", {
       method: "POST",
       body: JSON.stringify({ thread_id: "nope" }),
-      headers: { "content-type": "application/json" },
+      headers: { ...authorization, "content-type": "application/json" },
     });
     expect(res.status).toBe(400);
     expect(res.headers.get("content-type")).toBe("application/problem+json");
@@ -169,8 +187,8 @@ describe.skipIf(DATABASE_URL === undefined)("the internal API", () => {
     expect((await call(other, "POST", `/threads/${thread}/clear/undo`)).status).toBe(409);
 
     // So does deleting it.
-    expect((await other.request(`/threads/${thread}`, { method: "DELETE" })).status).toBe(204);
+    expect((await other.request(`/threads/${thread}`, { method: "DELETE", headers: authorization })).status).toBe(204);
     expect((await call(holder, "GET", `/threads/${thread}`)).status).toBe(404);
-    expect((await other.request(`/threads/${thread}`, { method: "DELETE" })).status).toBe(204);
+    expect((await other.request(`/threads/${thread}`, { method: "DELETE", headers: authorization })).status).toBe(204);
   });
 });

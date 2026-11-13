@@ -76,7 +76,7 @@ impl Cluster {
             steer_grace: Some(Duration::from_millis(200)),
             terminal_quiet: Some(Duration::from_millis(300)),
             agents: agents.map(|url| anastro_api::cluster::threads::Agents {
-                client: anastro_agents_client::Client::new(url),
+                client: anastro_agents_client::Client::new(url, "0123456789abcdef0123456789abcdef"),
                 default_access: anastro_api_types::threads::ThreadAccess::Full,
             }),
             ..Default::default()

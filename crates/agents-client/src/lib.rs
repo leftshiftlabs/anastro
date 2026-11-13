@@ -18,18 +18,26 @@ pub enum Error {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Client {
     base: String,
+    token: String,
     http: reqwest::Client,
 }
 
 impl Client {
     /// `base` is the sidecar's URL, `http://127.0.0.1:7445` by default.
-    pub fn new(base: impl Into<String>) -> Self {
+    pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
+        let token = token.into();
+        assert!(token.len() >= 32, "agents sidecar token is too short");
         Self {
             base: base.into().trim_end_matches('/').to_owned(),
-            http: reqwest::Client::new(),
+            token,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .expect("agents HTTP client builds"),
         }
     }
 }

@@ -58,6 +58,9 @@ const VM_DIR_CAP: &str = "50%";
 pub struct Layout {
     /// Rendered settings go here (`/run/anastro`).
     pub run_dir: PathBuf,
+    /// Random credential shared by apid and the agents sidecar for this
+    /// machined boot. It stays stable while service plans are recalculated.
+    pub agents_token: String,
     /// Secrets as files: `secret:a/b` is `a/b` (§8).
     pub secrets_dir: PathBuf,
     /// The image's own Postgres binaries, for Patroni.
@@ -617,6 +620,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     let agents = cfg.pidurable.enabled && cfg.pidurable.database == PiDatabase::Builtin;
     if agents {
         apid_env.push(("ANASTRO_AGENTS_URL", format!("http://{AGENTS_LISTEN}")));
+        apid_env.push(("ANASTRO_AGENTS_TOKEN", layout.agents_token.clone()));
         apid_env.push(("ANASTRO_AGENTS_SOCKET", AGENTS_API_SOCKET.into()));
         apid_env.push((
             "ANASTRO_THREADS_DEFAULT_ACCESS",
@@ -633,6 +637,7 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         let mut env = vec![
             ("ANASTRO_AGENTS_HOST", host.to_owned()),
             ("ANASTRO_AGENTS_PORT", port.to_owned()),
+            ("ANASTRO_AGENTS_TOKEN", layout.agents_token.clone()),
             ("ANASTRO_APID_AGENTS_SOCKET", AGENTS_API_SOCKET.to_owned()),
         ];
         if let Some((_, url)) = apid_env.iter().find(|(k, _)| *k == "ANASTRO_DATABASE_URL") {
@@ -1698,6 +1703,7 @@ mod tests {
     fn layout(secrets: &Path) -> Layout {
         Layout {
             run_dir: "/run/anastro".into(),
+            agents_token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             secrets_dir: secrets.into(),
             postgres_bin: "/pg/bin".into(),
             postgres_majors: BTreeMap::from([(17, "/pg/bin".into()), (18, "/pg18/bin".into())]),
@@ -2270,6 +2276,10 @@ mod tests {
             "{apid}"
         );
         assert!(
+            apid.contains("ANASTRO_AGENTS_TOKEN=\"0123456789abcdef"),
+            "{apid}"
+        );
+        assert!(
             apid.contains("ANASTRO_THREADS_DEFAULT_ACCESS=\"full\""),
             "{apid}"
         );
@@ -2281,6 +2291,11 @@ mod tests {
         assert!(agents.content.contains(&format!(
             "ANASTRO_APID_AGENTS_SOCKET=\"{AGENTS_API_SOCKET}\""
         )));
+        assert!(
+            agents
+                .content
+                .contains("ANASTRO_AGENTS_TOKEN=\"0123456789abcdef")
+        );
     }
     /// A layout whose node has `gib` GiB of memory.
     fn sized(gib: u64) -> (Layout, PathBuf) {

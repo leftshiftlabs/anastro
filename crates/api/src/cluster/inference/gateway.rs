@@ -595,6 +595,13 @@ pub(super) async fn send(
             session,
         )
         .map_err(|e| Refused::new(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?;
+        super::reach::request_url(&prepared.url, inf.allow_http_base_urls).map_err(|e| {
+            Refused::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream",
+                format!("refusing the provider URL: {e}"),
+            )
+        })?;
         let mut req = inf.http.post(&prepared.url).body(prepared.body.clone());
         for (k, v) in &prepared.headers {
             req = req.header(k, v);
@@ -1251,6 +1258,8 @@ async fn provider_models(inf: &Inference, db: &Db, account: &Account) -> Result<
     ) else {
         return Ok(Value::Null);
     };
+    super::reach::request_url(&url, inf.allow_http_base_urls)
+        .map_err(|e| format!("refusing the provider URL: {e}"))?;
     let mut req = inf
         .http
         .get(url)

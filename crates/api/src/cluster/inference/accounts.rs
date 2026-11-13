@@ -148,18 +148,9 @@ fn check_key(key: Option<&str>) -> Result<String, ApiError> {
     }
 }
 
-/// Custom base URLs must be https: `apid` sends the org's requests and key
-/// there, from inside the cluster's network.
 fn check_base_url(inf: &Inference, url: &str) -> Result<String, ApiError> {
-    let url = url.trim().trim_end_matches('/');
-    let ok = url.starts_with("https://") || inf.allow_http_base_urls && url.starts_with("http://");
-    if !ok || url.contains(char::is_whitespace) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "base_url must be an https:// URL",
-        ));
-    }
-    Ok(url.to_owned())
+    super::reach::base_url(url, inf.allow_http_base_urls)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 fn default_label(kind: AccountKind) -> &'static str {
