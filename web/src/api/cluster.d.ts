@@ -2664,6 +2664,22 @@ export interface paths {
         patch: operations["update_project_inference"];
         trace?: never;
     };
+    "/v1/projects/{project}/machine-defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_machine_defaults"];
+        put: operations["set_machine_defaults"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/projects/{project}/machines": {
         parameters: {
             query?: never;
@@ -2674,22 +2690,6 @@ export interface paths {
         /** List machines in one project, for clients with project-limited credentials. */
         get: operations["list_project_machines"];
         put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/projects/{project}/machine-defaults": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_machine_defaults"];
-        put: operations["set_machine_defaults"];
         post?: never;
         delete?: never;
         options?: never;
