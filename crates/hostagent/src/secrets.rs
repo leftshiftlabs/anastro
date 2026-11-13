@@ -411,7 +411,7 @@ impl Delivery {
     /// Drop the values and remove the file secrets.
     fn clear(&self, id: Uuid, d: &mut Delivered) {
         for path in d.files.drain(..) {
-            let _ = std::fs::remove_file(self.workspace(id).join(path));
+            let _ = remove_file(&self.workspace(id), &path);
         }
         d.env.clear();
         d.version = None;
@@ -537,32 +537,101 @@ pub fn declared(workspace: &Path) -> Vec<DeclaredSecret> {
 
 /// A file secret, inside the workspace, with its mode from the start.
 fn write_file(workspace: &Path, rel: &str, mode: u32, value: &str) -> anyhow::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    with_secret_parent(workspace, rel, true, |parent, name| {
+        write_file_at(parent, name, mode, value)
+    })
+}
+
+/// Remove a file secret without resolving any part of its recorded path through
+/// a symlink.
+fn remove_file(workspace: &Path, rel: &str) -> anyhow::Result<()> {
+    with_secret_parent(workspace, rel, false, remove_file_at)
+}
+
+/// Open each parent from the descriptor for the one before it. Once opened, a
+/// directory remains the operation's parent even if the machine renames it and
+/// puts a symlink in its old place.
+fn with_secret_parent<T>(
+    workspace: &Path,
+    rel: &str,
+    create: bool,
+    operation: impl FnOnce(&std::os::fd::OwnedFd, &str) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use anyhow::Context;
+    use rustix::fs::{Mode, OFlags};
+
+    let parts: Vec<_> = rel.split('/').collect();
     anyhow::ensure!(
         !rel.starts_with('/')
-            && !rel
-                .split('/')
-                .any(|p| p.is_empty() || p == "." || p == ".."),
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && *part != "." && *part != ".."),
         "{rel:?} isn't inside the workspace"
     );
-    let path = workspace.join(rel);
-    let dir = path.parent().unwrap_or(workspace);
-    std::fs::create_dir_all(dir)?;
-    // The machine owns the workspace: not through a directory symlink it
-    // left there to point outside it. Creating exclusively doesn't follow
-    // one in the file's own place.
-    anyhow::ensure!(
-        dir.canonicalize()?.starts_with(workspace.canonicalize()?),
-        "{rel:?} leads outside the workspace"
-    );
-    let _ = std::fs::remove_file(&path);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&path)?;
-    f.write_all(value.as_bytes())?;
+    let (&name, parents) = parts.split_last().expect("a valid path has a file name");
+
+    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let mut parent = rustix::fs::open(workspace, directory_flags, Mode::empty())
+        .with_context(|| format!("opening workspace {}", workspace.display()))?;
+    for component in parents {
+        match rustix::fs::openat(&parent, *component, directory_flags, Mode::empty()) {
+            Ok(next) => parent = next,
+            Err(e) if create && e == rustix::io::Errno::NOENT => {
+                match rustix::fs::mkdirat(&parent, *component, Mode::from(0o777)) {
+                    Ok(()) => {}
+                    // The machine may have created the entry after openat.
+                    Err(e) if e == rustix::io::Errno::EXIST => {}
+                    Err(e) => return Err(e).context("creating a secret file directory"),
+                }
+                parent = rustix::fs::openat(&parent, *component, directory_flags, Mode::empty())
+                    .context("opening a newly created secret file directory")?;
+            }
+            Err(e) => return Err(e).context("opening a secret file directory"),
+        }
+    }
+    operation(&parent, name)
+}
+
+/// Atomically put a new regular file at `name`. `renameat` replaces the final
+/// directory entry itself, so a symlink there is never followed.
+fn write_file_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &str,
+    mode: u32,
+    value: &str,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    use std::io::Write;
+
+    let temporary = format!(".anastro-secret-{}.tmp", Uuid::new_v4());
+    let result = (|| {
+        let fd = rustix::fs::openat(
+            parent,
+            temporary.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+            Mode::from_bits_truncate(mode as _),
+        )
+        .context("creating a temporary secret file")?;
+        rustix::fs::fchmod(&fd, Mode::from_bits_truncate(mode as _))
+            .context("setting a secret file's mode")?;
+        let mut file = std::fs::File::from(fd);
+        file.write_all(value.as_bytes())
+            .context("writing a temporary secret file")?;
+        file.sync_all().context("syncing a temporary secret file")?;
+        drop(file);
+        rustix::fs::renameat(parent, temporary.as_str(), parent, name)
+            .context("replacing a secret file")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = rustix::fs::unlinkat(parent, temporary.as_str(), AtFlags::empty());
+    }
+    result
+}
+
+fn remove_file_at(parent: &std::os::fd::OwnedFd, name: &str) -> anyhow::Result<()> {
+    rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::empty())?;
     Ok(())
 }
 
@@ -667,17 +736,108 @@ mod tests {
         let meta = std::fs::metadata(dir.path().join("config/.env")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o640);
         assert!(write_file(dir.path(), "../x", 0o600, "").is_err());
+    }
+
+    #[test]
+    fn file_secrets_reject_parent_symlinks() {
+        let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
-        assert!(write_file(dir.path(), "out/.env", 0o600, "x").is_err());
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("out")).unwrap();
+
+        assert!(write_file(workspace.path(), "out/.env", 0o600, "x").is_err());
+        assert!(remove_file(workspace.path(), "out/.env").is_err());
         assert!(!outside.path().join(".env").exists());
-        std::os::unix::fs::symlink("/nonexistent", dir.path().join("link")).unwrap();
-        write_file(dir.path(), "link", 0o600, "x").unwrap();
+    }
+
+    #[test]
+    fn file_secret_write_stays_in_open_parent_after_substitution() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join("config")).unwrap();
+        std::fs::write(workspace.path().join("config/.env"), "old").unwrap();
+        std::fs::write(outside.path().join(".env"), "outside").unwrap();
+
+        with_secret_parent(workspace.path(), "config/.env", false, |parent, name| {
+            std::fs::rename(
+                workspace.path().join("config"),
+                workspace.path().join("original-config"),
+            )?;
+            std::os::unix::fs::symlink(outside.path(), workspace.path().join("config"))?;
+            write_file_at(parent, name, 0o600, "secret")
+        })
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join(".env")).unwrap(),
+            "outside"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("original-config/.env")).unwrap(),
+            "secret"
+        );
+    }
+
+    #[test]
+    fn file_secret_write_replaces_final_symlink_without_following_it() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        std::fs::write(&target, "outside").unwrap();
+        std::os::unix::fs::symlink(&target, workspace.path().join("secret")).unwrap();
+
+        write_file(workspace.path(), "secret", 0o640, "inside").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside");
         assert!(
-            !std::fs::symlink_metadata(dir.path().join("link"))
+            !std::fs::symlink_metadata(workspace.path().join("secret"))
                 .unwrap()
                 .is_symlink()
         );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("secret")).unwrap(),
+            "inside"
+        );
+    }
+
+    #[test]
+    fn file_secret_cleanup_unlinks_a_replacement_not_its_target() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        std::fs::write(&target, "outside").unwrap();
+        write_file(workspace.path(), "secret", 0o600, "secret").unwrap();
+        std::fs::remove_file(workspace.path().join("secret")).unwrap();
+        std::os::unix::fs::symlink(&target, workspace.path().join("secret")).unwrap();
+
+        remove_file(workspace.path(), "secret").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside");
+        assert!(!workspace.path().join("secret").exists());
+    }
+
+    #[test]
+    fn file_secret_cleanup_stays_in_open_parent_after_substitution() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join("config")).unwrap();
+        std::fs::write(workspace.path().join("config/.env"), "secret").unwrap();
+        std::fs::write(outside.path().join(".env"), "outside").unwrap();
+
+        with_secret_parent(workspace.path(), "config/.env", false, |parent, name| {
+            std::fs::rename(
+                workspace.path().join("config"),
+                workspace.path().join("original-config"),
+            )?;
+            std::os::unix::fs::symlink(outside.path(), workspace.path().join("config"))?;
+            remove_file_at(parent, name)
+        })
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join(".env")).unwrap(),
+            "outside"
+        );
+        assert!(!workspace.path().join("original-config/.env").exists());
     }
 
     #[test]
