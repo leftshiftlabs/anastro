@@ -58,7 +58,9 @@ impl Scope {
             | ["", "dwfs", "1", "v1", "locations", "lookup"] => {
                 method == Method::POST && lease(body["lease"].as_str())
             }
-            ["", "dwfs", "1", "v1", "snapshots", _] => method == Method::GET,
+            ["", "dwfs", "1", "v1", "snapshots", snapshot] => {
+                method == Method::GET && self.snapshots.contains(*snapshot)
+            }
             ["", "dwfs", "1", "v1", "snapshots", snapshot, "portable"] => {
                 method == Method::POST
                     && self.snapshots.contains(*snapshot)
@@ -118,6 +120,11 @@ impl Scope {
             }
             if let Some(id) = response["id"].as_str() {
                 self.snapshots.insert(id.into());
+            }
+            // A fork's head may belong to its source workspace. Only the
+            // known head and its ancestors are readable across workspaces.
+            if let Some(parent) = response["parent"].as_str() {
+                self.snapshots.insert(parent.into());
             }
         } else if path.ends_with("/commit")
             && let Some(snapshot) = request["snapshot"].as_str()
@@ -285,6 +292,22 @@ mod tests {
             &ws,
             &Method::DELETE,
             "/dwfs/1/v1/leases/other",
+            &Value::Null
+        ));
+        assert!(!scope.allows(
+            &ws,
+            &Method::GET,
+            "/dwfs/1/v1/snapshots/sibling",
+            &Value::Null
+        ));
+        scope.snapshots.insert("head".into());
+        assert!(scope.allows(&ws, &Method::GET, "/dwfs/1/v1/snapshots/head", &Value::Null));
+        assert!(scope.accept(&ws, "/dwfs/1/v1/snapshots/head", &Value::Null,
+            &json!({"id":"head", "parent":"ancestor", "org":ws.org, "workspace":ws.workspace, "lineage":"lineage"})));
+        assert!(scope.allows(
+            &ws,
+            &Method::GET,
+            "/dwfs/1/v1/snapshots/ancestor",
             &Value::Null
         ));
         assert!(!scope.accept(

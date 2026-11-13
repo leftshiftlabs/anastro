@@ -475,6 +475,12 @@ impl Manager {
                     s.generation = generation;
                     s.last_activity = Some(OffsetDateTime::now_utc());
                 });
+            } else if manager.settings.tart.is_some()
+                && (manager.supervisor.running(&m.vm_unit()).await || m.record().session.is_some())
+            {
+                // A lost SSH tunnel is not a stopped VM. Keep its disk and
+                // runner alive so reconciliation can reconnect and checkpoint.
+                m.set(|s| s.state = ObservedState::Starting);
             } else {
                 // Whatever is left of it goes; it starts again if it should run.
                 manager.release(&m).await;
@@ -886,6 +892,15 @@ impl Manager {
         {
             return;
         }
+        if self.settings.tart.is_some()
+            && self.supervisor.running(&m.vm_unit()).await
+            && !self.supervisor.running(&m.fs_unit()).await
+            && let Err(e) = self.reconnect_tart(m).await
+        {
+            // A connection failure must not kill a VM holding unsealed writes.
+            m.set(|s| s.error = Some(format!("reconnecting Tart: {e:#}")));
+            return;
+        }
         let result = match record.state {
             DesiredState::Running => {
                 let alive = self.alive(m).await;
@@ -896,6 +911,9 @@ impl Manager {
                 if alive && stale {
                     tracing::info!(machine = %m.id, "restarting for a new spec");
                     self.stop(m).await;
+                    if m.state() != ObservedState::Stopped {
+                        return;
+                    }
                     self.start(m, &record).await
                 } else if !alive {
                     if matches!(status.state, ObservedState::Running) {
@@ -908,6 +926,9 @@ impl Manager {
                         Share::Lost => {
                             tracing::warn!(machine = %m.id, "its workspace mount is gone (dwfsd restarted?); restarting it");
                             self.stop(m).await;
+                            if m.state() != ObservedState::Stopped {
+                                return;
+                            }
                             self.start(m, &record).await
                         }
                         // Still wanted here: a lost host's machine placed on
@@ -917,6 +938,9 @@ impl Manager {
                         Share::Fenced => {
                             tracing::warn!(machine = %m.id, "its workspace lease was fenced; restarting it on a new one");
                             self.stop(m).await;
+                            if m.state() != ObservedState::Stopped {
+                                return;
+                            }
                             self.start(m, &record).await
                         }
                         Share::Live { hold } => {
@@ -931,6 +955,9 @@ impl Manager {
                 self.forget_saved(m);
                 if status.state != ObservedState::Stopped || self.alive(m).await {
                     self.stop(m).await;
+                    if m.state() != ObservedState::Stopped {
+                        return;
+                    }
                 } else if record.session.is_some() {
                     self.unmount(m).await;
                 }
@@ -1328,11 +1355,12 @@ impl Manager {
             "a Tart worker only runs macOS environments"
         );
         let _capacity = self.device_lock.lock().await;
-        let running = self
-            .machines()
-            .iter()
-            .filter(|other| other.id != m.id && other.state() == ObservedState::Running)
-            .count();
+        let mut running = 0;
+        for other in self.machines() {
+            if other.id != m.id && self.supervisor.running(&other.vm_unit()).await {
+                running += 1;
+            }
+        }
         anyhow::ensure!(
             running < tart.max_vms,
             "this Mac already runs its configured maximum of {} VMs",
@@ -1365,6 +1393,17 @@ impl Manager {
         m.set(|s| s.state = ObservedState::Running);
         m.touch();
         self.hooks(m, self.workspace_path(m), hooks);
+        Ok(())
+    }
+
+    async fn reconnect_tart(&self, m: &Machine) -> anyhow::Result<()> {
+        self.settings
+            .tart
+            .as_ref()
+            .context("no Tart runtime")?
+            .connect(m.id, &m.dir, &self.supervisor)
+            .await?;
+        self.guest_answers(m, GUEST_READY).await?;
         Ok(())
     }
 
@@ -1643,6 +1682,35 @@ impl Manager {
         self.forget_saved(m);
         m.set(|s| s.state = ObservedState::Stopping);
         if let Some(tart) = &self.settings.tart {
+            if !self.supervisor.running(&m.vm_unit()).await {
+                if m.record().session.is_some() {
+                    // A crashed VM may hold the only copy of a sealed or
+                    // dirty workspace. Boot its existing disk to replay it.
+                    let recovered = async {
+                        self.supervisor
+                            .start(&Unit {
+                                name: m.vm_unit(),
+                                argv: tart.run_argv(m.id),
+                                user: None,
+                                sandboxed: false,
+                                writable: vec![m.dir.clone()],
+                            })
+                            .await?;
+                        self.reconnect_tart(m).await
+                    }
+                    .await;
+                    if let Err(e) = recovered {
+                        m.set(|s| {
+                            s.error = Some(format!("recovering Tart before checkpoint: {e:#}"))
+                        });
+                        return;
+                    }
+                } else {
+                    self.release(m).await;
+                    m.set(|s| s.state = ObservedState::Stopped);
+                    return;
+                }
+            }
             let _ = tart.hold(m.id, false).await;
             if let Some(delivery) = self.secrets() {
                 delivery.clear_machine_files(m).await;
@@ -1650,13 +1718,44 @@ impl Manager {
             let _ = guest::sync(&m.vsock(), Duration::from_secs(30)).await;
             if let Err(e) = tart.quiesce(m.id).await {
                 tracing::warn!(machine = %m.id, error = %e, "quiescing Tart before checkpoint");
+                m.set(|s| s.error = Some(format!("quiescing Tart before checkpoint: {e:#}")));
                 return;
             }
+            // Unlike the Linux host runner, the Mac runner goes down with
+            // the VM. An unmount alone only queues asynchronous uploads.
+            // Finish handover before powering off or deleting its only disk.
+            if let Some(workspace) = m.boot_workspace() {
+                let durable = async {
+                    let d = self.machine_dwfsd(m.id).context("no Mac DWFS runner")?;
+                    if d.get(m.id).await?.is_none() {
+                        d.mount(
+                            m.id,
+                            &MountRequest {
+                                workspace,
+                                path: crate::tart::WORKSPACE.into(),
+                            },
+                        )
+                        .await?;
+                    }
+                    d.handover(m.id, true).await?;
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                if let Err(e) = durable {
+                    m.set(|s| s.error = Some(format!("making Tart workspace durable: {e:#}")));
+                    return;
+                }
+            }
             if !self.unmount(m).await {
+                m.set(|s| {
+                    s.error = Some("Tart workspace checkpoint/unmount failed; keeping VM".into())
+                });
                 return;
             }
             if let Err(e) = tart.stop(m.id).await {
                 tracing::warn!(machine = %m.id, error = %e, "stopping Tart");
+                m.set(|s| s.error = Some(format!("stopping Tart: {e:#}")));
+                return;
             }
             self.release(m).await;
             m.set(|s| s.state = ObservedState::Stopped);
@@ -1723,6 +1822,11 @@ impl Manager {
     /// Stop it and delete everything it had here.
     async fn destroy(&self, m: &Arc<Machine>) {
         self.stop(m).await;
+        if self.settings.tart.is_some()
+            && (m.state() != ObservedState::Stopped || m.record().session.is_some())
+        {
+            return;
+        }
         if let Some(tart) = &self.settings.tart
             && let Err(e) = tart.delete(m.id, &m.dir).await
         {

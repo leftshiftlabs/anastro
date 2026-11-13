@@ -219,6 +219,7 @@ pub mod fake {
         pub mounts: Mutex<HashMap<Uuid, (Mount, String)>>,
         pub calls: Mutex<Vec<String>>,
         pub checkpoints: Mutex<u32>,
+        pub fail_handover: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -319,6 +320,9 @@ pub mod fake {
             .lock()
             .unwrap()
             .push(format!("handover release={}", req.release));
+        if f.fail_handover.load(std::sync::atomic::Ordering::Relaxed) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         let mut mounts = f.mounts.lock().unwrap();
         let Some(mount) = mounts.get_mut(&m) else {
             return StatusCode::NOT_FOUND.into_response();

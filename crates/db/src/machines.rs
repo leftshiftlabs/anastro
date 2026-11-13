@@ -825,7 +825,7 @@ macro_rules! host {
         "select h.id, h.node, h.endpoint_id, h.inventory, h.taints, h.cordoned, h.free, \
     h.state, h.last_heartbeat, h.registered_at, \
     exists (select from auth.nodes n where n.name = h.node) as controlplane, \
-    array(select distinct cap from machines.machines d cross join lateral unnest(d.capabilities) cap where (d.host_id = h.id and d.state in ('starting', 'running', 'stopping', 'destroying')) or (d.move_to = h.id and (d.state = 'pending' or d.move_attempt is not null))) as used_capabilities, \
+    array(select distinct cap from machines.machines d cross join lateral unnest(d.capabilities) cap where (d.host_id = h.id and (d.state in ('starting', 'running', 'stopping', 'destroying') or (d.desired_state = 'running' and d.state <> 'pending'))) or (d.move_to = h.id and (d.state = 'pending' or d.move_attempt is not null))) as used_capabilities, \
     coalesce(u.slots, 0)::bigint as used_slots, coalesce(u.cpus, 0)::bigint as used_cpus, coalesce(u.memory, 0)::bigint as used_memory_bytes, \
     coalesce(u.disk, 0)::bigint as used_disk_bytes, coalesce(u.machines, 0)::bigint as machines \
     from machines.hosts h left join lateral ( \
@@ -2712,11 +2712,25 @@ pub async fn destroy_archived(
     .bind(after.as_secs_f64())
     .fetch_all(&mut *tx)
     .await?;
-    for id in &ids {
-        request_in(&mut tx, *id, Request::Destroy, "schedd:archive_expired").await?;
+    let mut destroyed = Vec::new();
+    for id in ids {
+        // A pin may have committed while SELECT was waiting for this machine
+        // lock. Recheck with a fresh statement snapshot under the same lock
+        // the pins trigger takes, before making destruction irreversible.
+        let pinned: bool = sqlx::query_scalar(
+            "select exists (select from dwfs.pins p join dwfs.snapshots s on s.id = p.snapshot_id \
+             join machines.machines m on m.workspace_id = s.workspace_id where m.id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !pinned {
+            request_in(&mut tx, id, Request::Destroy, "schedd:archive_expired").await?;
+            destroyed.push(id);
+        }
     }
     tx.commit().await?;
-    Ok(ids)
+    Ok(destroyed)
 }
 
 pub(crate) async fn archive_thread_machines(

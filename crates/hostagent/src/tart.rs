@@ -39,6 +39,10 @@ impl Tart {
             Duration::from_secs(120),
             Command::new(&self.binary)
                 .env("TART_HOME", &self.home)
+                // Stopped clones still belong to machines. Tart's automatic
+                // pruning must never collect them when another clone starts.
+                .env("TART_NO_AUTO_PRUNE", "1")
+                .kill_on_drop(true)
                 .args(args)
                 .output(),
         )
@@ -88,9 +92,14 @@ impl Tart {
         let name = name(id);
         let marker = dir.join("tart.created");
         if !marker.exists() {
-            self.call(&["clone", &self.image, &name])
-                .await
-                .context("cloning the configured Tart base image")?;
+            // Cloning may have committed before the host agent crashed while
+            // writing its marker. Adopt that clone instead of overwriting it.
+            let names = self.call(&["list", "--source", "local", "--quiet"]).await?;
+            if !names.lines().any(|n| n == name) {
+                self.call(&["clone", &self.image, &name])
+                    .await
+                    .context("cloning the configured Tart base image")?;
+            }
             std::fs::write(&marker, &name)?;
         }
         self.call(&[
@@ -111,10 +120,12 @@ impl Tart {
         let mut args = vec![
             "/usr/bin/env".into(),
             format!("TART_HOME={}", self.home.display()),
+            "TART_NO_AUTO_PRUNE=1".into(),
             self.binary.clone(),
             "run".into(),
             name(id),
             "--no-graphics".into(),
+            "--no-clipboard".into(),
             "--net-softnet".into(),
         ];
         if !self.deny.is_empty() {
@@ -193,15 +204,16 @@ impl Tart {
 
     pub async fn hold(&self, id: uuid::Uuid, hold: bool) -> anyhow::Result<()> {
         let ip = self.call(&["ip", &name(id)]).await?;
-        let status = Command::new(&self.ssh)
+        let mut command = Command::new(&self.ssh);
+        command
+            .kill_on_drop(true)
             .args(self.ssh_args(&ip))
             .arg(if hold {
                 "pkill -STOP -u anastro || test $? = 1"
             } else {
                 "pkill -CONT -u anastro || test $? = 1"
-            })
-            .status()
-            .await?;
+            });
+        let status = tokio::time::timeout(Duration::from_secs(30), command.status()).await??;
         ensure!(status.success(), "could not pause/resume the Mac sandbox");
         Ok(())
     }
@@ -210,8 +222,13 @@ impl Tart {
     /// for the final checkpoint. The next boot reloads the guest launch daemon.
     pub async fn quiesce(&self, id: uuid::Uuid) -> anyhow::Result<()> {
         let ip = self.call(&["ip", &name(id)]).await?;
-        let status = tokio::time::timeout(Duration::from_secs(30), Command::new(&self.ssh).args(self.ssh_args(&ip))
-            .arg("launchctl bootout system/dev.anastro.guest 2>/dev/null; pkill -TERM -u anastro 2>/dev/null; /bin/sync").status()).await??;
+        let status = tokio::time::timeout(Duration::from_secs(45), Command::new(&self.ssh).kill_on_drop(true).args(self.ssh_args(&ip))
+            .arg("launchctl bootout system/dev.anastro.guest 2>/dev/null || true; \
+                  pkill -TERM -u anastro 2>/dev/null || true; \
+                  for attempt in $(seq 1 15); do pgrep -u anastro >/dev/null || break; sleep 1; done; \
+                  pkill -KILL -u anastro 2>/dev/null || true; \
+                  for attempt in $(seq 1 5); do pgrep -u anastro >/dev/null || break; sleep 1; done; \
+                  if pgrep -u anastro >/dev/null; then exit 1; fi; /bin/sync").status()).await??;
         ensure!(status.success(), "could not quiesce the Mac sandbox");
         Ok(())
     }
@@ -220,7 +237,7 @@ impl Tart {
         self.call(&["stop", &name(id)]).await.map(drop)
     }
     pub async fn delete(&self, id: uuid::Uuid, dir: &Path) -> anyhow::Result<()> {
-        if dir.join("tart.created").exists() {
+        if dir.join("tart.created").exists() || dir.join("machine.json").exists() {
             let names = self.call(&["list", "--source", "local", "--quiet"]).await?;
             if names.lines().any(|n| n == name(id)) {
                 self.call(&["delete", &name(id)]).await?;
@@ -272,7 +289,7 @@ mod lifecycle_tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let log = dir.path().join("calls");
         let binary = dir.path().join("tart");
-        std::fs::write(&binary, format!("#!/bin/sh\necho \"$*\" >> {}\ncase \"$1\" in\n run) exec /bin/sleep 300;;\n ip) echo 192.168.64.2;;\n list) cat {}/name;;\n *) exit 0;;\nesac\n",log.display(),dir.path().display())).unwrap();
+        std::fs::write(&binary, format!("#!/bin/sh\necho \"$*\" >> {}\ntest \"$TART_NO_AUTO_PRUNE\" = 1 || exit 9\ncase \"$1\" in\n run) exec /bin/sleep 300;;\n ip) echo 192.168.64.2;;\n clone) echo \"$3\" > {}/name;;\n list) test ! -f {}/name || cat {}/name;;\n *) exit 0;;\nesac\n",log.display(),dir.path().display(),dir.path().display(),dir.path().display())).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let ssh = dir.path().join("ssh");
         std::fs::write(&ssh, format!("#!/bin/sh\necho \"ssh $*\" >> {}\ncase \" $* \" in *' -T '*) exec /bin/sleep 300;; *) exit 0;; esac\n",log.display())).unwrap();
@@ -312,7 +329,6 @@ mod lifecycle_tests {
             .await
             .unwrap();
         let id = uuid::Uuid::new_v4();
-        std::fs::write(dir.path().join("name"), format!("{}\n", name(id))).unwrap();
         let vm_dir = settings.vm_dir.join("machines").join(id.to_string());
         std::fs::create_dir_all(&vm_dir).unwrap();
         let dwfsd = crate::dwfsd::fake::serve(&vm_dir.join("dwfsd.sock"));
@@ -343,14 +359,62 @@ mod lifecycle_tests {
             "workspace belongs inside the VM"
         );
         // A new host agent adopts both detached processes and the existing mount.
-        let adopted = Manager::open(settings, supervisor).await.unwrap();
+        let adopted = Manager::open(settings.clone(), supervisor.clone())
+            .await
+            .unwrap();
         assert_eq!(adopted.observed()[0].state, ObservedState::Running);
+        // Losing only SSH must not power off the VM or re-clone its disk.
+        supervisor.stop(&unit(id, "vfs")).await.unwrap();
+        let adopted = Manager::open(settings, supervisor).await.unwrap();
+        assert_eq!(adopted.observed()[0].state, ObservedState::Starting);
+        until(&adopted, &run, |s| {
+            s.iter().any(|m| m.state == ObservedState::Starting)
+        })
+        .await;
+        until(&adopted, &run, |s| {
+            s.iter().any(|m| m.state == ObservedState::Running)
+        })
+        .await;
+        // A failed upload must retain the VM, its mounted workspace and record
+        // even when the control plane requests destruction.
+        dwfsd
+            .fail_handover
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        until(&adopted, &[], |s| {
+            s.iter()
+                .any(|m| m.error.as_deref().is_some_and(|e| e.contains("durable")))
+        })
+        .await;
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !calls
+                .lines()
+                .any(|l| l.starts_with("stop ") || l.starts_with("delete "))
+        );
+        assert!(vm_dir.join("machine.json").exists());
+        assert!(
+            vmm.argvs
+                .lock()
+                .unwrap()
+                .contains_key(&format!("anastro-vm-{id}"))
+        );
+        dwfsd
+            .fail_handover
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let stop = [desired(id, 2, DesiredState::Stopped, image.clone())];
         until(&adopted, &stop, |s| {
             s.iter().any(|m| m.state == ObservedState::Stopped)
         })
         .await;
         assert!(dwfsd.calls().iter().any(|c| c.starts_with("unmount")));
+        let calls = dwfsd.calls();
+        assert!(
+            calls
+                .iter()
+                .position(|c| c == "handover release=true")
+                .unwrap()
+                < calls.iter().position(|c| c.starts_with("unmount")).unwrap()
+        );
         // A real base image creates its sockets again at boot.
         let run = [desired(id, 3, DesiredState::Running, image)];
         until(&adopted, &run, |s| {

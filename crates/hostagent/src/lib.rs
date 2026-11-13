@@ -316,7 +316,7 @@ mod runtime {
             bridge: args.bridge.clone(),
             cidr: args.machine_network,
             dns: args.dns.clone(),
-            deny,
+            deny: deny.clone(),
             tap_user: args.vm_user.clone(),
         });
         let capacity = inventory::capacity(
@@ -368,7 +368,7 @@ mod runtime {
                 .clone()
                 .expect("required with tart-image"),
             upstream: args.upstream_socket.clone(),
-            deny: args.deny_egress.clone(),
+            deny,
             max_vms: args.tart_max_vms.min(2),
         });
         let manager = Manager::open(
