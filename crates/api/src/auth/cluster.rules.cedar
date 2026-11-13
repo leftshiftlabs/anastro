@@ -23,6 +23,8 @@ forbid (
     Action::"connect_onepassword",
     Action::"remove_github_app",
     Action::"delete_project",
+    Action::"remove_host",
+    Action::"admit_host",
     Action::"remove_passkey",
     Action::"unlink_oidc_identity",
     Action::"create_invite",

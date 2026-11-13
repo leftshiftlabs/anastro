@@ -1,6 +1,8 @@
 {
   lib,
   callPackage,
+  makeWrapper,
+  openssl,
   gitRev ? null,
   web ? callPackage ./web.nix { },
 }:
@@ -81,9 +83,11 @@ craneLib.buildPackage (
       "out"
       "ctl"
     ];
+    nativeBuildInputs = [ makeWrapper ];
     postInstall = ''
       mkdir -p $ctl/bin
       mv $out/bin/anastroctl $ctl/bin/
+      wrapProgram $ctl/bin/anastroctl --prefix PATH : ${lib.makeBinPath [ openssl ]}
     '';
 
     # crates/api/build.rs embeds the UI, which apid serves at `/` (§15.1).

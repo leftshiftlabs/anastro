@@ -94,6 +94,16 @@ async fn callers_are_identified_from_the_snapshot() {
         StatusCode::NOT_FOUND
     );
 
+    for peer in [viewer, operator] {
+        assert_eq!(
+            call(&app, Method::PUT, "/v1/secrets?recover_etcd=true", peer)
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "recovery cannot bypass cluster:admin"
+        );
+    }
+
     // A new snapshot without the viewer takes effect on the next request.
     tx.send_replace(Arc::new(
         parse_snapshot(&render_snapshot(&BTreeMap::from([(

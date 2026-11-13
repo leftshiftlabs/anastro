@@ -136,10 +136,18 @@ root_image() {
 seed() {
   local node public
   public=$(ctl --operator-key "$state/operator.key" cluster key operator)
+  if [ -f "$share/repo/secrets.age" ]; then
+    cp "$share/repo/secrets.age" "$state/cluster-secrets.age"
+  fi
   rm -rf "${share:?}/repo"
   cp -R "$repo" "$share/repo"
   sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$public/" "$share/repo/anastro.toml"
   rm "$share/repo/anastro.toml.bak"
+  if [ -f "$state/cluster-secrets.age" ]; then
+    cp "$state/cluster-secrets.age" "$share/repo/secrets.age"
+  fi
+  ctl --identity "$root/nix/dev/age.key" -C "$share/repo" cluster bundle init
+  cp "$share/repo/secrets.age" "$state/cluster-secrets.age"
   mkdir -p "$share/seeds"
   for node in "${nodes[@]}"; do
     ctl -C "$share/repo" --operator-key "$state/operator.key" cluster config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null

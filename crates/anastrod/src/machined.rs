@@ -423,6 +423,16 @@ async fn serve(
         .iter()
         .any(|(_, unit)| unit == services::KEYD);
     let unseal = anastro_api::node::unseal::app(state.clone());
+    if let Some(path) = args.host_dial_socket.as_ref().filter(|_| with_apid) {
+        let path = path.with_file_name("operations.sock");
+        let listener = dial_socket(&path)?;
+        let ops = anastro_api::node::operations::app(state.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, ops).await {
+                tracing::error!(error = %e, "serving local operations");
+            }
+        });
+    }
     let app = anastro_api::node_app(state, Identities::Snapshot(net.identities.clone()));
     let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(app))];
     if let Some(socket) = args.apid_socket.clone().filter(|_| with_apid) {

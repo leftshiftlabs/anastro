@@ -17,6 +17,7 @@ mod nodes;
 mod notes_doc;
 pub mod notes_live;
 mod oidc;
+mod operations;
 mod orgs;
 mod passkeys;
 mod save;
@@ -70,6 +71,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(enrollments::router())
         .merge(tokens::router())
         .merge(nodes::router())
+        .merge(operations::router())
         .merge(orgs::router())
         .merge(inference::router())
         .merge(fs::router())

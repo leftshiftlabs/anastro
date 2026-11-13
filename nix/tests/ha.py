@@ -198,6 +198,39 @@ with subtest("bootstrap: etcd quorum, Patroni leader + 2 streaming replicas, api
     write(cp1)
     cp1.succeed("anastroctl -C /etc/anastro-repo cluster validate")
 
+with subtest("etcd peers require cluster-CA identities; plaintext peers stay closed"):
+    for i, m in enumerate(nodes.values(), start=1):
+        tls = "--cacert /run/anastro/etcd-tls/ca.pem --cert /run/anastro/etcd-tls/peer.pem --key /run/anastro/etcd-tls/peer.key"
+        m.succeed(f"curl -sf {tls} https://192.168.1.{i}:2381/version")
+        m.fail(f"curl -sf --max-time 5 --cacert /run/anastro/etcd-tls/ca.pem https://192.168.1.{i}:2381/version")
+        m.fail(f"curl -sf --max-time 5 http://192.168.1.{i}:2380/version")
+        m.fail("test -e /run/anastro-secrets/etcd/ca_key")
+        m.fail("runuser -u anastro -- cat /run/anastro/etcd-tls/peer.key")
+        members = json.loads(m.succeed("curl -sf http://127.0.0.1:2379/v3/cluster/member/list -XPOST -d '{}'"))
+        assert all(u.startswith("https://") for member in members["members"] for u in member["peerURLs"]), members
+
+
+with subtest("etcd leaf renewal and explicit recovery preserve members and quorum"):
+    before = cp1.succeed("cat /run/anastro/etcd-tls/peer.pem")
+    members_before = cp1.succeed("curl -sf http://127.0.0.1:2379/v3/cluster/member/list -XPOST -d '{}' | jq -c '[.members[].ID] | sort'")
+    cp1.succeed("cp -R /etc/anastro-repo /var/lib/operator/peer-tls && chmod -R u+w /var/lib/operator/peer-tls")
+    pki_ctl = "anastroctl --anastroconfig /var/lib/operator/unseal/client.toml --identity /etc/anastro-dev/age.key -C /var/lib/operator/peer-tls"
+    cp1.succeed(f"{pki_ctl} cluster bundle renew-etcd")
+    cp1.succeed(f"{pki_ctl} cluster unseal")
+    wait_cluster(cp1, 2)
+    assert cp1.succeed("cat /run/anastro/etcd-tls/peer.pem") != before
+    # The recovery flag deliberately permits restarting without a live etcd
+    # lock. It reloads identities and never reinitializes persisted membership.
+    cp1.succeed(f"{pki_ctl} cluster bundle renew-etcd")
+    cp1.succeed(f"{pki_ctl} cluster unseal --recover-etcd")
+    wait_cluster(cp1, 2)
+    for m in nodes.values():
+        healthy(m)
+        m.wait_until_succeeds("curl -sf http://127.0.0.1:2379/health | jq -e '.health == \"true\"'", timeout=180)
+    members_after = cp1.succeed("curl -sf http://127.0.0.1:2379/v3/cluster/member/list -XPOST -d '{}' | jq -c '[.members[].ID] | sort'")
+    assert members_before == members_after
+
+
 with subtest("iroh: nothing gets in until enrolled; the bootstrap device becomes admin"):
     operator = make_client(cp1, "operator")
     make_client(cp1, "stranger")

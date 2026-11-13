@@ -96,6 +96,24 @@ A cluster's only host has nowhere to move machines: across a reboot, each runnin
 and saved to `vm_disk`, and resumes where it was. A machine without a workspace can't move and holds
 the drain.
 
+## Remove a worker
+
+Drain it, then remove its enrollment as a cluster admin:
+
+```sh
+anastroctl cluster host drain w1
+anastroctl cluster host remove w1
+```
+
+Removal refuses active machines, moves involving the host, and unexpired filesystem leases.
+Stop the runner and wait for lease release or expiry. If stopped machines have DWFS workspaces,
+`remove w1 --detach-stopped` permits them to resume elsewhere. Machines whose files exist only on
+the host's local disks must be preserved or deliberately destroyed before removal.
+
+The host's filesystem grants and agent enrollment are revoked. Old signed config cannot register
+it again until `anastroctl cluster host admit w1`. A converged node keeps its control-plane,
+Postgres and etcd membership. Fleet offers the same actions, and requires the node name before removal.
+
 ## What a live move keeps
 
 | | Across a live move |

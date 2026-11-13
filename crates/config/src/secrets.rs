@@ -79,6 +79,15 @@ pub fn wanted_secrets(cfg: &Config) -> BTreeSet<String> {
     if cfg.integrations.onepassword.enabled {
         paths.insert(ONEPASSWORD_KEK.to_owned());
     }
+    if postgres_ha(cfg) {
+        // Sealed recovery copies let surviving control-plane nodes unseal a
+        // replacement with its own identity, without possessing the CA key.
+        for node in &cfg.cluster.control_plane {
+            for name in ["certificate", "key"] {
+                paths.insert(format!("etcd/nodes/{node}/{name}"));
+            }
+        }
+    }
     if cfg.secrets.store {
         paths.insert(SECRETS_KEK.to_owned());
         paths.insert(SECRETS_PREVIOUS_KEK.to_owned());
@@ -108,6 +117,9 @@ pub fn required_secrets(cfg: &Config) -> BTreeSet<String> {
     collect(&value, &mut paths);
     if postgres_ha(cfg) {
         paths.extend(POSTGRES_HA.iter().map(|p| p.to_string()));
+        paths.extend(
+            ["etcd/trusted_ca", "etcd/peer_certificate", "etcd/peer_key"].map(str::to_owned),
+        );
     }
     if cfg.inference.enabled {
         paths.extend(INFERENCE.iter().map(|p| p.to_string()));
@@ -168,7 +180,7 @@ mod tests {
         let req = required_secrets(&cfg);
         assert!(req.contains("storage/backups/access_key_id"));
         assert!(req.contains("postgres/restapi"));
-        assert_eq!(req.len(), 7, "{req:?}");
+        assert_eq!(req.len(), 10, "{req:?}");
         let mut cfg = cfg;
         cfg.inference.enabled = true;
         assert!(required_secrets(&cfg).contains("inference/kek"));

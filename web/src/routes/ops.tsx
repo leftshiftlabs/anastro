@@ -1,6 +1,7 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import { Server } from "lucide-react";
-import { ApiError, errorMessage } from "@/api/client";
+import { ApiError, api, call, errorMessage } from "@/api/client";
 import { hostsQuery, nodesQuery } from "@/api/queries";
 import type { Host } from "@/api/types";
 import { Meter, PageBody, PageHeader, Stat } from "@/components/page";
@@ -11,6 +12,19 @@ import { Rows } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ago, bytes } from "@/lib/format";
 import { NO_WORKERS } from "@/lib/placement";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Audit, Backups, Storage, Upgrades, useClusterAccess } from "./operations";
+
+const views = ["Fleet", "Backups", "Upgrades", "Storage", "Audit"] as const;
+export function Fleet() {
+  const [view, setView] = useState<typeof views[number]>("Fleet");
+  return <>
+    <nav aria-label="Operations" className="flex flex-wrap gap-2 px-4 pt-4">{views.map(v => <Button key={v} variant={view === v ? "secondary" : "ghost"} aria-pressed={view === v} onClick={() => setView(v)}>{v}</Button>)}</nav>
+    {view === "Fleet" ? <FleetHosts /> : <><PageHeader title={view} /><PageBody width="wide">{view === "Backups" ? <Backups /> : view === "Upgrades" ? <Upgrades /> : view === "Storage" ? <Storage /> : <Audit />}</PageBody></>}
+  </>;
+}
 
 const hostState = { ready: "success", unreachable: "warning", lost: "error" } as const;
 
@@ -23,7 +37,7 @@ const capacity = (h: Host) =>
       : undefined;
 
 /** Ops → Fleet (§15.3): the hosts machines run on, and the control plane. Needs `cluster:viewer`. */
-export function Fleet() {
+function FleetHosts() {
   const hosts = useQuery(hostsQuery);
   const nodes = useQuery(nodesQuery);
   const list = hosts.data ?? [];
@@ -62,7 +76,7 @@ export function Fleet() {
                   <Table>
                     <TableHeader>
                       <TableRow className="hover:bg-transparent">
-                        {["Node", "State", "Machines", "CPU", "Memory", "Taints", "Last heartbeat"].map((h) => (
+                        {["Node", "State", "Machines", "CPU", "Memory", "Taints", "Last heartbeat", "Actions"].map((h) => (
                           <TableHead key={h} className="h-9 text-xs font-medium text-muted-foreground first:ps-4 last:pe-4">
                             {h}
                           </TableHead>
@@ -164,7 +178,45 @@ function HostRow({ host: h }: { host: Host }) {
               ))}
         </div>
       </TableCell>
-      <TableCell className="pe-4">{ago(h.last_heartbeat)}</TableCell>
+      <TableCell>{ago(h.last_heartbeat)}</TableCell>
+      <TableCell className="pe-4"><HostActions host={h} /></TableCell>
     </TableRow>
   );
+}
+
+function HostActions({ host: h }: { host: Host }) {
+  const access = useClusterAccess();
+  const client = useQueryClient();
+  const [removing, setRemoving] = useState(false);
+  const [confirm, setConfirm] = useState("");
+  const [detach, setDetach] = useState(false);
+  const [progress, setProgress] = useState("");
+  const action = useMutation({
+    mutationFn: async (verb: "cordon" | "uncordon" | "drain" | "remove") => {
+      const params = { path: { host: h.id } };
+      if (verb === "remove") return call(api.DELETE("/v1/hosts/{host}", { params, body: { detach_stopped: detach } }));
+      if (verb === "cordon") return call(api.POST("/v1/hosts/{host}/cordon", { params }));
+      if (verb === "uncordon") return call(api.POST("/v1/hosts/{host}/uncordon", { params }));
+      const drain = await call(api.POST("/v1/hosts/{host}/drain", { params, body: { graceful: false, allow_stop: false } }));
+      setProgress(drain.unmovable.length ? drain.unmovable.map(m => `${m.name}: ${m.reason}`).join("; ") : drain.moving.length ? `${drain.moving.length} machines moving; check drain again for progress` : "Drain complete");
+    },
+    onSuccess: () => client.invalidateQueries({ queryKey: ["hosts"] }),
+  });
+  if (!access.operator) return null;
+  return <div className="min-w-44 space-y-2">
+    <div className="flex flex-wrap gap-1">
+      <Button size="sm" variant="ghost" disabled={action.isPending} onClick={() => action.mutate(h.cordoned ? "uncordon" : "cordon")}>{h.cordoned ? "Uncordon" : "Cordon"}</Button>
+      <Button size="sm" variant="ghost" disabled={action.isPending} onClick={() => action.mutate("drain")}>Drain</Button>
+      {access.admin && <Button size="sm" variant="ghost" disabled={action.isPending || !h.cordoned} onClick={() => setRemoving(true)}>Remove worker</Button>}
+    </div>
+    {progress && <p role="status" className="text-xs">{progress}</p>}
+    {action.isError && <p role="alert" className="text-xs text-destructive">{errorMessage(action.error)}</p>}
+    {removing && <div className="space-y-2 rounded border p-2 text-xs">
+      <p>Revokes this worker's enrollment. Drain first. Live leases, moves and local disks block removal.{h.converged && " Control-plane membership is unchanged."}</p>
+      <label className="flex gap-2"><input type="checkbox" disabled={action.isPending} checked={detach} onChange={e => setDetach(e.target.checked)} />Detach checkpointed stopped machines</label>
+      <Input aria-label={`Confirm removal of ${h.node}`} placeholder={`Type ${h.node}`} disabled={action.isPending} value={confirm} onChange={e => setConfirm(e.target.value)} />
+      <Button size="sm" variant="destructive" disabled={confirm !== h.node || action.isPending} onClick={() => action.mutate("remove")}>Confirm removal</Button>
+      <Button size="sm" variant="ghost" disabled={action.isPending} onClick={() => setRemoving(false)}>Cancel</Button>
+    </div>}
+  </div>;
 }

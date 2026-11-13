@@ -113,11 +113,21 @@ write_operator_key() {
 
 prepare_repo() {
   local source=$1 public
+  # Keep generated peer identities across successive builds and restarts.
+  if [ -f "$state/repo/secrets.age" ]; then
+    cp "$state/repo/secrets.age" "$state/cluster-secrets.age"
+  fi
   rm -rf "$state/repo"
   cp -R "$source" "$state/repo"
   public=$(cd "$root" && cargo run -q -p anastroctl -- --operator-key "$state/operator.key" cluster key operator)
   sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$public/" "$state/repo/anastro.toml"
   rm "$state/repo/anastro.toml.bak"
+  if [ -f "$state/cluster-secrets.age" ]; then
+    cp "$state/cluster-secrets.age" "$state/repo/secrets.age"
+  fi
+  (cd "$root" && cargo run -q -p anastroctl -- --identity "$root/nix/dev/age.key" \
+    -C "$state/repo" cluster bundle init)
+  cp "$state/repo/secrets.age" "$state/cluster-secrets.age"
 }
 
 # Each node's first config, signed with the dev operator key. machined adopts it

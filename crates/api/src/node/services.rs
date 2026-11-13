@@ -125,7 +125,7 @@ pub fn single_pgdata(major: u32) -> PathBuf {
 /// Ports reachable from `network.private.cidr` only (§11.1).
 /// 5433 and 8009 are the other major's Postgres and Patroni during a major
 /// upgrade.
-const PRIVATE_PORTS: &str = "5432, 5433, 8008, 8009, 2379, 2380, 3340";
+const PRIVATE_PORTS: &str = "5432, 5433, 8008, 8009, 2379, 2380, 2381, 3340";
 /// Packets `machined`'s table marks for the image's firewall to accept.
 pub const PRIVATE_MARK: &str = "0x414e";
 
@@ -400,26 +400,59 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
                     format!("http://{ip}:2379,http://127.0.0.1:2379"),
                 ),
                 ("ETCD_ADVERTISE_CLIENT_URLS", format!("http://{ip}:2379")),
-                ("ETCD_LISTEN_PEER_URLS", format!("http://{ip}:2380")),
+                (
+                    "ETCD_LISTEN_PEER_URLS",
+                    if super::etcd::legacy_peers() {
+                        format!("http://{ip}:2380,https://{ip}:2381")
+                    } else {
+                        format!("https://{ip}:2381")
+                    },
+                ),
                 (
                     "ETCD_INITIAL_ADVERTISE_PEER_URLS",
-                    format!("http://{ip}:2380"),
+                    format!("https://{ip}:2381"),
                 ),
                 (
                     "ETCD_INITIAL_CLUSTER",
                     peers
                         .iter()
-                        .map(|(n, a)| format!("{n}=http://{a}:2380"))
+                        .map(|(n, a)| format!("{n}=https://{a}:2381"))
                         .collect::<Vec<_>>()
                         .join(","),
                 ),
                 ("ETCD_INITIAL_CLUSTER_STATE", "new".into()),
                 ("ETCD_INITIAL_CLUSTER_TOKEN", cfg.cluster.id.clone()),
+                ("ETCD_PEER_CLIENT_CERT_AUTH", "true".into()),
+                (
+                    "ETCD_PEER_TRUSTED_CA_FILE",
+                    run("etcd-tls/ca.pem").display().to_string(),
+                ),
+                (
+                    "ETCD_PEER_CERT_FILE",
+                    run("etcd-tls/peer.pem").display().to_string(),
+                ),
+                (
+                    "ETCD_PEER_KEY_FILE",
+                    run("etcd-tls/peer.key").display().to_string(),
+                ),
             ]),
             mode: 0o644,
             group: None,
             unit: Some(ETCD),
         });
+        for (name, path) in [
+            ("ca.pem", "etcd/trusted_ca"),
+            ("peer.pem", "etcd/peer_certificate"),
+            ("peer.key", "etcd/peer_key"),
+        ] {
+            files.push(File {
+                path: run(&format!("etcd-tls/{name}")),
+                content: secret(path)?,
+                mode: 0o640,
+                group: Some("etcd"),
+                unit: Some(ETCD),
+            });
+        }
         let instance = |prefix: Option<&str>, bin_dir: PathBuf, other: bool| Instance {
             scope: scope(cfg, prefix),
             data_dir: patroni_pgdata(prefix),
@@ -1438,6 +1471,34 @@ pub fn write(files: &[File]) -> anyhow::Result<Vec<&File>> {
 /// Write everything, load the firewall table, and start (or, where its files
 /// changed while it ran, restart) each unit.
 pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+    reconcile_peer_tls(plan, layout, false).await
+}
+
+/// The explicit recovery path can restart peers whose expired identities have
+/// already lost quorum. It never resets member data or changes membership.
+pub(super) async fn reconcile_peer_tls(
+    plan: &Plan,
+    layout: &Layout,
+    recover: bool,
+) -> anyhow::Result<()> {
+    let mut etcd_restart = None;
+    if plan.ha
+        && !recover
+        && plan.files.iter().any(|f| {
+            f.path.starts_with(layout.run_dir.join("etcd-tls"))
+                && std::fs::read_to_string(&f.path).ok().as_deref() != Some(f.content.as_str())
+        })
+        && Command::new("systemctl")
+            .args(["is-active", "--quiet", ETCD])
+            .status()
+            .await?
+            .success()
+    {
+        etcd_restart = Some(super::etcd::lock_restart(&plan.peers, &plan.node).await?);
+        super::etcd::quorum_for_peers(&plan.peers, &plan.node, "rotating certificates on")
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
     let written = write(&plan.files)?;
     let changed: BTreeSet<&str> = written.iter().filter_map(|f| f.unit).collect();
     if written.iter().any(|f| f.path.starts_with(&layout.unit_dir)) {
@@ -1468,7 +1529,14 @@ pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
         };
         tracing::info!(unit, verb, "service");
         reset_start_limit(unit).await;
-        run(Command::new("systemctl").args([verb, "--no-block", unit])).await?;
+        if unit == ETCD && verb == "restart" && !recover {
+            run(Command::new("systemctl").args([verb, unit])).await?;
+        } else {
+            run(Command::new("systemctl").args([verb, "--no-block", unit])).await?;
+        }
+    }
+    if let Some(lock) = etcd_restart {
+        lock.release().await?;
     }
     Ok(())
 }
@@ -1505,6 +1573,9 @@ pub fn spawn_converge(state: super::NodeState) {
             let result = async {
                 let plan = plan(&cfg, &layout)?;
                 converge(&cfg, &plan, &layout).await?;
+                if plan.ha {
+                    super::etcd::migrate_peer_tls(&plan, &layout).await?;
+                }
                 mark_healthy(&plan, &layout, &http).await
             }
             .await;
@@ -1616,6 +1687,15 @@ pub(super) async fn failing_ha(patroni: &str, http: &reqwest::Client) -> Vec<Str
 }
 
 async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+    if plan.ha
+        && plan.files.iter().any(|f| {
+            f.path.starts_with(layout.run_dir.join("etcd-tls"))
+                && std::fs::read_to_string(&f.path).ok().as_deref() != Some(f.content.as_str())
+        })
+    {
+        return reconcile(plan, layout).await;
+    }
+
     for path in network_up(cfg, layout, false).await? {
         tracing::warn!(path = %path.display(), "put back a network file changed outside machined");
     }
@@ -1737,6 +1817,12 @@ mod tests {
     }
 
     fn layout(secrets: &Path) -> Layout {
+        if secrets.is_dir() {
+            std::fs::create_dir_all(secrets.join("etcd")).unwrap();
+            for name in ["trusted_ca", "peer_certificate", "peer_key"] {
+                std::fs::write(secrets.join("etcd").join(name), format!("fixture-{name}")).unwrap();
+            }
+        }
         Layout {
             run_dir: "/run/anastro".into(),
             agents_token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
@@ -1879,12 +1965,24 @@ mod tests {
         let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["etcd", "postgres", "apid", "schedd", "relay"]);
         assert!(file(&plan, "etcd.env").content.contains(
-            "ETCD_INITIAL_CLUSTER=\"cp1=http://10.0.0.1:2380,cp2=http://10.0.0.2:2380,cp3=http://10.0.0.3:2380\""
+            "ETCD_INITIAL_CLUSTER=\"cp1=https://10.0.0.1:2381,cp2=https://10.0.0.2:2381,cp3=https://10.0.0.3:2381\""
         ));
         let yml: serde_json::Value =
             serde_json::from_str(&file(&plan, "patroni.yml").content).unwrap();
         assert_eq!(yml["name"], "cp2");
         assert_eq!(yml["etcd3"]["hosts"][2], "10.0.0.3:2379");
+        let env = &file(&plan, "etcd.env").content;
+        assert!(env.contains("ETCD_PEER_CLIENT_CERT_AUTH=\"true\""));
+        assert!(env.contains("ETCD_PEER_TRUSTED_CA_FILE=\"/run/anastro/etcd-tls/ca.pem\""));
+        assert!(env.contains("ETCD_LISTEN_PEER_URLS=\"https://10.0.0.2:2381\""));
+        let key = file(&plan, "etcd-tls/peer.key");
+        assert_eq!(
+            (key.mode, key.group, key.unit),
+            (0o640, Some("etcd"), Some(ETCD))
+        );
+        assert_eq!(key.content, "fixture-peer_key");
+        assert!(plan.files.iter().all(|f| !f.path.ends_with("ca.key")));
+
         assert_eq!(
             yml["postgresql"]["parameters"]["archive_command"],
             "/walg wal-push %p"

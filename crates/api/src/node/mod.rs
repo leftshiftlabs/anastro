@@ -9,6 +9,7 @@ mod config;
 mod etcd;
 pub mod install;
 pub mod maintenance;
+pub mod operations;
 mod otlp;
 mod pg_upgrade;
 mod postgres;

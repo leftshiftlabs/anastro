@@ -14,7 +14,7 @@ use anastro_api_types::{Problem, SecretValues, SecretsStatus};
 use anastro_config::{Config, required_secrets, valid_secret_path};
 use anyhow::{Context, bail};
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -237,6 +237,16 @@ async fn secrets_status(State(state): State<NodeState>) -> Result<Json<SecretsSt
 
 /// Give the node secrets: kept sealed on the node and unsealed on every boot.
 /// A sealed node starts its services once it has every one its config needs.
+#[derive(Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct PutSecretsOptions {
+    /// Explicit recovery after peer certificates expire and quorum is lost:
+    /// restart etcd with the supplied identities without quorum/lease checks.
+    /// Member data and membership are preserved. Renew and send every peer.
+    #[serde(default)]
+    recover_etcd: bool,
+}
+
 /// `remove` names secrets it should forget, none of which its config needs.
 #[utoipa::path(
     put,
@@ -244,6 +254,7 @@ async fn secrets_status(State(state): State<NodeState>) -> Result<Json<SecretsSt
     tag = "secrets",
     operation_id = "put_secrets",
     extensions(("x-roles" = json!(["cluster:admin"]))),
+    params(PutSecretsOptions),
     request_body = SecretValues,
     responses(
         (status = 200, body = SecretsStatus),
@@ -253,6 +264,7 @@ async fn secrets_status(State(state): State<NodeState>) -> Result<Json<SecretsSt
 )]
 async fn put_secrets(
     State(state): State<NodeState>,
+    Query(options): Query<PutSecretsOptions>,
     Json(body): Json<SecretValues>,
 ) -> Result<Json<SecretsStatus>, ApiError> {
     let (secrets, cfg) = parts(&state)?;
@@ -274,6 +286,35 @@ async fn put_secrets(
             format!("the node's config needs {needed}"),
         ));
     }
+    // Keep convergence from rendering a new certificate with the previous key.
+    let _applying = state.config.applying.lock().await;
+    let rotating_etcd = anastro_config::postgres_ha(&cfg)
+        && body.values.iter().any(|(p, v)| {
+            ["etcd/trusted_ca", "etcd/peer_certificate", "etcd/peer_key"].contains(&p.as_str())
+                && secrets.read(p).is_some_and(|old| old != *v)
+        });
+    if options.recover_etcd
+        && (!anastro_config::postgres_ha(&cfg)
+            || !["etcd/trusted_ca", "etcd/peer_certificate", "etcd/peer_key"]
+                .iter()
+                .all(|p| body.values.contains_key(*p)))
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "etcd recovery requires an HA node and all three peer TLS credentials",
+        ));
+    }
+    if options.recover_etcd {
+        tracing::warn!(
+            node = state.node,
+            "explicit peer TLS recovery: restarting etcd without quorum checks; preserving member data and membership"
+        );
+    }
+    if rotating_etcd && !options.recover_etcd && state.layout.is_some() {
+        super::etcd::quorum_without(&cfg, &state.node, "rotating certificates on")
+            .await
+            .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+    }
     let _storing = secrets.storing.lock().await;
     store_all(secrets, &body.values)
         .await
@@ -288,6 +329,20 @@ async fn put_secrets(
         if gone {
             tracing::info!(path, "forgot a secret");
         }
+    }
+    if (rotating_etcd || options.recover_etcd)
+        && let Some(layout) = state.layout.as_ref()
+    {
+        let plan = super::services::plan(&cfg, layout)
+            .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("etcd rotation: {e:#}")))?;
+        super::services::reconcile_peer_tls(&plan, layout, options.recover_etcd)
+            .await
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("etcd rotation: {e:#}"),
+                )
+            })?;
     }
     let status = status(secrets, &cfg);
     if !status.sealed {

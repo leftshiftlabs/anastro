@@ -21,6 +21,8 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_hosts))
         .routes(routes!(get_host))
+        .routes(routes!(remove_host))
+        .routes(routes!(admit_host))
         .routes(routes!(cordon_host))
         .routes(routes!(uncordon_host))
         .routes(routes!(drain_host))
@@ -317,4 +319,47 @@ async fn set_cordon(
         find(db, &h.id.to_string()).await?,
         db::converged_only(db).await?,
     )))
+}
+
+/// Remove a drained worker and revoke its agent enrollment. Does not remove a
+/// control-plane node from etcd, Patroni or the cluster config.
+#[utoipa::path(delete, path = "/v1/hosts/{host}", tag = "hosts", operation_id = "remove_host",
+    extensions(("x-roles" = json!(["cluster:admin"]))),
+    params(("host" = String, Path)), request_body = Option<anastro_api_types::machines::RemoveHost>,
+    responses((status = 204), (status = 409, body = Problem), (status = 404, body = Problem)))]
+async fn remove_host(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    body: Option<Json<anastro_api_types::machines::RemoveHost>>,
+) -> Result<StatusCode, ApiError> {
+    let db = database(&state)?;
+    let h = find(db, &id).await?;
+    db::remove_host(
+        db,
+        h.id,
+        body.map(|b| b.0.detach_stopped).unwrap_or(false),
+        &principal.subject(),
+    )
+    .await?
+    .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Allow a previously removed worker to register from its configured node again.
+#[utoipa::path(post, path = "/v1/hosts/enrollments/{node}", tag = "hosts", operation_id = "admit_host",
+    extensions(("x-roles" = json!(["cluster:admin"]))), params(("node" = String, Path)),
+    responses((status = 204), (status = 404, body = Problem)))]
+async fn admit_host(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(node): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !db::admit_host(database(&state)?, &node, &principal.subject()).await? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no removed worker with that node name",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

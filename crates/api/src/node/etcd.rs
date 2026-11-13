@@ -116,8 +116,10 @@ pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
     if std::path::Path::new(DATA).join("member").exists() {
         return Ok(());
     }
+    std::fs::create_dir_all(DATA)?;
+    mark_tls_only()?;
     let ip = plan.ip.context("no private address")?;
-    let mine = format!("http://{ip}:2380");
+    let mine = format!("https://{ip}:2381");
     let http = http();
     let mut running = None;
     for (name, addr) in plan.peers.iter().filter(|(n, _)| *n != plan.node) {
@@ -135,7 +137,9 @@ pub(super) async fn join(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
     let mut members = list(&http, &url).await?;
     let ours = members
         .iter()
-        .find(|m| urls(m, "peerURLs").contains(&mine))
+        .find(|m| {
+            urls(m, "peerURLs").contains(&mine) || m["name"].as_str() == Some(plan.node.as_str())
+        })
         .cloned();
     match ours {
         // It has run (it published its client URLs), so this is the member
@@ -252,7 +256,10 @@ pub(super) fn named(members: &[Value], peers: &[(String, String)]) -> Vec<EtcdMe
             let name = if own.is_empty() {
                 peers
                     .iter()
-                    .find(|(_, a)| peer_urls.contains(&format!("http://{a}:2380")))
+                    .find(|(_, a)| {
+                        peer_urls.contains(&format!("https://{a}:2381"))
+                            || peer_urls.contains(&format!("http://{a}:2380"))
+                    })
                     .map(|(n, _)| n.clone())
                     .unwrap_or_default()
             } else {
@@ -302,11 +309,18 @@ pub(super) fn peers(cfg: &Config) -> Vec<(String, String)> {
 /// The other etcd members keep quorum without this node's: enough of them
 /// are healthy. Asks this node's etcd for the members, or a peer's.
 pub(super) async fn quorum_without(cfg: &Config, node: &str, doing: &str) -> Result<(), String> {
-    let peers = peers(cfg);
+    quorum_for_peers(&peers(cfg), node, doing).await
+}
+
+pub(super) async fn quorum_for_peers(
+    peers: &[(String, String)],
+    node: &str,
+    doing: &str,
+) -> Result<(), String> {
     let mine = peers
         .iter()
         .find(|(n, _)| n == node)
-        .map(|(_, a)| format!("http://{a}:2380"));
+        .map(|(_, a)| format!("https://{a}:2381"));
     let http = http();
     let urls = std::iter::once(LOCAL.to_owned()).chain(
         peers
@@ -323,7 +337,7 @@ pub(super) async fn quorum_without(cfg: &Config, node: &str, doing: &str) -> Res
     }
     let members = named(
         &members.ok_or("no etcd member answers, so its quorum can't be checked")?,
-        &peers,
+        peers,
     );
     let mut up = 0;
     let others = members
@@ -406,5 +420,291 @@ mod tests {
         assert!(!super::named(&[initial], &peers)[0].started);
         assert_eq!(named[1].name, "cp3");
         assert!(!named[1].started && named[1].client_urls.is_empty());
+    }
+}
+
+fn mark_tls_only() -> anyhow::Result<()> {
+    let dir = std::path::Path::new(DATA);
+    std::fs::write(dir.join("peer-tls-only"), b"1\n")?;
+    std::fs::File::open(dir.join("peer-tls-only"))?.sync_all()?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Existing pre-TLS members need a second listener during a rolling upgrade.
+/// Fresh clusters never open the legacy listener. The marker is persistent so
+/// reboot and image rollback cannot silently reopen plaintext peers.
+pub(super) fn legacy_peers() -> bool {
+    std::path::Path::new(DATA).join("member").exists()
+        && !std::path::Path::new(DATA).join("peer-tls-only").exists()
+}
+
+/// Wait until every peer proves possession of a cluster-CA identity on the TLS
+/// listener before changing membership. Each node updates its own member only.
+/// Once every member advertises TLS, retire the compatibility listener.
+pub(super) async fn migrate_peer_tls(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
+    if !legacy_peers() {
+        return Ok(());
+    }
+    let dir = layout.run_dir.join("etcd-tls");
+    let cas = reqwest::Certificate::from_pem_bundle(&std::fs::read(dir.join("ca.pem"))?)?;
+    let identity = [
+        std::fs::read(dir.join("peer.pem"))?,
+        b"\n".to_vec(),
+        std::fs::read(dir.join("peer.key"))?,
+    ]
+    .concat();
+    let builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .tls_certs_only(cas);
+    let tls = builder
+        .identity(reqwest::Identity::from_pem(&identity)?)
+        .build()?;
+    for (_, addr) in &plan.peers {
+        if !tls
+            .get(format!("https://{addr}:2381/version"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            return Ok(());
+        }
+    }
+    let http = http();
+    let members = list(&http, LOCAL).await?;
+    let mine = members
+        .iter()
+        .find(|m| m["name"].as_str() == Some(plan.node.as_str()));
+    if let Some(m) = mine {
+        let url = format!("https://{}:2381", plan.ip.context("no private address")?);
+        if urls(m, "peerURLs") != [url.clone()] {
+            call(
+                &http,
+                LOCAL,
+                "update",
+                &json!({"ID": m["ID"], "peerURLs": [url]}),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    if members.is_empty()
+        || members.iter().any(|m| {
+            urls(m, "peerURLs")
+                .iter()
+                .any(|u| !u.starts_with("https://"))
+        })
+    {
+        return Ok(());
+    }
+    let restart = lock_restart(&plan.peers, &plan.node).await?;
+    // Retiring a listener restarts this member. Keep a healthy quorum outside it.
+    let cfg_quorum = members.len() / 2 + 1;
+    let mut up = 0;
+    for m in members
+        .iter()
+        .filter(|m| m["name"].as_str() != Some(plan.node.as_str()))
+    {
+        for url in urls(m, "clientURLs") {
+            if healthy(&http, &url).await {
+                up += 1;
+                break;
+            }
+        }
+    }
+    if up < cfg_quorum {
+        return Ok(());
+    }
+    mark_tls_only()?;
+    tracing::info!("all etcd peers use mTLS; retiring the legacy listener on next reconciliation");
+    // Render the new listener settings before restarting; a crash here simply
+    // leaves the compatibility listener until the next config reconciliation.
+    let file = layout.run_dir.join("etcd.env");
+    let text = std::fs::read_to_string(&file)?;
+    let ip = plan.ip.context("no private address")?;
+    std::fs::write(file, text.replace(&format!("http://{ip}:2380,"), ""))?;
+    let status = tokio::process::Command::new("systemctl")
+        .args(["restart", services::ETCD])
+        .status()
+        .await?;
+    anyhow::ensure!(
+        status.success(),
+        "restarting etcd to retire the legacy listener failed"
+    );
+    restart.release().await?;
+    Ok(())
+}
+
+/// Cluster-wide serialization for a peer restart. The lease expires if machined
+/// dies; the lock lives on another member so restarting this one can release it.
+pub(super) struct RestartLock {
+    http: reqwest::Client,
+    url: String,
+    lease: Value,
+}
+impl RestartLock {
+    pub(super) async fn release(mut self) -> anyhow::Result<()> {
+        gateway(
+            &self.http,
+            &self.url,
+            "/v3/lease/revoke",
+            &json!({"ID": self.lease}),
+        )
+        .await?;
+        self.lease = Value::Null;
+        Ok(())
+    }
+}
+impl Drop for RestartLock {
+    fn drop(&mut self) {
+        if self.lease.is_null() {
+            return;
+        }
+        let (http, url, lease) = (self.http.clone(), self.url.clone(), self.lease.clone());
+        tokio::spawn(async move {
+            let _ = gateway(&http, &url, "/v3/lease/revoke", &json!({"ID": lease})).await;
+        });
+    }
+}
+
+pub(super) async fn lock_restart(
+    peers: &[(String, String)],
+    node: &str,
+) -> anyhow::Result<RestartLock> {
+    let http = http();
+    for (_, addr) in peers.iter().filter(|(name, _)| name != node) {
+        let url = format!("http://{addr}:2379");
+        if healthy(&http, &url).await {
+            return acquire_restart_lock(http, url, node).await;
+        }
+    }
+    anyhow::bail!("no healthy etcd peer can serialize this member's restart")
+}
+
+async fn acquire_restart_lock(
+    http: reqwest::Client,
+    url: String,
+    node: &str,
+) -> anyhow::Result<RestartLock> {
+    let lease = gateway(&http, &url, "/v3/lease/grant", &json!({"TTL": "120"})).await?;
+    let lease = lease
+        .get("ID")
+        .filter(|v| !v.is_null())
+        .context("etcd returned no lease ID")?
+        .clone();
+    let guard = RestartLock { http, url, lease };
+    let key = data_encoding::BASE64.encode(b"/anastro/operations/etcd-restart");
+    let response = gateway(&guard.http, &guard.url, "/v3/kv/txn", &json!({
+        "compare": [{"key": key, "target": "VERSION", "result": "EQUAL", "version": "0"}],
+        "success": [{"request_put": {"key": key, "value": data_encoding::BASE64.encode(node.as_bytes()), "lease": guard.lease}}],
+    })).await?;
+    anyhow::ensure!(
+        response["succeeded"] == true,
+        "another node is restarting etcd; retry when it is healthy"
+    );
+    Ok(guard)
+}
+
+async fn gateway(
+    http: &reqwest::Client,
+    url: &str,
+    path: &str,
+    body: &Value,
+) -> anyhow::Result<Value> {
+    let response = http.post(format!("{url}{path}")).json(body).send().await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    anyhow::ensure!(
+        status.is_success() && body.get("error").is_none(),
+        "etcd {path}: {body}"
+    );
+    Ok(body)
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use axum::{Router, extract::State, routing::post};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    #[derive(Clone, Default)]
+    struct Locks {
+        next: Arc<AtomicU64>,
+        holder: Arc<Mutex<Option<String>>>,
+        revoked: Arc<tokio::sync::Notify>,
+    }
+
+    #[tokio::test]
+    async fn cluster_restart_lock_excludes_other_nodes_and_releases_its_lease() {
+        let state = Locks::default();
+        let app = Router::new()
+            .route(
+                "/v3/lease/grant",
+                post(
+                    |State(s): State<Locks>, Json(body): Json<Value>| async move {
+                        assert_eq!(body["TTL"], "120");
+                        Json(
+                            json!({"ID": (s.next.fetch_add(1, Ordering::Relaxed) + 1).to_string()}),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v3/kv/txn",
+                post(
+                    |State(s): State<Locks>, Json(body): Json<Value>| async move {
+                        assert_eq!(body["compare"][0]["target"], "VERSION");
+                        assert_eq!(body["compare"][0]["version"], "0");
+                        let put = &body["success"][0]["request_put"];
+                        assert_eq!(body["compare"][0]["key"], put["key"]);
+                        let mut holder = s.holder.lock().unwrap();
+                        let free = holder.is_none();
+                        if free {
+                            *holder = Some(put["lease"].as_str().unwrap().to_owned());
+                        }
+                        Json(json!({"succeeded": free}))
+                    },
+                ),
+            )
+            .route(
+                "/v3/lease/revoke",
+                post(
+                    |State(s): State<Locks>, Json(body): Json<Value>| async move {
+                        let mut holder = s.holder.lock().unwrap();
+                        if holder.as_deref() == body["ID"].as_str() {
+                            *holder = None;
+                        }
+                        s.revoked.notify_one();
+                        Json(json!({}))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let first = acquire_restart_lock(http(), url.clone(), "cp1")
+            .await
+            .unwrap();
+        assert!(
+            acquire_restart_lock(http(), url.clone(), "cp2")
+                .await
+                .is_err()
+        );
+        // Releasing the unsuccessful contender's lease must leave the holder.
+        state.revoked.notified().await;
+        assert!(state.holder.lock().unwrap().is_some());
+        drop(first);
+        state.revoked.notified().await;
+        assert!(state.holder.lock().unwrap().is_none());
+        let second = acquire_restart_lock(http(), url, "cp2").await.unwrap();
+        drop(second);
+        state.revoked.notified().await;
+        task.abort();
     }
 }

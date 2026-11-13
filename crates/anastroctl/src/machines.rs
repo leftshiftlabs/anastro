@@ -183,6 +183,15 @@ pub enum HostsCmd {
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
+    /// Remove a drained worker and revoke its enrollment. Control-plane membership stays.
+    Remove {
+        host: String,
+        /// Detach stopped DWFS machines so they can resume elsewhere. Never discards local disks.
+        #[arg(long)]
+        detach_stopped: bool,
+    },
+    /// Permit a removed worker to enroll again using its signed configuration.
+    Admit { node: String },
     /// Even out the hosts (§9.6).
     ///
     /// Live-moves machines, `[machines.drain] parallel` at a time per host,
@@ -735,6 +744,33 @@ fn finish(r: &BashResult) -> ExitCode {
 
 pub async fn hosts(session: &Session, cmd: HostsCmd) -> anyhow::Result<()> {
     match cmd {
+        HostsCmd::Remove {
+            host,
+            detach_stopped,
+        } => {
+            let _: serde_json::Value = session
+                .call(
+                    None,
+                    Method::DELETE,
+                    &format!("/v1/hosts/{host}"),
+                    Some(&serde_json::json!({"detach_stopped": detach_stopped})),
+                )
+                .await?;
+            println!(
+                "{host}: removed worker; agent enrollment revoked (control-plane membership unchanged)"
+            );
+        }
+        HostsCmd::Admit { node } => {
+            let _: serde_json::Value = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/hosts/enrollments/{node}"),
+                    None,
+                )
+                .await?;
+            println!("{node}: worker enrollment permitted");
+        }
         HostsCmd::List => {
             let hosts: Vec<Host> = session.call(None, Method::GET, "/v1/hosts", None).await?;
             println!(

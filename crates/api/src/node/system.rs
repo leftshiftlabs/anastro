@@ -36,7 +36,7 @@ pub fn router() -> OpenApiRouter<NodeState> {
     extensions(("x-roles" = json!(["cluster:viewer"]))),
     responses((status = 200, body = NodeVersion))
 )]
-async fn version(State(state): State<NodeState>) -> Json<NodeVersion> {
+pub(super) async fn version(State(state): State<NodeState>) -> Json<NodeVersion> {
     Json(NodeVersion {
         node: state.node,
         version: env!("CARGO_PKG_VERSION").into(),

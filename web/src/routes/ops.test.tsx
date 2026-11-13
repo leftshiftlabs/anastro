@@ -62,3 +62,78 @@ test("without cluster:viewer it says so", async () => {
   renderApp("/fleet");
   expect(await screen.findByText("Fleet needs the cluster:viewer role.")).toBeInTheDocument();
 });
+
+test("worker removal requires an admin, a cordon and the node name, then reports safety refusals", async () => {
+  const user = (await import("@testing-library/user-event")).default.setup();
+  const mock = fakeApi({
+    ...signedIn,
+    "GET /v1/hosts": [host({ cordoned: true })],
+    "GET /v1/cluster/nodes": [],
+    "DELETE /v1/hosts/h1": () => problem(409, "live filesystem leases remain"),
+  });
+  renderApp("/fleet");
+  await user.click(await screen.findByRole("button", { name: "Remove worker" }));
+  const confirm = screen.getByRole("button", { name: "Confirm removal" });
+  expect(confirm).toBeDisabled();
+  await user.type(screen.getByRole("textbox", { name: "Confirm removal of cp1" }), "cp1");
+  await user.click(screen.getByRole("checkbox", { name: "Detach checkpointed stopped machines" }));
+  await user.click(confirm);
+  expect(await screen.findByRole("alert")).toHaveTextContent("live filesystem leases remain");
+  expect(mock.find("DELETE", "/v1/hosts/h1")[0].body).toEqual({ detach_stopped: true });
+});
+
+test("viewers can read backup status and never see worker or backup mutations", async () => {
+  const user = (await import("@testing-library/user-event")).default.setup();
+  fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "user", id: "u1", name: "viewer", cluster_role: "cluster:viewer" },
+    "GET /v1/hosts": [host()], "GET /v1/cluster/nodes": [],
+    "GET /v1/operations/backups": { node: "cp1", enabled: false, primary: true, backups: [], store: null, archiver: null, other_database: false },
+  });
+  renderApp("/fleet");
+  await screen.findByTestId("host-cp1");
+  expect(screen.queryByRole("button", { name: "Drain" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Remove worker" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Backups" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("BackupsDisabled");
+  expect(screen.queryByRole("button", { name: "Back up now" })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Audit" }));
+  expect(await screen.findByText("Cluster audit needs the cluster:admin role.")).toBeInTheDocument();
+});
+
+test("operators test real stores, request GC and see upgrade progress", async () => {
+  const user = (await import("@testing-library/user-event")).default.setup();
+  const mock = fakeApi({
+    ...signedIn,
+    "GET /v1/hosts": [], "GET /v1/cluster/nodes": [],
+    "GET /v1/operations/stores": [{ name: "workspaces", provider: "s3", read_only: false, workspaces: true, backups: false }],
+    "GET /v1/fs/status": { last_gc_at: null, last_gc: null, restore_target: null, reindex_since: null },
+    "POST /v1/fs/gc": { gc_requested_at: new Date().toISOString() },
+    "POST /v1/operations/stores/workspaces/test": { node: "cp1", store: "workspaces", checks: [{ name: "range-get", ok: true }] },
+    "GET /v1/operations/version": { node: "cp1", version: "0.1", image_version: "2", boot_complete: false },
+    "GET /v1/operations/postgres": { active: 17, from: 17, to: 18, phase: "replicating", tables: 10, tables_ready: 8, lag_bytes: 1024, differing: ["core.events"] },
+  });
+  renderApp("/fleet");
+  await user.click(await screen.findByRole("button", { name: "Storage" }));
+  await user.click(await screen.findByRole("button", { name: "Test workspaces" }));
+  expect(await screen.findByRole("status")).toHaveTextContent("range-get: passed");
+  await user.click(screen.getByRole("button", { name: "Run GC" }));
+  expect(mock.find("POST", "/v1/fs/gc")).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "Upgrades" }));
+  expect(await screen.findByText("Postgres 17")).toBeInTheDocument();
+  expect(screen.getByText("8 of 10 tables ready")).toBeInTheDocument();
+  expect(screen.getByText(/automatic rollback remains armed/)).toBeInTheDocument();
+});
+
+test("admins browse and filter the audit API", async () => {
+  const user = (await import("@testing-library/user-event")).default.setup();
+  const mock = fakeApi({
+    ...signedIn, "GET /v1/hosts": [], "GET /v1/cluster/nodes": [],
+    "GET /v1/cluster/audit": [{ id: 42, type: "host.removed", subject: "host:h1", payload: { by: "user:u1" }, created_at: new Date().toISOString() }],
+  });
+  renderApp("/fleet");
+  await user.click(await screen.findByRole("button", { name: "Audit" }));
+  expect(await screen.findByText("host.removed")).toBeInTheDocument();
+  await user.type(screen.getByRole("textbox", { name: "Event type" }), "host.removed");
+  expect(mock.find("GET", "/v1/cluster/audit").at(-1)?.query.get("action")).toBe("host.removed");
+});

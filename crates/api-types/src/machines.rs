@@ -649,3 +649,12 @@ pub struct SavedFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_error: Option<String>,
 }
+
+/// Removal never stops machines. Drain first; optionally detach stopped machines
+/// whose files are durable in DWFS. The control-plane node stays enrolled.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveHost {
+    #[serde(default)]
+    pub detach_stopped: bool,
+}

@@ -191,7 +191,20 @@ pub fn recovery_key(seed: &str) -> anyhow::Result<anastro_iroh_transport::Secret
 
 /// The secrets `node`'s config (from the repo) needs, from the bundle.
 pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<SecretValues> {
-    let required = required_secrets(&repo.node_config(node)?);
+    let cfg = repo.node_config(node)?;
+    let mut resolved = bundle.clone();
+    if anastro_config::postgres_ha(&cfg) {
+        for (target, source) in [
+            ("etcd/peer_certificate", "certificate"),
+            ("etcd/peer_key", "key"),
+        ] {
+            if let Some(value) = bundle.get(&format!("etcd/nodes/{node}/{source}")) {
+                resolved.insert(target.into(), value.clone());
+            }
+        }
+    }
+    let bundle = &resolved;
+    let required = required_secrets(&cfg);
     let missing: Vec<&str> = required
         .iter()
         .filter(|p| !bundle.contains_key(*p))
@@ -241,6 +254,16 @@ pub async fn unseal(
     bundle: &Bundle,
     names: &[String],
 ) -> anyhow::Result<()> {
+    unseal_with_recovery(session, repo, bundle, names, false).await
+}
+
+pub async fn unseal_with_recovery(
+    session: &Session,
+    repo: &Repo,
+    bundle: &Bundle,
+    names: &[String],
+    recover_etcd: bool,
+) -> anyhow::Result<()> {
     let nodes = session.nodes(names)?;
     let sends = nodes
         .iter()
@@ -252,7 +275,11 @@ pub async fn unseal(
             .call_node(
                 Some(&node.name),
                 Method::PUT,
-                "/v1/secrets",
+                if recover_etcd {
+                    "/v1/secrets?recover_etcd=true"
+                } else {
+                    "/v1/secrets"
+                },
                 Some(&serde_json::to_value(&body)?),
             )
             .await?;

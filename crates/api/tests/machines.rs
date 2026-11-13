@@ -3627,3 +3627,230 @@ async fn sub_agents_get_copies_of_the_parents_machines_and_lent_ones_come_back(p
         .await;
     assert_eq!(again["returned"], json!([]));
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn host_removal_requires_admin_and_drain_and_revokes_enrollment(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let key = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &key).await;
+    let path = "/v1/hosts/cp1";
+    let remove = || c.call(Method::DELETE, path, Some(c.alice), None);
+    assert_eq!(remove().await.0, StatusCode::CONFLICT, "must cordon first");
+    c.post("/v1/hosts/cp1/cordon", json!({})).await;
+    for role in ["cluster:viewer", "cluster:operator"] {
+        sqlx::query("update auth.users set cluster_role = $1 where id = $2")
+            .bind(role)
+            .bind(c.alice_id)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            remove().await.0,
+            StatusCode::FORBIDDEN,
+            "{role} cannot remove a worker"
+        );
+    }
+    sqlx::query("update auth.users set cluster_role = 'cluster:admin' where id = $1")
+        .bind(c.alice_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(remove().await.0, StatusCode::NO_CONTENT);
+    assert!(
+        !anastro_db::auth::identities(&c.db)
+            .await
+            .unwrap()
+            .contains_key(&host.endpoint_id().to_string())
+    );
+    assert!(
+        anastro_db::auth::identities(&c.db)
+            .await
+            .unwrap()
+            .contains_key(&key.public().to_string()),
+        "worker removal leaves control-plane membership"
+    );
+    assert!(
+        host.register().await.is_err(),
+        "old signed config cannot re-enroll a removed worker"
+    );
+    assert_eq!(c.events("host.removed").await, 1);
+    assert_eq!(
+        c.post("/v1/hosts/enrollments/cp1", json!({})).await.0,
+        StatusCode::NO_CONTENT
+    );
+    host.register().await.unwrap();
+    assert_eq!(c.events("host.admitted").await, 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn host_removal_never_discards_machine_disks_or_active_moves(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let key = cp_node(&c.db, "cp1").await;
+    let _host = c.host("cp1", &key).await;
+    let m = c.create(json!({"name": "local-disk"})).await;
+    c.pass().await;
+    c.post("/v1/hosts/cp1/cordon", json!({})).await;
+    let remove = || {
+        c.call(
+            Method::DELETE,
+            "/v1/hosts/cp1",
+            Some(c.alice),
+            Some(json!({"detach_stopped": true})),
+        )
+    };
+    assert_eq!(remove().await.0, StatusCode::CONFLICT);
+    sqlx::query(
+        "update machines.machines set state = 'stopped', desired_state = 'stopped' where id = $1",
+    )
+    .bind(m["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remove().await.0,
+        StatusCode::CONFLICT,
+        "even explicit detachment cannot discard a local disk"
+    );
+    assert_eq!(c.events("host.removed").await, 0);
+    let key2 = cp_node(&c.db, "cp2").await;
+    let _target = c.host("cp2", &key2).await;
+    c.post("/v1/hosts/cp2/cordon", json!({})).await;
+    sqlx::query("update machines.machines set move_to = (select id from machines.hosts where node = 'cp2') where id = $1")
+        .bind(m["id"].as_str().unwrap().parse::<Uuid>().unwrap()).execute(&c.pool).await.unwrap();
+    assert_eq!(
+        c.call(Method::DELETE, "/v1/hosts/cp2", Some(c.alice), None)
+            .await
+            .0,
+        StatusCode::CONFLICT,
+        "a move target cannot be removed even with no owned machines"
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn host_removal_waits_for_leases_then_detaches_durable_stopped_machines(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let key = cp_node(&c.db, "cp1").await;
+    let h = c.host("cp1", &key).await;
+    let m = c.create(json!({"name": "durable"})).await;
+    c.pass().await;
+    let mid = m["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let endpoint = h.endpoint_id().to_string();
+    // A lease may still be valid after the machine reports stopped.
+    sqlx::query(
+        "update machines.machines set state = 'stopped', desired_state = 'stopped' where id = $1",
+    )
+    .bind(mid)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    sqlx::query("insert into dwfs.leases (id, org_id, workspace_id, lineage_id, branch_id, mode, epoch, runner, expires_at) \
+        select $1, w.org_id, w.id, w.lineage_id, b.id, 'rw', b.epoch, $2, now() + interval '1 hour' \
+        from machines.machines m join dwfs.workspaces w on w.id = m.workspace_id join dwfs.branches b on b.id = m.branch_id where m.id = $3")
+        .bind(Uuid::now_v7()).bind(&endpoint).bind(mid).execute(&c.pool).await.unwrap();
+    c.post("/v1/hosts/cp1/cordon", json!({})).await;
+    let remove = |detach| {
+        c.call(
+            Method::DELETE,
+            "/v1/hosts/cp1",
+            Some(c.alice),
+            Some(json!({"detach_stopped": detach})),
+        )
+    };
+    assert_eq!(remove(false).await.0, StatusCode::CONFLICT);
+    let (status, problem) = remove(true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("live filesystem leases"),
+        "{problem}"
+    );
+    sqlx::query(
+        "update dwfs.leases set expires_at = now() - interval '1 second' where runner = $1",
+    )
+    .bind(&endpoint)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(remove(true).await.0, StatusCode::NO_CONTENT);
+    let machine = c.machine(&m["id"]).await;
+    assert!(machine["host"].is_null());
+    assert_eq!(machine["state"], "stopped");
+    assert!(
+        sqlx::query(
+            "update dwfs.leases set expires_at = now() + interval '1 hour' where runner = $1"
+        )
+        .bind(&endpoint)
+        .execute(&c.pool)
+        .await
+        .is_err(),
+        "revoked runners cannot renew expired leases"
+    );
+    assert!(sqlx::query("insert into dwfs.grants (workspace_id, runner, mode) select workspace_id, $1, 'rw' from machines.machines where id = $2")
+        .bind(&endpoint).bind(mid).execute(&c.pool).await.is_err(), "no new grant after revocation");
+    sqlx::query("update dwfs.leases set released_at = now() where runner = $1")
+        .bind(&endpoint)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn operational_bridge_enforces_roles_and_preserves_node_errors(pool: PgPool) {
+    use axum::{
+        Json,
+        routing::{get, post},
+    };
+    let mut c = Cluster::new(pool, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("operations.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let local = Router::new()
+        .route("/stores", get(|| async { Json(json!([{"name":"workspaces","provider":"s3","read_only":false,"workspaces":true,"backups":false}])) }))
+        .route("/backups", post(|| async { (StatusCode::CONFLICT, Json(json!({"type":"about:blank","title":"Conflict","status":409,"detail":"this node is not the primary"}))) }));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, local).await.unwrap();
+    });
+    let mut state = c.state.clone();
+    state.node_operations = Some(socket);
+    c.api = app(state, ServeOptions { ui_dir: None });
+    for role in ["cluster:viewer", "cluster:operator", "cluster:admin"] {
+        sqlx::query("update auth.users set cluster_role = $1 where id = $2")
+            .bind(role)
+            .bind(c.alice_id)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        let (status, stores) = c
+            .call(Method::GET, "/v1/operations/stores", Some(c.alice), None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stores[0]["name"], "workspaces");
+        let (status, p) = c.post("/v1/operations/backups", json!({})).await;
+        if role == "cluster:viewer" {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(p["detail"], "this node is not the primary");
+        }
+        assert_eq!(
+            c.call(Method::GET, "/v1/operations/secrets", Some(c.alice), None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    sqlx::query("update auth.users set cluster_role = null where id = $1")
+        .bind(c.alice_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.call(Method::GET, "/v1/operations/stores", Some(c.alice), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    task.abort();
+}

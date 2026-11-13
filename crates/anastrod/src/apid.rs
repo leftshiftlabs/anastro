@@ -342,6 +342,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let state = AppState {
         db: db.clone(),
         cluster_id: args.cluster_id.clone(),
+        node_operations: args
+            .host_dial_socket
+            .as_ref()
+            .map(|p| p.with_file_name("operations.sock")),
         inference: inference(&args)?,
         agents: args
             .agents_url

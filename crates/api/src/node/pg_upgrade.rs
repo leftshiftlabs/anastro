@@ -166,7 +166,9 @@ fn layout(state: &NodeState) -> Result<&Layout, ApiError> {
         (status = 409, description = "machined doesn't manage this node's Postgres", body = Problem),
     )
 )]
-async fn upgrade_status(State(state): State<NodeState>) -> Result<Json<PgUpgradeStatus>, ApiError> {
+pub(super) async fn upgrade_status(
+    State(state): State<NodeState>,
+) -> Result<Json<PgUpgradeStatus>, ApiError> {
     if ha::on(&state) {
         return ha::status(&state).await.map(Json);
     }

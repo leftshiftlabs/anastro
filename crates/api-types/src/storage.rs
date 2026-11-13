@@ -131,3 +131,13 @@ pub struct StoreMigrate {
     pub present: u64,
     pub bytes: u64,
 }
+
+/// Configured store metadata. Contains no credentials or secret references.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OperationalStore {
+    pub name: String,
+    pub provider: String,
+    pub read_only: bool,
+    pub workspaces: bool,
+    pub backups: bool,
+}

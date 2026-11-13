@@ -4,6 +4,7 @@ mod auth;
 mod bootstrap;
 mod config;
 mod drain;
+mod etcd_pki;
 mod fs;
 mod inference;
 mod integrations;
@@ -319,6 +320,11 @@ enum ClusterCmd {
     ///
     /// A sealed node starts its services once it has them all.
     Unseal {
+        /// Recover expired etcd peer identities after quorum is lost. Restart
+        /// peers without quorum checks, preserving data and membership. Renew
+        /// certificates first and send every peer; use only for recovery.
+        #[arg(long)]
+        recover_etcd: bool,
         /// Only these nodes (default: all in the context).
         #[arg(short = 'n', long = "node")]
         nodes: Vec<String>,
@@ -788,6 +794,13 @@ enum BundleCmd {
     ///
     /// Postgres passwords, DWFS keys, inference keys and the recovery key.
     Init,
+    /// Renew etcd peer certificates under the cluster CA. Unseal each node afterwards.
+    RenewEtcd,
+    /// Roll the etcd CA in stages; unseal every node between stages.
+    EtcdCa {
+        #[arg(value_parser = ["prepare", "activate", "finish"])]
+        phase: String,
+    },
     /// Set a secret, from stdin or a prompt.
     Set { path: String },
     /// Secret paths in the bundle. Never values.
@@ -1230,11 +1243,15 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
-        ClusterCmd::Unseal { nodes } => {
+        ClusterCmd::Unseal {
+            nodes,
+            recover_etcd,
+        } => {
             let repo = Repo::load(&ctx.dir)?;
             let bundle = secrets::load(&repo, &secrets::identity(&ctx.identity)?)?;
             let session = ctx.open(true).await?;
-            let result = secrets::unseal(&session, &repo, &bundle, &nodes).await;
+            let result =
+                secrets::unseal_with_recovery(&session, &repo, &bundle, &nodes, recover_etcd).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
@@ -1305,7 +1322,11 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             match cmd {
                 BundleCmd::Rekey { .. } => unreachable!(),
                 BundleCmd::Init => {
-                    let added = secrets::init(&mut bundle)?;
+                    let mut added: Vec<String> = secrets::init(&mut bundle)?
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    added.extend(etcd_pki::provision(&repo, &mut bundle, false)?);
                     if added.is_empty() {
                         println!("nothing to add");
                         return Ok(ExitCode::SUCCESS);
@@ -1313,6 +1334,12 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                     for path in added {
                         println!("generated {path}");
                     }
+                }
+                BundleCmd::RenewEtcd => {
+                    etcd_pki::provision(&repo, &mut bundle, true)?;
+                }
+                BundleCmd::EtcdCa { phase } => {
+                    etcd_pki::rotate_ca(&repo, &mut bundle, &phase)?;
                 }
                 BundleCmd::Set { path } => {
                     secrets::check_path(&path)?;

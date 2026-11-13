@@ -98,6 +98,12 @@ async fn register(
 ) -> Result<Json<RegisterResponse>, ApiError> {
     let caller = peer(caller)?;
     let db = crate::cluster::db(&state)?;
+    if machines::enrollment_revoked(db, &req.node, &caller.to_string()).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "host enrollment revoked; a cluster admin must admit the worker again",
+        ));
+    }
     let node_key = match machines::node_endpoint(db, &req.node).await? {
         Some(id) => Some(id),
         None => configured_endpoint(&state, &req.node),

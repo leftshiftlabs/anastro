@@ -926,6 +926,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/hosts/enrollments/{node}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Allow a previously removed worker to register from its configured node again. */
+        post: operations["admit_host"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/hosts/rebalance": {
         parameters: {
             query?: never;
@@ -977,7 +994,11 @@ export interface paths {
         get: operations["get_host"];
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Remove a drained worker and revoke its agent enrollment. Does not remove a
+         *     control-plane node from etcd, Patroni or the cluster config.
+         */
+        delete: operations["remove_host"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1968,6 +1989,86 @@ export interface paths {
          *     connection, then redirects to the UI (with `mcp_error` if it failed).
          */
         get: operations["mcp_oauth_callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operations/backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["operations_backups"];
+        put?: never;
+        post: operations["operations_backup_now"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operations/postgres": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["operations_postgres"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operations/stores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["operations_stores"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operations/stores/{store}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["operations_test_store"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operations/version": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["operations_version"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3867,6 +3968,39 @@ export interface components {
             state: string;
             url: string;
         };
+        BackupStatus: {
+            archiver?: components["schemas"]["WalArchiver"] | null;
+            /** @description Oldest first. */
+            backups: components["schemas"]["BaseBackup"][];
+            /** @description `backup.enabled` in the node's config. */
+            enabled: boolean;
+            node: string;
+            /**
+             * @description Whether the store holds base backups of another database than this
+             *     node's (a new cluster's, before it restores), which takes none (§7.2).
+             *     Unknown when Postgres doesn't answer.
+             */
+            other_database?: boolean | null;
+            /**
+             * @description Whether this node runs the Postgres primary, the only one that archives
+             *     and takes base backups.
+             */
+            primary: boolean;
+            /** @description `backup.store`. */
+            store?: string | null;
+        };
+        BaseBackup: {
+            /**
+             * Format: int64
+             * @description Bytes stored, after compression and encryption.
+             */
+            compressed_size?: number | null;
+            /** Format: date-time */
+            finished?: string | null;
+            name: string;
+            /** Format: int64 */
+            uncompressed_size?: number | null;
+        };
         /**
          * @description `text/event-stream` events of a bash call: `output` events, then one
          *     `result`.
@@ -5151,6 +5285,20 @@ export interface components {
             /** Format: date-time */
             registered_at: string;
         };
+        NodeVersion: {
+            /**
+             * @description The boot reached `boot-complete.target`: a new version's boot is
+             *     blessed only then (§9.3).
+             */
+            boot_complete?: boolean;
+            /** @description Changes on every boot. */
+            boot_id?: string | null;
+            git_sha?: string | null;
+            /** @description The OS image version this boot runs (`IMAGE_VERSION`). */
+            image_version?: string | null;
+            node: string;
+            version: string;
+        };
         /** @description `PATCH /v1/projects/{project}/notes`. */
         NotesSettings: {
             agent_access: boolean;
@@ -5236,6 +5384,14 @@ export interface components {
             repo?: string | null;
             title: string;
         };
+        /** @description Configured store metadata. Contains no credentials or secret references. */
+        OperationalStore: {
+            backups: boolean;
+            name: string;
+            provider: string;
+            read_only: boolean;
+            workspaces: boolean;
+        };
         /**
          * @description A recovery link for a cluster admin, asked for with the operator
          *     bundle's recovery key (`anastroctl cluster recover`, §18.3).
@@ -5300,6 +5456,46 @@ export interface components {
              *     (binary fields base64url).
              */
             options: Record<string, never>;
+        };
+        /**
+         * @description Where a Postgres major upgrade is (§6.5).
+         * @enum {string}
+         */
+        PgUpgradePhase: "replicating" | "cut_over";
+        PgUpgradeStatus: {
+            /**
+             * Format: int32
+             * @description The major writes go to.
+             */
+            active: number;
+            /**
+             * @description The upgrade under way (`pg<major>-<started>`): green's WAL-G prefix,
+             *     and in a Patroni cluster its scope and data directory.
+             */
+            attempt?: string | null;
+            /** Format: date-time */
+            cut_over_at?: string | null;
+            /** @description Tables whose row counts differ between the two. */
+            differing: string[];
+            /** Format: int32 */
+            from?: number | null;
+            /**
+             * Format: int64
+             * @description How far the following instance is behind, in WAL bytes.
+             */
+            lag_bytes?: number | null;
+            phase?: components["schemas"]["PgUpgradePhase"] | null;
+            /** Format: date-time */
+            started_at?: string | null;
+            /**
+             * Format: int64
+             * @description Tables the following instance subscribes to, and those it has copied.
+             */
+            tables: number;
+            /** Format: int64 */
+            tables_ready: number;
+            /** Format: int32 */
+            to?: number | null;
         };
         /** @description `POST /v1/orgs/{org}/mcp-servers/probe`. */
         ProbeMcpServer: {
@@ -5622,6 +5818,13 @@ export interface components {
              */
             rewrapped: number;
         };
+        /**
+         * @description Removal never stops machines. Drain first; optionally detach stopped machines
+         *     whose files are durable in DWFS. The control-plane node stays enrolled.
+         */
+        RemoveHost: {
+            detach_stopped?: boolean;
+        };
         RenameOrg: {
             name: string;
         };
@@ -5939,6 +6142,18 @@ export interface components {
         };
         /** @enum {string} */
         SteerMode: "next_round" | "interrupt" | "queue";
+        /** @description One check of `POST /v1/storage/{store}/test`. */
+        StoreCheck: {
+            detail?: string | null;
+            name: string;
+            ok: boolean;
+        };
+        /** @description What a node found testing a store (§12.4). */
+        StoreTest: {
+            checks: components["schemas"]["StoreCheck"][];
+            node: string;
+            store: string;
+        };
         /** @description A secret in the cluster store, never its value. */
         StoredSecret: {
             /** @description The services that read it (§8.6), as whoever set it named them. */
@@ -6372,6 +6587,16 @@ export interface components {
         ViewedState: "viewed" | "unviewed" | "dismissed";
         /** @enum {string} */
         WaitingOn: "approval" | "question";
+        WalArchiver: {
+            /** Format: int64 */
+            failed_count: number;
+            /** Format: date-time */
+            last_archived_time?: string | null;
+            last_archived_wal?: string | null;
+            /** Format: date-time */
+            last_failed_time?: string | null;
+            last_failed_wal?: string | null;
+        };
         WebLogin: {
             /** @description What a signed-in device approves, e.g. `KQ7-4MZ`. */
             code: string;
@@ -8220,6 +8445,33 @@ export interface operations {
             };
         };
     };
+    admit_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     rebalance_hosts: {
         parameters: {
             query?: never;
@@ -8295,6 +8547,45 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                host: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RemoveHost"] | null;
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10829,6 +11120,138 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    operations_backups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupStatus"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    operations_backup_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BaseBackup"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    operations_postgres: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PgUpgradeStatus"];
+                };
+            };
+        };
+    };
+    operations_stores: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperationalStore"][];
+                };
+            };
+        };
+    };
+    operations_test_store: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                store: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoreTest"];
+                };
+            };
+        };
+    };
+    operations_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeVersion"];
+                };
             };
         };
     };

@@ -863,18 +863,26 @@ pub async fn register_host(
 ) -> Result<Uuid, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    // Lock before checking revocation so removal cannot race registration.
+    sqlx::query("lock table machines.hosts in share row exclusive mode")
+        .execute(&mut *tx)
+        .await?;
+    let revoked: bool = sqlx::query_scalar(
+        "select exists (select from machines.removed_hosts where node = $1 or endpoint_id = $2)",
+    )
+    .bind(node)
+    .bind(endpoint_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if revoked {
+        return Err(sqlx::Error::Protocol("host enrollment revoked".into()));
+    }
     let previous: Option<(Uuid, String, String)> = sqlx::query_as(
         "select id, endpoint_id, state from machines.hosts where node = $1 for update",
     )
     .bind(node)
     .fetch_optional(&mut *tx)
     .await?;
-    // Another node's old key can't stay registered under it.
-    sqlx::query("delete from machines.hosts where endpoint_id = $1 and node <> $2")
-        .bind(endpoint_id)
-        .bind(node)
-        .execute(&mut *tx)
-        .await?;
     let inventory = serde_json::to_value(inventory).expect("inventory serializes");
     let id = match &previous {
         Some((id, _, _)) => {
@@ -2488,4 +2496,110 @@ pub async fn end_rebalance_move(
         == 1;
     tx.commit().await?;
     Ok(ended)
+}
+
+/// A removed worker cannot enroll again until a cluster admin admits it.
+pub async fn enrollment_revoked(db: &Db, node: &str, endpoint: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select exists (select from machines.removed_hosts where node = $1 or endpoint_id = $2)",
+    )
+    .bind(node)
+    .bind(endpoint)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// Remove an empty, cordoned worker. Locks exclude placements, heartbeats,
+/// registrations and new/renewed leases until revocation commits. Never fence
+/// a live runner or discard the only copy of a machine's disk.
+pub async fn remove_host(
+    db: &Db,
+    id: Uuid,
+    detach_stopped: bool,
+    actor: &str,
+) -> Result<Result<(), String>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query(
+        "lock table machines.hosts, machines.machines, dwfs.grants in share row exclusive mode",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let h: Option<(String, String, bool)> = sqlx::query_as(
+        "select node, endpoint_id, cordoned from machines.hosts where id = $1 for update",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((node, endpoint, cordoned)) = h else {
+        return Ok(Err("host no longer exists".into()));
+    };
+    if !cordoned {
+        return Ok(Err("cordon and drain the host before removing it".into()));
+    }
+    let unsafe_machines: i64 = sqlx::query_scalar(
+        "select count(*) from machines.machines where (host_id = $1 or move_from = $1 or move_to = $1) \
+         and state <> 'destroyed' and not ($2 and host_id = $1 and state = 'stopped' \
+         and desired_state = 'stopped' and workspace_id is not null and branch_id is not null and move_from is null and move_to is null)")
+        .bind(id).bind(detach_stopped).fetch_one(&mut *tx).await?;
+    if unsafe_machines != 0 {
+        return Ok(Err(format!(
+            "{unsafe_machines} machines still own this host or have moves involving it; finish draining first. Checkpointed stopped machines require detach_stopped; local disks cannot be detached"
+        )));
+    }
+    // Drain outstanding grant readers before locking leases. An AcquireLease
+    // holds its grant FOR SHARE while inserting a lease, so reversing these
+    // locks could deadlock with that acquisition.
+    sqlx::query("delete from dwfs.grants where runner = $1")
+        .bind(&endpoint)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("lock table dwfs.leases in share row exclusive mode")
+        .execute(&mut *tx)
+        .await?;
+    let leases: i64 = sqlx::query_scalar("select count(*) from dwfs.leases where runner = $1 and released_at is null and expires_at > now()")
+        .bind(&endpoint).fetch_one(&mut *tx).await?;
+    if leases != 0 {
+        return Ok(Err(format!(
+            "{leases} live filesystem leases remain; stop the runner and wait for release or expiry"
+        )));
+    }
+    sqlx::query(
+        "insert into machines.removed_hosts (node, endpoint_id, removed_by) values ($1, $2, $3)",
+    )
+    .bind(&node)
+    .bind(&endpoint)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("delete from machines.hosts where id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    emit_event(&mut *tx, "host.removed", &format!("host:{id}"), json!({"node": node, "endpoint_id": endpoint, "detach_stopped": detach_stopped, "by": actor})).await?;
+    tx.commit().await?;
+    Ok(Ok(()))
+}
+
+pub async fn admit_host(db: &Db, node: &str, actor: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let removed = sqlx::query("delete from machines.removed_hosts where node = $1")
+        .bind(node)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        != 0;
+    if removed {
+        emit_event(
+            &mut *tx,
+            "host.admitted",
+            &format!("node:{node}"),
+            json!({"by": actor}),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(removed)
 }

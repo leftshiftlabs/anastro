@@ -57,13 +57,14 @@ let
     lib.range 0 31
   );
   anastroctl = lib.getExe' (pkgs.callPackage ./package.nix { }).ctl "anastroctl";
-  testConfigDir = pkgs.runCommand "anastro-test-config-${name}" { } ''
+  testConfigDir = pkgs.runCommand "anastro-test-config-${name}" { nativeBuildInputs = [ pkgs.openssl ]; } ''
     cp -R ${configDir} $out
     chmod -R u+w $out
     printf '${operatorKeyBytes}' > operator.key
     public=$(${anastroctl} --operator-key operator.key cluster key operator)
     substituteInPlace $out/anastro.toml \
       --replace-fail GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR "$public"
+    ${anastroctl} -C $out --identity ${./dev/age.key} cluster bundle init
   '';
   seedDisk =
     node:

@@ -27,6 +27,8 @@ pub struct AppState {
     /// The immutable `[cluster].id`, exposed with authenticated user identity
     /// so clients can scope account-owned local state.
     pub cluster_id: Option<String>,
+    /// Narrow root-owned local machined bridge for operational views and checks.
+    pub node_operations: Option<PathBuf>,
     /// The project notes this apid's editors have open, live (§15.3).
     pub notes: Arc<cluster::notes_live::NotesHub>,
     /// The inference gateway's keys and caches (§17); None when inference

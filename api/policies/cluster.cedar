@@ -16,6 +16,9 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 permit (principal, action == Action::"add_project_repo", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
+@id("admit_host:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"admit_host", resource);
+
 @id("answer_question:project:editor")
 permit (principal, action == Action::"answer_question", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -679,6 +682,24 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"open_thread_pull_request", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("operations_backup_now:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"operations_backup_now", resource);
+
+@id("operations_backups:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"operations_backups", resource);
+
+@id("operations_postgres:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"operations_postgres", resource);
+
+@id("operations_stores:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"operations_stores", resource);
+
+@id("operations_test_store:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"operations_test_store", resource);
+
+@id("operations_version:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"operations_version", resource);
+
 @id("operator_recovery:public")
 permit (principal, action == Action::"operator_recovery", resource);
 
@@ -729,6 +750,9 @@ permit (principal in Role::"cluster:admin", action == Action::"remove_cluster_se
 
 @id("remove_github_app:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"remove_github_app", resource);
+
+@id("remove_host:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"remove_host", resource);
 
 @id("remove_inference_account:authenticated")
 permit (principal, action == Action::"remove_inference_account", resource)
@@ -1075,6 +1099,8 @@ forbid (
     Action::"connect_onepassword",
     Action::"remove_github_app",
     Action::"delete_project",
+    Action::"remove_host",
+    Action::"admit_host",
     Action::"remove_passkey",
     Action::"unlink_oidc_identity",
     Action::"create_invite",

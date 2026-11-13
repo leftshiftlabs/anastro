@@ -54,7 +54,7 @@ fn root(state: &NodeState, name: &str) -> Result<Root, ApiError> {
         (status = 409, description = "The node lacks the store's credentials", body = Problem),
     )
 )]
-async fn test_store(
+pub(super) async fn test_store(
     State(state): State<NodeState>,
     Path(store): Path<String>,
 ) -> Result<Json<StoreTest>, ApiError> {

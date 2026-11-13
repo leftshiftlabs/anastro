@@ -263,7 +263,9 @@ pub fn router() -> OpenApiRouter<NodeState> {
         (status = 503, description = "WAL-G or Postgres isn't answering", body = Problem),
     )
 )]
-async fn backup_status(State(state): State<NodeState>) -> Result<Json<BackupStatus>, ApiError> {
+pub(super) async fn backup_status(
+    State(state): State<NodeState>,
+) -> Result<Json<BackupStatus>, ApiError> {
     let b = backups(&state)?;
     let cfg = state.config.config().ok_or_else(super::config::no_config)?;
     let stored = if cfg.backup.enabled {
@@ -299,7 +301,9 @@ async fn backup_status(State(state): State<NodeState>) -> Result<Json<BackupStat
         (status = 409, description = "Backups are off, this node isn't the primary, a backup is running, or the store holds another database's backups", body = Problem),
     )
 )]
-async fn backup_now(State(state): State<NodeState>) -> Result<Json<BaseBackup>, ApiError> {
+pub(super) async fn backup_now(
+    State(state): State<NodeState>,
+) -> Result<Json<BaseBackup>, ApiError> {
     Ok(Json(base_backup(&state).await?))
 }
 

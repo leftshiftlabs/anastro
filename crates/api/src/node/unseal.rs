@@ -56,7 +56,14 @@ async fn share(
     let values: BTreeMap<String, String> = required_secrets(&cfg)
         .into_iter()
         .chain(wanted_secrets(&cfg))
-        .filter_map(|p| Some((p.clone(), secrets.read(&p)?)))
+        .filter_map(|p| {
+            let source = match p.as_str() {
+                "etcd/peer_certificate" => format!("etcd/nodes/{name}/certificate"),
+                "etcd/peer_key" => format!("etcd/nodes/{name}/key"),
+                _ => p.clone(),
+            };
+            Some((p, secrets.read(&source)?))
+        })
         .collect();
     tracing::warn!(
         node = name,

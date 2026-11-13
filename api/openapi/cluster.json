@@ -2329,6 +2329,40 @@
         ]
       }
     },
+    "/v1/hosts/enrollments/{node}": {
+      "post": {
+        "tags": [
+          "hosts"
+        ],
+        "summary": "Allow a previously removed worker to register from its configured node again.",
+        "operationId": "admit_host",
+        "parameters": [
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
     "/v1/hosts/rebalance": {
       "post": {
         "tags": [
@@ -2452,6 +2486,63 @@
         },
         "x-roles": [
           "cluster:viewer"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "hosts"
+        ],
+        "summary": "Remove a drained worker and revoke its agent enrollment. Does not remove a\ncontrol-plane node from etcd, Patroni or the cluster config.",
+        "operationId": "remove_host",
+        "parameters": [
+          {
+            "name": "host",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RemoveHost"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
         ]
       }
     },
@@ -6129,6 +6220,167 @@
         },
         "x-roles": [
           "public"
+        ]
+      }
+    },
+    "/v1/operations/backups": {
+      "get": {
+        "tags": [
+          "cluster"
+        ],
+        "operationId": "operations_backups",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "cluster"
+        ],
+        "operationId": "operations_backup_now",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BaseBackup"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
+    "/v1/operations/postgres": {
+      "get": {
+        "tags": [
+          "cluster"
+        ],
+        "operationId": "operations_postgres",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PgUpgradeStatus"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/operations/stores": {
+      "get": {
+        "tags": [
+          "cluster"
+        ],
+        "operationId": "operations_stores",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OperationalStore"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/operations/stores/{store}/test": {
+      "post": {
+        "tags": [
+          "cluster"
+        ],
+        "operationId": "operations_test_store",
+        "parameters": [
+          {
+            "name": "store",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoreTest"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
+        ]
+      }
+    },
+    "/v1/operations/version": {
+      "get": {
+        "tags": [
+          "cluster"
+        ],
+        "operationId": "operations_version",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeVersion"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
         ]
       }
     },
@@ -13689,6 +13941,95 @@
           }
         }
       },
+      "BackupStatus": {
+        "type": "object",
+        "required": [
+          "node",
+          "enabled",
+          "primary",
+          "backups"
+        ],
+        "properties": {
+          "archiver": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WalArchiver",
+                "description": "This node's WAL archiving, from `pg_stat_archiver`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "backups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BaseBackup"
+            },
+            "description": "Oldest first."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "`backup.enabled` in the node's config."
+          },
+          "node": {
+            "type": "string"
+          },
+          "other_database": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the store holds base backups of another database than this\nnode's (a new cluster's, before it restores), which takes none (§7.2).\nUnknown when Postgres doesn't answer."
+          },
+          "primary": {
+            "type": "boolean",
+            "description": "Whether this node runs the Postgres primary, the only one that archives\nand takes base backups."
+          },
+          "store": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`backup.store`."
+          }
+        }
+      },
+      "BaseBackup": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "compressed_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes stored, after compression and encryption.",
+            "minimum": 0
+          },
+          "finished": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "uncompressed_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "BashEvent": {
         "oneOf": [
           {
@@ -17166,6 +17507,45 @@
           }
         }
       },
+      "NodeVersion": {
+        "type": "object",
+        "required": [
+          "node",
+          "version"
+        ],
+        "properties": {
+          "boot_complete": {
+            "type": "boolean",
+            "description": "The boot reached `boot-complete.target`: a new version's boot is\nblessed only then (§9.3)."
+          },
+          "boot_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Changes on every boot."
+          },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS image version this boot runs (`IMAGE_VERSION`)."
+          },
+          "node": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
       "NotesSettings": {
         "type": "object",
         "description": "`PATCH /v1/projects/{project}/notes`.",
@@ -17447,6 +17827,34 @@
           }
         }
       },
+      "OperationalStore": {
+        "type": "object",
+        "description": "Configured store metadata. Contains no credentials or secret references.",
+        "required": [
+          "name",
+          "provider",
+          "read_only",
+          "workspaces",
+          "backups"
+        ],
+        "properties": {
+          "backups": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "workspaces": {
+            "type": "boolean"
+          }
+        }
+      },
       "OperatorRecovery": {
         "type": "object",
         "description": "A recovery link for a cluster admin, asked for with the operator\nbundle's recovery key (`anastroctl cluster recover`, §18.3).",
@@ -17589,6 +17997,104 @@
           "options": {
             "type": "object",
             "description": "`CredentialCreationOptions` or `CredentialRequestOptions`, as JSON\n(binary fields base64url)."
+          }
+        }
+      },
+      "PgUpgradePhase": {
+        "type": "string",
+        "description": "Where a Postgres major upgrade is (§6.5).",
+        "enum": [
+          "replicating",
+          "cut_over"
+        ]
+      },
+      "PgUpgradeStatus": {
+        "type": "object",
+        "required": [
+          "active",
+          "tables",
+          "tables_ready",
+          "differing"
+        ],
+        "properties": {
+          "active": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The major writes go to.",
+            "minimum": 0
+          },
+          "attempt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The upgrade under way (`pg<major>-<started>`): green's WAL-G prefix,\nand in a Patroni cluster its scope and data directory."
+          },
+          "cut_over_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "differing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tables whose row counts differ between the two."
+          },
+          "from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "lag_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How far the following instance is behind, in WAL bytes."
+          },
+          "phase": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PgUpgradePhase"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "tables": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tables the following instance subscribes to, and those it has copied.",
+            "minimum": 0
+          },
+          "tables_ready": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
@@ -18579,6 +19085,16 @@
           }
         }
       },
+      "RemoveHost": {
+        "type": "object",
+        "description": "Removal never stops machines. Drain first; optionally detach stopped machines\nwhose files are durable in DWFS. The control-plane node stays enrolled.",
+        "properties": {
+          "detach_stopped": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "RenameOrg": {
         "type": "object",
         "required": [
@@ -19461,6 +19977,51 @@
           "interrupt",
           "queue"
         ]
+      },
+      "StoreCheck": {
+        "type": "object",
+        "description": "One check of `POST /v1/storage/{store}/test`.",
+        "required": [
+          "name",
+          "ok"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "StoreTest": {
+        "type": "object",
+        "description": "What a node found testing a store (§12.4).",
+        "required": [
+          "node",
+          "store",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoreCheck"
+            }
+          },
+          "node": {
+            "type": "string"
+          },
+          "store": {
+            "type": "string"
+          }
+        }
       },
       "StoredSecret": {
         "type": "object",
@@ -20675,6 +21236,44 @@
           "approval",
           "question"
         ]
+      },
+      "WalArchiver": {
+        "type": "object",
+        "required": [
+          "failed_count"
+        ],
+        "properties": {
+          "failed_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_archived_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_archived_wal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_failed_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_failed_wal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "WebLogin": {
         "type": "object",

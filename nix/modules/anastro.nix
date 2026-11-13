@@ -315,6 +315,7 @@ in
       postgresql
       # The worker stack is in every image: converged mode is config (§2.3).
       pkgs.cloud-hypervisor
+      pkgs.openssl
     ];
     environment.variables.PATRONICTL_CONFIG_FILE = "${runDir}/patroni/patroni.yml";
     environment.etc."anastro/guest-base".source = cfg.guestBase;
@@ -932,7 +933,7 @@ in
     systemd.services.postgresql.serviceConfig.ReadWritePaths = [ objectsDir ];
 
     # HA mode: etcd is Patroni's consensus store only (§2.1).
-    # TODO: peer mTLS from the cluster CA (§11.1).
+    # Peer identities are issued by the operator-held CA and unsealed before startup.
     systemd.services.etcd = {
       description = "etcd (Patroni's consensus store)";
       wants = [ "network-online.target" ];
