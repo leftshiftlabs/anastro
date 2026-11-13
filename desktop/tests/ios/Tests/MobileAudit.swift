@@ -74,4 +74,36 @@ final class MobileAudit: XCTestCase {
         app.buttons["Close"].firstMatch.tap()
         XCTAssertEqual(app.state, .runningForeground)
     }
+
+    func testForegroundReturnKeepsTheOpenModelChooser() throws {
+        let app = XCUIApplication(bundleIdentifier: "com.leftshift.anastro")
+        app.launch()
+        let navigation = app.buttons["Show the sidebar"].firstMatch
+        XCTAssertTrue(navigation.waitForExistence(timeout: 60), app.debugDescription)
+        navigation.tap()
+        app.buttons["New thread"].firstMatch.tap()
+        let model = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Model")).firstMatch
+        XCTAssertTrue(model.waitForExistence(timeout: 10))
+        model.tap()
+        let chooser = app.staticTexts["Choose model"].firstMatch
+        XCTAssertTrue(chooser.waitForExistence(timeout: 10))
+        for cycle in 1...3 {
+            XCUIDevice.shared.press(.home)
+            let background = XCTNSPredicateExpectation(predicate: NSPredicate(format: "state == %d", XCUIApplication.State.runningBackground.rawValue), object: app)
+            XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 10), .completed)
+            Thread.sleep(forTimeInterval: cycle == 3 ? 20 : 3)
+            app.activate()
+            // A page reload loses the open chooser even if the route returns.
+            // Observe beyond activation so a delayed reconnect cannot pass.
+            for _ in 0..<12 {
+                XCTAssertTrue(chooser.exists, "Resume cycle \(cycle) replaced the open page: \(app.debugDescription)")
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+        }
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Model chooser preserved across foreground returns"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        app.buttons["Close"].firstMatch.tap()
+    }
 }

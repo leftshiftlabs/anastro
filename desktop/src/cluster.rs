@@ -40,7 +40,7 @@ pub struct Cluster {
     dev_url: Option<String>,
     servers: tokio::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
     #[cfg(mobile)]
-    recovering: std::sync::atomic::AtomicBool,
+    recovering: Mutex<crate::lifecycle::Recovery>,
     inner: Mutex<Inner>,
 }
 
@@ -69,7 +69,7 @@ impl Cluster {
             dev_url: std::env::var("ANASTRO_DESKTOP_DEV_URL").ok(),
             servers: tokio::sync::Mutex::new(Vec::new()),
             #[cfg(mobile)]
-            recovering: std::sync::atomic::AtomicBool::new(false),
+            recovering: Mutex::new(crate::lifecycle::Recovery::default()),
             inner: Mutex::new(Inner {
                 context,
                 status: Status::Connecting,
@@ -103,49 +103,72 @@ impl Cluster {
         Ok(())
     }
 
-    /// Start fresh after returning to the foreground, including the iroh
-    /// connection and the browser's session with the local proxy.
+    /// Restore suspended sockets and the cluster session while keeping a live
+    /// page and its browser credential. Only process loss needs a new page.
     #[cfg(mobile)]
-    pub async fn resume(self: Arc<Self>, app: AppHandle) {
-        use std::sync::atomic::Ordering;
-        if self.recovering.swap(true, Ordering::AcqRel) {
+    pub async fn resume(self: Arc<Self>, app: AppHandle, kind: crate::lifecycle::RecoveryKind) {
+        if !self.recovering.lock().unwrap().request(kind) {
             return;
         }
-        // WebKit termination and foreground activation can arrive together.
-        // Only one recovery may replace the loopback listeners and session.
-        struct Recovery<'a>(&'a std::sync::atomic::AtomicBool);
+        struct Recovery<'a> {
+            state: &'a Mutex<crate::lifecycle::Recovery>,
+            finished: bool,
+        }
+        impl Recovery<'_> {
+            fn finish(&mut self) -> bool {
+                self.finished = true;
+                self.state.lock().unwrap().finish()
+            }
+        }
         impl Drop for Recovery<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                if !self.finished {
+                    self.state.lock().unwrap().finish();
+                }
             }
         }
-        let _recovery = Recovery(&self.recovering);
-        if let Some(window) = app.get_webview_window("main")
-            && let Ok(url) = window.url()
-            && url.origin().ascii_serialization() == self.origin()
-            && !url.path().starts_with("/.anastroctl/")
-        {
-            // An explicit deep link already waiting takes priority.
-            let mut path = url.path().to_owned();
-            if let Some(query) = url.query() {
-                path.push('?');
-                path.push_str(query);
-            }
-            if let Some(fragment) = url.fragment() {
-                path.push('#');
-                path.push_str(fragment);
-            }
-            self.inner.lock().unwrap().link.get_or_insert(path);
-        }
-        self.show(Status::Connecting);
-        crate::show_start_page(&app);
+        let mut recovery = Recovery {
+            state: &self.recovering,
+            finished: false,
+        };
+        let retained = self.proxy();
         if let Err(e) = self.rebind().await {
             self.show(Status::Failed {
                 message: format!("restarting the app's local proxy: {e:#}"),
             });
+            crate::show_start_page(&app);
             return;
         }
-        self.clone().connect_with_attempts(app, 4).await;
+        let ready = self
+            .clone()
+            .connect_with_attempts(app.clone(), 4, retained.clone())
+            .await;
+        let reload_page = recovery.finish();
+        if !ready || retained.is_none() {
+            return;
+        }
+        if reload_page {
+            if let Some(window) = app.get_webview_window("main")
+                && let Ok(url) = window.url()
+                && url.origin().ascii_serialization() == self.origin()
+                && !url.path().starts_with("/.anastroctl/")
+            {
+                let mut path = url.path().to_owned();
+                if let Some(query) = url.query() {
+                    path.push('?');
+                    path.push_str(query);
+                }
+                if let Some(fragment) = url.fragment() {
+                    path.push('#');
+                    path.push_str(fragment);
+                }
+                // A deep link already waiting takes priority.
+                self.inner.lock().unwrap().link.get_or_insert(path);
+            }
+            crate::reload(&app);
+        } else if let Some(window) = app.get_webview_window("main") {
+            let _ = window.eval("window.dispatchEvent(new Event('anastro:reconnected'))");
+        }
     }
 
     /// The web UI's origin.
@@ -211,19 +234,28 @@ impl Cluster {
 
     /// Connect to the context in use, then sign the window in.
     pub async fn connect(self: Arc<Self>, app: AppHandle) {
-        self.connect_with_attempts(app, 1).await;
+        self.connect_with_attempts(app, 1, None).await;
     }
 
-    async fn connect_with_attempts(self: Arc<Self>, app: AppHandle, attempts: usize) {
+    async fn connect_with_attempts(
+        self: Arc<Self>,
+        app: AppHandle,
+        attempts: usize,
+        retained: Option<Arc<Proxy>>,
+    ) -> bool {
         let attempt = {
             let mut inner = self.inner.lock().unwrap();
             inner.attempt += 1;
             inner.status = Status::Connecting;
-            inner.proxy = None;
-            inner.waiting = 0;
+            if retained.is_none() {
+                inner.proxy = None;
+                inner.waiting = 0;
+            }
             inner.attempt
         };
-        crate::show_start_page(&app);
+        if retained.is_none() {
+            crate::show_start_page(&app);
+        }
         crate::tray::update(&app);
         let context = self.context();
         let result = retry_connection(attempts, std::time::Duration::from_millis(500), || async {
@@ -233,6 +265,10 @@ impl Cluster {
             let connect = ui::connector(session.clone());
             let client = connect().await?;
             let user = ui::user(&client).await?;
+            if let Some(proxy) = &retained {
+                proxy.reconnect(connect, client).await;
+                return Ok((user, proxy.clone()));
+            }
             let mut proxy =
                 Proxy::new(self.addr, connect, Some(client))?.with_nodes(session.context());
             if let Some(url) = &self.dev_url {
@@ -242,23 +278,24 @@ impl Cluster {
             anyhow::Ok((user, proxy))
         })
         .await;
-        let link = {
+        let (link, ready) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.attempt != attempt {
-                return;
+                return false;
             }
             match result {
                 Ok((user, proxy)) => {
-                    let link = proxy.link();
+                    let link = retained.is_none().then(|| proxy.link());
                     inner.status = Status::Ready { user };
                     inner.proxy = Some(proxy);
-                    Some(link)
+                    (link, true)
                 }
                 Err(e) => {
                     inner.status = Status::Failed {
                         message: format!("{e:#}"),
                     };
-                    None
+                    inner.proxy = None;
+                    (None, false)
                 }
             }
         };
@@ -267,7 +304,11 @@ impl Cluster {
         {
             let _ = crate::navigate(&window, url);
         }
+        if !ready {
+            crate::show_start_page(&app);
+        }
         crate::tray::update(&app);
+        ready
     }
 }
 

@@ -191,10 +191,14 @@ pub struct Proxy {
     realm: String,
     code: Mutex<Option<String>>,
     token: Mutex<Option<String>>,
-    connect: Connect,
-    client: tokio::sync::Mutex<Option<Client>>,
+    upstream: tokio::sync::Mutex<Upstream>,
     nodes: Option<String>,
     dev: Option<dev::Server>,
+}
+
+struct Upstream {
+    connect: Connect,
+    client: Option<Client>,
 }
 
 fn random() -> anyhow::Result<String> {
@@ -220,8 +224,7 @@ impl Proxy {
             realm: random()?,
             code: Mutex::new(Some(random()?)),
             token: Mutex::new(None),
-            connect,
-            client: tokio::sync::Mutex::new(client),
+            upstream: tokio::sync::Mutex::new(Upstream { connect, client }),
             nodes: None,
             dev: None,
         })
@@ -253,6 +256,16 @@ impl Proxy {
     pub fn relink(&self) -> anyhow::Result<String> {
         *self.code.lock().unwrap() = Some(random()?);
         Ok(self.link())
+    }
+
+    /// Replace a suspended device's cluster connection without changing the
+    /// browser's origin, credential or signed-out state. The caller must keep
+    /// the same cluster context and device identity.
+    pub async fn reconnect(&self, connect: Connect, client: Client) {
+        *self.upstream.lock().await = Upstream {
+            connect,
+            client: Some(client),
+        };
     }
 
     fn header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
@@ -505,12 +518,12 @@ impl Proxy {
     }
 
     async fn client(&self) -> anyhow::Result<Client> {
-        let mut client = self.client.lock().await;
-        if let Some(c) = &*client {
+        let mut upstream = self.upstream.lock().await;
+        if let Some(c) = &upstream.client {
             return Ok(c.clone());
         }
-        let c = (self.connect)().await?;
-        *client = Some(c.clone());
+        let c = (upstream.connect)().await?;
+        upstream.client = Some(c.clone());
         Ok(c)
     }
 
@@ -565,7 +578,7 @@ impl Proxy {
             Ok(r) => r,
             Err(e) => {
                 // Dial again next time: the node may have restarted.
-                *self.client.lock().await = None;
+                self.upstream.lock().await.client = None;
                 return page(
                     StatusCode::BAD_GATEWAY,
                     &format!("reaching the cluster: {e:#}"),
@@ -993,6 +1006,54 @@ mod tests {
         assert!(!response.headers().contains_key(header::SET_COOKIE));
         let req = desktop.raw_request("/v1/auth/whoami", &[("authorization", &authorization)]);
         assert_eq!(desktop.send(req).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn reconnecting_the_device_preserves_browser_authentication_and_sign_out() {
+        let s = stack().await;
+        let authorization = s.sign_in().await;
+        let link = s.proxy.link();
+        let connect = s.proxy.upstream.lock().await.connect.clone();
+        let client = connect().await.unwrap();
+        s.proxy.reconnect(connect.clone(), client).await;
+        assert_eq!(s.proxy.link(), link);
+        assert_eq!(
+            s.get("/v1/auth/whoami", &[("authorization", &authorization)])
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            s.get("/v1/auth/whoami", &[]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // Reconnecting must not make the spent sign-in link usable again.
+        let (path, _) = s.login();
+        assert_eq!(
+            s.send(s.raw_request(&path, &[("authorization", &authorization)]))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = s
+            .send(
+                s.request(
+                    "/v1/auth/sign-out",
+                    &[("authorization", &authorization), ("origin", &s.origin())],
+                )
+                .method(Method::POST),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        s.proxy
+            .reconnect(connect.clone(), connect().await.unwrap())
+            .await;
+        assert_eq!(
+            s.get("/v1/auth/whoami", &[("authorization", &authorization)])
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]

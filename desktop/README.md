@@ -9,12 +9,14 @@ first with `pnpm --filter @anastro/web build`.
 `ANASTRO_DESKTOP_UI` and `ANASTRO_DESKTOP_DEV_URL` remain explicit development
 overrides. The old `ui-override/` directory is no longer loaded automatically.
 
-After returning from another app, the app restores its
-loopback listeners and cluster session and signs the web view in again. WebKit
-process recovery uses the same path. Concurrent recovery events share one
-reconnect, and a new sign-in challenges any cached credential from the previous
-session. Ordinary window focus changes do not reconnect, so native file pickers
-and camera permission dialogs can return to the page that opened them.
+After returning from another app, the app restores its loopback listeners and
+cluster connection while keeping the current page, open controls and browser
+session. It refreshes the page's data after reconnecting. WebKit process loss
+also reloads the page and signs the web view in again. Concurrent recovery
+events share one reconnect, and a process-loss event still requests a reload
+if foreground recovery is already running. Ordinary window focus changes do
+not reconnect, so native file pickers and camera permission dialogs can return
+to the page that opened them.
 Foreground recovery retries a dropped connection up to four times while the
 phone's network wakes up, with a fresh session on each attempt.
 

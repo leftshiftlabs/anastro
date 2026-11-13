@@ -10,6 +10,13 @@
 @custom-variant dark (&:is(.dark, .dark *));
 @custom-variant light (&:not(.dark, .dark *));
 
+/* Keep touch scrolling while preventing pinch and double-tap page zoom. */
+@media (pointer: coarse) {
+  html {
+    touch-action: pan-x pan-y;
+  }
+}
+
 :root {
   --app-scrollbar-width: 6px;
   --app-scrollbar-thumb: rgb(217 217 217);

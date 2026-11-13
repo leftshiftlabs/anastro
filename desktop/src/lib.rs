@@ -60,7 +60,9 @@ pub fn run() {
     #[cfg(target_os = "ios")]
     let builder = builder.on_web_content_process_terminate(|webview| {
         let app = webview.app_handle();
-        tauri::async_runtime::spawn(cluster(app).resume(app.clone()));
+        tauri::async_runtime::spawn(
+            cluster(app).resume(app.clone(), lifecycle::RecoveryKind::WebContentTerminated),
+        );
     });
     let app = builder
         .plugin(tauri_plugin_deep_link::init())
@@ -105,7 +107,9 @@ pub fn run() {
             ..
         } if label == "main" => {
             if lifecycle.activate() {
-                tauri::async_runtime::spawn(cluster(app).resume(app.clone()));
+                tauri::async_runtime::spawn(
+                    cluster(app).resume(app.clone(), lifecycle::RecoveryKind::Foreground),
+                );
             }
         }
         RunEvent::WindowEvent {
@@ -458,7 +462,7 @@ fn cancel_sign_in(app: AppHandle) {
 #[tauri::command]
 fn retry(app: AppHandle) {
     #[cfg(mobile)]
-    tauri::async_runtime::spawn(cluster(&app).resume(app));
+    tauri::async_runtime::spawn(cluster(&app).resume(app, lifecycle::RecoveryKind::Foreground));
     #[cfg(desktop)]
     reload(&app);
 }

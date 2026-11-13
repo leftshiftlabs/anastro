@@ -43,4 +43,17 @@ describe("desktop", () => {
     window.dispatchEvent(new Event("anastro:link"));
     expect(invoke).toHaveBeenCalledTimes(3);
   });
+
+  it("refreshes after native recovery without navigating or taking a link", async () => {
+    const invoke = vi.fn(async (): Promise<unknown> => null);
+    const app = await load(invoke);
+    const refresh = vi.fn();
+    const stop = app?.onReconnect(refresh);
+    window.dispatchEvent(new Event("anastro:reconnected"));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalled();
+    stop?.();
+    window.dispatchEvent(new Event("anastro:reconnected"));
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
 });

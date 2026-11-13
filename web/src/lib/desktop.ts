@@ -17,6 +17,11 @@ export const desktop = internals
       setWaiting(count: number) {
         void internals.invoke("set_waiting", { count }).catch(() => {});
       },
+      /** Refresh live data after the phone restores its cluster connection. */
+      onReconnect(refresh: () => void): () => void {
+        window.addEventListener("anastro:reconnected", refresh);
+        return () => window.removeEventListener("anastro:reconnected", refresh);
+      },
       /** Calls `go` with each page a link or notification opens, now and as they come. */
       onLink(go: (path: string) => void): () => void {
         const take = () =>
