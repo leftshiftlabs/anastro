@@ -3,8 +3,19 @@
 
 use tauri::AppHandle;
 
+#[cfg(windows)]
+mod windows;
+
 pub fn show(app: AppHandle, title: String, body: String, path: Option<String>) {
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        if let Err(e) = windows::show(&app.config().identifier, &title, &body, path.as_deref()) {
+            eprintln!("notifying: {e}");
+        }
+    });
+
     // Waiting for the click blocks, so each notification waits on its own thread.
+    #[cfg(not(windows))]
     std::thread::spawn(move || {
         let mut n = notify_rust::Notification::new();
         n.summary(&title).body(&body);
@@ -12,10 +23,6 @@ pub fn show(app: AppHandle, title: String, body: String, path: Option<String>) {
         n.appname("Anastro")
             .icon(&app.config().identifier)
             .action("default", "Open");
-        // The installer's Start menu entry carries the identifier as its
-        // AppUserModelID, which names the app in the toast.
-        #[cfg(windows)]
-        n.app_id(&app.config().identifier);
         let handle = match n.show() {
             Ok(h) => h,
             Err(e) => {
@@ -27,14 +34,6 @@ pub fn show(app: AppHandle, title: String, body: String, path: Option<String>) {
             Some(path) => crate::go(&app, path),
             None => crate::show_window(&app),
         };
-        // A click on a toast's body is its default response, not an action.
-        #[cfg(windows)]
-        let _ = handle.wait_for_response(|r: &notify_rust::NotificationResponse| {
-            if matches!(r, notify_rust::NotificationResponse::Default) {
-                open();
-            }
-        });
-        #[cfg(not(windows))]
         handle.wait_for_action(|action| {
             if action == "default" {
                 open();
