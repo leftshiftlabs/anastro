@@ -121,6 +121,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/devices/replace": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Put a new key in place of the device key calling, by the same name: the
+         *     key a phone makes and keeps, for the pairing key its QR code carried
+         *     (§15.7), or a rotated one. The calling key stops working at once.
+         */
+        post: operations["replace_device"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/devices/{endpoint_id}": {
         parameters: {
             query?: never;
@@ -4119,6 +4140,11 @@ export interface components {
              */
             expires_in_days?: number | null;
             name: string;
+            /**
+             * @description A pairing key, for a phone's QR code: it works for ten minutes, and
+             *     only to replace itself with the phone's own key (§15.7).
+             */
+            pairing?: boolean;
         };
         EnrolledDevice: {
             device: components["schemas"]["Device"];
@@ -5451,6 +5477,13 @@ export interface components {
         RenameProject: {
             name: string;
         };
+        /**
+         * @description The key to put in place of the one calling, by the same name: a phone's
+         *     own key for its pairing key, or a rotated one.
+         */
+        ReplaceDevice: {
+            endpoint_id: string;
+        };
         /** @description `POST /v1/machines/{id}/restore` (§14.8). */
         RestoreMachine: {
             /** @description A snapshot in the machine's history. */
@@ -6466,6 +6499,55 @@ export interface operations {
                 };
             };
             /** @description The key is already enrolled */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    replace_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReplaceDevice"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Device"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The calling key isn't an active device */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The new key is already enrolled */
             409: {
                 headers: {
                     [name: string]: unknown;

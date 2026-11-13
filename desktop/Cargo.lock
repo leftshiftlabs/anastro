@@ -146,6 +146,7 @@ dependencies = [
 name = "anastro-desktop"
 version = "0.1.0"
 dependencies = [
+ "anastro-iroh-transport",
  "anastroctl",
  "anyhow",
  "data-encoding",
@@ -155,6 +156,7 @@ dependencies = [
  "libc",
  "notify-rust",
  "rustls",
+ "security-framework",
  "serde",
  "serde_json",
  "tauri",

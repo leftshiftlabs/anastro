@@ -320,6 +320,68 @@
         ]
       }
     },
+    "/v1/auth/devices/replace": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Put a new key in place of the device key calling, by the same name: the\nkey a phone makes and keeps, for the pairing key its QR code carried\n(§15.7), or a rotated one. The calling key stops working at once.",
+        "operationId": "replace_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The calling key isn't an active device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The new key is already enrolled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/auth/devices/{endpoint_id}": {
       "delete": {
         "tags": [
@@ -14218,6 +14280,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "pairing": {
+            "type": "boolean",
+            "description": "A pairing key, for a phone's QR code: it works for ten minutes, and\nonly to replace itself with the phone's own key (§15.7)."
           }
         }
       },
@@ -17980,6 +18046,18 @@
         ],
         "properties": {
           "name": {
+            "type": "string"
+          }
+        }
+      },
+      "ReplaceDevice": {
+        "type": "object",
+        "description": "The key to put in place of the one calling, by the same name: a phone's\nown key for its pairing key, or a rotated one.",
+        "required": [
+          "endpoint_id"
+        ],
+        "properties": {
+          "endpoint_id": {
             "type": "string"
           }
         }

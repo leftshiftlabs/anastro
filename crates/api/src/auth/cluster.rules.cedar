@@ -54,6 +54,7 @@ forbid (
   action in [
     Action::"create_api_token",
     Action::"enroll_device",
+    Action::"replace_device",
     Action::"create_service_account_api_token",
     Action::"create_service_account_token",
     Action::"start_passkey_registration",

@@ -7,12 +7,13 @@ import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPopup, DialogTitle } from "./ui/dialog";
 import { Spinner } from "./ui/spinner";
 
-type State = { step: "making" } | { step: "ready"; link: string; name: string } | { step: "failed"; message: string };
+type State = { step: "making" } | { step: "ready"; link: string } | { step: "failed"; message: string };
 
 /**
- * A QR code that signs the Anastro app on a phone in as you: a key made in
- * this browser and enrolled as one of your devices (§15.7), with the nodes
- * to reach. Scanning it with the Camera opens the app with both.
+ * A QR code that signs the Anastro app on a phone in as you (§15.7): a
+ * pairing key made in this browser, good for ten minutes and only to swap in
+ * a key the phone makes, with the nodes to reach. Scanning it with the
+ * Camera opens the app with both.
  */
 export function ConnectPhone() {
   const qc = useQueryClient();
@@ -26,11 +27,11 @@ export function ConnectPhone() {
       if (!crypto.subtle) throw new Error("this browser can't make keys here (it needs HTTPS or localhost)");
       const { seed, endpointId } = await newDeviceKey();
       const name = "Phone";
-      const enrolled = await call(api.POST("/v1/auth/devices", { body: { endpoint_id: endpointId, name } }));
+      const enrolled = await call(api.POST("/v1/auth/devices", { body: { endpoint_id: endpointId, name, pairing: true } }));
       void qc.invalidateQueries({ queryKey: ["devices"] });
       const nodes = await reachableNodes(enrolled.nodes);
       if (!nodes.some((n) => n.relay)) throw new Error("the cluster's nodes name no relay for a phone to reach them by");
-      setState({ step: "ready", link: enrollLink(seed, "cluster", nodes), name });
+      setState({ step: "ready", link: enrollLink(seed, "cluster", nodes) });
     } catch (e) {
       // A stale sign-in: the step-up prompt asks, then the button again.
       if (isStepUp(e)) setOpen(false);
@@ -68,7 +69,7 @@ export function ConnectPhone() {
             )}
             {state.step === "ready" && (
               <p className="text-center text-xs text-muted-foreground">
-                Whoever scans it is signed in as you, so keep it to yourself. It's listed as “{state.name}” under Devices, to revoke there.
+                It works once, for ten minutes: the phone swaps it for a key of its own, kept in its Keychain. Whoever scans it first is signed in as you, so keep it to yourself.
               </p>
             )}
           </div>

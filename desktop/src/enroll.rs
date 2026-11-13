@@ -1,13 +1,15 @@
 //! `anastro://enroll#<payload>`: the QR code a signed-in browser shows to
-//! connect a phone (Settings → Devices). The payload, base64url JSON, is the
-//! key the browser made and enrolled for the phone, and the nodes to reach:
-//! the app keeps them as its device key and client file, then connects.
+//! connect a phone (Settings → Devices, §15.7). The payload, base64url JSON,
+//! is a pairing key the browser made and enrolled, good for ten minutes and
+//! only to replace itself, and the nodes to reach. The app keeps the nodes as
+//! its client file, connects with the pairing key once to swap in a key it
+//! makes and keeps in the Keychain, then connects as itself.
+#![cfg_attr(not(target_os = "ios"), allow(dead_code))]
 
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Url};
 
 #[derive(Deserialize)]
 struct Payload {
@@ -38,29 +40,42 @@ struct ClientContext {
     nodes: Vec<Node>,
 }
 
-pub fn take(app: &AppHandle, url: &Url) {
-    match save(app, url) {
-        Ok(context) => crate::use_context(app, context),
-        Err(e) => {
-            crate::cluster(app).fail(format!("connecting this phone: {e:#}"));
-            crate::show_start_page(app);
+#[cfg(target_os = "ios")]
+pub fn take(app: &tauri::AppHandle, url: &tauri::Url) {
+    let cluster = crate::cluster(app);
+    cluster.show(crate::cluster::Status::Connecting);
+    crate::show_start_page(app);
+    let (app, url) = (app.clone(), url.clone());
+    tauri::async_runtime::spawn(async move {
+        match pair(&app, &url).await {
+            Ok(context) => crate::use_context(&app, context),
+            Err(e) => {
+                cluster.show(crate::cluster::Status::Failed {
+                    message: format!("connecting this phone: {e:#}"),
+                });
+                crate::show_start_page(&app);
+            }
         }
-    }
+    });
 }
 
-fn save(app: &AppHandle, url: &Url) -> anyhow::Result<String> {
+#[cfg(target_os = "ios")]
+async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String> {
+    use anastro_iroh_transport::{Method, SecretKey};
+    use anastroctl_lib::remote::{As, Session};
+
     let payload = parse(url.fragment().unwrap_or(""))?;
-    let file = crate::client_file(app)?;
-    let key = data_encoding::BASE64URL_NOPAD
+    let seed: [u8; 32] = data_encoding::BASE64URL_NOPAD
         .decode(payload.key.as_bytes())
         .ok()
-        .filter(|k| k.len() == 32)
+        .and_then(|k| k.try_into().ok())
         .context("the code's key isn't 32 bytes")?;
-    write_private(&file.with_file_name("device.key"), &key)?;
+    let file = crate::client_file(app)?;
+    let context = payload.context.clone();
     let client = ClientFile {
-        current: payload.context.clone(),
+        current: context.clone(),
         contexts: [(
-            payload.context.clone(),
+            context.clone(),
             ClientContext {
                 nodes: payload.nodes,
             },
@@ -68,7 +83,47 @@ fn save(app: &AppHandle, url: &Url) -> anyhow::Result<String> {
         .into(),
     };
     write_private(&file, toml::to_string(&client)?.as_bytes())?;
-    Ok(payload.context)
+
+    // Kept first: once the pairing key is spent, this is the only way in.
+    let own = SecretKey::generate();
+    crate::keychain::store(&own)?;
+    let pairing = SecretKey::from_bytes(&seed);
+    let session = Session::open(&file, Some(&context), As::Key(Box::new(pairing))).await?;
+    let swapped: anyhow::Result<serde_json::Value> = session
+        .call(
+            None,
+            Method::POST,
+            "/v1/auth/devices/replace",
+            Some(&serde_json::json!({ "endpoint_id": own.public().to_string() })),
+        )
+        .await;
+    session.close().await;
+    swapped.context(
+        "swapping in this phone's own key (is the code more than ten minutes old, or used?)",
+    )?;
+
+    // The nodes admit the new key within seconds of the swap.
+    let session = Session::open(&file, Some(&context), As::Key(Box::new(own))).await?;
+    let mut tries = 0;
+    let admitted = loop {
+        tries += 1;
+        let who: anyhow::Result<serde_json::Value> = session
+            .call(None, Method::GET, "/v1/auth/whoami", None)
+            .await;
+        match who {
+            Ok(v) if v["kind"] == "user" => break Ok(()),
+            _ if tries < 20 => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+            Ok(v) => {
+                break Err(anyhow::anyhow!(
+                    "the cluster doesn't know this phone's key: {v}"
+                ));
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    session.close().await;
+    admitted.context("connecting with this phone's own key")?;
+    Ok(context)
 }
 
 fn parse(fragment: &str) -> anyhow::Result<Payload> {

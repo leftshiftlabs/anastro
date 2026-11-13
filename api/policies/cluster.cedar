@@ -743,6 +743,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"rename_project", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
+@id("replace_device:authenticated")
+permit (principal, action == Action::"replace_device", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("restore_machine:project:editor")
 permit (principal, action == Action::"restore_machine", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -1063,6 +1067,7 @@ forbid (
   action in [
     Action::"create_api_token",
     Action::"enroll_device",
+    Action::"replace_device",
     Action::"create_service_account_api_token",
     Action::"create_service_account_token",
     Action::"start_passkey_registration",

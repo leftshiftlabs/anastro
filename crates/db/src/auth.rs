@@ -41,6 +41,19 @@ macro_rules! active_device {
     };
 }
 
+/// A user's device as principals name it: its endpoint ID, or
+/// `pairing:<endpoint ID>` for a pairing key, which may only replace itself.
+fn device_name_for(endpoint_id: &str, pairing: bool) -> String {
+    if pairing {
+        format!("{PAIRING}{endpoint_id}")
+    } else {
+        endpoint_id.to_owned()
+    }
+}
+
+/// The prefix of a pairing key's device in an [`Identity::User`].
+pub const PAIRING: &str = "pairing:";
+
 pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sqlx::Error> {
     let mut conn = db.read().await?;
     let node: Option<(String,)> =
@@ -51,28 +64,30 @@ pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sq
     if let Some((name,)) = node {
         return Ok(Some(Identity::Node { name }));
     }
-    let user: Option<(Uuid, String, Option<String>)> = sqlx::query_as(concat!(
-        "select u.id, u.name, u.cluster_role from auth.devices d join auth.users u on u.id = d.user_id \
+    let user: Option<(Uuid, String, Option<String>, bool)> = sqlx::query_as(concat!(
+        "select u.id, u.name, u.cluster_role, d.pairing from auth.devices d join auth.users u on u.id = d.user_id \
          where d.endpoint_id = $1 and ",
         active_device!()
     ))
     .bind(endpoint_id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(user.map(|(id, name, cluster_role)| Identity::User {
-        id,
-        name,
-        cluster_role,
-        device: endpoint_id.to_owned(),
-    }))
+    Ok(
+        user.map(|(id, name, cluster_role, pairing)| Identity::User {
+            id,
+            name,
+            cluster_role,
+            device: device_name_for(endpoint_id, pairing),
+        }),
+    )
 }
 
 /// Every endpoint allowed past the iroh handshake and the relays, and who it
 /// is (§11.4): nodes, active devices and registered host agents.
 pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Error> {
     let mut conn = db.read().await?;
-    let devices: Vec<(String, Uuid, String, Option<String>)> = sqlx::query_as(concat!(
-        "select d.endpoint_id, u.id, u.name, u.cluster_role from auth.devices d \
+    let devices: Vec<(String, Uuid, String, Option<String>, bool)> = sqlx::query_as(concat!(
+        "select d.endpoint_id, u.id, u.name, u.cluster_role, d.pairing from auth.devices d \
          join auth.users u on u.id = d.user_id where ",
         active_device!()
     ))
@@ -86,12 +101,12 @@ pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Err
     for (endpoint_id, id, node) in hosts {
         out.insert(endpoint_id, Identity::Host { id, node });
     }
-    for (device, id, name, cluster_role) in devices {
+    for (device, id, name, cluster_role, pairing) in devices {
         let user = Identity::User {
             id,
             name,
             cluster_role,
-            device: device.clone(),
+            device: device_name_for(&device, pairing),
         };
         out.insert(device, user);
     }
@@ -209,6 +224,17 @@ pub async fn add_device(
     name: &str,
     expires_at: Option<OffsetDateTime>,
 ) -> Result<bool, sqlx::Error> {
+    add_device_as(tx, user_id, endpoint_id, name, expires_at, false).await
+}
+
+async fn add_device_as(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    endpoint_id: &str,
+    name: &str,
+    expires_at: Option<OffsetDateTime>,
+    pairing: bool,
+) -> Result<bool, sqlx::Error> {
     let (node,): (bool,) =
         sqlx::query_as("select exists (select 1 from auth.nodes where endpoint_id = $1)")
             .bind(endpoint_id)
@@ -218,13 +244,14 @@ pub async fn add_device(
         return Ok(false);
     }
     let added = sqlx::query(
-        "insert into auth.devices (endpoint_id, user_id, name, expires_at) values ($1, $2, $3, $4) \
-         on conflict do nothing",
+        "insert into auth.devices (endpoint_id, user_id, name, expires_at, pairing) \
+         values ($1, $2, $3, $4, $5) on conflict do nothing",
     )
     .bind(endpoint_id)
     .bind(user_id)
     .bind(name)
     .bind(expires_at)
+    .bind(pairing)
     .execute(&mut **tx)
     .await?
     .rows_affected();
@@ -276,6 +303,68 @@ pub async fn revoke_device(db: &Db, user_id: Uuid, endpoint_id: &str) -> Result<
     }
     tx.commit().await?;
     Ok(revoked)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Replace {
+    /// The new key is enrolled, by the old one's name, and the old one revoked.
+    Replaced {
+        name: String,
+        expires_at: Option<OffsetDateTime>,
+    },
+    /// `old` isn't one of the user's active devices.
+    NotFound,
+    /// `new` is already a device's or a node's.
+    Taken,
+}
+
+/// Swap one of `user_id`'s devices for a new key: a phone's own key for the
+/// pairing key its QR code carried, or a rotated one. A pairing key's
+/// replacement doesn't expire; another keeps its old one's expiry.
+pub async fn replace_device(
+    db: &Db,
+    user_id: Uuid,
+    old: &str,
+    new: &str,
+) -> Result<Replace, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let row: Option<(String, Option<OffsetDateTime>, bool)> = sqlx::query_as(
+        "select name, expires_at, pairing from auth.devices d \
+         where d.user_id = $1 and d.endpoint_id = $2 and d.revoked_at is null \
+         and (d.expires_at is null or d.expires_at > now()) for update",
+    )
+    .bind(user_id)
+    .bind(old)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((name, expires_at, pairing)) = row else {
+        return Ok(Replace::NotFound);
+    };
+    let expires_at = if pairing { None } else { expires_at };
+    if !add_device(&mut tx, user_id, new, &name, expires_at).await? {
+        return Ok(Replace::Taken);
+    }
+    sqlx::query("update auth.devices set revoked_at = now() where endpoint_id = $1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    emit_event(
+        &mut *tx,
+        "device.approved",
+        &format!("user:{user_id}"),
+        serde_json::json!({ "device": new, "name": name, "replaces": old }),
+    )
+    .await?;
+    emit_event(
+        &mut *tx,
+        "device.revoked",
+        &format!("user:{user_id}"),
+        serde_json::json!({ "device": old, "replaced_by": new }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Replace::Replaced { name, expires_at })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,18 +512,19 @@ pub async fn approve_device_login(
 }
 
 /// Enroll `endpoint_id` as a device of `user_id` outright, as a signed-in
-/// browser does for the phone it shows a QR code to. False when the key is
-/// already a device's or a node's.
+/// browser does for the phone it shows a QR code to (a `pairing` key, §15.7).
+/// False when the key is already a device's or a node's.
 pub async fn enroll_device(
     db: &Db,
     user_id: Uuid,
     endpoint_id: &str,
     name: &str,
     expires_at: Option<OffsetDateTime>,
+    pairing: bool,
 ) -> Result<bool, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    if !add_device(&mut tx, user_id, endpoint_id, name, expires_at).await? {
+    if !add_device_as(&mut tx, user_id, endpoint_id, name, expires_at, pairing).await? {
         return Ok(false);
     }
     emit_event(

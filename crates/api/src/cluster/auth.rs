@@ -2,9 +2,9 @@
 
 use anastro_api_types::{
     ApproveDevice, ClientNode, Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus,
-    EnrollDevice, EnrolledDevice, Problem, SignedConfig, StartDeviceLogin, WhoAmI,
+    EnrollDevice, EnrolledDevice, Problem, ReplaceDevice, SignedConfig, StartDeviceLogin, WhoAmI,
 };
-use anastro_db::auth::{self, Approve, LoginStatus, StartLogin};
+use anastro_db::auth::{self, Approve, LoginStatus, Replace, StartLogin};
 use anastro_iroh_transport::EndpointId;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -23,6 +23,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(device_login_status))
         .routes(routes!(approve_device_login))
         .routes(routes!(list_devices, enroll_device))
+        .routes(routes!(replace_device))
         .routes(routes!(revoke_device))
 }
 
@@ -274,11 +275,15 @@ async fn enroll_device(
     })?;
     let endpoint_id = endpoint_id.to_string();
     let name = device_name(&req.name)?;
-    let expires_at = req
-        .expires_in_days
-        .map(|d| time::OffsetDateTime::now_utc() + time::Duration::days(d.into()));
+    let now = time::OffsetDateTime::now_utc();
+    let expires_at = if req.pairing {
+        Some(now + PAIRING_LIFETIME)
+    } else {
+        req.expires_in_days
+            .map(|d| now + time::Duration::days(d.into()))
+    };
     let db = db(&state)?;
-    if !auth::enroll_device(db, user, &endpoint_id, name, expires_at).await? {
+    if !auth::enroll_device(db, user, &endpoint_id, name, expires_at, req.pairing).await? {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "that key is already enrolled",
@@ -308,6 +313,77 @@ async fn enroll_device(
             nodes,
         }),
     ))
+}
+
+/// How long a phone has to scan its QR code and swap in its own key.
+const PAIRING_LIFETIME: time::Duration = time::Duration::minutes(10);
+
+/// Put a new key in place of the device key calling, by the same name: the
+/// key a phone makes and keeps, for the pairing key its QR code carried
+/// (§15.7), or a rotated one. The calling key stops working at once.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/devices/replace",
+    tag = "auth",
+    operation_id = "replace_device",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    request_body = ReplaceDevice,
+    responses(
+        (status = 200, body = Device),
+        (status = 400, body = Problem),
+        (status = 404, description = "The calling key isn't an active device", body = Problem),
+        (status = 409, description = "The new key is already enrolled", body = Problem),
+    )
+)]
+async fn replace_device(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<ReplaceDevice>,
+) -> Result<Json<Device>, ApiError> {
+    let Principal::User {
+        id: user,
+        device,
+        token: None,
+        ..
+    } = principal
+    else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only a user's device key replaces itself",
+        ));
+    };
+    let old = device.strip_prefix(auth::PAIRING).unwrap_or(&device);
+    if old.parse::<EndpointId>().is_err() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "only a device key replaces itself, not a web session",
+        ));
+    }
+    let new: EndpointId = req.endpoint_id.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "endpoint_id is not an iroh endpoint ID",
+        )
+    })?;
+    let new = new.to_string();
+    match auth::replace_device(db(&state)?, user, old, &new).await? {
+        Replace::Replaced { name, expires_at } => Ok(Json(Device {
+            endpoint_id: new,
+            name,
+            approved_at: time::OffsetDateTime::now_utc(),
+            expires_at,
+            revoked_at: None,
+            current: false,
+        })),
+        Replace::NotFound => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "the calling key isn't an active device",
+        )),
+        Replace::Taken => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that key is already enrolled",
+        )),
+    }
 }
 
 /// The control-plane nodes' relays, from this node's signed config

@@ -335,6 +335,113 @@ async fn a_signed_in_device_enrolls_a_phone_with_the_nodes_to_reach(pool: PgPool
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_pairing_key_only_swaps_in_the_phones_own_key(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let laptop = key();
+    let pairing = key();
+    let phone = key();
+    anastro_db::auth::bootstrap_admin(&db, "admin", &laptop.to_string())
+        .await
+        .unwrap();
+    let api = Api::new(pool.clone());
+
+    let (status, enrolled) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices",
+            Some(laptop),
+            Some(json!({ "endpoint_id": pairing.to_string(), "name": "Phone", "pairing": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let expires: time::OffsetDateTime = time::OffsetDateTime::parse(
+        enrolled["device"]["expires_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let left = expires - time::OffsetDateTime::now_utc();
+    assert!(
+        left > time::Duration::minutes(9) && left <= time::Duration::minutes(10),
+        "{left}"
+    );
+
+    // Who it is, and nothing else.
+    assert_eq!(
+        api.get("/v1/auth/whoami", Some(pairing)).await.1["name"],
+        "admin"
+    );
+    assert_eq!(
+        api.get("/v1/auth/devices", Some(pairing)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.get("/v1/projects", Some(pairing)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices",
+            Some(pairing),
+            Some(json!({ "endpoint_id": key().to_string(), "name": "more" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let replace = |id: EndpointId| json!({ "endpoint_id": id.to_string() });
+    let (status, device) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices/replace",
+            Some(pairing),
+            Some(replace(phone)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(device["name"], "Phone");
+    assert_eq!(
+        device["expires_at"],
+        Value::Null,
+        "the phone's own key doesn't expire"
+    );
+    assert_eq!(
+        api.get("/v1/auth/whoami", Some(pairing)).await.1["kind"],
+        "anonymous"
+    );
+    let (status, devices) = api.get("/v1/auth/devices", Some(phone)).await;
+    assert_eq!(status, StatusCode::OK, "the phone's key is a whole device");
+    let active: Vec<_> = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["revoked_at"].is_null())
+        .map(|d| d["name"].clone())
+        .collect();
+    assert_eq!(active.len(), 2, "{devices}");
+
+    // Once only, and never onto a key that's taken.
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices/replace",
+            Some(pairing),
+            Some(replace(key())),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices/replace",
+            Some(phone),
+            Some(replace(laptop)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(count_events(&pool, "device.revoked").await, 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn users_cannot_revoke_each_others_devices(pool: PgPool) {
     let db = Db::from(pool.clone());
     let admin = key();

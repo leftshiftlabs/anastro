@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anastroctl_lib::remote::{self, As, Session};
+use anastroctl_lib::remote::{self, Session};
 use anastroctl_lib::ui::{self, Proxy};
 use http_body_util::{Either, Full};
 use hyper::body::{Bytes, Incoming};
@@ -81,12 +81,13 @@ impl Cluster {
         self.inner.lock().unwrap().status.clone()
     }
 
-    /// Show `message` as why the window can't reach the cluster.
-    pub fn fail(&self, message: String) {
+    /// Show `status` on the start page, dropping any connection under way:
+    /// while a phone swaps in its own key, or why that failed.
+    pub fn show(&self, status: Status) {
         let mut inner = self.inner.lock().unwrap();
         inner.attempt += 1;
         inner.proxy = None;
-        inner.status = Status::Failed { message };
+        inner.status = status;
     }
 
     /// The context in use: the one picked, or the client file's `current`.
@@ -146,8 +147,9 @@ impl Cluster {
         crate::tray::update(&app);
         let context = self.context();
         let result = async {
-            let session =
-                Arc::new(Session::open(&self.client_file, context.as_deref(), As::Device).await?);
+            let session = Arc::new(
+                Session::open(&self.client_file, context.as_deref(), crate::identity()?).await?,
+            );
             let connect = ui::connector(session.clone());
             let client = connect().await?;
             let user = ui::user(&client).await?;

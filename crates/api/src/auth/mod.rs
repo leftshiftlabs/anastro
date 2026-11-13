@@ -195,6 +195,9 @@ impl Principal {
         match self {
             Self::Anonymous => None,
             Self::User { .. } if self.web_session().is_some() => Some("web_session"),
+            Self::User { device, .. } if device.starts_with(anastro_db::auth::PAIRING) => {
+                Some("pairing_key")
+            }
             Self::User { .. } => Some("device_key"),
             Self::ServiceAccount { .. } => Some("service_account_token"),
             Self::Node { .. } => Some("node_key"),
@@ -380,14 +383,22 @@ async fn authorize(
         }
     };
 
-    let verdict = gate.policies.verdict(
-        &principal,
-        &op.id,
-        scope
-            .as_ref()
-            .map(|(resource, access)| Scope { resource, access }),
-        &freshness,
-    );
+    // A pairing key (a phone's QR code, §15.7) only says who it is and
+    // replaces itself with the phone's own key, on every API.
+    let verdict = if principal.credential() == Some("pairing_key")
+        && !PAIRING_OPERATIONS.contains(&op.id.as_str())
+    {
+        policy::Verdict::Deny
+    } else {
+        gate.policies.verdict(
+            &principal,
+            &op.id,
+            scope
+                .as_ref()
+                .map(|(resource, access)| Scope { resource, access }),
+            &freshness,
+        )
+    };
     let resource = scope.as_ref().map(|(r, _)| r);
     if verdict != policy::Verdict::Allow {
         tracing::info!(principal = %principal.subject(), operation = op.id, ?verdict, "denied");
@@ -420,6 +431,9 @@ async fn authorize(
     }
     Ok(response)
 }
+
+/// What a pairing key may do.
+const PAIRING_OPERATIONS: &[&str] = &["whoami", "replace_device"];
 
 /// Who is calling: a thread's or a service account's bearer token if there is
 /// one, else the iroh peer, else a web session's cookie. Other bearer tokens

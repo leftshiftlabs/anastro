@@ -112,6 +112,9 @@ pub struct Session {
 pub enum As {
     /// This device's key: what the cluster knows it by once it's logged in.
     Device,
+    /// A device key held somewhere else than beside the client file: the
+    /// iOS app's, in the Keychain, or the pairing key its QR code carried.
+    Key(Box<SecretKey>),
     /// An operator key, which nodes admit as an admin from their config alone
     /// (§4.4): before anyone has logged in, or with the cluster's database down.
     Operator(Box<SecretKey>),
@@ -143,6 +146,7 @@ impl Session {
     async fn with_context(context: Context, path: &Path, who: As) -> anyhow::Result<Self> {
         let (key, as_operator) = match who {
             As::Device => (device_key(path)?, false),
+            As::Key(key) => (*key, false),
             As::Operator(key) => (*key, true),
         };
         let endpoint = bind(key, &Options::default()).await?;

@@ -15,6 +15,7 @@ name = "anastro_app"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+anastro-iroh-transport = { path = "../crates/iroh-transport" }
 anastroctl = { path = "../crates/anastroctl" }
 anyhow = "1"
 data-encoding = "2"
@@ -27,7 +28,7 @@ serde_json = "1"
 tauri = "2"
 tauri-plugin-deep-link = "2"
 tauri-plugin-opener = "2"
-tokio = { version = "1", features = ["net", "sync", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["net", "sync", "rt-multi-thread", "macros", "time"] }
 toml = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
@@ -39,6 +40,8 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 # libc 0.2.190 made `in6_ifreq` macOS-only, which netdev (under iroh's
 # netwatch) uses on every Apple platform: held back until netdev gates it.
 libc = "=0.2.186"
+# The phone's device key, in the Keychain.
+security-framework = "3"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

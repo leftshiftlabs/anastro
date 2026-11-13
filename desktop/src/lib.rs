@@ -6,6 +6,8 @@
 
 mod cluster;
 mod enroll;
+#[cfg(target_os = "ios")]
+mod keychain;
 #[cfg(desktop)]
 mod notify;
 #[cfg(desktop)]
@@ -122,8 +124,19 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Who the app connects as: on a phone, the key it keeps in the Keychain;
+/// on a desktop, anastroctl's device key beside the client file.
+pub fn identity() -> anyhow::Result<remote::As> {
+    #[cfg(target_os = "ios")]
+    return Ok(remote::As::Key(Box::new(keychain::load()?.ok_or_else(
+        || anyhow::anyhow!("this phone isn't signed in to a cluster yet"),
+    )?)));
+    #[cfg(not(target_os = "ios"))]
+    Ok(remote::As::Device)
+}
+
 /// The client file: `ANASTROCONFIG` or anastroctl's on a desktop; the app's own
-/// on a phone, with the device key beside it.
+/// on a phone.
 fn client_file(app: &AppHandle) -> anyhow::Result<PathBuf> {
     if cfg!(mobile) {
         return Ok(app.path().app_data_dir()?.join("config.toml"));
@@ -272,9 +285,8 @@ fn open_link(app: &AppHandle, url: &Url) {
     // A phone takes the key and nodes a signed-in browser's QR code carries;
     // a desktop has anastroctl's client file, which a link doesn't replace.
     if url.scheme() == "anastro" && url.host_str() == Some("enroll") {
-        if cfg!(mobile) {
-            enroll::take(app, url);
-        }
+        #[cfg(target_os = "ios")]
+        enroll::take(app, url);
         return;
     }
     if let Some(path) = link_path(url) {

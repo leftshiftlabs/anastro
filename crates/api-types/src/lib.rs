@@ -143,6 +143,17 @@ pub struct EnrollDevice {
     pub name: String,
     /// The device stops working after this many days. Default: never.
     pub expires_in_days: Option<u16>,
+    /// A pairing key, for a phone's QR code: it works for ten minutes, and
+    /// only to replace itself with the phone's own key (§15.7).
+    #[serde(default)]
+    pub pairing: bool,
+}
+
+/// The key to put in place of the one calling, by the same name: a phone's
+/// own key for its pairing key, or a rotated one.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReplaceDevice {
+    pub endpoint_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
