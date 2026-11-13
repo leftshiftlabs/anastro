@@ -42,6 +42,8 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 libc = "=0.2.186"
 # The phone's device key, in the Keychain.
 security-framework = "3"
+# The URL a cold launch opens with (src/launch_url.rs).
+objc2 = "0.6"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

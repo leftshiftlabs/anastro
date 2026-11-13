@@ -8,6 +8,8 @@ mod cluster;
 mod enroll;
 #[cfg(target_os = "ios")]
 mod keychain;
+#[cfg(target_os = "ios")]
+mod launch_url;
 #[cfg(desktop)]
 mod notify;
 #[cfg(desktop)]
@@ -62,6 +64,9 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("building the app");
+    // Once built, since tao registers its scene delegate with the event loop.
+    #[cfg(target_os = "ios")]
+    launch_url::install();
     app.run(|app, event| match event {
         // Clicking the Dock icon with the window closed.
         #[cfg(target_os = "macos")]

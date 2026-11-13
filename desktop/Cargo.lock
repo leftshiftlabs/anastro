@@ -155,6 +155,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "notify-rust",
+ "objc2",
  "rustls",
  "security-framework",
  "serde",
