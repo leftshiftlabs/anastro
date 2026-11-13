@@ -270,6 +270,18 @@ impl Proxy {
         None
     }
 
+    fn sent_from_elsewhere<B>(&self, req: &Request<B>) -> bool {
+        let get = |name: &'static str| req.headers().get(name).and_then(|v| v.to_str().ok());
+        let path = req.uri().path();
+        req.method() == Method::GET
+            && get("host").is_some_and(|h| self.hosts.iter().any(|ok| ok == h))
+            && get("sec-fetch-site").is_some_and(|s| s == "cross-site" || s == "same-site")
+            && get("sec-fetch-mode") == Some("navigate")
+            && get("sec-fetch-dest") == Some("document")
+            && !path.starts_with("/v1/")
+            && !path.starts_with("/.anastroctl/")
+    }
+
     fn signed_in(&self, headers: &HeaderMap) -> bool {
         let Some(token) = self.token.lock().unwrap().clone() else {
             return false;
@@ -313,6 +325,9 @@ impl Proxy {
     }
 
     pub async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
+        if self.sent_from_elsewhere(&req) {
+            return again_from_here(req.uri());
+        }
         if let Some(why) = self.foreign(req.headers()) {
             return page(StatusCode::FORBIDDEN, why);
         }
@@ -453,6 +468,28 @@ pub fn page(status: StatusCode, text: &str) -> Response<Body> {
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_FRAME_OPTIONS, "DENY")
+        .body(Either::Right(Either::Left(Full::new(Bytes::from(html)))))
+        .expect("valid response")
+}
+
+/// A page that loads `uri` again, now as a navigation from this origin, which
+/// carries the cookie. It shows nothing of the UI.
+fn again_from_here(uri: &hyper::Uri) -> Response<Body> {
+    let to = uri.path_and_query().map_or("/", |p| p.as_str());
+    let to = to
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><title>anastroctl ui</title>\
+         <meta http-equiv=refresh content=\"0; url={to}\">\n"
+    );
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::REFERRER_POLICY, "no-referrer")
         .body(Either::Right(Either::Left(Full::new(Bytes::from(html)))))
         .expect("valid response")
 }
@@ -746,6 +783,57 @@ mod tests {
         }
         let (status, ..) = s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn another_site_sending_the_browser_back_loads_the_page_again_from_here() {
+        let s = stack().await;
+        let cookie = s.sign_in().await;
+        let navigate = [
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ];
+        let (status, _, body) = s
+            .get("/settings/github?code=c0de&state=st%22%3E%3Cx", &navigate)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"content="0; url=/settings/github?code=c0de&amp;state=st%22%3E%3Cx">"#),
+            "{body}"
+        );
+
+        // Not the API, not a fetch, and only on its own address.
+        let (status, ..) = s
+            .get(
+                "/v1/auth/whoami",
+                &[navigate[0], navigate[1], navigate[2], ("cookie", &cookie)],
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, ..) = s
+            .get(
+                "/settings/github",
+                &[
+                    navigate[0],
+                    ("sec-fetch-mode", "cors"),
+                    ("sec-fetch-dest", "empty"),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, ..) = s
+            .get(
+                "/settings/github",
+                &[
+                    navigate[0],
+                    navigate[1],
+                    navigate[2],
+                    ("host", "evil.example"),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
