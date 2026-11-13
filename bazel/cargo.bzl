@@ -58,6 +58,7 @@ def cargo_package(
         "CARGO_MANIFEST_DIR": package,
         "CARGO_PKG_NAME": crate["name"],
         "CARGO_PKG_VERSION": crate["version"],
+        "CARGO_PKG_LICENSE": crate["license"],
         # No cargo runs under Bazel.
         "CARGO": "/nonexistent/cargo-under-bazel",
     }

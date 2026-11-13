@@ -21,6 +21,7 @@ CRATES = {
         ],
         "lib": "anastro_agent_proto",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-agent-proto",
         "tests": {},
         "version": "0.1.0"
@@ -36,6 +37,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_agents_client",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-agents-client",
         "tests": {},
         "version": "0.1.0"
@@ -62,6 +64,7 @@ CRATES = {
         "features": [],
         "lib": "anastroctl_lib",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastroctl",
         "tests": {},
         "version": "0.1.0"
@@ -96,6 +99,7 @@ CRATES = {
         "features": [],
         "lib": None,
         "lib_root": None,
+        "license": "Apache-2.0",
         "name": "anastrod",
         "tests": {},
         "version": "0.1.0"
@@ -127,6 +131,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_api",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-api",
         "tests": {
             "api_tokens": "tests/api_tokens.rs",
@@ -163,6 +168,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_api_types",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-api-types",
         "tests": {},
         "version": "0.1.0"
@@ -180,6 +186,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_config",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-config",
         "tests": {
             "examples": "tests/examples.rs"
@@ -199,9 +206,11 @@ CRATES = {
         "features": [],
         "lib": "anastro_db",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-db",
         "tests": {
             "auth": "tests/auth.rs",
+            "auth_flow_admission": "tests/auth_flow_admission.rs",
             "migrate": "tests/migrate.rs",
             "orgs": "tests/orgs.rs",
             "pause": "tests/pause.rs",
@@ -230,6 +239,7 @@ CRATES = {
         "features": [],
         "lib": "dwfs_control",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-dwfs-control",
         "tests": {
             "catalog": "tests/catalog.rs",
@@ -252,6 +262,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_dwfs_engine",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-dwfs-engine",
         "tests": {
             "browse": "tests/browse.rs",
@@ -277,6 +288,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_dwfs_frontends",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-dwfs-frontends",
         "tests": {
             "fuse": "tests/fuse.rs"
@@ -305,6 +317,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_dwfsd",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-dwfsd",
         "tests": {
             "browse": "tests/browse.rs",
@@ -333,6 +346,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_fakehost",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-fakehost",
         "tests": {},
         "version": "0.1.0"
@@ -355,6 +369,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_guest",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-guest",
         "tests": {
             "agent": "tests/agent.rs",
@@ -380,6 +395,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_hostagent",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-hostagent",
         "tests": {
             "kvm": "tests/kvm.rs"
@@ -397,6 +413,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_inference",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-inference",
         "tests": {},
         "version": "0.1.0"
@@ -416,6 +433,7 @@ CRATES = {
         ],
         "lib": "anastro_integrations",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-integrations",
         "tests": {
             "mcp": "tests/mcp.rs",
@@ -434,6 +452,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_iroh_transport",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-iroh-transport",
         "tests": {
             "agents": "tests/agents.rs",
@@ -459,6 +478,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_keyd",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-keyd",
         "tests": {
             "keyd": "tests/keyd.rs"
@@ -479,6 +499,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_objstore",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-objstore",
         "tests": {
             "objstore": "tests/objstore.rs"
@@ -502,6 +523,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_scheduler",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-scheduler",
         "tests": {
             "gc": "tests/gc.rs"
@@ -522,6 +544,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_secretd",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-secretd",
         "tests": {
             "secretd": "tests/secretd.rs"
@@ -539,6 +562,7 @@ CRATES = {
         "features": [],
         "lib": "anastro_telemetry",
         "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
         "name": "anastro-telemetry",
         "tests": {},
         "version": "0.1.0"
@@ -559,6 +583,7 @@ CRATES = {
         "features": [],
         "lib": None,
         "lib_root": None,
+        "license": "Apache-2.0",
         "name": "xtask",
         "tests": {},
         "version": "0.1.0"

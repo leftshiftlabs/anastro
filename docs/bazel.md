@@ -21,6 +21,10 @@ What Bazel speeds up:
 The sites stay outside Bazel: they are deployed on their own, and nothing
 built here uses them.
 
+For code generation, build `//crates/xtask`, then run
+`bazel-bin/crates/xtask/xtask codegen --check` from the checkout root. The command
+reads the committed files there; `bazel run` runs it in a runfiles directory.
+
 ## Set up
 
 Install [Bazelisk](https://github.com/bazelbuild/bazelisk), which reads

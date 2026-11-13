@@ -98,6 +98,7 @@ def workspace():
         crates[d] = {
             "name": pkg["name"],
             "version": pkg["version"],
+            "license": pkg.get("license") or "",
             "edition": pkg["edition"],
             "lib": targets["lib"],
             "lib_root": targets["lib_root"],
