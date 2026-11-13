@@ -46,6 +46,70 @@ const SWEEP: Duration = Duration::from_secs(5);
 /// How often a terminal's foreground process is looked at.
 const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 
+/// At most this many workspace mutations may occupy Tokio blocking threads.
+/// Acquiring a slot never waits, so a stuck filesystem cannot grow an
+/// unbounded queue of more work behind it.
+const WORKSPACE_MUTATION_LIMIT: usize = 4;
+
+#[derive(Clone)]
+struct WorkspaceMutations {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl WorkspaceMutations {
+    fn new(limit: usize) -> Self {
+        assert!(limit > 0);
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(limit)),
+        }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, WorkspaceMutationError> {
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| WorkspaceMutationError::Busy)?;
+        match tokio::task::spawn_blocking(move || {
+            // A timed-out host request drops its JoinHandle, not the blocking
+            // syscall. Keep the slot until the syscall itself returns.
+            let _permit = permit;
+            operation()
+        })
+        .await
+        {
+            Ok(result) => result.map_err(WorkspaceMutationError::Operation),
+            Err(error) => Err(WorkspaceMutationError::Join(error)),
+        }
+    }
+}
+
+impl Default for WorkspaceMutations {
+    fn default() -> Self {
+        Self::new(WORKSPACE_MUTATION_LIMIT)
+    }
+}
+
+#[derive(Debug)]
+enum WorkspaceMutationError {
+    Busy,
+    Operation(anyhow::Error),
+    Join(tokio::task::JoinError),
+}
+
+impl std::fmt::Display for WorkspaceMutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("workspace filesystem is busy; retry later"),
+            Self::Operation(error) => error.fmt(f),
+            Self::Join(error) => write!(f, "workspace filesystem task failed: {error}"),
+        }
+    }
+}
+
 pub enum Listen {
     #[cfg(target_os = "linux")]
     Vsock(u32),
@@ -62,6 +126,7 @@ const BROWSER_PROFILE: &str = "/Users/anastro/Library/Caches/anastro/browser";
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
     let browser = Arc::new(Browser::new(BROWSER_PROFILE, browser_env()));
+    let workspace_mutations = WorkspaceMutations::default();
     #[cfg(target_os = "macos")]
     tokio::spawn(crate::gateway::run());
     tokio::spawn({
@@ -90,7 +155,13 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                 if peer.cid() != VMADDR_CID_HOST {
                     continue;
                 }
-                tokio::spawn(handle(stream, sessions.clone(), browser.clone(), in_vm));
+                tokio::spawn(handle(
+                    stream,
+                    sessions.clone(),
+                    browser.clone(),
+                    workspace_mutations.clone(),
+                    in_vm,
+                ));
             }
         }
         Listen::Unix(path) => {
@@ -98,7 +169,13 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             let listener = tokio::net::UnixListener::bind(&path)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                tokio::spawn(handle(stream, sessions.clone(), browser.clone(), in_vm));
+                tokio::spawn(handle(
+                    stream,
+                    sessions.clone(),
+                    browser.clone(),
+                    workspace_mutations.clone(),
+                    in_vm,
+                ));
             }
         }
     }
@@ -112,6 +189,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
     sessions: Sessions,
     browser: Arc<Browser>,
+    workspace_mutations: WorkspaceMutations,
     in_vm: bool,
 ) {
     let (mut r, mut w) = tokio::io::split(stream);
@@ -228,13 +306,21 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 mode,
                 content,
             } => {
-                match crate::workspace_io::write_file(Path::new(WORKSPACE), &path, mode, &content) {
+                match workspace_mutations
+                    .run(move || {
+                        crate::workspace_io::write_file(Path::new(WORKSPACE), &path, mode, &content)
+                    })
+                    .await
+                {
                     Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
                     Err(e) => reply_error(&mut w, e).await,
                 }
             }
             GuestRequest::WorkspaceRemove { path } => {
-                match crate::workspace_io::remove_file(Path::new(WORKSPACE), &path) {
+                match workspace_mutations
+                    .run(move || crate::workspace_io::remove_file(Path::new(WORKSPACE), &path))
+                    .await
+                {
                     Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
                     Err(e) => reply_error(&mut w, e).await,
                 }
@@ -713,4 +799,181 @@ fn sync_all() -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn power_off() { /* Tart owns the VM's power state. */
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::{WORKSPACE_MUTATION_LIMIT, WorkspaceMutationError, WorkspaceMutations};
+
+    #[derive(Clone)]
+    struct BlockingGate(Arc<(Mutex<bool>, Condvar)>);
+
+    impl BlockingGate {
+        fn new() -> Self {
+            Self(Arc::new((Mutex::new(false), Condvar::new())))
+        }
+
+        fn wait(&self) {
+            let (open, changed) = &*self.0;
+            drop(
+                changed
+                    .wait_while(open.lock().expect("gate"), |open| !*open)
+                    .expect("gate"),
+            );
+        }
+
+        fn open(&self) {
+            let (open, changed) = &*self.0;
+            *open.lock().expect("gate") = true;
+            changed.notify_all();
+        }
+    }
+
+    impl Drop for BlockingGate {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocked_mutation_does_not_block_runtime_and_keeps_its_slot_when_cancelled() {
+        let mutations = WorkspaceMutations::new(1);
+        let gate = BlockingGate::new();
+        let worker_gate = gate.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let mutations = mutations.clone();
+            async move {
+                mutations
+                    .run(move || {
+                        started_tx.send(()).expect("test is listening");
+                        worker_gate.wait();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        started_rx.await.expect("blocking operation started");
+
+        timeout(
+            Duration::from_millis(250),
+            tokio::time::sleep(Duration::from_millis(10)),
+        )
+        .await
+        .expect("the async runtime remains responsive");
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(matches!(
+            mutations.run(|| Ok(())).await,
+            Err(WorkspaceMutationError::Busy)
+        ));
+
+        gate.open();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match mutations.run(|| Ok(())).await {
+                    Ok(()) => break,
+                    Err(WorkspaceMutationError::Busy) => tokio::task::yield_now().await,
+                    Err(error) => panic!("unexpected workspace mutation error: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the slot is released when the blocking operation returns");
+    }
+
+    #[tokio::test]
+    async fn mutation_limit_rejects_overload_without_exceeding_the_bound() {
+        const OVERLOAD: usize = 32;
+
+        let mutations = WorkspaceMutations::default();
+        let gate = BlockingGate::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut admitted = Vec::new();
+        for _ in 0..WORKSPACE_MUTATION_LIMIT {
+            let mutations = mutations.clone();
+            let gate = gate.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            let started_tx = started_tx.clone();
+            admitted.push(tokio::spawn(async move {
+                mutations
+                    .run(move || {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(now, Ordering::SeqCst);
+                        started_tx.send(()).expect("test is listening");
+                        gate.wait();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await
+            }));
+        }
+        for _ in 0..WORKSPACE_MUTATION_LIMIT {
+            started_rx.recv().await.expect("admitted operation started");
+        }
+
+        let overload_ran = Arc::new(AtomicBool::new(false));
+        let rejected = (0..OVERLOAD)
+            .map(|_| {
+                let mutations = mutations.clone();
+                let overload_ran = overload_ran.clone();
+                tokio::spawn(async move {
+                    mutations
+                        .run(move || {
+                            overload_ran.store(true, Ordering::SeqCst);
+                            Ok(())
+                        })
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+        timeout(Duration::from_secs(1), async {
+            for task in rejected {
+                assert!(matches!(
+                    task.await.expect("overload request task"),
+                    Err(WorkspaceMutationError::Busy)
+                ));
+            }
+        })
+        .await
+        .expect("overload is rejected promptly");
+        assert!(!overload_ran.load(Ordering::SeqCst));
+        assert_eq!(active.load(Ordering::SeqCst), WORKSPACE_MUTATION_LIMIT);
+        assert_eq!(maximum.load(Ordering::SeqCst), WORKSPACE_MUTATION_LIMIT);
+
+        gate.open();
+        for task in admitted {
+            task.await
+                .expect("admitted request task")
+                .expect("admitted mutation succeeds");
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn blocking_worker_panic_is_reported_and_releases_its_slot() {
+        let mutations = WorkspaceMutations::new(1);
+        let error = mutations
+            .run(|| -> anyhow::Result<()> { panic!("simulated filesystem worker panic") })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            WorkspaceMutationError::Join(ref error) if error.is_panic()
+        ));
+        mutations
+            .run(|| Ok(()))
+            .await
+            .expect("panic released the mutation slot");
+    }
 }
