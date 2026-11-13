@@ -146,6 +146,14 @@ when { (principal is User || principal is ServiceAccount) && resource has org_me
 permit (principal, action == Action::"create_project_service_account", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
+@id("create_pull_request_comment:project:editor")
+permit (principal, action == Action::"create_pull_request_comment", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("create_pull_request_comment:thread:project:editor")
+permit (principal is Thread, action == Action::"create_pull_request_comment", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
 @id("create_recovery_link:authenticated")
 permit (principal, action == Action::"create_recovery_link", resource)
 when { principal is User || principal is ServiceAccount };
@@ -682,6 +690,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 permit (principal, action == Action::"probe_mcp_server", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("pull_request_events:project:viewer")
+permit (principal, action == Action::"pull_request_events", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("put_git_settings:org:admin")
 permit (principal, action == Action::"put_git_settings", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
@@ -854,6 +866,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("set_pull_request_file_viewed:project:viewer")
 permit (principal, action == Action::"set_pull_request_file_viewed", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("set_pull_request_stack:project:editor")
+permit (principal, action == Action::"set_pull_request_stack", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("set_pull_request_stack:thread:project:editor")
+permit (principal is Thread, action == Action::"set_pull_request_stack", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("sign_out:public")
 permit (principal, action == Action::"sign_out", resource);

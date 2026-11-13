@@ -11000,6 +11000,38 @@
         ]
       }
     },
+    "/v1/threads/{id}/pull-requests/events": {
+      "get": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Database revisions change on signed webhooks. The initial event also repairs reconnects.",
+        "operationId": "pull_request_events",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pull request invalidations as SSE"
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
     "/v1/threads/{id}/pull-requests/open": {
       "post": {
         "tags": [
@@ -11057,6 +11089,80 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/stack": {
+      "put": {
+        "tags": [
+          "pull_requests"
+        ],
+        "operationId": "set_pull_request_stack",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetPullRequestStack"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
@@ -11312,6 +11418,99 @@
         },
         "x-roles": [
           "project:editor"
+        ]
+      }
+    },
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/comments": {
+      "post": {
+        "tags": [
+          "pull_requests"
+        ],
+        "summary": "Post a line comment or reply, preserving the same acting identity as reviews.",
+        "operationId": "create_pull_request_comment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateReviewComment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullRequestActed"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
         ]
       }
     },
@@ -14103,6 +14302,75 @@
           }
         }
       },
+      "CreateReviewComment": {
+        "type": "object",
+        "description": "A line comment, or a reply to an existing review comment.",
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The head that the reviewer read. Required for a new line comment."
+          },
+          "in_reply_to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "side": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DiffSide"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "start_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "start_side": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DiffSide"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "CreateServiceAccountToken": {
         "type": "object",
         "properties": {
@@ -14426,6 +14694,13 @@
           "pending",
           "approved",
           "expired"
+        ]
+      },
+      "DiffSide": {
+        "type": "string",
+        "enum": [
+          "LEFT",
+          "RIGHT"
         ]
       },
       "DrainHost": {
@@ -18889,6 +19164,23 @@
           }
         }
       },
+      "SetPullRequestStack": {
+        "type": "object",
+        "description": "Bottom to top, in merge order. An empty list clears the repository's stack.",
+        "required": [
+          "numbers"
+        ],
+        "properties": {
+          "numbers": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        }
+      },
       "SetSecret": {
         "type": "object",
         "description": "A secret's value: a new secret, or a new version of one.",
@@ -19764,6 +20056,15 @@
           "linked_at"
         ],
         "properties": {
+          "depends_on": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Merge after this linked pull request in the same repository.",
+            "minimum": 0
+          },
           "error": {
             "type": [
               "string",
@@ -19940,10 +20241,23 @@
             "format": "int64",
             "minimum": 0
           },
+          "outdated": {
+            "type": "boolean"
+          },
           "path": {
             "type": [
               "string",
               "null"
+            ]
+          },
+          "side": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DiffSide"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "state": {

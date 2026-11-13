@@ -9,7 +9,7 @@ use anastro_db::integrations::{self as store, MachineContext};
 use anastro_iroh_transport::Peer;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use uuid::Uuid;
 
@@ -21,6 +21,16 @@ pub fn router() -> Router<AppState> {
         .route(
             "/v1/agent/machines/{id}/git-credential",
             post(git_credential),
+        )
+        .route(
+            "/v1/agent/machines/{id}/git-commit",
+            post(super::git::commit).layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
+        )
+        .route(
+            "/v1/agent/machines/{id}/git/{owner}/{repo}/{*operation}",
+            get(super::git::proxy)
+                .post(super::git::proxy)
+                .layer(axum::extract::DefaultBodyLimit::max(64 << 20)),
         )
         .route("/v1/agent/machines/{id}/secrets", post(machine_secrets))
         .route("/v1/agent/machines/{id}/secrets/save", post(save_secret))
@@ -63,7 +73,7 @@ async fn git_credential(
             "only https remotes get credentials",
         ));
     }
-    match github::mint(i, db, &m, &req.host, req.path.as_deref()).await {
+    match github::mint(i, db, &m, &req.host, req.path.as_deref(), false).await {
         Ok(c) => Ok(Json(c)),
         Err(e) => {
             tracing::info!(machine = %m.id, host = req.host, path = ?req.path, error = %e, "refused a git credential");

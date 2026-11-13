@@ -54,3 +54,14 @@ test("checks add up in words", () => {
   expect(checksSummary([])).toBe("No checks");
   expect(checksSummary([c("success"), c("pending"), c("failure"), c("success")])).toBe("1 failing, 1 pending, 2 passing");
 });
+
+test("stack rows follow dependencies within their repository", async () => {
+  const {orderPullRequests} = await import("./pull-requests");
+  const rows = [
+    {repo:"acme/api",number:14,depends_on:13},
+    {repo:"other/api",number:13},
+    {repo:"acme/api",number:13,depends_on:12},
+    {repo:"acme/api",number:12},
+  ] as import("@/api/types").ThreadPullRequest[];
+  expect(orderPullRequests(rows).map((p) => `${p.repo}#${p.number}`)).toEqual(["acme/api#12","acme/api#13","acme/api#14","other/api#13"]);
+});

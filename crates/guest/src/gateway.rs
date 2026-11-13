@@ -1,4 +1,4 @@
-//! The inference gateway inside a machine (§17.4): the guest agent listens
+//! The inference and Git gateway inside a machine (§17.4, §19.2): the guest agent listens
 //! on the guest's loopback ([`GATEWAY_LISTEN`](anastro_agent_proto::secrets::GATEWAY_LISTEN), where `OPENAI_BASE_URL` and
 //! `ANTHROPIC_BASE_URL` point) and relays each connection, byte for byte, to
 //! the host's vsock port [`GATEWAY_PORT`]. The host agent there speaks HTTP

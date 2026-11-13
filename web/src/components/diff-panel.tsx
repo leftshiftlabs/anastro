@@ -33,6 +33,7 @@ import { gitPatch, pendingChanges, pendingFileDiff } from "@/lib/fs-patch";
 import { isTestFile, updateSettings, useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { GitCommit } from "./git-commit";
 import { DiffFileTree } from "./diff-file-tree";
 import { type LineCommentGroup, selectionSide, useLineComments } from "./line-comments";
 import { PREFERRED_HIGHLIGHTER, StyledDiffCodeView } from "./pierre";
@@ -616,6 +617,7 @@ export function DiffPanel({ machine: m }: { machine: Machine }) {
         <ScopeMenu scope={scope} scopes={scopes} onSelect={choose} />
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        <GitCommit machine={m.id} />
         {files.length > 0 && (
           <DiffStatLabel additions={stat.additions} deletions={stat.deletions} className="mr-1 text-2xs" layout="inline" />
         )}

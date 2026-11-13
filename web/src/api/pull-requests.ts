@@ -1,5 +1,6 @@
 import { queryOptions, useMutation, useQueryClient } from "@tanstack/react-query";
-import { pullPath } from "@/lib/pull-requests";
+import { useEffect } from "react";
+import { pullPath, splitRepo } from "@/lib/pull-requests";
 import { api, call } from "./client";
 import type { MergeMethod, PullRequestAction, ReviewVerdict } from "./types";
 
@@ -120,5 +121,36 @@ export function useAskForGuide(thread: string) {
           },
         }),
       ),
+  });
+}
+
+/** Webhook revisions invalidate every cached view, including file patches. */
+export function usePullRequestEvents(thread: string) {
+  const qc = useQueryClient();
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    const events = new EventSource(`/v1/threads/${thread}/pull-requests/events`);
+    events.addEventListener("pull-requests", () => { void qc.invalidateQueries({queryKey:["thread",thread]}); });
+    return () => events.close();
+  },[thread,qc]);
+}
+
+export function useCreateReviewComment(thread: string, repo: string, number: number) {
+  const refresh = useRefresh(thread);
+  return useMutation({
+    mutationFn: (body: import("./cluster").components["schemas"]["CreateReviewComment"]) => call(api.POST("/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/comments", {
+      params:{path:pullPath(thread,repo,number)}, body,
+    })),
+    onSuccess:refresh,
+  });
+}
+
+export function useSetPullRequestStack(thread: string) {
+  const refresh = useRefresh(thread);
+  return useMutation({
+    mutationFn: (v: {repo:string; numbers:number[]}) => call(api.PUT("/v1/threads/{id}/pull-requests/{owner}/{name}/stack", {
+      params:{path:{id:thread,...splitRepo(v.repo)}},body:{numbers:v.numbers},
+    })),
+    onSuccess:refresh,
   });
 }

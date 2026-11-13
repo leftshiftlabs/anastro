@@ -1702,3 +1702,326 @@ async fn a_threads_pull_requests(pool: PgPool) {
     assert_eq!(numbers, [20, 21]);
     assert_eq!(c.events("thread.pull_request_unlinked").await, 1);
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn inline_comments_stacks_and_webhook_invalidations(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    c.ok(
+        Method::POST,
+        &format!("/v1/projects/{}/repos", c.project),
+        c.alice,
+        Some(json!({"repo":"acme/api","write":true})),
+    )
+    .await;
+    let (thread, token) = c.thread().await;
+    let root = format!("/v1/threads/{thread}/pull-requests");
+    c.github
+        .pull("acme/api", 12, "Bottom", "anastro/base", "dave-gh");
+    c.github
+        .pull("acme/api", 13, "Top", "anastro/top", "dave-gh");
+    {
+        let mut github = c.github.state.lock().unwrap();
+        github.pulls.get_mut(&("acme/api".into(), 13)).unwrap().pr["base"]["ref"] =
+            json!("anastro/base");
+    }
+    for n in [12, 13] {
+        c.ok(
+            Method::POST,
+            &root,
+            c.bob.1,
+            Some(json!({"url":format!("acme/api#{n}")})),
+        )
+        .await;
+    }
+    let comments = format!("{root}/acme/api/12/comments");
+    let sha = c
+        .ok(Method::GET, &format!("{root}/acme/api/12"), c.carol, None)
+        .await["head_sha"]
+        .clone();
+    let body = json!({"body":"Check the boundary","path":"src/lib.rs","line":3,"side":"RIGHT","start_line":2,"start_side":"RIGHT","head_sha":sha});
+    assert_eq!(
+        c.call(Method::POST, &comments, c.carol, Some(body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        c.call(
+            Method::POST,
+            &comments,
+            c.bob.1,
+            Some({
+                let mut stale = body.clone();
+                stale["head_sha"] = json!("stale");
+                stale
+            })
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let posted = c
+        .ok(Method::POST, &comments, c.bob.1, Some(body.clone()))
+        .await;
+    assert_eq!(posted["acting_as"]["kind"], "app");
+    let detail = c
+        .ok(Method::GET, &format!("{root}/acme/api/12"), c.carol, None)
+        .await;
+    let id = detail["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["body"] == "Check the boundary")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    c.ok(
+        Method::POST,
+        &comments,
+        c.bob.1,
+        Some(json!({"body":"Follow-up","in_reply_to":id})),
+    )
+    .await;
+    // Thread tokens may comment as their acting user, but may not approve or merge.
+    let request = Request::post(&comments)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = c.api.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stack = format!("{root}/acme/api/stack");
+    assert_eq!(
+        c.call(
+            Method::PUT,
+            &stack,
+            c.carol,
+            Some(json!({"numbers":[12,13]}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        c.call(
+            Method::PUT,
+            &stack,
+            c.bob.1,
+            Some(json!({"numbers":[13,12]}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        c.call(
+            Method::PUT,
+            &stack,
+            c.bob.1,
+            Some(json!({"numbers":[12,12]}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    c.ok(
+        Method::PUT,
+        &stack,
+        c.bob.1,
+        Some(json!({"numbers":[12,13]})),
+    )
+    .await;
+    let list = c.ok(Method::GET, &root, c.carol, None).await;
+    assert_eq!(
+        list["pull_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["number"] == 13)
+            .unwrap()["depends_on"],
+        12
+    );
+    let merge = |n| format!("{root}/acme/api/{n}/actions");
+    assert_eq!(
+        c.call(
+            Method::POST,
+            &merge(13),
+            c.bob.1,
+            Some(json!({"action":"merge"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    c.ok(
+        Method::POST,
+        &merge(12),
+        c.bob.1,
+        Some(json!({"action":"merge"})),
+    )
+    .await;
+    c.ok(
+        Method::POST,
+        &merge(13),
+        c.bob.1,
+        Some(json!({"action":"merge"})),
+    )
+    .await;
+    assert_eq!(
+        c.github.state.lock().unwrap().pulls[&("acme/api".into(), 13)].pr["base"]["ref"],
+        "main"
+    );
+    let before = anastro_db::pull_requests::revision(c.state.db.as_ref().unwrap(), thread)
+        .await
+        .unwrap();
+    let webhook = json!({"installation":{"id":77},"repository":{"full_name":"acme/api"},"pull_request":{"number":12},"action":"synchronize"}).to_string();
+    for secret in ["wrong", WEBHOOK_SECRET] {
+        let request = Request::post("/v1/integrations/github/webhook")
+            .header("x-github-event", "pull_request")
+            .header(
+                "x-hub-signature-256",
+                sign_webhook(secret, webhook.as_bytes()),
+            )
+            .body(Body::from(webhook.clone()))
+            .unwrap();
+        let status = c.api.clone().oneshot(request).await.unwrap().status();
+        assert_eq!(
+            status,
+            if secret == "wrong" {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::NO_CONTENT
+            }
+        );
+        let after = anastro_db::pull_requests::revision(c.state.db.as_ref().unwrap(), thread)
+            .await
+            .unwrap();
+        assert_eq!(before == after, secret == "wrong");
+    }
+    // A signed event for a different installation does not invalidate this org.
+    let before = anastro_db::pull_requests::revision(c.state.db.as_ref().unwrap(), thread)
+        .await
+        .unwrap();
+    anastro_db::pull_requests::webhook_update(c.state.db.as_ref().unwrap(), 999, "acme/api", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        before,
+        anastro_db::pull_requests::revision(c.state.db.as_ref().unwrap(), thread)
+            .await
+            .unwrap()
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn brokered_commits_and_read_only_guest_credentials(pool: PgPool) {
+    let mut c = Cluster::new(pool).await;
+    // Keep the same KEK while enabling enforcement, before installing the app.
+    c.state.integrations = Some(Arc::new(
+        Integrations::new(Kek::generate(PURPOSE))
+            .with_github(Github::new(&c.github.url, &c.github.url), false)
+            .with_git_branch_enforcement(true),
+    ));
+    c.api = app(c.state.clone(), ServeOptions { ui_dir: None });
+    c.agent = agent::app(c.state.clone());
+    c.app_installed().await;
+    c.ok(
+        Method::POST,
+        &format!("/v1/projects/{}/repos", c.project),
+        c.alice,
+        Some(json!({"repo":"acme/api","write":true})),
+    )
+    .await;
+    let (status, _) = c.credential("acme/api.git").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        c.github.minted().last().unwrap().permissions["contents"],
+        "read"
+    );
+    assert_eq!(
+        c.github.minted().last().unwrap().permissions["pull_requests"],
+        "write"
+    );
+    let mut policy = c.ok(Method::GET, "/v1/orgs/acme/git", c.alice, None).await;
+    policy["trailers"] = json!(["Machine: {machine.name}"]);
+    c.ok(Method::PUT, "/v1/orgs/acme/git", c.alice, Some(policy))
+        .await;
+    sqlx::query("update integrations.git_tokens set guest_write = true")
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let old_token = c.github.minted().last().unwrap().token.clone();
+    c.credential("acme/api.git").await;
+    assert!(c.github.state.lock().unwrap().revoked.contains(&old_token));
+    let head = "a".repeat(40);
+    c.github
+        .state
+        .lock()
+        .unwrap()
+        .git_heads
+        .insert(("acme/api".into(), "anastro/task".into()), head.clone());
+    let mut request = json!({"repo":"acme/api","branch":"anastro/task","expected_head":head,"message":"Fix it","additions":[{"path":"src/lib.rs","contents":"aGVsbG8="}],"deletions":[]});
+    let (status, result) = c.host("/git-commit", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["acting_as"], "anastro-test[bot]");
+    assert_eq!(c.events("github.commit_created").await, 1);
+    let (status, _) = c.host("/git-commit", request.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "GitHub rejects the stale expectedHeadOid"
+    );
+    request["branch"] = json!("main");
+    assert_eq!(
+        c.host("/git-commit", request.clone()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    request["branch"] = json!("anastro/task");
+    request["repo"] = json!("other/private");
+    assert_eq!(
+        c.host("/git-commit", request.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    request["repo"] = json!("acme/api");
+    request["additions"][0]["path"] = json!("../escape");
+    assert_eq!(
+        c.host("/git-commit", request.clone()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let calls = c.github.state.lock().unwrap().git_commits.clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["message"]["body"]
+            .as_str()
+            .unwrap()
+            .matches("Machine: scratch")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls[0]["fileChanges"]["additions"][0]["contents"],
+        "aGVsbG8="
+    );
+    c.github
+        .state
+        .lock()
+        .unwrap()
+        .user_access
+        .insert("acme/api".into(), (true, true));
+    c.link_bob().await;
+    request["expected_head"] = result["sha"].clone();
+    request["additions"][0]["path"] = json!("src/lib.rs");
+    let (status, linked) = c.host("/git-commit", request).await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(linked["acting_as"], "alice-gh");
+    // The normal credential path remains read-only after a broker write.
+    c.credential("acme/api.git").await;
+    assert_eq!(
+        c.github.minted().last().unwrap().permissions["contents"],
+        "read"
+    );
+}

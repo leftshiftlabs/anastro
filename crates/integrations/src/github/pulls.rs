@@ -155,6 +155,8 @@ pub struct Comment {
     #[serde(default)]
     pub original_line: Option<u64>,
     #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
     pub diff_hunk: Option<String>,
     #[serde(default)]
     pub in_reply_to_id: Option<u64>,
@@ -442,6 +444,34 @@ impl Github {
         }
         let v = self.send(reqwest::Method::POST, &path, token, req).await?;
         decode(&path, v)
+    }
+
+    pub async fn create_review_comment(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        body: Value,
+    ) -> Result<Comment> {
+        let path = format!("{}/pulls/{number}/comments", pr_path(owner, repo)?);
+        let value = self.send(reqwest::Method::POST, &path, token, body).await?;
+        decode(&path, value)
+    }
+
+    pub async fn retarget_pull(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        base: &str,
+    ) -> Result<PullRequest> {
+        let path = format!("{}/pulls/{number}", pr_path(owner, repo)?);
+        let value = self
+            .send(reqwest::Method::PATCH, &path, token, json!({"base":base}))
+            .await?;
+        decode(&path, value)
     }
 
     /// Merge it, as long as its head is still `sha`.

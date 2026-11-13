@@ -132,6 +132,25 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(JSON.stringify(results[1])).toContain("ran pnpm test");
   });
 
+  it("runs Git workflow tools through the attached machine with quoted arguments", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const machine = {id:crypto.randomUUID(),name:"box",project:PROJECT,state:"running",thread};
+    fake.machines.set(machine.id,machine);
+    const h = host(fake,new Map([[thread,[
+      fauxAssistantMessage(fauxToolCall("git_branch",{machine:"box",cwd:"/workspace/repo",slug:"task"}),{stopReason:"toolUse"}),
+      fauxAssistantMessage(fauxToolCall("git_commit",{machine:"box",cwd:"/workspace/repo",message:"Fix 'quoted' value; $(never-run)"}),{stopReason:"toolUse"}),
+      fauxAssistantMessage("done"),
+    ]]]));
+    await h.create({thread_id:thread,project_id:PROJECT,access:"full",message:"commit it"});
+    await settled(h,thread);
+    const calls = fake.calls.filter((c) => c.path.endsWith("/bash"));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.body).toMatchObject({cmd:"cd '/workspace/repo' && git anastro-branch 'task'",commit:true});
+    expect(calls[1]!.body).toMatchObject({cmd:`cd '/workspace/repo' && git anastro-commit 'Fix '\"'\"'quoted'\"'\"' value; $(never-run)'`,commit:true});
+    expect(calls[1]!.headers["idempotency-key"]).toContain(`${thread}/`);
+  });
+
   it("opens, links and guides pull requests through apid as the thread", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();
@@ -152,6 +171,8 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
               fauxToolCall("pull_request_guide", { pull_request: "acme/api#40", summary: "Read the core first.", stops }),
               { stopReason: "toolUse" },
             ),
+            fauxAssistantMessage(fauxToolCall("pull_request_comment", {pull_request:"acme/api#40",body:"Check this",path:"src/lib.rs",line:3,side:"RIGHT",head_sha:"abc"}),{stopReason:"toolUse"}),
+            fauxAssistantMessage(fauxToolCall("pull_request_stack", {repo:"acme/api",numbers:[7,40]}),{stopReason:"toolUse"}),
             fauxAssistantMessage("done"),
           ],
         ],
@@ -167,6 +188,8 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     const guide = fake.calls.find((c) => c.path === `/v1/threads/${thread}/pull-requests/acme/api/40/guide`)!;
     expect(guide.method).toBe("PUT");
     expect(guide.body).toEqual({ summary: "Read the core first.", stops });
+    expect(fake.calls.find((c) => c.path.endsWith("/40/comments"))?.body).toEqual({body:"Check this",path:"src/lib.rs",line:3,side:"RIGHT",head_sha:"abc"});
+    expect(fake.calls.find((c) => c.path.endsWith("/acme/api/stack"))?.body).toEqual({numbers:[7,40]});
     const results = JSON.stringify((await log(h, thread)).filter((e) => e.kind === "pi.tool-result"));
     expect(results).toContain("opened acme/api#40: https://github.com/acme/api/pull/40");
     expect(results).toContain("linked acme/api#7: Linked");

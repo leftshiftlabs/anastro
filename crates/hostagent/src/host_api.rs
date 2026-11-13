@@ -1074,7 +1074,12 @@ mod tests {
                 Ok(MachineSecrets {
                     version: "v1".into(),
                     unchanged: false,
-                    env: [("GIT_AUTHOR_NAME".into(), "bot".into())].into(),
+                    env: [
+                        ("GIT_AUTHOR_NAME".into(), "bot".into()),
+                        ("ANASTRO_GIT_ENFORCE_BRANCH_PREFIX".into(), "true".into()),
+                        ("ANASTRO_GIT_BRANCH_PREFIX".into(), "anastro/".into()),
+                    ]
+                    .into(),
                     secrets: vec![
                         SecretValue {
                             name: "TOKEN".into(),
@@ -1398,6 +1403,61 @@ mod tests {
         until(&h.manager, &stop, |s| s[0].state == ObservedState::Stopped).await;
         delivery.release_stopped(&h.manager);
         assert!(!env.exists());
+    }
+
+    #[tokio::test]
+    async fn git_writes_are_checked_by_the_host_and_do_not_forward_guest_credentials() {
+        let h = host().await;
+        let id = Uuid::new_v4();
+        let source = Arc::new(FakeSource::default());
+        let workspace = h.manager.settings().workspaces.join(id.to_string());
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join(".dwfs.toml"),
+            "format = 1\n[[secret]]\nname = \"app-env\"\npath = \".env\"\n",
+        )
+        .unwrap();
+        let delivery =
+            crate::secrets::Delivery::new(source.clone(), h.manager.settings().workspaces.clone());
+        h.manager.set_secrets(delivery.clone());
+        let run = [desired(id, 1, DesiredState::Running, spec("box"))];
+        until(&h.manager, &run, |s| s[0].state == ObservedState::Running).await;
+        let m = h.manager.get(id).unwrap();
+        let packet = |branch: &str| {
+            let command = format!(
+                "{} {} refs/heads/{branch}\0report-status",
+                "a".repeat(40),
+                "b".repeat(40)
+            );
+            format!("{:04x}{command}0000PACK", command.len() + 4)
+        };
+        for (branch, want) in [
+            ("main", StatusCode::FORBIDDEN),
+            ("anastro/task", StatusCode::OK),
+        ] {
+            let request = hyper::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/git/acme/api.git/git-receive-pack")
+                .header(header::AUTHORIZATION, "Bearer guest-secret")
+                .header("x-api-key", "guest-secret")
+                .body(http_body_util::Full::new(Bytes::from(packet(branch))))
+                .unwrap();
+            let response = crate::gateway::forward(&delivery, &m, request).await;
+            assert_eq!(response.status(), want);
+        }
+        let seen = source.gateway.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "default-branch push never reached the broker"
+        );
+        assert_eq!(
+            seen[0],
+            (
+                format!("/v1/agent/machines/{id}/git/acme/api.git/git-receive-pack"),
+                String::new()
+            )
+        );
     }
 
     #[tokio::test]

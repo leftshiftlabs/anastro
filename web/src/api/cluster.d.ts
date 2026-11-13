@@ -3141,6 +3141,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/pull-requests/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Database revisions change on signed webhooks. The initial event also repairs reconnects. */
+        get: operations["pull_request_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}/pull-requests/open": {
         parameters: {
             query?: never;
@@ -3155,6 +3172,22 @@ export interface paths {
          *     linked account or as the app, and link it to the thread as opened from it.
          */
         post: operations["open_thread_pull_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/stack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["set_pull_request_stack"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3194,6 +3227,23 @@ export interface paths {
         put?: never;
         /** Merge, close, reopen, or mark ready for review. */
         post: operations["act_on_pull_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post a line comment or reply, preserving the same acting identity as reviews. */
+        post: operations["create_pull_request_comment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3612,8 +3662,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * A recovery link for a user who lost every passkey and device: a cluster
-         *     admin's, or an owner's of a shared org they're in. A sensitive action.
+         * A recovery link for a user who lost every passkey and device. Only a
+         *     cluster admin may issue it; organization ownership grants no account
+         *     recovery authority. A sensitive action.
          */
         post: operations["create_recovery_link"];
         delete?: never;
@@ -4053,6 +4104,21 @@ export interface components {
             name: string;
             role: components["schemas"]["ProjectRole"];
         };
+        /** @description A line comment, or a reply to an existing review comment. */
+        CreateReviewComment: {
+            body: string;
+            /** @description The head that the reviewer read. Required for a new line comment. */
+            head_sha?: string | null;
+            /** Format: int64 */
+            in_reply_to?: number | null;
+            /** Format: int64 */
+            line?: number | null;
+            path?: string | null;
+            side?: components["schemas"]["DiffSide"] | null;
+            /** Format: int64 */
+            start_line?: number | null;
+            start_side?: components["schemas"]["DiffSide"] | null;
+        };
         CreateServiceAccountToken: {
             /**
              * Format: int32
@@ -4159,6 +4225,8 @@ export interface components {
         };
         /** @enum {string} */
         DeviceLoginStatus: "pending" | "approved" | "expired";
+        /** @enum {string} */
+        DiffSide: "LEFT" | "RIGHT";
         /** @description `POST /v1/hosts/{host}/drain`. */
         DrainHost: {
             /**
@@ -5767,6 +5835,10 @@ export interface components {
         SetProjectRole: {
             role: components["schemas"]["ProjectRole"];
         };
+        /** @description Bottom to top, in merge order. An empty list clears the repository's stack. */
+        SetPullRequestStack: {
+            numbers: number[];
+        };
         /** @description A secret's value: a new secret, or a new version of one. */
         SetSecret: {
             /** @description Replaces the consumers it had; left out, they're kept. */
@@ -6088,6 +6160,11 @@ export interface components {
             unavailable: components["schemas"]["McpUnavailable"][];
         };
         ThreadPullRequest: {
+            /**
+             * Format: int64
+             * @description Merge after this linked pull request in the same repository.
+             */
+            depends_on?: number | null;
             error?: string | null;
             /** Format: date-time */
             linked_at: string;
@@ -6144,7 +6221,9 @@ export interface components {
             kind: components["schemas"]["TimelineKind"];
             /** Format: int64 */
             line?: number | null;
+            outdated?: boolean;
             path?: string | null;
+            side?: components["schemas"]["DiffSide"] | null;
             /** @description A review's verdict: `approved`, `changes_requested`, `commented`, `dismissed`. */
             state?: string | null;
             url?: string | null;
@@ -13714,6 +13793,26 @@ export interface operations {
             };
         };
     };
+    pull_request_events: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pull request invalidations as SSE */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     open_thread_pull_request: {
         parameters: {
             query?: never;
@@ -13754,6 +13853,47 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_pull_request_stack: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetPullRequestStack"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13868,6 +14008,50 @@ export interface operations {
                 };
             };
             /** @description Its head moved */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_pull_request_comment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                owner: string;
+                name: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateReviewComment"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestActed"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             409: {
                 headers: {
                     [name: string]: unknown;

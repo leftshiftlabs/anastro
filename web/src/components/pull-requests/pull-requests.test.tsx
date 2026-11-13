@@ -242,3 +242,14 @@ test("the Code tab shows its files in the diff view, and ticks them viewed", asy
   expect(screen.getByRole("checkbox", { name: "Viewed src/lib.rs" })).toBeChecked();
   expect(screen.queryAllByTestId("diff-body")).toHaveLength(0);
 });
+
+test("replies to GitHub review comments preserve the selected identity", async () => {
+  const api = fakeApi({"GET /v1/machines":[machine()],[`GET ${PR}`]:detail({acting_as:{kind:"user",login:"alice-gh",can_act:true}}),[`POST ${PR}/comments`]:{acting_as:{kind:"user",login:"alice-gh",can_act:true}}});
+  useUi.getState().inspectPullRequest("acme/api",12);
+  renderPanel();
+  fireEvent.click(await screen.findByRole("tab",{name:"Timeline"}));
+  fireEvent.click(await screen.findByRole("button",{name:"Reply on GitHub"}));
+  fireEvent.change(screen.getByLabelText("GitHub reply"),{target:{value:"Thanks, fixed."}});
+  fireEvent.click(screen.getByRole("button",{name:"Post reply as alice-gh"}));
+  await waitFor(() => expect(api.find("POST",`${PR}/comments`).map((call) => call.body)).toEqual([{body:"Thanks, fixed.",in_reply_to:601}]));
+});

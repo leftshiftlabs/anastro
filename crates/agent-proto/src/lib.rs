@@ -492,3 +492,5 @@ pub mod terminal {
         }
     }
 }
+
+pub mod git;

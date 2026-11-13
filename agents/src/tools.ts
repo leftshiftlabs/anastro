@@ -331,6 +331,21 @@ export function machineTools(deps: ToolDeps): Extension {
         return text(`moved ${describe(m)}`);
       }),
     }),
+    ...(["commit", "branch"] as const).map((action) => defineTool({
+      name:`git_${action}`,
+      description:action === "commit" ? "Commit staged regular files in a machine repository. Uses GitHub's signed API by default and synchronizes local HEAD, preserving unstaged changes. The branch must already be pushed. Honors the org's unsigned mode. Asks for approval in supervised threads." : "Create and switch to a branch using the org prefix and this thread's ID, or a supplied slug.",
+      parameters:obj({machine:str(),cwd:opt(str({description:"repository directory, default /workspace"})),message:opt(str()),slug:opt(str())}),
+      execute:run(async (a,info,cluster,api,context) => {
+        if (action === "commit" && !a.message?.trim()) return text("supply a commit message",true);
+        const quote = (value:string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+        const cmd = `cd ${quote(a.cwd ?? "/workspace")} && git anastro-${action}${action === "commit" ? ` ${quote(a.message!)}` : a.slug ? ` ${quote(a.slug)}` : ""}`;
+        const id = await resolve(cluster,info,a.machine,context);
+        const denied = await gate(deps,info,api,context,{tool:`git_${action}`,summary:cmd,args:a,subject:a.machine});
+        if (denied) return denied;
+        const result = await streamed(cluster,id,{cmd,commit:true},headers(info,api),api,context);
+        return text(result.output,result.exit_code !== 0);
+      }),
+    })),
     defineTool({
       name: "bash",
       description:
@@ -434,7 +449,7 @@ export const MACHINES_PROMPT =
   "or the user asks. Detaching allows idle spin-down, so keep a machine attached while its processes need to " +
   "stay alive. Every machine " +
   "has Nix with flakes: get tools with `nix shell nixpkgs#<pkg> -c <cmd>` or `nix profile install nixpkgs#<pkg>` " +
-  "inside it, rather than through machine_create's environment. A message in <activity> tags isn't from the person " +
+  "inside it, rather than through machine_create's environment. Use git_branch before changing a repository to name branches with the org prefix. Use git_commit for staged changes; it publishes a GitHub-verified commit unless the org chose unsigned commits. A message in <activity> tags isn't from the person " +
   "talking to you: it says what someone did to one of your machines outside this thread (saved a file, used a " +
   "terminal, ran a command, spun it down, detached it). It isn't a request; take it into account, and read again " +
   "any files it says changed before you edit them.";

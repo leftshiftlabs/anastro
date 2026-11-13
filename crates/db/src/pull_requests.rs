@@ -17,12 +17,13 @@ pub struct Link {
     pub linked_by: Option<Uuid>,
     pub linked_at: OffsetDateTime,
     pub guide: Option<Value>,
+    pub depends_on: Option<i64>,
 }
 
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "select thread_id, repo, number, source, linked_by, linked_at, guide \
+            "select thread_id, repo, number, source, linked_by, linked_at, guide, depends_on \
              from threads.pull_requests ",
             $rest
         )
@@ -177,4 +178,70 @@ pub async fn record_action(
     )
     .await
     .map(drop)
+}
+
+/// Serialize stack changes with links/unlinks and replace the whole repository's chain.
+pub async fn set_stack(
+    db: &Db,
+    thread: Uuid,
+    repo: &str,
+    numbers: &[i64],
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = sqlx::Acquire::begin(&mut *conn).await?;
+    sqlx::query("select id from threads.threads where id = $1 for update")
+        .bind(thread)
+        .execute(&mut *tx)
+        .await?;
+    let linked: Vec<i64> = sqlx::query_scalar(
+        "select number from threads.pull_requests where thread_id = $1 and repo = $2 for update",
+    )
+    .bind(thread)
+    .bind(repo)
+    .fetch_all(&mut *tx)
+    .await?;
+    if numbers.iter().any(|n| !linked.contains(n)) {
+        return Ok(false);
+    }
+    sqlx::query(
+        "update threads.pull_requests set depends_on = null where thread_id = $1 and repo = $2",
+    )
+    .bind(thread)
+    .bind(repo)
+    .execute(&mut *tx)
+    .await?;
+    for pair in numbers.windows(2) {
+        sqlx::query("update threads.pull_requests set depends_on = $4 where thread_id = $1 and repo = $2 and number = $3")
+            .bind(thread).bind(repo).bind(pair[1]).bind(pair[0]).execute(&mut *tx).await?;
+    }
+    emit_event(
+        &mut *tx,
+        "thread.pull_request_stack_changed",
+        &format!("thread:{thread}"),
+        json!({"thread":thread,"repo":repo,"numbers":numbers}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Signed deliveries affect only repositories of the installation's Anastro org.
+/// Check/status events may omit PR numbers; refresh all linked PRs of that repo.
+pub async fn webhook_update(
+    db: &Db,
+    installation: i64,
+    repo: &str,
+    number: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update threads.pull_requests p set revision = revision + 1 from threads.threads t, auth.projects project, integrations.github_installations i where p.thread_id = t.id and t.project_id = project.id and project.org_id = i.org_id and i.id = $1 and p.repo = $2 and ($3::bigint is null or p.number = $3)")
+        .bind(installation).bind(repo).bind(number).execute(&mut *conn).await?;
+    Ok(())
+}
+
+pub async fn revision(db: &Db, thread: Uuid) -> Result<String, sqlx::Error> {
+    let mut conn = db.read().await?;
+    let value: String = sqlx::query_scalar("select coalesce(string_agg(repo || '#' || number || ':' || revision || ':' || coalesce(depends_on::text, ''), ',' order by repo, number), '') from threads.pull_requests where thread_id = $1")
+        .bind(thread).fetch_one(&mut *conn).await?;
+    Ok(value)
 }

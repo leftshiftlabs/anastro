@@ -24,6 +24,9 @@
   findutils,
   gawk,
   gitMinimal,
+  gh,
+  writeShellScriptBin,
+  writeShellScript,
   gnugrep,
   gnused,
   gnutar,
@@ -112,6 +115,9 @@ let
       findutils
       gawk
       gitMinimal
+      (writeShellScriptBin "gh" ''
+        exec ${agent}/bin/git-credential-anastro gh ${gh}/bin/gh "$@"
+      '')
       gnugrep
       gnused
       gnutar
@@ -132,15 +138,39 @@ let
     ];
     ignoreCollisions = true;
   };
+  gitHook = writeShellScript "anastro-git-hook" (
+    builtins.replaceStrings
+      [ "@helper@" ]
+      [ "${agent}/bin/git-credential-anastro" ]
+      (builtins.readFile ../../crates/guest/src/git-hook.sh)
+  );
+  gitHooks = runCommand "anastro-git-hooks" { } ''
+    mkdir -p $out
+    for hook in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit \
+      prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push \
+      pre-receive update proc-receive post-receive post-update reference-transaction \
+      push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman \
+      p4-changelist p4-prepare-changelist p4-post-changelist post-index-change; do
+      ln -s ${gitHook} "$out/$hook"
+    done
+  '';
   closure = closureInfo {
     rootPaths = [
       env
       cacert
       fontsConf
+      gitHooks
     ];
   };
   # Git asks the host agent for credentials, per repository (§19.3).
   gitconfig = writeText "gitconfig" ''
+    [alias]
+      anastro-branch = !git-credential-anastro branch
+      anastro-commit = !git-credential-anastro commit
+    [core]
+      hooksPath = /etc/anastro/git-hooks
+    [url "http://127.0.0.1:7446/v1/git/"]
+      pushInsteadOf = https://github.com/
     [credential "https://github.com"]
     	helper = anastro
     	useHttpPath = true
@@ -206,6 +236,8 @@ runCommand "anastro-guest-rootfs.img"
     ln -s ${cacert}/etc/ssl/certs/ca-bundle.crt $root/etc/ssl/certs/ca-certificates.crt
     cp ${profile} $root/etc/profile
     cp ${gitconfig} $root/etc/gitconfig
+    mkdir -p $root/etc/anastro
+    ln -s ${gitHooks} $root/etc/anastro/git-hooks
     cp ${nixConf} $root/etc/nix/nix.conf
     ln -s ${fontsConf} $root/etc/fonts/fonts.conf
     printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/var/empty:/bin/false\n' > $root/etc/passwd

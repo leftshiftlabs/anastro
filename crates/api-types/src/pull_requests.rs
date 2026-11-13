@@ -86,6 +86,9 @@ pub struct PullRequestSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ThreadPullRequest {
+    /// Merge after this linked pull request in the same repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<u64>,
     /// `owner/name`, lowercase.
     pub repo: String,
     pub number: u64,
@@ -195,6 +198,10 @@ pub struct TimelineItem {
     pub line: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_hunk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<DiffSide>,
+    #[serde(default)]
+    pub outdated: bool,
     /// The comment a line comment answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_reply_to: Option<String>,
@@ -359,4 +366,38 @@ pub struct PullRequestActed {
 pub struct SetFileViewed {
     pub path: String,
     pub viewed: bool,
+}
+
+/// A line comment, or a reply to an existing review comment.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateReviewComment {
+    pub body: String,
+    #[serde(default)]
+    pub in_reply_to: Option<u64>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
+    #[serde(default)]
+    pub start_line: Option<u64>,
+    #[serde(default)]
+    pub start_side: Option<DiffSide>,
+    #[serde(default)]
+    pub side: Option<DiffSide>,
+    /// The head that the reviewer read. Required for a new line comment.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DiffSide {
+    Left,
+    Right,
+}
+
+/// Bottom to top, in merge order. An empty list clears the repository's stack.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SetPullRequestStack {
+    pub numbers: Vec<u64>,
 }

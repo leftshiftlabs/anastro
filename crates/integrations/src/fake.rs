@@ -51,6 +51,8 @@ pub struct GithubState {
     /// `owner/repo` → what the linked user may do there (pull, push).
     pub user_access: BTreeMap<String, (bool, bool)>,
     pub minted: Vec<Minted>,
+    pub git_heads: BTreeMap<(String, String), String>,
+    pub git_commits: Vec<Value>,
     pub revoked: Vec<String>,
     /// Requests with a bad or missing app JWT.
     pub bad_jwts: u32,
@@ -131,7 +133,7 @@ impl FakeGithub {
             )
             .route(
                 "/repos/{owner}/{repo}/pulls/{number}/comments",
-                get(review_comments),
+                get(review_comments).post(create_review_comment),
             )
             .route(
                 "/repos/{owner}/{repo}/pulls/{number}/merge",
@@ -423,7 +425,11 @@ async fn user_emails(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> 
     }
     let s = s.lock().unwrap();
     if s.emails_refused {
-        return forbidden();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"message":"contents write required"})),
+        )
+            .into_response();
     }
     let emails = s.emails.clone().unwrap_or_else(|| {
         vec![
@@ -703,6 +709,38 @@ async fn statuses(State(s): Gs, Path(p): Path<(String, String, String)>, h: Head
     )
 }
 
+async fn create_review_comment(
+    State(s): Gs,
+    Path(p): PullPath,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    act(
+        &State(s),
+        &h,
+        p,
+        "inline_comment",
+        body.clone(),
+        |pull, by| {
+            let mut comment = json!({"id":1000+pull.review_comments.len(),"body":body["body"],"user":{"login":by,"type":"User"},"created_at":"2026-01-04T00:00:00Z","path":body["path"],"line":body["line"],"side":body["side"],"in_reply_to_id":body["in_reply_to"]});
+            if let Some(reply) = body["in_reply_to"].as_u64() {
+                let Some(parent) = pull.review_comments.iter().find(|c| c["id"] == reply) else {
+                    return Err(unprocessable("comment is not on this PR"));
+                };
+                comment["path"] = parent["path"].clone();
+                comment["line"] = parent["line"].clone();
+            } else if body["commit_id"] != pull.pr["head"]["sha"]
+                || body["line"].as_u64().unwrap_or(0) == 0
+                || !pull.files.iter().any(|f| f["filename"] == body["path"])
+            {
+                return Err(unprocessable("invalid line comment"));
+            }
+            pull.review_comments.push(comment.clone());
+            Ok(comment)
+        },
+    )
+}
+
 async fn submit_review(
     State(s): Gs,
     Path(p): PullPath,
@@ -739,6 +777,17 @@ async fn merge_pull(
     h: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    {
+        let state = s.lock().unwrap();
+        if bearer(&h) != "ghu_usertoken"
+            && !state
+                .minted
+                .iter()
+                .any(|m| m.token == bearer(&h) && m.permissions["contents"] == "write")
+        {
+            return forbidden();
+        }
+    }
     act(&State(s), &h, p, "merge", body.clone(), |pull, by| {
         if pull.pr["state"] != "open" || pull.pr["draft"] == true {
             return Err((
@@ -779,6 +828,9 @@ async fn patch_pull(
             return Err(unprocessable(
                 "Cannot change the state of a merged pull request",
             ));
+        }
+        if let Some(base) = body["base"].as_str() {
+            pull.pr["base"]["ref"] = json!(base);
         }
         if let Some(state) = body["state"].as_str() {
             pull.pr["state"] = json!(state);
@@ -844,6 +896,44 @@ async fn graphql(State(s): Gs, h: HeaderMap, Json(body): Json<Value>) -> Respons
         .iter()
         .find(|(_, p)| p.pr["node_id"] == vars["id"])
         .map(|(k, _)| k.clone());
+    if query.contains("createCommitOnBranch") {
+        let input = &vars["input"];
+        let repo = input["branch"]["repositoryNameWithOwner"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if let Err(error) = token_actor(&st, &h, &repo, true) {
+            return error;
+        }
+        if !user
+            && !st
+                .minted
+                .iter()
+                .any(|m| m.token == bearer(&h) && m.permissions["contents"] == "write")
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"message":"contents write required"})),
+            )
+                .into_response();
+        }
+        let branch = input["branch"]["branchName"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if st
+            .git_heads
+            .get(&(repo.clone(), branch.clone()))
+            .map(String::as_str)
+            != input["expectedHeadOid"].as_str()
+        {
+            return graphql_error("expected head does not match");
+        }
+        st.git_commits.push(input.clone());
+        let sha = format!("{:040x}", st.git_commits.len());
+        st.git_heads.insert((repo, branch), sha.clone());
+        return Json(json!({"data":{"createCommitOnBranch":{"commit":{"oid":sha,"url":"https://github.com/acme/api/commit/signed","signature":{"isValid":true}}}}})).into_response();
+    }
     if query.contains("markPullRequestReadyForReview") {
         let Some(key) = node else {
             return graphql_error("Could not resolve to a node");

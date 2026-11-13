@@ -93,13 +93,13 @@ git push origin anastro/fix-auth-test
   repository from the project, or the person from it, revokes the tokens already minted.
 
 :::caution
-A token that can push can push to any branch, including the default one. Protect default branches
+Without host prefix enforcement, a token that can push can push to any branch, including the default one. Protect default branches
 with a GitHub ruleset that lets the app push only under your branch prefix.
 :::
 
-:::note[Not yet]
-The `gh` CLI in machines.
-:::
+The `gh` CLI in Linux machines uses the same broker. Run it from a repository, set `GH_REPO`,
+or pass `--repo owner/name`. It gets a short-lived installation token for that repository in its
+process environment and acts as the app. It does not save login credentials to the workspace.
 
 ## Link your GitHub account
 
@@ -142,10 +142,20 @@ Machines get these as environment variables in every command and terminal: `GIT_
 `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `ANASTRO_GIT_BRANCH_PREFIX` and
 `ANASTRO_GIT_TRAILERS`.
 
-:::note[Not yet]
-Nothing enforces the branch prefix or adds the trailers yet; they're there for the agent and your
-scripts to use. Commits verified by GitHub (made through GitHub's API) aren't built either.
-:::
+Create a branch with `git anastro-branch [slug]`; without a slug it uses the thread or machine ID.
+Ordinary commits get the org's trailers from the guest's commit-message hook.
+
+Stage files with `git add`, push the branch once, then use `git anastro-commit 'Message'` or the
+Diff panel's **Commit** button. By default, this creates a commit through GitHub's signed API as
+your linked account, or the app. It checks the remote head and synchronizes local HEAD while
+preserving unstaged changes. GitHub controls the signed identity; the author and committer
+settings above apply to ordinary local commits. The org can select unsigned commits instead.
+The signed file API supports regular files; use unsigned Git commits for executable files,
+symlinks, submodules, or mode changes.
+
+Operators can enable `[git] enforce_branch_prefix = true`. The host rejects every push ref outside
+the org prefix. Guest credentials then have read-only contents access, and write credentials stay
+in the broker. The proxy accepts pushes up to 64 MiB per request.
 
 ## Pull requests on a thread
 
@@ -171,10 +181,15 @@ or **Reopen**; **Close** and the rest are under **⋯**. The tab says who you'll
 GitHub account is linked, otherwise the app's bot, where the project has the repository read-write.
 Editors can act; viewers can read.
 
-:::note[Not yet]
-Pull request status pushed from GitHub's webhooks
-(the tabs read GitHub every minute while open), and inline review comments.
-:::
+Signed GitHub webhooks refresh open PR panels. Without webhooks, panels refresh once per minute.
+In **Code**, select a line in the gutter and choose **Post on GitHub**. Replies are available in
+**Timeline**. Each action shows the GitHub identity it uses.
+
+Use **Set stack order** in **Linked pull requests** to record the merge order, bottom to top.
+Link every layer first, and make each PR target the preceding layer's branch. Merge refuses a
+layer until its dependency has merged, then retargets it to the preceding PR's base. Anastro does
+not rebase or force-push stack branches. Agents use `pull_request_stack` and `pull_request_comment`;
+publishing a comment asks for approval in supervised threads.
 
 ## Next
 

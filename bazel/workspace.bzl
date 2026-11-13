@@ -355,7 +355,8 @@ CRATES = {
         "lib_root": "src/lib.rs",
         "name": "anastro-guest",
         "tests": {
-            "agent": "tests/agent.rs"
+            "agent": "tests/agent.rs",
+            "git": "tests/git.rs"
         },
         "version": "0.1.0"
     },

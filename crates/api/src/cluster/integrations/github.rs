@@ -619,11 +619,25 @@ async fn github_webhook(
                 _ => record_installation(db, &inst).await?,
             }
         }
-        "pull_request" | "check_suite" | "check_run" | "status" => {
+        "pull_request"
+        | "pull_request_review"
+        | "pull_request_review_comment"
+        | "check_suite"
+        | "check_run"
+        | "status" => {
             let repo = v["repository"]["full_name"]
                 .as_str()
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            if let Some(installation) = v["installation"]["id"].as_i64() {
+                anastro_db::pull_requests::webhook_update(
+                    db,
+                    installation,
+                    &repo,
+                    v["pull_request"]["number"].as_i64(),
+                )
+                .await?;
+            }
             let mut conn = db.write().await?;
             anastro_db::emit_event(
                 &mut *conn,
@@ -1238,6 +1252,17 @@ pub(super) async fn git_env(
     env.insert("GIT_COMMITTER_NAME".into(), committer.0);
     env.insert("GIT_COMMITTER_EMAIL".into(), committer.1);
     env.insert("ANASTRO_GIT_BRANCH_PREFIX".into(), settings.branch_prefix);
+    env.insert("ANASTRO_GIT_SIGNING".into(), settings.signing);
+    env.insert(
+        "ANASTRO_GIT_SLUG".into(),
+        m.thread_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| m.id.to_string()),
+    );
+    env.insert(
+        "ANASTRO_GIT_ENFORCE_BRANCH_PREFIX".into(),
+        i.enforce_branch_prefix.to_string(),
+    );
     if !trailers.is_empty() {
         env.insert("ANASTRO_GIT_TRAILERS".into(), trailers.join("\n"));
     }
@@ -1326,8 +1351,12 @@ pub(super) async fn mint(
     m: &MachineContext,
     host: &str,
     path: Option<&str>,
+    broker_write: bool,
 ) -> Result<anastro_agent_proto::secrets::GitCredential, ApiError> {
     let settings = i.github()?;
+    if i.enforce_branch_prefix {
+        revoke_guest_writes(i, db).await?;
+    }
     let forbidden = |m: String| ApiError::new(StatusCode::FORBIDDEN, m);
     let web_host = settings
         .api
@@ -1376,9 +1405,21 @@ pub(super) async fn mint(
             }
         }
     }
+    // Raw credentials cannot bypass the host's push policy. The broker keeps
+    // contents-write tokens outside the guest when enforcement is on.
+    let contents = if i.enforce_branch_prefix && !broker_write {
+        "read"
+    } else {
+        access.as_str()
+    };
     let token = settings
         .api
-        .installation_token(&app.key, repo.installation_id as u64, &name, access)
+        .installation_token_with(
+            &app.key,
+            repo.installation_id as u64,
+            &name,
+            serde_json::json!({"contents":contents,"pull_requests":access.as_str(),"metadata":"read"}),
+        )
         .await
         .map_err(github_error)?;
     let id = Uuid::now_v7();
@@ -1393,6 +1434,7 @@ pub(super) async fn mint(
             acting_as: m.acting_as,
             repo: full.clone(),
             write: access == Access::Write,
+            guest_write: contents == "write" && !broker_write,
             installation: repo.installation_id,
             sealed: i.seal(&format!("git_token:{id}"), &token.token),
             expires_at: token.expires_at,
@@ -1407,8 +1449,28 @@ pub(super) async fn mint(
     })
 }
 
+async fn revoke_guest_writes(i: &Integrations, db: &Db) -> Result<(), ApiError> {
+    for row in store::guest_write_tokens(db).await? {
+        let token: String = i.open(
+            &format!("git_token:{}", row.id),
+            &row.wrapped_dek,
+            &row.ciphertext,
+        )?;
+        i.github()?
+            .api
+            .revoke_token(&token)
+            .await
+            .map_err(github_error)?;
+        store::mark_revoked(db, row.id).await?;
+    }
+    Ok(())
+}
+
 /// Revoke on GitHub the unexpired tokens whose access is gone (§19.3).
 pub(super) async fn revoke_lost(i: &Arc<Integrations>, db: &Db) -> Result<(), ApiError> {
+    if i.enforce_branch_prefix {
+        revoke_guest_writes(i, db).await?;
+    }
     let api = &i.github()?.api;
     for t in store::tokens_to_revoke(db).await? {
         let token: String = i.open(

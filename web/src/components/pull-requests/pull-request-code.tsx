@@ -7,17 +7,20 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useMemo, useState } from "react";
 import { errorMessage } from "@/api/client";
-import { pullRequestFilesQuery, useSetFileViewed } from "@/api/pull-requests";
-import type { PullRequestDetail } from "@/api/types";
+import { pullRequestFilesQuery, useCreateReviewComment, useSetFileViewed } from "@/api/pull-requests";
+import type { PullRequestDetail, TimelineItem } from "@/api/types";
 import { codeContext } from "@/lib/chat-context";
 import { diffSelection } from "@/lib/diff-comments";
 import { buildFileDiffIdentityKey, DIFF_THEMES, fnv1a32, getRenderablePatch, resolveFileDiffPath } from "@/lib/diff-rendering";
 import { pullRequestPatch } from "@/lib/pull-requests";
 import { useUi } from "@/lib/store";
+import { Markdown } from "../chat/markdown";
 import { DiffPanelLoadingState } from "../diff-panel";
 import { type LineCommentGroup, selectionSide, useLineComments } from "../line-comments";
 import { PREFERRED_HIGHLIGHTER, StyledDiffCodeView } from "../pierre";
 import { Button } from "../ui/button";
+
+type PrComments = LineCommentGroup & { github?: TimelineItem[] };
 
 export function PullRequestCode({ thread, d }: { thread: string; d: PullRequestDetail }) {
   const theme = useUi((s) => s.theme);
@@ -25,7 +28,15 @@ export function PullRequestCode({ thread, d }: { thread: string; d: PullRequestD
   const q = useQuery(pullRequestFilesQuery(thread, d.repo, d.number));
   const setViewed = useSetFileViewed(thread, d.repo, d.number);
   const [selectedLines, setSelectedLines] = useState<{ id: string; range: SelectedLineRange } | null>(null);
-  const comments = useLineComments(thread, () => setSelectedLines(null));
+  const postComment = useCreateReviewComment(thread,d.repo,d.number);
+  const comments = useLineComments(thread, () => setSelectedLines(null), d.acting_as.can_act ? {
+    label:`Post on GitHub as ${d.acting_as.login}`,
+    send: (c) => {
+      const file = parsed.find((f) => c.item === `pr:${d.number}:${buildFileDiffIdentityKey(f)}`);
+      if (!file) throw new Error("Reload the changed file before commenting");
+      return postComment.mutateAsync({body:c.text,path:resolveFileDiffPath(file),line:c.line,side:c.side === "deletions" ? "LEFT" : "RIGHT",head_sha:d.head_sha,...(c.startLine ? {start_line:c.startLine,start_side:c.startSide === "deletions" ? "LEFT" : "RIGHT"}: {})});
+    },
+  } : undefined);
   // Your own opening and closing, over what being viewed implies.
   const [toggled, setToggled] = useState<ReadonlyMap<string, boolean>>(new Map());
   const files = q.data?.files;
@@ -48,18 +59,27 @@ export function PullRequestCode({ thread, d }: { thread: string; d: PullRequestD
   const viewedCount = q.data.files.filter((f) => f.viewed === "viewed").length;
   const isCollapsed = (path: string) => toggled.get(path) ?? byPath.get(path)?.viewed === "viewed";
   const toggle = (path: string) => setToggled((t) => new Map(t).set(path, !isCollapsed(path)));
-  const items: CodeViewDiffItem<LineCommentGroup>[] = parsed.map((fileDiff) => {
+  const timelineVersion = fnv1a32(JSON.stringify(d.timeline));
+  const items: CodeViewDiffItem<PrComments>[] = parsed.map((fileDiff) => {
     const key = buildFileDiffIdentityKey(fileDiff);
     const path = resolveFileDiffPath(fileDiff);
     const collapsed = isCollapsed(path);
     const at = `pr:${d.number}:${key}`;
+    const annotations: {side:"additions"|"deletions";lineNumber:number;metadata:PrComments}[] = comments.annotations(at);
+    for (const comment of d.timeline) {
+      if (comment.kind !== "review_comment" || comment.path !== path || !comment.line || comment.outdated) continue;
+      const side = comment.side === "LEFT" ? "deletions" : "additions";
+      const existing = annotations.find((a) => a.side === side && a.lineNumber === comment.line);
+      if (existing) (existing.metadata.github ??= []).push(comment);
+      else annotations.push({side,lineNumber:comment.line,metadata:{entries:[],github:[comment]}});
+    }
     return {
       id: key,
       type: "diff",
       fileDiff,
       collapsed,
-      annotations: comments.annotations(at),
-      version: fnv1a32(`${key}:${collapsed ? 1 : 0}:${byPath.get(path)?.viewed ?? ""}:${comments.signature(at)}`),
+      annotations,
+      version: fnv1a32(`${key}:${collapsed ? 1 : 0}:${byPath.get(path)?.viewed ?? ""}:${comments.signature(at)}:${d.updated_at}:${timelineVersion}`),
     };
   });
   const pathOf = new Map(parsed.map((f) => [buildFileDiffIdentityKey(f), resolveFileDiffPath(f)]));
@@ -75,6 +95,7 @@ export function PullRequestCode({ thread, d }: { thread: string; d: PullRequestD
       item: `pr:${d.number}:${context.item.id}`,
       side: selectionSide(range),
       line: range.end,
+      ...(range.start !== range.end ? {startLine:range.start,startSide:range.side} : {}),
       rangeLabel: lines.rangeLabel,
       context: codeContext(`${d.repo}#${d.number} ${resolveFileDiffPath(f)}`, lines.start, lines.end, lines.diff, "diff"),
     });
@@ -141,7 +162,15 @@ export function PullRequestCode({ thread, d }: { thread: string; d: PullRequestD
           }}
           selectedLines={selectedLines}
           onSelectedLinesChange={setSelectedLines}
-          renderAnnotation={(...[annotation]) => comments.render(annotation.metadata)}
+          renderAnnotation={(...[annotation]) => <>
+            {annotation.metadata.entries.length > 0 && comments.render(annotation.metadata)}
+            {annotation.metadata.github && <div className="border-y border-border/50 bg-muted/30 p-3 text-xs">
+            {annotation.metadata.github.map((comment) => <div key={comment.id}>
+              <a href={comment.url ?? undefined} target="_blank" rel="noreferrer" className="text-muted-foreground">{comment.author?.login ?? "GitHub"} on GitHub</a>
+              <Markdown text={comment.body} />
+            </div>)}
+          </div>}
+          </>}
           options={{
             diffStyle: prefs.layout === "split" ? "split" : "unified",
             lineDiffType: "none",

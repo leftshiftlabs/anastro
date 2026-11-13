@@ -8,11 +8,12 @@ use std::sync::Mutex;
 
 use anastro_api_types::Problem;
 use anastro_api_types::pull_requests::{
-    ActingKind, CheckState, ChecksState, GithubActingAs, GuideStop, LinkPullRequest, LinkSource,
-    MergeMethod, OpenPullRequest, PullRequestActed, PullRequestAction, PullRequestActionRequest,
-    PullRequestActor, PullRequestCheck, PullRequestDetail, PullRequestFile, PullRequestFiles,
-    PullRequestGuide, PullRequestState, PullRequestSummary, ReviewVerdict, SetFileViewed,
-    SubmitReview, ThreadPullRequest, ThreadPullRequests, TimelineItem, TimelineKind, ViewedState,
+    ActingKind, CheckState, ChecksState, CreateReviewComment, DiffSide, GithubActingAs, GuideStop,
+    LinkPullRequest, LinkSource, MergeMethod, OpenPullRequest, PullRequestActed, PullRequestAction,
+    PullRequestActionRequest, PullRequestActor, PullRequestCheck, PullRequestDetail,
+    PullRequestFile, PullRequestFiles, PullRequestGuide, PullRequestState, PullRequestSummary,
+    ReviewVerdict, SetFileViewed, SetPullRequestStack, SubmitReview, ThreadPullRequest,
+    ThreadPullRequests, TimelineItem, TimelineKind, ViewedState,
 };
 use anastro_db::Db;
 use anastro_db::integrations::{self as store, Repo};
@@ -41,6 +42,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(act_on_pull_request))
         .routes(routes!(set_pull_request_file_viewed))
         .routes(routes!(put_pull_request_guide))
+        .routes(routes!(create_pull_request_comment))
+        .routes(routes!(set_pull_request_stack))
+        .routes(routes!(pull_request_events))
 }
 
 /// Installation tokens by installation, repository name and write, until
@@ -101,8 +105,8 @@ fn project_of(r: &Resource) -> Result<Uuid, ApiError> {
 
 impl Integrations {
     /// An installation token for the repository: pull requests at `write`,
-    /// contents, checks and statuses read (checks and statuses left out for
-    /// an app without them).
+    /// contents at `write` for merges, checks and statuses read (checks and
+    /// statuses left out for an app without them).
     async fn repo_token(
         &self,
         app: &LoadedApp,
@@ -118,7 +122,7 @@ impl Integrations {
         let api = &self.github()?.api;
         let pr = if write { "write" } else { "read" };
         let mut permissions = json!({
-            "contents": "read", "pull_requests": pr, "metadata": "read",
+            "contents": pr, "pull_requests": pr, "metadata": "read",
             "checks": "read", "statuses": "read",
         });
         let inst = t.repo.installation_id as u64;
@@ -369,6 +373,7 @@ async fn row(
         Err(e) => (None, Some(e.detail.unwrap_or_default())),
     };
     Ok(ThreadPullRequest {
+        depends_on: l.depends_on.map(|n| n as u64),
         url: url(i, &l.repo, number)?,
         repo: l.repo,
         number,
@@ -475,6 +480,7 @@ async fn link_thread_pull_request(
         .await?
         .expect("just linked");
     Ok(Json(ThreadPullRequest {
+        depends_on: l.depends_on.map(|n| n as u64),
         url: url(i, &t.full, number)?,
         repo: t.full,
         number,
@@ -579,6 +585,7 @@ async fn open_thread_pull_request(
         .await?
         .expect("just linked");
     Ok(Json(ThreadPullRequest {
+        depends_on: l.depends_on.map(|n| n as u64),
         url: pr.html_url.clone(),
         repo: t.full,
         number: pr.number,
@@ -621,6 +628,8 @@ fn timeline(
             path: None,
             line: None,
             diff_hunk: None,
+            side: None,
+            outdated: false,
             in_reply_to: None,
             url: c.html_url,
         });
@@ -636,6 +645,8 @@ fn timeline(
             path: None,
             line: None,
             diff_hunk: None,
+            side: None,
+            outdated: false,
             in_reply_to: None,
             url: r.html_url,
         });
@@ -655,6 +666,14 @@ fn timeline(
                 line: c.line.or(c.original_line),
                 path: c.path,
                 diff_hunk: c.diff_hunk,
+                side: c.side.as_deref().map(|s| {
+                    if s == "LEFT" {
+                        DiffSide::Left
+                    } else {
+                        DiffSide::Right
+                    }
+                }),
+                outdated: kind == TimelineKind::ReviewComment && c.line.is_none(),
                 in_reply_to: c.in_reply_to_id.map(|id| id.to_string()),
                 url: c.html_url,
             });
@@ -1012,12 +1031,34 @@ async fn act_on_pull_request(
     let conflict = |m: &str| ApiError::new(StatusCode::CONFLICT, m);
     let action = match req.action {
         PullRequestAction::Merge => {
+            let mut retargeted = None;
             if let Some(sha) = &req.head_sha
                 && *sha != pr.head.sha
             {
                 return Err(conflict(
                     "its head moved since you looked: look again before merging",
                 ));
+            }
+            if let Some(parent) = links::get(db, thread.id, &t.full, number as i64)
+                .await?
+                .and_then(|l| l.depends_on)
+            {
+                let dependency = api
+                    .pull(&read, &t.owner, &t.name, parent as u64)
+                    .await
+                    .map_err(github_error)?
+                    .ok_or_else(|| not_found(&t, parent as u64))?;
+                if !dependency.merged {
+                    return Err(conflict(
+                        "merge the preceding pull request in the stack first",
+                    ));
+                }
+                if pr.base.name == dependency.head.name {
+                    api.retarget_pull(&token, &t.owner, &t.name, number, &dependency.base.name)
+                        .await
+                        .map_err(github_error)?;
+                    retargeted = Some(dependency.base.name);
+                }
             }
             let method = match req.merge_method.unwrap_or(MergeMethod::Squash) {
                 MergeMethod::Merge => gh::MergeMethod::Merge,
@@ -1032,6 +1073,11 @@ async fn act_on_pull_request(
                         message,
                     } => conflict(&message),
                     e => github_error(e),
+                }).map_err(|mut error| {
+                    if let Some(base) = retargeted {
+                        error.detail = Some(format!("{} Its base was already moved to {base}; that change remains on GitHub.", error.detail.unwrap_or_default()));
+                    }
+                    error
                 })?;
             "merge"
         }
@@ -1207,4 +1253,185 @@ mod tests {
             Some(ChecksState::Failure)
         );
     }
+}
+
+/// Post a line comment or reply, preserving the same acting identity as reviews.
+#[utoipa::path(post, path = "/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/comments",
+    tag = "pull_requests", operation_id = "create_pull_request_comment",
+    extensions(("x-roles" = json!(["project:editor", "thread"])), ("x-resource" = json!({"kind":"thread", "path":"id"}))),
+    params(("id" = Uuid, Path), ("owner" = String, Path), ("name" = String, Path), ("number" = u64, Path)),
+    request_body = CreateReviewComment, responses((status = 200, body = PullRequestActed), (status = 400, body = Problem), (status = 409, body = Problem)))]
+async fn create_pull_request_comment(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(access): Extension<Access>,
+    Extension(thread): Extension<Resource>,
+    Path((_thread, owner, name, number)): Path<(Uuid, String, String, u64)>,
+    Json(req): Json<CreateReviewComment>,
+) -> Result<Json<PullRequestActed>, ApiError> {
+    if req.body.trim().is_empty() || req.body.len() > 65536 {
+        return Err(bad("a comment needs 1 to 65536 bytes"));
+    }
+    let (t, a, token) = acting_on(&state, &principal, &access, &thread, &owner, &name).await?;
+    let (i, _) = integrations(&state)?;
+    let api = &i.github()?.api;
+    let payload = if let Some(reply) = req.in_reply_to {
+        if reply == 0
+            || req.path.is_some()
+            || req.line.is_some()
+            || req.start_line.is_some()
+            || req.start_side.is_some()
+            || req.side.is_some()
+            || req.head_sha.is_some()
+        {
+            return Err(bad("a reply takes only body and in_reply_to"));
+        }
+        // GitHub checks the reply belongs to this pull request.
+        json!({"body":req.body.trim(),"in_reply_to":reply})
+    } else {
+        let path = req
+            .path
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| bad("a line comment needs a path"))?;
+        let line = req
+            .line
+            .filter(|n| *n > 0)
+            .ok_or_else(|| bad("a line comment needs a positive line"))?;
+        let sha = req
+            .head_sha
+            .ok_or_else(|| bad("a line comment needs the head_sha you read"))?;
+        let pr = api
+            .pull(&token, &t.owner, &t.name, number)
+            .await
+            .map_err(github_error)?
+            .ok_or_else(|| not_found(&t, number))?;
+        if pr.head.sha != sha {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "its head moved: reload the diff before commenting",
+            ));
+        }
+        let side = req.side.unwrap_or(DiffSide::Right);
+        let mut payload =
+            json!({"body":req.body.trim(),"path":path,"line":line,"side":side,"commit_id":sha});
+        if req.start_line.is_some() != req.start_side.is_some() {
+            return Err(bad("a range needs both start_line and start_side"));
+        }
+        if let Some(start) = req.start_line {
+            if start == 0 || (req.start_side == Some(side) && start > line) {
+                return Err(bad("invalid comment range"));
+            }
+            payload["start_line"] = json!(start);
+            payload["start_side"] = json!(req.start_side);
+        }
+        payload
+    };
+    api.create_review_comment(&token, &t.owner, &t.name, number, payload)
+        .await
+        .map_err(github_error)?;
+    audit(&state, &thread, &t, number, "inline_comment", &a).await?;
+    Ok(Json(PullRequestActed { acting_as: a.view }))
+}
+
+#[utoipa::path(put, path = "/v1/threads/{id}/pull-requests/{owner}/{name}/stack",
+    tag = "pull_requests", operation_id = "set_pull_request_stack",
+    extensions(("x-roles" = json!(["project:editor", "thread"])), ("x-resource" = json!({"kind":"thread","path":"id"}))),
+    params(("id" = Uuid, Path), ("owner" = String, Path), ("name" = String, Path)), request_body = SetPullRequestStack,
+    responses((status = 204), (status = 400, body = Problem), (status = 409, body = Problem)))]
+async fn set_pull_request_stack(
+    State(state): State<AppState>,
+    Extension(thread): Extension<Resource>,
+    Path((_thread, owner, name)): Path<(Uuid, String, String)>,
+    Json(req): Json<SetPullRequestStack>,
+) -> Result<StatusCode, ApiError> {
+    let (i, db) = integrations(&state)?;
+    let t = target(db, project_of(&thread)?, &owner, &name).await?;
+    let mut unique = std::collections::HashSet::new();
+    if req.numbers.len() > 50
+        || req
+            .numbers
+            .iter()
+            .any(|n| *n == 0 || *n > i64::MAX as u64 || !unique.insert(*n))
+    {
+        return Err(bad(
+            "a stack takes at most 50 distinct positive pull request numbers",
+        ));
+    }
+    let app = i.app(db).await?;
+    let token = i.repo_token(&app, &t, false).await?;
+    let mut previous: Option<gh::PullRequest> = None;
+    for n in &req.numbers {
+        let pr = i
+            .github()?
+            .api
+            .pull(&token, &t.owner, &t.name, *n)
+            .await
+            .map_err(github_error)?
+            .ok_or_else(|| not_found(&t, *n))?;
+        if let Some(parent) = previous
+            && (pr.base.name != parent.head.name
+                || parent
+                    .head
+                    .repo
+                    .as_ref()
+                    .map(|r| r.full_name.to_ascii_lowercase())
+                    .as_deref()
+                    != Some(t.full.as_str()))
+        {
+            return Err(bad(
+                "each stack layer must target the preceding layer's branch in this repository",
+            ));
+        }
+        previous = Some(pr);
+    }
+    if !links::set_stack(
+        db,
+        thread.id,
+        &t.full,
+        &req.numbers.iter().map(|n| *n as i64).collect::<Vec<_>>(),
+    )
+    .await?
+    {
+        return Err(bad(
+            "link every layer to this thread before setting its stack",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Database revisions change on signed webhooks. The initial event also repairs reconnects.
+#[utoipa::path(get, path = "/v1/threads/{id}/pull-requests/events", tag = "pull_requests", operation_id = "pull_request_events",
+    extensions(("x-roles" = json!(["project:viewer"])), ("x-resource" = json!({"kind":"thread","path":"id"}))),
+    params(("id" = Uuid, Path)), responses((status = 200, description = "Pull request invalidations as SSE")))]
+async fn pull_request_events(
+    State(state): State<AppState>,
+    Extension(thread): Extension<Resource>,
+) -> Result<
+    axum::response::Sse<
+        impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+    >,
+    ApiError,
+> {
+    let db = crate::cluster::db(&state)?.clone();
+    let stream = futures::stream::unfold(
+        (db, thread.id, None::<String>),
+        |(db, thread, mut last)| async move {
+            loop {
+                match links::revision(&db, thread).await {
+                    Ok(revision) if last.as_ref() != Some(&revision) => {
+                        last = Some(revision);
+                        return Some((
+                            Ok(axum::response::sse::Event::default()
+                                .event("pull-requests")
+                                .data("{}")),
+                            (db, thread, last),
+                        ));
+                    }
+                    Err(_) => return None,
+                    _ => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                }
+            }
+        },
+    );
+    Ok(axum::response::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
 }

@@ -155,6 +155,7 @@ export class FakeAnastrod {
         const [repo = "acme/api", n = "1"] = (b.url ?? "").replace(/^https:\/\/github\.com\//, "").split(/#|\/pull\//);
         return this.json(200, { repo, number: Number(n), url: `https://github.com/${repo}/pull/${n}`, source: "agent", summary: { title: "Linked" } });
       }
+      if (parts[7] === "comments") return this.json(200, {acting_as:{kind:"app",login:"anastro-test[bot]",can_act:true}});
       return this.json(200, body);
     }
     if (parts[0] !== "v1" || parts[1] !== "machines") return this.json(404, { detail: "not found" });

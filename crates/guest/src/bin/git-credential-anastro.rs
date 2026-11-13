@@ -10,6 +10,15 @@ use anastro_guest::host;
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let op = std::env::args().nth(1).unwrap_or_default();
+    if matches!(op.as_str(), "trailers" | "branch" | "commit" | "gh") {
+        if let Err(error) =
+            anastro_guest::git::run(&op, &std::env::args().skip(2).collect::<Vec<_>>()).await
+        {
+            eprintln!("anastro: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let attrs = match host::read_attributes(std::io::stdin().lock()) {
         Ok(a) => a,
         Err(e) => {

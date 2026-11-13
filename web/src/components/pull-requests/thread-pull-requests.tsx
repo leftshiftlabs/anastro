@@ -5,10 +5,10 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Link2, MoreHorizontal, Plus, Unlink2 } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { errorMessage } from "@/api/client";
-import { threadPullRequestsQuery, useLinkPullRequest, usePullRequestAction, useUnlinkPullRequest } from "@/api/pull-requests";
+import { threadPullRequestsQuery, useLinkPullRequest, usePullRequestAction, useUnlinkPullRequest, usePullRequestEvents, useSetPullRequestStack } from "@/api/pull-requests";
 import type { ThreadPullRequest } from "@/api/types";
 import { ago } from "@/lib/format";
-import { ACTION_LABELS, quickActions } from "@/lib/pull-requests";
+import { ACTION_LABELS, quickActions, orderPullRequests } from "@/lib/pull-requests";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
@@ -97,6 +97,7 @@ function Row({ thread, pr, speed }: { thread: string; pr: ThreadPullRequest; spe
             </TooltipPopup>
           </Tooltip>
           <span className="truncate">{s?.title ?? pr.repo}</span>
+          {pr.depends_on && <span className="text-2xs text-muted-foreground">after #{pr.depends_on}</span>}
           {s?.checks && s.state === "open" && <ChecksGlyph state={s.checks} />}
           {s && <span className="ml-auto" />}
           {s && <DiffStat additions={s.additions} deletions={s.deletions} />}
@@ -175,6 +176,7 @@ function Row({ thread, pr, speed }: { thread: string; pr: ThreadPullRequest; spe
 
 /** The thread's pull requests (T3 Code's Linked pull requests tab). */
 export function ThreadPullRequestsPanel({ thread }: { thread: string }) {
+  usePullRequestEvents(thread);
   const list = useQuery(threadPullRequestsQuery(thread));
   const speed = useSpeedMode();
   const [linking, setLinking] = useState(false);
@@ -185,7 +187,7 @@ export function ThreadPullRequestsPanel({ thread }: { thread: string }) {
       </div>
     );
   if (list.isError && !list.data) return <PullRequestsUnavailable error={list.error} retry={() => void list.refetch()} />;
-  const prs = list.data.pull_requests;
+  const prs = orderPullRequests(list.data.pull_requests);
   if (prs.length === 0)
     return (
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
@@ -205,6 +207,7 @@ export function ThreadPullRequestsPanel({ thread }: { thread: string }) {
           <Row key={`${pr.repo}#${pr.number}`} thread={thread} pr={pr} speed={speed} />
         ))}
       </div>
+      <StackForm thread={thread} repos={[...new Set(prs.map((p) => p.repo))]} />
       {linking && (
         <div className="border-border/60 border-t p-2">
           <LinkForm thread={thread} onDone={() => setLinking(false)} />
@@ -221,4 +224,23 @@ export function ThreadPullRequestsPanel({ thread }: { thread: string }) {
       </footer>
     </div>
   );
+}
+
+function StackForm({thread,repos}:{thread:string;repos:string[]}) {
+  const [open,setOpen] = useState(false);
+  const [repo,setRepo] = useState(repos[0] ?? "");
+  const [numbers,setNumbers] = useState("");
+  const save = useSetPullRequestStack(thread);
+  return <div className="border-t border-border/60 p-2 text-xs">
+    <Button size="xs" variant="ghost" onClick={() => setOpen(!open)}>Set stack order</Button>
+    {open && <form className="flex flex-col gap-2" onSubmit={(e) => {
+      e.preventDefault(); save.mutate({repo,numbers:numbers.trim() ? numbers.trim().split(/[ ,]+/).map((n) => Number(n.replace(/^#/,""))) : []},{onSuccess:() => setOpen(false)});
+    }}>
+      <label>Repository<select aria-label="Stack repository" value={repo} onChange={(e) => setRepo(e.target.value)}>{repos.map((r) => <option key={r}>{r}</option>)}</select></label>
+      <Input aria-label="Stack merge order" value={numbers} onChange={(e) => setNumbers(e.target.value)} placeholder="12 13 14, bottom to top" />
+      <p>Each layer must target the previous layer's branch. Link every layer first. Leave empty to clear.</p>
+      <Button size="xs" type="submit" disabled={save.isPending}>Save stack</Button>
+      {save.isError && <p role="alert">{errorMessage(save.error)}</p>}
+    </form>}
+  </div>;
 }

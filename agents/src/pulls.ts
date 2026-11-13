@@ -96,6 +96,35 @@ export function pullRequestTools(deps: ToolDeps): Extension {
       }),
     }),
     defineTool({
+      name:"pull_request_comment",
+      description:"Post a line review comment or reply on GitHub as the thread's acting user, or the app. Read the PR diff and its head first. This publishes externally and asks for approval in supervised threads.",
+      parameters:obj({pull_request:str(),body:str(),path:opt(str()),line:opt(int()),start_line:opt(int()),start_side:opt(str()),side:opt(str({description:"LEFT for deleted lines, RIGHT for added/context lines"})),head_sha:opt(str()),in_reply_to:opt(int())}),
+      execute:run(async (a,info,cluster,api,context) => {
+        const ref = pullRef(a.pull_request);
+        if (!ref) return text("name the pull request as owner/name#12 or its URL",true);
+        if ([a.side,a.start_side].some((side) => side && side !== "LEFT" && side !== "RIGHT")) return text("side must be LEFT or RIGHT",true);
+        const denied = await gate(deps,info,api,context,{tool:"pull_request_comment",summary:`post a review comment on ${a.pull_request}`,args:a,subject:a.pull_request});
+        if (denied) return denied;
+        const result = await unwrap(await cluster.POST("/v1/threads/{id}/pull-requests/{owner}/{name}/{number}/comments",{
+          params:{path:{id:info.thread,...ref}},body:{body:a.body,...(a.path ? {path:a.path}:{}),...(a.line !== undefined ? {line:a.line}:{}),...(a.side ? {side:a.side as "LEFT"|"RIGHT"}:{}),...(a.start_line !== undefined ? {start_line:a.start_line}:{}),...(a.start_side ? {start_side:a.start_side as "LEFT"|"RIGHT"}:{}),...(a.head_sha ? {head_sha:a.head_sha}:{}),...(a.in_reply_to !== undefined ? {in_reply_to:a.in_reply_to}:{})},signal:context.abortSignal,
+        }));
+        return text(`posted on ${a.pull_request} as ${result.acting_as.login}`);
+      }),
+    }),
+    defineTool({
+      name:"pull_request_stack",
+      description:"Set an explicit stack in bottom-to-top merge order for linked pull requests in one repository. Each layer must target the preceding branch. Does not rebase or force-push. An empty list clears the stack.",
+      parameters:obj({repo:str(),numbers:arr(int(),{maxItems:50})}),
+      replay:"safe",
+      execute:run(async (a,info,cluster,_api,context) => {
+        const [owner,name] = a.repo.split("/");
+        if (!owner || !name) return text("repo must be owner/name",true);
+        const result = await cluster.PUT("/v1/threads/{id}/pull-requests/{owner}/{name}/stack",{params:{path:{id:info.thread,owner,name}},body:{numbers:a.numbers},signal:context.abortSignal});
+        if (!result.response.ok) throw new ToolError(`setting stack: ${JSON.stringify(result.error)}`);
+        return text(`stack for ${a.repo}: ${a.numbers.length ? a.numbers.map((n) => `#${n}`).join(" → ") : "cleared"}`);
+      }),
+    }),
+    defineTool({
       name: "pull_request_guide",
       description:
         "Write a review guide for a pull request, shown on its Guide tab: a short summary (what it does, and the " +

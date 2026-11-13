@@ -26,3 +26,5 @@ pub mod agent;
 pub mod init;
 
 pub use anastro_agent_proto as agent_proto;
+
+pub mod git;

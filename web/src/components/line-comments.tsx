@@ -17,6 +17,8 @@ export type LineComment = {
   side: AnnotationSide;
   /** The line it shows under. */
   line: number;
+  startLine?: number;
+  startSide?: AnnotationSide;
   rangeLabel: string;
   /** The lines, as they go into the message. */
   context: string;
@@ -39,15 +41,20 @@ const block = (c: LineComment) => `${c.context}${c.text.trim()}\n`;
  * The comments on a code view's lines: one being written, and those sent to
  * the draft, shown until they leave it. Without a draft, none.
  */
-export function useLineComments(draftKey: string | undefined, onClose?: () => void) {
+export function useLineComments(draftKey: string | undefined, onClose?: () => void, publish?: { label: string; send(comment: LineComment): Promise<unknown> }) {
+  const [publishing, setPublishing] = useState(false);
+  const [publishError, setPublishError] = useState<string>();
   const [open, setOpen] = useState<LineComment | null>(null);
   const [text, setText] = useState("");
   const [sent, setSent] = useState<LineComment[]>([]);
+  const latest = useRef({open,text});
+  latest.current = {open,text};
   const draft = useUi((s) => (draftKey ? (s.drafts[draftKey] ?? "") : ""));
   const shown = sent.filter((c) => draft.includes(block(c)));
   const all = open ? [...shown, open] : shown;
 
   const close = () => {
+    setPublishError(undefined);
     setOpen(null);
     setText("");
     onClose?.();
@@ -105,6 +112,21 @@ export function useLineComments(draftKey: string | undefined, onClose?: () => vo
             onDelete={() => remove(e.id)}
           />
         ))}
+        {writing && publish && <div className="px-3 pb-2">
+          <Button size="xs" disabled={publishing || !text.trim()} onClick={async () => {
+            if (!open) return;
+            setPublishing(true);
+            setPublishError(undefined);
+            try {
+              const submitted = {...open,text:text.trim()};
+              await publish.send(submitted);
+              if (latest.current.open?.id === submitted.id && latest.current.text.trim() === submitted.text) close();
+            }
+            catch (error) { setPublishError(error instanceof Error ? error.message : String(error)); }
+            finally { setPublishing(false); }
+          }}>{publishing ? "Posting..." : publish.label}</Button>
+          {publishError && <p role="alert" className="text-xs text-destructive">{publishError}</p>}
+        </div>}
       </div>
     );
   };

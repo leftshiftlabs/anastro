@@ -85,8 +85,8 @@ pub trait Source: Send + Sync + 'static {
         machine: Uuid,
         req: &'a InferenceTokenRequest,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<MachineInference>>;
-    /// A gateway request from inside the machine, already checked to be one,
-    /// to `/v1/agent/machines/{machine}/inference/...`.
+    /// A gateway request checked by the host: model endpoints, smart-HTTP
+    /// pushes or signed commits under `/v1/agent/machines/{machine}/...`.
     fn gateway(
         &self,
         machine: Uuid,

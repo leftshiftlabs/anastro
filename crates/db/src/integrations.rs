@@ -756,6 +756,7 @@ pub struct NewToken {
     pub acting_as: Uuid,
     pub repo: String,
     pub write: bool,
+    pub guest_write: bool,
     pub installation: i64,
     pub sealed: SealedRow,
     pub expires_at: OffsetDateTime,
@@ -767,8 +768,8 @@ pub async fn record_token(db: &Db, t: &NewToken) -> Result<(), sqlx::Error> {
     let mut tx = conn.begin().await?;
     sqlx::query(
         "insert into integrations.git_tokens (id, machine_id, project_id, acting_as, repo, write, \
-         installation_id, wrapped_dek, ciphertext, expires_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         installation_id, wrapped_dek, ciphertext, expires_at, guest_write) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(t.id)
     .bind(t.machine)
@@ -780,6 +781,7 @@ pub async fn record_token(db: &Db, t: &NewToken) -> Result<(), sqlx::Error> {
     .bind(&t.sealed.wrapped_dek)
     .bind(&t.sealed.ciphertext)
     .bind(t.expires_at)
+    .bind(t.guest_write)
     .execute(&mut *tx)
     .await?;
     sqlx::query("delete from integrations.git_tokens where expires_at < now() - interval '1 hour'")
@@ -1621,4 +1623,11 @@ pub async fn created_items(
     .bind(project)
     .fetch_all(&mut *conn)
     .await
+}
+
+/// Raw guest contents-write credentials minted before prefix enforcement was enabled.
+pub async fn guest_write_tokens(db: &Db) -> Result<Vec<LiveToken>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as("select id, machine_id, repo, wrapped_dek, ciphertext from integrations.git_tokens where guest_write and revoked_at is null and expires_at > now()")
+        .fetch_all(&mut *conn).await
 }

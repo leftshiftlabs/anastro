@@ -34,7 +34,7 @@ pub const HOST_PORT: u32 = 1025;
 /// The host's vsock port for the inference gateway (§17.4): HTTP/1.1, which
 /// the guest agent relays from [`GATEWAY_LISTEN`] and the host agent sends
 /// on to `apid` (`/v1/agent/machines/{id}/inference/...`), the gateway's
-/// paths only ([`gateway_path`]).
+/// model paths ([`gateway_path`]) plus the scoped Git push and commit broker.
 pub const GATEWAY_PORT: u32 = 1026;
 
 /// Where programs in a machine reach the gateway: the guest agent listens

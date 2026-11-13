@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { lazy, type ReactNode, Suspense, useEffect, useEffectEvent, useState } from "react";
 import { errorMessage } from "@/api/client";
-import { pullRequestQuery, useAskForGuide, usePullRequestAction, useSubmitReview } from "@/api/pull-requests";
+import { pullRequestQuery, useCreateReviewComment, usePullRequestEvents, useAskForGuide, usePullRequestAction, useSubmitReview } from "@/api/pull-requests";
 import type { MergeMethod, PullRequestDetail, ReviewVerdict, TimelineItem } from "@/api/types";
 import { addToDraft } from "@/lib/chat-context";
 import { ago } from "@/lib/format";
@@ -348,6 +348,9 @@ function Guide({ thread, d }: { thread: string; d: PullRequestDetail }) {
 }
 
 function TimelineRow({ thread, d, item }: { thread: string; d: PullRequestDetail; item: TimelineItem }) {
+  const reply = useCreateReviewComment(thread,d.repo,d.number);
+  const [replying,setReplying] = useState(false);
+  const [body,setBody] = useState("");
   const commit = item.kind === "commit";
   return (
     <li className="group/event flex gap-2.5 py-2" data-kind={item.kind}>
@@ -388,6 +391,14 @@ function TimelineRow({ thread, d, item }: { thread: string; d: PullRequestDetail
             </div>
           )
         )}
+        {item.kind === "review_comment" && d.acting_as.can_act && <div className="mt-2">
+          <Button size="xs" variant="ghost" onClick={() => setReplying(!replying)}>Reply on GitHub</Button>
+          {replying && <form onSubmit={(event) => {event.preventDefault(); reply.mutate({body,in_reply_to:Number(item.in_reply_to ?? item.id)},{onSuccess:() => {setReplying(false);setBody("");}});}}>
+            <Textarea aria-label="GitHub reply" disabled={reply.isPending} value={body} onChange={(event) => setBody(event.target.value)} />
+            <Button type="submit" size="xs" disabled={!body.trim() || reply.isPending}>Post reply as {d.acting_as.login}</Button>
+            {reply.isError && <p role="alert">{errorMessage(reply.error)}</p>}
+          </form>}
+        </div>}
       </div>
     </li>
   );
@@ -421,6 +432,7 @@ function Timeline({ thread, d }: { thread: string; d: PullRequestDetail }) {
 
 /** One pull request (T3 Code's PullRequestDetailPanel); mod+Shift+K copies its number. */
 export function PullRequestPanel({ thread, repo, number }: { thread: string; repo: string; number: number }) {
+  usePullRequestEvents(thread);
   const q = useQuery(pullRequestQuery(thread, repo, number));
   const [tab, setTab] = useState<Tab>("summary");
   const onKey = useEffectEvent((e: KeyboardEvent) => {

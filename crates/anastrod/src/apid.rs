@@ -171,6 +171,9 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_GITHUB_REQUIRE_USER_ACCESS", default_value_t = false, action = clap::ArgAction::Set)]
     github_require_user_access: bool,
 
+    #[arg(long, env = "ANASTRO_GIT_ENFORCE_BRANCH_PREFIX", default_value_t = false, action = clap::ArgAction::Set)]
+    git_enforce_branch_prefix: bool,
+
     /// `[integrations.mcp] allow_private`: MCP servers may be at internal addresses.
     #[arg(long, env = "ANASTRO_MCP_ALLOW_PRIVATE", default_value_t = false, action = clap::ArgAction::Set)]
     mcp_allow_private: bool,
@@ -268,6 +271,7 @@ fn integrations(
     };
     let mut i = Integrations::new(kek)
         .with_public_url(args.public_url.clone())
+        .with_git_branch_enforcement(args.git_enforce_branch_prefix)
         .with_mcp_reach(reach);
     if args.github {
         i = i.with_github(

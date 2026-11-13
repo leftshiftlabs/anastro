@@ -108,3 +108,19 @@ export function checksSummary(checks: PullRequestDetail["checks"]): string {
 /** Copy `#12` (T3 Code's pullRequest.copyNumber, mod+Shift+K). */
 export const isCopyNumber = (e: KeyboardEvent, mac: boolean) =>
   (mac ? e.metaKey : e.ctrlKey) && e.shiftKey && !e.altKey && e.code === "KeyK";
+
+/** Stable dependency order within each repository. Missing parents stay visible. */
+export function orderPullRequests(rows: import("@/api/types").ThreadPullRequest[]) {
+  const out: typeof rows = [];
+  const seen = new Set<string>();
+  const visit = (row: (typeof rows)[number]) => {
+    const key = `${row.repo}#${row.number}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const parent = rows.find((r) => r.repo === row.repo && r.number === row.depends_on);
+    if (parent) visit(parent);
+    out.push(row);
+  };
+  rows.forEach(visit);
+  return out;
+}

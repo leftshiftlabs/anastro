@@ -1,9 +1,9 @@
-//! The inference gateway from inside a machine (§17.4). Machines can't reach
+//! The inference and Git gateways from inside a machine (§17.4, §19.2). Machines can't reach
 //! the control plane over IP (§2.3): programs in one call the guest agent's
 //! loopback listener (`OPENAI_BASE_URL`), which relays each connection over
 //! vsock to the machine's gateway port here, a Unix socket beside its vsock
 //! socket, so the socket names the machine. This end speaks HTTP/1.1 and
-//! passes only the gateway's model endpoints on to `apid`, on the agent's
+//! passes model endpoints and the scoped Git broker on to `apid`, on the agent's
 //! own connection, as `/v1/agent/machines/{id}/inference/...`, where `apid`
 //! takes nothing but a machine token for this machine. Nothing else of the
 //! control plane is reachable from a machine this way.
@@ -66,9 +66,13 @@ where
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or("/");
+    let git = path.strip_prefix("/v1/git/");
+    let git_commit = path == "/v1/git-commit" && parts.method == hyper::Method::POST;
     let Some(rest) = path
         .strip_prefix("/v1/inference/")
         .filter(|rest| gateway_path(parts.method.as_str(), rest))
+        .or(git)
+        .or(git_commit.then_some(""))
     else {
         return local(
             StatusCode::NOT_FOUND,
@@ -84,6 +88,67 @@ where
             );
         }
     };
+    if git.is_some() || git_commit {
+        let valid = if git_commit {
+            true
+        } else {
+            let path = rest.split('?').next().unwrap_or(rest);
+            let fields: Vec<_> = path.split('/').collect();
+            (fields.len() == 3 || fields.len() == 4)
+                && fields[..2].iter().all(|v| {
+                    !v.is_empty()
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+                && ((parts.method == hyper::Method::GET
+                    && fields.len() == 4
+                    && fields[2] == "info"
+                    && fields[3] == "refs"
+                    && rest.ends_with("?service=git-receive-pack"))
+                    || (parts.method == hyper::Method::POST && fields[2] == "git-receive-pack"))
+        };
+        if !valid || parts.headers.contains_key("content-encoding") {
+            return local(StatusCode::BAD_REQUEST, "unsupported git proxy request");
+        }
+        if !git_commit && parts.method == hyper::Method::POST {
+            let session = delivery.session(m).await;
+            if session
+                .env
+                .get("ANASTRO_GIT_ENFORCE_BRANCH_PREFIX")
+                .map(String::as_str)
+                == Some("true")
+            {
+                let Some(prefix) = session.env.get("ANASTRO_GIT_BRANCH_PREFIX") else {
+                    return local(StatusCode::FORBIDDEN, "branch policy is unavailable");
+                };
+                if let Err(error) = anastro_agent_proto::git::check_push(&body, prefix) {
+                    return local(StatusCode::FORBIDDEN, error);
+                }
+            }
+        }
+        let suffix = if git_commit {
+            "git-commit".to_owned()
+        } else {
+            format!("git/{rest}")
+        };
+        let mut builder = Request::builder()
+            .method(parts.method)
+            .uri(format!("/v1/agent/machines/{}/{suffix}", m.id))
+            .header(header::HOST, "anastro");
+        if let Some(content_type) = parts.headers.get(header::CONTENT_TYPE) {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        let request = builder
+            .body(Full::new(body))
+            .expect("validated git request");
+        return match delivery.source().gateway(m.id, request).await {
+            Ok(response) => response,
+            Err(error) => local(
+                StatusCode::BAD_GATEWAY,
+                &format!("reaching the git broker: {error:#}"),
+            ),
+        };
+    }
     let presented = token(&parts.headers);
     let mut swapped = match presented {
         Some(t) => delivery.swap_token(m, t, false).await,

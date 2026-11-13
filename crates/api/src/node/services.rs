@@ -582,6 +582,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         )?;
         apid_env.push(("ANASTRO_GITHUB", integrations.github.enabled.to_string()));
         apid_env.push((
+            "ANASTRO_GIT_ENFORCE_BRANCH_PREFIX",
+            cfg.git.enforce_branch_prefix.to_string(),
+        ));
+        apid_env.push((
             "ANASTRO_GITHUB_REQUIRE_USER_ACCESS",
             integrations.github.require_user_access.to_string(),
         ));

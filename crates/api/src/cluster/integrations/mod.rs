@@ -9,6 +9,7 @@
 //! endpoints answer 503.
 
 mod agent;
+mod git;
 mod github;
 pub mod mcp;
 mod pulls;
@@ -58,6 +59,7 @@ pub struct Integrations {
     /// Installation tokens `apid` reads and acts on pull requests with, by
     /// installation, repository and write; never a machine's.
     pr_tokens: pulls::TokenCache,
+    enforce_branch_prefix: bool,
 }
 
 /// `[integrations.github]`.
@@ -107,6 +109,7 @@ impl Integrations {
             app: Mutex::default(),
             mcp: mcp::Mcp::new(false, Reach::public(Vec::new())),
             pr_tokens: Default::default(),
+            enforce_branch_prefix: false,
         }
     }
 
@@ -128,6 +131,11 @@ impl Integrations {
             api,
             require_user_access,
         });
+        self
+    }
+
+    pub fn with_git_branch_enforcement(mut self, enabled: bool) -> Self {
+        self.enforce_branch_prefix = enabled;
         self
     }
 
