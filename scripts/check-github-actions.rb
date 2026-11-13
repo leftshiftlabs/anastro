@@ -1,0 +1,387 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Psych is Ruby's standard YAML parser and is backed by libyaml. GitHub's
+# Ubuntu runner image includes Ruby, so this checker does not install or fetch
+# executable code. Parser documentation: https://ruby-doc.org/stdlib/libdoc/psych/rdoc/Psych.html
+
+require "pathname"
+require "psych"
+
+class WorkflowSecurityChecker
+  YAML_EXTENSIONS = %w[.yaml .yml].freeze
+  SHA_40 = /\A[0-9a-fA-F]{40}\z/
+  SHA_256_IMAGE = /@sha256:[0-9a-fA-F]{64}\z/
+  EXACT_VERSION = /\A[0-9]+\.[0-9]+\.[0-9]+\z/
+  BLOCK_SCALAR_STYLES = [Psych::Nodes::Scalar::LITERAL, Psych::Nodes::Scalar::FOLDED].freeze
+
+  attr_reader :errors
+
+  def initialize(root)
+    @root = Pathname(root).expand_path
+    @errors = []
+  end
+
+  def check
+    github = @root.join(".github")
+    files = github.glob("**/*").select { |path| path.file? && YAML_EXTENSIONS.include?(path.extname) }.sort
+    workflows = files.select { |path| path.dirname == github.join("workflows") }
+
+    add_error(".github/workflows contains no workflow files") if workflows.empty?
+
+    files.each do |path|
+      parsed = parse(path)
+      next unless parsed
+
+      check_common(parsed)
+      check_workflow(parsed) if workflows.include?(path)
+    end
+
+    errors
+  end
+
+  private
+
+  ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
+
+  def parse(path)
+    label = path.relative_path_from(@root).to_s
+    source = path.read
+    stream = Psych.parse_stream(source, filename: label)
+
+    unless stream.children.length == 1
+      add_error("#{label} must contain exactly one YAML document")
+      return
+    end
+
+    root = stream.children.first.root
+    unless root.is_a?(Psych::Nodes::Mapping)
+      add_error("#{label} must contain one non-empty mapping document")
+      return
+    end
+
+    parsed = ParsedYaml.new(path: path, label: label, source: source, lines: source.lines, root: root)
+    validate_yaml_tree(parsed, root)
+    parsed
+  rescue Psych::SyntaxError => error
+    add_error("#{label}:#{error.line}:#{error.column} is not valid YAML: #{error.problem}")
+    nil
+  rescue EncodingError, ArgumentError => error
+    add_error("#{label} could not be parsed unambiguously: #{error.message}")
+    nil
+  end
+
+  def validate_yaml_tree(parsed, node)
+    if node.is_a?(Psych::Nodes::Alias)
+      add_node_error(parsed, node, "YAML aliases are not supported")
+      return
+    end
+
+    add_node_error(parsed, node, "YAML anchors are not supported") if node.respond_to?(:anchor) && node.anchor
+    add_node_error(parsed, node, "explicit YAML tags are not supported") if node.respond_to?(:tag) && node.tag
+
+    if node.is_a?(Psych::Nodes::Mapping)
+      seen = {}
+      node.children.each_slice(2) do |key, value|
+        unless key.is_a?(Psych::Nodes::Scalar)
+          add_node_error(parsed, key, "mapping keys must be scalars")
+          validate_yaml_tree(parsed, value)
+          next
+        end
+
+        if seen.key?(key.value)
+          add_node_error(parsed, key, "duplicate mapping key #{key.value.inspect}")
+        else
+          seen[key.value] = true
+        end
+        add_node_error(parsed, key, "YAML merge keys are not supported") if key.value == "<<"
+
+        validate_yaml_tree(parsed, key)
+        validate_yaml_tree(parsed, value)
+      end
+    elsif node.respond_to?(:children)
+      (node.children || []).each { |child| validate_yaml_tree(parsed, child) }
+    end
+  end
+
+  def check_common(parsed)
+    each_mapping(parsed.root) do |mapping|
+      mapping_pairs(mapping).each do |key, value|
+        next unless key.is_a?(Psych::Nodes::Scalar)
+
+        case key.value
+        when "uses"
+          check_uses(parsed, key, value)
+        when "image"
+          check_container_image(parsed, value)
+        when "container"
+          check_container_image(parsed, value) if value.is_a?(Psych::Nodes::Scalar)
+        when "run"
+          check_run_command(parsed, value)
+        end
+      end
+
+      check_runtime_version(parsed, mapping)
+    end
+  end
+
+  def check_workflow(parsed)
+    root = parsed.root
+    triggers = workflow_triggers(root)
+    risky = triggers & %w[pull_request_target workflow_run]
+    unless risky.empty?
+      add_error("#{parsed.label} uses #{risky.join(' or ')}; add a narrowly scoped policy before enabling this trigger")
+    end
+
+    permissions = mapping_value(root, "permissions")
+    if permissions.nil?
+      add_error("#{parsed.label} must declare top-level permissions")
+    else
+      check_top_level_permissions(parsed, permissions)
+    end
+
+    jobs = mapping_value(root, "jobs")
+    return unless jobs.is_a?(Psych::Nodes::Mapping)
+
+    mapping_pairs(jobs).each do |job_key, job|
+      next unless job_key.is_a?(Psych::Nodes::Scalar) && job.is_a?(Psych::Nodes::Mapping)
+
+      job_permissions = mapping_value(job, "permissions")
+      next unless job_permissions
+
+      check_permissions(parsed, job_permissions, "job #{job_key.value.inspect}", triggers.include?("pull_request"))
+    end
+  end
+
+  def workflow_triggers(root)
+    value = mapping_value(root, "on")
+    case value
+    when Psych::Nodes::Mapping
+      mapping_pairs(value).each_with_object([]) do |(key, _), names|
+        names << key.value if key.is_a?(Psych::Nodes::Scalar)
+      end
+    when Psych::Nodes::Sequence
+      value.children.each_with_object([]) do |item, names|
+        names << item.value.strip if item.is_a?(Psych::Nodes::Scalar)
+      end
+    when Psych::Nodes::Scalar
+      [value.value.strip]
+    else
+      []
+    end
+  end
+
+  def check_top_level_permissions(parsed, node)
+    check_permissions(parsed, node, "top-level", false)
+    return unless node.is_a?(Psych::Nodes::Mapping)
+
+    scopes = mapping_pairs(node).each_with_object([]) do |(key, value), entries|
+      if key.is_a?(Psych::Nodes::Scalar) && value.is_a?(Psych::Nodes::Scalar)
+        entries << [key.value, value.value]
+      end
+    end
+    return if scopes == [["contents", "read"]]
+
+    add_node_error(parsed, node, "top-level permissions must contain only contents: read")
+  end
+
+  def check_permissions(parsed, node, location, pull_request_workflow)
+    if node.is_a?(Psych::Nodes::Scalar)
+      value = node.value.strip
+      if %w[read-all write-all].include?(value)
+        add_node_error(parsed, node, "#{location} permissions must not use #{value}")
+      else
+        add_node_error(parsed, node, "#{location} permissions must be a mapping, not #{value.inspect}")
+      end
+      return
+    end
+
+    unless node.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, node, "#{location} permissions must be a mapping")
+      return
+    end
+
+    mapping_pairs(node).each do |key, value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+
+      unless value.is_a?(Psych::Nodes::Scalar) && %w[read write none].include?(value.value)
+        add_node_error(parsed, value, "#{location} permission #{key.value.inspect} must be read, write, or none")
+        next
+      end
+
+      if pull_request_workflow && value.value == "write"
+        add_node_error(parsed, value, "#{location} grants #{key.value}: write in a workflow that runs pull request code")
+      end
+    end
+  end
+
+  def check_uses(parsed, key, value)
+    unless value.is_a?(Psych::Nodes::Scalar)
+      add_node_error(parsed, value, "uses must be a scalar")
+      return
+    end
+
+    reference = value.value.strip
+    return if reference.start_with?("./")
+
+    if reference.start_with?("docker://")
+      image = reference.delete_prefix("docker://")
+      unless SHA_256_IMAGE.match?(image)
+        add_node_error(parsed, value, "docker action must use an immutable sha256 digest: #{reference}")
+      end
+      return
+    end
+
+    match = /\A[^\/@\s]+\/[^@\s]+@([^@\s]+)\z/.match(reference)
+    unless match
+      add_node_error(parsed, value, "unsupported uses reference: #{reference.inspect}")
+      return
+    end
+
+    unless SHA_40.match?(match[1])
+      add_node_error(parsed, value, "action reference must be a full commit SHA: #{reference}")
+      return
+    end
+
+    return if version_annotation?(parsed, key, value)
+
+    add_node_error(parsed, value, "pinned action needs an adjacent version comment")
+  end
+
+  def version_annotation?(parsed, key, value)
+    previous_line = key.start_line - 1
+    if previous_line >= 0
+      text = parsed.lines.fetch(previous_line, "").strip
+      return true if text.start_with?("#") && !text.delete_prefix("#").strip.empty?
+    end
+
+    line_numbers = [key.start_line, value.start_line]
+    line_numbers << value.end_line unless BLOCK_SCALAR_STYLES.include?(value.style)
+    line_numbers.uniq.any? do |line_number|
+      comment = yaml_comment(parsed.lines.fetch(line_number, ""))
+      comment && !comment.strip.empty?
+    end
+  end
+
+  def yaml_comment(line)
+    single_quoted = false
+    double_quoted = false
+    escaped = false
+    index = 0
+
+    while index < line.length
+      character = line[index]
+      if double_quoted
+        if escaped
+          escaped = false
+        elsif character == "\\"
+          escaped = true
+        elsif character == '"'
+          double_quoted = false
+        end
+      elsif single_quoted
+        if character == "'" && line[index + 1] == "'"
+          index += 1
+        elsif character == "'"
+          single_quoted = false
+        end
+      elsif character == '"'
+        double_quoted = true
+      elsif character == "'"
+        single_quoted = true
+      elsif character == "#"
+        return line[(index + 1)..]
+      end
+      index += 1
+    end
+
+    nil
+  end
+
+  def check_container_image(parsed, value)
+    unless value.is_a?(Psych::Nodes::Scalar)
+      add_node_error(parsed, value, "container image must be a scalar")
+      return
+    end
+
+    image = value.value.strip
+    return if image == "Dockerfile" || image.start_with?("./")
+    return if SHA_256_IMAGE.match?(image)
+
+    add_node_error(parsed, value, "container image must use an immutable sha256 digest: #{image}")
+  end
+
+  def check_runtime_version(parsed, mapping)
+    uses = mapping_value(mapping, "uses")
+    return unless uses.is_a?(Psych::Nodes::Scalar)
+
+    action = uses.value.strip.sub(/@[^@]+\z/, "")
+    setting = case action
+              when "actions/setup-node" then ["node-version", "setup-node runtime"]
+              when "dtolnay/rust-toolchain" then ["toolchain", "Rust toolchain"]
+              end
+    return unless setting
+
+    with = mapping_value(mapping, "with")
+    version = with.is_a?(Psych::Nodes::Mapping) ? mapping_value(with, setting[0]) : nil
+    return if version.is_a?(Psych::Nodes::Scalar) && EXACT_VERSION.match?(version.value.strip)
+
+    add_node_error(parsed, uses, "must pin #{setting[1]} to an exact major.minor.patch version")
+  end
+
+  def check_run_command(parsed, value)
+    # `defaults.run` is a mapping. Only scalar `run` values execute commands.
+    return unless value.is_a?(Psych::Nodes::Scalar)
+
+    command = value.value.gsub(/\\\r?\n/, " ")
+    if /(?:\A|[\s;|&(])(curl|wget)(?=\s|\z)/.match?(command)
+      add_node_error(parsed, value, "downloads a script or binary; vendor it or add explicit checksum validation to this checker")
+    end
+
+    command.scan(/(?:\A|[\s;|&(])docker\s+pull\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/) do |quoted, single_quoted, plain|
+      image = quoted || single_quoted || plain
+      next if SHA_256_IMAGE.match?(image)
+
+      add_node_error(parsed, value, "pulls a container image without an immutable sha256 digest: #{image}")
+    end
+  end
+
+  def each_mapping(node, &block)
+    yield node if node.is_a?(Psych::Nodes::Mapping)
+    return unless node.respond_to?(:children)
+
+    (node.children || []).each { |child| each_mapping(child, &block) }
+  end
+
+  def mapping_pairs(mapping)
+    mapping.children.each_slice(2)
+  end
+
+  def mapping_value(mapping, name)
+    pair = mapping_pairs(mapping).find { |key, _| key.is_a?(Psych::Nodes::Scalar) && key.value == name }
+    pair&.last
+  end
+
+  def add_node_error(parsed, node, message)
+    line = node.respond_to?(:start_line) && node.start_line ? node.start_line + 1 : 1
+    add_error("#{parsed.label}:#{line} #{message}")
+  end
+
+  def add_error(message)
+    @errors << message
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  root = ARGV.empty? ? Pathname(__dir__).parent : Pathname(ARGV.fetch(0))
+  checker = WorkflowSecurityChecker.new(root)
+  errors = checker.check
+
+  if errors.empty?
+    puts "workflow security: all checks passed"
+  else
+    errors.each { |error| warn "workflow security: #{error}" }
+    warn "workflow security: #{errors.length} error(s) found"
+    exit 1
+  end
+end

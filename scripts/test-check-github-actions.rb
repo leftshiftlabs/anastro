@@ -1,0 +1,234 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "fileutils"
+require "minitest/autorun"
+require "tmpdir"
+require_relative "check-github-actions"
+
+class WorkflowSecurityCheckerTest < Minitest::Test
+  SHA = "a" * 40
+  DIGEST = "b" * 64
+
+  def test_accepts_quoted_keys_flow_maps_and_folded_pinned_action
+    errors = check(<<~YAML)
+      name: secure
+      "on": { "push": null }
+      "permissions": { "contents": "read" }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          "permissions": { "contents": "read" }
+          steps:
+            # v4.4.0
+            - "uses": >-
+                actions/checkout@#{SHA}
+            - { "uses": "docker://alpine@sha256:#{DIGEST}" }
+    YAML
+
+    assert_empty errors
+  end
+
+  def test_rejects_verified_quoted_uses_and_inline_permission_bypass
+    errors = check(<<~YAML)
+      name: bypass
+      "on": { "pull_request": null }
+      "permissions": { "contents": "write" }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - "uses": "actions/checkout@v4" # v4
+    YAML
+
+    assert_error errors, "top-level permissions must contain only contents: read"
+    assert_error errors, "action reference must be a full commit SHA"
+  end
+
+  def test_rejects_flow_style_risky_triggers
+    %w[pull_request_target workflow_run].each do |trigger|
+      errors = check(base_workflow(on: %({ "#{trigger}": {} })))
+      assert_error errors, "uses #{trigger}"
+    end
+  end
+
+  def test_rejects_job_write_permission_in_pull_request_workflow
+    errors = check(<<~YAML)
+      name: permissions
+      on: [pull_request]
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          "permissions": { "pull-requests": "write" }
+          steps: []
+    YAML
+
+    assert_error errors, "grants pull-requests: write"
+  end
+
+  def test_rejects_read_all_and_write_all_permissions
+    %w[read-all write-all].each do |permission|
+      errors = check(base_workflow(permissions: %Q{"#{permission}"}))
+      assert_error errors, "must not use #{permission}"
+    end
+  end
+
+  def test_rejects_aliases_anchors_tags_merge_keys_and_duplicate_keys
+    cases = {
+      "YAML anchors are not supported" => "permissions: &permissions { contents: read }\n",
+      "YAML aliases are not supported" => "permissions: &permissions { contents: read }\ncopy: *permissions\n",
+      "explicit YAML tags are not supported" => "permissions: !!map { contents: read }\n",
+      "YAML merge keys are not supported" => "permissions: { contents: read }\nextra: { <<: { contents: read } }\n",
+      "duplicate mapping key \"permissions\"" => "permissions: { contents: read }\n\"permissions\": { contents: read }\n"
+    }
+
+    cases.each do |message, addition|
+      errors = check("name: invalid\non: push\n#{addition}jobs: {}\n")
+      assert_error errors, message
+    end
+  end
+
+  def test_requires_a_real_adjacent_version_comment
+    errors = check(<<~YAML)
+      name: annotation
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - "uses": "actions/checkout@#{SHA}"
+    YAML
+
+    assert_error errors, "pinned action needs an adjacent version comment"
+  end
+
+  def test_does_not_treat_a_hash_inside_the_value_as_a_version_comment
+    errors = check(<<~YAML)
+      name: annotation
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - "uses": "actions/checkout@#{SHA}# v4"
+    YAML
+
+    assert_error errors, "unsupported uses reference"
+  end
+
+  def test_rejects_a_mutable_folded_action_reference
+    errors = check(<<~YAML)
+      name: folded
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: >- # v4
+                actions/checkout@v4
+    YAML
+
+    assert_error errors, "action reference must be a full commit SHA"
+  end
+
+  def test_checks_flow_containers_and_docker_pull_semantically
+    errors = check(<<~YAML)
+      name: containers
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          container: { "image": "alpine:latest" }
+          steps:
+            - { "run": "docker pull ubuntu:latest" }
+    YAML
+
+    assert_error errors, "container image must use an immutable sha256 digest"
+    assert_error errors, "pulls a container image without an immutable sha256 digest"
+  end
+
+  def test_accepts_digest_pinned_flow_containers_and_docker_pull
+    errors = check(<<~YAML)
+      name: containers
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          container: { "image": "alpine@sha256:#{DIGEST}" }
+          steps:
+            - { "run": "docker pull ubuntu@sha256:#{DIGEST}" }
+    YAML
+
+    assert_empty errors
+  end
+
+  def test_checks_exact_runtime_versions_in_the_same_step
+    errors = check(<<~YAML)
+      name: runtimes
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - { uses: "actions/setup-node@#{SHA}", with: { "node-version": "24" } } # v4
+            - uses: "dtolnay/rust-toolchain@#{SHA}" # master
+              with: { "toolchain": "stable" }
+    YAML
+
+    assert_error errors, "setup-node runtime"
+    assert_error errors, "Rust toolchain"
+  end
+
+  def test_rejects_curl_and_wget_in_quoted_and_multiline_run_values
+    errors = check(<<~YAML)
+      name: downloads
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - { "run": "curl https://example.invalid/tool" }
+            - run: >-
+                wget https://example.invalid/tool
+    YAML
+
+    assert_equal 2, errors.count { |error| error.include?("downloads a script or binary") }
+  end
+
+  def test_rejects_multiple_documents_and_invalid_yaml
+    assert_error check("---\n#{base_workflow}\n---\n{}\n"), "exactly one YAML document"
+    assert_error check("name: [\n"), "is not valid YAML"
+  end
+
+  private
+
+  def base_workflow(on: "push", permissions: "{ contents: read }")
+    <<~YAML
+      name: fixture
+      on: #{on}
+      permissions: #{permissions}
+      jobs: {}
+    YAML
+  end
+
+  def check(workflow)
+    Dir.mktmpdir("workflow-security-test") do |root|
+      directory = File.join(root, ".github", "workflows")
+      FileUtils.mkdir_p(directory)
+      File.write(File.join(directory, "fixture.yml"), workflow)
+      return WorkflowSecurityChecker.new(root).check
+    end
+  end
+
+  def assert_error(errors, message)
+    assert errors.any? { |error| error.include?(message) }, "expected #{message.inspect} in:\n#{errors.join("\n")}"
+  end
+end
