@@ -2,9 +2,93 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
-import { choose, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
+import { choose, fakeApi, problem, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const docs = { id: "p3", org_id: "o1", name: "docs", created_at: "2026-01-01T00:00:00Z" };
+const oneOff = { id: "scratch", org_id: "o1", name: "One-off threads", one_off_for: "u1", created_at: "2026-01-01T00:00:00Z" };
+
+test("starts a one-off thread with no named projects and keeps its history in the sidebar", async () => {
+  let resolved = false;
+  const detail = thread({ id: "t9", project: oneOff.id, title: "Explain this" });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/projects": () => resolved ? [oneOff] : [],
+    "POST /v1/orgs/:org/one-off-project": () => { resolved = true; return oneOff; },
+    "GET /v1/threads": () => resolved ? [detail.thread] : [],
+    "POST /v1/threads": detail,
+    "GET /v1/threads/:id": detail,
+    "GET /v1/threads/:id/entries": { entries: [], next_before: null },
+  });
+  const { router } = renderApp("/welcome");
+  fireEvent.click(await screen.findByRole("link", { name: "Start one-off thread" }));
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  expect(screen.getByRole("heading", { name: "New one-off thread" })).toBeInTheDocument();
+  fireEvent.change(box, { target: { value: "Explain this" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/scratch/threads/t9"));
+  expect(api.find("POST", "/v1/threads")[0].body).toMatchObject({ project: "scratch", message: "Explain this" });
+  expect(api.find("POST", "/v1/projects")).toHaveLength(0);
+  const nav = screen.getByRole("complementary", { name: "Navigation" });
+  expect(await within(nav).findByRole("link", { name: /Explain this/ })).toBeInTheDocument();
+  expect(within(nav).queryByRole("button", { name: "One-off threads actions" })).not.toBeInTheDocument();
+});
+
+test("moves a project draft and attachments to a one-off thread and back", async () => {
+  fakeApi({ ...signedIn, "POST /v1/orgs/:org/one-off-project": oneOff });
+  const { router } = renderApp("/projects/p1");
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(box, { target: { value: "Write a note" } });
+  useDrafts.getState().setFiles("new:p1", [{ name: "notes.md", media_type: "text/markdown", data: "aGk=" }]);
+  await choose("Project: api-server", "No project (one-off)");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/one-off"));
+  expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue("Write a note");
+  expect(useDrafts.getState().files["new:one-off:o1:u1"]).toHaveLength(1);
+  await choose("Project: No project", "api-server");
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
+  expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue("Write a note");
+  expect(useDrafts.getState().files["new:p1"]).toHaveLength(1);
+});
+
+test("a prompt link without a project opens a one-off draft", async () => {
+  fakeApi({ ...signedIn, "GET /v1/projects": [], "POST /v1/orgs/:org/one-off-project": oneOff });
+  const { router } = renderApp("/new?prompt=Explain%20this");
+  expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue("Explain this");
+  expect(router.state.location.pathname).toBe("/one-off");
+});
+
+test("a failed one-off scope can be retried", async () => {
+  let fail = true;
+  fakeApi({ ...signedIn, "POST /v1/orgs/:org/one-off-project": () => fail ? problem(503, "Temporarily unavailable") : oneOff });
+  renderApp("/one-off");
+  expect(await screen.findByText("Temporarily unavailable")).toBeInTheDocument();
+  fail = false;
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("textbox", { name: "Message" })).toBeInTheDocument();
+});
+
+test("one-off drafts and scopes follow the selected org", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    "POST /v1/orgs/:org/one-off-project": (_call: unknown, { org }: Record<string, string>) => ({ ...oneOff, id: `scratch-${org}`, org_id: org }),
+  });
+  const { router } = renderApp("/one-off");
+  fireEvent.change(await screen.findByRole("textbox", { name: "Message" }), { target: { value: "Personal draft" } });
+  const nav = screen.getByRole("complementary", { name: "Navigation" });
+  fireEvent.click(within(nav).getByRole("button", { name: "Org: frank" }));
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "acme" }));
+  await waitFor(() => expect(useUi.getState().org).toBe("o2"));
+  await router.navigate({ to: "/one-off" });
+  expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue("");
+  expect(useUi.getState().drafts["new:one-off:o1:u1"]).toBe("Personal draft");
+  expect(api.find("POST", "/v1/orgs/o2/one-off-project")).toHaveLength(1);
+});
+
+test("archived one-off threads remain available in settings", async () => {
+  const archived = thread({ id: "old", project: oneOff.id, title: "Old one-off", archived_at: "2026-01-01T00:00:00Z" }).thread;
+  fakeApi({ ...signedIn, "GET /v1/projects": [oneOff], "GET /v1/threads": [archived] });
+  renderApp("/settings/archived");
+  expect(await screen.findByText("Old one-off")).toBeInTheDocument();
+});
 
 test("with no thread open, it asks you to pick one; with no project, to add one", async () => {
   fakeApi(signedIn);

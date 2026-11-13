@@ -111,7 +111,7 @@ const maxWidth = () => Math.max(MIN_SIDEBAR, window.innerWidth - MIN_MAIN);
 
 /** Projects, threads and machines on the left (§15.2), in T3 Code's sidebar. */
 export function Sidebar({ drawer = false }: { drawer?: boolean }) {
-  const { org, projects } = useCurrent();
+  const { org, projects, oneOffProject } = useCurrent();
   const project = useSidebarProject();
   const navigate = useNavigate();
   const width = useUi((s) => s.sidebar.width);
@@ -124,15 +124,15 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || !matches("chat.new", e)) return;
       if (e.target instanceof Element && e.target.closest(".xterm, [data-command-palette]")) return;
-      if (projects.length === 0) return;
       e.preventDefault();
       e.stopPropagation();
-      if (projects.length > 1) openCommandPalette("action:new-thread-in");
+      if (projects.length === 0 || project?.one_off_for) void navigate({ to: "/one-off" });
+      else if (projects.length > 1) openCommandPalette("action:new-thread-in");
       else void navigate({ to: "/projects/$projectId", params: { projectId: projects[0].id } });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [projects, navigate]);
+  }, [projects, project, navigate]);
 
   return (
     <aside
@@ -211,6 +211,15 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
           <SearchResults project={project} query={query.trim()} onClose={() => setQuery("")} />
         ) : (
           <>
+            <ul className="mb-3 space-y-0.5">
+              <li>
+                <Link to="/one-off" className={cn(row, "h-8 max-md:h-11 text-sm font-medium")}>
+                  <SquarePenIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+                  One-off threads
+                </Link>
+                {oneOffProject && project?.id === oneOffProject.id && <Threads project={oneOffProject} />}
+              </li>
+            </ul>
             <div className="relative flex h-7 max-md:h-11 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
               <span>Projects</span>
               {org && <NewProject />}
@@ -220,7 +229,7 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
                 <ProjectFolder key={p.id} project={p} open={p.id === project?.id} />
               ))}
               {projects.length === 0 && (
-                <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Create a project to start a thread.</li>
+                <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Add a project to group related threads.</li>
               )}
             </ul>
             {project && <Machines project={project} />}
@@ -595,7 +604,7 @@ function Threads({ project }: { project: Project }) {
   );
 
   return (
-    <ul className="mt-0.5 space-y-0.5" aria-label={`${project.name} threads`}>
+    <ul className="mt-0.5 space-y-0.5" aria-label={project.one_off_for ? "One-off threads" : `${project.name} threads`}>
       {order.filter((r) => r.section === "pinned" || r.section === "active").map(renderRow)}
       {dragging && shelves.pinned.length === 0 && (
         <li

@@ -7307,6 +7307,52 @@
         ]
       }
     },
+    "/v1/orgs/{org}/one-off-project": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Resolve the caller's one-off scope without asking them to create a project.",
+        "operationId": "one_off_project",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
+        ]
+      }
+    },
     "/v1/orgs/{org}/secrets/connections": {
       "get": {
         "tags": [
@@ -17338,6 +17384,14 @@
           },
           "name": {
             "type": "string"
+          },
+          "one_off_for": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Present for the automatic scope holding this user's one-off threads."
           },
           "org_id": {
             "type": "string",

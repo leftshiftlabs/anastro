@@ -15,7 +15,7 @@ import { Shell } from "./components/shell";
 import { StandaloneHeader, StandalonePage } from "./components/standalone";
 import { useStepUp } from "./components/step-up";
 import { Rows } from "./components/ui/skeleton";
-import { Home, NewThread, NewThreadLink } from "./routes/home";
+import { Home, NewThread, NewThreadLink, OneOffThread } from "./routes/home";
 import { Machines, type MachinesSearch } from "./routes/machines";
 import { Enroll } from "./routes/enroll";
 import { Fleet } from "./routes/ops";
@@ -89,6 +89,7 @@ const homeRoute = createRoute({ getParentRoute: () => appRoute, path: "/", compo
 const welcomeRoute = createRoute({ getParentRoute: () => appRoute, path: "/welcome", component: Welcome });
 // A prompt link: a new thread with the prompt in its composer.
 const newThreadLinkRoute = createRoute({ getParentRoute: () => appRoute, path: "/new", component: NewThreadLink });
+const oneOffRoute = createRoute({ getParentRoute: () => appRoute, path: "/one-off", component: OneOffThread });
 
 function useProject(projectId: string) {
   return useQuery(projectsQuery).data?.find((p) => p.id === projectId);
@@ -213,6 +214,7 @@ const routeTree = rootRoute.addChildren([
     homeRoute,
     welcomeRoute,
     newThreadLinkRoute,
+    oneOffRoute,
     projectRoute,
     threadRoute,
     machinesRoute,

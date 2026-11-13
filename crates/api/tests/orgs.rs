@@ -86,6 +86,55 @@ fn names(v: &Value) -> Vec<String> {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn one_off_threads_need_org_membership_and_keep_project_permissions(pool: PgPool) {
+    let api = Api::new(pool.clone());
+    let db = Db::from(pool.clone());
+    let (alice_id, alice) = user(&pool, "alice", None).await;
+    let (bob_id, bob) = user(&pool, "bob", None).await;
+    let (carol_id, carol) = user(&pool, "carol", None).await;
+    let (_, outsider) = user(&pool, "outsider", None).await;
+    let anastro_db::orgs::Created::Created(org) =
+        anastro_db::orgs::create_org(&db, "team", alice_id)
+            .await
+            .unwrap()
+    else {
+        panic!("org not created")
+    };
+    anastro_db::orgs::set_org_member(&db, org.id, bob_id, "member", "test")
+        .await
+        .unwrap();
+    anastro_db::orgs::set_org_member(&db, org.id, carol_id, "viewer", "test")
+        .await
+        .unwrap();
+    let path = "/v1/orgs/team/one-off-project";
+    assert_eq!(
+        api.call(outsider, Method::POST, path, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        api.call(carol, Method::POST, path, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, scope) = api.call(bob, Method::POST, path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(scope["one_off_for"], bob_id.to_string());
+    assert_eq!(scope["name"], "One-off threads");
+    assert_eq!(api.call(bob, Method::POST, path, None).await.1, scope);
+    let project = scope["id"].as_str().unwrap();
+    let threads = format!("/v1/threads?project={project}");
+    assert_eq!(api.get(bob, &threads).await, (StatusCode::OK, json!([])));
+    assert_eq!(
+        api.get(alice, &threads).await.0,
+        StatusCode::OK,
+        "org owners retain access"
+    );
+    assert_eq!(api.get(carol, &threads).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(api.get(outsider, &threads).await.0, StatusCode::FORBIDDEN);
+    let (_, own_scope) = api.call(alice, Method::POST, path, None).await;
+    assert_ne!(own_scope["id"], scope["id"]);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn orgs_and_their_members(pool: PgPool) {
     let api = Api::new(pool.clone());
     let (_, alice) = user(&pool, "alice", None).await;

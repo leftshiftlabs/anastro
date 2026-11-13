@@ -19,10 +19,13 @@ use crate::remote::Session;
 
 #[derive(Subcommand)]
 pub enum ThreadCmd {
-    /// Start a thread in a project, on a message if given.
+    /// Start a thread, using a one-off scope when no project is selected.
     Create {
         #[command(flatten)]
         project: crate::orgs::ProjectScope,
+        /// Start without a project, overriding the context's project.
+        #[arg(long, conflicts_with = "project")]
+        one_off: bool,
         #[arg(long, default_value = "")]
         title: String,
         /// The model to ask the inference gateway for.
@@ -33,11 +36,14 @@ pub enum ThreadCmd {
         access: Option<Access>,
         message: Option<String>,
     },
-    /// A project's threads, newest first.
+    /// A project's threads, or your one-off threads, newest first.
     #[command(alias = "ls")]
     List {
         #[command(flatten)]
         project: crate::orgs::ProjectScope,
+        /// List one-off threads, overriding the context's project.
+        #[arg(long, conflicts_with = "project")]
+        one_off: bool,
         #[arg(long)]
         archived: bool,
     },
@@ -358,16 +364,38 @@ async fn detail(session: &Session, thread: Uuid) -> anyhow::Result<ThreadDetail>
         .await
 }
 
+async fn thread_scope(
+    session: &Session,
+    org: Option<&str>,
+    project: &crate::orgs::ProjectScope,
+    one_off: bool,
+) -> anyhow::Result<Uuid> {
+    if !one_off && let Some(name) = project.optional_name(session) {
+        return crate::orgs::project_id(session, org, name).await;
+    }
+    let org = crate::orgs::org(session, org).await?;
+    let scope: anastro_api_types::orgs::Project = session
+        .call(
+            None,
+            Method::POST,
+            &format!("/v1/orgs/{}/one-off-project", org.id),
+            None,
+        )
+        .await?;
+    Ok(scope.id)
+}
+
 pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow::Result<ExitCode> {
     match cmd {
         ThreadCmd::Create {
             project,
+            one_off,
             title,
             model,
             access,
             message,
         } => {
-            let project = crate::orgs::project_id(session, org, project.name(session)?).await?;
+            let project = thread_scope(session, org, &project, one_off).await?;
             let body = json!({
                 "project": project,
                 "title": title,
@@ -383,8 +411,12 @@ pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow
                 .await?;
             println!("{} ({})", t.thread.id, status(t.thread.status));
         }
-        ThreadCmd::List { project, archived } => {
-            let project = crate::orgs::project_id(session, org, project.name(session)?).await?;
+        ThreadCmd::List {
+            project,
+            one_off,
+            archived,
+        } => {
+            let project = thread_scope(session, org, &project, one_off).await?;
             let list: Vec<Thread> = session
                 .call(
                     None,

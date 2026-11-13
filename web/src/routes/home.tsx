@@ -1,14 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, call } from "@/api/client";
-import { projectsQuery, threadDefaultsQuery } from "@/api/queries";
+import { api, call, errorMessage } from "@/api/client";
+import { projectsQuery, threadDefaultsQuery, whoamiQuery } from "@/api/queries";
 import type { Project } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { RightPanelReopen } from "@/components/inspector";
 import { NavToggle } from "@/components/nav-toggle";
-import { InlineButton } from "@/components/ui/button";
+import { Button, InlineButton } from "@/components/ui/button";
 import {
   Combobox,
   ComboboxEmpty,
@@ -32,12 +32,12 @@ import type { Traits } from "@/lib/traits";
 
 /** No thread open: T3 Code's NoActiveThreadState. */
 export function Home() {
-  const { projects } = useCurrent();
+  const { projects, oneOffProject } = useCurrent();
   const loaded = useQuery(projectsQuery).isSuccess;
   const welcomed = useSettings((s) => s.welcomed);
   const navigate = useNavigate();
   // The first time, with nothing set up yet, the Welcome page (T3 Code's onboarding).
-  const first = loaded && projects.length === 0 && !welcomed;
+  const first = loaded && projects.length === 0 && !oneOffProject && !welcomed;
   useEffect(() => {
     if (first) void navigate({ to: "/welcome", replace: true });
   }, [first, navigate]);
@@ -65,37 +65,72 @@ export function Home() {
 }
 
 const draftKey = (project: string) => `new:${project}`;
+const oneOffDraftScope = (org: string, user: string) => `one-off:${org}:${user}`;
+const draftScope = (project: Project) => project.one_off_for ? oneOffDraftScope(project.org_id, project.one_off_for) : project.id;
+
+/** The scope is created only when someone opens a one-off draft. */
+export function OneOffThread() {
+  const { org } = useCurrent();
+  const me = useQuery(whoamiQuery).data;
+  const qc = useQueryClient();
+  const scope = useQuery({
+    queryKey: ["one-off-project", org?.id, me?.kind === "user" ? me.id : undefined],
+    enabled: !!org && me?.kind === "user",
+    staleTime: Infinity,
+    queryFn: async () => {
+      const project = await call(api.POST("/v1/orgs/{org}/one-off-project", { params: { path: { org: org!.id } } }));
+      qc.setQueryData(projectsQuery.queryKey, (all: Project[] | undefined) => [...(all ?? []).filter((p) => p.id !== project.id), project]);
+      return project;
+    },
+  });
+  if (scope.data) return <NewThread key={scope.data.id} project={scope.data} />;
+  return (
+    <Empty className="flex-1">
+      <EmptyHeader>
+        <EmptyTitle>{scope.isError ? "Could not start a one-off thread" : "Opening a one-off thread…"}</EmptyTitle>
+        {scope.isError && (
+          <>
+            <EmptyDescription>{errorMessage(scope.error)}</EmptyDescription>
+            <Button onClick={() => void scope.refetch()}>Try again</Button>
+          </>
+        )}
+      </EmptyHeader>
+    </Empty>
+  );
+}
 
 /**
  * A prompt link (`/new?prompt=…&project=…`, T3 Code's): a new thread in the
- * project it names, else the first of yours, with the prompt in its
+ * project it names, else a one-off thread, with the prompt in its
  * composer, after a draft already there.
  */
 export function NewThreadLink() {
   const navigate = useNavigate();
   // Read raw: the router's search parsing would turn `prompt=123` into a number.
   const search = useLocation({ select: (l) => l.searchStr });
-  const { projects } = useCurrent();
+  const { projects, org } = useCurrent();
+  const me = useQuery(whoamiQuery).data;
   const all = useQuery(projectsQuery);
   const parsed = useMemo(() => parsePromptLink(search), [search]);
-  const project = parsed.ok && all.isSuccess ? (projects.find((p) => p.id === parsed.link.project) ?? all.data.find((p) => p.id === parsed.link.project) ?? projects[0]) : undefined;
+  const project = parsed.ok && all.isSuccess && parsed.link.project ? (projects.find((p) => p.id === parsed.link.project) ?? all.data.find((p) => p.id === parsed.link.project)) : undefined;
   const opened = useRef(false);
   useEffect(() => {
-    if (!parsed.ok || !project || opened.current) return;
+    if (!parsed.ok || !all.isSuccess || !org || me?.kind !== "user" || opened.current) return;
     opened.current = true;
     const ui = useUi.getState();
-    const draft = ui.drafts[draftKey(project.id)] ?? "";
-    ui.setDraft(draftKey(project.id), draft.trim() ? `${draft.replace(/\s+$/, "")}\n\n${parsed.link.prompt}` : parsed.link.prompt);
+    const key = draftKey(project ? draftScope(project) : oneOffDraftScope(org.id, me.id));
+    const draft = ui.drafts[key] ?? "";
+    ui.setDraft(key, draft.trim() ? `${draft.replace(/\s+$/, "")}\n\n${parsed.link.prompt}` : parsed.link.prompt);
     if (parsed.link.hidden > 0)
       notify(`Removed ${parsed.link.hidden} hidden character${parsed.link.hidden === 1 ? "" : "s"} from the linked prompt.`);
-    void navigate({ to: "/projects/$projectId", params: { projectId: project.id }, replace: true });
-  }, [parsed, project, navigate]);
-  if (parsed.ok && (!all.isSuccess || project)) return null;
+    void navigate(project ? { to: "/projects/$projectId", params: { projectId: project.id }, replace: true } : { to: "/one-off", replace: true });
+  }, [parsed, project, org, me, all.isSuccess, navigate]);
+  if (parsed.ok) return null;
   return (
     <Empty className="flex-1">
       <EmptyHeader className="max-w-md">
-        <EmptyTitle>{parsed.ok ? "Add a project to start" : "Could not open the link"}</EmptyTitle>
-        <EmptyDescription>{parsed.ok ? "Create a project on the left (+) to start a thread with this prompt." : parsed.error}</EmptyDescription>
+        <EmptyTitle>Could not open the link</EmptyTitle>
+        <EmptyDescription>{parsed.error}</EmptyDescription>
       </EmptyHeader>
     </Empty>
   );
@@ -118,10 +153,12 @@ export function moveDraft(from: string, to: string) {
 function ProjectPicker({ project }: { project: Project }) {
   const navigate = useNavigate();
   const { projects } = useCurrent();
+  const me = useQuery(whoamiQuery).data;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const filter = useComboboxFilter();
-  const items = projects.map((p) => ({ value: p.id, label: p.name }));
+  const label = project.one_off_for ? "No project" : project.name;
+  const items = [{ value: "one-off", label: "No project (one-off)" }, ...projects.map((p) => ({ value: p.id, label: p.name }))];
   const search = query.trim();
   const shown = search ? items.filter((item) => filter.contains(item, search, (i) => i.label)) : items;
   return (
@@ -136,22 +173,28 @@ function ProjectPicker({ project }: { project: Project }) {
         setOpen(o);
         setQuery("");
       }}
-      value={items.find((i) => i.value === project.id) ?? null}
+      value={items.find((i) => i.value === (project.one_off_for ? "one-off" : project.id)) ?? null}
       onValueChange={(item) => {
         if (!item) return;
         setOpen(false);
+        if (item.value === "one-off") {
+          if (project.one_off_for || me?.kind !== "user") return;
+          moveDraft(draftScope(project), oneOffDraftScope(project.org_id, me.id));
+          void navigate({ to: "/one-off" });
+          return;
+        }
         if (item.value === project.id) return;
-        moveDraft(project.id, item.value);
+        moveDraft(draftScope(project), item.value);
         void navigate({ to: "/projects/$projectId", params: { projectId: item.value } });
       }}
     >
       <Tooltip>
         <TooltipTrigger
-          render={<ComboboxTrigger render={<InlineButton tone="picker" />} aria-label={`Project: ${project.name}`} className="pointer-events-auto max-w-64 align-baseline" />}
+          render={<ComboboxTrigger render={<InlineButton tone="picker" />} aria-label={`Project: ${label}`} className="pointer-events-auto max-w-64 align-baseline" />}
         >
-          <span className="min-w-0 truncate">{project.name}</span>
+          <span className="min-w-0 truncate">{label}</span>
         </TooltipTrigger>
-        <TooltipPopup side="top">{project.name}</TooltipPopup>
+        <TooltipPopup side="top">{label}</TooltipPopup>
       </Tooltip>
       <ComboboxPopup align="center" className="w-72 overflow-hidden">
         <ComboboxSearchInput aria-label="Search projects" placeholder="Search projects..." value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -203,21 +246,27 @@ export function NewThread({ project }: { project: Project }) {
       <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-4">
         <NavToggle />
         <h1 className="truncate text-sm font-medium">
-          New thread <span className="ml-1 font-normal text-muted-foreground">in {project.name}</span>
+          {project.one_off_for ? "New one-off thread" : (
+            <>New thread <span className="ml-1 font-normal text-muted-foreground">in {project.name}</span></>
+          )}
         </h1>
         <RightPanelReopen className="ms-auto" />
       </header>
-      <ChatDropZone draftKey={draftKey(project.id)}>
+      <ChatDropZone draftKey={draftKey(draftScope(project))}>
         <div className="flex flex-1 flex-col justify-center pb-[12vh]">
           <h2
-            aria-label={`What should we build in ${project.name}?`}
+            aria-label={project.one_off_for ? "What should we work on?" : `What should we build in ${project.name}?`}
             className="mx-auto mb-6 w-full max-w-(--chat-content-max-width) px-5 text-center text-2xl font-normal tracking-tight text-foreground sm:text-3xl"
           >
-            What should we build in <ProjectPicker project={project} />?
+            {project.one_off_for ? (
+              <>What should we work on? <span className="mt-3 block text-sm text-muted-foreground"><ProjectPicker project={project} /></span></>
+            ) : (
+              <>What should we build in <ProjectPicker project={project} />?</>
+            )}
           </h2>
           <Composer
             hero
-            draftKey={draftKey(project.id)}
+            draftKey={draftKey(draftScope(project))}
             placeholder="Describe the task. The agent creates machines as it needs them."
             model={model}
             onModel={setModel}

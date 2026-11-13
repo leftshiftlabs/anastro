@@ -424,7 +424,8 @@ export function ThreadSettings() {
 
 /** Settings → Archived threads (T3 Code's ArchivedThreadsPanel): each project's, to unarchive or delete. */
 export function ArchivedThreadSettings() {
-  const projects = useCurrent().projects;
+  const { projects: regular, oneOffProject } = useCurrent();
+  const projects = [...(oneOffProject ? [oneOffProject] : []), ...regular];
   return (
     <SettingsPage title="Archived threads">
       {projects.length === 0 ? (

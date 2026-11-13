@@ -139,7 +139,15 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
     run: newThreadIn(p.id),
   }));
 
-  const actions: PaletteItem[] = [];
+  const oneOff: PaletteItem = {
+    kind: "action",
+    value: "action:one-off-thread",
+    title: "New one-off thread",
+    searchTerms: ["new thread", "no project", "one-off", "chat"],
+    icon: <SquarePenIcon className={ICON} />,
+    run: () => void navigate({ to: "/one-off" }),
+  };
+  const actions: PaletteItem[] = [oneOff];
   if (project)
     actions.push({
       kind: "action",
@@ -162,7 +170,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       searchTerms: ["new thread", "project", "pick", "choose", "select"],
       icon: <SquarePenIcon className={ICON} />,
       ...(projects.length > 1 && { shortcut: shortcutLabel("chat.new") }),
-      groups: [{ value: "projects", label: "Projects", items: projectItems }],
+      groups: [{ value: "projects", label: "Projects", items: [oneOff, ...projectItems] }],
     });
   if (orgs.length > 1)
     actions.push({

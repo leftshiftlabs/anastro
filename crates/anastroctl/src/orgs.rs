@@ -101,13 +101,16 @@ pub struct ProjectScope {
 }
 
 impl ProjectScope {
-    pub fn name<'a>(&'a self, session: &'a Session) -> anyhow::Result<&'a str> {
+    pub fn optional_name<'a>(&'a self, session: &'a Session) -> Option<&'a str> {
         self.project
             .as_deref()
             .or(session.context().project.as_deref())
-            .context(
-                "which project? Pass --project, set ANASTRO_PROJECT, or set the context's project",
-            )
+    }
+
+    pub fn name<'a>(&'a self, session: &'a Session) -> anyhow::Result<&'a str> {
+        self.optional_name(session).context(
+            "which project? Pass --project, set ANASTRO_PROJECT, or set the context's project",
+        )
     }
 }
 
@@ -585,7 +588,7 @@ pub async fn project_cmd(
                 )
                 .await?;
             println!("{:<32} {:<38} CREATED", "NAME", "ID");
-            for p in projects {
+            for p in projects.into_iter().filter(|p| p.one_off_for.is_none()) {
                 println!(
                     "{:<32} {:<38} {}",
                     p.name,

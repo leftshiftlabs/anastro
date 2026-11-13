@@ -92,6 +92,9 @@ pub struct Project {
     pub id: Uuid,
     pub org_id: Uuid,
     pub name: String,
+    /// Present for the automatic scope holding this user's one-off threads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_off_for: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }

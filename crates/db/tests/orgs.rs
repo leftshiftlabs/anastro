@@ -12,6 +12,47 @@ async fn user(pool: &PgPool, name: &str) -> Uuid {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn one_off_scopes_are_reused_and_owned_by_their_user(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let alice = user(&pool, "alice").await;
+    let bob = user(&pool, "bob").await;
+    let org = orgs::find_org(&db, "alice").await.unwrap().unwrap().id;
+    let (first, second) = tokio::join!(
+        orgs::one_off_project(&db, org, alice, "user:alice"),
+        orgs::one_off_project(&db, org, alice, "user:alice"),
+    );
+    let first = first.unwrap();
+    assert_eq!(first, second.unwrap());
+    assert_eq!(first.one_off_for, Some(alice));
+    assert_eq!(
+        orgs::project_role(&db, first.id, alice)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from core.events where type = 'project.created' and subject = $1",
+    )
+    .bind(format!("project:{}", first.id))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1, "concurrent opens create one scope and one event");
+    assert!(
+        orgs::visible_projects(&db, Viewer::User(bob), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let other_org = orgs::find_org(&db, "bob").await.unwrap().unwrap().id;
+    let other = orgs::one_off_project(&db, other_org, bob, "user:bob")
+        .await
+        .unwrap();
+    assert_ne!(other.id, first.id);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn every_user_gets_a_personal_org(pool: PgPool) {
     let db = Db::from(pool.clone());
     assert!(auth::bootstrap_admin(&db, "admin", "dev-1").await.unwrap());

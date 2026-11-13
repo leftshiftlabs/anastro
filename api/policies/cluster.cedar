@@ -659,6 +659,10 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("oidc_callback:public")
 permit (principal, action == Action::"oidc_callback", resource);
 
+@id("one_off_project:org:member")
+permit (principal, action == Action::"one_off_project", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
+
 @id("open_thread_pull_request:project:editor")
 permit (principal, action == Action::"open_thread_pull_request", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

@@ -7,7 +7,8 @@ sidebar:
 
 import { Steps } from "@astrojs/starlight/components";
 
-A **thread** is a conversation with an agent in a project. It starts with no compute: when it needs
+A **thread** is a conversation with an agent. Start a one-off thread without creating a project,
+or use a project to group related work. It starts with no compute: when it needs
 somewhere to work, the agent creates a [machine](/using/machines/) or attaches one. Everyone in the
 project sees the thread; it acts as the person who started it.
 
@@ -17,6 +18,15 @@ Viewers can read threads. Editors can do everything on this page, and project ow
 ## Start a thread
 
 In the web UI, press `⌘⇧O` (or **New thread** on a project's row) and write the first message.
+For work without a project, choose **One-off threads** in the sidebar or **New one-off thread**
+in the command palette. The new thread's project picker also offers **No project (one-off)**
+and carries your draft and attachments with you. Your one-off threads stay in the sidebar and
+can be resumed or archived like project threads.
+
+One-off threads use an automatic scope for you in the current org. Its machines, permissions,
+and remembered approvals are separate from your named projects. Org owners and admins retain
+their usual access.
+
 The composer's footer picks the model (`⌘⇧M`), the effort (`⌘⇧E`) and the access mode (`⌘⇧A`). You
 can attach images and text files by picker, paste or drop: up to 10 per message, images up to 5 MiB,
 text files up to 512 KiB.
@@ -31,6 +41,14 @@ anastroctl thread wait <thread>      # until it's idle; fails if the run failed
 ```
 
 `thread create` also takes `--model` and `--access supervised|full`.
+Without `--project`, `ANASTRO_PROJECT`, or a context project, `thread create` and `thread list`
+use your one-off threads in the current org. Pass `--one-off` to use them when your context has
+a project selected:
+
+```sh
+anastroctl thread create --one-off "Help me understand this error"
+anastroctl thread list --one-off
+```
 
 ## What the agent can do
 

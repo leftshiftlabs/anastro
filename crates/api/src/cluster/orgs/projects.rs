@@ -24,6 +24,7 @@ use crate::{ApiError, AppState};
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_projects, create_project))
+        .routes(routes!(one_off_project))
         .routes(routes!(get_project, rename_project, delete_project))
         .routes(routes!(get_project_notes, update_project_notes))
         .routes(routes!(get_project_inference, update_project_inference))
@@ -39,9 +40,40 @@ fn project_body(p: orgs::Project) -> Project {
     Project {
         id: p.id,
         org_id: p.org_id,
-        name: p.name,
+        name: if p.one_off_for.is_some() {
+            "One-off threads".into()
+        } else {
+            p.name
+        },
+        one_off_for: p.one_off_for,
         created_at: p.created_at,
     }
+}
+
+/// Resolve the caller's one-off scope without asking them to create a project.
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/one-off-project",
+    tag = "projects",
+    operation_id = "one_off_project",
+    extensions(
+        ("x-roles" = json!(["org:member"])),
+        ("x-resource" = json!({ "kind": "org", "path": "org" })),
+    ),
+    params(("org" = String, Path)),
+    responses((status = 200, body = Project), (status = 403, body = Problem))
+)]
+async fn one_off_project(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(org): Extension<Resource>,
+) -> Result<Json<Project>, ApiError> {
+    let user = principal
+        .user()
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "one-off threads need a user"))?;
+    Ok(Json(project_body(
+        orgs::one_off_project(db(&state)?, org.id, user, &principal.subject()).await?,
+    )))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

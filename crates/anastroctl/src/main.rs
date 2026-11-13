@@ -1605,6 +1605,27 @@ mod tests {
 
     #[test]
     fn moved_workflows_parse() {
+        parse(&["anastroctl", "thread", "create", "Explain this"]);
+        parse(&[
+            "anastroctl",
+            "thread",
+            "create",
+            "--one-off",
+            "Explain this",
+        ]);
+        parse(&["anastroctl", "thread", "list", "--one-off"]);
+        assert!(
+            command()
+                .try_get_matches_from([
+                    "anastroctl",
+                    "thread",
+                    "create",
+                    "--one-off",
+                    "--project",
+                    "api"
+                ])
+                .is_err()
+        );
         let id = "00000000-0000-0000-0000-000000000001";
         for args in [
             vec!["anastroctl", "account", "device", "id"],

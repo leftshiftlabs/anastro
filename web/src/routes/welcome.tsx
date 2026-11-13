@@ -22,8 +22,9 @@ export function NoProjectsHero() {
       <div className="w-full max-w-lg px-8 py-12">
         <EmptyHeader className="max-w-none">
           <EmptyTitle>What should we work on?</EmptyTitle>
-          <EmptyDescription>Add a project to start your first thread.</EmptyDescription>
+          <EmptyDescription>Start a one-off thread, or add a project to keep related work together.</EmptyDescription>
           <div className="mt-6 flex justify-center gap-2">
+            <Button size="sm" render={<Link to="/one-off" />}>Start one-off thread</Button>
             <Button size="sm" onClick={openAddProject}>
               <PlusIcon className="size-4" />
               Add project
@@ -142,7 +143,7 @@ export function Welcome() {
           </WelcomeSection>
         </div>
         <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
-          {projects.length === 0 && <span className="text-xs text-muted-foreground">Add a project to start.</span>}
+          {projects.length === 0 && <Button variant="outline" render={<Link to="/one-off" />}>Start one-off thread</Button>}
           <Button onClick={start}>{projects.length ? "Start" : "Skip for now"}</Button>
         </div>
       </div>
