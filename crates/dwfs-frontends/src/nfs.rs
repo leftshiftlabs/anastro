@@ -438,16 +438,6 @@ pub async fn mount(
             .arg(&path)
             .output()
             .await;
-        let _ = tokio::process::Command::new("/usr/bin/defaults")
-            .args([
-                "write",
-                "com.apple.desktopservices",
-                "DSDontWriteNetworkStores",
-                "-bool",
-                "TRUE",
-            ])
-            .output()
-            .await;
     }
     Ok(NfsMount {
         path,
