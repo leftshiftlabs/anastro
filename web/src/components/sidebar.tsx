@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
   AlarmClockIcon,
@@ -213,34 +213,11 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
           </div>
         </div>
       )}
-      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+      <nav className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-2">
         {project && query.trim() ? (
           <SearchResults project={project} query={query.trim()} onClose={() => setQuery("")} />
         ) : (
-          <>
-            <ul className="mb-3 space-y-0.5">
-              <li>
-                <Link to="/one-off" className={cn(row, "h-8 max-md:h-11 text-sm font-medium")}>
-                  <SquarePenIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
-                  One-off threads
-                </Link>
-                {oneOffProject && project?.id === oneOffProject.id && <Threads project={oneOffProject} />}
-              </li>
-            </ul>
-            <div className="relative flex h-7 max-md:h-11 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
-              <span>Projects</span>
-              {org && <NewProject />}
-            </div>
-            <ul className="space-y-0.5">
-              {projects.map((p) => (
-                <ProjectFolder key={p.id} project={p} open={p.id === project?.id} />
-              ))}
-              {projects.length === 0 && (
-                <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Add a project to group related threads.</li>
-              )}
-            </ul>
-            {project && <Machines project={project} />}
-          </>
+          <SidebarThreads key={org?.id ?? "empty"} project={project} projects={projects} oneOffProject={oneOffProject} canAddProject={!!org} />
         )}
       </nav>
       <div className="space-y-0.5 border-t px-2 py-2">
@@ -312,7 +289,7 @@ function UndoNotice() {
   );
 }
 
-function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
+function ProjectFolder({ project, open, children }: { project: Project; open: boolean; children?: ReactNode }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -403,7 +380,7 @@ function ProjectFolder({ project, open }: { project: Project; open: boolean }) {
           </span>
         )}
       </div>
-      {open && <Threads project={project} />}
+      {open && children}
       <ConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
@@ -435,7 +412,6 @@ function useNow(threads: Thread[]): number {
 const SHELVES: { shelf: Shelf; label: string }[] = [
   { shelf: "working", label: "Working" },
   { shelf: "snoozed", label: "Snoozed" },
-  { shelf: "settled", label: "Settled" },
 ];
 
 /**
@@ -450,13 +426,20 @@ function useListedThread(id: string | undefined): string | undefined {
   return p3 ?? p2 ?? p1 ?? id;
 }
 
-function Threads({ project }: { project: Project }) {
-  const threads = useQuery(threadsQuery(project.id));
+function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
+  project?: Project;
+  projects: Project[];
+  oneOffProject?: Project;
+  canAddProject: boolean;
+}) {
+  const scopedProjects = useMemo(() => [...projects, ...(oneOffProject ? [oneOffProject] : [])], [projects, oneOffProject]);
+  const queries = useQueries({ queries: scopedProjects.map((p) => threadsQuery(p.id)) });
+  const threads = queries[scopedProjects.findIndex((p) => p.id === project?.id)];
   const { threadId: routed } = useParams({ strict: false }) as { threadId?: string };
   const threadId = useListedThread(routed);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const list = useMemo(() => threads.data ?? [], [threads.data]);
+  const list = queries.flatMap((q, i) => (q.data ?? []).filter((t) => t.project === scopedProjects[i].id));
   const days = useUi((s) => s.autoSettleDays);
   const open = useUi((s) => s.shelves);
   const setShelf = useUi((s) => s.setShelf);
@@ -464,7 +447,15 @@ function Threads({ project }: { project: Project }) {
   const files = useDrafts((s) => s.files);
   const selected = useThreadSelection((s) => s.ids);
   const now = useNow(list);
-  const shelves = useMemo(() => shelve(list, now, days), [list, now, days]);
+  const allShelves = shelve(list, now, days);
+  const inProject = (t: Thread) => t.project === project?.id;
+  const shelves = {
+    pinned: allShelves.pinned.filter(inProject),
+    active: allShelves.active.filter(inProject),
+    working: allShelves.working.filter(inProject),
+    snoozed: allShelves.snoozed.filter(inProject),
+    settled: allShelves.settled,
+  };
   const [settledShown, setSettledShown] = useState(SETTLED_INITIAL);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -497,13 +488,14 @@ function Threads({ project }: { project: Project }) {
     setRenaming(null);
     const title = renaming.title.trim();
     if (t && title && title !== t.title) {
-      qc.setQueryData(threadsQuery(project.id).queryKey, (l) => l?.map((x) => (x.id === t.id ? { ...x, title } : x)));
+      qc.setQueryData(threadsQuery(t.project).queryKey, (l) => l?.map((x) => (x.id === t.id ? { ...x, title } : x)));
       rename.mutate({ id: t.id, title });
     }
   };
 
   /** Put `id` among the pins before `before` (or last), renumbering those whose place changed. */
   const placePin = (id: string, before: string | null) => {
+    if (!list.some((t) => t.id === id && t.project === project?.id)) return;
     const pins = shelves.pinned.map((t) => t.id).filter((x) => x !== id);
     pins.splice(before ? Math.max(0, pins.indexOf(before)) : pins.length, 0, id);
     pins.forEach((pid, i) => {
@@ -526,10 +518,10 @@ function Threads({ project }: { project: Project }) {
     });
   };
 
-  // j / k move between the project's threads (§15.1), unless you're typing; mod+Shift+[ and ] from anywhere (T3 Code's thread.previous and thread.next).
+  // j / k move between the listed threads (§15.1), unless you're typing; mod+Shift+[ and ] from anywhere (T3 Code's thread.previous and thread.next).
   useEffect(() => {
     const go = (t: Thread | undefined) =>
-      t && void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: project.id, threadId: t.id } });
+      t && void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: t.project, threadId: t.id } });
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       const i = order.findIndex((x) => x.thread.id === threadId);
@@ -551,14 +543,6 @@ function Threads({ project }: { project: Project }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
-
-  if (threads.isPending)
-    return (
-      <div className="py-1 ps-9 pe-2">
-        <Rows n={2} />
-      </div>
-    );
-  if (threads.isError) return <p className="ps-9 text-xs text-sidebar-muted-foreground">{threads.error.message}</p>;
 
   const anchor = menu && {
     getBoundingClientRect: () => ({ x: menu.x, y: menu.y, left: menu.x, top: menu.y, right: menu.x, bottom: menu.y, width: 0, height: 0, toJSON: () => ({}) }),
@@ -610,7 +594,44 @@ function Threads({ project }: { project: Project }) {
     />
   );
 
-  return (
+  const renderShelf = (shelf: Shelf, label: string) => {
+    const all = shelves[shelf];
+    if (all.length === 0) return null;
+    const rows = order.filter((r) => r.section === shelf);
+    const more = shelf === "settled" && open.settled ? all.length - settledRows.length : 0;
+    return (
+      <li key={shelf} className="list-none">
+        <button
+          type="button"
+          aria-expanded={open[shelf]}
+          onClick={() => setShelf(shelf, !open[shelf])}
+          className={cn("flex h-8 max-md:h-11 w-full cursor-pointer items-center gap-2 rounded-md pe-2 text-left text-xs font-medium text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70", shelf === "settled" ? "ps-2.5" : "ps-9")}
+        >
+          <span className="min-w-0 truncate">{label}</span>
+          <span aria-hidden className={cn("h-px min-w-2 flex-1 bg-sidebar-border/50", shelf !== "settled" && "invisible")} />
+          <span className="font-normal tabular-nums">{all.length}</span>
+          <ChevronDownIcon aria-hidden className={cn("size-3 shrink-0 transition-transform", !open[shelf] && "-rotate-90")} />
+        </button>
+        {rows.length > 0 && <ul className="space-y-0.5">{rows.map(renderRow)}</ul>}
+        {more > 0 && (
+          <button
+            type="button"
+            onClick={() => setSettledShown((n) => n + SETTLED_PAGE)}
+            className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+          >
+            <ChevronDownIcon aria-hidden className="size-4 shrink-0" />
+            Show {Math.min(more, SETTLED_PAGE)} more
+          </button>
+        )}
+      </li>
+    );
+  };
+
+  const projectThreads = !project ? null : threads?.isPending ? (
+    <div className="py-1 ps-9 pe-2"><Rows n={2} /></div>
+  ) : threads?.isError ? (
+    <p className="ps-9 text-xs text-sidebar-muted-foreground">{threads.error.message}</p>
+  ) : (
     <ul className="mt-0.5 space-y-0.5" aria-label={project.one_off_for ? "One-off threads" : `${project.name} threads`}>
       {order.filter((r) => r.section === "pinned" || r.section === "active").map(renderRow)}
       {dragging && shelves.pinned.length === 0 && (
@@ -626,39 +647,40 @@ function Threads({ project }: { project: Project }) {
           Pinned
         </li>
       )}
-      {list.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
-      {SHELVES.map(({ shelf, label }) => {
-        const all = shelves[shelf];
-        if (all.length === 0) return null;
-        const rows = order.filter((r) => r.section === shelf);
-        const more = shelf === "settled" && open.settled ? all.length - settledShown : 0;
-        return (
-          <li key={shelf} className="list-none">
-            <button
-              type="button"
-              aria-expanded={open[shelf]}
-              onClick={() => setShelf(shelf, !open[shelf])}
-              className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md ps-9 pe-2 text-left text-xs font-medium text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
-            >
-              <span className="min-w-0 truncate">{label}</span>
-              <span aria-hidden className="h-px min-w-2 flex-1 bg-sidebar-border/50 invisible" />
-              <span className="font-normal tabular-nums">{all.length}</span>
-              <ChevronDownIcon aria-hidden className={cn("size-3 shrink-0 transition-transform", !open[shelf] && "-rotate-90")} />
-            </button>
-            {rows.length > 0 && <ul className="space-y-0.5">{rows.map(renderRow)}</ul>}
-            {more > 0 && (
-              <button
-                type="button"
-                onClick={() => setSettledShown((n) => n + SETTLED_PAGE)}
-                className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md ps-9 pe-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
-              >
-                <ChevronDownIcon aria-hidden className="size-4 shrink-0" />
-                Show {Math.min(more, SETTLED_PAGE)} more
-              </button>
-            )}
-          </li>
-        );
-      })}
+      {threads?.data?.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
+      {SHELVES.map(({ shelf, label }) => renderShelf(shelf, label))}
+    </ul>
+  );
+
+  return (
+    <>
+      <ul className="mb-3 space-y-0.5">
+        <li>
+          <Link to="/one-off" className={cn(row, "h-8 max-md:h-11 text-sm font-medium")}>
+            <SquarePenIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+            One-off threads
+          </Link>
+          {project?.id === oneOffProject?.id && projectThreads}
+        </li>
+      </ul>
+      <div className="relative flex h-7 shrink-0 max-md:h-11 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
+        <span>Projects</span>
+        {canAddProject && <NewProject />}
+      </div>
+      <ul className="space-y-0.5">
+        {projects.map((p) => (
+          <ProjectFolder key={p.id} project={p} open={p.id === project?.id}>
+            {p.id === project?.id && projectThreads}
+          </ProjectFolder>
+        ))}
+        {projects.length === 0 && <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Add a project to group related threads.</li>}
+      </ul>
+      {project && <Machines project={project} />}
+      {shelves.settled.length > 0 && (
+        <ul aria-label="Settled threads" className="mt-auto space-y-0.5 pt-3">
+          {renderShelf("settled", "Settled")}
+        </ul>
+      )}
       <Menu open={menuOpen && !!menu} onOpenChange={setMenuOpen}>
         <MenuPopup anchor={anchor ?? undefined} align="start" side="bottom" sideOffset={2}>
           <ThreadMenuItems
@@ -672,7 +694,7 @@ function Threads({ project }: { project: Project }) {
         </MenuPopup>
       </Menu>
       {actions.dialogs}
-    </ul>
+    </>
   );
 }
 
@@ -821,7 +843,7 @@ function ThreadRow(p: RowProps) {
       }}
     >
       {p.renaming !== null ? (
-        <div className="flex h-9 items-center gap-2 rounded-md bg-sidebar-row-active ps-9 pe-2.5">
+        <div className={cn("flex h-9 items-center gap-2 rounded-md bg-sidebar-row-active pe-2.5", p.section === "settled" ? "ps-2.5" : "ps-9")}>
           <input
             autoFocus
             aria-label="Thread title"
@@ -913,7 +935,8 @@ function ThreadRow(p: RowProps) {
                 // Room for the actions on hover, so the title truncates before them.
                 style={{ "--row-actions": `${(p.draft ? 4 : 3) * 1.5 + 0.75}rem` } as CSSProperties}
                 className={cn(
-                  "flex h-9 max-md:min-h-11 max-md:pe-12 w-full select-none [-webkit-touch-callout:none] items-center gap-2 rounded-md ps-9 pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:group-hover/sidebar-row:pe-(--row-actions) md:group-has-[:focus-visible]/sidebar-row:pe-(--row-actions)",
+                  "flex h-9 max-md:min-h-11 max-md:pe-12 w-full select-none [-webkit-touch-callout:none] items-center gap-2 rounded-md pe-2.5 outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:group-hover/sidebar-row:pe-(--row-actions) md:group-has-[:focus-visible]/sidebar-row:pe-(--row-actions)",
+                  p.section === "settled" ? "ps-2.5" : "ps-9",
                   snoozing && "pe-(--row-actions)",
                   p.active && "bg-sidebar-row-active",
                   p.selected && "bg-sidebar-row-selected ring-1 ring-inset ring-primary/40",

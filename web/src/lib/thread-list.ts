@@ -1,4 +1,4 @@
-// A project's threads as the sidebar shelves them (§15.2), after T3 Code's
+// Threads as the sidebar shelves them (§15.2), after T3 Code's
 // (MIT; see THIRD_PARTY_NOTICES.md) Sidebar.logic.ts, threadSettled.ts and
 // SidebarThreadRow.tsx: pinned first, then the active ones by their latest
 // activity, then the Working, Snoozed and Settled shelves. Pins, settles,

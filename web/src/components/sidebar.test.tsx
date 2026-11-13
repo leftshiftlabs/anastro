@@ -160,7 +160,7 @@ test("a thread row's context menu archives or deletes it; deleting the one you'r
   let list = [thread({ id: "t1", title: "Fix flaky auth test" }).thread, thread({ id: "t2", title: "Release notes" }).thread];
   const api = fakeApi({
     ...signedIn,
-    "GET /v1/threads": () => list,
+    "GET /v1/threads": (c: Call) => list.filter((t) => t.project === c.query.get("project")),
     "GET /v1/threads/:id": (_: unknown, p: Record<string, string>) => thread({ id: p.id }),
     "GET /v1/threads/:id/entries": { entries: [], next_before: null },
     "GET /v1/machines": [],
@@ -211,7 +211,7 @@ function threadsApi(list: ReturnType<typeof thread>["thread"][], extra: Record<s
   return fakeApi({
     ...signedIn,
     ...extra,
-    "GET /v1/threads": () => list,
+    "GET /v1/threads": (c: Call) => list.filter((t) => t.project === c.query.get("project")),
     "PATCH /v1/threads/:id": (c: Call, p: Record<string, string>) => {
       list = list.map((t) => (t.id === p.id ? { ...t, ...(c.body as object) } : t));
       return thread(list.find((t) => t.id === p.id));
@@ -259,11 +259,69 @@ test("shelves pinned threads first, then the active ones, then Working, Snoozed 
   fireEvent.click(within(list).getByRole("button", { name: /Snoozed\s*1/ }));
   expect(await within(list).findByRole("link", { name: /Snoozed one.*3h/ })).toBeInTheDocument();
   // Idle 7 days, a thread settles; the shelf shows 10, then more.
-  fireEvent.click(within(list).getByRole("button", { name: /Settled\s*12/ }));
-  expect(await within(list).findByRole("link", { name: /Old 9:/ })).toBeInTheDocument();
-  expect(within(list).queryByRole("link", { name: /Old 10:/ })).not.toBeInTheDocument();
-  fireEvent.click(within(list).getByRole("button", { name: "Show 2 more" }));
-  expect(await within(list).findByRole("link", { name: /Old 11:/ })).toBeInTheDocument();
+  const shelf = within(nav).getByRole("list", { name: "Settled threads" });
+  expect(within(list).queryByRole("button", { name: /Settled/ })).not.toBeInTheDocument();
+  fireEvent.click(within(shelf).getByRole("button", { name: /Settled\s*12/ }));
+  expect(await within(shelf).findByRole("link", { name: /Old 9:/ })).toBeInTheDocument();
+  expect(within(shelf).queryByRole("link", { name: /Old 10:/ })).not.toBeInTheDocument();
+  fireEvent.click(within(shelf).getByRole("button", { name: "Show 2 more" }));
+  expect(await within(shelf).findByRole("link", { name: /Old 11:/ })).toBeInTheDocument();
+});
+
+test("collects settled threads from every project and one-offs in one shelf, scoped to the org", async () => {
+  vi.stubGlobal("EventSource", FakeEventSource);
+  const second = { ...signedIn["GET /v1/projects"][0], id: "p3", name: "Website" };
+  const oneOff = { ...second, id: "one-off", name: "One-offs", one_off_for: "u1" };
+  threadsApi([
+    thread({ id: "active", title: "Active work" }).thread,
+    thread({ id: "old", title: "Old project work", settled_at: daysAgo(3) }).thread,
+    thread({ id: "other", project: second.id, title: "Website shipped", settled_at: daysAgo(1) }).thread,
+    thread({ id: "once", project: oneOff.id, title: "One-off done", settled_at: daysAgo(2) }).thread,
+    thread({ id: "foreign", project: "p2", title: "Another org", settled_at: daysAgo(1) }).thread,
+  ], { "GET /v1/projects": [...signedIn["GET /v1/projects"], second, oneOff] });
+  const { router } = renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const shelf = await within(nav).findByRole("list", { name: "Settled threads" });
+  const toggle = await within(shelf).findByRole("button", { name: /Settled\s*3/ });
+  expect(within(nav).getAllByRole("button", { name: /Settled\s*3/ })).toHaveLength(1);
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(toggle);
+  const links = within(shelf).getAllByRole("link");
+  expect(links.map((l) => l.textContent)).toEqual([
+    expect.stringMatching(/^Website shipped/), expect.stringMatching(/^One-off done/), expect.stringMatching(/^Old project work/),
+  ]);
+  expect(links[0]).toHaveAttribute("href", "/projects/p3/threads/other");
+  expect(within(shelf).queryByRole("link", { name: /Active work|Another org/ })).not.toBeInTheDocument();
+  expect(within(nav).getByRole("link", { name: "Website" }).compareDocumentPosition(shelf) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  // Navigation follows the row's own project, and collapsing retains the open thread.
+  fireEvent.keyDown(document.body, { key: "j" });
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/active"));
+  fireEvent.keyDown(document.body, { key: "j" });
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p3/threads/other"));
+  fireEvent.click(toggle);
+  expect(within(shelf).getAllByRole("link")).toHaveLength(1);
+  expect(within(shelf).getByRole("link", { name: /Website shipped/ })).toHaveAttribute("aria-current", "page");
+});
+
+test("a settled thread beyond the first page stays visible, and un-settling returns it to its project", async () => {
+  const settled = Array.from({ length: 12 }, (_, i) => thread({ id: `s${i}`, title: `Settled ${i}:`, settled_at: daysAgo(i + 1) }).thread);
+  vi.stubGlobal("EventSource", FakeEventSource);
+  const api = threadsApi(settled);
+  renderApp("/projects/p1/threads/s11");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const shelf = await within(nav).findByRole("list", { name: "Settled threads" });
+  const route = await within(shelf).findByRole("link", { name: /Settled 11:/ });
+  expect(within(shelf).getAllByRole("link")).toEqual([route]);
+  fireEvent.click(within(shelf).getByRole("button", { name: /Settled\s*12/ }));
+  expect(within(shelf).getAllByRole("link")).toHaveLength(11);
+  fireEvent.click(within(shelf).getByRole("button", { name: "Show 1 more" }));
+  expect(within(shelf).getAllByRole("link")).toHaveLength(12);
+  fireEvent.click(within(route.closest("li")!).getByRole("button", { name: "Un-settle thread" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/s11/state").map((c) => c.body)).toContainEqual({ settled: false }));
+  const projectList = within(nav).getByRole("list", { name: "api-server threads" });
+  expect(await within(projectList).findByRole("link", { name: /Settled 11:/ })).toBeInTheDocument();
+  expect(within(shelf).queryByRole("link", { name: /Settled 11:/ })).not.toBeInTheDocument();
 });
 
 test("a row's buttons settle, pin and snooze it; ⌘Z undoes the settle", async () => {
