@@ -86,6 +86,29 @@ test("once on, a thread finishing while you're away notifies you, and the notifi
   focus.mockRestore();
 });
 
+test("a thread that turns up after the list loaded, already waiting, is news; those there at first aren't", async () => {
+  const there = thread({ status: "waiting" }).thread;
+  const started = thread({ id: "t2", title: "Started from the CLI", status: "waiting" }, { pending_approvals: [approval] });
+  let list = [there];
+  fakeApi({
+    ...signedIn,
+    "GET /v1/threads": (c: { query: URLSearchParams }) => (c.query.get("project") === "p1" ? list : []),
+    "GET /v1/threads/:id": () => started,
+  });
+  useUi.getState().setNotifications(true);
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  const { queryClient } = renderApp("/settings");
+  await waitFor(() => expect(queryClient.getQueryData(["threads", { project: "p1" }])).toBeDefined());
+  expect(FakeNotification.shown).toHaveLength(0);
+
+  list = [there, started.thread];
+  await act(() => queryClient.invalidateQueries({ queryKey: ["threads"] }));
+  await waitFor(() => expect(FakeNotification.shown).toHaveLength(1));
+  expect(FakeNotification.shown[0].title).toBe("Approval needed");
+  expect(FakeNotification.shown[0].options).toMatchObject({ body: "Started from the CLI", tag: "t2" });
+  focus.mockRestore();
+});
+
 test("a waiting thread says whether it needs your approval or your answer", async () => {
   expect(waitingNotice({ pending_approvals: [], pending_questions: [question] })).toBe("Input needed");
   expect(waitingNotice({ pending_approvals: [approval], pending_questions: [question] })).toBe("Approval needed");

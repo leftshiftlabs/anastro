@@ -76,6 +76,8 @@ export function ThreadNotifications() {
   });
   const threads = on ? lists.flatMap((l) => l.data ?? []) : [];
   const seen = useRef(new Map<string, Thread["status"]>());
+  // Projects whose list has loaded once: a thread that turns up in one after that is new.
+  const loaded = useRef(new Set<string>());
   const shown = useRef(new Map<string, Notification>());
 
   const waiting = badge ? threads.filter((t) => t.status === "waiting").length : 0;
@@ -99,6 +101,7 @@ export function ThreadNotifications() {
   useEffect(() => {
     if (!on) {
       seen.current.clear();
+      loaded.current.clear();
       return;
     }
     const away = document.visibilityState !== "visible" || !document.hasFocus();
@@ -126,8 +129,18 @@ export function ThreadNotifications() {
       if (sound) chime();
       if (desktop && (app || (typeof Notification !== "undefined" && Notification.permission === "granted"))) show(t, title);
     };
+    const firstLoad = new Set<string>();
+    projects.forEach((p, i) => {
+      if (lists[i]?.data && !loaded.current.has(p.id)) {
+        loaded.current.add(p.id);
+        firstLoad.add(p.id);
+      }
+    });
     for (const t of threads) {
-      const title = threadNotice(seen.current.get(t.id), t.status);
+      // One started since the list loaded (elsewhere: the CLI, a teammate, a
+      // sub-agent) may already wait, have failed or be done by the next poll.
+      const before = seen.current.get(t.id) ?? (firstLoad.has(t.project) ? undefined : "starting");
+      const title = threadNotice(before, t.status);
       seen.current.set(t.id, t.status);
       if (!title || (!away && !toasts) || (mode === "off" && !toasts)) continue;
       if (t.status !== "waiting") {
