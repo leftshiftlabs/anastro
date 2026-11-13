@@ -340,13 +340,33 @@ test("Edit from here rolls back to before your message and puts it back in the c
 test.each([1, 2])("says which new machine is starting at generation %i, and where", async (generation) => {
   setup("idle", [machine({ state: generation === 1 ? "pending" : "starting", generation, node: "cp2", running_since: null })]);
   renderApp("/projects/p1/threads/t1");
-  expect(await screen.findByRole("status")).toHaveTextContent("starting auth-repro on cp2…");
+  expect(await screen.findByRole("status")).toHaveTextContent("Starting auth-repro");
+  fireEvent.click(screen.getByRole("button", { name: "Machine startup details" }));
+  expect(await screen.findByText("Host cp2")).toBeInTheDocument();
 });
 
 test.each([3, 4])("says which machine is resuming at generation %i, and where", async (generation) => {
   setup("idle", [machine({ state: generation === 3 ? "pending" : "starting", generation, node: "cp2", running_since: null })]);
   renderApp("/projects/p1/threads/t1");
-  expect(await screen.findByRole("status")).toHaveTextContent("resuming auth-repro on cp2…");
+  expect(await screen.findByRole("status")).toHaveTextContent("Resuming auth-repro");
+});
+
+test("summarizes multiple machine starts and keeps individual placement in the details", async () => {
+  const machines = [
+    ...Array.from({ length: 5 }, (_, i) => machine({ id: `m${i}`, name: `round4-vm-${i + 1}`, state: "starting", node: i === 4 ? "w1" : "w2" })),
+    machine({ id: "ready", name: "ready-vm", state: "running" }),
+  ];
+  setup("idle", machines);
+  renderApp("/projects/p1/threads/t1");
+  const status = await screen.findByRole("status");
+  expect(status).toHaveTextContent("Starting 5 machines");
+  expect(status).not.toHaveTextContent("round4-vm");
+  fireEvent.click(screen.getByRole("button", { name: "Machine startup details" }));
+  const details = await screen.findByRole("list", { name: "Starting and resuming machines" });
+  expect(within(details).getAllByRole("listitem")).toHaveLength(5);
+  expect(within(details).getByText("round4-vm-5")).toBeInTheDocument();
+  expect(within(details).getByText("Host w1")).toBeInTheDocument();
+  expect(within(details).queryByText("ready-vm")).toBeNull();
 });
 
 test("the panel opens on the thread as it was left; a drag keeps its width when it ends", async () => {

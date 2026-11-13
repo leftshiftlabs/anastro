@@ -12,6 +12,8 @@ import { MachineDot, machineStartState, machineState, resuming } from "./state";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "./ui/menu";
+import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "./ui/popover";
+import { Spinner } from "./ui/spinner";
 
 const live = (m: Machine) => m.state !== "destroying" && m.state !== "destroyed" && m.desired_state !== "destroyed";
 
@@ -110,15 +112,43 @@ export function MachineChip({ machine: m }: { machine: Machine }) {
   );
 }
 
-/** "resuming auth-repro on cp2…" while an attached machine comes back (§15.4). */
+/** Startup progress stays one line; names and host placement are available in the details. */
 export function ResumingBanner({ machines }: { machines: Machine[] }) {
   const waking = machines.filter(resuming);
   if (waking.length === 0) return null;
+  const starting = waking.filter((m) => machineStartState(m) === "starting").length;
+  const label = waking.length === 1
+    ? `${starting ? "Starting" : "Resuming"} ${waking[0].name}`
+    : starting === waking.length
+      ? `Starting ${waking.length} machines`
+      : starting === 0
+        ? `Resuming ${waking.length} machines`
+        : `${starting} starting · ${waking.length - starting} resuming`;
   return (
-    <div className="border-b bg-amber-500/10 px-4 py-1 text-xs text-amber-300" role="status">
-      {waking
-        .map((m) => `${machineStartState(m)} ${m.name}${m.node ? ` on ${m.node}` : ""}…`)
-        .join(" · ")}
+    <div className="flex min-w-0 shrink-0 items-center gap-3 border-b border-border/60 bg-muted/30 px-4 py-1.5 text-sm text-foreground">
+      <div role="status" className="flex min-w-0 flex-1 items-center gap-2">
+        <Spinner size="sm" tone="muted" role="presentation" aria-hidden className="shrink-0" />
+        <span className="truncate">{label}</span>
+      </div>
+      <Popover>
+        <PopoverTrigger render={<Button variant="ghost" size="sm" aria-label="Machine startup details" />}>
+          Details <ChevronDown className="size-3.5" />
+        </PopoverTrigger>
+        <PopoverPopup align="end" width="lg" padding="compact">
+          <PopoverTitle className="px-1 py-2">Machine startup</PopoverTitle>
+          <ul className="max-h-72 overflow-y-auto divide-y divide-border/60" aria-label="Starting and resuming machines">
+            {waking.map((m) => (
+              <li key={m.id} className="flex items-start justify-between gap-4 px-1 py-3 text-sm">
+                <div className="min-w-0">
+                  <p className="wrap-anywhere font-medium">{m.name}</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">{m.node ? `Host ${m.node}` : "Waiting for a host"}</p>
+                </div>
+                <span className="shrink-0">{machineStartState(m) === "starting" ? "Starting" : "Resuming"}</span>
+              </li>
+            ))}
+          </ul>
+        </PopoverPopup>
+      </Popover>
     </div>
   );
 }
