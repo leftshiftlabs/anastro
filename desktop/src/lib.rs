@@ -7,6 +7,8 @@
 mod cluster;
 mod enroll;
 #[cfg(target_os = "ios")]
+mod http_auth;
+#[cfg(target_os = "ios")]
 mod keychain;
 #[cfg(target_os = "ios")]
 mod launch_url;
@@ -225,7 +227,10 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
         })
         .build()?;
     #[cfg(target_os = "ios")]
-    safe_area::install(&window)?;
+    {
+        http_auth::install(&window)?;
+        safe_area::install(&window)?;
+    }
     #[cfg(not(target_os = "ios"))]
     let _ = window;
     Ok(())
@@ -239,6 +244,14 @@ fn is_internal_navigation(url: &Url, origin: &str) -> bool {
     // The proxy's sign-in URL includes HTTP credentials. Compare parsed
     // origins so those URLs stay in the app too.
     is_app(url) || url.origin().ascii_serialization() == origin
+}
+
+pub fn navigate(window: &tauri::WebviewWindow, mut url: Url) -> tauri::Result<()> {
+    #[cfg(target_os = "ios")]
+    http_auth::prepare(window, &mut url)?;
+    #[cfg(not(target_os = "ios"))]
+    let _ = &mut url;
+    window.navigate(url)
 }
 
 fn open_outside(app: &AppHandle, url: &Url) {
@@ -273,7 +286,7 @@ pub fn show_start_page(app: &AppHandle) {
         return;
     }
     if let Ok(url) = app_url(app, "index.html") {
-        let _ = window.navigate(url);
+        let _ = navigate(&window, url);
     }
 }
 
@@ -300,7 +313,7 @@ pub fn reload(app: &AppHandle) {
     if let (Status::Ready { .. }, Some(link)) = (cluster.status(), cluster.relink())
         && let (Some(window), Ok(url)) = (app.get_webview_window("main"), link.parse())
     {
-        let _ = window.navigate(url);
+        let _ = navigate(&window, url);
         return;
     }
     tauri::async_runtime::spawn(cluster.connect(app.clone()));

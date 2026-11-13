@@ -407,6 +407,14 @@ impl Proxy {
                 "Sign in from the link this proxy opened.",
             );
         }
+        // WKWebView waits for a Basic challenge before sending credentials
+        // from a navigation URL. A 403 never starts that exchange.
+        if Self::credential(req.headers()).is_none() {
+            return self.challenge(
+                StatusCode::UNAUTHORIZED,
+                "Sign in with this proxy's HTTP credential.",
+            );
+        }
         let mut code = self.code.lock().unwrap();
         let Some(given) = code
             .as_deref()
@@ -963,6 +971,10 @@ mod tests {
         // not inherit it.
         let desktop = stack().await;
         let (path, authorization) = desktop.login();
+        let unauthenticated = desktop.raw_request(&path, &[]);
+        let challenge = desktop.send(unauthenticated).await;
+        assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
+        assert!(challenge.headers().contains_key(header::WWW_AUTHENTICATE));
         let req = desktop.raw_request(&path, &[("authorization", &authorization)]);
         let response = desktop.send(req).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);

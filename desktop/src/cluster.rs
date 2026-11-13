@@ -240,7 +240,7 @@ impl Cluster {
         if let (Some(link), Some(window)) = (link, app.get_webview_window("main"))
             && let Ok(url) = link.parse()
         {
-            let _ = window.navigate(url);
+            let _ = crate::navigate(&window, url);
         }
         crate::tray::update(&app);
     }
