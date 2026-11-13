@@ -128,7 +128,8 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
     #[cfg(desktop)]
     tray::create(app)?;
 
-    #[cfg(target_os = "linux")]
+    // macOS takes the scheme from Info.plist; elsewhere the app registers it.
+    #[cfg(any(target_os = "linux", windows))]
     let _ = app.deep_link().register_all();
     let handle = app.clone();
     app.deep_link().on_open_url(move |event| {

@@ -15,7 +15,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app", "dmg", "deb", "appimage"],
+    "targets": ["app", "dmg", "deb", "appimage", "nsis"],
     "category": "DeveloperTool",
     "shortDescription": "Coding agents on hardware you own",
     "icon": [
@@ -23,8 +23,14 @@
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
-      "icons/icon.png"
+      "icons/icon.png",
+      "icons/icon.ico"
     ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
     "macOS": {
       "minimumSystemVersion": "13.0"
     },
