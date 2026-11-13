@@ -10,7 +10,8 @@ import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { ExpandedImageDialog } from "./expanded-image-dialog";
+import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
+import { ImageUnavailable, WorkspaceImage, workspaceImagePath } from "./workspace-image";
 
 function useCopy() {
   const [copied, setCopied] = useState(false);
@@ -79,15 +80,28 @@ export function MarkdownDetails({ children, open = false }: Pick<ComponentProps<
 
 /** An image in an answer, which opens full size. */
 export function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
-  const [open, setOpen] = useState(false);
   if (!src) return null;
   const name = alt || "Image";
+  const path = workspaceImagePath(src);
+  if (path) return <WorkspaceImage path={path} name={name}>{(url) => <ImagePreview key={url} src={url} name={name} />}</WorkspaceImage>;
+  if (!/^https?:\/\//i.test(src)) return <ImageUnavailable name={name} />;
+  return <ImagePreview key={src} src={src} name={name} />;
+}
+
+function ImagePreview({ src, name }: { src: string; name: string }) {
+  const [preview, setPreview] = useState<ExpandedImages | null>(null);
+  const [failed, setFailed] = useState(false);
+  if (failed) return <ImageUnavailable name={name} />;
   return (
     <>
-      <button type="button" className="inline-block max-w-full cursor-zoom-in align-middle" aria-label={`Preview ${name}`} onClick={() => setOpen(true)}>
-        <img src={src} alt={alt} loading="lazy" className="max-h-80 max-w-full rounded-lg border border-border/60" />
+      <button type="button" className="inline-block max-w-full cursor-zoom-in align-middle" aria-label={`Preview ${name}`} onClick={(e) => {
+        const images = [...(e.currentTarget.closest(".chat-markdown")?.querySelectorAll<HTMLImageElement>("img[data-chat-image]") ?? [])].map((img) => ({ src: img.currentSrc || img.src, name: img.alt || "Image" }));
+        const index = images.findIndex((image) => image.src === src);
+        setPreview(index < 0 ? { images: [{ src, name }], index: 0 } : { images, index });
+      }}>
+        <img data-chat-image src={src} alt={name} loading="lazy" decoding="async" onError={() => setFailed(true)} className="h-auto max-h-[30rem] w-auto max-w-full rounded-lg border border-border/60 object-contain" />
       </button>
-      {open && <ExpandedImageDialog preview={{ images: [{ src, name }], index: 0 }} onClose={() => setOpen(false)} />}
+      {preview && <ExpandedImageDialog preview={preview} onClose={() => setPreview(null)} />}
     </>
   );
 }

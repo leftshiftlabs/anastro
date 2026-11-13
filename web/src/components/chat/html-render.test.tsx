@@ -1,0 +1,30 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { expect, test } from "vitest";
+import { HtmlRenderView } from "./html-render";
+
+test("only messages from the document frame can resize it or close its expanded view", () => {
+  const page = { html: "<select><option>Board</option></select>", title: "Board", height: 500 };
+  const { container } = render(<HtmlRenderView page={page} />);
+  const frame = container.querySelector("iframe")!;
+  expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+  expect(frame.srcdoc).toContain("connect-src 'none'");
+  act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "anastro:height", height: 200 }, source: window })));
+  expect(frame.style.height).toBe("500px");
+  const send = (height: number) => act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "anastro:height", height }, source: frame.contentWindow! })));
+  send(200);
+  expect(frame.style.height).toBe("200px");
+  send(10000);
+  expect(frame.style.height).toBe("500px");
+  send(NaN);
+  expect(frame.style.height).toBe("500px");
+  fireEvent.click(screen.getByRole("button", { name: "Show HTML source" }));
+  expect(screen.getByText(page.html, { selector: "pre" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Show preview" }));
+  expect(container.querySelector("iframe")).toBe(frame);
+  fireEvent.click(screen.getByRole("button", { name: "Expand preview" }));
+  const expanded = screen.getByRole("dialog").querySelector("iframe")!;
+  act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "anastro:escape" }, source: window })));
+  expect(screen.getByRole("dialog")).toBeInTheDocument();
+  act(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "anastro:escape" }, source: expanded.contentWindow! })));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});

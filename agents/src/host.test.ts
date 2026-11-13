@@ -79,6 +79,27 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(status!.status).toBe("idle");
   });
 
+  it("publishes interactive HTML and retains its document in the conversation log", async () => {
+    const thread = crypto.randomUUID();
+    const html = '<select aria-label="View"><option>Board</option><option>Layers</option></select><script>console.log("ready")</script>';
+    const fake = new FakeAnastrod();
+    const h = host(fake, new Map([[thread, [
+      fauxAssistantMessage(fauxToolCall("html_render", { html, title: "Board", height: 420 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Done"),
+    ]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "Show the board" });
+    await settled(h, thread);
+    const entries = await log(h, thread);
+    const result = entries.find((e) => e.kind === "pi.tool-result")!;
+    expect(result).toBeDefined();
+    expect(JSON.stringify(result.model)).toContain('html_render');
+    expect(JSON.stringify(result.model)).toContain('Displayed Board inline');
+    expect(JSON.stringify(result.model)).toContain(JSON.stringify(html).slice(1, -1));
+    await h.stop();
+    const reopened = host(fake, new Map());
+    expect((await log(reopened, thread)).find((e) => e.kind === "pi.tool-result")?.model).toEqual(result.model);
+  });
+
   it("runs machine tools as the thread, keyed by its tool call", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();

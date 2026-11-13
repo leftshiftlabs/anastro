@@ -4,6 +4,7 @@
 import type { DraftFile } from "./drafts";
 import { bashDetails, type ActivityData, type ApprovalData, type AttachedFile, type Item, type PlanData, type QuestionData, type Steer, type TodosData, type ToolCall } from "./entries";
 import { formatDuration } from "./format";
+import { htmlRenderOf, type HtmlRender } from "./html-render";
 
 export type WorkEntry =
   | { kind: "thinking"; id: string; entry: number; text: string; live: boolean; at?: number }
@@ -30,6 +31,8 @@ export type Row =
     }
   | { kind: "text"; id: string; entry: number; text: string; streaming: boolean; at?: number; stopped?: boolean; error?: string }
   | { kind: "work"; id: string; entry: number; entries: WorkEntry[]; live: boolean; stopped?: boolean }
+  | { kind: "html"; id: string; entry: number; page: HtmlRender }
+  | { kind: "images"; id: string; entry: number; images: { src: string; name: string }[] }
   | { kind: "approval"; id: string; entry: number; approval: ApprovalData }
   | { kind: "decision"; id: string; entry: number; approval: ApprovalData }
   | { kind: "question"; id: string; entry: number; question: QuestionData }
@@ -117,6 +120,15 @@ export function rows(items: Item[], running: boolean): Row[] {
         // A question's call shows as the question and its answer, a plan's as the plan, a sub-agent's start as the
         // sub-agent; one refused shows as a call.
         for (const call of item.tools) {
+          const page = htmlRenderOf(call);
+          const shownImages = call.name === "image_show" && !call.result?.isError ? call.result?.images : undefined;
+          if (page || shownImages?.length) {
+            add({ kind: "tool", id: `tool-${call.callId}`, entry: item.id, call });
+            flush();
+            if (page) out.push({ kind: "html", id: `html-${call.callId}`, entry: item.id, page });
+            else out.push({ kind: "images", id: `images-${call.callId}`, entry: item.id, images: shownImages!.map((src) => ({ src, name: typeof call.args.path === "string" ? call.args.path : "Image" })) });
+            continue;
+          }
           const spawned = call.name === "agent_spawn" && !call.result?.isError ? spawnedId(call.result?.text) : undefined;
           if (spawned) {
             flush();
@@ -376,6 +388,8 @@ export function turnFolds(rows: Row[], active: boolean): Map<string, TurnFold> {
       r.kind !== "activity" &&
       r.kind !== "activities" &&
       r.kind !== "subagents" &&
+      r.kind !== "html" &&
+      r.kind !== "images" &&
       !(r.kind === "note" && r.session) &&
       !(i > terminal && r.kind === "work" && r.entries.some(failed)),
   );

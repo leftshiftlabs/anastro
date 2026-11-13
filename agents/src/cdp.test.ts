@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { target } from "./browser";
 import { isNavigationUrl, navigationUrl } from "./browser-url";
 import { Cdp, keyOf, Page, renderTree, type AxNode, type Socket } from "./cdp";
+import { previewHtml } from "./html";
 
 describe("renderTree", () => {
   it("writes elements with refs, text once, and leaves out what only groups", () => {
@@ -199,6 +200,22 @@ describe.skipIf(!bin)("a page in a real browser", () => {
     proc?.kill();
     server?.close();
     rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  it("previews HTML with a screenshot and console without navigating the existing page", async () => {
+    await page.navigate(`${origin}/fixture`);
+    const original = await page.status();
+    const result = await previewHtml(cdp, `<select aria-label="View"><option>Board</option><option>Layers</option></select><script>console.log('ready'); throw new Error('preview error')</script>`, 360);
+    expect(result.data.startsWith("iVBOR")).toBe(true);
+    expect(result.logs.join("\n")).toContain("ready");
+    expect(result.logs.join("\n")).toContain("preview error");
+    expect(result.contentHeight).toBeGreaterThan(0);
+    expect(result.contentHeight).toBeLessThan(200);
+    const tall = await previewHtml(cdp, '<div style="height:900px">Tall page</div>', 360);
+    expect(tall.contentHeight).toBe(900);
+    expect(await page.status()).toEqual(original);
+    const { targetInfos } = await cdp.send<{ targetInfos: { type: string }[] }>("Target.getTargets");
+    expect(targetInfos.filter((t) => t.type === "page")).toHaveLength(1);
   });
 
   it("reads the page, types, chooses, clicks and sees what it logged", async () => {

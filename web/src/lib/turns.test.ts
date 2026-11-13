@@ -9,6 +9,21 @@ const bash = (id: string, command: string, done = true): ToolCall => ({
   result: done ? { entry: 0, isError: false, text: "" } : undefined,
 });
 
+test("published pages and images stay outside finished work folds and tool visibility settings", () => {
+  const publish: ToolCall = { callId: "html", name: "html_render", args: {}, result: { entry: 3, isError: false, text: "Published", details: { html_render: { html: "<select><option>Board</option></select>", title: "Board", height: 400 } } } };
+  const image: ToolCall = { callId: "image", name: "image_show", args: { path: "board.png" }, result: { entry: 4, isError: false, text: "Image", images: ["data:image/png;base64,AA"] } };
+  const out = rows([
+    { kind: "user", id: 1, text: "Show it" },
+    { kind: "assistant", id: 2, text: "", thinking: "", tools: [publish, image] },
+    { kind: "assistant", id: 5, text: "Done", thinking: "", tools: [] },
+  ], false);
+  expect(out.map((r) => r.kind)).toEqual(["user", "work", "html", "work", "images", "text"]);
+  const hidden = [...turnFolds(out, false).values()][0].hidden;
+  for (const row of out.filter((r) => r.kind === "html" || r.kind === "images")) expect(hidden.has(row.id)).toBe(false);
+  for (const visibility of ["hideSuccessful", "hideAll", "zen"] as const) expect(visibleRows(out, visibility, false).filter((r) => r.kind === "html" || r.kind === "images")).toHaveLength(2);
+  for (const bad of [{ ...publish, name: "other" }, { ...publish, result: { ...publish.result!, isError: true } }, { ...publish, result: { ...publish.result!, details: { html_render: { html: "<p>Hi</p>", title: "Hi", height: NaN } } } }]) expect(rows([{ kind: "assistant", id: 2, text: "", thinking: "", tools: [bad] }], false).some((r) => r.kind === "html")).toBe(false);
+});
+
 test("work between answers is one group, thinking and calls together", () => {
   const items: Item[] = [
     { kind: "user", id: 1, text: "fix it" },

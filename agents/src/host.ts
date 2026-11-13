@@ -46,6 +46,7 @@ import { listTools, MCP_TOOLS_TTL_MS, mcpTools, toolsKey } from "./mcp";
 import { answer, BadAnswer, pendingQuestions, QuestionConflict, questionTools, QuestionsDoc, type Question, type QuestionsState } from "./questions";
 import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from "./tools";
 import { BROWSER_PROMPT, Browsers, browserTools } from "./browser";
+import { HTML_PROMPT, htmlTools } from "./html";
 import type { Socket } from "./cdp";
 import { pullRequestTools } from "./pulls";
 import { notesTools } from "./notes";
@@ -347,13 +348,14 @@ export class Host {
     };
     registry.install(machineTools(deps));
     registry.install(browserTools(deps, this.browsers));
+    registry.install(htmlTools(deps, this.browsers));
     registry.install(questionTools());
     registry.install(todoTools());
     registry.install(pullRequestTools(deps));
     registry.install(subagentTools(deps));
     registry.install(notesTools(deps));
     registry.install(
-      defineExtension({ name: "anastro", sections: [section("anastro", () => `${MACHINES_PROMPT}\n\n${BROWSER_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false })] }),
+      defineExtension({ name: "anastro", sections: [section("anastro", () => `${MACHINES_PROMPT}\n\n${BROWSER_PROMPT}\n\n${HTML_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false })] }),
     );
     // A thread in fast mode asks for priority processing, and a Claude thread for its effort; the gateway puts
     // them as the provider takes them (§17.3).

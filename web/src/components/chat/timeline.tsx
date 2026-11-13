@@ -63,6 +63,7 @@ import { MessageText } from "./context-chips";
 import { ExpandedImageDialog, type ExpandedImages } from "./expanded-image-dialog";
 import { Markdown } from "./markdown";
 import { ToolDetails } from "./tool-details";
+import { HtmlRenderView } from "./html-render";
 import { FileCard, FilePreview, FileRow, MediaBlock } from "./user-media";
 import { Minimap, type MinimapItem } from "./minimap";
 import { useTimelineScroll } from "./timeline-scroll";
@@ -304,6 +305,10 @@ function RowView({
   changes?: TurnChange[];
 }) {
   switch (row.kind) {
+    case "html":
+      return <HtmlRenderView page={row.page} />;
+    case "images":
+      return <PublishedImages images={row.images} />;
     case "user":
       return <UserMessage row={row} actions={actions} />;
     case "text":
@@ -415,6 +420,16 @@ function RowView({
       );
     }
   }
+}
+
+function PublishedImages({ images }: { images: { src: string; name: string }[] }) {
+  const [index, setIndex] = useState<number | null>(null);
+  return (
+    <div className="flex min-w-0 flex-wrap gap-2">
+      {images.map((image, i) => <button key={i} type="button" aria-label={`Preview ${image.name}`} className="max-w-full cursor-zoom-in" onClick={() => setIndex(i)}><img src={image.src} alt={image.name} loading="lazy" decoding="async" className="max-h-[30rem] max-w-full rounded-lg border border-border/60 object-contain" /></button>)}
+      {index !== null && <ExpandedImageDialog preview={{ images, index }} onClose={() => setIndex(null)} />}
+    </div>
+  );
 }
 
 
