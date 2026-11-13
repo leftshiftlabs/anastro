@@ -4,7 +4,19 @@ import type { GitSettings, GithubApp, GithubInstallation } from "@/api/types";
 import { useUi } from "@/lib/store";
 import { type Call, choose, fakeApi, ios, me, problem, renderApp, signedIn } from "@/test/fake-api";
 
+const native = vi.hoisted(() => ({
+  enabled: false,
+  createGithubApp: vi.fn(),
+  notify: vi.fn(),
+  setWaiting: vi.fn(),
+  onReconnect: () => () => {},
+  onLink: () => () => {},
+}));
+vi.mock("@/lib/desktop", () => ({ get desktop() { return native.enabled ? native : null; } }));
+
 beforeEach(() => {
+  native.enabled = false;
+  native.createGithubApp.mockReset();
   useUi.setState({ org: "o2" });
   sessionStorage.clear();
 });
@@ -77,7 +89,49 @@ test("a cluster admin creates the app through GitHub's manifest flow", async () 
   const form = submit.mock.contexts[0] as HTMLFormElement;
   expect(form.action).toBe("https://github.com/settings/apps/new?state=st");
   expect((form.elements.namedItem("manifest") as HTMLInputElement).value).toBe('{"name":"Anastro"}');
+  form.remove();
   submit.mockRestore();
+});
+
+test("the desktop app submits the manifest through its browser handoff and displays the registered app", async () => {
+  native.enabled = true;
+  let finish!: (app: GithubApp) => void;
+  let created = false;
+  native.createGithubApp.mockImplementation(() => new Promise<GithubApp>((resolve) => { finish = resolve; }));
+  const fake = fakeApi({
+    ...signedIn,
+    "GET /v1/integrations/github/app": () => created ? app : problem(409, "no app"),
+  });
+  const submit = vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(() => {});
+  renderApp("/settings/github");
+  fireEvent.click(await screen.findByRole("button", { name: "Create GitHub App" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Anastro acme" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "GitHub organization" }), { target: { value: " acme " } });
+  fireEvent.click(screen.getByRole("switch", { name: "Administration" }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue on GitHub" }));
+  await waitFor(() => expect(native.createGithubApp).toHaveBeenCalledWith({
+    name: "Anastro acme", github_org: "acme", administration: true,
+    redirect_url: `${window.location.origin}/settings/github`, ui_url: window.location.origin,
+  }));
+  expect(await screen.findByRole("button", { name: /Waiting for GitHub/ })).toBeDisabled();
+  expect(submit).not.toHaveBeenCalled();
+  expect(fake.find("POST", "/v1/integrations/github/app/manifest")).toHaveLength(0);
+  created = true;
+  finish(app);
+  expect(await screen.findByTestId("github-app")).toHaveTextContent("Anastro acme");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  submit.mockRestore();
+});
+
+test("a failed native GitHub handoff shows an error and allows retrying", async () => {
+  native.enabled = true;
+  native.createGithubApp.mockRejectedValue("Could not open the browser");
+  fakeApi({ ...signedIn, "GET /v1/integrations/github/app": () => problem(409, "no app") });
+  renderApp("/settings/github");
+  fireEvent.click(await screen.findByRole("button", { name: "Create GitHub App" }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue on GitHub" }));
+  expect(await screen.findByText("Could not open the browser")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Continue on GitHub" })).toBeEnabled();
 });
 
 test("removing the app requires confirmation and allows creating a replacement", async () => {

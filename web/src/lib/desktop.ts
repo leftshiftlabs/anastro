@@ -3,12 +3,19 @@
  * the count of threads waiting on you on its icon and in the menu bar, and
  * `anastro://` links. In a browser, `desktop` is null.
  */
+import type { components } from "@/api/cluster";
+import type { GithubApp } from "@/api/types";
+
 type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
 const internals = (globalThis as { __TAURI_INTERNALS__?: { invoke: Invoke } }).__TAURI_INTERNALS__;
 
 export const desktop = internals
   ? {
+      /** Submit the manifest in the system browser and finish its loopback callback. */
+      createGithubApp(request: components["schemas"]["AppManifestRequest"]) {
+        return internals.invoke("create_github_app", { request }) as Promise<GithubApp>;
+      },
       /** A system notification; clicking it shows the app at `path`. */
       notify(title: string, body: string, path?: string) {
         void internals.invoke("notify", { title, body, path }).catch(() => {});

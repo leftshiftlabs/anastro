@@ -6,6 +6,7 @@
 
 mod cluster;
 mod enroll;
+mod github_app;
 #[cfg(target_os = "ios")]
 mod http_auth;
 #[cfg(target_os = "ios")]
@@ -75,7 +76,8 @@ pub fn run() {
             set_waiting,
             set_background,
             sign_in,
-            cancel_sign_in
+            cancel_sign_in,
+            github_app::create_github_app
         ])
         .setup(|app| {
             setup(app.handle())?;
@@ -150,7 +152,8 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
             .permission("allow-take-link")
             .permission("allow-notify")
             .permission("allow-set-waiting")
-            .permission("allow-set-background"),
+            .permission("allow-set-background")
+            .permission("allow-create-github-app"),
     )?;
     // The start page's camera, to scan a sign-in code.
     #[cfg(target_os = "ios")]

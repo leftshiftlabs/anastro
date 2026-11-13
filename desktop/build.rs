@@ -13,6 +13,7 @@ fn main() {
         "set_background",
         "sign_in",
         "cancel_sign_in",
+        "create_github_app",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

@@ -29,6 +29,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ago } from "@/lib/format";
+import { desktop } from "@/lib/desktop";
 import { leaveFor, type Outcome, remember, takePending } from "@/lib/github-return";
 import { useCurrent } from "@/lib/org";
 import { report, SettingsPage } from "./settings";
@@ -240,23 +241,30 @@ function AppRow({ app, clusterAdmin }: { app: GithubApp; clusterAdmin: boolean }
 
 /** GitHub's manifest flow: post the manifest from this page, and GitHub sends the browser back here with a code. */
 function CreateDialog({ open, onClose }: { open: boolean; onClose(): void }) {
+  const qc = useQueryClient();
   const [owner, setOwner] = useState("");
   const [name, setName] = useState("Anastro");
   const [administration, setAdministration] = useState(false);
   const start = useMutation({
-    mutationFn: () =>
-      call(
-        api.POST("/v1/integrations/github/app/manifest", {
-          body: {
-            redirect_url: `${window.location.origin}${PAGE}`,
-            ui_url: window.location.origin,
-            github_org: owner.trim() || undefined,
-            name: name.trim() || undefined,
-            administration,
-          },
-        }),
-      ),
+    mutationFn: async () => {
+      const body = {
+        redirect_url: `${window.location.origin}${PAGE}`,
+        ui_url: window.location.origin,
+        github_org: owner.trim() || undefined,
+        name: name.trim() || undefined,
+        administration,
+      };
+      if (desktop) {
+        const app = await desktop.createGithubApp(body);
+        qc.setQueryData(githubAppQuery.queryKey, app);
+        void qc.invalidateQueries({ queryKey: ["github"] });
+        onClose();
+        return;
+      }
+      return call(api.POST("/v1/integrations/github/app/manifest", { body }));
+    },
     onSuccess: (m) => {
+      if (!m) return;
       remember({ kind: "app", state: m.state });
       const form = document.createElement("form");
       form.method = "post";
@@ -305,11 +313,11 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose(): void }) {
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button variant="ghost" onClick={onClose}>
-              Cancel
+              {start.isPending && desktop ? "Close" : "Cancel"}
             </Button>
             <Button type="submit" disabled={start.isPending}>
               {start.isPending && <Spinner />}
-              Continue on GitHub
+              {start.isPending && desktop ? "Waiting for GitHub" : "Continue on GitHub"}
             </Button>
           </DialogFooter>
         </form>
