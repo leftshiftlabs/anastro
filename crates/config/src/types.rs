@@ -1009,6 +1009,57 @@ pub struct Upgrade {
     #[serde(default)]
     pub auto: bool,
     pub window: Option<String>,
+    #[serde(default)]
+    pub download: ReleaseDownload,
+}
+
+/// Resource limits for downloading and staging an OS release.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReleaseDownload {
+    /// Maximum bytes in one UKI or raw partition image.
+    pub max_artifact_bytes: u64,
+    /// Maximum bytes read across the manifest, signature, and all artifacts.
+    pub max_release_bytes: u64,
+    /// Maximum bytes in `SHA256SUMS`, its signature, or signed-image metadata.
+    pub max_manifest_bytes: u64,
+    /// Free space kept on the staging filesystem while downloading.
+    pub min_free_bytes: u64,
+    /// Maximum time to establish a connection.
+    pub connect_timeout: String,
+    /// Maximum time from a request until its response headers arrive.
+    pub first_byte_timeout: String,
+    /// Maximum time between reads from a response body.
+    pub idle_timeout: String,
+    /// Maximum time for the complete release download and verification.
+    pub total_timeout: String,
+    /// Maximum same-origin redirects per artifact.
+    pub max_redirects: usize,
+    /// Maximum artifact downloads in flight at once.
+    pub max_concurrent: usize,
+    /// Maximum response header count.
+    pub max_headers: usize,
+    /// Maximum combined response header bytes.
+    pub max_header_bytes: usize,
+}
+
+impl Default for ReleaseDownload {
+    fn default() -> Self {
+        Self {
+            max_artifact_bytes: 16 << 30,
+            max_release_bytes: 32 << 30,
+            max_manifest_bytes: 1 << 20,
+            min_free_bytes: 1 << 30,
+            connect_timeout: "10s".into(),
+            first_byte_timeout: "30s".into(),
+            idle_timeout: "30s".into(),
+            total_timeout: "1h".into(),
+            max_redirects: 3,
+            max_concurrent: 2,
+            max_headers: 64,
+            max_header_bytes: 32 << 10,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

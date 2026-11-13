@@ -382,7 +382,8 @@ Browsers behind Cloudflare Access sign in with its assertion.
 
 ## [upgrade]
 
-Accepted, but nothing reads this table yet.
+The release download limits below are active. The channel and automatic-upgrade settings are not
+used yet.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -390,6 +391,27 @@ Accepted, but nothing reads this table yet.
 | `channel` | string |  |  |
 | `auto` | boolean | `false` |  |
 | `window` | string |  |  |
+
+## [upgrade.download]
+
+All byte and time limits must be finite. Validation rejects values above the documented hard caps.
+Redirects stay on the release URL's scheme, host, and port. Setting `max_redirects` to `0`
+disables them. Downloads ignore ambient proxies and compressed content encodings.
+
+| Key | Type | Default | Hard cap |
+| --- | --- | --- | --- |
+| `max_artifact_bytes` | integer | `17179869184` (16 GiB) | 64 GiB |
+| `max_release_bytes` | integer | `34359738368` (32 GiB) | 128 GiB |
+| `max_manifest_bytes` | integer | `1048576` (1 MiB) | 8 MiB |
+| `min_free_bytes` | integer | `1073741824` (1 GiB) | 1 TiB |
+| `connect_timeout` | duration | `10s` | 60s |
+| `first_byte_timeout` | duration | `30s` | 2m |
+| `idle_timeout` | duration | `30s` | 5m |
+| `total_timeout` | duration | `1h` | 4h |
+| `max_redirects` | integer | `3` | 5 |
+| `max_concurrent` | integer | `2` | 4 |
+| `max_headers` | integer | `64` | 128 |
+| `max_header_bytes` | integer | `32768` | 65536 |
 
 ## nodes/&lt;name&gt;.toml
 

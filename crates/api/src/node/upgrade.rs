@@ -6,15 +6,21 @@
 //! it's healthy (the image's `anastro-healthy` unit); otherwise systemd-boot
 //! falls back on its own.
 
+use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anastro_api_types::{Problem, ReleaseSignature, UpgradeRequest, UpgradeResult};
+use anastro_config::ReleaseDownload;
 use anastro_config::apply::{RELEASE_SECURITY_FILE, release_message, validate_release_security};
 use anyhow::Context as _;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use futures::{StreamExt as _, stream};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -43,6 +49,7 @@ pub fn router() -> OpenApiRouter<NodeState> {
         (status = 403, description = "The release isn't signed by one of the node's operator keys", body = Problem),
         (status = 409, description = "This node can't be upgraded, or etcd would lose quorum while it reboots", body = Problem),
         (status = 502, description = "Fetching, checking or writing the release failed", body = Problem),
+        (status = 507, description = "The staging filesystem lacks the configured free-space reserve", body = Problem),
     )
 )]
 async fn upgrade(
@@ -90,15 +97,13 @@ async fn upgrade(
             format!("finding the boot disk: {e:#}"),
         )
     })?;
-    let trusted = state
-        .config
-        .config()
-        .map(|c| c.cluster.operator_keys)
-        .unwrap_or_default();
+    let config = state.config.config().unwrap_or_default();
+    let trusted = config.cluster.operator_keys;
+    let limits = DownloadLimits::from(&config.upgrade.download);
     let release = ReleaseDirectory::create(&layout.downloads, &version).map_err(internal)?;
     tracing::info!(from = ?from, to = req.version, url = req.url, "upgrading");
     let written = async {
-        fetch(&req.url, &version, &release, &trusted).await?;
+        fetch(&req.url, &version, &release, &trusted, &limits).await?;
         write(layout, &release.path(), &disk, version.as_str()).await
     }
     .await;
@@ -205,6 +210,9 @@ fn parse_persisted_release_version(raw: &str) -> anyhow::Result<ReleaseVersion> 
         .map_err(|error| anyhow::anyhow!("persisted release version {raw:?}: {error}"))
 }
 
+const PARTIAL_PREFIX: &str = ".anastro-download-";
+const PARTIAL_SUFFIX: &str = ".partial";
+
 /// An opened release directory and its opened downloads parent. All mutation
 /// stays relative to these descriptors, even if their pathnames are replaced.
 struct ReleaseDirectory {
@@ -234,6 +242,7 @@ impl ReleaseDirectory {
         )
         .context("opening the release directory")?;
         refuse_mount(&downloads, version.as_str(), &directory)?;
+        remove_stale_partials(&directory)?;
 
         Ok(Self {
             downloads,
@@ -247,6 +256,7 @@ impl ReleaseDirectory {
         self.downloads_path.join(self.version.as_str())
     }
 
+    #[cfg(test)]
     fn create_file(&self, name: &str) -> anyhow::Result<std::fs::File> {
         use rustix::fs::{Mode, OFlags};
 
@@ -264,32 +274,93 @@ impl ReleaseDirectory {
         Ok(fd.into())
     }
 
-    fn read_file(&self, name: &str) -> anyhow::Result<Vec<u8>> {
-        use std::io::Read as _;
-
+    fn create_partial_file(&self) -> anyhow::Result<(PartialFile, std::fs::File)> {
         use rustix::fs::{Mode, OFlags};
 
-        anyhow::ensure!(
-            expected_release_file(&self.version, name).is_some(),
-            "{name:?} isn't an expected release artifact"
-        );
-        let fd = rustix::fs::openat(
-            &self.directory,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("opening release artifact {name}"))?;
-        let mut file = std::fs::File::from(fd);
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents)
-            .with_context(|| format!("reading release artifact {name}"))?;
-        Ok(contents)
+        for _ in 0..16 {
+            let name = format!("{PARTIAL_PREFIX}{}{PARTIAL_SUFFIX}", uuid::Uuid::new_v4());
+            match rustix::fs::openat(
+                &self.directory,
+                name.as_str(),
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from(0o600),
+            ) {
+                Ok(file) => {
+                    let partial = PartialFile {
+                        directory: rustix::io::dup(&self.directory)?,
+                        name,
+                        live: true,
+                    };
+                    return Ok((partial, file.into()));
+                }
+                Err(error) if error == rustix::io::Errno::EXIST => continue,
+                Err(error) => return Err(error).context("creating a staged release artifact"),
+            }
+        }
+        anyhow::bail!("could not allocate a unique staged release artifact name")
     }
 
     fn cleanup(self) -> anyhow::Result<()> {
         let version = parse_persisted_release_version(self.version.as_str())?;
         quarantine_and_remove(&self.downloads, &version, Some(&self.directory))
+    }
+}
+
+#[derive(Debug)]
+struct PartialFile {
+    directory: OwnedFd,
+    name: String,
+    live: bool,
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if self.live {
+            let _ = rustix::fs::unlinkat(
+                &self.directory,
+                self.name.as_str(),
+                rustix::fs::AtFlags::empty(),
+            );
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StagedDownload {
+    partial: PartialFile,
+    file: std::fs::File,
+    hash: String,
+}
+
+impl StagedDownload {
+    fn read(&self) -> io::Result<Vec<u8>> {
+        use std::io::{Read as _, Seek as _};
+
+        let mut file = self.file.try_clone()?;
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn publish(mut self, release: &ReleaseDirectory, name: &str) -> Result<(), ApiError> {
+        if expected_release_file(&release.version, name).is_none() {
+            return Err(internal(format!(
+                "{name:?} isn't an expected release artifact"
+            )));
+        }
+        same_directory(&self.partial.directory, &release.directory).map_err(internal)?;
+        rustix::fs::renameat_with(
+            &self.partial.directory,
+            self.partial.name.as_str(),
+            &release.directory,
+            name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .with_context(|| format!("publishing release artifact {name}"))
+        .map_err(internal)?;
+        self.partial.live = false;
+        sync_directory(&release.directory).map_err(internal)
     }
 }
 
@@ -382,6 +453,7 @@ fn quarantine_and_remove(
     .context("opening the quarantined release")?;
     same_directory(&directory, &quarantined)
         .context("the quarantined release directory was replaced")?;
+    remove_stale_partials(&quarantined)?;
     validate_release_layout(&quarantined, version)?;
     same_directory_entry(downloads, &quarantine, &quarantined)
         .context("the quarantined release is no longer a direct child")?;
@@ -404,6 +476,39 @@ fn quarantine_and_remove(
     rustix::fs::unlinkat(downloads, quarantine.as_str(), AtFlags::REMOVEDIR)
         .context("removing the quarantined release directory")?;
     Ok(())
+}
+
+fn remove_stale_partials(directory: &OwnedFd) -> anyhow::Result<()> {
+    use rustix::fs::{AtFlags, FileType};
+
+    let entries = rustix::fs::Dir::read_from(directory).context("reading staged artifacts")?;
+    for entry in entries {
+        let entry = entry.context("reading a staged artifact")?;
+        let name = entry.file_name();
+        let bytes = name.to_bytes();
+        if !bytes.starts_with(PARTIAL_PREFIX.as_bytes())
+            || !bytes.ends_with(PARTIAL_SUFFIX.as_bytes())
+        {
+            continue;
+        }
+        let stat = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .context("checking a stale staged artifact")?;
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind.is_file() || kind.is_symlink() {
+            match rustix::fs::unlinkat(directory, name, AtFlags::empty()) {
+                Ok(()) => {}
+                Err(error) if error == rustix::io::Errno::NOENT => {}
+                Err(error) => {
+                    return Err(error).context("removing a stale staged artifact");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sync_directory(directory: &OwnedFd) -> io::Result<()> {
+    std::fs::File::from(rustix::io::dup(directory)?).sync_all()
 }
 
 fn same_directory(left: &OwnedFd, right: &OwnedFd) -> anyhow::Result<()> {
@@ -464,9 +569,21 @@ enum ReleaseFile {
     Uki,
     Store,
     Verity,
+    Security,
+    Manifest,
+    Signature,
 }
 
 fn expected_release_file(version: &ReleaseVersion, name: &str) -> Option<ReleaseFile> {
+    if name == "SHA256SUMS" {
+        return Some(ReleaseFile::Manifest);
+    }
+    if name == "SHA256SUMS.sig" {
+        return Some(ReleaseFile::Signature);
+    }
+    if name == RELEASE_SECURITY_FILE {
+        return Some(ReleaseFile::Security);
+    }
     if name == format!("anastro_{}.efi", version.as_str()) {
         return Some(ReleaseFile::Uki);
     }
@@ -489,7 +606,7 @@ fn expected_release_file(version: &ReleaseVersion, name: &str) -> Option<Release
 fn validate_release_layout(directory: &OwnedFd, version: &ReleaseVersion) -> anyhow::Result<()> {
     use rustix::fs::{AtFlags, FileType};
 
-    let mut seen = [false; 3];
+    let mut seen = [false; 6];
     let entries = rustix::fs::Dir::read_from(directory)?;
     for entry in entries {
         let entry = entry?;
@@ -506,6 +623,9 @@ fn validate_release_layout(directory: &OwnedFd, version: &ReleaseVersion) -> any
             ReleaseFile::Uki => 0,
             ReleaseFile::Store => 1,
             ReleaseFile::Verity => 2,
+            ReleaseFile::Security => 3,
+            ReleaseFile::Manifest => 4,
+            ReleaseFile::Signature => 5,
         };
         anyhow::ensure!(!seen[index], "duplicate release artifact kind {text:?}");
         seen[index] = true;
@@ -518,46 +638,219 @@ fn validate_release_layout(directory: &OwnedFd, version: &ReleaseVersion) -> any
     Ok(())
 }
 
-/// Download the release into `dir` and check it: `SHA256SUMS` signed by one
-/// of `trusted`, and the UKI and the store and hash partitions' images it
-/// lists, by their sums.
+#[derive(Clone, Copy)]
+struct DownloadLimits {
+    max_artifact_bytes: u64,
+    max_release_bytes: u64,
+    max_manifest_bytes: u64,
+    min_free_bytes: u64,
+    connect_timeout: Duration,
+    first_byte_timeout: Duration,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+    max_redirects: usize,
+    max_concurrent: usize,
+    max_headers: usize,
+    max_header_bytes: usize,
+}
+
+impl From<&ReleaseDownload> for DownloadLimits {
+    fn from(value: &ReleaseDownload) -> Self {
+        fn duration(value: &str, fallback: Duration, max: Duration) -> Duration {
+            humantime::parse_duration(value)
+                .unwrap_or(fallback)
+                .clamp(Duration::from_millis(1), max)
+        }
+
+        Self {
+            max_artifact_bytes: value.max_artifact_bytes.clamp(1, 64 << 30),
+            max_release_bytes: value.max_release_bytes.clamp(1, 128 << 30),
+            max_manifest_bytes: value.max_manifest_bytes.clamp(1, 8 << 20),
+            min_free_bytes: value.min_free_bytes.clamp(1, 1 << 40),
+            connect_timeout: duration(
+                &value.connect_timeout,
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            ),
+            first_byte_timeout: duration(
+                &value.first_byte_timeout,
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+            ),
+            idle_timeout: duration(
+                &value.idle_timeout,
+                Duration::from_secs(30),
+                Duration::from_secs(300),
+            ),
+            total_timeout: duration(
+                &value.total_timeout,
+                Duration::from_secs(60 * 60),
+                Duration::from_secs(4 * 60 * 60),
+            ),
+            max_redirects: value.max_redirects.clamp(0, 5),
+            max_concurrent: value.max_concurrent.clamp(1, 4),
+            max_headers: value.max_headers.clamp(1, 128),
+            max_header_bytes: value.max_header_bytes.clamp(1, 64 << 10),
+        }
+    }
+}
+
+trait FreeSpace: Send + Sync {
+    fn available(&self, directory: &OwnedFd) -> io::Result<u64>;
+}
+
+struct FilesystemFreeSpace;
+
+impl FreeSpace for FilesystemFreeSpace {
+    fn available(&self, directory: &OwnedFd) -> io::Result<u64> {
+        let stats = rustix::fs::fstatvfs(directory).map_err(io::Error::from)?;
+        Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+    }
+}
+
+struct DownloadContext {
+    total_bytes: AtomicU64,
+    reserved_disk: AtomicU64,
+    reservation_lock: Mutex<()>,
+    write_lock: tokio::sync::Mutex<()>,
+    free_space: Arc<dyn FreeSpace>,
+}
+
+impl DownloadContext {
+    fn new(free_space: Arc<dyn FreeSpace>) -> Arc<Self> {
+        Arc::new(Self {
+            total_bytes: AtomicU64::new(0),
+            reserved_disk: AtomicU64::new(0),
+            reservation_lock: Mutex::new(()),
+            write_lock: tokio::sync::Mutex::new(()),
+            free_space,
+        })
+    }
+
+    fn count(&self, bytes: u64, limit: u64, name: &str) -> Result<(), ApiError> {
+        self.total_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(bytes).filter(|total| *total <= limit)
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                bad_gateway(format!(
+                    "fetching {name}: release exceeds its {limit}-byte limit"
+                ))
+            })
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        directory: &OwnedFd,
+        bytes: u64,
+        minimum_free: u64,
+        name: &str,
+    ) -> Result<DiskReservation, ApiError> {
+        let _lock = self.reservation_lock.lock().expect("reservation lock");
+        let already = self.reserved_disk.load(Ordering::Relaxed);
+        let required = already
+            .checked_add(bytes)
+            .and_then(|value| value.checked_add(minimum_free))
+            .ok_or_else(|| internal("release disk reservation overflow"))?;
+        let free = self.free_space.available(directory).map_err(internal)?;
+        if free < required {
+            return Err(insufficient_storage(format!(
+                "staging {name}: {free} bytes free, {required} required"
+            )));
+        }
+        self.reserved_disk.store(already + bytes, Ordering::Relaxed);
+        Ok(DiskReservation {
+            context: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    fn check_free(&self, directory: &OwnedFd, required: u64, name: &str) -> Result<(), ApiError> {
+        let free = self.free_space.available(directory).map_err(internal)?;
+        if free < required {
+            return Err(insufficient_storage(format!(
+                "staging {name}: only {free} bytes remain free; next write requires {required}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+struct DiskReservation {
+    context: Arc<DownloadContext>,
+    bytes: u64,
+}
+
+impl Drop for DiskReservation {
+    fn drop(&mut self) {
+        self.context
+            .reserved_disk
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Download the release into `release` and verify its signature, artifact
+/// hashes, and signed-image policy before publishing any staged file.
 async fn fetch(
     url: &str,
     version: &ReleaseVersion,
-    dir: &ReleaseDirectory,
+    release: &ReleaseDirectory,
     trusted: &[String],
+    limits: &DownloadLimits,
 ) -> Result<(), ApiError> {
-    let url = url.trim_end_matches('/');
-    let http = reqwest::Client::new();
-    let get = |name: &str| {
-        let req = http.get(format!("{url}/{name}"));
-        let name = name.to_owned();
-        async move {
-            req.send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| {
-                    ApiError::new(StatusCode::BAD_GATEWAY, format!("fetching {name}: {e}"))
-                })
-        }
-    };
-    let sums = get("SHA256SUMS")
-        .await?
-        .bytes()
+    remove_stale_partials(&release.directory).map_err(internal)?;
+    let base = release_url(url)?;
+    let http = release_client(&base, limits)?;
+    let context = DownloadContext::new(Arc::new(FilesystemFreeSpace));
+    let operation = fetch_bounded(&http, &base, version, release, trusted, limits, context);
+    tokio::time::timeout(limits.total_timeout, operation)
         .await
-        .map_err(bad_gateway)?;
-    let sig = get("SHA256SUMS.sig").await.map_err(|e| {
+        .map_err(|_| bad_gateway("release download exceeded its total time limit"))?
+}
+
+async fn fetch_bounded(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    version: &ReleaseVersion,
+    release: &ReleaseDirectory,
+    trusted: &[String],
+    limits: &DownloadLimits,
+    context: Arc<DownloadContext>,
+) -> Result<(), ApiError> {
+    let sums_file = download(
+        http,
+        base,
+        "SHA256SUMS",
+        release,
+        limits.max_manifest_bytes,
+        limits,
+        Arc::clone(&context),
+    )
+    .await?;
+    let sums = sums_file.read().map_err(internal)?;
+    let sig_file = download(
+        http,
+        base,
+        "SHA256SUMS.sig",
+        release,
+        limits.max_manifest_bytes,
+        limits,
+        Arc::clone(&context),
+    )
+    .await
+    .map_err(|error| {
         ApiError::new(
             StatusCode::FORBIDDEN,
             format!(
-                "the release isn't signed ({e}); sign it with `anastroctl cluster release sign`"
+                "the release isn't signed ({error}); sign it with `anastroctl cluster release sign`"
             ),
         )
     })?;
-    let sig: ReleaseSignature = sig
-        .json()
-        .await
-        .map_err(|e| ApiError::new(StatusCode::FORBIDDEN, format!("SHA256SUMS.sig: {e}")))?;
+    let sig: ReleaseSignature = serde_json::from_slice(&sig_file.read().map_err(internal)?)
+        .map_err(|error| {
+            ApiError::new(StatusCode::FORBIDDEN, format!("SHA256SUMS.sig: {error}"))
+        })?;
     verify_signature(
         trusted,
         &sig.signer,
@@ -565,75 +858,258 @@ async fn fetch(
         &release_message(&sums),
         "release's SHA256SUMS",
     )?;
-    let sums = String::from_utf8_lossy(&sums);
 
-    let entries: Vec<(String, &str)> = sums
+    let sums_text = String::from_utf8_lossy(&sums);
+    let entries: Vec<(String, &str)> = sums_text
         .lines()
-        .filter_map(|l| {
-            let (hash, file) = l.split_once(char::is_whitespace)?;
-            Some((
-                hash.to_ascii_lowercase(),
-                file.trim_start().trim_start_matches('*'),
-            ))
+        .filter_map(|line| {
+            let (hash, file) = line.split_once(char::is_whitespace)?;
+            (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| {
+                (
+                    hash.to_ascii_lowercase(),
+                    file.trim_start().trim_start_matches('*'),
+                )
+            })
         })
         .collect();
-    // The partition images' names carry their partitions' UUIDs:
-    // anastro_<version>_<uuid>.{store,verity}.raw.
     let prefix = format!("anastro_{}_", version.as_str());
     let image = |kind: &str| {
         let suffix = format!(".{kind}.raw");
         entries
             .iter()
-            .find(|(_, f)| {
-                f.strip_prefix(&prefix)
-                    .and_then(|r| r.strip_suffix(&suffix))
-                    .is_some_and(|u| {
-                        u.len() == 36 && u.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-                    })
+            .find(|(_, file)| {
+                file.strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(&suffix))
+                    .is_some_and(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
             })
-            .map(|(_, f)| f.to_string())
+            .map(|(_, file)| file.to_string())
             .unwrap_or_else(|| format!("{prefix}<uuid>{suffix}"))
     };
-    for name in [
+    let names = [
         format!("anastro_{}.efi", version.as_str()),
         image("store"),
         image("verity"),
         RELEASE_SECURITY_FILE.to_owned(),
-    ] {
-        let want = entries
-            .iter()
-            .find_map(|(hash, file)| (*file == name).then(|| hash.clone()))
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    format!("{name} isn't in the release's SHA256SUMS"),
-                )
-            })?;
-        let mut resp = get(&name).await?;
-        let mut file = tokio::fs::File::from_std(dir.create_file(&name).map_err(internal)?);
-        let mut hash = Sha256::new();
-        while let Some(chunk) = resp.chunk().await.map_err(bad_gateway)? {
-            hash.update(&chunk);
-            file.write_all(&chunk).await.map_err(internal)?;
+    ];
+    let wanted = names
+        .into_iter()
+        .map(|name| {
+            let hash = entries
+                .iter()
+                .find_map(|(hash, file)| (*file == name).then(|| hash.clone()))
+                .ok_or_else(|| bad_gateway(format!("{name} isn't in the release's SHA256SUMS")))?;
+            let max_bytes = if name == RELEASE_SECURITY_FILE {
+                limits.max_manifest_bytes
+            } else {
+                limits.max_artifact_bytes
+            };
+            Ok((name, hash, max_bytes))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+
+    let downloads = stream::iter(wanted.into_iter().map(|(name, wanted_hash, max_bytes)| {
+        let context = Arc::clone(&context);
+        async move {
+            let staged = download(http, base, &name, release, max_bytes, limits, context).await?;
+            if staged.hash != wanted_hash {
+                return Err(bad_gateway(format!(
+                    "{name} doesn't match the release's SHA256SUMS"
+                )));
+            }
+            Ok((name, staged))
         }
-        file.flush().await.map_err(internal)?;
-        let got = data_encoding::HEXLOWER.encode(&hash.finalize());
-        if got != want {
-            return Err(ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                format!("{name} doesn't match the release's SHA256SUMS"),
-            ));
+    }))
+    .buffer_unordered(limits.max_concurrent);
+    tokio::pin!(downloads);
+    let mut artifacts = Vec::new();
+    while let Some(result) = downloads.next().await {
+        artifacts.push(result?);
+    }
+
+    let security = artifacts
+        .iter()
+        .find(|(name, _)| name == RELEASE_SECURITY_FILE)
+        .expect("required security artifact was downloaded")
+        .1
+        .read()
+        .map_err(internal)?;
+    validate_release_security(&sums, &security, Some(version.as_str()))
+        .map_err(|error| bad_gateway(format!("release image security: {error}")))?;
+
+    sums_file.publish(release, "SHA256SUMS")?;
+    sig_file.publish(release, "SHA256SUMS.sig")?;
+    for (name, staged) in artifacts {
+        staged.publish(release, &name)?;
+    }
+    Ok(())
+}
+
+async fn download(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    name: &str,
+    release: &ReleaseDirectory,
+    max_bytes: u64,
+    limits: &DownloadLimits,
+    context: Arc<DownloadContext>,
+) -> Result<StagedDownload, ApiError> {
+    let artifact_url = base
+        .join(name)
+        .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
+    let response = tokio::time::timeout(limits.first_byte_timeout, http.get(artifact_url).send())
+        .await
+        .map_err(|_| bad_gateway(format!("fetching {name}: first-byte timeout")))?
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
+    check_headers(&response, limits, name)?;
+    if let Some(length) = response.content_length()
+        && length > max_bytes
+    {
+        return Err(bad_gateway(format!(
+            "fetching {name}: Content-Length {length} exceeds the {max_bytes}-byte limit"
+        )));
+    }
+    if let Some(length) = response.content_length() {
+        let current = context.total_bytes.load(Ordering::Relaxed);
+        if current
+            .checked_add(length)
+            .is_none_or(|total| total > limits.max_release_bytes)
+        {
+            return Err(bad_gateway(format!(
+                "fetching {name}: Content-Length would exceed the {}-byte release limit",
+                limits.max_release_bytes
+            )));
         }
     }
-    let security = dir.read_file(RELEASE_SECURITY_FILE).map_err(internal)?;
-    validate_release_security(sums.as_bytes(), &security, Some(version.as_str())).map_err(
-        |error| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                format!("release image security: {error}"),
-            )
-        },
-    )?;
+
+    let reservation = response.content_length().unwrap_or(max_bytes);
+    let _reservation =
+        context.reserve(&release.directory, reservation, limits.min_free_bytes, name)?;
+    let (partial, file) = release.create_partial_file().map_err(internal)?;
+    let mut writer = tokio::fs::File::from_std(file);
+    let declared = response.content_length();
+    let mut response = response;
+    let mut bytes = 0_u64;
+    let mut hash = Sha256::new();
+    loop {
+        let chunk = tokio::time::timeout(limits.idle_timeout, response.chunk())
+            .await
+            .map_err(|_| bad_gateway(format!("fetching {name}: idle timeout")))?
+            .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
+        let Some(chunk) = chunk else { break };
+        let chunk_bytes = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        bytes = bytes
+            .checked_add(chunk_bytes)
+            .filter(|total| *total <= max_bytes)
+            .ok_or_else(|| {
+                bad_gateway(format!(
+                    "fetching {name}: body exceeds the {max_bytes}-byte limit"
+                ))
+            })?;
+        context.count(chunk_bytes, limits.max_release_bytes, name)?;
+        hash.update(&chunk);
+        let _write = context.write_lock.lock().await;
+        context.check_free(
+            &release.directory,
+            limits.min_free_bytes.saturating_add(chunk_bytes),
+            name,
+        )?;
+        writer.write_all(&chunk).await.map_err(internal)?;
+    }
+    if let Some(declared) = declared
+        && bytes != declared
+    {
+        return Err(bad_gateway(format!(
+            "fetching {name}: received {bytes} of {declared} declared bytes"
+        )));
+    }
+    writer.flush().await.map_err(internal)?;
+    writer.sync_all().await.map_err(internal)?;
+    let file = writer.into_std().await;
+    Ok(StagedDownload {
+        partial,
+        file,
+        hash: data_encoding::HEXLOWER.encode(&hash.finalize()),
+    })
+}
+
+fn release_url(url: &str) -> Result<reqwest::Url, ApiError> {
+    let mut url =
+        reqwest::Url::parse(url).map_err(|error| bad_gateway(format!("release URL: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(bad_gateway("release URL must use http or https"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(bad_gateway("release URL must not contain credentials"));
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+fn release_client(
+    base: &reqwest::Url,
+    limits: &DownloadLimits,
+) -> Result<reqwest::Client, ApiError> {
+    let scheme = base.scheme().to_owned();
+    let host = base.host_str().unwrap_or_default().to_owned();
+    let port = base.port_or_known_default();
+    let max_redirects = limits.max_redirects;
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        let same_origin = attempt.url().scheme() == scheme
+            && attempt.url().host_str() == Some(host.as_str())
+            && attempt.url().port_or_known_default() == port;
+        if !same_origin {
+            attempt.error("release redirect leaves its origin")
+        } else if attempt.previous().len() > max_redirects {
+            attempt.error("too many release redirects")
+        } else {
+            attempt.follow()
+        }
+    });
+    reqwest::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .retry(reqwest::retry::never())
+        .redirect(redirect)
+        .referer(false)
+        .connect_timeout(limits.connect_timeout)
+        .http1_max_headers(limits.max_headers)
+        .http2_max_header_list_size(limits.max_header_bytes as u32)
+        .pool_max_idle_per_host(limits.max_concurrent)
+        .build()
+        .map_err(|error| internal(format!("release HTTP client: {error}")))
+}
+
+fn check_headers(
+    response: &reqwest::Response,
+    limits: &DownloadLimits,
+    name: &str,
+) -> Result<(), ApiError> {
+    if response.headers().len() > limits.max_headers {
+        return Err(bad_gateway(format!("fetching {name}: too many headers")));
+    }
+    let bytes = response
+        .headers()
+        .iter()
+        .try_fold(0_usize, |total, (key, value)| {
+            total
+                .checked_add(key.as_str().len())?
+                .checked_add(value.as_bytes().len())
+        });
+    if bytes.is_none_or(|bytes| bytes > limits.max_header_bytes) {
+        return Err(bad_gateway(format!(
+            "fetching {name}: response headers exceed the {}-byte limit",
+            limits.max_header_bytes
+        )));
+    }
     Ok(())
 }
 
@@ -709,6 +1185,10 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 
 fn bad_gateway(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::BAD_GATEWAY, e.to_string())
+}
+
+fn insufficient_storage(e: impl std::fmt::Display) -> ApiError {
+    ApiError::new(StatusCode::INSUFFICIENT_STORAGE, e.to_string())
 }
 
 fn write_transfers(dir: &Path, release: &Path, disk: &Path) -> anyhow::Result<()> {
@@ -984,5 +1464,621 @@ mod tests {
             std::fs::read_to_string(quarantined.join("nested/sentinel")).unwrap(),
             "keep"
         );
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use std::collections::HashMap;
+    use std::os::unix::fs::symlink;
+
+    use anastro_iroh_transport::SecretKey;
+    use axum::body::Body;
+    use axum::extract::State as AxumState;
+    use axum::http::{Request, Response};
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+
+    struct FixedFree(u64);
+
+    impl FreeSpace for FixedFree {
+        fn available(&self, _directory: &OwnedFd) -> io::Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    fn limits() -> DownloadLimits {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        DownloadLimits {
+            max_artifact_bytes: 8,
+            max_release_bytes: 512,
+            max_manifest_bytes: 512,
+            min_free_bytes: 1,
+            connect_timeout: Duration::from_millis(100),
+            first_byte_timeout: Duration::from_millis(100),
+            idle_timeout: Duration::from_millis(100),
+            total_timeout: Duration::from_secs(2),
+            max_redirects: 2,
+            max_concurrent: 2,
+            max_headers: 16,
+            max_header_bytes: 1024,
+        }
+    }
+
+    fn test_release(temp: &tempfile::TempDir) -> ReleaseDirectory {
+        ReleaseDirectory::create(
+            &temp.path().canonicalize().unwrap().join("downloads"),
+            &ReleaseVersion::parse("7").unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn raw_server(
+        chunks: Vec<(Duration, Vec<u8>)>,
+        connections: usize,
+    ) -> (reqwest::Url, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            for _ in 0..connections {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = [0_u8; 2048];
+                let _ = socket.read(&mut request).await;
+                for (delay, bytes) in &chunks {
+                    tokio::time::sleep(*delay).await;
+                    if socket.write_all(bytes).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        (
+            reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
+            task,
+        )
+    }
+
+    fn response(headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n").into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    async fn test_download(
+        base: &reqwest::Url,
+        release: &ReleaseDirectory,
+        limits: &DownloadLimits,
+        free: u64,
+    ) -> Result<StagedDownload, ApiError> {
+        let client = release_client(base, limits).unwrap();
+        let context = DownloadContext::new(Arc::new(FixedFree(free)));
+        download(
+            &client,
+            base,
+            "artifact",
+            release,
+            limits.max_artifact_bytes,
+            limits,
+            context,
+        )
+        .await
+    }
+
+    fn error(result: Result<StagedDownload, ApiError>) -> String {
+        result.unwrap_err().detail.unwrap()
+    }
+
+    fn partials(release: &ReleaseDirectory) -> Vec<PathBuf> {
+        std::fs::read_dir(release.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with(PARTIAL_PREFIX)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn total_release_byte_budget_cannot_be_exceeded() {
+        let context = DownloadContext::new(Arc::new(FixedFree(1024)));
+        context.count(8, 8, "first").unwrap();
+        let error = context.count(1, 8, "second").unwrap_err();
+        assert!(error.detail.unwrap().contains("8-byte limit"));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_content_length_before_staging() {
+        let (base, server) = raw_server(
+            vec![(Duration::ZERO, response("Content-Length: 9\r\n", b""))],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let message = error(test_download(&base, &release, &limits(), 1024).await);
+        assert!(message.contains("Content-Length 9 exceeds the 8-byte limit"));
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_unknown_length_body_and_removes_partial() {
+        let body = b"9\r\n123456789\r\n0\r\n\r\n";
+        let (base, server) = raw_server(
+            vec![(
+                Duration::ZERO,
+                response("Transfer-Encoding: chunked\r\n", body),
+            )],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let message = error(test_download(&base, &release, &limits(), 1024).await);
+        assert!(message.contains("body exceeds the 8-byte limit"));
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn accepts_an_artifact_at_the_exact_boundary() {
+        let body = b"12345678";
+        let (base, server) = raw_server(
+            vec![(Duration::ZERO, response("Content-Length: 8\r\n", body))],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let staged = test_download(&base, &release, &limits(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(staged.read().unwrap(), body);
+        assert_eq!(
+            staged.hash,
+            data_encoding::HEXLOWER.encode(&Sha256::digest(body))
+        );
+        drop(staged);
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn first_byte_deadline_stops_slow_headers() {
+        let (base, server) = raw_server(
+            vec![
+                (Duration::ZERO, b"HTTP/1.1 200 OK\r\n".to_vec()),
+                (
+                    Duration::from_millis(80),
+                    b"Content-Length: 0\r\n\r\n".to_vec(),
+                ),
+            ],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.first_byte_timeout = Duration::from_millis(20);
+        let message = error(test_download(&base, &release, &limits, 1024).await);
+        assert!(message.contains("first-byte timeout"), "{message}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_deadline_stops_a_stalled_body() {
+        let (base, server) = raw_server(
+            vec![
+                (
+                    Duration::ZERO,
+                    response("Transfer-Encoding: chunked\r\n", b""),
+                ),
+                (Duration::from_millis(80), b"0\r\n\r\n".to_vec()),
+            ],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.idle_timeout = Duration::from_millis(20);
+        let message = error(test_download(&base, &release, &limits, 1024).await);
+        assert!(message.contains("idle timeout"), "{message}");
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn redirect_limit_stops_a_loop() {
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (base, server) = raw_server(vec![(Duration::ZERO, redirect)], 6).await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let message = error(test_download(&base, &release, &limits(), 1024).await);
+        assert!(message.contains("error following redirect"), "{message}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_is_rejected() {
+        let (other, other_server) = raw_server(
+            vec![(Duration::ZERO, response("Content-Length: 0\r\n", b""))],
+            1,
+        )
+        .await;
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {other}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let (base, server) = raw_server(vec![(Duration::ZERO, redirect)], 1).await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let message = error(test_download(&base, &release, &limits(), 1024).await);
+        assert!(message.contains("error following redirect"), "{message}");
+        server.abort();
+        other_server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_a_truncated_fixed_length_body() {
+        let (base, server) = raw_server(
+            vec![(Duration::ZERO, response("Content-Length: 8\r\n", b"short"))],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        assert!(
+            test_download(&base, &release, &limits(), 1024)
+                .await
+                .is_err()
+        );
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refuses_staging_when_disk_reservation_cannot_be_met() {
+        let (base, server) = raw_server(
+            vec![(
+                Duration::ZERO,
+                response("Content-Length: 8\r\n", b"12345678"),
+            )],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let message = error(test_download(&base, &release, &limits(), 8).await);
+        assert!(message.contains("8 bytes free, 9 required"));
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancellation_removes_the_open_partial_file() {
+        let (base, server) = raw_server(
+            vec![
+                (
+                    Duration::ZERO,
+                    response("Transfer-Encoding: chunked\r\n", b""),
+                ),
+                (Duration::from_secs(5), b"1\r\nx\r\n0\r\n\r\n".to_vec()),
+            ],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.idle_timeout = Duration::from_secs(10);
+        let result = tokio::time::timeout(
+            Duration::from_millis(30),
+            test_download(&base, &release, &limits, 1024),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn total_deadline_cancels_the_release_and_removes_partial_files() {
+        let (base, server) = raw_server(
+            vec![
+                (
+                    Duration::ZERO,
+                    response("Transfer-Encoding: chunked\r\n", b""),
+                ),
+                (Duration::from_secs(5), b"1\r\nx\r\n0\r\n\r\n".to_vec()),
+            ],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.idle_timeout = Duration::from_secs(10);
+        limits.total_timeout = Duration::from_millis(30);
+
+        let error = fetch(
+            base.as_str(),
+            &ReleaseVersion::parse("7").unwrap(),
+            &release,
+            &[],
+            &limits,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error
+                .detail
+                .unwrap()
+                .contains("release download exceeded its total time limit")
+        );
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[test]
+    fn stale_partials_are_removed_without_following_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let stale = release
+            .path()
+            .join(format!("{PARTIAL_PREFIX}old{PARTIAL_SUFFIX}"));
+        std::fs::write(&stale, b"partial").unwrap();
+        let target = temp.path().join("outside");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = release
+            .path()
+            .join(format!("{PARTIAL_PREFIX}link{PARTIAL_SUFFIX}"));
+        symlink(&target, &link).unwrap();
+
+        remove_stale_partials(&release.directory).unwrap();
+
+        assert!(!stale.exists());
+        assert!(!link.exists());
+        assert_eq!(std::fs::read(target).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn content_encoding_is_never_decompressed() {
+        let body = b"not-gzip";
+        let (base, server) = raw_server(
+            vec![(
+                Duration::ZERO,
+                response("Content-Length: 8\r\nContent-Encoding: gzip\r\n", body),
+            )],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let staged = test_download(&base, &release, &limits(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(staged.read().unwrap(), body);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn response_header_bytes_are_bounded() {
+        let (base, server) = raw_server(
+            vec![(
+                Duration::ZERO,
+                response("X-Large: 1234567890\r\nContent-Length: 0\r\n", b""),
+            )],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.max_header_bytes = 8;
+        let message = error(test_download(&base, &release, &limits, 1024).await);
+        assert!(message.contains("response headers exceed"), "{message}");
+        server.abort();
+    }
+
+    async fn release_server(files: HashMap<String, Vec<u8>>) -> (reqwest::Url, JoinHandle<()>) {
+        async fn artifact(
+            AxumState(files): AxumState<Arc<HashMap<String, Vec<u8>>>>,
+            request: Request<Body>,
+        ) -> Response<Body> {
+            let name = request.uri().path().trim_start_matches('/');
+            match files.get(name) {
+                Some(bytes) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-length", bytes.len())
+                    .body(Body::from(bytes.clone()))
+                    .unwrap(),
+                None => Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap(),
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .fallback(get(artifact))
+            .with_state(Arc::new(files));
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (
+            reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
+            task,
+        )
+    }
+
+    fn signed_release(
+        include_security: bool,
+        tamper_manifest: bool,
+        security_padding: usize,
+    ) -> (HashMap<String, Vec<u8>>, String) {
+        let version = "7";
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        let uki = b"uki".to_vec();
+        let uki_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&uki));
+        let mut security = format!(
+            r#"{{"format":1,"version":"{version}","secure_boot":true,"pcrs":[7,11],"epoch":2,"policy_refs":["anastro-epoch-1","anastro-epoch-2"],"uki":"anastro_{version}.efi","uki_sha256":"{uki_hash}"}}"#
+        )
+        .into_bytes();
+        security.extend(std::iter::repeat_n(b' ', security_padding));
+        let mut artifacts = vec![
+            (format!("anastro_{version}.efi"), uki),
+            (
+                format!("anastro_{version}_{uuid}.store.raw"),
+                b"store".to_vec(),
+            ),
+            (
+                format!("anastro_{version}_{uuid}.verity.raw"),
+                b"verity".to_vec(),
+            ),
+        ];
+        if include_security {
+            artifacts.push((RELEASE_SECURITY_FILE.into(), security));
+        }
+        let mut sums = String::new();
+        let mut files = HashMap::new();
+        for (name, bytes) in artifacts {
+            let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes));
+            sums.push_str(&format!("{hash}  {name}\n"));
+            files.insert(name, bytes);
+        }
+        let key = SecretKey::generate();
+        let signature = ReleaseSignature {
+            signer: key.public().to_string(),
+            signature: data_encoding::HEXLOWER
+                .encode(&key.sign(&release_message(sums.as_bytes())).to_bytes()),
+        };
+        if tamper_manifest {
+            sums.push_str("# changed after signing\n");
+        }
+        files.insert("SHA256SUMS".into(), sums.into_bytes());
+        files.insert(
+            "SHA256SUMS.sig".into(),
+            serde_json::to_vec(&signature).unwrap(),
+        );
+        (files, signature.signer)
+    }
+
+    fn release_limits() -> DownloadLimits {
+        DownloadLimits {
+            max_artifact_bytes: 4096,
+            max_release_bytes: 16384,
+            max_manifest_bytes: 4096,
+            ..limits()
+        }
+    }
+
+    async fn fetch_test_release(
+        files: HashMap<String, Vec<u8>>,
+        signer: String,
+        limits: &DownloadLimits,
+    ) -> (
+        Result<(), ApiError>,
+        ReleaseDirectory,
+        JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let (base, server) = release_server(files).await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let client = release_client(&base, limits).unwrap();
+        let context = DownloadContext::new(Arc::new(FixedFree(1 << 20)));
+        let result = fetch_bounded(
+            &client,
+            &base,
+            &ReleaseVersion::parse("7").unwrap(),
+            &release,
+            &[signer],
+            limits,
+            context,
+        )
+        .await;
+        (result, release, server, temp)
+    }
+
+    #[tokio::test]
+    async fn bounded_download_preserves_m7_security_admission() {
+        let (files, signer) = signed_release(true, false, 0);
+        let (result, release, server, _temp) =
+            fetch_test_release(files, signer, &release_limits()).await;
+        result.unwrap();
+        assert_eq!(
+            std::fs::read(release.path().join("anastro_7.efi")).unwrap(),
+            b"uki"
+        );
+        assert!(release.path().join(RELEASE_SECURITY_FILE).is_file());
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tampered_manifest_still_fails_signature_verification() {
+        let (files, signer) = signed_release(true, true, 0);
+        let (result, release, server, _temp) =
+            fetch_test_release(files, signer, &release_limits()).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert!(error.detail.unwrap().contains("signature doesn't match"));
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hash_failure_does_not_publish_any_release_file() {
+        let (mut files, signer) = signed_release(true, false, 0);
+        files.insert("anastro_7.efi".into(), b"tampered".to_vec());
+        let (result, release, server, _temp) =
+            fetch_test_release(files, signer, &release_limits()).await;
+        let message = result.unwrap_err().detail.unwrap();
+        assert!(message.contains("doesn't match the release's SHA256SUMS"));
+        assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn m7_security_metadata_is_required() {
+        let (files, signer) = signed_release(false, false, 0);
+        let (result, release, server, _temp) =
+            fetch_test_release(files, signer, &release_limits()).await;
+        let message = result.unwrap_err().detail.unwrap();
+        assert!(message.contains("ANASTRO-SECURITY.json isn't in"));
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn m7_security_metadata_is_bounded() {
+        let (files, signer) = signed_release(true, false, 2048);
+        let mut limits = release_limits();
+        limits.max_manifest_bytes = 1024;
+        let (result, release, server, _temp) = fetch_test_release(files, signer, &limits).await;
+        let message = result.unwrap_err().detail.unwrap();
+        assert!(
+            message.contains("ANASTRO-SECURITY.json")
+                && message.contains("Content-Length")
+                && message.contains("1024-byte limit"),
+            "{message}"
+        );
+        assert!(partials(&release).is_empty());
+        server.abort();
     }
 }

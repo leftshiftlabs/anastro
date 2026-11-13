@@ -65,7 +65,8 @@ fix, that older ones must never replace.
 
 :::note[Not yet]
 Releases come from a URL you serve; there's no registry, release channel, or automatic upgrade
-window. `[upgrade]` in `anastro.toml` is accepted but not used.
+window. `[upgrade.download]` controls the active download limits, but the other `[upgrade]`
+settings are not used.
 :::
 
 ## Upgrade Postgres to a new major version

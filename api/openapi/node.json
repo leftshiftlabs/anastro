@@ -1483,6 +1483,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "The staging filesystem lacks the configured free-space reserve",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-roles": [

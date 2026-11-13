@@ -233,7 +233,21 @@
         "image": null,
         "channel": null,
         "auto": false,
-        "window": null
+        "window": null,
+        "download": {
+          "max_artifact_bytes": 17179869184,
+          "max_release_bytes": 34359738368,
+          "max_manifest_bytes": 1048576,
+          "min_free_bytes": 1073741824,
+          "connect_timeout": "10s",
+          "first_byte_timeout": "30s",
+          "idle_timeout": "30s",
+          "total_timeout": "1h",
+          "max_redirects": 3,
+          "max_concurrent": 2,
+          "max_headers": 64,
+          "max_header_bytes": 32768
+        }
       }
     },
     "node": {
@@ -1557,6 +1571,106 @@
             "string",
             "null"
           ]
+        },
+        "download": {
+          "$ref": "#/$defs/ReleaseDownload",
+          "default": {
+            "max_artifact_bytes": 17179869184,
+            "max_release_bytes": 34359738368,
+            "max_manifest_bytes": 1048576,
+            "min_free_bytes": 1073741824,
+            "connect_timeout": "10s",
+            "first_byte_timeout": "30s",
+            "idle_timeout": "30s",
+            "total_timeout": "1h",
+            "max_redirects": 3,
+            "max_concurrent": 2,
+            "max_headers": 64,
+            "max_header_bytes": 32768
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReleaseDownload": {
+      "description": "Resource limits for downloading and staging an OS release.",
+      "type": "object",
+      "properties": {
+        "max_artifact_bytes": {
+          "description": "Maximum bytes in one UKI or raw partition image.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 17179869184
+        },
+        "max_release_bytes": {
+          "description": "Maximum bytes read across the manifest, signature, and all artifacts.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 34359738368
+        },
+        "max_manifest_bytes": {
+          "description": "Maximum bytes in `SHA256SUMS`, its signature, or signed-image metadata.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 1048576
+        },
+        "min_free_bytes": {
+          "description": "Free space kept on the staging filesystem while downloading.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 1073741824
+        },
+        "connect_timeout": {
+          "description": "Maximum time to establish a connection.",
+          "type": "string",
+          "default": "10s"
+        },
+        "first_byte_timeout": {
+          "description": "Maximum time from a request until its response headers arrive.",
+          "type": "string",
+          "default": "30s"
+        },
+        "idle_timeout": {
+          "description": "Maximum time between reads from a response body.",
+          "type": "string",
+          "default": "30s"
+        },
+        "total_timeout": {
+          "description": "Maximum time for the complete release download and verification.",
+          "type": "string",
+          "default": "1h"
+        },
+        "max_redirects": {
+          "description": "Maximum same-origin redirects per artifact.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 3
+        },
+        "max_concurrent": {
+          "description": "Maximum artifact downloads in flight at once.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 2
+        },
+        "max_headers": {
+          "description": "Maximum response header count.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 64
+        },
+        "max_header_bytes": {
+          "description": "Maximum combined response header bytes.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 32768
         }
       },
       "additionalProperties": false

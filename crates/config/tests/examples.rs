@@ -373,6 +373,46 @@ fn upgrade_durations() {
 }
 
 #[test]
+fn release_download_limits_have_hard_upper_bounds() {
+    let parse = || -> Config {
+        toml::from_str("[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n").unwrap()
+    };
+    assert!(validate(&parse()).is_empty());
+    let partial: Config = toml::from_str(
+        "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n\
+         [upgrade.download]\nmax_redirects = 0\n",
+    )
+    .unwrap();
+    assert_eq!(partial.upgrade.download.max_redirects, 0);
+    assert_eq!(partial.upgrade.download.max_concurrent, 2);
+    assert!(validate(&partial).is_empty());
+
+    let rejected = |path: &str, change: fn(&mut Config)| {
+        let mut cfg = parse();
+        change(&mut cfg);
+        assert!(
+            validate(&cfg).iter().any(|issue| issue.path == path),
+            "{path} should be rejected"
+        );
+    };
+    rejected("upgrade.download.max_artifact_bytes", |cfg| {
+        cfg.upgrade.download.max_artifact_bytes = (64_u64 << 30) + 1;
+    });
+    rejected("upgrade.download.max_release_bytes", |cfg| {
+        cfg.upgrade.download.max_release_bytes = (128_u64 << 30) + 1;
+    });
+    rejected("upgrade.download.total_timeout", |cfg| {
+        cfg.upgrade.download.total_timeout = "5h".into();
+    });
+    rejected("upgrade.download.max_redirects", |cfg| {
+        cfg.upgrade.download.max_redirects = 6;
+    });
+    rejected("upgrade.download.max_concurrent", |cfg| {
+        cfg.upgrade.download.max_concurrent = 0;
+    });
+}
+
+#[test]
 fn auth_rules() {
     let base = "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n";
     let parse = |auth: &str| -> Config { toml::from_str(&format!("{base}{auth}")).unwrap() };

@@ -354,6 +354,100 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         duration(path, value, &mut err);
     }
 
+    let download = &cfg.upgrade.download;
+    for (path, value, max) in [
+        (
+            "upgrade.download.connect_timeout",
+            &download.connect_timeout,
+            Duration::from_secs(60),
+        ),
+        (
+            "upgrade.download.first_byte_timeout",
+            &download.first_byte_timeout,
+            Duration::from_secs(120),
+        ),
+        (
+            "upgrade.download.idle_timeout",
+            &download.idle_timeout,
+            Duration::from_secs(300),
+        ),
+        (
+            "upgrade.download.total_timeout",
+            &download.total_timeout,
+            Duration::from_secs(4 * 60 * 60),
+        ),
+    ] {
+        if let Some(value) = duration(path, value, &mut err) {
+            if value.is_zero() {
+                err(path, "must be greater than zero".into());
+            } else if value > max {
+                err(
+                    path,
+                    format!("must be no more than {}", humantime::format_duration(max)),
+                );
+            }
+        }
+    }
+    for (path, value, min, max) in [
+        (
+            "upgrade.download.max_artifact_bytes",
+            download.max_artifact_bytes,
+            1 << 20,
+            64 << 30,
+        ),
+        (
+            "upgrade.download.max_release_bytes",
+            download.max_release_bytes,
+            3 << 20,
+            128 << 30,
+        ),
+        (
+            "upgrade.download.max_manifest_bytes",
+            download.max_manifest_bytes,
+            1 << 10,
+            8 << 20,
+        ),
+        (
+            "upgrade.download.min_free_bytes",
+            download.min_free_bytes,
+            64 << 20,
+            1 << 40,
+        ),
+    ] {
+        if value < min || value > max {
+            err(path, format!("must be between {min} and {max}"));
+        }
+    }
+    if download.max_release_bytes < download.max_artifact_bytes {
+        err(
+            "upgrade.download.max_release_bytes",
+            "must be at least upgrade.download.max_artifact_bytes".into(),
+        );
+    }
+    if download.max_redirects > 5 {
+        err(
+            "upgrade.download.max_redirects",
+            "must be between 0 and 5".into(),
+        );
+    }
+    for (path, value, max) in [
+        (
+            "upgrade.download.max_concurrent",
+            download.max_concurrent,
+            4,
+        ),
+        ("upgrade.download.max_headers", download.max_headers, 128),
+        (
+            "upgrade.download.max_header_bytes",
+            download.max_header_bytes,
+            64 << 10,
+        ),
+    ] {
+        if value == 0 || value > max {
+            err(path, format!("must be between 1 and {max}"));
+        }
+    }
+
     if let Some(grace) = &cfg.pidurable.steer_grace {
         duration("pidurable.steer_grace", grace, &mut err);
     }
