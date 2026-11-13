@@ -1,7 +1,10 @@
 import { useFileDrafts } from "./file-drafts";
 import { MAX_STASH, PERSISTED_FILE_CHARS, type DraftFile, type StashEntry, useDrafts, withinFileBudget } from "./drafts";
+import { invalidateSensitiveStateLeases } from "./account-generation";
 import { useUi } from "./store";
 import { closeTerminals } from "./terminals";
+
+export { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "./account-generation";
 
 /** Account-owned browser state is discarded after this long without a change. */
 export const DRAFT_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
@@ -26,7 +29,7 @@ type AccountRecord = {
 let active: Scope | undefined;
 let touched: Record<string, number> = {};
 let changing = false;
-let generation = 0;
+let accountInvalidationHandler: (() => void) | undefined;
 let previousDrafts = useUi.getState().drafts;
 let previousFiles = useDrafts.getState().files;
 let previousStash = useDrafts.getState().stash;
@@ -42,9 +45,16 @@ const storage = () => {
 /** The exact localStorage key for one cluster and authenticated user UUID. */
 export const accountStorageKey = (cluster: string, user: string) => `${PREFIX}:${encodeURIComponent(cluster)}:${encodeURIComponent(user)}`;
 
-/** Capture before asynchronous draft work; a logout or identity change invalidates it. */
-export const sensitiveStateLease = () => generation;
-export const sensitiveStateLeaseIsCurrent = (lease: number) => lease === generation;
+/**
+ * Install the one app-level handler for this browser tab. A later createApp
+ * replaces an earlier test or app instance; stale disposers cannot remove it.
+ */
+export function registerAccountInvalidationHandler(handler: () => void) {
+  accountInvalidationHandler = handler;
+  return () => {
+    if (accountInvalidationHandler === handler) accountInvalidationHandler = undefined;
+  };
+}
 
 function changedKeys<T>(before: Record<string, T>, after: Record<string, T>): string[] {
   const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
@@ -90,13 +100,10 @@ function recordObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function readRecord(key: string): AccountRecord | undefined {
+function parseRecord(raw: string): AccountRecord | undefined {
   try {
-    const raw = storage()?.getItem(key);
-    if (!raw) return undefined;
     const value = JSON.parse(raw) as Partial<AccountRecord>;
     if (value.version !== 1 || !recordObject(value.drafts) || !recordObject(value.files) || !recordObject(value.touched) || !Array.isArray(value.stash)) {
-      storage()?.removeItem(key);
       return undefined;
     }
     return clean({
@@ -108,9 +115,16 @@ function readRecord(key: string): AccountRecord | undefined {
       stash: value.stash,
     });
   } catch {
-    storage()?.removeItem(key);
     return undefined;
   }
+}
+
+function readRecord(key: string): AccountRecord | undefined {
+  const raw = storage()?.getItem(key);
+  if (!raw) return undefined;
+  const record = parseRecord(raw);
+  if (!record) storage()?.removeItem(key);
+  return record;
 }
 
 function clean(record: AccountRecord): AccountRecord {
@@ -205,7 +219,7 @@ function replaceMemory(record?: AccountRecord) {
 export function activateAccountStorage(cluster: string, user: string) {
   const key = accountStorageKey(cluster, user);
   if (active?.key === key) return;
-  generation++;
+  invalidateSensitiveStateLeases();
   if (active) storage()?.removeItem(active.key);
   replaceMemory();
   active = { cluster, user, key };
@@ -221,7 +235,7 @@ export function activateAccountStorage(cluster: string, user: string) {
  * persisted draft. Used for logout, invalid sessions and identity changes.
  */
 export function clearSensitiveAccountState(deletePersisted = true) {
-  generation++;
+  invalidateSensitiveStateLeases();
   if (deletePersisted && active) storage()?.removeItem(active.key);
   active = undefined;
   touched = {};
@@ -275,12 +289,21 @@ if (typeof window !== "undefined") {
   purgeLegacySensitiveStorage();
   void clearLegacyBrowserContainers();
   window.addEventListener("storage", (event) => {
-    if (!active || event.key !== active.key) return;
-    if (event.newValue === null) clearSensitiveAccountState(false);
-    else {
-      const record = readRecord(active.key);
-      touched = record?.touched ?? {};
-      replaceMemory(record);
+    const local = storage();
+    if (!active || (event.storageArea && local && event.storageArea !== local)) return;
+    if (event.key !== null && event.key !== active.key) return;
+    if (event.key === null || event.newValue === null) {
+      clearSensitiveAccountState(false);
+      accountInvalidationHandler?.();
+      return;
     }
+    const record = parseRecord(event.newValue);
+    if (!record) {
+      clearSensitiveAccountState();
+      accountInvalidationHandler?.();
+      return;
+    }
+    touched = record.touched;
+    replaceMemory(record);
   });
 }

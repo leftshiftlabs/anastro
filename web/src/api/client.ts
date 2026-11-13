@@ -1,4 +1,5 @@
 import createClient from "openapi-fetch";
+import { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "../lib/account-generation";
 import type { paths } from "./cluster";
 
 // Same-origin with apid (§15.1), signed in by its session cookie; in dev, Vite proxies to it.
@@ -23,11 +24,21 @@ export const STEP_UP_REQUIRED = "urn:anastro:problem:step-up-required";
 
 export const isStepUp = (e: unknown) => e instanceof ApiError && e.type === STEP_UP_REQUIRED;
 
+/** A response from work that began before logout or an account change. */
+export class AccountChangedError extends Error {
+  constructor() {
+    super("account changed while the request was in flight");
+    this.name = "AccountChangedError";
+  }
+}
+
 type Result<T> = { data?: T; error?: unknown; response: Response };
 
 /** The data of a call, or an `ApiError` with the problem's detail. */
 export async function call<T>(promise: Promise<Result<T>>): Promise<T> {
+  const lease = sensitiveStateLease();
   const { data, error, response } = await promise;
+  if (!sensitiveStateLeaseIsCurrent(lease)) throw new AccountChangedError();
   if (response.ok) return data as T;
   const problem = (error ?? {}) as { type?: string; title?: string; detail?: string };
   throw new ApiError(

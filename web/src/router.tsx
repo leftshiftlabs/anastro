@@ -10,7 +10,7 @@ import {
   useNavigate,
   useRouter,
 } from "@tanstack/react-router";
-import { ApiError, isStepUp } from "./api/client";
+import { AccountChangedError, ApiError, isStepUp } from "./api/client";
 import { projectsQuery, whoamiQuery } from "./api/queries";
 import { Shell } from "./components/shell";
 import { StandaloneHeader, StandalonePage } from "./components/standalone";
@@ -40,7 +40,7 @@ import { SignIn, SignInFinish } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
 import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
-import { activateAccountStorage, clearSensitiveAccountState } from "./lib/account-storage";
+import { activateAccountStorage, clearSensitiveAccountState, registerAccountInvalidationHandler } from "./lib/account-storage";
 
 type Context = { queryClient: QueryClient };
 
@@ -251,7 +251,9 @@ export function createApp(history?: RouterHistory) {
   const queryClient = new QueryClient({
     queryCache: new QueryCache({ onError: (e) => onError(e) }),
     mutationCache: new MutationCache({ onError: (e, _v, _c, m) => onError(e, m.meta) }),
-    defaultOptions: { queries: { retry: (n, e) => !(e instanceof ApiError && e.status < 500) && n < 2 } },
+    defaultOptions: {
+      queries: { retry: (n, e) => !(e instanceof AccountChangedError) && !(e instanceof ApiError && e.status < 500) && n < 2 },
+    },
   });
   const router = createRouter({
     routeTree,
@@ -261,7 +263,28 @@ export function createApp(history?: RouterHistory) {
     defaultPendingComponent: Loading,
     defaultErrorComponent: Failed,
   });
-  return { queryClient, router };
+  const mutationObservers = new Set<{ reset(): void }>();
+  const stopTrackingMutations = queryClient.getMutationCache().subscribe((event) => {
+    if (event.type === "observerAdded") mutationObservers.add(event.observer);
+    else if (event.type === "observerRemoved") mutationObservers.delete(event.observer);
+  });
+  const resetInvalidAccount = () => {
+    for (const mutation of queryClient.getMutationCache().getAll()) {
+      mutation.setOptions({ ...mutation.options, onSuccess: undefined, onError: undefined, onSettled: undefined });
+    }
+    for (const observer of mutationObservers) observer.reset();
+    mutationObservers.clear();
+    void queryClient.cancelQueries();
+    queryClient.clear();
+    queryClient.setQueryData(whoamiQuery.queryKey, { kind: "anonymous" });
+    void router.navigate({ to: "/sign-in", replace: true });
+  };
+  const stopAccountInvalidation = registerAccountInvalidationHandler(resetInvalidAccount);
+  const dispose = () => {
+    stopAccountInvalidation();
+    stopTrackingMutations();
+  };
+  return { queryClient, router, dispose };
 }
 
 declare module "@tanstack/react-router" {

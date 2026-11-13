@@ -6,6 +6,7 @@ import {
   DRAFT_RETENTION_MS,
   MAX_PERSISTED_DRAFTS,
   purgeLegacySensitiveStorage,
+  registerAccountInvalidationHandler,
 } from "./account-storage";
 import { PERSISTED_FILE_CHARS, useDrafts } from "./drafts";
 import { useFileDrafts } from "./file-drafts";
@@ -80,6 +81,39 @@ test("a crash or reload restores drafts only for the same identity", () => {
   expect(useUi.getState().drafts["thread-1"]).toBe("recover me");
   expect(useDrafts.getState().files["thread-1"][0].name).toBe("secret.txt");
   expect(useDrafts.getState().stash[0].text).toBe("stashed");
+});
+
+test("storage events sync valid same-account drafts and reject invalid account records", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  const key = accountStorageKey(CLUSTER_A, USER_A);
+  const invalidated = vi.fn();
+  const dispose = registerAccountInvalidationHandler(invalidated);
+  const updated = JSON.stringify(record({ drafts: { "thread-1": "from another tab" } }));
+  localStorage.setItem(key, updated);
+  window.dispatchEvent(new StorageEvent("storage", { key, newValue: updated, storageArea: localStorage }));
+  expect(useUi.getState().drafts).toEqual({ "thread-1": "from another tab" });
+  expect(invalidated).not.toHaveBeenCalled();
+
+  localStorage.setItem(key, "not json");
+  window.dispatchEvent(new StorageEvent("storage", { key, newValue: "not json", storageArea: localStorage }));
+  expect(useUi.getState().drafts).toEqual({});
+  expect(localStorage.getItem(key)).toBeNull();
+  expect(invalidated).toHaveBeenCalledTimes(1);
+  dispose();
+});
+
+test("a storage clear invalidates only the latest app handler", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  const stale = vi.fn();
+  const current = vi.fn();
+  const disposeStale = registerAccountInvalidationHandler(stale);
+  const disposeCurrent = registerAccountInvalidationHandler(current);
+  disposeStale();
+  localStorage.clear();
+  window.dispatchEvent(new StorageEvent("storage", { key: null, newValue: null, storageArea: localStorage }));
+  expect(stale).not.toHaveBeenCalled();
+  expect(current).toHaveBeenCalledTimes(1);
+  disposeCurrent();
 });
 
 test("legacy unscoped records are deleted instead of assigned to a user", () => {
