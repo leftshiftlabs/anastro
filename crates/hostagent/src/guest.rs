@@ -301,14 +301,14 @@ pub mod fake {
         direct: bool,
     ) {
         let mut line = Vec::new();
-        while !direct {
-            let Ok(b) = s.read_u8().await else { return };
-            if b == b'\n' {
-                break;
-            }
-            line.push(b);
-        }
         if !direct {
+            loop {
+                let Ok(b) = s.read_u8().await else { return };
+                if b == b'\n' {
+                    break;
+                }
+                line.push(b);
+            }
             assert_eq!(line, b"CONNECT 1024");
         }
         if !direct && s.write_all(b"OK 1073741824\n").await.is_err() {

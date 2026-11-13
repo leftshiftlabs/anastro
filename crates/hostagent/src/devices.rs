@@ -143,7 +143,7 @@ mod group_tests {
             ("gpu:compute".into(), a.clone()),
             ("gpu:audio".into(), b.clone()),
         ]));
-        assert!(devices.validate_paths(&[a.clone()]).is_err());
+        assert!(devices.validate_paths(std::slice::from_ref(&a)).is_err());
         devices.validate_paths(&[a.clone(), b.clone()]).unwrap();
         std::fs::remove_file(b.join("driver")).unwrap();
         symlink("/fake/drivers/host-gpu", b.join("driver")).unwrap();
