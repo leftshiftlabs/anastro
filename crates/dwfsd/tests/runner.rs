@@ -305,3 +305,89 @@ async fn writes_pause_while_the_lease_cant_be_renewed() {
     assert!(!vol.is_read_only());
     write(vol, "a.txt", b"x").await;
 }
+
+/// Emulate a final kernel write during detach, after the earlier flush barrier.
+/// It must be in the final seal, and a failed detach must retain the live mount.
+#[tokio::test(flavor = "multi_thread")]
+async fn unmount_seals_writes_accepted_during_detach() {
+    use anastro_dwfsd::runner::{Attached, Frontend};
+    use std::path::Path;
+    struct LastWrite;
+    struct Client(Arc<Volume>);
+    impl Frontend for LastWrite {
+        fn prepare(&self, _: &Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn attach(&self, v: Arc<Volume>, _: &Path, _: &str) -> anyhow::Result<Arc<dyn Attached>> {
+            Ok(Arc::new(Client(v)))
+        }
+    }
+    impl Attached for Client {
+        fn sync(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn detach(&self) -> anyhow::Result<()> {
+            let ino = self.0.create(ROOT_INO, b"last", Kind::File, 0o600)?.ino;
+            self.0.write(ino, 0, b"accepted before detach finished")?;
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let runner = Runner::new(
+        fake.clone(),
+        Arc::new(LastWrite),
+        settings(&dir.path().join("writer")),
+    );
+    let id = Uuid::new_v4();
+    runner.mount(id, req(&fake, dir.path())).await.unwrap();
+    runner.unmount(id, true).await.unwrap();
+    runner.finish_uploads(fake.branch).await.unwrap();
+    let reader = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("reader")),
+    );
+    reader.mount(id, req(&fake, dir.path())).await.unwrap();
+    assert_eq!(
+        read(reader.volume(id).unwrap(), "last").await,
+        b"accepted before detach finished"
+    );
+    reader.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_renewal_stops_writes_at_pause_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let runner = Runner::new(
+        fake.clone(),
+        Arc::new(Direct),
+        settings(&dir.path().join("writer")),
+    );
+    let id = Uuid::new_v4();
+    runner.mount(id, req(&fake, dir.path())).await.unwrap();
+    fake.state.lock().unwrap().stall_renew = true;
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            if runner.get(id).unwrap().paused {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stalled request must not defer the write fence");
+    let vol = runner.volume(id).unwrap();
+    assert!(vol.is_read_only());
+    assert!(
+        vol.create(ROOT_INO, b"forbidden", Kind::File, 0o600)
+            .is_err()
+    );
+    fake.state.lock().unwrap().stall_renew = false;
+    until("renewal to resume writes", || {
+        !runner.get(id).unwrap().paused
+    })
+    .await;
+    runner.shutdown().await;
+}

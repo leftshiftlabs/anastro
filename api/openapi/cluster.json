@@ -5647,6 +5647,100 @@
         ]
       }
     },
+    "/v1/machines/{id}/mount/writable": {
+      "put": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Reserve the live branch for this device and gracefully stop its machine.\nPoll this operation until ready. It also renews the reservation while mounted.",
+        "operationId": "takeover_mount",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TakeoverMount"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkstationMount"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Remove this device's reservation after its writer has checkpointed and released.",
+        "operationId": "release_workstation_mount",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/machines/{id}/move": {
       "post": {
         "tags": [
@@ -21507,6 +21601,19 @@
           }
         }
       },
+      "TakeoverMount": {
+        "type": "object",
+        "description": "Taking the live branch stops its machine until the workstation unmounts.",
+        "required": [
+          "confirmation"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": "string",
+            "description": "Must be exactly `take over <machine UUID>`."
+          }
+        }
+      },
       "TestAccount": {
         "type": "object",
         "properties": {
@@ -22932,6 +23039,33 @@
           }
         ],
         "description": "The caller as the API sees it."
+      },
+      "WorkstationMount": {
+        "type": "object",
+        "required": [
+          "org",
+          "workspace",
+          "branch",
+          "ready"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "The machine has stopped and its previous writer has released the lease."
+          },
+          "workspace": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
       }
     }
   },

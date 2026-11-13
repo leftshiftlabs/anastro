@@ -190,18 +190,21 @@ async fn systemctl(command: &std::path::Path, args: &[&str]) -> anyhow::Result<(
     Ok(())
 }
 fn bootstrap(path: &str) -> bool {
-    [
-        "postgres/",
-        "dwfs/",
-        "tokens/",
-        "auth/",
-        "inference/",
-        "integrations/",
-        "onepassword/",
-        "secrets/",
-    ]
-    .iter()
-    .any(|p| path.starts_with(p))
+    use anastro_config::*;
+    POSTGRES_HA.contains(&path)
+        || INFERENCE.contains(&path)
+        || [
+            DWFS_ROOT_KEY,
+            DWFS_PREVIOUS_ROOT_KEY,
+            DWFS_LEASE_SIGNING_KEY,
+            INTEGRATIONS_KEK,
+            ONEPASSWORD_KEK,
+            SECRETS_KEK,
+            SECRETS_PREVIOUS_KEK,
+            RECOVERY_KEY,
+            RECOVERY_PUBLIC_KEY,
+        ]
+        .contains(&path)
 }
 #[cfg(test)]
 mod tests {
@@ -229,7 +232,7 @@ mod tests {
             .set(
                 "test",
                 &SetSecret {
-                    path: "app/password".into(),
+                    path: "integrations/password".into(),
                     value: "first".into(),
                     consumers: Some(vec!["apid".into()]),
                 },
@@ -254,13 +257,13 @@ mod tests {
         let bootstrap = dir.path().join("bootstrap");
         let base = units.join("anastro-apid.service.d");
         std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(base.join("50-anastro-credentials.conf"),format!("[Service]\nLoadCredential=password:{}/app/password\nLoadCredential=other:{}/unrelated\n",bootstrap.display(),bootstrap.display())).unwrap();
+        std::fs::write(base.join("50-anastro-credentials.conf"),format!("[Service]\nLoadCredential=password:{}/integrations/password\nLoadCredential=other:{}/unrelated\n",bootstrap.display(),bootstrap.display())).unwrap();
         super::sync_from(
             &client, "node", &services, &run, &units, &bootstrap, &command,
         )
         .await
         .unwrap();
-        let file = run.join("store-credentials/anastro-apid.service/store-app.password");
+        let file = run.join("store-credentials/anastro-apid.service/store-integrations.password");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
         let dropin =
             std::fs::read_to_string(units.join("anastro-apid.service.d/60-store.conf")).unwrap();
@@ -288,7 +291,7 @@ mod tests {
             .rotate(
                 "test",
                 &RotateSecret {
-                    path: "app/password".into(),
+                    path: "integrations/password".into(),
                     value: Some("second".into()),
                 },
             )
@@ -300,7 +303,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
-        client.remove("test", "app/password").await.unwrap();
+        client
+            .remove("test", "integrations/password")
+            .await
+            .unwrap();
         super::sync_from(
             &client, "node", &services, &run, &units, &bootstrap, &command,
         )
@@ -328,6 +334,7 @@ mod tests {
         ] {
             assert!(super::bootstrap(p));
         }
-        assert!(!super::bootstrap("app/password"));
+        assert!(!super::bootstrap("integrations/password"));
+        assert!(!super::bootstrap("dwfs/application_token"));
     }
 }

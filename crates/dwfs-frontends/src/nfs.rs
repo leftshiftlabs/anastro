@@ -359,11 +359,11 @@ impl NFSFileSystem for Nfs {
 pub struct NfsMount {
     path: std::path::PathBuf,
     shutdown: tokio_util::sync::CancellationToken,
-    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
 
 impl NfsMount {
-    pub async fn unmount(self) -> anyhow::Result<()> {
+    pub async fn unmount(&mut self) -> anyhow::Result<()> {
         let result = tokio::process::Command::new("/sbin/umount")
             .arg(&self.path)
             .status()
@@ -374,7 +374,9 @@ impl NfsMount {
             self.path.display()
         );
         self.shutdown.cancel();
-        self.server.await??;
+        if let Some(server) = self.server.take() {
+            server.await??;
+        }
         Ok(())
     }
 }
@@ -450,7 +452,7 @@ pub async fn mount(
     Ok(NfsMount {
         path,
         shutdown,
-        server,
+        server: Some(server),
     })
 }
 

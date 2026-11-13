@@ -723,10 +723,13 @@ async fn acquire_rw(
     if retired {
         return Err(Error::Conflict("the branch is retired".into()));
     }
-    validate_grant(
-        active_grant(&mut tx, workspace, runner, true).await?,
-        LeaseMode::Rw,
-    )?;
+    let workstation = crate::workstation::acquire(&mut tx, branch, runner).await?;
+    if workstation.is_none() {
+        validate_grant(
+            active_grant(&mut tx, workspace, runner, true).await?,
+            LeaseMode::Rw,
+        )?;
+    }
 
     let last: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
         "select runner, expires_at, released_at is not null from dwfs.leases \
@@ -761,8 +764,8 @@ async fn acquire_rw(
     .await?;
     let id = Uuid::new_v4();
     let row: LeaseRow = sqlx::query_as(concat!(
-        "insert into dwfs.leases (id, org_id, workspace_id, lineage_id, branch_id, snapshot_id, mode, epoch, runner, expires_at) \
-         values ($1, $2, $3, $4, $5, $6, 'rw', $7, $8, now() + make_interval(secs => $9)) returning",
+        "insert into dwfs.leases (id, org_id, workspace_id, lineage_id, branch_id, snapshot_id, mode, epoch, runner, expires_at, workstation_mount_id) \
+         values ($1, $2, $3, $4, $5, $6, 'rw', $7, $8, least(now() + make_interval(secs => $9), coalesce($10, 'infinity'::timestamptz)), $11) returning",
         lease_columns!()
     ))
     .bind(id)
@@ -774,6 +777,8 @@ async fn acquire_rw(
     .bind(epoch)
     .bind(runner)
     .bind(pg_interval(timing.ttl))
+    .bind(workstation.map(|(_, until)| until))
+    .bind(workstation.map(|(id, _)| id))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -917,6 +922,7 @@ pub async fn held_lease(
     if l.expires_at <= OffsetDateTime::now_utc() {
         return Err(Error::Conflict("the lease expired".into()));
     }
+    crate::workstation::lease_expiry(conn, l.id, runner).await?;
     if rw && l.mode != LeaseMode::Rw {
         return Err(Error::Forbidden("this needs an RW lease".into()));
     }
@@ -987,7 +993,11 @@ pub async fn renew_lease(
             return Err(Error::Fenced);
         }
     }
-    let grant_expires_at = grant.and_then(|g| g.expires_at);
+    let workstation_expiry = crate::workstation::lease_expiry(&mut tx, id, runner).await?;
+    if workstation_expiry.is_some() && l.expires_at <= OffsetDateTime::now_utc() {
+        return Err(Error::Conflict("the workstation lease expired".into()));
+    }
+    let grant_expires_at = workstation_expiry.or_else(|| grant.and_then(|g| g.expires_at));
     let row: LeaseRow = sqlx::query_as(concat!(
         "update dwfs.leases \
          set expires_at = least(now() + make_interval(secs => $2), coalesce($3, 'infinity'::timestamptz)) \
@@ -1020,6 +1030,12 @@ pub async fn release_lease(conn: &mut PgConnection, runner: &str, id: Uuid) -> R
 /// Whether the RW lease still holds its branch's epoch.
 pub async fn current(conn: &mut PgConnection, lease: &Lease) -> Result<bool> {
     if lease.released || lease.expires_at <= OffsetDateTime::now_utc() {
+        return Ok(false);
+    }
+    if crate::workstation::lease_expiry(conn, lease.id, &lease.runner)
+        .await
+        .is_err()
+    {
         return Ok(false);
     }
     let Some(branch) = lease.branch else {

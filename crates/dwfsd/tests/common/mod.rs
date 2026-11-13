@@ -40,6 +40,7 @@ pub struct State {
     pub locations: HashMap<String, Location>,
     /// Commits and renewals fail as if the control plane were away.
     pub away: bool,
+    pub stall_renew: bool,
     pub ro_leases: u32,
     /// No snapshot is made Portable while this is set.
     pub hold_portable: bool,
@@ -178,6 +179,10 @@ impl ControlPlane for Fake {
     }
 
     async fn renew(&self, lease: Uuid) -> anyhow::Result<Lease> {
+        let stalled = self.state.lock().unwrap().stall_renew;
+        if stalled {
+            std::future::pending::<()>().await;
+        }
         let st = self.state.lock().unwrap();
         if st.away {
             anyhow::bail!("unreachable");

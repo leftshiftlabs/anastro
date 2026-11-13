@@ -4263,3 +4263,230 @@ async fn user_snapshot_pins_are_project_scoped_and_owned(pool: PgPool) {
 }
 
 
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn workstation_takeover_fences_hosts_and_revoked_users(pool: PgPool) {
+    use anastro_api_types::dwfs::LeaseMode;
+    use dwfs_control::catalog::{self, LeaseTiming, Target};
+    let c = Cluster::with_workspaces(pool.clone()).await;
+    let (host, _) = two_hosts(&c).await;
+    let m = c.running_on_cp1(&host, "workstation").await;
+    let id = m["id"].as_str().unwrap();
+    let branch: Uuid = m["branch"].as_str().unwrap().parse().unwrap();
+    let path = format!("/v1/machines/{id}/mount/writable");
+    let body = json!({"confirmation":format!("take over {id}")});
+    assert_eq!(
+        c.call(
+            Method::PUT,
+            &path,
+            Some(c.alice),
+            Some(json!({"confirmation":"yes"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(c.machine(&m["id"]).await["desired_state"], "running");
+    let (status, r) = c
+        .call(Method::PUT, &path, Some(c.alice), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["ready"], false);
+    assert_eq!(
+        c.post(&format!("/v1/machines/{id}/resume"), json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        c.call(
+            Method::DELETE,
+            &format!("/v1/machines/{id}"),
+            Some(c.alice),
+            None
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    let (status, r) = c
+        .call(Method::PUT, &path, Some(c.alice), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["ready"], true);
+    let mut conn = c.db.write().await.unwrap();
+    // The scheduler's preexisting grant cannot bypass the reservation.
+    let host_runner: String =
+        sqlx::query_scalar("select endpoint_id from machines.hosts where id=$1")
+            .bind(m["host"].as_str().unwrap().parse::<Uuid>().unwrap())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert!(
+        catalog::acquire_lease(
+            &mut conn,
+            &host_runner,
+            &Target::Branch(branch),
+            LeaseMode::Rw,
+            LeaseTiming::default()
+        )
+        .await
+        .is_err()
+    );
+    let device = c.alice.to_string();
+    let lease = catalog::acquire_lease(
+        &mut conn,
+        &device,
+        &Target::Branch(branch),
+        LeaseMode::Rw,
+        LeaseTiming::default(),
+    )
+    .await
+    .unwrap();
+    assert!(catalog::current(&mut conn, &lease).await.unwrap());
+    assert_eq!(
+        c.call(Method::DELETE, &path, Some(c.alice), None).await.0,
+        StatusCode::CONFLICT
+    );
+    // A reservation grants only this live branch, never all branches in the workspace.
+    let other = catalog::create_workspace(&mut conn, lease.org, "other")
+        .await
+        .unwrap();
+    assert!(
+        catalog::acquire_lease(
+            &mut conn,
+            &device,
+            &Target::Branch(other.branch),
+            LeaseMode::Rw,
+            LeaseTiming::default()
+        )
+        .await
+        .is_err()
+    );
+    sqlx::query("update auth.project_members set role='viewer' where project_id=$1 and user_id=$2")
+        .bind(c.project)
+        .bind(c.alice_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        catalog::held_lease(&mut conn, &device, lease.id, true)
+            .await
+            .is_err()
+    );
+    assert!(!catalog::current(&mut conn, &lease).await.unwrap());
+    assert!(
+        catalog::renew_lease(&mut conn, &device, lease.id, LeaseTiming::default())
+            .await
+            .is_err()
+    );
+    // Expiry fences the writer but does not discard its journal. Resume needs a clean close.
+    sqlx::query("update dwfs.workstation_mounts set expires_at=now()-interval '1 second'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("update auth.project_members set role='editor' where project_id=$1 and user_id=$2")
+        .bind(c.project)
+        .bind(c.alice_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    catalog::release_lease(&mut conn, &device, lease.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.post(&format!("/v1/machines/{id}/resume"), json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    // The same device can recover after expiry, but another host cannot resume it.
+    let (status, ready) = c.call(Method::PUT, &path, Some(c.alice), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["ready"], true);
+    assert_eq!(
+        c.call(Method::DELETE, &path, Some(c.alice), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        c.post(&format!("/v1/machines/{id}/resume"), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn workstation_reservations_require_editor_and_current_device(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool.clone()).await;
+    let m = c.create(json!({"name":"reserved"})).await;
+    let id = m["id"].as_str().unwrap();
+    let path = format!("/v1/machines/{id}/mount/writable");
+    let body = json!({"confirmation":format!("take over {id}")});
+    let stranger = SecretKey::generate().public();
+    let mut tx = pool.begin().await.unwrap();
+    let bob = anastro_db::auth::create_user(&mut tx, "bob", None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    anastro_db::auth::enroll_device(&c.db, bob, &stranger.to_string(), "test", None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.call(Method::PUT, &path, Some(stranger), Some(body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("update auth.project_members set role='viewer' where project_id=$1 and user_id=$2")
+        .bind(c.project)
+        .bind(c.alice_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.call(Method::PUT, &path, Some(c.alice), Some(body.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("update auth.project_members set role='editor' where project_id=$1 and user_id=$2")
+        .bind(c.project)
+        .bind(c.alice_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.call(Method::PUT, &path, Some(c.alice), Some(body.clone()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let bob: Uuid = sqlx::query_scalar("select id from auth.users where name='bob'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into auth.project_members(project_id,user_id,role) values($1,$2,'editor')")
+        .bind(c.project)
+        .bind(bob)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.call(Method::PUT, &path, Some(stranger), Some(body))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        c.call(Method::DELETE, &path, Some(stranger), None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        c.call(Method::DELETE, &path, Some(c.alice), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+}
+

@@ -410,6 +410,11 @@ pub async fn request_in(
             _ => Transition::Conflict("the machine is destroyed".into()),
         });
     }
+    if !matches!(req, Request::SpinDown) && sqlx::query_scalar::<_, bool>(
+        "select exists(select from dwfs.workstation_mounts where machine_id=$1 and (expires_at>now() or (branch_id=$2 and closed_at is null and exists(select from dwfs.leases where workstation_mount_id=dwfs.workstation_mounts.id))))"
+    ).bind(id).bind(m.branch_id).fetch_one(&mut **tx).await? {
+        return Ok(Transition::Conflict("workspace needs workstation recovery; unmount it first".into()));
+    }
     let (desired, state, type_) = match req {
         Request::SpinDown => {
             if m.desired_state == "stopped" {
@@ -2056,6 +2061,10 @@ pub async fn set_branch(
     };
     if m.desired_state == "destroyed" {
         return Ok(Transition::Conflict("the machine is destroyed".into()));
+    }
+    if sqlx::query_scalar::<_, bool>("select exists(select from dwfs.workstation_mounts where machine_id=$1 and expires_at>now())")
+        .bind(id).fetch_one(&mut *tx).await? {
+        return Ok(Transition::Conflict("workspace is reserved by a workstation; unmount it first".into()));
     }
     // A running machine restarts on its host to remount: until the host
     // reports it running on the new branch, it's starting, so a bash call

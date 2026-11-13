@@ -22,5 +22,6 @@ pub mod repack;
 pub mod restore;
 pub mod store;
 pub mod token;
+pub mod workstation;
 
 pub use ids::{ObjectId, PackId, SnapshotId};

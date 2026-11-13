@@ -1877,6 +1877,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/machines/{id}/mount/writable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Reserve the live branch for this device and gracefully stop its machine.
+         *     Poll this operation until ready. It also renews the reservation while mounted.
+         */
+        put: operations["takeover_mount"];
+        post?: never;
+        /** Remove this device's reservation after its writer has checkpointed and released. */
+        delete: operations["release_workstation_mount"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/machines/{id}/move": {
         parameters: {
             query?: never;
@@ -6605,6 +6626,11 @@ export interface components {
             /** Format: int64 */
             submission_id: number;
         };
+        /** @description Taking the live branch stops its machine until the workstation unmounts. */
+        TakeoverMount: {
+            /** @description Must be exactly `take over <machine UUID>`. */
+            confirmation: string;
+        };
         TestAccount: {
             /** @description Default: a small model of the account's kind. */
             model?: string | null;
@@ -7099,6 +7125,16 @@ export interface components {
             kind: "thread";
             /** Format: uuid */
             project: string;
+        };
+        WorkstationMount: {
+            /** Format: uuid */
+            branch: string;
+            /** Format: uuid */
+            org: string;
+            /** @description The machine has stopped and its previous writer has released the lease. */
+            ready: boolean;
+            /** Format: uuid */
+            workspace: string;
         };
     };
     responses: never;
@@ -11175,6 +11211,66 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    takeover_mount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TakeoverMount"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkstationMount"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    release_workstation_mount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

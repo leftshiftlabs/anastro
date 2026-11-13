@@ -1436,7 +1436,11 @@ async fn remove(
             if m.desired_state == "running" {
                 machines::final_checkpoint(state, m, None).await;
             }
-            db_machines::request(db, m.id, db_machines::Request::Destroy, &actor).await?;
+            if let db_machines::Transition::Conflict(why) =
+                db_machines::request(db, m.id, db_machines::Request::Destroy, &actor).await?
+            {
+                return Err(ApiError::new(StatusCode::CONFLICT, why));
+            }
             out.destroyed.push(m.id);
         } else {
             db_machines::detach(db, m.id, &actor).await?;

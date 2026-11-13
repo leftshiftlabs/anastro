@@ -16,12 +16,18 @@ use crate::remote::Session;
 
 #[derive(Subcommand)]
 pub enum FsCmd {
-    /// Mount a Portable snapshot read-only on this workstation until Ctrl-C.
+    /// Mount a Portable snapshot, or take over the live branch with --write.
     Mount {
         machine: String,
         path: std::path::PathBuf,
         #[arg(long)]
         snapshot: Option<String>,
+        /// Stop the machine and take its live branch under an exclusive writer lease.
+        #[arg(long, conflicts_with = "snapshot", requires = "confirm")]
+        write: bool,
+        /// Must be exactly 'take over <machine UUID>'.
+        #[arg(long, requires = "write")]
+        confirm: Option<String>,
     },
     /// Cryptographic destruction of an org's workspace keys.
     Org {
@@ -365,7 +371,31 @@ pub async fn run(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
             machine,
             path,
             snapshot,
+            write,
+            confirm,
         } => {
+            if write {
+                return crate::fs_mount::mount_writable(
+                    session,
+                    &machine,
+                    &path,
+                    confirm.as_deref().expect("clap requires confirmation"),
+                )
+                .await;
+            }
+            let (machine, snapshot) = if machine
+                .parse::<anastro_dwfs_engine::ids::SnapshotId>()
+                .is_ok()
+            {
+                anyhow::ensure!(
+                    snapshot.is_none(),
+                    "a snapshot argument cannot be combined with --snapshot"
+                );
+                let id = machine_of(session, None, &machine).await?;
+                (id.to_string(), Some(machine))
+            } else {
+                (machine, snapshot)
+            };
             let snapshot = match snapshot {
                 Some(s) => s,
                 None => {

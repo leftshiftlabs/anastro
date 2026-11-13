@@ -803,6 +803,17 @@ impl Runner {
         checkpoint: bool,
     ) -> Result<Option<Checkpointed>, RunError> {
         let handed_over = m.handed_over.load(Ordering::SeqCst);
+        // Stop the kernel client before the last seal. A checkpoint before
+        // detach can omit writes accepted while the kernel unmounts.
+        if let Some(a) = m.attached() {
+            tokio::task::spawn_blocking(move || {
+                a.sync()?;
+                a.detach()
+            })
+            .await?
+            .map_err(|e| RunError::internal(format!("unmounting: {e:#}")))?;
+            *m.attached.lock().expect("attached") = None;
+        }
         let out = if checkpoint && !handed_over && !m.fenced.load(Ordering::SeqCst) {
             match self.checkpoint_locked(m, None).await {
                 Ok(c) => Some(c),
@@ -812,16 +823,6 @@ impl Runner {
         } else {
             None
         };
-        let attached = m.attached.lock().expect("attached").take();
-        if let Some(a) = attached {
-            let path = m.path.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(e) = a.detach() {
-                    tracing::warn!(path = %path.display(), error = format!("{e:#}"), "unmounting");
-                }
-            })
-            .await?;
-        }
         let machine = *m.machine.lock().expect("machine");
         self.mounts.lock().expect("mounts").remove(&machine);
         tracing::info!(%machine, branch = %m.spec.branch, "unmounted");
@@ -882,8 +883,31 @@ impl Runner {
                     l.id,
                 )
             };
-            tokio::time::sleep(every).await;
-            match self.cp.renew(id).await {
+            let remaining = || {
+                let expires = m.lease.read().expect("lease").expires_at;
+                let ttl = (expires - time::OffsetDateTime::now_utc())
+                    .try_into()
+                    .unwrap_or(Duration::ZERO);
+                pause_after.saturating_sub(last_ok.elapsed()).min(ttl)
+            };
+            let sleep = if m.paused.load(Ordering::SeqCst) {
+                every
+            } else {
+                every.min(remaining())
+            };
+            tokio::time::sleep(sleep).await;
+            let left = remaining();
+            if left.is_zero() {
+                m.pause(false);
+            }
+            // A stalled authorization/network call must not keep a mount
+            // writable beyond pause_after or the signed lease's expiry.
+            let renewed =
+                tokio::time::timeout(if left.is_zero() { every } else { left }, self.cp.renew(id))
+                    .await;
+            let renewed =
+                renewed.unwrap_or_else(|_| Err(anyhow::anyhow!("lease renewal timed out")));
+            match renewed {
                 Ok(l) => {
                     if let (Some(r), Ok(Some(Access::S3 { credential, .. }))) =
                         (&m.renewed, store::access(&l))
@@ -907,7 +931,12 @@ impl Runner {
                 Err(e)
                     if matches!(
                         status(&e),
-                        Some(StatusCode::CONFLICT | StatusCode::NOT_FOUND)
+                        Some(
+                            StatusCode::CONFLICT
+                                | StatusCode::NOT_FOUND
+                                | StatusCode::FORBIDDEN
+                                | StatusCode::UNAUTHORIZED
+                        )
                     ) =>
                 {
                     tracing::error!(branch = %m.spec.branch, error = format!("{e:#}"), "fenced: the mount is read-only");
@@ -917,7 +946,7 @@ impl Runner {
                 }
                 Err(e) => {
                     tracing::warn!(branch = %m.spec.branch, error = format!("{e:#}"), "renewing the lease");
-                    if last_ok.elapsed() >= pause_after && !m.paused.swap(true, Ordering::SeqCst) {
+                    if remaining().is_zero() && !m.paused.swap(true, Ordering::SeqCst) {
                         tracing::warn!(branch = %m.spec.branch, "no renewal for pause_after: the mount is read-only until one succeeds");
                         m.vol.set_paused(true);
                     }
@@ -956,13 +985,18 @@ impl Runner {
                 && (fenced || m.done_uploading() || since.elapsed() > DRAIN)
             {
                 if !fenced && !m.done_uploading() {
-                    tracing::error!(branch = %m.spec.branch, "releasing the lease with snapshots that never became Portable: a forced move resumes before them");
+                    tracing::error!(branch = %m.spec.branch, "stopping upload retries with incomplete snapshots; leaving the lease to expire for recovery");
                 }
                 if self.claim(&m) {
                     if let Some(renew) = m.tasks.lock().expect("tasks").first() {
                         renew.abort();
                     }
-                    self.release(&m).await;
+                    // Incomplete uploads must look like a lost writer, not
+                    // a graceful release: a different runner must rewind to
+                    // Portable instead of mounting missing ciphertext.
+                    if m.done_uploading() && !fenced {
+                        self.release(&m).await;
+                    }
                     return;
                 }
                 // Mounted again meanwhile.
@@ -996,6 +1030,47 @@ impl Runner {
                     backoff = (backoff * 2).min(Duration::from_secs(60));
                 }
             }
+        }
+    }
+
+    /// Wait for an unmounted branch's final snapshot to become Portable.
+    /// Workstation processes must not exit while they still owe upload duty.
+    pub async fn finish_uploads(&self, branch: Uuid) -> Result<(), RunError> {
+        let m = self
+            .draining
+            .lock()
+            .expect("draining")
+            .get(&branch)
+            .cloned();
+        let Some(m) = m else { return Ok(()) };
+        let deadline = Instant::now() + DRAIN;
+        loop {
+            if m.fenced.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                return Err(RunError::new(
+                    StatusCode::CONFLICT,
+                    "the final snapshot could not become Portable",
+                ));
+            }
+            let portable = match m.head() {
+                Some(head) => self
+                    .cp
+                    .snapshot(&head.to_string())
+                    .await
+                    .map(|s| s.portable)
+                    .unwrap_or(false),
+                None => false,
+            };
+            if m.done_uploading() && portable {
+                self.cp
+                    .release(lease_id(&m.lease))
+                    .await
+                    .map_err(|e| RunError::upstream("ReleaseLease", e))?;
+                self.claim(&m);
+                m.stop_tasks();
+                return Ok(());
+            }
+            m.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 

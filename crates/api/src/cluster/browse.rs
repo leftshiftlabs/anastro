@@ -37,6 +37,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(machine_files))
         .routes(routes!(machine_grep))
         .routes(routes!(mount_snapshot))
+        .routes(routes!(takeover_mount, release_workstation_mount))
         .routes(routes!(pin_snapshot, unpin_snapshot))
         .routes(routes!(list_snapshot_pins))
 }
@@ -444,5 +445,104 @@ async fn mount_snapshot(
         OffsetDateTime::now_utc() + time::Duration::minutes(2),
     )
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Reserve the live branch for this device and gracefully stop its machine.
+/// Poll this operation until ready. It also renews the reservation while mounted.
+#[utoipa::path(put, path = "/v1/machines/{id}/mount/writable", tag = "fs", operation_id = "takeover_mount",
+    extensions(("x-roles" = json!(["project:editor"])), ("x-resource" = json!({"kind":"machine", "path":"id"}))),
+    params(("id" = Uuid, Path)), request_body = anastro_api_types::dwfs::TakeoverMount,
+    responses((status = 200, body = anastro_api_types::dwfs::WorkstationMount), (status = 409, body = Problem)))]
+async fn takeover_mount(
+    State(state): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Extension(anastro_iroh_transport::Peer(peer)): Extension<anastro_iroh_transport::Peer>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<anastro_api_types::dwfs::TakeoverMount>,
+) -> Result<Json<anastro_api_types::dwfs::WorkstationMount>, ApiError> {
+    let user = p
+        .user()
+        .filter(|_| p.api_token().is_none())
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "takeover requires a user device"))?;
+    if req.confirmation != format!("take over {id}") {
+        return Err(bad("confirmation must be 'take over <machine UUID>'"));
+    }
+    let db = database(&state)?;
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let row: Option<(Option<Uuid>, Option<Uuid>, Uuid, String, String)> = sqlx::query_as(
+        "select m.workspace_id,m.branch_id,p.org_id,m.state,m.desired_state from machines.machines m join auth.projects p on p.id=m.project_id where m.id=$1 for update of m"
+    ).bind(id).fetch_optional(&mut *tx).await?;
+    let (workspace, branch, org, _, desired) =
+        row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such machine"))?;
+    if desired == "destroyed" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the machine is destroyed",
+        ));
+    }
+    let (workspace, branch) = workspace
+        .zip(branch)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "machine has no workspace"))?;
+    // AcquireLease holds this same lock. The reservation and graceful stop are atomic.
+    sqlx::query("select id from dwfs.branches where id=$1 for update")
+        .bind(branch)
+        .execute(&mut *tx)
+        .await?;
+    let existing: Option<(Uuid, String, Uuid, bool)> = sqlx::query_as("select id,runner,user_id,(expires_at>now() or (branch_id=$2 and closed_at is null and exists(select from dwfs.leases where workstation_mount_id=dwfs.workstation_mounts.id))) from dwfs.workstation_mounts where machine_id=$1")
+        .bind(id).bind(branch).fetch_optional(&mut *tx).await?;
+    if existing.as_ref().is_some_and(|(_, runner, owner, live)| {
+        *live && (runner != &peer.to_string() || *owner != user)
+    }) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "another device reserved this workspace or must recover its interrupted writer",
+        ));
+    }
+    let reservation = existing
+        .filter(|(_, runner, owner, _)| runner == &peer.to_string() && *owner == user)
+        .map(|r| r.0)
+        .unwrap_or_else(Uuid::new_v4);
+    // The first request asks the host to stop. Refreshes leave its state alone.
+    if desired != "stopped" {
+        match db::request_in(&mut tx, id, db::Request::SpinDown, &p.subject()).await? {
+            db::Transition::Conflict(why) => return Err(ApiError::new(StatusCode::CONFLICT, why)),
+            _ => {}
+        }
+    }
+    sqlx::query("insert into dwfs.workstation_mounts(machine_id,id,branch_id,user_id,runner,expires_at) values($1,$2,$3,$4,$5,now()+interval '90 seconds') on conflict(machine_id) do update set id=excluded.id,branch_id=excluded.branch_id,user_id=excluded.user_id,runner=excluded.runner,expires_at=excluded.expires_at,closed_at=null")
+        .bind(id).bind(reservation).bind(branch).bind(user).bind(peer.to_string()).execute(&mut *tx).await?;
+    let ready: bool = sqlx::query_scalar("select m.state='stopped' and not exists(select from dwfs.leases where branch_id=$2 and mode='rw' and released_at is null and expires_at>now() and runner<>$3) and (b.head is null or s.portable_at is not null or coalesce((select runner from dwfs.leases where branch_id=$2 and mode='rw' order by epoch desc limit 1)=$3,false)) from machines.machines m join dwfs.branches b on b.id=m.branch_id left join dwfs.snapshots s on s.id=b.head where m.id=$1")
+        .bind(id).bind(branch).bind(peer.to_string()).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(anastro_api_types::dwfs::WorkstationMount {
+        org,
+        workspace,
+        branch,
+        ready,
+    }))
+}
+
+/// Remove this device's reservation after its writer has checkpointed and released.
+#[utoipa::path(delete, path = "/v1/machines/{id}/mount/writable", tag = "fs", operation_id = "release_workstation_mount",
+    extensions(("x-roles" = json!(["project:editor"])), ("x-resource" = json!({"kind":"machine", "path":"id"}))),
+    params(("id" = Uuid, Path)), responses((status = 204), (status = 409, body = Problem)))]
+async fn release_workstation_mount(
+    State(state): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Extension(anastro_iroh_transport::Peer(peer)): Extension<anastro_iroh_transport::Peer>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let db = database(&state)?;
+    let mut conn = db.write().await?;
+    let done = sqlx::query("update dwfs.workstation_mounts r set expires_at=now(),closed_at=now() where machine_id=$1 and user_id=$2 and runner=$3 and not exists(select from dwfs.leases l where l.workstation_mount_id=r.id and l.released_at is null and l.expires_at>now()) and exists(select from dwfs.branches b left join dwfs.snapshots s on s.id=b.head where b.id=r.branch_id and (b.head is null or s.portable_at is not null))")
+        .bind(id).bind(p.user()).bind(peer.to_string()).execute(&mut *conn).await?.rows_affected();
+    if done == 0 {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "reservation belongs to another device or still holds a writer lease",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }

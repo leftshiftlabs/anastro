@@ -220,11 +220,11 @@ impl Session {
                         .await
                         .map_err(|e| enrollment_hint(e, &node.name, self.as_operator))?;
                     if !resp.status().is_success() {
-                        bail!(
-                            "{}: {}",
-                            node.name,
-                            problem(resp.status().as_u16(), resp.body())
-                        );
+                        return Err(anyhow::Error::new(anastro_dwfsd::control::Status {
+                            code: resp.status(),
+                            detail: problem(resp.status().as_u16(), resp.body()),
+                        })
+                        .context(node.name));
                     }
                     let bytes: &[u8] = if resp.body().is_empty() {
                         b"null"

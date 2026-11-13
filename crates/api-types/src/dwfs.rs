@@ -472,3 +472,19 @@ pub struct PeerRoute {
     pub ticket: String,
     pub lan: bool,
 }
+
+/// Taking the live branch stops its machine until the workstation unmounts.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TakeoverMount {
+    /// Must be exactly `take over <machine UUID>`.
+    pub confirmation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkstationMount {
+    pub org: Uuid,
+    pub workspace: Uuid,
+    pub branch: Uuid,
+    /// The machine has stopped and its previous writer has released the lease.
+    pub ready: bool,
+}

@@ -806,6 +806,10 @@ permit (principal, action == Action::"register_mcp_client", resource);
 @id("rekey_cluster_secrets:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"rekey_cluster_secrets", resource);
 
+@id("release_workstation_mount:project:editor")
+permit (principal, action == Action::"release_workstation_mount", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("remove_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"remove_cluster_secret", resource);
 
@@ -1066,6 +1070,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("take_over_thread:project:editor")
 permit (principal, action == Action::"take_over_thread", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("takeover_mount:project:editor")
+permit (principal, action == Action::"takeover_mount", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("test_inference_account:authenticated")
