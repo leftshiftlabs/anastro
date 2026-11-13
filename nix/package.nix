@@ -41,6 +41,11 @@ let
     doCheck = false;
   };
 
+  # The crates Cargo.lock pins, vendored from the real sources: from the
+  # stubbed ones (cargoArtifacts' dummySrc), crane would have to build those
+  # while evaluating, on a builder of the target's system.
+  cargoVendorDir = craneLib.vendorCargoDeps { inherit (common) src; };
+
   # The third-party crates alone, built from Cargo.lock with the workspace's
   # own sources stubbed out: a derivation of their own, so an edit to the
   # workspace rebuilds only its crates, and a change to the web UI none.
@@ -49,6 +54,7 @@ let
   cargoArtifacts = craneLib.buildDepsOnly (
     common
     // {
+      inherit cargoVendorDir;
       # Only what the build reuses: no `cargo check` pass of its own.
       cargoCheckCommand = "true";
       dummySrc = craneLib.mkDummySrc {
@@ -69,7 +75,7 @@ in
 craneLib.buildPackage (
   common
   // {
-    inherit cargoArtifacts;
+    inherit cargoArtifacts cargoVendorDir;
 
     outputs = [
       "out"
