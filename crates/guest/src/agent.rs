@@ -292,15 +292,15 @@ fn base_env() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         (
             "PATH",
-            "/Users/anastro/.anastro/bin:/Users/anastro/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "/var/lib/anastro-guest/bin:/Users/anastro/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         ),
         ("HOME", "/Users/anastro"),
         ("USER", "anastro"),
         ("LOGNAME", "anastro"),
         ("SHELL", "/bin/bash"),
         ("LANG", "en_US.UTF-8"),
-        ("ANASTRO_HOST_SOCKET", "/Users/anastro/.anastro/host.sock"),
-        ("GIT_CONFIG_SYSTEM", "/Users/anastro/.anastro/gitconfig"),
+        ("ANASTRO_HOST_SOCKET", "/var/lib/anastro-guest/host.sock"),
+        ("GIT_CONFIG_SYSTEM", "/var/lib/anastro-guest/gitconfig"),
     ])
 }
 

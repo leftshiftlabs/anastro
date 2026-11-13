@@ -164,7 +164,7 @@ pub async fn run() {
         match TcpListener::bind(anastro_agent_proto::secrets::GATEWAY_LISTEN).await {
             Ok(listener) => {
                 relay(listener, || {
-                    tokio::net::UnixStream::connect("/Users/anastro/.anastro/gateway.sock")
+                    tokio::net::UnixStream::connect("/var/lib/anastro-guest/gateway.sock")
                 })
                 .await;
                 return;

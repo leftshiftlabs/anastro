@@ -58,16 +58,20 @@ pkgs.writeShellScriptBin "anastro-provision-tart-guest" ''
   /usr/bin/grep -qxF ${pkgs.lib.escapeShellArg authorizedKey} /var/root/.ssh/authorized_keys || \
     echo ${pkgs.lib.escapeShellArg authorizedKey} >> /var/root/.ssh/authorized_keys
   /bin/chmod 600 /var/root/.ssh/authorized_keys
-  /usr/bin/install -d -m 711 /Users/anastro/.anastro
-  /usr/sbin/chown root:wheel /Users/anastro/.anastro
-  /bin/ln -sfn ${runtime}/bin /Users/anastro/.anastro/bin
-  /bin/ln -sfn ${gitConfig} /Users/anastro/.anastro/gitconfig
+  # Root-owned sockets and the sandbox profile need a root-owned parent
+  # chain too. A directory under anastro's home could be renamed by its user.
+  /usr/bin/install -d -m 755 /var/lib
+  /usr/sbin/chown root:wheel /var/lib
+  /usr/bin/install -d -m 711 /var/lib/anastro-guest
+  /usr/sbin/chown root:wheel /var/lib/anastro-guest
+  /bin/ln -sfn ${runtime}/bin /var/lib/anastro-guest/bin
+  /bin/ln -sfn ${gitConfig} /var/lib/anastro-guest/gitconfig
   /usr/bin/install -d /nix/var/nix/gcroots
   /bin/ln -sfn ${runtime} /nix/var/nix/gcroots/anastro-tart-runtime
   /bin/ln -sfn ${gitConfig} /nix/var/nix/gcroots/anastro-tart-gitconfig
   /usr/bin/install -d -m 700 /Users/anastro/workspace /Users/anastro/Library/Logs/anastro
   /usr/sbin/chown anastro:staff /Users/anastro/workspace /Users/anastro/Library/Logs/anastro
-  /bin/cat > /Users/anastro/.anastro/guest.sb <<'PROFILE'
+  /bin/cat > /var/lib/anastro-guest/guest.sb <<'PROFILE'
   (version 1)
   (allow default)
   (deny file-read* file-write* (subpath "/var/root"))
@@ -75,8 +79,8 @@ pkgs.writeShellScriptBin "anastro-provision-tart-guest" ''
   PROFILE
   # The agent creates its own socket in a private subdirectory. SSH root
   # connects to it, while all machine commands run as the non-admin user.
-  /usr/bin/install -d -m 700 /Users/anastro/.anastro/agent
-  /usr/sbin/chown anastro:staff /Users/anastro/.anastro/agent
+  /usr/bin/install -d -m 700 /var/lib/anastro-guest/agent
+  /usr/sbin/chown anastro:staff /var/lib/anastro-guest/agent
   /bin/cat > /Library/LaunchDaemons/dev.anastro.guest.plist <<'PLIST'
   <?xml version="1.0" encoding="UTF-8"?>
   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -84,8 +88,8 @@ pkgs.writeShellScriptBin "anastro-provision-tart-guest" ''
     <key>Label</key><string>dev.anastro.guest</string>
     <key>UserName</key><string>anastro</string>
     <key>ProgramArguments</key><array>
-      <string>/usr/bin/sandbox-exec</string><string>-f</string><string>/Users/anastro/.anastro/guest.sb</string>
-      <string>${guestAgent}/bin/anastro-guest</string><string>--listen</string><string>/Users/anastro/.anastro/agent/guest.sock</string>
+      <string>/usr/bin/sandbox-exec</string><string>-f</string><string>/var/lib/anastro-guest/guest.sb</string>
+      <string>${guestAgent}/bin/anastro-guest</string><string>--listen</string><string>/var/lib/anastro-guest/agent/guest.sock</string>
     </array>
     <key>KeepAlive</key><true/><key>RunAtLoad</key><true/>
     <key>StandardErrorPath</key><string>/Users/anastro/Library/Logs/anastro/guest.log</string>
@@ -98,8 +102,8 @@ pkgs.writeShellScriptBin "anastro-provision-tart-guest" ''
     <key>Label</key><string>dev.anastro.dwfsd</string>
     <key>ProgramArguments</key><array>
       <string>${package}/bin/anastrod</string><string>dwfsd</string>
-      <string>--socket</string><string>/Users/anastro/.anastro/dwfsd.sock</string>
-      <string>--upstream</string><string>/Users/anastro/.anastro/upstream.sock</string>
+      <string>--socket</string><string>/var/lib/anastro-guest/dwfsd.sock</string>
+      <string>--upstream</string><string>/var/lib/anastro-guest/upstream.sock</string>
       <string>--state-dir</string><string>/var/lib/anastro/dwfs</string>
       <string>--uid</string><string>$user_uid</string><string>--gid</string><string>$user_gid</string>
     </array>

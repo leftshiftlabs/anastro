@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
-pub const GUEST_DIR: &str = "/Users/anastro/.anastro";
+pub const GUEST_DIR: &str = "/var/lib/anastro-guest";
 pub const WORKSPACE: &str = "/Users/anastro/workspace";
 
 #[derive(Debug, Clone)]
