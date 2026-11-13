@@ -208,6 +208,87 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_error check("name: [\n"), "is not valid YAML"
   end
 
+  def test_discovers_dot_prefixed_workflow_names
+    errors = check_tree do |root|
+      write_yaml(root, ".github/workflows/safe.yml", base_workflow)
+      write_yaml(root, ".github/workflows/.evil.yml", <<~YAML)
+        name: hidden
+        on: pull_request_target
+        permissions: { contents: write }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@v4
+      YAML
+    end
+
+    assert_error errors, ".github/workflows/.evil.yml uses pull_request_target"
+    assert_error errors, ".github/workflows/.evil.yml:3 top-level permissions must contain only contents: read"
+    assert_error errors, ".github/workflows/.evil.yml:8 action reference must be a full commit SHA"
+  end
+
+  def test_discovers_visible_yaml_and_yaml_in_hidden_directories
+    errors = check_tree do |root|
+      write_yaml(root, ".github/workflows/safe.yml", base_workflow)
+      write_yaml(root, ".github/config.yml", "uses: actions/visible@v1\n")
+      write_yaml(root, ".github/.hidden/config.yaml", "uses: actions/hidden@v2\n")
+      write_yaml(root, ".github/.hidden/.nested/config.yml", "run: curl https://example.invalid/tool\n")
+    end
+
+    assert_error errors, ".github/config.yml:1 action reference must be a full commit SHA"
+    assert_error errors, ".github/.hidden/config.yaml:1 action reference must be a full commit SHA"
+    assert_error errors, ".github/.hidden/.nested/config.yml:1 downloads a script or binary"
+  end
+
+  def test_only_direct_children_of_workflows_are_workflow_files
+    errors = check_tree do |root|
+      write_yaml(root, ".github/workflows/.hidden/nested.yaml", "uses: actions/checkout@v4\n")
+    end
+
+    assert_error errors, ".github/workflows/.hidden/nested.yaml:1 action reference must be a full commit SHA"
+    assert_error errors, ".github/workflows contains no workflow files"
+    refute errors.any? { |error| error.include?("nested.yaml must declare top-level permissions") }
+  end
+
+  def test_rejects_symlinked_yaml_files_without_parsing_them
+    errors = check_tree do |root|
+      write_yaml(root, ".github/workflows/safe.yml", base_workflow)
+      write_yaml(root, "outside.yaml", "uses: actions/checkout@v4\n")
+      File.symlink(File.join(root, "outside.yaml"), File.join(root, ".github", "linked.yaml"))
+    end
+
+    assert_error errors, ".github/linked.yaml is a symlink; symlinks under .github are not allowed"
+    refute errors.any? { |error| error.include?("linked.yaml:1 action reference") }
+  end
+
+  def test_rejects_symlinked_directories_without_traversing_them
+    errors = check_tree do |root|
+      write_yaml(root, ".github/workflows/safe.yml", base_workflow)
+      write_yaml(root, "outside/hidden.yml", "uses: actions/checkout@v4\n")
+      File.symlink(File.join(root, "outside"), File.join(root, ".github", ".linked"))
+    end
+
+    assert_error errors, ".github/.linked is a symlink; symlinks under .github are not allowed"
+    refute errors.any? { |error| error.include?(".linked/hidden.yml") }
+  end
+
+  def test_reports_no_workflows_when_github_only_contains_other_yaml
+    errors = check_tree do |root|
+      write_yaml(root, ".github/config.yaml", "dependabot: configured\n")
+    end
+
+    assert_error errors, ".github/workflows contains no workflow files"
+  end
+
+  def test_keeps_yaml_extension_matching_case_sensitive
+    errors = check_tree do |root|
+      write_yaml(root, ".github/workflows/ignored.YML", "uses: actions/checkout@v4\n")
+    end
+
+    assert_equal [".github/workflows contains no workflow files"], errors
+  end
+
   private
 
   def base_workflow(on: "push", permissions: "{ contents: read }")
@@ -220,12 +301,20 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   end
 
   def check(workflow)
+    check_tree { |root| write_yaml(root, ".github/workflows/fixture.yml", workflow) }
+  end
+
+  def check_tree
     Dir.mktmpdir("workflow-security-test") do |root|
-      directory = File.join(root, ".github", "workflows")
-      FileUtils.mkdir_p(directory)
-      File.write(File.join(directory, "fixture.yml"), workflow)
+      yield root
       return WorkflowSecurityChecker.new(root).check
     end
+  end
+
+  def write_yaml(root, relative_path, contents)
+    path = File.join(root, relative_path)
+    FileUtils.mkdir_p(File.dirname(path))
+    File.write(path, contents)
   end
 
   def assert_error(errors, message)

@@ -24,7 +24,7 @@ class WorkflowSecurityChecker
 
   def check
     github = @root.join(".github")
-    files = github.glob("**/*").select { |path| path.file? && YAML_EXTENSIONS.include?(path.extname) }.sort
+    files = discover_yaml_files(github)
     workflows = files.select { |path| path.dirname == github.join("workflows") }
 
     add_error(".github/workflows contains no workflow files") if workflows.empty?
@@ -43,6 +43,37 @@ class WorkflowSecurityChecker
   private
 
   ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
+
+  def discover_yaml_files(github)
+    stat = github.lstat
+    if stat.symlink?
+      add_error(".github is a symlink; symlinked directories are not allowed")
+      return []
+    end
+    return [] unless stat.directory?
+
+    files = []
+    walk_directory(github, files)
+    files.sort
+  rescue Errno::ENOENT
+    []
+  end
+
+  def walk_directory(directory, files)
+    Dir.each_child(directory).sort.each do |name|
+      path = directory.join(name)
+      stat = path.lstat
+
+      if stat.symlink?
+        label = path.relative_path_from(@root)
+        add_error("#{label} is a symlink; symlinks under .github are not allowed")
+      elsif stat.directory?
+        walk_directory(path, files)
+      elsif stat.file? && YAML_EXTENSIONS.include?(path.extname)
+        files << path
+      end
+    end
+  end
 
   def parse(path)
     label = path.relative_path_from(@root).to_s
