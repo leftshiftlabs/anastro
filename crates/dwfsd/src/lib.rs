@@ -181,7 +181,9 @@ mod host {
             r = axum::serve(listener, app) => r.context("serving")?,
             () = shutdown => {}
         }
-        runner.shutdown().await;
+        while !runner.shutdown().await {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
         peer_task.abort();
         Ok(())
     }

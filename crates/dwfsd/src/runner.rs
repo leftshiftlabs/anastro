@@ -1133,8 +1133,10 @@ impl Runner {
 
     /// At shutdown: detach, then seal and commit what each mount has (no guest
     /// flush: the host agent isn't asking). Leases stay: a restarted
-    /// runner takes them up again.
-    pub async fn shutdown(self: &Arc<Self>) {
+    /// runner takes them up again. Return false while a frontend still needs
+    /// this process to serve it; callers must retry before exiting.
+    pub async fn shutdown(self: &Arc<Self>) -> bool {
+        let mut detached = true;
         let mounts: Vec<_> = self
             .mounts
             .lock()
@@ -1147,6 +1149,7 @@ impl Runner {
             let _op = self.lock(machine).await;
             if let Err(e) = self.detach(&m).await {
                 tracing::warn!(%machine, error = %e, "unmounting at shutdown; keeping writer alive for retry");
+                detached = false;
                 continue;
             }
             match tokio::time::timeout(Duration::from_secs(20), self.checkpoint_locked(&m, None))
@@ -1158,6 +1161,7 @@ impl Runner {
             }
             m.stop_tasks();
         }
+        detached
     }
 }
 

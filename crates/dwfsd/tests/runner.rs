@@ -372,9 +372,15 @@ async fn unmount_and_shutdown_preserve_failed_detaches_and_final_writes() {
     let state = dir.path().join("shutdown-writer");
     let runner = Runner::new(fake.clone(), Arc::new(LastWrite), settings(&state));
     runner.mount(id, req(&fake, dir.path())).await.unwrap();
-    runner.shutdown().await;
+    assert!(
+        !runner.shutdown().await,
+        "daemon must not exit while detach fails"
+    );
     write(runner.volume(id).unwrap(), "retry", b"still writable").await;
-    runner.shutdown().await;
+    assert!(
+        runner.shutdown().await,
+        "daemon can exit after detach succeeds"
+    );
     assert!(fake.head().is_some(), "shutdown commits the final seal");
     let recovered = Runner::new(fake.clone(), Arc::new(Direct), settings(&state));
     recovered.mount(id, req(&fake, dir.path())).await.unwrap();
