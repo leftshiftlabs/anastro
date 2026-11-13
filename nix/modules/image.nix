@@ -96,18 +96,21 @@ let
   ];
   # Ask ukify for the unsigned policy digests. The local signer fills their
   # signatures and joins the .pcrsig section before applying the db signature.
-  pcrPolicy = toString (
-    [
-      "--pcr-banks=sha256"
-      "--pcrpkey=${pcrPublicKey}"
-      "--policy-digest"
-      "--json=short"
-    ]
-    ++ lib.concatMap (epoch: [
-      "--pcr-public-key=${pcrPublicKey}"
-      "--policyref=${policyref epoch}"
-    ]) (lib.range 1 cfg.epoch)
-  );
+  # ukify 262 accepts policy references only with private signing keys and
+  # drops them in policy-digest mode. Supply them to systemd-measure instead.
+  offlineMeasure = pkgs.buildPackages.writeShellScriptBin "systemd-measure" ''
+    exec ${pkgs.buildPackages.python3}/bin/python3 ${../pcr-policy-digest.py} \
+      ${pkgs.buildPackages.systemd}/lib/systemd/systemd-measure \
+      ${lib.escapeShellArg (builtins.toJSON (map policyref (lib.range 1 cfg.epoch)))} "$@"
+  '';
+  pcrPolicy = toString ([
+    "--pcr-banks=sha256"
+    "--pcrpkey=${pcrPublicKey}"
+    "--pcr-public-key=${pcrPublicKey}"
+    "--policy-digest"
+    "--json=short"
+    "--tools=${offlineMeasure}/bin"
+  ]);
 
   loaderConf = pkgs.writeText "loader.conf" (
     ''

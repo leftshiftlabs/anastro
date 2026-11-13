@@ -99,10 +99,11 @@ writeShellApplication {
         policies = json.load(f)
     for bank, entries in policies.items():
         for entry in entries:
-            digest = base64.b16decode(entry["pol"].upper())
+            # systemd-measure includes the policy reference in this payload.
+            payload = base64.b16decode(entry["tbs"].upper())
             signature = subprocess.run(
                 ["openssl", "dgst", f"-{bank}", "-sign", private_key],
-                input=digest,
+                input=payload,
                 check=True,
                 capture_output=True,
             ).stdout
@@ -220,7 +221,7 @@ writeShellApplication {
       chmod -R u+w "$output"
       install -m 0644 "$work/${ukiFile}" "$output/${ukiFile}"
       rm -f "$output/SHA256SUMS" "$output/SHA256SUMS.sig"
-      (cd "$output" && sha256sum * >SHA256SUMS)
+      (cd "$output" && sha256sum -- * >SHA256SUMS)
     }
 
     case "$kind" in
