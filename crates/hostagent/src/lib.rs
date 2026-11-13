@@ -493,7 +493,7 @@ mod linux {
 /// `program` as an absolute path, from PATH if it isn't one: the units that
 /// run it don't have this process's PATH.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn executable(program: &str) -> anyhow::Result<String> {
+pub(crate) fn executable(program: &str) -> anyhow::Result<String> {
     if program.contains('/') {
         return Ok(program.to_owned());
     }

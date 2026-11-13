@@ -381,6 +381,13 @@ in
       extraGroups = [ "kvm" ];
     };
     users.groups.anastro-vm = { };
+    # Nix evaluates machine-controlled flakes in a transient, sandboxed unit
+    # as this account. It has no supplementary groups or persistent home.
+    users.users.anastro-nix-eval = {
+      isSystemUser = true;
+      group = "anastro-nix-eval";
+    };
+    users.groups.anastro-nix-eval = { };
 
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0750 anastro anastro -"
