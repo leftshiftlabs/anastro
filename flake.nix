@@ -109,6 +109,8 @@
           secureboot-keys = pkgs.callPackage ./nix/secureboot-keys.nix { };
           # What machines boot (§14.2): kernel, rootfs.img, cmdline.
           guest-base = guest.base;
+          # The desktop app (§15.6); on macOS, `just desktop-bundle`.
+          desktop = pkgs.callPackage ./nix/desktop.nix { };
         };
 
         legacyPackages = {
