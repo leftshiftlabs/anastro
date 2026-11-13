@@ -32,12 +32,12 @@ import type { Traits } from "@/lib/traits";
 
 /** No thread open: T3 Code's NoActiveThreadState. */
 export function Home() {
-  const { projects, oneOffProject } = useCurrent();
+  const { org, projects, oneOffProject } = useCurrent();
   const loaded = useQuery(projectsQuery).isSuccess;
   const welcomed = useSettings((s) => s.welcomed);
   const navigate = useNavigate();
   // The first time, with nothing set up yet, the Welcome page (T3 Code's onboarding).
-  const first = loaded && projects.length === 0 && !oneOffProject && !welcomed;
+  const first = !!org && loaded && projects.length === 0 && !oneOffProject && !welcomed;
   useEffect(() => {
     if (first) void navigate({ to: "/welcome", replace: true });
   }, [first, navigate]);

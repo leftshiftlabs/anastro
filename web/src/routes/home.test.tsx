@@ -1,5 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { useDrafts } from "@/lib/drafts";
 import { activateAccountStorage } from "@/lib/account-storage";
 import { useUi } from "@/lib/store";
@@ -7,6 +7,23 @@ import { choose, fakeApi, problem, renderApp, signedIn, thread } from "@/test/fa
 
 const docs = { id: "p3", org_id: "o1", name: "docs", created_at: "2026-01-01T00:00:00Z" };
 const oneOff = { id: "scratch", org_id: "o1", name: "One-off threads", one_off_for: "u1", created_at: "2026-01-01T00:00:00Z" };
+
+test("a cold launch waits for the organization before deciding there are no projects", async () => {
+  let finish!: () => void;
+  const orgsReady = new Promise<void>((resolve) => { finish = resolve; });
+  fakeApi(signedIn);
+  const fetch = globalThis.fetch;
+  vi.stubGlobal("fetch", async (request: Request) => {
+    if (new URL(request.url).pathname === "/v1/orgs") await orgsReady;
+    return fetch(request);
+  });
+  const { router, queryClient } = renderApp("/");
+  await waitFor(() => expect(queryClient.getQueryState(["projects"])?.status).toBe("success"));
+  expect(router.state.location.pathname).toBe("/");
+  finish();
+  expect(await screen.findByText("Pick a thread to continue")).toBeInTheDocument();
+  expect(router.state.location.pathname).toBe("/");
+});
 
 test("starts a one-off thread with no named projects and keeps its history in the sidebar", async () => {
   let resolved = false;

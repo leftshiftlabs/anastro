@@ -47,7 +47,8 @@ final class MobileAudit: XCTestCase {
             let threadLink = app.links.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
             XCTAssertTrue(threadLink.exists)
             threadLink.press(forDuration: 0.7)
-            XCTAssertTrue(app.staticTexts["Rename thread"].firstMatch.waitForExistence(timeout: 5), "A long press should open thread actions")
+            let rename = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Rename thread")).firstMatch
+            XCTAssertTrue(rename.waitForExistence(timeout: 5), "A long press should open thread actions. \(app.debugDescription)")
             XCTAssertEqual(app.state, .runningForeground)
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.95)).tap()
             threadLink.tap()

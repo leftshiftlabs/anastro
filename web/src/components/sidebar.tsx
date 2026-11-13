@@ -874,7 +874,13 @@ function ThreadRow(p: RowProps) {
                   const touch = e.touches[0];
                   if (press.current && (!touch || Math.hypot(touch.clientX - press.current.x, touch.clientY - press.current.y) > 10)) cancelPress();
                 }}
-                onTouchEnd={cancelPress}
+                onTouchEnd={(e) => {
+                  cancelPress();
+                  // The menu can cover the original finger position by the
+                  // time it lifts. Suppress WebKit's compatibility click at
+                  // the touch source, before it can dismiss the new menu.
+                  if (held.current) e.preventDefault();
+                }}
                 onTouchCancel={() => {
                   cancelPress();
                   held.current = false;
