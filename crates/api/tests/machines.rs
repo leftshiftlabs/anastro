@@ -4324,6 +4324,45 @@ async fn workstation_takeover_fences_hosts_and_revoked_users(pool: PgPool) {
             .fetch_one(&mut *conn)
             .await
             .unwrap();
+    // Expiry of the former writer does not make its sealed head safe to mount.
+    // Match host removal's Portable guard, including the direct lease endpoint.
+    let sealed = "71".repeat(32);
+    sqlx::query("insert into dwfs.snapshots(id,org_id,lineage_id,workspace_id,branch_id,epoch,state,format_version,manifest_key) select $2,w.org_id,w.lineage_id,w.id,b.id,b.epoch,'sealed','1','unuploaded' from dwfs.branches b join dwfs.workspaces w on w.id=b.workspace_id where b.id=$1")
+        .bind(branch).bind(&sealed).execute(&mut *conn).await.unwrap();
+    sqlx::query("update dwfs.branches set head=$2 where id=$1")
+        .bind(branch)
+        .bind(&sealed)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("update dwfs.leases set expires_at=now()-interval '1 second',released_at=null where branch_id=$1 and mode='rw'")
+        .bind(branch).execute(&mut *conn).await.unwrap();
+    let (status, waiting) = c
+        .call(Method::PUT, &path, Some(c.alice), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{waiting}");
+    assert_eq!(waiting["ready"], false);
+    assert!(
+        catalog::acquire_lease(
+            &mut conn,
+            &c.alice.to_string(),
+            &Target::Branch(branch),
+            LeaseMode::Rw,
+            LeaseTiming::default()
+        )
+        .await
+        .is_err()
+    );
+    sqlx::query("update dwfs.snapshots set portable_at=now(),state='portable' where id=$1")
+        .bind(&sealed)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let (status, ready) = c
+        .call(Method::PUT, &path, Some(c.alice), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["ready"], true);
     assert!(
         catalog::acquire_lease(
             &mut conn,
