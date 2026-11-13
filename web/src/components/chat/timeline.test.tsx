@@ -339,31 +339,98 @@ test("work rows open from the keyboard, and their own buttons keep their keys", 
 });
 
 test("read back, it offers to scroll to the end; the composer pages it", () => {
-  const handle = createRef<TimelineHandle>();
-  const { container } = renderTimeline([{ kind: "user", id: "u", entry: 1, text: "hi", images: [], files: [] }], { handle });
+  vi.useFakeTimers();
+  try {
+    const handle = createRef<TimelineHandle>();
+    const { container } = renderTimeline([{ kind: "user", id: "u", entry: 1, text: "hi", images: [], files: [] }], { handle });
+    const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;
+    Object.defineProperties(scroller, {
+      scrollHeight: { value: 2000, configurable: true },
+      clientHeight: { value: 500, configurable: true },
+    });
+    expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
+
+    scroller.scrollTop = 200;
+    fireEvent.scroll(scroller);
+    act(() => vi.advanceTimersByTime(20));
+    fireEvent.click(screen.getByRole("button", { name: "Scroll to end" }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(scroller.scrollTop).toBe(1500);
+
+    act(() => handle.current!.page("PageUp"));
+    act(() => vi.advanceTimersByTime(300));
+    expect(scroller.scrollTop).toBe(1036);
+    act(() => handle.current!.page("PageDown"));
+    act(() => vi.advanceTimersByTime(300));
+    expect(scroller.scrollTop).toBe(1500);
+
+    scroller.scrollTop = 1500;
+    fireEvent.scroll(scroller);
+    act(() => vi.advanceTimersByTime(20));
+    expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the minimap leaves the bottom before jumping, and new output keeps the selected turn in view", () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  const rows: Row[] = [
+    { kind: "user", id: "u1", entry: 1, text: "first", images: [], files: [] },
+    { kind: "text", id: "a1", entry: 2, text: "answer", streaming: false },
+    { kind: "user", id: "u2", entry: 3, text: "last", images: [], files: [] },
+  ];
+  const { container, rerender } = renderTimeline(rows);
   const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;
-  Object.defineProperties(scroller, {
-    scrollHeight: { value: 2000, configurable: true },
-    clientHeight: { value: 500, configurable: true },
-  });
-  const scrollTo = vi.fn();
-  const scrollBy = vi.fn();
-  Object.assign(scroller, { scrollTo, scrollBy });
-  expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
-
-  scroller.scrollTop = 200;
-  fireEvent.scroll(scroller);
-  fireEvent.click(screen.getByRole("button", { name: "Scroll to end" }));
-  expect(scrollTo).toHaveBeenCalledWith({ top: 2000, behavior: "smooth" });
-
-  act(() => handle.current!.page("PageUp"));
-  expect(scrollBy).toHaveBeenLastCalledWith({ top: -464, behavior: "smooth" });
-  act(() => handle.current!.page("PageDown"));
-  expect(scrollBy).toHaveBeenLastCalledWith({ top: 464, behavior: "smooth" });
-
+  Object.defineProperties(scroller, { scrollHeight: { value: 2000, configurable: true }, clientHeight: { value: 500, configurable: true } });
+  const rect = (top: number) => ({ top, bottom: top + 100, left: 0, right: 0, width: 0, height: 100, x: 0, y: top, toJSON: () => ({}) });
+  vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(rect(0));
+  vi.spyOn(container.querySelector('[data-row-id="u1"]')!, "getBoundingClientRect").mockImplementation(() => rect(100 - scroller.scrollTop));
   scroller.scrollTop = 1500;
   fireEvent.scroll(scroller);
-  expect(screen.queryByRole("button", { name: "Scroll to end" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Next turn" })).toBeDisabled();
+  expect(screen.getByTestId("timeline-minimap").querySelectorAll("[data-in-view=true]")).toHaveLength(1);
+
+  fireEvent.click(screen.getByRole("button", { name: /Jump to message/ }), { clientY: 0 });
+  expect(scroller.scrollTop).toBe(76);
+  // A new render can arrive before the browser emits the first smooth-scroll event.
+  rerender(<TooltipProvider><Timeline rows={[...rows, { kind: "text", id: "a2", entry: 4, text: "new output", streaming: true }]} pending={[]} /></TooltipProvider>);
+  expect(scroller.scrollTop).toBe(76);
+});
+
+test("reading upward near the bottom stays put when output arrives during a smooth jump", () => {
+  const rows: Row[] = [{ kind: "user", id: "u", entry: 1, text: "first", images: [], files: [] }];
+  const { container, rerender } = renderTimeline(rows);
+  const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;
+  Object.defineProperties(scroller, { scrollHeight: { value: 2000, configurable: true }, clientHeight: { value: 500, configurable: true } });
+  scroller.scrollTop = 1500;
+  fireEvent.scroll(scroller);
+  scroller.scrollTop = 1492;
+  fireEvent.scroll(scroller);
+  rerender(<TooltipProvider><Timeline rows={[...rows, { kind: "text", id: "a", entry: 2, text: "new output", streaming: true }]} pending={[]} /></TooltipProvider>);
+  expect(scroller.scrollTop).toBe(1492);
+});
+
+test("wheel scrolling over the minimap reaches the chat in pixels, lines and pages, and preserves pinch zoom", () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  const { container } = renderTimeline([
+    { kind: "user", id: "u1", entry: 1, text: "first", images: [], files: [] },
+    { kind: "user", id: "u2", entry: 2, text: "last", images: [], files: [] },
+  ]);
+  const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;
+  Object.defineProperty(scroller, "clientHeight", { value: 500, configurable: true });
+  const scrollBy = vi.fn();
+  scroller.scrollBy = scrollBy;
+  const marker = screen.getByRole("button", { name: /Jump to message/ });
+  expect(fireEvent.wheel(marker, { deltaY: -120 })).toBe(false);
+  expect(scrollBy).toHaveBeenLastCalledWith({ top: -120, behavior: "instant" });
+  fireEvent.wheel(marker, { deltaY: 3, deltaMode: 1 });
+  expect(scrollBy).toHaveBeenLastCalledWith({ top: 48, behavior: "instant" });
+  fireEvent.wheel(marker, { deltaY: 1, deltaMode: 2 });
+  expect(scrollBy).toHaveBeenLastCalledWith({ top: 500, behavior: "instant" });
+  expect(fireEvent.wheel(marker, { deltaY: 120, ctrlKey: true })).toBe(true);
+  expect(fireEvent.wheel(marker, { deltaX: 120, deltaY: 0 })).toBe(true);
+  expect(scrollBy).toHaveBeenCalledTimes(3);
 });
 
 test("an answer refused for a usage limit is a warning saying when to retry, not a failure", () => {
@@ -410,13 +477,13 @@ test("a thread you read back in opens where you left it; one left at its end ope
   back.unmount();
 });
 
-test("the scroll-to-end pill says what waits at the end", () => {
+test("the scroll-to-end pill says what waits at the end", async () => {
   const { container } = renderTimeline([{ kind: "user", id: "u", entry: 1, text: "hi", images: [], files: [] }], { endSummary: "2 queued" });
   const scroller = container.querySelector(".overflow-y-auto") as HTMLDivElement;
   Object.defineProperties(scroller, { scrollHeight: { value: 2000, configurable: true }, clientHeight: { value: 500, configurable: true } });
   scroller.scrollTop = 200;
   fireEvent.scroll(scroller);
-  expect(screen.getByRole("button", { name: "Scroll to end, 2 queued" })).toHaveTextContent("Scroll to end· 2 queued");
+  expect(await screen.findByRole("button", { name: "Scroll to end, 2 queued" })).toHaveTextContent("Scroll to end· 2 queued");
 });
 
 function FindIn({ rows, query, index = 0 }: { rows: Row[]; query: string; index?: number }) {

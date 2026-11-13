@@ -269,6 +269,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
           );
     // It shows at once, a steer waiting to be read, until the log has it (T3 Code's optimistic messages).
     if (m.mode !== "queue") {
+      if (m.mode === "send") timeline.current?.sent();
       const after = (entries.data?.entries ?? []).reduce((max, e) => Math.max(max, entryId(e)), 0);
       setSending((s) => [...s, sent(request_id, after, { text: m.text, attachments: m.attachments, steer: m.mode !== "send" })]);
     }

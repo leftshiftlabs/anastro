@@ -65,6 +65,7 @@ import { Markdown } from "./markdown";
 import { ToolDetails } from "./tool-details";
 import { FileCard, FilePreview, FileRow, MediaBlock } from "./user-media";
 import { Minimap, type MinimapItem } from "./minimap";
+import { useTimelineScroll } from "./timeline-scroll";
 import { ProposedPlanCard, TodoList } from "./plan";
 import { AssistantSelectionToolbar, QUOTABLE } from "./selection-toolbar";
 import { SubagentRows } from "./subagents";
@@ -117,17 +118,7 @@ type Props = EntryActions & {
   positionKey?: string;
 };
 
-/** Where you left a timeline: at its end, or reading back, at a row and how far into it. */
-type Position = { atEnd: boolean; row?: string; within: number };
-
-/** Each timeline's position, by its key, for this session. */
-const positions = new Map<string, Position>();
-
-export type TimelineHandle = { page(key: PageKey): void };
-
-const AT_BOTTOM_PX = 48;
-/** What a page keeps of the one before, as T3 Code's page scroll. */
-const PAGE_OVERLAP_PX = 36;
+export type TimelineHandle = { page(key: PageKey): void; sent(): void };
 
 /** The thread's log as T3 Code draws a chat (§15.2), following the newest while you're at the bottom. */
 export function Timeline({
@@ -151,11 +142,9 @@ export function Timeline({
   const visibility = finding && toolCalls === "zen" ? "hideAll" : toolCalls;
   const rows = useMemo(() => visibleRows(all, visibility, active), [all, visibility, active]);
   const scroller = useRef<HTMLDivElement>(null);
-  const [left] = useState(() => (positionKey ? positions.get(positionKey) : undefined));
-  const atBottom = useRef(!left || left.atEnd);
-  const [showJump, setShowJump] = useState(false);
-  const userRows = useRef(new Map<string, HTMLElement>());
-  const [current, setCurrent] = useState<number | null>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const spacer = useRef<HTMLDivElement>(null);
+  const scroll = useTimelineScroll(scroller, content, spacer, rows, positionKey);
   const folds = useMemo(() => turnFolds(rows, active), [rows, active]);
   const answers = useMemo(() => turnAnswers(rows, active), [rows, active]);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
@@ -165,7 +154,7 @@ export function Timeline({
   const query = find?.query.trim() ?? "";
   const toggleFold = (turn: string) => {
     // Opening a fold at the bottom shouldn't scroll it away.
-    atBottom.current = false;
+    scroll.controller.current?.release();
     setUnfolded((s) => {
       const next = new Set(s);
       if (!next.delete(turn)) next.add(turn);
@@ -173,24 +162,6 @@ export function Timeline({
     });
   };
 
-  // Follow new output while you're at the bottom; leave the page where it is while you read back.
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (el && atBottom.current) el.scrollTop = el.scrollHeight;
-  });
-  // Start at the bottom, or back at the row you were reading, as far into it; again once images have their size.
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (!el) return;
-    const restore = () => {
-      const row = left?.row ? el.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(left.row)}"]`) : null;
-      if (!left || left.atEnd || !row) el.scrollTop = el.scrollHeight;
-      else el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top + left.within;
-    };
-    restore();
-    const frame = requestAnimationFrame(() => !atBottom.current && left && !left.atEnd && restore());
-    return () => cancelAnimationFrame(frame);
-  }, [left]);
   // While you find, folded rows are on the page but hidden, so their text counts; the match shown opens its fold.
   const shownMatch = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -217,17 +188,13 @@ export function Timeline({
       return;
     }
     shownMatch.current = key;
-    atBottom.current = false;
+    scroll.controller.current?.release();
     scrollToRange(match, el);
   });
   useEffect(() => clearFind, []);
   useImperativeHandle(handle, () => ({
-    page: (key) => {
-      const el = scroller.current;
-      if (!el) return;
-      if (key === "PageUp") atBottom.current = false;
-      el.scrollBy({ top: (key === "PageUp" ? -1 : 1) * Math.max(0, el.clientHeight - PAGE_OVERLAP_PX), behavior: "smooth" });
-    },
+    page: (key) => scroll.controller.current?.page(key),
+    sent: () => scroll.controller.current?.sent(),
   }));
 
   const minimap: MinimapItem[] = [];
@@ -237,32 +204,11 @@ export function Timeline({
     minimap.push({ id: r.id, userText: r.text, assistantText: answer?.kind === "text" ? answer.text : undefined });
   });
 
-  const onScroll = () => {
-    const el = scroller.current;
-    if (!el) return;
-    atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= AT_BOTTOM_PX;
-    setShowJump(!atBottom.current);
-    if (positionKey) {
-      // The first row still in view, and how far its top is above the view's.
-      const top = el.getBoundingClientRect().top;
-      const row = [...el.querySelectorAll<HTMLElement>("[data-row-id]")].find((r) => r.getBoundingClientRect().bottom > top);
-      positions.set(positionKey, { atEnd: atBottom.current, row: row?.dataset.rowId, within: row ? top - row.getBoundingClientRect().top : 0 });
-    }
-    // The turn being read: the last of your messages above the middle of the view.
-    const middle = el.getBoundingClientRect().top + el.clientHeight / 3;
-    let at: number | null = null;
-    minimap.forEach((m, i) => {
-      const node = userRows.current.get(m.id);
-      if (node && node.getBoundingClientRect().top <= middle) at = i;
-    });
-    setCurrent(at ?? (minimap.length ? 0 : null));
-  };
-
   const open = new Set([...pending.map((a) => a.id), ...asking.map((q) => q.id)]);
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto overscroll-y-contain [scrollbar-gutter:stable]">
-        <div className="mx-auto w-full max-w-(--chat-content-max-width) px-5 pt-6 pb-8">
+      <div ref={scroller} className="h-full overflow-y-auto overscroll-y-contain [overflow-anchor:none] [scrollbar-gutter:stable]">
+        <div ref={content} className="mx-auto w-full max-w-(--chat-content-max-width) px-5 pt-6 pb-8">
           {before}
           <ol className="flex flex-col gap-4">
             {rows.map((row) => {
@@ -282,14 +228,6 @@ export function Timeline({
                       hidden={foldedIn !== undefined}
                       data-fold-turn={foldedIn}
                       data-row-id={foldedIn === undefined ? row.id : undefined}
-                      ref={
-                        row.kind === "user"
-                          ? (node) => {
-                              if (node) userRows.current.set(row.id, node);
-                              else userRows.current.delete(row.id);
-                            }
-                          : undefined
-                      }
                     >
                       <RowView
                         row={row}
@@ -306,25 +244,23 @@ export function Timeline({
           {workingSince !== undefined && <Working since={workingSince} />}
           {after}
         </div>
+        <div ref={spacer} aria-hidden />
       </div>
       <AssistantSelectionToolbar viewport={scroller} />
       <Minimap
         items={minimap}
-        current={current}
-        onSelect={(item) => {
-          const node = userRows.current.get(item.id);
-          node?.scrollIntoView({ block: "start", behavior: "smooth" });
-        }}
+        current={scroll.current}
+        atEnd={scroll.atEnd}
+        visible={scroll.visible}
+        onSelect={(item) => scroll.controller.current?.select(item.id)}
+        onWheel={(event) => scroll.controller.current?.wheel(event)}
       />
-      {showJump && (
+      {!scroll.following && (
         <div className="pointer-events-none absolute inset-x-0 bottom-1 z-30 flex justify-center py-1.5">
           <Button
             aria-label={endSummary ? `Scroll to end, ${endSummary}` : "Scroll to end"}
             onPointerDown={(e) => e.preventDefault()}
-            onClick={() => {
-              const el = scroller.current;
-              el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-            }}
+            onClick={() => scroll.controller.current?.followEnd()}
             className="pointer-events-auto"
             size="xs"
             variant="glass"

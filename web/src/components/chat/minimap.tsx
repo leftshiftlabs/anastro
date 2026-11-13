@@ -1,5 +1,5 @@
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
-import { type MouseEvent, useState } from "react";
+import { type MouseEvent, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -17,14 +17,33 @@ const top = (index: number, count: number) => (count <= 1 ? 0 : (Math.max(0, Mat
 export function Minimap({
   items,
   current,
+  atEnd,
+  visible: inView,
   onSelect,
+  onWheel,
 }: {
   items: MinimapItem[];
   current: number | null;
+  atEnd: boolean;
+  visible: string[];
   onSelect(item: MinimapItem): void;
+  onWheel(event: WheelEvent): void;
 }) {
   const [active, setActive] = useState<number | null>(null);
-  if (items.length < 2) return null;
+  const strip = useRef<HTMLDivElement>(null);
+  const visible = items.length >= 2;
+  useEffect(() => {
+    const el = strip.current;
+    if (!el) return;
+    const wheel = (event: WheelEvent) => {
+      if (event.ctrlKey || !event.deltaY) return;
+      onWheel(event);
+    };
+    // React's wheel listeners are passive, so cancel native scrolling here.
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, [onWheel, visible]);
+  if (!visible) return null;
   const activeItem = active !== null ? items[active] : undefined;
   const fromPointer = (e: MouseEvent<HTMLElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -32,12 +51,12 @@ export function Minimap({
     return Math.round(ratio * (items.length - 1));
   };
   const previous = current !== null ? items[current - 1] : undefined;
-  const next = current !== null ? items[current + 1] : undefined;
+  const next = current !== null && !atEnd ? items[current + 1] : undefined;
   return (
-    <div className="pointer-events-none absolute inset-y-0 left-0 z-40 w-18" data-testid="timeline-minimap">
+    <div ref={strip} className="pointer-events-none absolute inset-y-0 left-0 z-40 w-18" data-testid="timeline-minimap">
       <div
         className="pointer-events-auto absolute top-1/2 left-3 w-10 -translate-y-1/2"
-        style={{ height: `min(${(items.length - 1) * SPACING}px, calc(100vh - 18rem))` }}
+        style={{ height: `min(${(items.length - 1) * SPACING}px, max(8px, calc(100% - 4rem)))` }}
       >
         <Nav direction="previous" disabled={!previous} onClick={() => previous && onSelect(previous)} />
         <button
@@ -53,6 +72,9 @@ export function Minimap({
               e.preventDefault();
               const d = e.key === "ArrowDown" ? 1 : -1;
               setActive((a) => Math.max(0, Math.min(items.length - 1, (a ?? 0) + d)));
+            } else if (e.key === "Home" || e.key === "End") {
+              e.preventDefault();
+              setActive(e.key === "Home" ? 0 : items.length - 1);
             } else if ((e.key === "Enter" || e.key === " ") && activeItem) {
               e.preventDefault();
               onSelect(activeItem);
@@ -70,7 +92,8 @@ export function Minimap({
               <span
                 key={item.id}
                 aria-hidden
-                data-in-view={i === current}
+                data-in-view={inView.includes(item.id)}
+                data-current={i === current}
                 style={{ top: `${top(i, items.length)}%` }}
                 className={cn(
                   "pointer-events-none absolute left-0 h-0.5 w-6 origin-left -translate-y-1/2 rounded-full transition-transform duration-150",

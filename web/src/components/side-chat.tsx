@@ -5,7 +5,7 @@
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ExternalLinkIcon, MessagesSquareIcon, Trash2Icon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { entriesQuery, sideChatsQuery, threadQuery } from "@/api/queries";
 import { entryId, useThreadEvents } from "@/api/threads";
@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils";
 import { ApprovalPanel } from "./chat/approval-panel";
 import { Composer, type Message } from "./chat/composer";
 import { QuestionPanel } from "./chat/question-panel";
-import { Timeline } from "./chat/timeline";
+import { Timeline, type TimelineHandle } from "./chat/timeline";
 import { DeleteThreadDialog } from "./delete-thread";
 import { notify } from "./notices";
 import { Button } from "./ui/button";
@@ -116,6 +116,7 @@ export function closeSideChat(qc: QueryClient, thread: string) {
 
 /** A side chat in the right panel (T3 Code's SideChatPane): its title and actions over its own compact chat. */
 export function SideChatPane({ thread }: { thread: string }) {
+  const timeline = useRef<TimelineHandle>(null);
   const qc = useQueryClient();
   const navigate = useNavigate();
   const detail = useQuery(threadQuery(thread));
@@ -182,6 +183,7 @@ export function SideChatPane({ thread }: { thread: string }) {
   const pendingApprovals = d.pending_approvals.filter((a) => a.status === "pending");
   const pendingQuestions = d.pending_questions.filter((q) => q.status === "pending");
   const send = (m: Message) => {
+    if (m.mode === "send") timeline.current?.sent();
     const path = { id: thread };
     const extra = m.attachments.length ? { attachments: m.attachments.map(({ name, media_type, data }) => ({ name, media_type, data })) } : {};
     const request_id = crypto.randomUUID();
@@ -225,6 +227,8 @@ export function SideChatPane({ thread }: { thread: string }) {
         ) : (
           <Timeline
             rows={rows}
+            handle={timeline}
+            positionKey={`side:${thread}`}
             pending={pendingApprovals}
             asking={pendingQuestions}
             active={busy(t.status) || t.status === "failed"}
@@ -239,6 +243,7 @@ export function SideChatPane({ thread }: { thread: string }) {
           approving={pendingApprovals.length > 0}
           placeholder="Ask a side question"
           onSend={send}
+          onPageScroll={(key) => timeline.current?.page(key)}
           onStop={() => abort.mutate()}
           banners={
             <>
