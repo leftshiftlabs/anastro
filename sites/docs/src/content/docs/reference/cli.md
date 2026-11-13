@@ -2079,7 +2079,7 @@ anastroctl inference usage [OPTIONS]
 
 Serve the gateway on 127.0.0.1, forwarding over iroh as this device.
 
-Point Pi's OpenAI provider at http://&lt;listen&gt;/v1/inference (Anthropic: http://&lt;listen&gt;/v1/inference/anthropic), with any API key.
+Point Pi's OpenAI provider at http://&lt;listen&gt;/v1/inference (Anthropic: http://&lt;listen&gt;/v1/inference/anthropic), using the generated credential.
 
 ```sh
 anastroctl inference proxy [OPTIONS]
@@ -2088,6 +2088,7 @@ anastroctl inference proxy [OPTIONS]
 | Option | Description |
 | --- | --- |
 | `--listen <LISTEN>` | Default: `127.0.0.1:4141`. |
+| `--credential-file <CREDENTIAL_FILE>` | Write the one-run API credential here (default: a private temporary file). |
 
 ## anastroctl github
 

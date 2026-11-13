@@ -968,9 +968,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             result.map(|()| ExitCode::SUCCESS)
         }
         Cmd::Inference {
-            cmd: inference::Cmd::Proxy { listen, org },
+            cmd:
+                inference::Cmd::Proxy {
+                    listen,
+                    org,
+                    credential_file,
+                },
         } => {
-            inference::proxy(&ctx.client_file, ctx.context(), listen, org).await?;
+            inference::proxy(
+                &ctx.client_file,
+                ctx.context(),
+                listen,
+                org,
+                credential_file,
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Inference { cmd } => {

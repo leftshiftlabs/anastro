@@ -100,7 +100,10 @@ anastroctl inference usage --all       # everyone's in the org (owners and admin
 ## Use the gateway from your own tools
 
 To point an agent on your own computer (Pi, an OpenAI or Anthropic SDK) at your org's accounts, run
-the local proxy. It forwards to the gateway as your signed-in device, so there's no token to keep:
+the local proxy. It forwards to the gateway as your signed-in device. Each run creates a fresh API
+credential in a private temporary file and prints that file's path. Read the file into the SDK's API
+key setting; the proxy removes it when it stops. `--credential-file <new-path>` gives automation a
+predictable handoff path without putting the credential in a URL or command line.
 
 ```sh
 anastroctl inference proxy             # listens on 127.0.0.1:4141
@@ -108,8 +111,8 @@ anastroctl inference proxy             # listens on 127.0.0.1:4141
 
 | Provider | Base URL | API key |
 |---|---|---|
-| OpenAI-compatible | `http://127.0.0.1:4141/v1/inference` | anything |
-| Anthropic | `http://127.0.0.1:4141/v1/inference/anthropic` | anything |
+| OpenAI-compatible | `http://127.0.0.1:4141/v1/inference` | contents of the credential file |
+| Anthropic | `http://127.0.0.1:4141/v1/inference/anthropic` | contents of the credential file |
 
 Where the proxy won't do, make a personal gateway token and use it as the API key against the
 cluster's HTTPS address (`https://<cluster>/v1/inference`):
