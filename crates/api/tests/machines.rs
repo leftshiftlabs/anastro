@@ -962,6 +962,260 @@ async fn the_browser_is_its_devtools_socket_through_the_host(pool: PgPool) {
     );
 }
 
+async fn open_browser_socket(
+    c: &Cluster,
+    machine: &str,
+    peer: EndpointId,
+    authorization: Option<&str>,
+) -> tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let (client, server) = tokio::io::duplex(64 << 10);
+    tokio::spawn(anastro_iroh_transport::serve_http(
+        server,
+        Peer(peer),
+        c.api.clone(),
+    ));
+    let mut req = format!("ws://anastro/v1/machines/{machine}/browser")
+        .into_client_request()
+        .unwrap();
+    if let Some(authorization) = authorization {
+        req.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            authorization.parse().unwrap(),
+        );
+    }
+    tokio_tungstenite::client_async(req, client)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn browser_command_works(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    id: u64,
+) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    ws.send(Message::text(format!(
+        r#"{{"id":{id},"method":"Target.getTargets"}}"#
+    )))
+    .await
+    .unwrap();
+    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+        panic!("the authorized browser command got no response")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(text.as_str()).unwrap(),
+        json!({ "id": id, "result": { "method": "Target.getTargets" } })
+    );
+}
+
+async fn browser_command_is_revoked(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    if ws
+        .send(Message::text(r#"{"id":999,"method":"Target.getTargets"}"#))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(frame))) => return frame,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Text(text))) => {
+                    panic!("a revoked browser command reached Chromium: {text}")
+                }
+                Some(Ok(other)) => panic!("unexpected browser message after revocation: {other:?}"),
+                Some(Err(_)) | None => return None,
+            }
+        }
+    })
+    .await
+    .expect("the stale browser socket should close");
+    if let Some(frame) = closed {
+        assert_eq!(u16::from(frame.code), 1008);
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn browser_sockets_follow_thread_attachment_and_reassignment(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let first = c.thread().await;
+    let second = c.thread().await;
+    let m = c
+        .create(json!({ "name": "thread-browser", "thread": first }))
+        .await;
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    let machine = m["id"].as_str().unwrap();
+
+    let (token, _) = anastro_db::threads::mint_token(&c.db, first)
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = format!("Bearer {token}");
+    let mut stale = open_browser_socket(&c, machine, c.alice, Some(&auth)).await;
+    browser_command_works(&mut stale, 1).await;
+
+    anastro_db::machines::detach(&c.db, machine.parse().unwrap(), "test")
+        .await
+        .unwrap();
+    browser_command_is_revoked(&mut stale).await;
+
+    anastro_db::machines::attach(&c.db, machine.parse().unwrap(), second, false, "test")
+        .await
+        .unwrap();
+    let (token, _) = anastro_db::threads::mint_token(&c.db, second)
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = format!("Bearer {token}");
+    let mut reassigned = open_browser_socket(&c, machine, c.alice, Some(&auth)).await;
+    browser_command_works(&mut reassigned, 2).await;
+
+    let (bob, _bob_key) = user(&pool, "bob").await;
+    sqlx::query(
+        "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'editor')",
+    )
+    .bind(c.project)
+    .bind(bob)
+    .execute(&pool)
+    .await
+    .unwrap();
+    anastro_db::threads::take_over(&c.db, second, bob)
+        .await
+        .unwrap();
+    browser_command_is_revoked(&mut reassigned).await;
+
+    let (token, _) = anastro_db::threads::mint_token(&c.db, second)
+        .await
+        .unwrap()
+        .unwrap();
+    let auth = format!("Bearer {token}");
+    let mut current = open_browser_socket(&c, machine, c.alice, Some(&auth)).await;
+    browser_command_works(&mut current, 3).await;
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn browser_sockets_follow_project_role_generation_and_deletion(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let m = c.create(json!({ "name": "bound-browser" })).await;
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    let machine = m["id"].as_str().unwrap();
+
+    let mut stale = open_browser_socket(&c, machine, c.alice, None).await;
+    browser_command_works(&mut stale, 1).await;
+    sqlx::query(
+        "update auth.project_members set role = 'viewer' where project_id = $1 and user_id = $2",
+    )
+    .bind(c.project)
+    .bind(c.alice_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    browser_command_is_revoked(&mut stale).await;
+
+    let (bob, bob_key) = user(&pool, "bob").await;
+    sqlx::query(
+        "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'editor')",
+    )
+    .bind(c.project)
+    .bind(bob)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut current = open_browser_socket(&c, machine, bob_key, None).await;
+    browser_command_works(&mut current, 2).await;
+
+    sqlx::query("update machines.machines set generation = generation + 1 where id = $1")
+        .bind(machine.parse::<Uuid>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    browser_command_is_revoked(&mut current).await;
+    let mut current = open_browser_socket(&c, machine, bob_key, None).await;
+    browser_command_works(&mut current, 3).await;
+
+    let other_project = project(&pool, "bob", "editor").await;
+    sqlx::query("update machines.machines set project_id = $2 where id = $1")
+        .bind(machine.parse::<Uuid>().unwrap())
+        .bind(other_project)
+        .execute(&pool)
+        .await
+        .unwrap();
+    browser_command_is_revoked(&mut current).await;
+    let mut moved = open_browser_socket(&c, machine, bob_key, None).await;
+    browser_command_works(&mut moved, 4).await;
+
+    sqlx::query("update machines.machines set owner_id = $2 where id = $1")
+        .bind(machine.parse::<Uuid>().unwrap())
+        .bind(bob)
+        .execute(&pool)
+        .await
+        .unwrap();
+    browser_command_is_revoked(&mut moved).await;
+    let mut reassigned = open_browser_socket(&c, machine, bob_key, None).await;
+    browser_command_works(&mut reassigned, 5).await;
+
+    anastro_db::machines::request(
+        &c.db,
+        machine.parse().unwrap(),
+        anastro_db::machines::Request::Destroy,
+        "test",
+    )
+    .await
+    .unwrap();
+    browser_command_is_revoked(&mut reassigned).await;
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn browser_sockets_follow_device_enrollment(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let m = c.create(json!({ "name": "enrolled-browser" })).await;
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    let machine = m["id"].as_str().unwrap();
+
+    let mut enrolled = open_browser_socket(&c, machine, c.alice, None).await;
+    browser_command_works(&mut enrolled, 1).await;
+    sqlx::query("update auth.devices set revoked_at = now() where endpoint_id = $1")
+        .bind(c.alice.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    browser_command_is_revoked(&mut enrolled).await;
+
+    let (bob, bob_key) = user(&pool, "bob").await;
+    sqlx::query(
+        "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'editor')",
+    )
+    .bind(c.project)
+    .bind(bob)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut replacement = open_browser_socket(&c, machine, bob_key, None).await;
+    browser_command_works(&mut replacement, 2).await;
+}
+
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn terminals_reach_the_machine_through_its_host(pool: PgPool) {
     use futures::{SinkExt, StreamExt};

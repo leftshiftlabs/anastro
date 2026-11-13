@@ -206,6 +206,7 @@ pub(super) async fn caller(
         id,
         project,
         acting_as,
+        ..
     } = principal
     {
         let token = presented(headers).unwrap_or_default();

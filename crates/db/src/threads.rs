@@ -466,6 +466,8 @@ pub struct ThreadIdentity {
     pub thread: Uuid,
     pub project: Uuid,
     pub acting_as: Uuid,
+    /// The stored digest of the exact token used for this request.
+    pub token_hash: Vec<u8>,
 }
 
 pub async fn identify_token(db: &Db, token: &str) -> Result<Option<ThreadIdentity>, sqlx::Error> {
@@ -473,15 +475,15 @@ pub async fn identify_token(db: &Db, token: &str) -> Result<Option<ThreadIdentit
         return Ok(None);
     }
     let mut conn = db.read().await?;
-    let row: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
-        "select t.id, t.project_id, t.acting_as from threads.tokens k \
+    let row: Option<(Uuid, Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
+        "select t.id, t.project_id, t.acting_as, k.hash from threads.tokens k \
          join threads.threads t on t.id = k.thread_id \
          where k.hash = $1 and k.expires_at > now() and t.archived_at is null",
     )
     .bind(hash(token))
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((thread, project, acting_as)) = row else {
+    let Some((thread, project, acting_as, token_hash)) = row else {
         return Ok(None);
     };
     // Losing access to the project stops the thread's tokens at once.
@@ -495,7 +497,22 @@ pub async fn identify_token(db: &Db, token: &str) -> Result<Option<ThreadIdentit
         thread,
         project,
         acting_as,
+        token_hash,
     }))
+}
+
+/// Whether the exact thread token that opened an established connection is
+/// still live. Revocation deletes its row, and expiry fails the time check.
+pub async fn token_is_live(db: &Db, thread: Uuid, token_hash: &[u8]) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select exists (select from threads.tokens \
+         where thread_id = $1 and hash = $2 and expires_at > now())",
+    )
+    .bind(thread)
+    .bind(token_hash)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 /// When a thread token was issued, and the org of its thread's project: what

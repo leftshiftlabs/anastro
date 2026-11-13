@@ -293,6 +293,32 @@ pub async fn identify(db: &Db, token: &str) -> Result<Option<Identified>, sqlx::
     }))
 }
 
+/// Whether an established connection's API token is still live and still
+/// belongs to `owner`. The token secret was checked when the connection
+/// opened; its row can be followed by ID after that.
+pub async fn is_live(db: &Db, id: Uuid, owner: Owner) -> Result<bool, sqlx::Error> {
+    let (user, service_account) = match owner {
+        Owner::User(id) => (Some(id), None),
+        Owner::ServiceAccount(id) => (None, Some(id)),
+    };
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select exists (select from auth.api_tokens t \
+         left join auth.users u on u.id = t.user_id \
+         left join auth.service_accounts s on s.id = t.service_account_id \
+         where t.id = $1 and t.user_id is not distinct from $2 \
+           and t.service_account_id is not distinct from $3 and t.expires_at > now() \
+           and (t.user_id is null or (u.id is not null and u.disabled_at is null)) \
+           and (t.service_account_id is null or (s.id is not null and s.disabled_at is null \
+             and (s.revoked_before is null or s.revoked_before < t.created_at))))",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(service_account)
+    .fetch_one(&mut *conn)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

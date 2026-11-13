@@ -83,6 +83,7 @@ pub(crate) async fn api_token(
             project: sa.project_id,
             role: sa.role,
             token: grant,
+            service_token: None,
         },
     };
     Ok(Some((principal, Some(("api_token", t.created_at)))))

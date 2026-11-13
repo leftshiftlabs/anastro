@@ -6,6 +6,8 @@
 //! of the operation's project roles (as their acting-as user, §18.6);
 //! without one, any thread.
 
+use std::sync::Arc;
+
 use anastro_api::auth::policy::{
     AUTHENTICATED, CLUSTER_RULES, Operation, PUBLIC, Policies, ROLES, Scope, THREAD, operations,
 };
@@ -32,6 +34,7 @@ fn service_account() -> Principal {
         project: None,
         role: "member".into(),
         token: None,
+        service_token: None,
     }
 }
 
@@ -57,6 +60,7 @@ fn thread() -> Principal {
         id: Uuid::now_v7(),
         project: Uuid::now_v7(),
         acting_as: Uuid::now_v7(),
+        token_hash: Arc::new(Vec::new()),
     }
 }
 

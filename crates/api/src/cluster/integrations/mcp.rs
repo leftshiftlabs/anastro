@@ -1248,6 +1248,7 @@ fn own_thread(principal: &Principal, id: Uuid) -> Result<(Uuid, Uuid), ApiError>
             id: t,
             project,
             acting_as,
+            ..
         } if *t == id => Ok((*project, *acting_as)),
         _ => Err(ApiError::new(
             StatusCode::FORBIDDEN,

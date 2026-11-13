@@ -85,6 +85,9 @@ pub enum Principal {
         project: Option<Uuid>,
         role: String,
         token: Option<Arc<TokenGrant>>,
+        /// Digest of the short-lived service-account token, when it was the
+        /// credential. API tokens use `token` instead.
+        service_token: Option<String>,
     },
     Node {
         name: String,
@@ -106,6 +109,8 @@ pub enum Principal {
         id: Uuid,
         project: Uuid,
         acting_as: Uuid,
+        /// Digest of the exact short-lived token used for this request.
+        token_hash: Arc<Vec<u8>>,
     },
     /// The agents sidecar on this node, over the socket only it can reach (§14.9).
     Agents,
@@ -144,6 +149,7 @@ impl From<anastro_db::orgs::ServiceAccount> for Principal {
             project: sa.project_id,
             role: sa.role,
             token: None,
+            service_token: None,
         }
     }
 }
@@ -483,6 +489,7 @@ async fn identify(
                     id: t.thread,
                     project: t.project,
                     acting_as: t.acting_as,
+                    token_hash: Arc::new(t.token_hash),
                 },
                 None,
             )),
@@ -525,7 +532,14 @@ async fn identify(
             ));
         };
         return match token::service_account(db, &bearer).await? {
-            Some(sa) => Ok((sa.into(), None)),
+            Some(sa) => {
+                let mut principal: Principal = sa.into();
+                let Principal::ServiceAccount { service_token, .. } = &mut principal else {
+                    unreachable!()
+                };
+                *service_token = Some(token::hash(&bearer));
+                Ok((principal, None))
+            }
             None => Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "invalid or expired token",

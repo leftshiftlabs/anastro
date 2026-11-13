@@ -69,6 +69,7 @@ async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
             id,
             project,
             acting_as,
+            ..
         } => WhoAmI::Thread {
             id,
             project,

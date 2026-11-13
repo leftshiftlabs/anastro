@@ -430,6 +430,43 @@ pub async fn identify(
     }))
 }
 
+/// Whether an established connection's session is still live for `user`.
+/// Unlike [`identify`], this does not need the cookie secret again: the
+/// connection already proved it during its handshake.
+pub async fn is_live(
+    db: &Db,
+    session: Uuid,
+    user: Uuid,
+    lifetimes: Lifetimes,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<bool> = {
+        let mut conn = db.read().await?;
+        sqlx::query_scalar(
+            "select s.last_seen_at < now() - make_interval(secs => $4) \
+             from auth.web_sessions s join auth.users u on u.id = s.user_id \
+         where s.id = $1 and s.user_id = $2 and s.revoked_at is null and s.expires_at > now() \
+               and s.last_seen_at > now() - make_interval(secs => $3) and u.disabled_at is null",
+        )
+        .bind(session)
+        .bind(user)
+        .bind(lifetimes.idle.as_seconds_f64())
+        .bind(TOUCH_EVERY.as_seconds_f64())
+        .fetch_optional(&mut *conn)
+        .await?
+    };
+    let Some(stale) = row else {
+        return Ok(false);
+    };
+    if stale {
+        let mut conn = db.write().await?;
+        sqlx::query("update auth.web_sessions set last_seen_at = now() where id = $1")
+            .bind(session)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(true)
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Session {
     pub id: Uuid,
