@@ -5,6 +5,7 @@ import {
   ArchiveX,
   Bell,
   Bot,
+  Building2,
   ChartColumn,
   FileDiff,
   GitBranch,
@@ -94,6 +95,7 @@ const personal: Page[] = [
 ];
 
 const organization: Page[] = [
+  { to: "/settings/org", title: "General", icon: Building2 },
   { to: "/settings/members", title: "Members", icon: Users },
   { to: "/settings/github", title: "GitHub", icon: GitBranch },
   { to: "/settings/inference", title: "Inference", icon: Bot },

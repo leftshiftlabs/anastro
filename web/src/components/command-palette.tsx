@@ -6,6 +6,7 @@ import {
   ArrowDownIcon,
   ArrowLeftIcon,
   ArrowUpIcon,
+  Building2Icon,
   ChartColumnIcon,
   ChevronRightIcon,
   CopyIcon,
@@ -33,6 +34,7 @@ import { matches, shortcutLabel } from "@/lib/keybindings";
 import { updateSettings, useSettings } from "@/lib/settings";
 import { useUi } from "@/lib/store";
 import { openAddProject } from "./add-project";
+import { openNewOrg } from "./new-org";
 import { openFileSearch } from "./file-search";
 import { copyThreadReference } from "./thread-menu";
 import {
@@ -101,7 +103,8 @@ export function CommandPalette() {
 
 function Palette({ initial, close }: { initial?: string; close(): void }) {
   const navigate = useNavigate();
-  const { project, projects } = useCurrent();
+  const { org, orgs, project, projects } = useCurrent();
+  const setOrg = useUi((s) => s.setOrg);
   const { threadId } = useParams({ strict: false }) as { threadId?: string };
   const togglePanel = useUi((s) => s.togglePanel);
   const appearance = useSettings((s) => s.appearance);
@@ -161,6 +164,30 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       ...(projects.length > 1 && { shortcut: shortcutLabel("chat.new") }),
       groups: [{ value: "projects", label: "Projects", items: projectItems }],
     });
+  if (orgs.length > 1)
+    actions.push({
+      kind: "submenu",
+      value: "action:switch-org",
+      title: "Switch org...",
+      searchTerms: ["switch org", "organization", "change org", "team"],
+      icon: <Building2Icon className={ICON} />,
+      groups: [
+        {
+          value: "orgs",
+          label: "Orgs",
+          items: orgs.map((o) => ({
+            kind: "action",
+            value: `org:${o.id}`,
+            title: o.name,
+            searchTerms: [o.name],
+            description: [o.personal ? "Personal" : undefined, o.id === org?.id ? "Current" : undefined].filter(Boolean).join(" · "),
+            icon: <Building2Icon className={ICON} />,
+            // Leave the old org's project first, or the URL would pick its org again.
+            run: () => void navigate({ to: "/" }).then(() => setOrg(o.id)),
+          })),
+        },
+      ],
+    });
   if (threadId)
     actions.push({
       kind: "action",
@@ -208,6 +235,14 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       searchTerms: ["add project", "new project", "create project"],
       icon: <FolderPlusIcon className={ICON} />,
       run: openAddProject,
+    },
+    {
+      kind: "action",
+      value: "action:new-org",
+      title: "New org",
+      searchTerms: ["new org", "create org", "organization", "team"],
+      icon: <Building2Icon className={ICON} />,
+      run: openNewOrg,
     },
     {
       kind: "action",

@@ -16,6 +16,7 @@ export type SettingsPath =
   | "/settings/archived"
   | "/settings/usage"
   | "/settings/about"
+  | "/settings/org"
   | "/settings/members"
   | "/settings/inference"
   | "/settings/mcp"
@@ -36,6 +37,7 @@ export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings/archived": "Archived threads",
   "/settings/usage": "Usage",
   "/settings/about": "About",
+  "/settings/org": "General",
   "/settings/members": "Members",
   "/settings/inference": "Inference",
   "/settings/mcp": "MCP servers",
@@ -85,6 +87,8 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "app-version", title: "Version", to: "/settings/about", terms: ["about", "build"] },
   { id: "open-source-licenses", title: "Open-source licenses", to: "/settings/about", terms: ["notices", "third party", "legal"] },
   { id: "welcome", title: "Welcome", to: "/settings/about", terms: ["getting started", "onboarding"] },
+  { id: "orgs", title: "Your orgs", to: "/settings/org", terms: ["organization", "new org", "create org", "switch", "team", "workspace"] },
+  { id: "org-name", title: "Org name", to: "/settings/org", terms: ["organization", "rename", "delete org"] },
   { id: "members", title: "Members", to: "/settings/members", terms: ["invite", "roles", "people"] },
   { id: "inference", title: "Inference accounts", to: "/settings/inference", terms: ["openai", "anthropic", "codex", "api key", "models"] },
   { id: "mcp", title: "MCP servers", to: "/settings/mcp", terms: ["tools", "integrations"] },

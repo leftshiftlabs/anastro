@@ -6,6 +6,7 @@ import { api, call, errorMessage } from "@/api/client";
 import { invitesQuery, membersQuery, projectsQuery, whoamiQuery } from "@/api/queries";
 import type { Invite, Org, OrgRole } from "@/api/types";
 import { Confirm } from "@/components/confirm";
+import { openNewOrg } from "@/components/new-org";
 import { Choice, CodeBox, CopyButton } from "@/components/page";
 import { ErrorOrStepUp, inlineStepUp } from "@/components/step-up";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
@@ -78,7 +79,15 @@ function Members({ org }: { org: Org }) {
       icon={<Users className="size-4 text-muted-foreground" />}
       description={
         org.personal
-          ? "Your personal org: only you are in it. Create a shared org to work with others."
+          ? (
+              <>
+                Your personal org: only you are in it.{" "}
+                <button type="button" className="text-foreground underline underline-offset-2" onClick={openNewOrg}>
+                  Create a shared org
+                </button>{" "}
+                to work with others.
+              </>
+            )
           : "Owners and admins manage members, invites and inference accounts; members work in projects; viewers read."
       }
     >

@@ -82,7 +82,20 @@ import { notify } from "./notices";
 import { MachineDot } from "./state";
 import { ThreadMenuItems, useThreadActions } from "./thread-menu";
 import { Button } from "./ui/button";
-import { Menu, MenuItem, MenuItemDetail, MenuPopup, MenuSeparator, MenuTrigger } from "./ui/menu";
+import { openNewOrg } from "./new-org";
+import {
+  Menu,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuItem,
+  MenuItemDetail,
+  MenuPopup,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuRadioItemIndicator,
+  MenuSeparator,
+  MenuTrigger,
+} from "./ui/menu";
 import { Rows } from "./ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { Mark } from "@/components/mark";
@@ -98,10 +111,9 @@ const maxWidth = () => Math.max(MIN_SIDEBAR, window.innerWidth - MIN_MAIN);
 
 /** Projects, threads and machines on the left (§15.2), in T3 Code's sidebar. */
 export function Sidebar({ drawer = false }: { drawer?: boolean }) {
-  const { org, orgs, projects } = useCurrent();
+  const { org, projects } = useCurrent();
   const project = useSidebarProject();
   const navigate = useNavigate();
-  const setOrg = useUi((s) => s.setOrg);
   const width = useUi((s) => s.sidebar.width);
   const setSidebar = useUi((s) => s.setSidebar);
   const [query, setQuery] = useState("");
@@ -131,27 +143,7 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
     >
       <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-3">
         <Mark className="ml-1" />
-        {orgs.length > 1 ? (
-          <select
-            aria-label="Org"
-            value={org?.id ?? ""}
-            onChange={(e) => {
-              // Leave the old org's project first, or the URL would pick its org again.
-              const id = e.target.value;
-              void navigate({ to: "/" }).then(() => setOrg(id));
-            }}
-            className="h-7 min-w-0 flex-1 truncate rounded-(--control-radius) bg-transparent px-1.5 text-sm font-semibold outline-none hover:bg-sidebar-row-hover"
-          >
-            {orgs.map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.name}
-                {o.personal ? " (personal)" : ""}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <span className="min-w-0 flex-1 truncate px-1.5 text-sm font-semibold">{org?.name ?? "Anastro"}</span>
-        )}
+        <OrgMenu />
         <ThemeToggle />
         <Tooltip>
           <TooltipTrigger render={
@@ -1068,6 +1060,61 @@ function Machines({ project }: { project: Project }) {
 }
 
 /** Opens the add-project dialog (T3 Code's add-project command), as the palette and the empty state do. */
+/** The org you're in, the others you can switch to, and a new one (§18.8). */
+function OrgMenu() {
+  const { org, orgs } = useCurrent();
+  const navigate = useNavigate();
+  const setOrg = useUi((s) => s.setOrg);
+  return (
+    <Menu>
+      <MenuTrigger
+        render={
+          <button
+            type="button"
+            aria-label={`Org: ${org?.name ?? "none"}`}
+            className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-(--control-radius) px-1.5 text-start text-sm font-semibold outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
+          />
+        }
+      >
+        <span className="min-w-0 truncate">{org?.name ?? "Anastro"}</span>
+        <ChevronDownIcon className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+      </MenuTrigger>
+      <MenuPopup align="start" className="min-w-56">
+        <MenuGroup>
+          <MenuGroupLabel>Orgs</MenuGroupLabel>
+          <MenuRadioGroup
+            value={org?.id ?? ""}
+            onValueChange={(id: string) => {
+              if (id === org?.id) return;
+              // Leave the old org's project first, or the URL would pick its org again.
+              void navigate({ to: "/" }).then(() => setOrg(id));
+            }}
+          >
+            {orgs.map((o) => (
+              <MenuRadioItem key={o.id} value={o.id}>
+                <span className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate">{o.name}</span>
+                  {o.personal && <span className="text-xs text-muted-foreground">personal</span>}
+                  <MenuRadioItemIndicator />
+                </span>
+              </MenuRadioItem>
+            ))}
+          </MenuRadioGroup>
+        </MenuGroup>
+        <MenuSeparator />
+        <MenuItem onClick={openNewOrg}>
+          <PlusIcon />
+          New org
+        </MenuItem>
+        <MenuItem onClick={() => void navigate({ to: "/settings/org" })}>
+          <SettingsIcon />
+          Org settings
+        </MenuItem>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
 function NewProject() {
   return (
     <Tooltip>

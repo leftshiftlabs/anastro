@@ -21,6 +21,7 @@ import { GithubSettings, type GithubSearch } from "./routes/github";
 import { InferenceSettings } from "./routes/inference";
 import { McpSettings, type McpSearch } from "./routes/mcp";
 import { MemberSettings } from "./routes/members";
+import { OrgSettings } from "./routes/org";
 import {
   AccountSettings,
   ArchivedThreadSettings,
@@ -136,6 +137,7 @@ const settingsPages = [
   createRoute({ getParentRoute: () => settingsRoute, path: "/interface", component: InterfaceSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/threads", component: ThreadSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/archived", component: ArchivedThreadSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/org", component: OrgSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/members", component: MemberSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/inference", component: InferenceSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/appearance", component: AppearanceSettings }),

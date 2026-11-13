@@ -10,7 +10,8 @@ test("switches orgs, and shows the current org's projects", async () => {
   expect(await within(nav).findByRole("link", { name: /api-server/ })).toBeInTheDocument();
   expect(within(nav).queryByRole("link", { name: /ios-app/ })).not.toBeInTheDocument();
 
-  fireEvent.change(within(nav).getByRole("combobox", { name: "Org" }), { target: { value: "o2" } });
+  fireEvent.click(within(nav).getByRole("button", { name: /^Org: / }));
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: /acme/ }));
   expect(await within(nav).findByRole("link", { name: /ios-app/ })).toBeInTheDocument();
   expect(within(nav).queryByRole("link", { name: /api-server/ })).not.toBeInTheDocument();
   expect(router.state.location.pathname).toBe("/");
@@ -20,11 +21,11 @@ test("follows the org of the project you open, and leaves it when you switch", a
   fakeApi(signedIn);
   const { router } = renderApp("/projects/p2");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
-  const org = await within(nav).findByRole("combobox", { name: "Org" });
-  await waitFor(() => expect(org).toHaveValue("o2"));
-  fireEvent.change(org, { target: { value: "o1" } });
+  await within(nav).findByRole("button", { name: "Org: acme" });
+  fireEvent.click(within(nav).getByRole("button", { name: "Org: acme" }));
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: /frank/ }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/"));
-  await waitFor(() => expect(org).toHaveValue("o1"));
+  await within(nav).findByRole("button", { name: /^Org: frank/ });
   expect(await within(nav).findByRole("link", { name: /api-server/ })).toBeInTheDocument();
 });
 
