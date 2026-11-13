@@ -1338,7 +1338,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Machine { .. } | Cmd::Hosts { .. } | Cmd::Bash { .. } | Cmd::Terminal { .. } => {
             let session = open(cli.as_operator).await?;
             let result = match cli.cmd {
-                Cmd::Machine { cmd } => machines::machine(&session, cmd)
+                Cmd::Machine { cmd } => machines::machine(&session, cli.org.as_deref(), cmd)
                     .await
                     .map(|()| ExitCode::SUCCESS),
                 Cmd::Hosts { cmd } => machines::hosts(&session, cmd)
@@ -1358,7 +1358,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Thread { cmd } => {
             let session = open(cli.as_operator).await?;
-            let result = threads::run(&session, cmd).await;
+            let result = threads::run(&session, cli.org.as_deref(), cmd).await;
             session.close().await;
             result
         }

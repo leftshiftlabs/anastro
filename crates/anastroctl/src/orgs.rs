@@ -223,6 +223,19 @@ pub(crate) async fn org(session: &Session, flag: Option<&str>) -> anyhow::Result
     }
 }
 
+/// A project by ID, or by name in the org to act in.
+pub(crate) async fn project_id(
+    session: &Session,
+    org_flag: Option<&str>,
+    project: &str,
+) -> anyhow::Result<uuid::Uuid> {
+    if let Ok(id) = project.parse() {
+        return Ok(id);
+    }
+    let o = org(session, org_flag).await?;
+    Ok(self::project(session, &o, project).await?.id)
+}
+
 pub(crate) async fn project(session: &Session, org: &Org, name: &str) -> anyhow::Result<Project> {
     let projects: Vec<Project> = session
         .call(

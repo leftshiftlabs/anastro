@@ -84,7 +84,7 @@ In the web UI, pick **Nix flake** under **Environment** in **New machine** and e
 From the CLI:
 
 ```sh
-anastroctl machine create --project <project-id> --nix github:acme/envs#python
+anastroctl machine create --project <project> --nix github:acme/envs#python
 ```
 
 The agent's `machine_create` tool takes an environment too, so you can tell it which one to use.

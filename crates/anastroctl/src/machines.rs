@@ -21,9 +21,9 @@ use crate::remote::{self, Session};
 pub enum MachineCmd {
     /// Create a machine in a project; it starts once it's placed on a host.
     Create {
-        /// The project's ID.
+        /// The project, by name (in the current org) or ID.
         #[arg(long)]
-        project: Uuid,
+        project: String,
         /// Boot this Nix flake output (default: the base image).
         #[arg(long)]
         nix: Option<String>,
@@ -52,8 +52,9 @@ pub enum MachineCmd {
     },
     /// Machines in the projects you can see.
     List {
+        /// The project, by name (in the current org) or ID.
         #[arg(long)]
-        project: Option<Uuid>,
+        project: Option<String>,
         /// pending, running, stopped, failed, …
         #[arg(long)]
         state: Option<String>,
@@ -293,7 +294,7 @@ fn print_machine(m: &Machine) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
+pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> anyhow::Result<()> {
     let lifecycle = async |machine: &str, action: &str| -> anyhow::Result<Machine> {
         let id = resolve(session, machine).await?;
         let path = match action {
@@ -321,7 +322,7 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
             from,
         } => {
             let req = CreateMachine {
-                project,
+                project: crate::orgs::project_id(session, org, &project).await?,
                 name,
                 environment: nix.map(|flake| Environment::Nix { flake }),
                 cpus,
@@ -350,6 +351,7 @@ pub async fn machine(session: &Session, cmd: MachineCmd) -> anyhow::Result<()> {
         } => {
             let mut query = Vec::new();
             if let Some(p) = project {
+                let p = crate::orgs::project_id(session, org, &p).await?;
                 query.push(format!("project={p}"));
             }
             if let Some(s) = wanted {

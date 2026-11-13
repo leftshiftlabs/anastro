@@ -43,10 +43,10 @@ In the web UI, open **Machines** and pick **New machine**. You choose the projec
 environment (the base image, or a Nix flake), CPUs, memory, disk, environment variables, a snapshot
 to start from, and optionally a thread to attach it to.
 
-From the CLI, with the project's ID from `anastroctl project list`:
+From the CLI, naming the project (in the current org) or giving its ID:
 
 ```sh
-anastroctl machine create --project <project-id> --name scratch \
+anastroctl machine create --project <project> --name scratch \
   --cpus 2 --memory 4GiB --disk 20GiB --env NODE_ENV=development
 ```
 

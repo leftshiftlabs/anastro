@@ -21,10 +21,10 @@ The composer's footer picks the model (`⌘⇧M`), the effort (`⌘⇧E`) and th
 can attach images and text files by picker, paste or drop: up to 10 per message, images up to 5 MiB,
 text files up to 512 KiB.
 
-From the CLI, with the project's ID from `anastroctl project list`:
+From the CLI, naming the project (in the current org) or giving its ID:
 
 ```sh
-anastroctl thread create --project <project-id> --title "Fix flaky auth test" \
+anastroctl thread create --project <project> --title "Fix flaky auth test" \
   "The auth test fails about one run in ten. Find out why and fix it."
 anastroctl thread show <thread>      # state, machines, tasks, and the log with entry IDs
 anastroctl thread wait <thread>      # until it's idle; fails if the run failed

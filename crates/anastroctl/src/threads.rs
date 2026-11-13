@@ -21,9 +21,9 @@ use crate::remote::Session;
 pub enum ThreadCmd {
     /// Start a thread in a project, on a message if given.
     Create {
-        /// The project's ID.
+        /// The project, by name (in the current org) or ID.
         #[arg(long)]
-        project: Uuid,
+        project: String,
         #[arg(long, default_value = "")]
         title: String,
         /// The model to ask the inference gateway for.
@@ -36,8 +36,9 @@ pub enum ThreadCmd {
     },
     /// A project's threads, newest first.
     List {
+        /// The project, by name (in the current org) or ID.
         #[arg(long)]
-        project: Uuid,
+        project: String,
         #[arg(long)]
         archived: bool,
     },
@@ -376,7 +377,7 @@ async fn detail(session: &Session, thread: Uuid) -> anyhow::Result<ThreadDetail>
         .await
 }
 
-pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> {
+pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow::Result<ExitCode> {
     match cmd {
         ThreadCmd::Create {
             project,
@@ -385,6 +386,7 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
             access,
             message,
         } => {
+            let project = crate::orgs::project_id(session, org, &project).await?;
             let body = json!({
                 "project": project,
                 "title": title,
@@ -401,6 +403,7 @@ pub async fn run(session: &Session, cmd: ThreadCmd) -> anyhow::Result<ExitCode> 
             println!("{} ({})", t.thread.id, status(t.thread.status));
         }
         ThreadCmd::List { project, archived } => {
+            let project = crate::orgs::project_id(session, org, &project).await?;
             let list: Vec<Thread> = session
                 .call(
                     None,
