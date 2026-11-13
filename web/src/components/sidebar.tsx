@@ -42,7 +42,7 @@ import { desktop } from "@/lib/desktop";
 import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { useDrafts } from "@/lib/drafts";
 import { findOccurrences, requestFind } from "@/lib/find";
-import { useNavDrawer } from "@/lib/compact";
+import { useCompact, useNavDrawer } from "@/lib/compact";
 import { useCurrent, useSidebarProject } from "@/lib/org";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { updateSettings } from "@/lib/settings";
@@ -785,6 +785,7 @@ type RowProps = {
 /** A thread's row (T3 Code's SidebarThreadRow, one line): its status or age, and on hover its actions. */
 function ThreadRow(p: RowProps) {
   const t = p.thread;
+  const compact = useCompact();
   const [snoozing, setSnoozing] = useState(false);
   const [over, setOver] = useState(false);
   const press = useRef<{ x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
@@ -836,14 +837,14 @@ function ThreadRow(p: RowProps) {
           />
         </div>
       ) : (
-        <Tooltip disabled={snoozing || !!p.dragging}>
+        <Tooltip disabled={compact || snoozing || !!p.dragging}>
           <TooltipTrigger
             delay={700}
             render={
               <Link
                 to="/projects/$projectId/threads/$threadId"
                 params={{ projectId: t.project, threadId: t.id }}
-                draggable
+                draggable={!compact}
                 // Dragged into a chat, a mention of it (T3 Code's thread drop); among the pins, a new place.
                 onDragStart={(e) => {
                   // Touch holds open actions; native link dragging would interrupt them.
@@ -866,7 +867,6 @@ function ThreadRow(p: RowProps) {
                     x, y,
                     timer: setTimeout(() => {
                       held.current = true;
-                      p.onContextMenu(x, y);
                     }, 500),
                   };
                 }}
@@ -875,11 +875,13 @@ function ThreadRow(p: RowProps) {
                   if (press.current && (!touch || Math.hypot(touch.clientX - press.current.x, touch.clientY - press.current.y) > 10)) cancelPress();
                 }}
                 onTouchEnd={(e) => {
+                  const source = held.current && press.current;
                   cancelPress();
-                  // The menu can cover the original finger position by the
-                  // time it lifts. Suppress WebKit's compatibility click at
-                  // the touch source, before it can dismiss the new menu.
-                  if (held.current) e.preventDefault();
+                  if (!source) return;
+                  e.preventDefault();
+                  // Open after release so the opening gesture cannot also
+                  // dismiss the popup through the drawer's outside handler.
+                  setTimeout(() => p.onContextMenu(source.x, source.y), 0);
                 }}
                 onTouchCancel={() => {
                   cancelPress();
@@ -901,6 +903,10 @@ function ThreadRow(p: RowProps) {
                 onDoubleClick={() => p.onRename(t.title)}
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  if (press.current) {
+                    held.current = true;
+                    return;
+                  }
                   p.onContextMenu(e.clientX, e.clientY);
                 }}
                 aria-current={p.active ? "page" : undefined}

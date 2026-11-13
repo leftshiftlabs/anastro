@@ -21,7 +21,9 @@ test("holding a thread opens its actions and releasing does not navigate", async
     // Small finger movements should still count as a hold.
     fireEvent.touchMove(link, { touches: [{ clientX: 83, clientY: 122 }] });
     act(() => vi.advanceTimersByTime(500));
+    expect(screen.queryByRole("menuitem", { name: /Rename/ })).not.toBeInTheDocument();
     expect(fireEvent.touchEnd(link)).toBe(false);
+    act(() => vi.advanceTimersByTime(0));
     expect(fireEvent.click(link)).toBe(false);
   } finally {
     vi.useRealTimers();

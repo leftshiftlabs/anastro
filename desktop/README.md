@@ -15,6 +15,8 @@ process recovery uses the same path. Concurrent recovery events share one
 reconnect, and a new sign-in challenges any cached credential from the previous
 session. Ordinary window focus changes do not reconnect, so native file pickers
 and camera permission dialogs can return to the page that opened them.
+Foreground recovery retries a dropped connection up to four times while the
+phone's network wakes up, with a fresh session on each attempt.
 
 The device suite checks repeated background returns, a cold launch, thread
 long-press actions and the model chooser. Install the app and enroll the phone

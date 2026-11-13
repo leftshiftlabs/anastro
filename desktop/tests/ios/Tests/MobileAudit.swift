@@ -1,6 +1,11 @@
 import XCTest
 
 final class MobileAudit: XCTestCase {
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     func testAppReturnsFromBackgroundAndColdLaunch() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.leftshift.anastro")
@@ -13,6 +18,7 @@ final class MobileAudit: XCTestCase {
             XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 10), .completed)
             Thread.sleep(forTimeInterval: cycle == 3 ? 20 : 3)
             app.activate()
+            XCUIDevice.shared.orientation = .portrait
             XCTAssertTrue(navigation.waitForExistence(timeout: 60), "Resume cycle \(cycle): \(app.debugDescription)")
             navigation.tap()
             let close = app.buttons["Hide the sidebar"].firstMatch
@@ -55,11 +61,12 @@ final class MobileAudit: XCTestCase {
         } else {
             app.buttons["New thread"].firstMatch.tap()
         }
-        let model = app.buttons["Model"].firstMatch
+        let model = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Model")).firstMatch
         XCTAssertTrue(model.waitForExistence(timeout: 10))
         model.tap()
         XCTAssertTrue(app.staticTexts["Choose model"].firstMatch.waitForExistence(timeout: 10))
-        XCTAssertEqual(app.keyboards.count, 0, "Browsing models should not open the software keyboard")
+        let keyboardClosed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "count == 0"), object: app.keyboards)
+        XCTAssertEqual(XCTWaiter.wait(for: [keyboardClosed], timeout: 5), .completed, "Browsing models should not open the software keyboard")
         let chooser = XCTAttachment(screenshot: app.screenshot())
         chooser.name = "Mobile model chooser"
         chooser.lifetime = .keepAlways

@@ -145,7 +145,7 @@ impl Cluster {
             });
             return;
         }
-        self.clone().connect(app).await;
+        self.clone().connect_with_attempts(app, 4).await;
     }
 
     /// The web UI's origin.
@@ -211,6 +211,10 @@ impl Cluster {
 
     /// Connect to the context in use, then sign the window in.
     pub async fn connect(self: Arc<Self>, app: AppHandle) {
+        self.connect_with_attempts(app, 1).await;
+    }
+
+    async fn connect_with_attempts(self: Arc<Self>, app: AppHandle, attempts: usize) {
         let attempt = {
             let mut inner = self.inner.lock().unwrap();
             inner.attempt += 1;
@@ -222,7 +226,7 @@ impl Cluster {
         crate::show_start_page(&app);
         crate::tray::update(&app);
         let context = self.context();
-        let result = async {
+        let result = retry_connection(attempts, std::time::Duration::from_millis(500), || async {
             let session = Arc::new(
                 Session::open(&self.client_file, context.as_deref(), crate::identity()?).await?,
             );
@@ -236,7 +240,7 @@ impl Cluster {
             }
             let proxy = Arc::new(proxy);
             anyhow::Ok((user, proxy))
-        }
+        })
         .await;
         let link = {
             let mut inner = self.inner.lock().unwrap();
@@ -265,6 +269,33 @@ impl Cluster {
         }
         crate::tray::update(&app);
     }
+}
+
+/// A phone's VPN and QUIC paths can still be waking up on the first request.
+/// Recreate the session after a dropped handshake instead of requiring the
+/// user to leave and reopen the app. Cold launches retain a single attempt.
+async fn retry_connection<T, F, Fut>(
+    attempts: usize,
+    delay: std::time::Duration,
+    mut connect: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    if attempts == 1 {
+        return connect().await;
+    }
+    for attempt in 0..attempts {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), connect())
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out reconnecting to the cluster")));
+        if result.is_ok() || attempt + 1 == attempts {
+            return result;
+        }
+        tokio::time::sleep(delay * (1 << attempt)).await;
+    }
+    unreachable!("a connection needs at least one attempt")
 }
 
 async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
@@ -321,6 +352,38 @@ async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn wakeup_retries_a_dropped_connection_and_stops_after_success() {
+        let mut calls = 0;
+        let result = retry_connection(4, std::time::Duration::from_millis(1), || {
+            calls += 1;
+            let call = calls;
+            async move {
+                if call < 3 {
+                    anyhow::bail!("connection closed before message completed")
+                }
+                Ok("signed in")
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, "signed in");
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_cluster_exhausts_the_bounded_wakeup_retries() {
+        let mut calls = 0;
+        let result: anyhow::Result<()> =
+            retry_connection(4, std::time::Duration::from_millis(1), || {
+                calls += 1;
+                async { anyhow::bail!("unreachable") }
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 4);
+    }
 
     #[test]
     fn bundled_ui_leaves_api_and_authentication_to_the_proxy() {
