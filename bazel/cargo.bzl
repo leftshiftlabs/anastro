@@ -101,6 +101,9 @@ def cargo_package(
     macros = all_crate_deps(proc_macro = True)
     dev_deps = crate["dev_deps"] + all_crate_deps(normal_dev = True)
     dev_macros = all_crate_deps(proc_macro_dev = True)
+    # Tests and examples see dev-dependencies too. Preserve Cargo's names
+    # when a dev-dependency renames another version of a normal dependency.
+    test_aliases = aliases(normal = True, normal_dev = True, proc_macro = True, proc_macro_dev = True)
     lib = crate["lib"]
     lib_deps = [":" + lib] if lib else []
 
@@ -121,6 +124,7 @@ def cargo_package(
     def test_kwargs(name, integration = False):
         return dict(
             common,
+            aliases = test_aliases,
             compile_data = srcs + src_data + (bin_labels if integration else []),
             data = own_files + test_data + (bin_labels if integration else []),
             env = test_env,
@@ -177,7 +181,7 @@ def cargo_package(
             crate_root = root,
             proc_macro_deps = macros + dev_macros,
             deps = lib_deps + normal_deps + dev_deps,
-            **common
+            **(common | {"aliases": test_aliases})
         )
 
     test_srcs = native.glob(["tests/**/*.rs"], allow_empty = True)
