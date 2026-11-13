@@ -142,7 +142,13 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
       {...workspaceArea("sidebar", 0)}
     >
       <div className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 px-3">
-        <Mark className="ml-1" />
+        <Link
+          to="/"
+          aria-label="Home"
+          className="ml-1 flex h-7 shrink-0 items-center rounded-(--control-radius) outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring max-md:h-11"
+        >
+          <Mark />
+        </Link>
         <OrgMenu />
         <ThemeToggle />
         <Tooltip>
