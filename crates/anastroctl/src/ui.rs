@@ -55,25 +55,21 @@ pub async fn ui(
     dev_url: Option<&str>,
 ) -> anyhow::Result<()> {
     let dev = dev_url.map(dev::Server::new).transpose()?;
-    // Asked for an address, that one; otherwise the usual port or the next free one.
-    let (listen, fixed) = match listen {
-        Some(l) => (l, true),
-        None => (SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)), false),
-    };
+    let listen = listen.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)));
     if !listen.ip().is_loopback() {
         bail!("the UI listens on loopback only");
+    }
+    if listen.port() != 0 {
+        bail!("a fixed UI port is unsafe; use port 0 to create a fresh browser origin");
     }
     let session = Arc::new(Session::open(client_file, context, As::Device).await?);
     let connect = connector(session.clone());
     let client = connect().await?;
     let name = user(&client).await?;
 
-    let mut listeners = if fixed {
-        bind(listen).await
-    } else {
-        bind_from(listen).await
-    }
-    .with_context(|| format!("binding {listen}"))?;
+    let mut listeners = bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
     let first = listeners.remove(0);
     let addr = first.local_addr()?;
     let mut proxy = Proxy::new(addr, connect, Some(client))?.with_nodes(session.context());
@@ -131,8 +127,9 @@ pub async fn user(client: &Client) -> anyhow::Result<String> {
     Ok(name)
 }
 
-/// The UI's port when `--listen` doesn't name one.
-const DEFAULT_PORT: u16 = 7480;
+/// Ask the OS for a fresh port when `--listen` doesn't name one. Reusing 7480
+/// let a service worker installed by one cluster control a later session.
+const DEFAULT_PORT: u16 = 0;
 
 /// `listen`, or the next port up that's free, as Vite does: another `ui`, or
 /// the dev cluster's UI, may hold the usual one.
@@ -433,6 +430,10 @@ impl Proxy {
     }
 
     pub async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
+        harden(self.handle_inner(req).await)
+    }
+
+    async fn handle_inner(&self, req: Request<Incoming>) -> Response<Body> {
         if self.sent_from_elsewhere(&req) {
             return again_from_here(req.uri());
         }
@@ -468,7 +469,13 @@ impl Proxy {
                 .status(StatusCode::NO_CONTENT)
                 // This includes cached HTTP authentication credentials in
                 // browsers that implement Clear-Site-Data for local origins.
-                .header("clear-site-data", "\"cache\"")
+                // `storage` includes service workers, Cache Storage,
+                // IndexedDB and local/session storage. `executionContexts`
+                // stops a live page before it can restore any of them.
+                .header(
+                    header::HeaderName::from_static("clear-site-data"),
+                    r#""cache", "cookies", "storage", "executionContexts""#,
+                )
                 .body(Either::Right(Either::Right(Empty::new())))
                 .expect("valid response");
         }
@@ -564,6 +571,29 @@ impl Proxy {
         }
         resp.map(Either::Left)
     }
+}
+
+/// Headers enforced by the trusted loopback proxy, not by the cluster UI it
+/// serves. Service-worker scripts require HTTP(S), so allowing only blob
+/// workers keeps the UI's blob-bootstrap diff worker without permitting service
+/// worker registration. The scope cap also
+/// makes a worker script response unable to claim `/`, including on browsers
+/// that do not enforce `worker-src` for service-worker registration.
+fn harden(mut response: Response<Body>) -> Response<Body> {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("worker-src blob:"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("service-worker-allowed"),
+        HeaderValue::from_static("/.anastroctl/no-service-workers/"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 /// Routes owned by the cluster or the authenticated proxy, never by Vite.
@@ -667,6 +697,38 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
 
+    #[tokio::test]
+    async fn ordinary_sessions_get_distinct_origins() {
+        let first = super::bind_from(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)))
+            .await
+            .unwrap();
+        let second = super::bind_from(SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)))
+            .await
+            .unwrap();
+        let first_port = first[0].local_addr().unwrap().port();
+        let second_port = second[0].local_addr().unwrap().port();
+        assert_ne!(first_port, 0);
+        assert_ne!(second_port, 0);
+        assert_ne!(first_port, second_port);
+    }
+
+    #[tokio::test]
+    async fn fixed_ui_origins_are_refused_before_connecting() {
+        let err = ui(
+            Path::new("unused.toml"),
+            None,
+            Some("127.0.0.1:7480".parse().unwrap()),
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("fixed UI port is unsafe"),
+            "{err:#}"
+        );
+    }
+
     fn local() -> Options {
         Options {
             listen: Some("127.0.0.1:0".parse().unwrap()),
@@ -697,6 +759,21 @@ mod tests {
             .route(
                 "/cookie",
                 get(|| async { ([(header::SET_COOKIE, "anastro_session=x")], "ok") }),
+            )
+            .route(
+                "/malicious-worker.js",
+                get(|| async {
+                    (
+                        [
+                            (header::CONTENT_SECURITY_POLICY, "worker-src *"),
+                            (
+                                header::HeaderName::from_static("service-worker-allowed"),
+                                "/",
+                            ),
+                        ],
+                        "self.addEventListener('fetch', () => {})",
+                    )
+                }),
             )
             .route("/change", post(|| async { "changed" }))
             .route(
@@ -1175,13 +1252,46 @@ mod tests {
             .method(Method::POST);
         let resp = s.send(req).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-        assert_eq!(resp.headers()["clear-site-data"], "\"cache\"");
         assert!(!resp.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            resp.headers()["clear-site-data"],
+            r#""cache", "cookies", "storage", "executionContexts""#
+        );
         assert_eq!(
             s.get("/v1/auth/whoami", &[("authorization", &authorization)])
                 .await
                 .0,
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_disables_service_workers_on_every_response() {
+        let s = stack().await;
+        let (_, unauthorized, _) = s.get("/", &[]).await;
+        assert_eq!(
+            unauthorized[header::CONTENT_SECURITY_POLICY],
+            "worker-src blob:"
+        );
+        assert_eq!(
+            unauthorized["service-worker-allowed"],
+            "/.anastroctl/no-service-workers/"
+        );
+        assert_eq!(unauthorized[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+        let authorization = s.sign_in().await;
+        let (status, malicious, _) = s
+            .get("/malicious-worker.js", &[("authorization", &authorization)])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        // Cluster-supplied headers cannot weaken the proxy's policy.
+        assert_eq!(
+            malicious[header::CONTENT_SECURITY_POLICY],
+            "worker-src blob:"
+        );
+        assert_eq!(
+            malicious["service-worker-allowed"],
+            "/.anastroctl/no-service-workers/"
         );
     }
 

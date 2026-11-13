@@ -38,7 +38,7 @@ itself at `/api/openapi/cluster.json`. The simplest way to open it is through `a
 
 ```sh
 anastroctl ui
-# then open http://localhost:7480/api/docs in the browser it signed in
+# then open /api/docs on the localhost origin it prints
 ```
 
 ## Transports

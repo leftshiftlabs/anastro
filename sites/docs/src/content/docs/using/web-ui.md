@@ -20,8 +20,9 @@ There are two ways in:
   anastroctl ui
   ```
 
-  It forwards the cluster's API to `http://localhost:7480` and opens your browser there, already
-  signed in as you. `--no-open` prints the link instead, and `--listen` picks another address. The
+  It forwards the cluster's API to a fresh `http://localhost:<port>` origin and opens your browser there, already
+  signed in as you. `--no-open` prints the link instead, and `--listen` picks a loopback interface
+  with port 0. The
   link is single-use: only the browser that opens it is served, so other programs on your computer
   can't act as you through the port.
 

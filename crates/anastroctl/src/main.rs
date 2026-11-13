@@ -157,8 +157,7 @@ enum Cmd {
     /// Serves the cluster API on loopback, forwarded over iroh as this device
     /// (§15.1), only to the browser that opens the link it prints.
     Ui {
-        /// Where to serve it (loopback). Default: 127.0.0.1:7480, or the next
-        /// port up that's free.
+        /// Where to serve it (loopback, with port 0). Defaults to 127.0.0.1:0.
         #[arg(long)]
         listen: Option<std::net::SocketAddr>,
         /// Print the link instead of opening a browser.

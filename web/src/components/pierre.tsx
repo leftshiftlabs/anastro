@@ -9,7 +9,7 @@ import {
   type ControlledCodeViewProps,
   WorkerPoolContextProvider,
 } from "@pierre/diffs/react";
-import DiffsWorker from "@pierre/diffs/worker/worker.js?worker";
+import diffsWorkerScript from "@pierre/diffs/worker/worker.js?worker&url";
 import { createFileTreeIconResolver, type FileTreeIcons, getBuiltInSpriteSheet } from "@pierre/trees";
 import { type CSSProperties, type ReactNode, type Ref, useEffect, useInsertionEffect, useRef, useState } from "react";
 import { codeContext, fenceLanguage } from "@/lib/chat-context";
@@ -30,11 +30,25 @@ const poolSize = () => {
   return Math.max(2, Math.min(6, Math.floor(cores / 2)));
 };
 
+let diffsWorkerBootstrap: string | undefined;
+
+/**
+ * The proxy permits blob workers but no HTTP service-worker scripts. Keep the
+ * large diff worker in its own cached asset and start it through a tiny blob.
+ */
+function createDiffsWorker() {
+  const script = new URL(diffsWorkerScript, location.href).href;
+  diffsWorkerBootstrap ??= URL.createObjectURL(
+    new Blob([`importScripts(${JSON.stringify(script)})`], { type: "text/javascript" }),
+  );
+  return new Worker(diffsWorkerBootstrap);
+}
+
 /** Highlighting off the main thread, in one pool for the app; both themes, so switching needs no new one. */
 export function DiffWorkerPool({ children }: { children: ReactNode }) {
   return (
     <WorkerPoolContextProvider
-      poolOptions={{ workerFactory: () => new DiffsWorker(), poolSize: poolSize(), totalASTLRUCacheSize: 240 }}
+      poolOptions={{ workerFactory: createDiffsWorker, poolSize: poolSize(), totalASTLRUCacheSize: 240 }}
       highlighterOptions={{
         theme: DIFF_THEMES,
         preferredHighlighter: PREFERRED_HIGHLIGHTER,

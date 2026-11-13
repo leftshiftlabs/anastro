@@ -1,7 +1,7 @@
 //! The cluster the window shows: a context from the client file, reached over
 //! iroh as this device through `anastroctl ui`'s proxy, on a loopback port the
-//! app holds for its whole life, so the web UI's origin (and what it keeps in
-//! local storage) stays the same across launches and clusters.
+//! app holds for its whole life. Each launch uses a fresh origin, and cluster
+//! switches clear the WebView's origin state before it is reused.
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -18,8 +18,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager as _};
 use tokio::net::TcpListener;
 
-/// The port the app asks for first; `anastroctl ui` takes 7480.
-const PORT: u16 = 7490;
+/// Ask the OS for a fresh origin on every launch. A fixed port would let a
+/// service worker left by an older version control a newly authenticated UI.
+const PORT: u16 = 0;
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
@@ -308,12 +309,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restores_the_same_loopback_origin() {
+    async fn restores_the_launchs_random_loopback_origin() {
         let cluster = Cluster::bind(PathBuf::from("unused.toml"), None)
             .await
             .unwrap();
         let origin = cluster.origin();
         let addr = cluster.addr;
+        let other = Cluster::bind(PathBuf::from("unused.toml"), None)
+            .await
+            .unwrap();
+        assert_ne!(cluster.origin(), other.origin());
         serves_startup_response(addr).await;
         cluster.rebind().await.unwrap();
         assert_eq!(cluster.origin(), origin);
@@ -321,6 +326,10 @@ mod tests {
         let ipv6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), addr.port());
         serves_startup_response(ipv6).await;
         for task in cluster.servers.lock().await.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        for task in other.servers.lock().await.drain(..) {
             task.abort();
             let _ = task.await;
         }

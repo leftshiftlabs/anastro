@@ -220,7 +220,7 @@ with subtest("web UI: built into anastrod, client routes get index.html; anastro
     m = re.search(r"sign in \(once\) with (\S+)", journal)
     assert m, journal
     link = m.group(1)
-    ui = "http://localhost:7480"
+    ui = link.split("/.anastroctl/sign-in", 1)[0]
     node1.fail(f"curl -sf {ui}/v1/auth/whoami")
     node1.succeed(f"curl -sf -c /tmp/ui-jar -o /dev/null '{link}'")
     me = json.loads(node1.succeed(f"curl -sf -b /tmp/ui-jar {ui}/v1/auth/whoami"))

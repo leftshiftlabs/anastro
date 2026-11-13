@@ -77,7 +77,7 @@ anastroctl ui [OPTIONS]
 
 | Option | Description |
 | --- | --- |
-| `--listen <LISTEN>` | Where to serve it (loopback). Default: 127.0.0.1:7480, or the next port up that's free. |
+| `--listen <LISTEN>` | Where to serve it (loopback, with port 0). Defaults to 127.0.0.1:0. |
 | `--no-open` | Print the link instead of opening a browser. |
 | `--dev-url <DEV_URL>` | Serve UI pages and HMR from this loopback Vite origin, with the API from the cluster. |
 

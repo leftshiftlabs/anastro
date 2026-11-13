@@ -127,7 +127,7 @@ Your first device comes from your operator or an invite ([Teams](/using/teams/))
 anastroctl ui
 ```
 
-opens the UI at `http://localhost:7480`, signed in as this device. See [The web UI](/using/web-ui/).
+opens the UI at a fresh `http://localhost:<port>` origin, signed in as this device. See [The web UI](/using/web-ui/).
 To sign in a browser elsewhere by its code instead, and to see your signed-in browsers:
 
 ```sh
@@ -177,8 +177,8 @@ curl -H "Authorization: Bearer $ANASTRO_TOKEN" \
   "https://anastro.example.com/v1/threads?project=<project-id>"
 ```
 
-The cluster serves its API reference at `/api/docs`, for example `http://localhost:7480/api/docs`
-while `anastroctl ui` runs. `anastroctl api get <path>` makes a raw `GET` as your device.
+The cluster serves its API reference at `/api/docs` on the origin printed by `anastroctl ui`.
+`anastroctl api get <path>` makes a raw `GET` as your device.
 
 ## Next
 

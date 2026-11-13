@@ -9,7 +9,7 @@ import { TooltipProvider } from "../ui/tooltip";
 import { ToastProvider } from "../ui/toast";
 
 vi.mock("@pierre/diffs/react", () => import("@/test/pierre").then((m) => m.diffsReact));
-vi.mock("@pierre/diffs/worker/worker.js?worker", () => import("@/test/pierre").then((m) => m.diffsWorker));
+vi.mock("@pierre/diffs/worker/worker.js?worker&url", () => ({ default: "/diff-worker.js" }));
 vi.mock("@pierre/trees/react", () => import("@/test/pierre").then((m) => m.treesReact));
 
 const PRS = "/v1/threads/t1/pull-requests";

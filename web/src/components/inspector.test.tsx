@@ -12,7 +12,7 @@ import { Inspector, useInspectorShortcuts } from "./inspector";
 import { TooltipProvider } from "./ui/tooltip";
 
 vi.mock("@pierre/diffs/react", () => import("@/test/pierre").then((m) => m.diffsReact));
-vi.mock("@pierre/diffs/worker/worker.js?worker", () => import("@/test/pierre").then((m) => m.diffsWorker));
+vi.mock("@pierre/diffs/worker/worker.js?worker&url", () => ({ default: "/diff-worker.js" }));
 vi.mock("@pierre/diffs/edit", () => import("@/test/pierre").then((m) => m.diffsEdit));
 vi.mock("@pierre/trees/react", () => import("@/test/pierre").then((m) => m.treesReact));
 

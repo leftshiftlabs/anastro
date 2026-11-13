@@ -48,7 +48,7 @@ runs Postgres alone.
 
 | Address | Command |
 | --- | --- |
-| `127.0.0.1:7480` TCP | `anastroctl ui` (change with `--listen`) |
+| OS-assigned loopback TCP port | `anastroctl ui` |
 | `127.0.0.1:4141` TCP | `anastroctl inference proxy` (change with `--listen`) |
 
 ## Outbound connections

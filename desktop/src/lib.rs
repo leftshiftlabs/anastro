@@ -307,6 +307,13 @@ pub fn use_context(app: &AppHandle, name: String) {
     }
     let cluster = cluster(app);
     cluster.set_context(name);
+    // Leave the remote origin before deleting its service workers, caches,
+    // IndexedDB, cookies and local/session storage. This also removes state
+    // left by versions that did not enforce the proxy's no-worker policy.
+    show_start_page(app);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.clear_all_browsing_data();
+    }
     tauri::async_runtime::spawn(cluster.connect(app.clone()));
 }
 
