@@ -268,6 +268,171 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_equal 2, errors.count { |error| error.include?("downloads a script or binary") }
   end
 
+  def test_rejects_static_download_command_equivalents
+    commands = [
+      %q{"curl" https://example.invalid/tool},
+      %q{'wget' https://example.invalid/tool},
+      %q{c"ur"l https://example.invalid/tool},
+      %q{'w''g'et https://example.invalid/tool},
+      %q{\c\u\r\l https://example.invalid/tool},
+      %q{/usr/bin/"curl" https://example.invalid/tool},
+      %q{env MODE=test "curl" https://example.invalid/tool},
+      %q{command -- wget https://example.invalid/tool},
+      %q{sudo -u root curl https://example.invalid/tool},
+      %q{exec -c curl https://example.invalid/tool},
+      %q{nohup wget https://example.invalid/tool},
+      %q{time -p curl https://example.invalid/tool},
+      %q{MODE=test curl https://example.invalid/tool},
+      %q{tool=curl; "$tool" https://example.invalid/tool},
+      %q{export tool=curl; "$tool" https://example.invalid/tool},
+      %q{prefix=cur; "${prefix}l" https://example.invalid/tool},
+      %q{( "curl" https://example.invalid/tool )},
+      %q{printf ready && wget https://example.invalid/tool},
+      %q{printf ready | curl https://example.invalid/tool},
+      "curl \\\nhttps://example.invalid/tool"
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "downloads a script or binary"
+    end
+  end
+
+  def test_rejects_static_docker_pull_equivalents
+    commands = [
+      %q{docker "pull" alpine:latest},
+      %q{"do""cker" pull alpine:latest},
+      %q{\d\o\c\k\e\r p\ull alpine:latest},
+      %q{/usr/bin/'docker' pull alpine:latest},
+      %q{env MODE=test docker pull alpine:latest},
+      %q{command -- docker "pull" alpine:latest},
+      %q{sudo --preserve-env docker pull alpine:latest},
+      %q{exec docker pull alpine:latest},
+      %q{MODE=test docker pull alpine:latest},
+      %q{verb=pull; docker "$verb" alpine:latest},
+      %q{prefix=pu; docker "${prefix}ll" alpine:latest},
+      %q{( docker pull alpine:latest )},
+      %q{printf ready; docker pull alpine:latest},
+      %q{docker --context prod pull --platform linux/amd64 alpine:latest},
+      %q{docker pull "$IMAGE"},
+      "docker \\\npull \\\nalpine:latest"
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "pulls a container image without an immutable sha256 digest"
+    end
+  end
+
+  def test_accepts_digest_pinned_static_docker_pull_equivalents
+    image = "alpine@sha256:#{DIGEST}"
+    commands = [
+      %Q{docker "pull" "#{image}"},
+      %Q{env docker pull #{image}},
+      %Q{docker --context prod pull --platform linux/amd64 #{image}},
+      %Q{docker image pull #{image}}
+    ]
+
+    commands.each do |command|
+      assert_empty scan_command(command), "expected scanner to accept #{command.inspect}"
+    end
+  end
+
+  def test_fails_closed_for_dynamic_downloader_and_docker_construction
+    commands = [
+      %q{$(printf c)url https://example.invalid/tool},
+      %q{x=$(printf curl); "$x" https://example.invalid/tool},
+      %q{d=do; k=cker; "$d$k" pull ubuntu:latest},
+      %q{docker $(printf pull) ubuntu:latest},
+      %q{`printf wget` https://example.invalid/tool},
+      %q{${tool:-curl} https://example.invalid/tool},
+      %q{$'\x63\x75\x72\x6c' https://example.invalid/tool},
+      %q{bash -lc '$(printf Y3VybA== | base64 -d) https://example.invalid/tool'},
+      %q{eval '$(printf Y3VybA== | base64 -d) https://example.invalid/tool'},
+      %q{alias fetch='$(printf Y3VybA== | base64 -d)'; fetch https://example.invalid/tool},
+      %q{fetch() { "$1" "$2"; }; fetch curl https://example.invalid/tool},
+      %q{env -S 'docker pull alpine:latest'},
+      %q{for tool in curl; do "$tool" https://example.invalid/tool; done},
+      %q{case "$tool" in curl) echo selected;; esac},
+      %q{'curl https://example.invalid/tool},
+      "cat <<'SCRIPT'\ncurl https://example.invalid/tool\nSCRIPT"
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "cannot safely interpret run command"
+    end
+  end
+
+  def test_rejects_unsupported_dynamic_syntax_without_candidate_names
+    commands = [
+      %q{value=$(printf harmless)},
+      %q{printf '%s\n' "$HOME"},
+      %q{printf '%s\n' '${{ github.ref }}'},
+      %q{bash -c 'printf ready'},
+      %q{eval 'printf ready'},
+      %q{alias say=printf; say ready},
+      %q{function say { printf ready; }; say},
+      %q{source ./environment.sh},
+      %q{. ./environment.sh},
+      %q{xargs printf},
+      %q{hash -p /usr/bin/printf say},
+      %q{printf '%s\n' *.txt},
+      %q{printf '%s\n' {one,two}},
+      "cat <<'TEXT'\nplain text\nTEXT"
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "cannot safely interpret run command"
+    end
+  end
+
+  def test_rejects_ansi_c_quoting_but_detects_escaped_and_newline_concatenation
+    assert_scan_error %q{$'curl' https://example.invalid/tool}, "cannot safely interpret run command"
+    assert_scan_error %q{c\u\r\l https://example.invalid/tool}, "downloads a script or binary"
+    assert_scan_error "c\\\n\"u\"rl https://example.invalid/tool", "downloads a script or binary"
+    assert_scan_error "docker p\\\n\"u\"ll ubuntu:latest", "pulls a container image without an immutable sha256 digest"
+  end
+
+  def test_accepts_comments_and_ordinary_unrelated_commands
+    commands = [
+      %q{# curl https://example.invalid/tool},
+      "printf ready # docker pull alpine:latest\n",
+      %q{printf '%s\n' curl wget 'docker pull alpine:latest'},
+      %q{echo curling wget2 dockerfile pull_request},
+      %q{command -v curl},
+      %q{command -V wget},
+      %q{echo '# curl and docker pull are forbidden here'},
+      %q{printf '%s\n' documentation/curl.md containers/docker-pull.md},
+      %q{ruby scripts/test-check-github-actions.rb},
+      %q{cargo clippy --workspace --all-targets -- -D warnings},
+      %q{pnpm codegen && git diff --exit-code src/api/cluster.d.ts},
+      %q{pnpm install --frozen-lockfile --filter "./sites/*"}
+    ]
+
+    commands.each do |command|
+      assert_empty scan_command(command), "expected scanner to accept #{command.inspect}"
+    end
+  end
+
+  def test_checks_literal_and_folded_yaml_run_scalars
+    errors = check(<<~YAML)
+      name: scalar styles
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - run: |
+                "curl" \\
+                  https://example.invalid/tool
+            - run: >-
+                docker "pull"
+                alpine:latest
+    YAML
+
+    assert_equal 1, errors.count { |error| error.include?("downloads a script or binary") }
+    assert_equal 1, errors.count { |error| error.include?("pulls a container image") }
+  end
+
   def test_rejects_multiple_documents_and_invalid_yaml
     assert_error check("---\n#{base_workflow}\n---\n{}\n"), "exactly one YAML document"
     assert_error check("name: [\n"), "is not valid YAML"
@@ -464,6 +629,15 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       children.each { |child| stack << child } if children
     end
     count
+  end
+
+  def scan_command(command)
+    RunCommandScanner.new(WorkflowSecurityChecker::SHA_256_IMAGE).scan(command)
+  end
+
+  def assert_scan_error(command, message)
+    errors = scan_command(command)
+    assert errors.any? { |error| error.include?(message) }, "expected #{message.inspect} for #{command.inspect}, got:\n#{errors.join("\n")}"
   end
 
   def assert_error(errors, message)

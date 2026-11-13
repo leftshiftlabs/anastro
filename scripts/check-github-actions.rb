@@ -8,6 +8,510 @@
 require "pathname"
 require "psych"
 
+class RunCommandScanner
+  Word = Struct.new(:parts, :raw, :unsafe_reasons, keyword_init: true) do
+    def resolve(variables)
+      value = +""
+      parts.each do |kind, text|
+        case kind
+        when :literal
+          value << text
+        when :variable
+          return unless variables.key?(text)
+
+          value << variables.fetch(text)
+        else
+          return
+        end
+      end
+      value
+    end
+  end
+
+  Token = Struct.new(:kind, :value, keyword_init: true)
+
+  DOWNLOAD_ERROR = "downloads a script or binary; vendor it or add explicit checksum validation to this checker"
+  UNSAFE_ERROR = "cannot safely interpret run command"
+  CONTROL_PREFIXES = %w[! do elif else if then until while { }].freeze
+  STATIC_ASSIGNMENT_BUILTINS = %w[declare export local readonly typeset].freeze
+  UNSUPPORTED_SHELL_FORMS = %w[alias builtin case coproc for function select source trap unalias .].freeze
+  UNSUPPORTED_COMMAND_RUNNERS = %w[
+    autoload busybox chroot chrt doas enable find hash ionice nice numactl
+    parallel runuser setsid stdbuf su systemd-run taskset timeout toybox watch xargs
+  ].freeze
+  SUDO_OPTIONS_WITH_ARGUMENTS = %w[
+    -C -D -R -T -a -c -g -h -p -r -t -u
+    --askpass --chdir --chroot --close-from --group --host --prompt
+    --role --type --user
+  ].freeze
+  DOCKER_OPTIONS_WITH_ARGUMENTS = %w[
+    -H -c -l --config --context --host --log-level --tlscacert --tlscert --tlskey
+  ].freeze
+  DOCKER_PULL_OPTIONS_WITH_ARGUMENTS = %w[--platform].freeze
+
+  def initialize(digest_pattern)
+    @digest_pattern = digest_pattern
+  end
+
+  # This is deliberately a conservative static policy, not a shell emulator.
+  # It joins ordinary shell quote fragments, resolves simple literal assignments,
+  # and understands command boundaries and common command prefixes. Syntax with
+  # runtime command-forming semantics is rejected throughout the scalar instead
+  # of being accepted based on whether its source happens to spell a blocked
+  # executable or Docker subcommand.
+  def scan(source)
+    tokens, syntax_issues = lex(source)
+    syntax_issues << "GitHub expression expansion is outside the static run-command policy" if source.include?("${{")
+    findings = syntax_issues.each_with_object([]) do |reason, matches|
+      matches << "#{UNSAFE_ERROR}: #{reason}"
+    end
+
+    tokens.each do |token|
+      next unless token.kind == :word
+
+      token.value.unsafe_reasons.each do |reason|
+        findings << "#{UNSAFE_ERROR}: #{reason}"
+      end
+    end
+
+    variables = {}
+    command = []
+    tokens.each do |token|
+      if token.kind == :operator
+        analyze_command(command, variables, findings)
+        command = []
+      else
+        command << token
+      end
+    end
+    analyze_command(command, variables, findings)
+    findings.uniq
+  end
+
+  private
+
+  def lex(source)
+    tokens = []
+    issues = []
+    index = 0
+
+    while index < source.length
+      case source[index]
+      when " ", "\t", "\r"
+        index += 1
+      when "\n"
+        tokens << Token.new(kind: :operator, value: ";")
+        index += 1
+      when "#"
+        index = source.index("\n", index) || source.length
+      when "\\"
+        if source[index + 1] == "\n" || source[index + 1, 2] == "\r\n"
+          index += source[index + 1] == "\n" ? 2 : 3
+        else
+          word, index = read_word(source, index)
+          tokens << Token.new(kind: :word, value: word)
+        end
+      else
+        if operator_start?(source[index])
+          operator, index = read_operator(source, index)
+          kind = operator.start_with?("<", ">") ? :redirect : :operator
+          tokens << Token.new(kind: kind, value: operator)
+          issues << "here-documents and here-strings are outside the static run-command policy" if operator.start_with?("<<")
+          issues << "parenthesized shell syntax is outside the static run-command policy" if %w[( )].include?(operator)
+        elsif io_redirect_start?(source, index)
+          operator, index = read_io_redirect(source, index)
+          tokens << Token.new(kind: :redirect, value: operator)
+          issues << "here-documents and here-strings are outside the static run-command policy" if operator.include?("<<")
+        else
+          word, index = read_word(source, index)
+          tokens << Token.new(kind: :word, value: word)
+        end
+      end
+    end
+
+    [tokens, issues]
+  end
+
+  def operator_start?(character)
+    ";&|()<>".include?(character)
+  end
+
+  def io_redirect_start?(source, index)
+    return false unless source[index] =~ /[0-9]/
+
+    end_index = index
+    end_index += 1 while source[end_index] =~ /[0-9]/
+    %w[< >].include?(source[end_index])
+  end
+
+  def read_operator(source, index)
+    operators = %w[;;& <<< <<- && || ;; ;& >> << <> >& <& >| ; & | ( ) < >]
+    operator = operators.find { |candidate| source[index, candidate.length] == candidate }
+    [operator, index + operator.length]
+  end
+
+  def read_io_redirect(source, index)
+    end_index = index
+    end_index += 1 while source[end_index] =~ /[0-9]/
+    operator, next_index = read_operator(source, end_index)
+    [source[index...end_index] + operator, next_index]
+  end
+
+  def read_word(source, index)
+    start = index
+    parts = []
+    unsafe_reasons = []
+
+    while index < source.length && !word_boundary?(source[index])
+      case source[index]
+      when "'"
+        closing = source.index("'", index + 1)
+        unless closing
+          append_literal(parts, source[(index + 1)..])
+          unsafe_reasons << "unterminated single quote"
+          index = source.length
+          next
+        end
+        append_literal(parts, source[(index + 1)...closing])
+        index = closing + 1
+      when '"'
+        index = read_double_quoted(source, index + 1, parts, unsafe_reasons)
+      when "\\"
+        if source[index + 1] == "\n" || source[index + 1, 2] == "\r\n"
+          index += source[index + 1] == "\n" ? 2 : 3
+        elsif index + 1 < source.length
+          append_literal(parts, source[index + 1])
+          index += 2
+        else
+          unsafe_reasons << "trailing backslash"
+          index += 1
+        end
+      when "$"
+        index = read_expansion(source, index, parts, unsafe_reasons)
+      when "`"
+        index = read_backticks(source, index, parts, unsafe_reasons)
+      when "*", "?", "[", "{", "}"
+        append_literal(parts, source[index])
+        unsafe_reasons << "pathname or brace expansion is outside the static run-command policy"
+        index += 1
+      else
+        append_literal(parts, source[index])
+        index += 1
+      end
+    end
+
+    append_literal(parts, "") if parts.empty?
+    [Word.new(parts: parts, raw: source[start...index], unsafe_reasons: unsafe_reasons), index]
+  end
+
+  def read_double_quoted(source, index, parts, unsafe_reasons)
+    while index < source.length
+      case source[index]
+      when '"'
+        return index + 1
+      when "\\"
+        following = source[index + 1]
+        if following == "\n" || source[index + 1, 2] == "\r\n"
+          index += following == "\n" ? 2 : 3
+        elsif %w[$ ` " \\].include?(following)
+          append_literal(parts, following)
+          index += 2
+        else
+          append_literal(parts, "\\")
+          index += 1
+        end
+      when "$"
+        index = read_expansion(source, index, parts, unsafe_reasons)
+      when "`"
+        index = read_backticks(source, index, parts, unsafe_reasons)
+      else
+        append_literal(parts, source[index])
+        index += 1
+      end
+    end
+
+    unsafe_reasons << "unterminated double quote"
+    index
+  end
+
+  def read_expansion(source, index, parts, unsafe_reasons)
+    following = source[index + 1]
+    if following == "{"
+      closing = source.index("}", index + 2)
+      unless closing
+        parts << [:dynamic, source[index..]]
+        unsafe_reasons << "unterminated parameter expansion"
+        return source.length
+      end
+
+      expression = source[(index + 2)...closing]
+      if /\A[A-Za-z_][A-Za-z0-9_]*\z/.match?(expression)
+        parts << [:variable, expression]
+        unsafe_reasons << "parameter expansion is outside the static run-command policy"
+      else
+        parts << [:dynamic, source[index..closing]]
+        unsafe_reasons << "parameter expansion with operators is outside the static run-command policy"
+      end
+      closing + 1
+    elsif following == "("
+      finish = consume_parenthesized(source, index + 1)
+      parts << [:dynamic, source[index...finish]]
+      unsafe_reasons << "command or arithmetic substitution"
+      finish
+    elsif following == "'" || following == '"'
+      closing = source.index(following, index + 2)
+      finish = closing ? closing + 1 : source.length
+      parts << [:dynamic, source[index...finish]]
+      unsafe_reasons << "ANSI-C or locale-translated quoting"
+      finish
+    elsif following && following =~ /[A-Za-z_]/
+      finish = index + 2
+      finish += 1 while source[finish] =~ /[A-Za-z0-9_]/
+      parts << [:variable, source[(index + 1)...finish]]
+      unsafe_reasons << "parameter expansion is outside the static run-command policy"
+      finish
+    else
+      finish = [index + 2, source.length].min
+      parts << [:dynamic, source[index...finish]]
+      unsafe_reasons << "special parameter expansion is outside the static run-command policy"
+      finish
+    end
+  end
+
+  def read_backticks(source, index, parts, unsafe_reasons)
+    closing = index + 1
+    closing += 2 while closing < source.length && source[closing] == "\\" && closing + 1 < source.length
+    closing += 1 while closing < source.length && source[closing] != "`"
+    finish = closing < source.length ? closing + 1 : source.length
+    parts << [:dynamic, source[index...finish]]
+    unsafe_reasons << "backtick command substitution"
+    finish
+  end
+
+  def consume_parenthesized(source, opening)
+    depth = 0
+    quote = nil
+    escaped = false
+    index = opening
+
+    while index < source.length
+      character = source[index]
+      if escaped
+        escaped = false
+      elsif character == "\\"
+        escaped = true
+      elsif quote
+        quote = nil if character == quote
+      elsif character == "'" || character == '"'
+        quote = character
+      elsif character == "("
+        depth += 1
+      elsif character == ")"
+        depth -= 1
+        return index + 1 if depth.zero?
+      end
+      index += 1
+    end
+    source.length
+  end
+
+  def word_boundary?(character)
+    character =~ /[\s;&|()<>]/
+  end
+
+  def append_literal(parts, text)
+    if parts.last && parts.last.first == :literal
+      parts.last[1] << text
+    else
+      parts << [:literal, +text]
+    end
+  end
+
+  def analyze_command(tokens, variables, findings)
+    words = command_words(tokens)
+    return if words.empty?
+
+    values = words.map { |word| word.resolve(variables) }
+    index = 0
+    index += 1 while CONTROL_PREFIXES.include?(values[index])
+
+    assignments = []
+    while index < words.length && assignment?(values[index])
+      assignments << values[index]
+      index += 1
+    end
+    if index == words.length
+      assignments.each do |assignment|
+        name, value = assignment.split("=", 2)
+        variables[name] = value
+      end
+      return
+    end
+
+    index = unwrap_prefixes(words, values, index, findings)
+    return unless index
+
+    executable = values[index]
+    unless executable
+      findings << "#{UNSAFE_ERROR}: executable word is dynamic or malformed"
+      return
+    end
+
+    executable_name = shell_basename(executable)
+    if UNSUPPORTED_SHELL_FORMS.include?(executable_name) || UNSUPPORTED_COMMAND_RUNNERS.include?(executable_name)
+      findings << "#{UNSAFE_ERROR}: #{executable_name} is outside the static command policy"
+      return
+    end
+
+    if STATIC_ASSIGNMENT_BUILTINS.include?(executable)
+      record_static_assignments(values, index + 1, variables)
+      return
+    end
+
+    case shell_basename(executable)
+    when "curl", "wget"
+      findings << DOWNLOAD_ERROR
+    when "docker"
+      analyze_docker(words, values, index + 1, findings)
+    when "eval"
+      findings << "#{UNSAFE_ERROR}: eval constructs commands at runtime"
+    when "sh", "bash", "dash", "ksh", "zsh"
+      arguments = values[(index + 1)..] || []
+      if arguments.any? { |argument| shell_command_option?(argument) }
+        findings << "#{UNSAFE_ERROR}: shell -c constructs commands at runtime"
+      end
+    end
+  end
+
+  def command_words(tokens)
+    words = []
+    skip_redirect_target = false
+    tokens.each do |token|
+      if token.kind == :redirect
+        skip_redirect_target = true
+      elsif skip_redirect_target
+        skip_redirect_target = false if token.kind == :word
+      elsif token.kind == :word
+        words << token.value
+      end
+    end
+    words
+  end
+
+  def unwrap_prefixes(words, values, index, findings)
+    loop do
+      executable = values[index]
+      return index unless executable
+
+      case shell_basename(executable)
+      when "env"
+        index = skip_env_prefix(words, values, index + 1, findings)
+      when "command"
+        index += 1
+        inspection = false
+        while index < words.length && values[index]&.start_with?("-")
+          inspection ||= %w[-v -V].include?(values[index])
+          index += 1
+        end
+        return if inspection
+      when "sudo"
+        index = skip_options(values, index + 1, SUDO_OPTIONS_WITH_ARGUMENTS)
+      when "exec"
+        index += 1
+        index += 2 if values[index] == "-a"
+        index += 1 while %w[-c -l --].include?(values[index])
+      when "nohup", "time"
+        index += 1
+        index += 1 while values[index]&.start_with?("-")
+      else
+        return index
+      end
+
+      return unless index && index < words.length
+      index += 1 while assignment?(values[index])
+    end
+  end
+
+  def skip_env_prefix(words, values, index, findings)
+    while index < words.length
+      value = values[index]
+      return index unless value
+      return index + 1 if value == "--"
+      if value == "-S" || value == "--split-string"
+        findings << "#{UNSAFE_ERROR}: env split-string constructs arguments at runtime"
+        return
+      end
+      if value.start_with?("--split-string=")
+        findings << "#{UNSAFE_ERROR}: env split-string constructs arguments at runtime"
+        return
+      end
+      if %w[-u -C --unset --chdir].include?(value)
+        index += 2
+      elsif value.start_with?("-") || assignment?(value)
+        index += 1
+      else
+        return index
+      end
+    end
+    index
+  end
+
+  def skip_options(values, index, options_with_arguments)
+    while index < values.length
+      value = values[index]
+      return index unless value
+      return index + 1 if value == "--"
+      return index unless value.start_with?("-")
+
+      if options_with_arguments.include?(value)
+        index += 2
+      else
+        index += 1
+      end
+    end
+    index
+  end
+
+  def analyze_docker(words, values, index, findings)
+    index = skip_options(values, index, DOCKER_OPTIONS_WITH_ARGUMENTS)
+    return unless index
+
+    index += 1 if values[index] == "image"
+    return unless values[index] == "pull"
+
+    index = skip_options(values, index + 1, DOCKER_PULL_OPTIONS_WITH_ARGUMENTS)
+    image = index && values[index]
+    if image && @digest_pattern.match?(image)
+      return
+    end
+
+    display = image || words[index]&.raw || "<dynamic or missing image>"
+    findings << "pulls a container image without an immutable sha256 digest: #{display}"
+  end
+
+  def assignment?(value)
+    value && /\A[A-Za-z_][A-Za-z0-9_]*=/.match?(value)
+  end
+
+  def record_static_assignments(values, index, variables)
+    index += 1 while values[index]&.start_with?("-")
+    values[index..].to_a.each do |assignment|
+      next unless assignment?(assignment)
+
+      name, value = assignment.split("=", 2)
+      variables[name] = value
+    end
+  end
+
+  def shell_basename(value)
+    value.split("/").last
+  end
+
+  def shell_command_option?(argument)
+    argument == "--command" || /\A-[^-]*c/.match?(argument)
+  end
+end
+
 class WorkflowSecurityChecker
   YAML_EXTENSIONS = %w[.yaml .yml].freeze
   MAX_SOURCE_BYTES = 1024 * 1024
@@ -478,16 +982,8 @@ class WorkflowSecurityChecker
     # `defaults.run` is a mapping. Only scalar `run` values execute commands.
     return unless value.is_a?(Psych::Nodes::Scalar)
 
-    command = value.value.gsub(/\\\r?\n/, " ")
-    if /(?:\A|[\s;|&(])(curl|wget)(?=\s|\z)/.match?(command)
-      add_node_error(parsed, value, "downloads a script or binary; vendor it or add explicit checksum validation to this checker")
-    end
-
-    command.scan(/(?:\A|[\s;|&(])docker\s+pull\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/) do |quoted, single_quoted, plain|
-      image = quoted || single_quoted || plain
-      next if SHA_256_IMAGE.match?(image)
-
-      add_node_error(parsed, value, "pulls a container image without an immutable sha256 digest: #{image}")
+    RunCommandScanner.new(SHA_256_IMAGE).scan(value.value).each do |message|
+      add_node_error(parsed, value, message)
     end
   end
 
