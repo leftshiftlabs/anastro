@@ -160,6 +160,9 @@ impl Root {
 /// What a runner reads with its lease's credentials: the org's objects only,
 /// read-only. Keys are relative to the org's prefix (`packs/<id>`).
 pub fn reader(creds: &TempCredentials) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    if creds.expires_at() <= time::OffsetDateTime::now_utc() {
+        bail!("the temporary storage credentials expired");
+    }
     let store = match creds {
         TempCredentials::S3 {
             endpoint,

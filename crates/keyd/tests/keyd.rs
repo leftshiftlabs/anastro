@@ -93,9 +93,92 @@ impl World {
             snapshot: None,
             mode,
             epoch: 1,
+            grant_generation: 0,
             runner: self.runner.to_string(),
             expires_at: OffsetDateTime::now_utc() + ttl,
         })
+    }
+
+    async fn ro_token(&self, org: Uuid, lineage: Uuid, ttl: Duration) -> (String, Uuid) {
+        let workspace = Uuid::now_v7();
+        let lease = Uuid::now_v7();
+        let snapshot = format!("{}{}", "0".repeat(32), lease.simple());
+        let expires_at = OffsetDateTime::now_utc() + ttl;
+        sqlx::query("insert into dwfs.orgs (org_id) values ($1) on conflict do nothing")
+            .bind(org)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into dwfs.lineages (id, org_id) values ($1, $2) on conflict do nothing",
+        )
+        .bind(lineage)
+        .bind(org)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into dwfs.workspaces (id, org_id, lineage_id, name) values ($1, $2, $3, 'keyd-test')",
+        )
+        .bind(workspace)
+        .bind(org)
+        .bind(lineage)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into dwfs.snapshots \
+             (id, org_id, lineage_id, workspace_id, epoch, state, format_version, manifest_key, portable_at) \
+             values ($1, $2, $3, $4, 1, 'portable', '1.0', $5, now())",
+        )
+        .bind(&snapshot)
+        .bind(org)
+        .bind(lineage)
+        .bind(workspace)
+        .bind(format!("o/{org}/snap/{snapshot}"))
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into dwfs.grants (workspace_id, runner, mode, expires_at) values ($1, $2, 'ro', $3)",
+        )
+        .bind(workspace)
+        .bind(self.runner.to_string())
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into dwfs.leases \
+             (id, org_id, workspace_id, lineage_id, snapshot_id, mode, epoch, runner, expires_at, grant_generation) \
+             values ($1, $2, $3, $4, $5, 'ro', 1, $6, $7, 1)",
+        )
+        .bind(lease)
+        .bind(org)
+        .bind(workspace)
+        .bind(lineage)
+        .bind(&snapshot)
+        .bind(self.runner.to_string())
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        (
+            self.signer.sign(&LeaseClaims {
+                lease,
+                org,
+                workspace,
+                lineage,
+                branch: None,
+                snapshot: Some(snapshot),
+                mode: LeaseMode::Ro,
+                epoch: 1,
+                grant_generation: 1,
+                runner: self.runner.to_string(),
+                expires_at,
+            }),
+            workspace,
+        )
     }
 
     async fn unwrap(
@@ -146,14 +229,28 @@ async fn unwraps_only_what_the_lease_allows(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     // An RO lease gets the LMK and not the OCK.
-    let ro = w.token(org, lineage, LeaseMode::Ro, Duration::seconds(60));
+    let (ro, ro_workspace) = w.ro_token(org, lineage, Duration::seconds(60)).await;
     assert_eq!(
         w.unwrap(w.runner, ro.clone(), vec![lmk.clone()]).await.0,
         StatusCode::OK
     );
     assert_eq!(
-        w.unwrap(w.runner, ro, vec![ock.clone()]).await.0,
+        w.unwrap(w.runner, ro.clone(), vec![ock.clone()]).await.0,
         StatusCode::FORBIDDEN
+    );
+    sqlx::query(
+        "update dwfs.grants set revoked_at = now(), generation = generation + 1 \
+         where workspace_id = $1 and runner = $2",
+    )
+    .bind(ro_workspace)
+    .bind(w.runner.to_string())
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        w.unwrap(w.runner, ro, vec![lmk.clone()]).await.0,
+        StatusCode::FORBIDDEN,
+        "a token from the revoked grant generation is stale"
     );
     // Another lineage's LMK, even relabeled as this one's.
     let other = w.wrapped(org, KeyKind::Lmk, Some(Uuid::now_v7())).await;
@@ -192,6 +289,7 @@ async fn unwraps_only_what_the_lease_allows(pool: PgPool) {
             snapshot: None,
             mode: LeaseMode::Rw,
             epoch: 1,
+            grant_generation: 0,
             runner: w.runner.to_string(),
             expires_at: OffsetDateTime::now_utc() + Duration::seconds(60),
         });
@@ -338,7 +436,7 @@ async fn apid_reaches_keyd_over_its_socket(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!((lmk.kind, lmk.lineage), (KeyKind::Lmk, Some(lineage)));
-    let token = w.token(org, lineage, LeaseMode::Ro, Duration::seconds(60));
+    let (token, _) = w.ro_token(org, lineage, Duration::seconds(60)).await;
     assert_eq!(w.unwrap(w.runner, token, vec![lmk]).await.0, StatusCode::OK);
     admin.shred(org).await.unwrap();
     let err = admin.shred(org).await.unwrap_err();
@@ -414,7 +512,7 @@ async fn the_engine_unwraps_what_keyd_wraps(pool: PgPool) {
         .await
         .unwrap();
     // An RO lease gets the LMK and no OCK.
-    let ro = w.token(org, lineage, LeaseMode::Ro, Duration::seconds(60));
+    let (ro, _) = w.ro_token(org, lineage, Duration::seconds(60)).await;
     engine::unwrap_volume_keys(&keyd, &ro, org, lineage, &lmk, None)
         .await
         .unwrap();

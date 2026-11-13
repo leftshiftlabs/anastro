@@ -161,6 +161,38 @@ impl Keyd {
         }
         Ok(())
     }
+
+    /// RO tokens are online-authorized so revoking their source grant also
+    /// revokes an already-issued token. RW tokens keep their epoch-based
+    /// behavior and are checked by the catalog on write operations.
+    async fn authorize_ro_lease(
+        &self,
+        claims: &anastro_agent_proto::lease::LeaseClaims,
+    ) -> Result<bool, KeyError> {
+        if claims.mode != LeaseMode::Ro {
+            return Ok(true);
+        }
+        let (authorized,): (bool,) = sqlx::query_as(
+            "select exists (select from dwfs.leases l \
+             join dwfs.grants g on g.workspace_id = l.workspace_id and g.runner = l.runner \
+             where l.id = $1 and l.org_id = $2 and l.workspace_id = $3 and l.lineage_id = $4 \
+               and l.runner = $5 and l.mode = 'ro' and l.epoch = $6 \
+               and l.grant_generation = $7 and l.grant_generation = g.generation \
+               and l.released_at is null and l.expires_at > now() \
+               and g.revoked_at is null and (g.expires_at is null or g.expires_at > now()))",
+        )
+        .bind(claims.lease)
+        .bind(claims.org)
+        .bind(claims.workspace)
+        .bind(claims.lineage)
+        .bind(&claims.runner)
+        .bind(i64::try_from(claims.epoch).unwrap_or(i64::MAX))
+        .bind(i64::try_from(claims.grant_generation).unwrap_or(i64::MAX))
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(KeyError::from)?;
+        Ok(authorized)
+    }
 }
 
 /// `dwfs-key/1`, for runners.
@@ -196,6 +228,13 @@ async fn unwrap(
         return Err(KeyError::new(
             StatusCode::FORBIDDEN,
             "the lease token is bound to another runner",
+        ));
+    }
+    if !keyd.authorize_ro_lease(&claims).await? {
+        tracing::warn!(peer = %peer.fmt_short(), lease = %claims.lease, "refused an unwrap: the read-only lease is no longer authorized");
+        return Err(KeyError::new(
+            StatusCode::FORBIDDEN,
+            "the read-only lease expired or its grant was revoked",
         ));
     }
     for k in &req.keys {

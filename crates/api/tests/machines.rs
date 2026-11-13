@@ -1346,7 +1346,8 @@ fn id_of(v: &Value) -> Uuid {
 impl Cluster {
     async fn grants(&self, workspace: &Value) -> Vec<String> {
         sqlx::query_scalar(
-            "select runner from dwfs.grants where workspace_id = $1 and mode = 'rw' order by runner",
+            "select runner from dwfs.grants where workspace_id = $1 and mode = 'rw' \
+             and revoked_at is null order by runner",
         )
         .bind(id_of(workspace))
         .fetch_all(&self.pool)

@@ -123,6 +123,8 @@ pub struct Lease {
     pub runner: String,
     pub expires_at: OffsetDateTime,
     pub released: bool,
+    /// The RO grant generation that created this lease. RW leases use zero.
+    pub grant_generation: i64,
 }
 
 impl Lease {
@@ -140,6 +142,7 @@ impl Lease {
             },
             mode: self.mode,
             epoch: self.epoch,
+            grant_generation: self.grant_generation,
             runner: self.runner.clone(),
             iat: now.unix_timestamp(),
             exp: self.expires_at.unix_timestamp(),
@@ -460,7 +463,11 @@ pub async fn grant(
 ) -> Result<()> {
     sqlx::query(
         "insert into dwfs.grants (workspace_id, runner, mode, expires_at) values ($1, $2, $3, $4) \
-         on conflict (workspace_id, runner) do update set mode = excluded.mode, expires_at = excluded.expires_at",
+         on conflict (workspace_id, runner) do update \
+         set mode = excluded.mode, expires_at = excluded.expires_at, revoked_at = null, \
+             generation = case when dwfs.grants.revoked_at is not null \
+                                    or dwfs.grants.expires_at <= now() \
+                               then dwfs.grants.generation + 1 else dwfs.grants.generation end",
     )
     .bind(workspace)
     .bind(runner)
@@ -484,8 +491,19 @@ pub async fn grant_ro(
     sqlx::query(
         "insert into dwfs.grants (workspace_id, runner, mode, expires_at) values ($1, $2, 'ro', $3) \
          on conflict (workspace_id, runner) do update \
-         set expires_at = greatest(dwfs.grants.expires_at, excluded.expires_at) \
-         where dwfs.grants.mode = 'ro' and dwfs.grants.expires_at is not null",
+         set mode = case when dwfs.grants.revoked_at is null and dwfs.grants.mode = 'rw' \
+                                   and (dwfs.grants.expires_at is null or dwfs.grants.expires_at > now()) \
+                              then 'rw' else 'ro' end, \
+             expires_at = case when dwfs.grants.revoked_at is null and dwfs.grants.mode = 'rw' \
+                                        and (dwfs.grants.expires_at is null or dwfs.grants.expires_at > now()) \
+                                   then dwfs.grants.expires_at \
+                                   when dwfs.grants.revoked_at is null and dwfs.grants.expires_at > now() \
+                                   then greatest(dwfs.grants.expires_at, excluded.expires_at) \
+                                   else excluded.expires_at end, \
+             revoked_at = null, \
+             generation = case when dwfs.grants.revoked_at is not null \
+                                    or dwfs.grants.expires_at <= now() \
+                               then dwfs.grants.generation + 1 else dwfs.grants.generation end",
     )
     .bind(workspace)
     .bind(runner)
@@ -496,15 +514,79 @@ pub async fn grant_ro(
 }
 
 pub async fn revoke_grant(conn: &mut PgConnection, workspace: Uuid, runner: &str) -> Result<bool> {
-    Ok(
-        sqlx::query("delete from dwfs.grants where workspace_id = $1 and runner = $2")
-            .bind(workspace)
-            .bind(runner)
-            .execute(conn)
-            .await?
-            .rows_affected()
-            == 1,
+    let mut tx = conn.begin().await?;
+    let revoked: Option<(i64,)> = sqlx::query_as(
+        "update dwfs.grants set revoked_at = now(), generation = generation + 1 \
+         where workspace_id = $1 and runner = $2 and revoked_at is null returning generation",
     )
+    .bind(workspace)
+    .bind(runner)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if revoked.is_some() {
+        sqlx::query(
+            "update dwfs.leases set expires_at = least(expires_at, now()), \
+                                      released_at = coalesce(released_at, now()) \
+             where workspace_id = $1 and runner = $2 and mode = 'ro' and released_at is null",
+        )
+        .bind(workspace)
+        .bind(runner)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(revoked.is_some())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Grant {
+    mode: LeaseMode,
+    generation: i64,
+    expires_at: Option<OffsetDateTime>,
+}
+
+async fn active_grant(
+    conn: &mut PgConnection,
+    workspace: Uuid,
+    runner: &str,
+    lock: bool,
+) -> Result<Option<Grant>> {
+    let row: Option<(String, i64, Option<OffsetDateTime>)> = if lock {
+        sqlx::query_as(
+            "select mode, generation, expires_at from dwfs.grants \
+             where workspace_id = $1 and runner = $2 and revoked_at is null \
+               and (expires_at is null or expires_at > now()) for share",
+        )
+        .bind(workspace)
+        .bind(runner)
+        .fetch_optional(conn)
+        .await?
+    } else {
+        sqlx::query_as(
+            "select mode, generation, expires_at from dwfs.grants \
+             where workspace_id = $1 and runner = $2 and revoked_at is null \
+               and (expires_at is null or expires_at > now())",
+        )
+        .bind(workspace)
+        .bind(runner)
+        .fetch_optional(conn)
+        .await?
+    };
+    Ok(row.map(|(m, generation, expires_at)| Grant {
+        mode: mode(&m),
+        generation,
+        expires_at,
+    }))
+}
+
+fn validate_grant(grant: Option<Grant>, want: LeaseMode) -> Result<Grant> {
+    match grant {
+        Some(g) if g.mode == LeaseMode::Rw || g.mode == want => Ok(g),
+        _ => Err(Error::Forbidden(format!(
+            "this runner may not take {} leases on the workspace",
+            want.as_str()
+        ))),
+    }
 }
 
 /// Whether `runner` may take `want` leases on the workspace (an RW grant
@@ -515,22 +597,7 @@ pub async fn check_grant(
     runner: &str,
     want: LeaseMode,
 ) -> Result<()> {
-    let granted: Option<(String,)> = sqlx::query_as(
-        "select mode from dwfs.grants where workspace_id = $1 and runner = $2 \
-         and (expires_at is null or expires_at > now())",
-    )
-    .bind(workspace)
-    .bind(runner)
-    .fetch_optional(conn)
-    .await?;
-    match granted.map(|(m,)| mode(&m)) {
-        Some(LeaseMode::Rw) => Ok(()),
-        Some(LeaseMode::Ro) if want == LeaseMode::Ro => Ok(()),
-        _ => Err(Error::Forbidden(format!(
-            "this runner may not take {} leases on the workspace",
-            want.as_str()
-        ))),
-    }
+    validate_grant(active_grant(conn, workspace, runner, false).await?, want).map(|_| ())
 }
 
 /// Whether `runner` may read the lineage's metadata: it holds a grant on one
@@ -539,8 +606,11 @@ pub async fn may_read(conn: &mut PgConnection, runner: &str, lineage: Uuid) -> R
     let (ok,): (bool,) = sqlx::query_as(
         "select exists (select from dwfs.grants g join dwfs.workspaces w on w.id = g.workspace_id \
                          where w.lineage_id = $1 and g.runner = $2 \
+                           and g.revoked_at is null \
                            and (g.expires_at is null or g.expires_at > now())) \
-             or exists (select from dwfs.leases where lineage_id = $1 and runner = $2 and released_at is null)",
+             or exists (select from dwfs.leases l join dwfs.branches b on b.id = l.branch_id \
+                        where l.lineage_id = $1 and l.runner = $2 and l.mode = 'rw' \
+                          and l.released_at is null and l.expires_at > now() and b.epoch = l.epoch)",
     )
     .bind(lineage)
     .bind(runner)
@@ -552,7 +622,7 @@ pub async fn may_read(conn: &mut PgConnection, runner: &str, lineage: Uuid) -> R
 macro_rules! lease_columns {
     () => {
         " id, org_id, workspace_id, lineage_id, branch_id, snapshot_id, mode, epoch, runner, \
-         expires_at, released_at is not null "
+         expires_at, released_at is not null, grant_generation "
     };
 }
 
@@ -568,11 +638,24 @@ type LeaseRow = (
     String,
     OffsetDateTime,
     bool,
+    i64,
 );
 
 fn lease(row: LeaseRow) -> Lease {
-    let (id, org, workspace, lineage, branch, snapshot, m, epoch, runner, expires_at, released) =
-        row;
+    let (
+        id,
+        org,
+        workspace,
+        lineage,
+        branch,
+        snapshot,
+        m,
+        epoch,
+        runner,
+        expires_at,
+        released,
+        grant_generation,
+    ) = row;
     Lease {
         id,
         org,
@@ -585,6 +668,7 @@ fn lease(row: LeaseRow) -> Lease {
         runner,
         expires_at,
         released,
+        grant_generation,
     }
 }
 
@@ -639,7 +723,10 @@ async fn acquire_rw(
     if retired {
         return Err(Error::Conflict("the branch is retired".into()));
     }
-    check_grant(&mut tx, workspace, runner, LeaseMode::Rw).await?;
+    validate_grant(
+        active_grant(&mut tx, workspace, runner, true).await?,
+        LeaseMode::Rw,
+    )?;
 
     let last: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
         "select runner, expires_at, released_at is not null from dwfs.leases \
@@ -738,11 +825,15 @@ async fn acquire_ro(
             "read-only leases are on Portable snapshots; this one isn't yet".into(),
         ));
     }
-    check_grant(&mut tx, snap.workspace, runner, LeaseMode::Ro).await?;
+    let grant = validate_grant(
+        active_grant(&mut tx, snap.workspace, runner, true).await?,
+        LeaseMode::Ro,
+    )?;
     retained(&mut tx, snapshot).await?;
     let row: LeaseRow = sqlx::query_as(concat!(
-        "insert into dwfs.leases (id, org_id, workspace_id, lineage_id, snapshot_id, mode, epoch, runner, expires_at) \
-         values ($1, $2, $3, $4, $5, 'ro', $6, $7, now() + make_interval(secs => $8)) returning",
+        "insert into dwfs.leases (id, org_id, workspace_id, lineage_id, snapshot_id, mode, epoch, runner, expires_at, grant_generation) \
+         values ($1, $2, $3, $4, $5, 'ro', $6, $7, \
+                 least(now() + make_interval(secs => $8), coalesce($9, 'infinity'::timestamptz)), $10) returning",
         lease_columns!()
     ))
     .bind(Uuid::new_v4())
@@ -753,6 +844,8 @@ async fn acquire_ro(
     .bind(snap.epoch)
     .bind(runner)
     .bind(pg_interval(timing.ttl))
+    .bind(grant.expires_at)
+    .bind(grant.generation)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -800,8 +893,22 @@ pub async fn held_lease(
     if l.released {
         return Err(Error::Conflict("the lease was released".into()));
     }
+    if l.expires_at <= OffsetDateTime::now_utc() {
+        return Err(Error::Conflict("the lease expired".into()));
+    }
     if rw && l.mode != LeaseMode::Rw {
         return Err(Error::Forbidden("this needs an RW lease".into()));
+    }
+    if l.mode == LeaseMode::Ro {
+        let grant = active_grant(conn, l.workspace, runner, false).await?;
+        if !grant.is_some_and(|g| {
+            (g.mode == LeaseMode::Ro || g.mode == LeaseMode::Rw)
+                && g.generation == l.grant_generation
+        }) {
+            return Err(Error::Forbidden(
+                "the read-only lease's grant expired or was revoked".into(),
+            ));
+        }
     }
     Ok(l)
 }
@@ -816,7 +923,39 @@ pub async fn renew_lease(
     timing: LeaseTiming,
 ) -> Result<Lease> {
     let mut tx = conn.begin().await?;
-    let l = held_lease(&mut tx, runner, id, false).await?;
+    let initial = get_lease(&mut tx, runner, id).await?;
+    let grant = if initial.mode == LeaseMode::Ro {
+        Some(validate_grant(
+            active_grant(&mut tx, initial.workspace, runner, true).await?,
+            LeaseMode::Ro,
+        )?)
+    } else {
+        None
+    };
+    let row: Option<LeaseRow> = sqlx::query_as(concat!(
+        "select",
+        lease_columns!(),
+        "from dwfs.leases where id = $1 and runner = $2 for update"
+    ))
+    .bind(id)
+    .bind(runner)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let l = row.map(lease).ok_or(Error::NotFound("lease"))?;
+    if l.released {
+        return Err(Error::Conflict("the lease was released".into()));
+    }
+    if l.mode == LeaseMode::Ro {
+        let grant = grant.expect("RO grant checked");
+        if l.expires_at <= OffsetDateTime::now_utc() {
+            return Err(Error::Conflict("the lease expired".into()));
+        }
+        if grant.generation != l.grant_generation {
+            return Err(Error::Forbidden(
+                "the read-only lease's grant was replaced".into(),
+            ));
+        }
+    }
     if let Some(branch) = l.branch {
         let (epoch,): (i64,) =
             sqlx::query_as("select epoch from dwfs.branches where id = $1 for share")
@@ -827,12 +966,16 @@ pub async fn renew_lease(
             return Err(Error::Fenced);
         }
     }
+    let grant_expires_at = grant.and_then(|g| g.expires_at);
     let row: LeaseRow = sqlx::query_as(concat!(
-        "update dwfs.leases set expires_at = now() + make_interval(secs => $2) where id = $1 returning",
+        "update dwfs.leases \
+         set expires_at = least(now() + make_interval(secs => $2), coalesce($3, 'infinity'::timestamptz)) \
+         where id = $1 returning",
         lease_columns!()
     ))
     .bind(id)
     .bind(pg_interval(timing.ttl))
+    .bind(grant_expires_at)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -855,14 +998,18 @@ pub async fn release_lease(conn: &mut PgConnection, runner: &str, id: Uuid) -> R
 
 /// Whether the RW lease still holds its branch's epoch.
 pub async fn current(conn: &mut PgConnection, lease: &Lease) -> Result<bool> {
+    if lease.released || lease.expires_at <= OffsetDateTime::now_utc() {
+        return Ok(false);
+    }
     let Some(branch) = lease.branch else {
-        return Ok(!lease.released);
+        let grant = active_grant(conn, lease.workspace, &lease.runner, false).await?;
+        return Ok(grant.is_some_and(|g| g.generation == lease.grant_generation));
     };
     let (epoch,): (i64,) = sqlx::query_as("select epoch from dwfs.branches where id = $1")
         .bind(branch)
         .fetch_one(conn)
         .await?;
-    Ok(!lease.released && epoch == lease.epoch)
+    Ok(epoch == lease.epoch)
 }
 
 fn check_manifest_key(org: Uuid, snapshot: &SnapshotId, key: &str) -> Result<()> {
@@ -895,6 +1042,9 @@ pub async fn commit_snapshot(
         )));
     }
     let mut tx = conn.begin().await?;
+    // A fenced writer may still register its sealed snapshot as Orphaned so
+    // its work is recoverable. The head CAS below is the authorization point
+    // and requires an active lease.
     let l = get_lease(&mut tx, runner, c.lease).await?;
     let branch = l
         .branch
@@ -973,7 +1123,8 @@ pub async fn commit_snapshot(
         "update dwfs.branches b set head = $2, updated_at = now() \
           where b.id = $1 and b.head is not distinct from $3 and b.epoch = $4 \
             and exists (select from dwfs.leases l where l.id = $5 and l.branch_id = b.id \
-                        and l.epoch = b.epoch and l.runner = $6 and l.mode = 'rw' and l.released_at is null) \
+                        and l.epoch = b.epoch and l.runner = $6 and l.mode = 'rw' \
+                        and l.released_at is null and l.expires_at > now()) \
          returning b.id",
     )
     .bind(branch)
@@ -1009,7 +1160,10 @@ pub async fn commit_snapshot(
         });
     }
 
-    let fenced = l.released || l.epoch != epoch || c.epoch != epoch;
+    let fenced = l.released
+        || l.expires_at <= OffsetDateTime::now_utc()
+        || l.epoch != epoch
+        || c.epoch != epoch;
     sqlx::query(
         "update dwfs.snapshots set state = 'orphaned', orphaned_at = coalesce(orphaned_at, now()) \
          where id = $1 and committed_at is null",

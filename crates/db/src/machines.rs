@@ -2116,7 +2116,9 @@ pub async fn missing_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error>
          join machines.hosts h on h.id = m.host_id or (h.id = m.move_to and m.move_attempt is not null) \
          where m.workspace_id is not null and m.state <> 'destroyed' \
            and not exists (select from dwfs.grants g where g.workspace_id = m.workspace_id \
-                           and g.runner = h.endpoint_id and g.mode = 'rw')",
+                           and g.runner = h.endpoint_id and g.mode = 'rw' \
+                           and g.revoked_at is null \
+                           and (g.expires_at is null or g.expires_at > now()))",
     )
     .fetch_all(&mut *conn)
     .await
@@ -2134,6 +2136,7 @@ pub async fn stale_grants(db: &Db) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
          left join machines.hosts h on h.id = m.host_id \
          left join machines.hosts t on t.id = m.move_to and m.move_attempt is not null \
          where h.endpoint_id is distinct from g.runner and t.endpoint_id is distinct from g.runner \
+           and g.revoked_at is null \
            and not (g.mode = 'ro' and g.expires_at > now()) \
            and not exists (select from dwfs.leases l where l.workspace_id = g.workspace_id \
                            and l.runner = g.runner and l.released_at is null and l.expires_at > now())",

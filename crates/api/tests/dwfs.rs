@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anastro_api::dwfs::{DwfsState, ThreadLinks};
 use anastro_api::dwfs_app;
-use anastro_api_types::dwfs::LeaseMode;
+use anastro_api_types::dwfs::{LeaseMode, TempCredentials};
 use anastro_db::{Db, PgPool};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use axum::Router;
@@ -13,12 +13,44 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use dwfs_control::catalog::{self, LeaseTiming};
 use dwfs_control::ids::SnapshotId;
+use dwfs_control::store::{Credentials, Presigned};
 use dwfs_control::token::{self, LeaseSigner};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+struct ExactCredentials;
+
+#[async_trait::async_trait]
+impl Credentials for ExactCredentials {
+    async fn read_only(
+        &self,
+        org: Uuid,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<TempCredentials> {
+        Ok(TempCredentials {
+            endpoint: "file:///tmp/dwfs-test".into(),
+            region: "auto".into(),
+            bucket: String::new(),
+            prefix: format!("o/{org}/"),
+            path_style: true,
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            session_token: None,
+            expires_at,
+        })
+    }
+
+    async fn presign_put(
+        &self,
+        _key: &str,
+        _expires_at: OffsetDateTime,
+    ) -> anyhow::Result<Presigned> {
+        unreachable!("this test does not presign")
+    }
+}
 
 async fn call(
     app: &Router,
@@ -271,6 +303,159 @@ async fn runners_lease_commit_and_locate(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn read_only_api_rechecks_expiry_and_revocation(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let app = dwfs_app(DwfsState {
+        db: db.clone(),
+        signer: Some(Arc::new(LeaseSigner::new(SecretKey::generate()))),
+        timing: LeaseTiming::default(),
+        credentials: Some(Arc::new(ExactCredentials)),
+        store: None,
+        links: None,
+    });
+    let runner = SecretKey::generate().public();
+    let org = Uuid::now_v7();
+    sqlx::query("insert into auth.orgs (id, name) values ($1, 'ro-api')")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ws = catalog::create_workspace(&mut *db.write().await.unwrap(), org, "ro-api")
+        .await
+        .unwrap();
+    let snapshot = SnapshotId::of(b"ro-api");
+    sqlx::query(
+        "insert into dwfs.snapshots \
+         (id, org_id, lineage_id, workspace_id, branch_id, epoch, state, format_version, manifest_key, portable_at) \
+         values ($1, $2, $3, $4, $5, 1, 'portable', '1.0', $6, now())",
+    )
+    .bind(snapshot.as_str())
+    .bind(org)
+    .bind(ws.lineage)
+    .bind(ws.workspace)
+    .bind(ws.branch)
+    .bind(format!("o/{org}/snap/{snapshot}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update dwfs.branches set head = $2, epoch = 1 where id = $1")
+        .bind(ws.branch)
+        .bind(snapshot.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let grant_expires = OffsetDateTime::now_utc() + time::Duration::seconds(30);
+    catalog::grant(
+        &mut *db.write().await.unwrap(),
+        ws.workspace,
+        &runner.to_string(),
+        LeaseMode::Ro,
+        Some(grant_expires),
+    )
+    .await
+    .unwrap();
+
+    let (status, lease) = call(
+        &app,
+        Method::POST,
+        "/v1/leases",
+        Some(runner),
+        Some(json!({"mode": "ro", "snapshot": snapshot})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{lease}");
+    let lease_id = lease["id"].as_str().unwrap();
+    let lease_expires = OffsetDateTime::parse(
+        lease["expires_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let credential_expires = OffsetDateTime::parse(
+        lease["credentials"]["expires_at"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert!(credential_expires <= lease_expires && lease_expires <= grant_expires);
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/v1/leases/{lease_id}/renew"),
+        Some(runner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a current grant renews normally");
+
+    catalog::revoke_grant(
+        &mut *db.write().await.unwrap(),
+        ws.workspace,
+        &runner.to_string(),
+    )
+    .await
+    .unwrap();
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/v1/leases/{lease_id}/renew"),
+        Some(runner),
+        None,
+    )
+    .await;
+    assert!(matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::CONFLICT
+    ));
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/v1/snapshots/{snapshot}"),
+        Some(runner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    catalog::grant(
+        &mut *db.write().await.unwrap(),
+        ws.workspace,
+        &runner.to_string(),
+        LeaseMode::Ro,
+        Some(OffsetDateTime::now_utc() + time::Duration::minutes(5)),
+    )
+    .await
+    .unwrap();
+    let (status, replacement) = call(
+        &app,
+        Method::POST,
+        "/v1/leases",
+        Some(runner),
+        Some(json!({"mode": "ro", "snapshot": snapshot})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{replacement}");
+    let replacement_id = replacement["id"].as_str().unwrap();
+    sqlx::query("update dwfs.leases set expires_at = now() where id = $1")
+        .bind(replacement_id.parse::<Uuid>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/v1/leases/{replacement_id}/renew"),
+        Some(runner),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "an expired RO lease cannot renew"
+    );
 }
 
 /// A commit from a thread's tool call writes its checkpoint link in the head

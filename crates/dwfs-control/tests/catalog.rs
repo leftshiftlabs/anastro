@@ -5,7 +5,7 @@ use anastro_db::Db;
 use common::*;
 use dwfs_control::catalog::{self, Error, Target};
 use dwfs_control::store::MemoryStore;
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 
 /// Records the links it's asked to write.
 #[derive(Default)]
@@ -400,4 +400,172 @@ async fn read_only_grants_expire_and_never_take_from_rw(pool: PgPool) {
         catalog::check_grant(&mut conn, ws.workspace, "late", LeaseMode::Ro).await,
         Err(Error::Forbidden(_))
     ));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn read_only_leases_require_the_current_active_grant(pool: PgPool) {
+    use time::{Duration, OffsetDateTime};
+
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["writer"]).await;
+    let writer = acquire(&db, "writer", ws.branch).await.unwrap();
+    let (snapshot, _) = commit(&db, &store, &writer, None, &[oid(1)], &[]).await;
+    portable(&db, &writer, &snapshot).await;
+
+    let grant_expires = OffsetDateTime::now_utc() + Duration::seconds(30);
+    let mut conn = db.write().await.unwrap();
+    catalog::grant(
+        &mut conn,
+        ws.workspace,
+        "reader",
+        LeaseMode::Ro,
+        Some(grant_expires),
+    )
+    .await
+    .unwrap();
+    let lease = catalog::acquire_lease(
+        &mut conn,
+        "reader",
+        &Target::Snapshot(snapshot),
+        LeaseMode::Ro,
+        TIMING,
+    )
+    .await
+    .unwrap();
+    assert!(
+        lease.expires_at <= grant_expires,
+        "the grant caps the lease"
+    );
+    let renewed = catalog::renew_lease(&mut conn, "reader", lease.id, TIMING)
+        .await
+        .unwrap();
+    assert!(
+        renewed.expires_at <= grant_expires,
+        "the grant caps renewal"
+    );
+
+    sqlx::query(
+        "update dwfs.grants set expires_at = now() where workspace_id = $1 and runner = 'reader'",
+    )
+    .bind(ws.workspace)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert!(matches!(
+        catalog::renew_lease(&mut conn, "reader", lease.id, TIMING).await,
+        Err(Error::Forbidden(_))
+    ));
+    assert!(matches!(
+        catalog::held_lease(&mut conn, "reader", lease.id, false).await,
+        Err(Error::Forbidden(_))
+    ));
+    assert!(
+        !catalog::may_read(&mut conn, "reader", ws.lineage)
+            .await
+            .unwrap()
+    );
+
+    catalog::grant(
+        &mut conn,
+        ws.workspace,
+        "reader",
+        LeaseMode::Ro,
+        Some(OffsetDateTime::now_utc() + Duration::minutes(5)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            catalog::held_lease(&mut conn, "reader", lease.id, false).await,
+            Err(Error::Forbidden(_))
+        ),
+        "a regrant has a new generation and cannot revive the old lease"
+    );
+
+    let replacement = catalog::acquire_lease(
+        &mut conn,
+        "reader",
+        &Target::Branch(ws.branch),
+        LeaseMode::Ro,
+        TIMING,
+    )
+    .await
+    .unwrap();
+    assert!(
+        catalog::revoke_grant(&mut conn, ws.workspace, "reader")
+            .await
+            .unwrap()
+    );
+    let revoked = catalog::get_lease(&mut conn, "reader", replacement.id)
+        .await
+        .unwrap();
+    assert!(revoked.released);
+    assert!(revoked.expires_at <= OffsetDateTime::now_utc());
+    assert!(matches!(
+        catalog::renew_lease(&mut conn, "reader", replacement.id, TIMING).await,
+        Err(Error::Forbidden(_) | Error::Conflict(_))
+    ));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn revoke_orders_after_an_in_flight_read_only_renewal(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["writer"]).await;
+    let writer = acquire(&db, "writer", ws.branch).await.unwrap();
+    let (snapshot, _) = commit(&db, &store, &writer, None, &[oid(1)], &[]).await;
+    portable(&db, &writer, &snapshot).await;
+    let lease = {
+        let mut conn = db.write().await.unwrap();
+        catalog::grant(&mut conn, ws.workspace, "reader", LeaseMode::Ro, None)
+            .await
+            .unwrap();
+        catalog::acquire_lease(
+            &mut conn,
+            "reader",
+            &Target::Snapshot(snapshot),
+            LeaseMode::Ro,
+            TIMING,
+        )
+        .await
+        .unwrap()
+    };
+
+    let mut renewing = pool.acquire().await.unwrap();
+    let mut outer = renewing.begin().await.unwrap();
+    let renewed = catalog::renew_lease(&mut outer, "reader", lease.id, TIMING)
+        .await
+        .unwrap();
+    assert!(!renewed.released);
+
+    let revoke_db = db.clone();
+    let workspace = ws.workspace;
+    let revoke = tokio::spawn(async move {
+        catalog::revoke_grant(&mut *revoke_db.write().await.unwrap(), workspace, "reader")
+            .await
+            .unwrap()
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !revoke.is_finished(),
+        "revocation waits for the renewal's grant lock"
+    );
+    outer.commit().await.unwrap();
+    assert!(revoke.await.unwrap());
+
+    let mut conn = db.write().await.unwrap();
+    assert!(
+        catalog::get_lease(&mut conn, "reader", lease.id)
+            .await
+            .unwrap()
+            .released
+    );
+    assert!(
+        catalog::renew_lease(&mut conn, "reader", lease.id, TIMING)
+            .await
+            .is_err()
+    );
 }

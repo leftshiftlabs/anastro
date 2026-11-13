@@ -205,21 +205,38 @@ async fn lease_response(
         .as_ref()
         .ok_or_else(|| unavailable("lease-signing key (dwfs/lease_signing_key)"))?;
     let now = OffsetDateTime::now_utc();
+    if l.expires_at <= now {
+        return Err(Error::Conflict("the lease expired".into()).into());
+    }
     let credentials = match &state.credentials {
-        Some(c) => Some(
-            c.read_only(
-                l.org,
-                l.expires_at
-                    + time::Duration::try_from(state.timing.renew_every).unwrap_or_default(),
-            )
-            .await
-            .map_err(|e| {
+        Some(c) => {
+            let credentials = c.read_only(l.org, l.expires_at).await.map_err(|e| {
                 tracing::warn!(error = %e, "minting store credentials");
                 ApiError::new(StatusCode::BAD_GATEWAY, "couldn't mint store credentials")
-            })?,
-        ),
+            })?;
+            if credentials.expires_at > l.expires_at {
+                tracing::error!(
+                    lease = %l.id,
+                    lease_expires_at = %l.expires_at,
+                    credentials_expires_at = %credentials.expires_at,
+                    "credential issuer exceeded the lease expiry"
+                );
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "credential issuer exceeded the lease expiry",
+                ));
+            }
+            Some(credentials)
+        }
         None => None,
     };
+    if l.mode == LeaseMode::Ro {
+        let mut conn = state.db.read().await?;
+        let current = catalog::held_lease(&mut conn, &l.runner, l.id, false).await?;
+        if current.grant_generation != l.grant_generation {
+            return Err(Error::Fenced.into());
+        }
+    }
     Ok(Lease {
         token: signer.sign(&l.claims(now)),
         token_key: signer.public().to_string(),
@@ -301,8 +318,9 @@ async fn acquire_lease(
     params(("id" = Uuid, Path)),
     responses(
         (status = 200, body = Lease),
+        (status = 403, description = "The read-only grant expired or was revoked", body = Problem),
         (status = 404, body = Problem),
-        (status = 409, description = "Released, or fenced by a newer lease", body = Problem),
+        (status = 409, description = "Expired, released, or fenced by a newer lease", body = Problem),
     )
 )]
 async fn renew_lease(
@@ -387,7 +405,7 @@ async fn presign_puts(
     }
     catalog::touch_packs(&mut conn, l.org, &packs).await?;
     drop(conn);
-    let expires_at = OffsetDateTime::now_utc() + PRESIGN_TTL;
+    let expires_at = std::cmp::min(OffsetDateTime::now_utc() + PRESIGN_TTL, l.expires_at);
     let keys = packs
         .iter()
         .map(|p| pack_key(l.org, p))

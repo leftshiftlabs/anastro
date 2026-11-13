@@ -1,6 +1,7 @@
 //! Migrations wait out a major upgrade (§6.5). Needs Postgres, as `auth.rs` does.
 
 use anastro_db::{Db, MIGRATIONS_SETTING, PgPool};
+use uuid::Uuid;
 
 async fn set(pool: &PgPool, frozen: bool) {
     let (db,): (String,) = sqlx::query_as("select current_database()")
@@ -61,5 +62,142 @@ async fn every_table_has_a_primary_key(pool: PgPool) {
     assert!(
         missing.is_empty(),
         "tables without a primary key: {missing:?}"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn dwfs_grant_fence_migration_invalidates_existing_ro_leases(pool: PgPool) {
+    use sqlx::migrate::Migrate;
+
+    let mut conn = pool.acquire().await.unwrap();
+    conn.ensure_migrations_table("_sqlx_migrations")
+        .await
+        .unwrap();
+    for migration in anastro_db::MIGRATOR.iter().filter(|m| m.version < 44) {
+        conn.apply("_sqlx_migrations", migration).await.unwrap();
+    }
+    let (org, lineage, workspace, lease) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    let snapshot = format!("{}{}", "0".repeat(32), lease.simple());
+    sqlx::query("insert into auth.orgs (id, name) values ($1, 'migration-test')")
+        .bind(org)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("insert into dwfs.orgs (org_id) values ($1)")
+        .bind(org)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("insert into dwfs.lineages (id, org_id) values ($1, $2)")
+        .bind(lineage)
+        .bind(org)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into dwfs.workspaces (id, org_id, lineage_id, name) values ($1, $2, $3, 'old')",
+    )
+    .bind(workspace)
+    .bind(org)
+    .bind(lineage)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into dwfs.snapshots \
+         (id, org_id, lineage_id, workspace_id, epoch, state, format_version, manifest_key, portable_at) \
+         values ($1, $2, $3, $4, 1, 'portable', '1.0', $5, now())",
+    )
+    .bind(&snapshot)
+    .bind(org)
+    .bind(lineage)
+    .bind(workspace)
+    .bind(format!("o/{org}/snap/{snapshot}"))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into dwfs.grants (workspace_id, runner, mode, expires_at) \
+         values ($1, 'reader', 'ro', now() + interval '1 hour')",
+    )
+    .bind(workspace)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into dwfs.leases \
+         (id, org_id, workspace_id, lineage_id, snapshot_id, mode, epoch, runner, expires_at) \
+         values ($1, $2, $3, $4, $5, 'ro', 1, 'reader', now() + interval '1 hour')",
+    )
+    .bind(lease)
+    .bind(org)
+    .bind(workspace)
+    .bind(lineage)
+    .bind(&snapshot)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+
+    anastro_db::MIGRATOR.run(&pool).await.unwrap();
+    let (released, expired, generation, grant_generation): (bool, bool, i64, i64) = sqlx::query_as(
+        "select l.released_at is not null, l.expires_at <= now(), g.generation, l.grant_generation \
+             from dwfs.leases l join dwfs.grants g on g.workspace_id = l.workspace_id \
+             where l.id = $1",
+    )
+    .bind(lease)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (released, expired, generation, grant_generation),
+        (true, true, 1, 0)
+    );
+
+    let legacy_lease = Uuid::now_v7();
+    sqlx::query(
+        "insert into dwfs.leases \
+         (id, org_id, workspace_id, lineage_id, snapshot_id, mode, epoch, runner, expires_at) \
+         values ($1, $2, $3, $4, $5, 'ro', 1, 'reader', now() + interval '1 hour')",
+    )
+    .bind(legacy_lease)
+    .bind(org)
+    .bind(workspace)
+    .bind(lineage)
+    .bind(&snapshot)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stamped: (i64,) = sqlx::query_as("select grant_generation from dwfs.leases where id = $1")
+        .bind(legacy_lease)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stamped.0, 1,
+        "the trigger fences inserts from an older apid"
+    );
+
+    sqlx::query(
+        "update dwfs.grants set revoked_at = now(), generation = generation + 1 \
+         where workspace_id = $1 and runner = 'reader'",
+    )
+    .bind(workspace)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let renewal =
+        sqlx::query("update dwfs.leases set expires_at = now() + interval '2 hours' where id = $1")
+            .bind(legacy_lease)
+            .execute(&pool)
+            .await;
+    assert!(
+        renewal.is_err(),
+        "the trigger fences renewal from an older apid"
     );
 }

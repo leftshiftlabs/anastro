@@ -290,10 +290,8 @@ async fn s3_credentials_come_from_sts_with_a_session_policy() {
     ));
     let minter = Minter::new(Root::load("workspaces", &cfg, &dir).unwrap(), &dir).unwrap();
     let org = Uuid::now_v7();
-    let creds = minter
-        .mint(org, OffsetDateTime::now_utc() + Duration::from_secs(75))
-        .await
-        .unwrap();
+    let wanted = OffsetDateTime::now_utc() + Duration::from_secs(75);
+    let creds = minter.mint(org, wanted).await.unwrap();
     let TempCredentials::S3 {
         access_key_id,
         session_token,
@@ -307,7 +305,7 @@ async fn s3_credentials_come_from_sts_with_a_session_policy() {
     assert_eq!(access_key_id, "ASIATEMP");
     assert_eq!(session_token.as_deref(), Some("sts-token"));
     assert!(!path_style);
-    assert_eq!(expires_at.year(), 2030);
+    assert!(*expires_at <= wanted);
 
     let (headers, body) = seen.0.lock().unwrap()[0].clone();
     let auth = headers["authorization"].to_str().unwrap();
@@ -333,6 +331,15 @@ async fn s3_credentials_come_from_sts_with_a_session_policy() {
         format!("arn:aws:s3:::ws/o/{org}/*")
     );
     assert_eq!(policy["Statement"][0]["Action"][0], "s3:GetObject");
+    let object_deadline = &policy["Statement"][0]["Condition"]["DateLessThan"]["aws:CurrentTime"];
+    let list_deadline = &policy["Statement"][1]["Condition"]["DateLessThan"]["aws:CurrentTime"];
+    assert_eq!(object_deadline, list_deadline);
+    let policy_deadline = OffsetDateTime::parse(
+        object_deadline.as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert!(policy_deadline <= wanted);
 
     // Virtual-hosted: the bucket is in the host name.
     let put = minter

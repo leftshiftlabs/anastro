@@ -41,6 +41,9 @@ pub struct LeaseClaims {
     pub snapshot: Option<String>,
     pub mode: LeaseMode,
     pub epoch: u64,
+    /// The grant generation for an RO lease; zero for RW.
+    #[serde(default)]
+    pub grant_generation: u64,
     /// The runner's iroh endpoint ID, as `EndpointId`'s `Display` writes it.
     /// Only a connection from it may use the token.
     pub runner: String,
@@ -162,6 +165,7 @@ mod tests {
             snapshot: None,
             mode: LeaseMode::Rw,
             epoch: 7,
+            grant_generation: 0,
             runner: "ab".repeat(32),
             expires_at,
         }

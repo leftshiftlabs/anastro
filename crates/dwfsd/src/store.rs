@@ -54,6 +54,7 @@ pub struct AwsCredentialView {
     pub key_id: String,
     pub secret_key: String,
     pub token: Option<String>,
+    pub expires_at: time::OffsetDateTime,
 }
 
 impl std::fmt::Debug for AwsCredentialView {
@@ -79,6 +80,14 @@ pub fn access(lease: &Lease) -> anyhow::Result<Option<Access>> {
     };
     let s = |k: &str| creds.get(k).and_then(|v| v.as_str()).map(str::to_owned);
     let need = |k: &str| s(k).with_context(|| format!("lease credentials: no {k}"));
+    let expires_at = time::OffsetDateTime::parse(
+        &need("expires_at")?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .context("lease credentials: invalid expires_at")?;
+    if expires_at <= time::OffsetDateTime::now_utc() || expires_at > lease.expires_at {
+        anyhow::bail!("lease credentials are expired or outlive the lease");
+    }
     let prefix = store_prefix(&need("prefix")?, lease.org);
     match s("provider").as_deref() {
         Some("local") => Ok(Some(Access::Local {
@@ -104,6 +113,7 @@ pub fn access(lease: &Lease) -> anyhow::Result<Option<Access>> {
                 key_id: need("access_key_id")?,
                 secret_key: need("secret_access_key")?,
                 token: s("session_token"),
+                expires_at,
             },
         })),
         Some(other) => anyhow::bail!("lease credentials for a {other:?} store"),
@@ -112,15 +122,15 @@ pub fn access(lease: &Lease) -> anyhow::Result<Option<Access>> {
 
 /// Read-only S3 credentials that follow the lease's renewals.
 #[derive(Debug)]
-pub struct Renewed(RwLock<Arc<AwsCredential>>);
+pub struct Renewed(RwLock<(Arc<AwsCredential>, time::OffsetDateTime)>);
 
 impl Renewed {
     pub fn new(c: &AwsCredentialView) -> Arc<Self> {
-        Arc::new(Self(RwLock::new(Arc::new(aws(c)))))
+        Arc::new(Self(RwLock::new((Arc::new(aws(c)), c.expires_at))))
     }
 
     pub fn set(&self, c: &AwsCredentialView) {
-        *self.0.write().expect("credential") = Arc::new(aws(c));
+        *self.0.write().expect("credential") = (Arc::new(aws(c)), c.expires_at);
     }
 }
 
@@ -136,7 +146,14 @@ fn aws(c: &AwsCredentialView) -> AwsCredential {
 impl CredentialProvider for Renewed {
     type Credential = AwsCredential;
     async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-        Ok(self.0.read().expect("credential").clone())
+        let current = self.0.read().expect("credential");
+        if current.1 <= time::OffsetDateTime::now_utc() {
+            return Err(object_store::Error::Generic {
+                store: "DWFS",
+                source: "temporary storage credentials expired".into(),
+            });
+        }
+        Ok(current.0.clone())
     }
 }
 
@@ -386,5 +403,19 @@ mod tests {
             })
         );
         assert_eq!(access(&lease(serde_json::Value::Null)).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_expired_credentials_and_credentials_beyond_the_lease() {
+        let credentials = |expires_at: &str| {
+            serde_json::json!({
+                "provider": "s3", "endpoint": "https://x.r2", "region": "auto",
+                "bucket": "ws", "prefix": "o/00000000-0000-0000-0000-000000000001/",
+                "path_style": true, "access_key_id": "k", "secret_access_key": "s",
+                "expires_at": expires_at,
+            })
+        };
+        assert!(access(&lease(credentials("2020-01-01T00:00:00Z"))).is_err());
+        assert!(access(&lease(credentials("2040-01-01T00:00:00Z"))).is_err());
     }
 }

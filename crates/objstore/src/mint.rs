@@ -18,8 +18,8 @@ use crate::sigv4::{self, Scope};
 use crate::{PresignedPut, Root, TempCredentials, org_prefix, pack_key};
 
 const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
-/// STS won't issue credentials for less (AWS, MinIO), so an S3 store's
-/// outlive a short lease by up to this much.
+/// STS won't issue a session for less. Its session policy independently
+/// stops authorization at the requested lease expiry.
 const STS_MIN: Duration = Duration::from_secs(900);
 
 pub struct Minter {
@@ -68,9 +68,8 @@ impl Minter {
         &self.root
     }
 
-    /// Read-only credentials for `org`'s objects, valid until `until` (the
-    /// lease's expiry plus one renewal interval) or `temp_credentials.max_ttl`
-    /// from now, whichever is sooner.
+    /// Read-only credentials for `org`'s objects, valid until `until` or
+    /// `temp_credentials.max_ttl` from now, whichever is sooner.
     pub async fn mint(&self, org: Uuid, until: OffsetDateTime) -> anyhow::Result<TempCredentials> {
         let now = OffsetDateTime::now_utc();
         let wanted = Duration::try_from(until - now).unwrap_or_default();
@@ -167,6 +166,10 @@ impl Minter {
             .as_deref()
             .with_context(|| format!("storage.{} has no sts_role_arn", self.root.name))?;
         let bucket = self.root.bucket()?;
+        let authorization_until = now + ttl;
+        let authorization_until = authorization_until
+            .format(&time::format_description::well_known::Rfc3339)
+            .context("formatting the credential expiry")?;
         let endpoint = match (&self.sts_endpoint, &cfg.endpoint) {
             (Some(e), _) => e.clone(),
             (None, Some(e)) if !e.contains(".amazonaws.com") => e.trim_end_matches('/').into(),
@@ -179,12 +182,16 @@ impl Minter {
                     "Effect": "Allow",
                     "Action": ["s3:GetObject"],
                     "Resource": [format!("arn:aws:s3:::{bucket}/{prefix}*")],
+                    "Condition": { "DateLessThan": { "aws:CurrentTime": authorization_until } },
                 },
                 {
                     "Effect": "Allow",
                     "Action": ["s3:ListBucket"],
                     "Resource": [format!("arn:aws:s3:::{bucket}")],
-                    "Condition": { "StringLike": { "s3:prefix": [format!("{prefix}*")] } },
+                    "Condition": {
+                        "StringLike": { "s3:prefix": [format!("{prefix}*")] },
+                        "DateLessThan": { "aws:CurrentTime": authorization_until },
+                    },
                 },
             ],
         });
@@ -240,11 +247,12 @@ impl Minter {
                 .map(str::to_owned)
                 .with_context(|| format!("STS AssumeRole answered without {name}"))
         };
-        let expires_at = tag(&text, "Expiration")
+        let session_expires_at = tag(&text, "Expiration")
             .and_then(|e| {
                 OffsetDateTime::parse(e, &time::format_description::well_known::Rfc3339).ok()
             })
             .unwrap_or(now + Duration::from_secs(duration));
+        let expires_at = std::cmp::min(session_expires_at, now + ttl);
         Ok(TempCredentials::S3 {
             endpoint: self.root.s3_endpoint()?,
             region: cfg.region().into(),

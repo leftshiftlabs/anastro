@@ -36,6 +36,9 @@ pub struct LeaseClaims {
     pub snapshot: Option<SnapshotId>,
     pub mode: LeaseMode,
     pub epoch: i64,
+    /// The grant generation for an RO lease; zero for RW.
+    #[serde(default)]
+    pub grant_generation: i64,
     /// The runner's iroh endpoint ID.
     pub runner: String,
     /// Unix seconds.
@@ -158,6 +161,7 @@ mod tests {
             snapshot: None,
             mode: LeaseMode::Rw,
             epoch: 3,
+            grant_generation: 0,
             runner: runner.to_string(),
             iat: now.unix_timestamp(),
             exp: now.unix_timestamp() + 60,
