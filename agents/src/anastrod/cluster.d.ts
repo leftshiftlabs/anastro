@@ -919,6 +919,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/fs/orgs/{org}/shred": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Permanently destroy the org's workspace KEK. Backups retain old copies until backup retention expires. */
+        post: operations["fs_org_shred"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/fs/reindex": {
         parameters: {
             query?: never;
@@ -934,6 +951,23 @@ export interface paths {
          *     reindex first on its next pass.
          */
         post: operations["fs_reindex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/rekey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rewrap org KEKs with this node's DWFS root. The previous root must be supplied during a rolling rotation. */
+        post: operations["fs_rekey"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1823,6 +1857,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/machines/{id}/mount": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Authorize this enrolled workstation to mount a retained Portable snapshot read-only.
+         *     The grant expires quickly and the workstation must renew it through this authenticated API.
+         */
+        post: operations["mount_snapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/machines/{id}/move": {
         parameters: {
             query?: never;
@@ -1849,6 +1903,41 @@ export interface paths {
          */
         post: operations["move_machine"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/pins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the caller's pins in this machine's workspace. */
+        get: operations["list_snapshot_pins"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/pins/{fs_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Keep a snapshot until this user removes their pin. */
+        put: operations["pin_snapshot"];
+        post?: never;
+        /** Remove only the caller's pin. Other people's pins remain retention roots. */
+        delete: operations["unpin_snapshot"];
         options?: never;
         head?: never;
         patch?: never;
@@ -5559,6 +5648,9 @@ export interface components {
             /** @description Always `list`. */
             object: string;
         };
+        MountSnapshot: {
+            snapshot: string;
+        };
         /** @description `POST /v1/machines/{id}/move` (`Machine.Move`, §13.11). */
         MoveMachine: {
             /** @description If live moves fail, fall back to a graceful one. */
@@ -6349,6 +6441,11 @@ export interface components {
             path: string;
             value: string;
         };
+        /** @description Deliberate confirmation of cryptographic org destruction. */
+        ShredOrg: {
+            /** @description Must be exactly `shred <org UUID>`. */
+            confirmation: string;
+        };
         SignalMachine: {
             /**
              * Format: int32
@@ -6361,6 +6458,10 @@ export interface components {
             name: string;
             /** Format: uuid */
             user: string;
+        };
+        SnapshotPin: {
+            note?: string | null;
+            snapshot: string;
         };
         /** @description `POST /v1/threads/{id}/subagents`: start a sub-agent of the thread. */
         SpawnSubagent: {
@@ -6888,6 +6989,10 @@ export interface components {
             credential: Record<string, never>;
             /** @description For a sign-in: how the browser appears in the session list. */
             name?: string | null;
+        };
+        /** @description A person's snapshot retention pin. It requires no runner lease. */
+        UserPin: {
+            note?: string | null;
         };
         VersionInfo: {
             git_sha?: string | null;
@@ -8735,6 +8840,45 @@ export interface operations {
             };
         };
     };
+    fs_org_shred: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShredOrg"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     fs_reindex: {
         parameters: {
             query?: never;
@@ -8754,6 +8898,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FsStatus"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    fs_rekey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RekeyStatus"];
                 };
             };
             503: {
@@ -10982,6 +11153,37 @@ export interface operations {
             };
         };
     };
+    mount_snapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MountSnapshot"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     move_machine: {
         parameters: {
             query?: never;
@@ -11032,6 +11234,95 @@ export interface operations {
             };
             /** @description Not running, no workspace (its files are only on its host), or already on that host */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_snapshot_pins: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SnapshotPin"][];
+                };
+            };
+        };
+    };
+    pin_snapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                fs_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserPin"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    unpin_snapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                fs_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

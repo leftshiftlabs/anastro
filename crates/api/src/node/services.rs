@@ -683,6 +683,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         if let Some((_, url)) = apid_env.iter().find(|(k, _)| *k == "ANASTRO_DATABASE_URL") {
             env.push(("ANASTRO_DATABASE_URL", url.clone()));
         }
+        if let Some(retention) = &cfg.pidurable.rolled_back_retention {
+            let ms = humantime::parse_duration(retention)?.as_millis();
+            env.push(("ANASTRO_ROLLED_BACK_RETENTION_MS", ms.to_string()));
+        }
         let mut creds = Credentials::new(AGENTS);
         if ha {
             creds.add(
@@ -746,6 +750,14 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             anastro_config::DWFS_LEASE_SIGNING_KEY,
             Some("ANASTRO_KEYD_LEASE_KEY_FILE"),
         )?;
+        if has(anastro_config::DWFS_PREVIOUS_ROOT_KEY) {
+            creds.add(
+                layout,
+                "previous-root-key",
+                anastro_config::DWFS_PREVIOUS_ROOT_KEY,
+                Some("ANASTRO_KEYD_PREVIOUS_ROOT_KEY_FILE"),
+            )?;
+        }
         database(&mut creds, layout, ha.then(|| ha_dsn(&cluster)), cidr)?;
         files.push(creds.file(layout, "50-anastro.conf"));
         services.push(("keyd".into(), KEYD.into()));
@@ -1596,6 +1608,7 @@ pub fn spawn_converge(state: super::NodeState) {
                 continue;
             };
             let result = async {
+                super::store_consumers::sync(&state, &layout).await?;
                 let plan = plan(&cfg, &layout)?;
                 converge(&cfg, &plan, &layout).await?;
                 if plan.ha {

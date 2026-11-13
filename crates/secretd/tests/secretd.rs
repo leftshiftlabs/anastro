@@ -228,3 +228,21 @@ async fn another_kek_doesnt_open_and_a_rekey_moves_every_data_key(pool: PgPool) 
             .unwrap();
     assert_eq!(rekeyed, 1);
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn consumer_reload_is_serialized_across_nodes_and_recovers_after_expiry(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, a) = start(&pool, &dir, "a.sock", kek("07"), None).await;
+    let (_, b) = start(&pool, &dir, "b.sock", kek("07"), None).await;
+    assert!(a.claim_consumer_rollout("node-a").await.unwrap());
+    assert!(!b.claim_consumer_rollout("node-b").await.unwrap());
+    b.release_consumer_rollout("node-b").await.unwrap();
+    assert!(!b.claim_consumer_rollout("node-b").await.unwrap());
+    a.release_consumer_rollout("node-a").await.unwrap();
+    assert!(b.claim_consumer_rollout("node-b").await.unwrap());
+    sqlx::query("update secrets.consumer_rollout set expires_at=now()-interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(a.claim_consumer_rollout("node-a").await.unwrap());
+}

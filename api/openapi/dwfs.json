@@ -299,6 +299,81 @@
         ]
       }
     },
+    "/v1/leases/authorize-peer": {
+      "post": {
+        "tags": [
+          "leases"
+        ],
+        "summary": "Check both runners' live grants and the requesting peer's signed lease before serving ciphertext.",
+        "operationId": "authorize_peer",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PeerAuthorization"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/leases/transfer": {
+      "post": {
+        "tags": [
+          "leases"
+        ],
+        "operationId": "transfer_lease",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferLease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Lease"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
     "/v1/leases/{id}": {
       "delete": {
         "tags": [
@@ -325,6 +400,43 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/leases/{id}/handoff-target": {
+      "get": {
+        "tags": [
+          "leases"
+        ],
+        "summary": "The scheduler's target, only for the current writer of this branch.",
+        "operationId": "handoff_target",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               }
             }
@@ -552,6 +664,41 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "runner"
+        ]
+      }
+    },
+    "/v1/peers": {
+      "post": {
+        "tags": [
+          "leases"
+        ],
+        "operationId": "peer_routes",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PeerRoutes"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PeerRoute"
+                  }
                 }
               }
             }
@@ -1308,6 +1455,65 @@
           }
         }
       },
+      "PeerAuthorization": {
+        "type": "object",
+        "description": "A serving runner checks this lease online before returning ciphertext to a peer.",
+        "required": [
+          "token",
+          "peer",
+          "org"
+        ],
+        "properties": {
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "peer": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        }
+      },
+      "PeerRoute": {
+        "type": "object",
+        "required": [
+          "endpoint",
+          "ticket",
+          "lan"
+        ],
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "lan": {
+            "type": "boolean"
+          },
+          "ticket": {
+            "type": "string"
+          }
+        }
+      },
+      "PeerRoutes": {
+        "type": "object",
+        "required": [
+          "lease",
+          "providers"
+        ],
+        "properties": {
+          "lease": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Pin": {
         "type": "object",
         "required": [
@@ -1580,6 +1786,25 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "TransferLease": {
+        "type": "object",
+        "required": [
+          "source_token",
+          "source_peer",
+          "snapshot"
+        ],
+        "properties": {
+          "snapshot": {
+            "type": "string"
+          },
+          "source_peer": {
+            "type": "string"
+          },
+          "source_token": {
+            "type": "string"
           }
         }
       },

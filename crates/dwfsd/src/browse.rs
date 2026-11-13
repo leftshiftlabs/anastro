@@ -144,7 +144,11 @@ impl Runner {
         }
     }
 
-    async fn open_ro(&self, leases: &[Lease], base: SnapshotId) -> Result<Arc<Volume>, RunError> {
+    pub(crate) async fn open_ro(
+        &self,
+        leases: &[Lease],
+        base: SnapshotId,
+    ) -> Result<Arc<Volume>, RunError> {
         let lease = &leases[0];
         if leases.iter().any(|l| l.lineage != lease.lineage) {
             return Err(RunError::new(
@@ -181,11 +185,30 @@ impl Runner {
             Some(Access::S3 { credential, .. }) => Some(Renewed::new(credential)),
             _ => None,
         };
-        let remote = access
+        let mut remote = access
             .as_ref()
             .map(|a| store::remote(a, lease.org, renewed, self.handle.clone()))
             .transpose()?;
         let cell: LeaseCell = Arc::new(RwLock::new(lease.clone()));
+        if let Some(peer) = self.peer_client()
+            && let Some(remote_reader) = remote.take()
+        {
+            let providers = self
+                .cp
+                .snapshot(&base.to_string())
+                .await
+                .map(|s| s.providers)
+                .unwrap_or_default();
+            remote = Some(
+                remote_reader
+                    .with_peers(Arc::new(crate::peer::Sources::new(
+                        peer,
+                        cell.clone(),
+                        providers,
+                    )))
+                    .with_object_cache(&self.settings.state_dir),
+            );
+        }
         let locations = Arc::new(Locations {
             cp: self.cp.clone(),
             lease: cell,

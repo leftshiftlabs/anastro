@@ -205,6 +205,7 @@ pub struct Runner {
     pub(crate) settings: Settings,
     pub(crate) handle: tokio::runtime::Handle,
     http: reqwest::Client,
+    peers: RwLock<Option<Arc<crate::peer::PeerClient>>>,
     mounts: Mutex<HashMap<Uuid, Arc<Mounted>>>,
     /// Unmounted, keeping their leases until their uploads are done; by
     /// branch.
@@ -224,10 +225,19 @@ impl Runner {
             settings,
             handle: tokio::runtime::Handle::current(),
             http: reqwest::Client::new(),
+            peers: RwLock::new(None),
             mounts: Mutex::default(),
             draining: Mutex::default(),
             ops: Mutex::default(),
         })
+    }
+
+    pub(crate) fn peer_client(&self) -> Option<Arc<crate::peer::PeerClient>> {
+        self.peers.read().expect("peers").clone()
+    }
+
+    pub fn enable_peers(&self, peers: Arc<crate::peer::PeerClient>) {
+        *self.peers.write().expect("peers") = Some(peers);
     }
 
     /// One operation at a time per machine.
@@ -419,7 +429,7 @@ impl Runner {
             Some(Access::S3 { credential, .. }) => Some(Renewed::new(credential)),
             _ => None,
         };
-        let remote = access
+        let mut remote = access
             .as_ref()
             .map(|a| store::remote(a, lease.org, renewed.clone(), self.handle.clone()))
             .transpose()?;
@@ -430,6 +440,25 @@ impl Runner {
             .transpose()
             .map_err(|_| RunError::new(StatusCode::BAD_GATEWAY, "the lease's head"))?;
         let cell: LeaseCell = Arc::new(RwLock::new(lease.clone()));
+        let peer_client = self.peers.read().expect("peers").clone();
+        if let (Some(peer), Some(head)) = (peer_client, head)
+            && let Some(r) = remote.take()
+        {
+            let hints = self
+                .cp
+                .snapshot(&head.to_string())
+                .await
+                .map(|s| s.providers)
+                .unwrap_or_default();
+            remote = Some(
+                r.with_peers(Arc::new(crate::peer::Sources::new(
+                    peer,
+                    cell.clone(),
+                    hints,
+                )))
+                .with_object_cache(&self.settings.state_dir),
+            );
+        }
         let locations = Arc::new(Locations {
             cp: self.cp.clone(),
             lease: cell.clone(),
@@ -501,6 +530,21 @@ impl Runner {
         Ok(m)
     }
 
+    async fn stage_handoff(&self, m: &Mounted) -> anyhow::Result<bool> {
+        let Some(peer) = self.peer_client() else {
+            return Ok(false);
+        };
+        let lease = m.lease.read().expect("lease").clone();
+        let Some(head) = m.head() else {
+            return Ok(false);
+        };
+        let result = peer.stage(&lease, &head.to_string()).await;
+        if let Err(e) = &result {
+            tracing::warn!(branch=%m.spec.branch,error=%e,"peer staging failed; retaining upload duty");
+        }
+        result
+    }
+
     /// The lease's renewals and the uploads, in the background.
     fn start_tasks(self: &Arc<Self>, m: &Arc<Mounted>) {
         let tasks = vec![
@@ -534,6 +578,9 @@ impl Runner {
         }
         if !release {
             self.checkpoint_locked(&m, None).await?;
+            if self.stage_handoff(&m).await.unwrap_or(false) {
+                return Ok(done(&m));
+            }
             let deadline = Instant::now() + DRAIN;
             while !m.done_uploading() {
                 if m.fenced.load(Ordering::SeqCst) {
@@ -560,6 +607,9 @@ impl Runner {
         }
         let handed = async {
             self.checkpoint_locked(&m, None).await?;
+            if self.stage_handoff(&m).await.unwrap_or(false) {
+                return Ok(());
+            }
             let queue: Vec<SnapshotId> = m.queue.lock().expect("queue").iter().copied().collect();
             for s in queue {
                 self.replicate(&m, s)
@@ -575,10 +625,14 @@ impl Runner {
             self.start_tasks(&m);
             return Err(e);
         }
+        if let Err(e) = self.cp.release(lease_id(&m.lease)).await {
+            m.pause(false);
+            self.start_tasks(&m);
+            return Err(RunError::upstream("ReleaseLease", e));
+        }
         m.handed_over.store(true, Ordering::SeqCst);
         m.paused.store(true, Ordering::SeqCst);
         m.vol.set_paused(true);
-        self.release(&m).await;
         tracing::info!(%machine, branch = %m.spec.branch, head = ?m.head(), ms = t0.elapsed().as_millis() as u64, "handed over");
         Ok(done(&m))
     }
@@ -771,7 +825,14 @@ impl Runner {
         let machine = *m.machine.lock().expect("machine");
         self.mounts.lock().expect("mounts").remove(&machine);
         tracing::info!(%machine, branch = %m.spec.branch, "unmounted");
-        if handed_over {
+        let staged = if !handed_over && !m.fenced.load(Ordering::SeqCst) {
+            self.stage_handoff(m).await.unwrap_or(false)
+        } else {
+            false
+        };
+        if staged && self.cp.release(lease_id(&m.lease)).await.is_ok() {
+            m.stop_tasks();
+        } else if handed_over {
             // Its lease is gone, and its uploads are done.
             m.stop_tasks();
         } else {

@@ -53,6 +53,14 @@ impl Admin {
         Ok(())
     }
 
+    pub async fn rekey(&self) -> anyhow::Result<anastro_api_types::secrets::RekeyStatus> {
+        let (status, body) = self.call(Method::POST, "/v1/rekey", None).await?;
+        if !status.is_success() {
+            bail!("keyd: {status}: {}", String::from_utf8_lossy(&body));
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
     async fn call(
         &self,
         method: Method,

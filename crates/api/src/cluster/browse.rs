@@ -36,6 +36,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(machine_diff))
         .routes(routes!(machine_files))
         .routes(routes!(machine_grep))
+        .routes(routes!(mount_snapshot))
+        .routes(routes!(pin_snapshot, unpin_snapshot))
+        .routes(routes!(list_snapshot_pins))
 }
 
 fn bad(detail: impl Into<String>) -> ApiError {
@@ -61,7 +64,7 @@ async fn machine(db: &Db, id: Uuid) -> Result<(db::Machine, Uuid), ApiError> {
 /// workspace's, or of another workspace in its lineage (a machine it was
 /// made from, or made from it) in a project the caller can see. Its
 /// workspace.
-async fn snapshot(
+pub(super) async fn snapshot(
     db: &Db,
     principal: &Principal,
     workspace: Uuid,
@@ -309,4 +312,137 @@ async fn machine_grep(
         })
         .await?;
     Ok(Json(g))
+}
+
+/// Keep a snapshot until this user removes their pin.
+#[utoipa::path(
+    put, path = "/v1/machines/{id}/pins/{fs_id}", tag = "fs", operation_id = "pin_snapshot",
+    extensions(("x-roles" = json!(["project:viewer"])), ("x-resource" = json!({"kind":"machine", "path":"id"}))),
+    params(("id" = Uuid, Path), ("fs_id" = String, Path)),
+    request_body = anastro_api_types::dwfs::UserPin,
+    responses((status = 204), (status = 404, body = Problem), (status = 409, body = Problem))
+)]
+async fn pin_snapshot(
+    State(state): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path((id, fs_id)): Path<(Uuid, String)>,
+    Json(req): Json<anastro_api_types::dwfs::UserPin>,
+) -> Result<StatusCode, ApiError> {
+    if p.user().is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "pins belong to people",
+        ));
+    }
+    if req.note.as_ref().is_some_and(|n| n.len() > 4096) {
+        return Err(bad("pin note exceeds 4096 bytes"));
+    }
+    let db = database(&state)?;
+    let (_, ws) = machine(db, id).await?;
+    let (snapshot, _) = snapshot(db, &p, ws, &fs_id).await?;
+    catalog::pin(
+        &mut *db.write().await?,
+        &snapshot,
+        &p.subject(),
+        req.note.as_deref(),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove only the caller's pin. Other people's pins remain retention roots.
+#[utoipa::path(
+    delete, path = "/v1/machines/{id}/pins/{fs_id}", tag = "fs", operation_id = "unpin_snapshot",
+    extensions(("x-roles" = json!(["project:viewer"])), ("x-resource" = json!({"kind":"machine", "path":"id"}))),
+    params(("id" = Uuid, Path), ("fs_id" = String, Path)), responses((status = 204), (status = 404, body = Problem))
+)]
+async fn unpin_snapshot(
+    State(state): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path((id, fs_id)): Path<(Uuid, String)>,
+) -> Result<StatusCode, ApiError> {
+    if p.user().is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "pins belong to people",
+        ));
+    }
+    let db = database(&state)?;
+    let (_, ws) = machine(db, id).await?;
+    let (snapshot, _) = snapshot(db, &p, ws, &fs_id).await?;
+    if !catalog::unpin(&mut *db.write().await?, &snapshot, &p.subject()).await? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no pin of yours on this snapshot",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// List the caller's pins in this machine's workspace.
+#[utoipa::path(
+    get, path = "/v1/machines/{id}/pins", tag = "fs", operation_id = "list_snapshot_pins",
+    extensions(("x-roles" = json!(["project:viewer"])), ("x-resource" = json!({"kind":"machine", "path":"id"}))),
+    params(("id" = Uuid, Path)), responses((status = 200, body = [anastro_api_types::dwfs::SnapshotPin]))
+)]
+async fn list_snapshot_pins(
+    State(state): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<anastro_api_types::dwfs::SnapshotPin>>, ApiError> {
+    if p.user().is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "pins belong to people",
+        ));
+    }
+    let db = database(&state)?;
+    let (_, ws) = machine(db, id).await?;
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as("select p.snapshot_id, p.note from dwfs.pins p join dwfs.snapshots s on s.id = p.snapshot_id where s.workspace_id = $1 and p.owner = $2 order by p.snapshot_id")
+        .bind(ws).bind(p.subject()).fetch_all(&mut *db.read().await?).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(snapshot, note)| anastro_api_types::dwfs::SnapshotPin { snapshot, note })
+            .collect(),
+    ))
+}
+
+/// Authorize this enrolled workstation to mount a retained Portable snapshot read-only.
+/// The grant expires quickly and the workstation must renew it through this authenticated API.
+#[utoipa::path(post, path = "/v1/machines/{id}/mount", tag = "fs", operation_id = "mount_snapshot",
+    extensions(("x-roles" = json!(["project:viewer"])), ("x-resource" = json!({"kind":"machine", "path":"id"}))),
+    params(("id" = Uuid, Path)), request_body = anastro_api_types::dwfs::MountSnapshot,
+    responses((status = 204), (status = 404, body = Problem)))]
+async fn mount_snapshot(
+    State(state): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Extension(anastro_iroh_transport::Peer(peer)): Extension<anastro_iroh_transport::Peer>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<anastro_api_types::dwfs::MountSnapshot>,
+) -> Result<StatusCode, ApiError> {
+    if p.user().is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "workstation mounts require a user device",
+        ));
+    }
+    let db = database(&state)?;
+    let (_, ws) = machine(db, id).await?;
+    let (snapshot, workspace) = snapshot(db, &p, ws, &req.snapshot).await?;
+    let mut conn = db.write().await?;
+    let snap = catalog::get_snapshot(&mut conn, &snapshot).await?;
+    if !snap.portable {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "snapshot is not Portable",
+        ));
+    }
+    catalog::grant_ro(
+        &mut conn,
+        workspace,
+        &peer.to_string(),
+        OffsetDateTime::now_utc() + time::Duration::minutes(2),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -1,3 +1,4 @@
+import { pruneRetention } from "./retention";
 // Hosts threads on Pi Durable (§14.9).
 //
 // A thread is a Pi conversation. A thread and the threads forked from it share
@@ -163,6 +164,7 @@ export type HostOptions = {
   /** The model provider for a thread; defaults to the inference gateway. Tests swap in a fake. */
   provider?(thread: string, model: string): Provider;
   leaseTtlMs?: number;
+  rolledBackRetentionMs?: number;
   /** Close a session nothing runs in after this long. */
   idleMs?: number;
   now?(): number;
@@ -270,6 +272,18 @@ export class Host {
         for (const session of await orphaned(this.opts.sql)) {
           if (!this.sessions.has(session)) await this.open(session).catch(() => undefined);
         }
+        const retention = this.opts.rolledBackRetentionMs ?? 30 * 86400_000;
+        const expired = await this.opts.sql<{session_id:string}[]>`
+          select distinct p.session_id from pi.branches b join pi.threads p on p.thread_id=b.thread_id
+          left join pi.leases l on l.session_id=p.session_id
+          where b.created_at < now()-${retention} * interval '1 millisecond'
+            and (l.session_id is null or l.expires_at<now()) limit 16`;
+        for (const {session_id} of expired) if (!this.sessions.has(session_id)) await this.open(session_id).catch(()=>undefined);
+        await this.pauseRevoked();
+        for (const open of this.sessions.values()) {
+          const session = await open;
+          await pruneRetention(this.opts.sql, session.id, session.fence.holder, session.fence.epoch, this.opts.rolledBackRetentionMs ?? 30 * 86400_000);
+        }
         await this.closeIdle();
       } catch (error) {
         console.error("recovery:", error);
@@ -277,6 +291,22 @@ export class Host {
     };
     this.recoveryTimer = setInterval(tick, intervalMs);
     void tick();
+  }
+
+  /** A revocation is durable in Postgres, so every session holder catches it after failover too. */
+  async pauseRevoked() {
+    for (const open of this.sessions.values()) await this.pauseRevokedSession(await open);
+  }
+
+  private async pauseRevokedSession(session: OpenSession) {
+    const revoked = await this.opts.sql<{ id: string }[]>`
+      select id from threads.threads where id = any(${[...session.threads.keys()]}) and access_revoked_at is not null`;
+    for (const { id } of revoked) {
+      const row = session.threads.get(id);
+      if (!row) continue;
+      await (await this.conversation(session, row)).abort(context, { background: true });
+      await this.refresh(session, id);
+    }
   }
 
   async stop() {
@@ -333,6 +363,15 @@ export class Host {
       const [h] = await sql<{ holder: string }[]>`select holder from pi.leases where session_id = ${id}`;
       throw new HeldElsewhere(id, h?.holder ?? "another sidecar");
     }
+    // Fence unfinished tasks before the Harness can schedule recovered work.
+    await sql.begin(async (tx) => {
+      await tx`select 1 from pi.leases where session_id=${id} and holder=${fence.holder} and epoch=${fence.epoch} for update`;
+      await tx`with recursive revoked(id) as (
+        select p.conversation_id from pi.threads p join threads.threads t on t.id=p.thread_id where p.session_id=${id} and t.access_revoked_at is not null
+        union select c.id from pi.conversations c join revoked r on c.owner_conversation_id=r.id where c.session_id=${id}
+      ) update pi.tasks set abort_requested=true, record=(record::jsonb || '{"abortRequested":true}'::jsonb)::text
+        where session_id=${id} and status <> 'terminal' and conversation_id in (select id from revoked)`;
+    });
     const storage = await PostgresStorage.open(sql, id, fence);
     const models = createModels();
     let session!: OpenSession;
@@ -414,6 +453,7 @@ export class Host {
     );
     void harness.closed.then(() => void this.closeSession(id, false));
     await this.refreshMcp(session, true);
+    await this.pauseRevokedSession(session);
     harness.resume();
     return session;
   }
@@ -536,8 +576,9 @@ export class Host {
     // An approval or question whose call no longer runs (a restart interrupted it) isn't waiting for anyone.
     const waiting = pending(approvals).filter((a) => running.has(a.callId));
     const asking = pendingQuestions(questions).filter((q) => running.has(q.callId));
+    const revoked = await this.opts.sql`select 1 from threads.threads where id=${row.thread_id} and access_revoked_at is not null`;
     const status: ThreadStatus =
-      row.status === "archived"
+      revoked.length ? "failed" : row.status === "archived"
         ? "archived"
         : waiting.length > 0 || asking.length > 0
           ? "waiting"
@@ -553,7 +594,7 @@ export class Host {
       session_id: row.session_id,
       conversation_id: row.conversation_id,
       status,
-      ...(live?.runFailure ? { run_failure: live.runFailure.reason } : {}),
+      ...(revoked.length ? {run_failure:"Paused because the acting-as user's access was revoked. An editor must take over this thread to continue."} : live?.runFailure ? { run_failure: live.runFailure.reason } : {}),
       pending_approvals: waiting,
       pending_questions: asking,
       branches: [...branches],
@@ -823,6 +864,11 @@ export class Host {
     return conversation;
   }
 
+  private async requireAccess(thread: string) {
+    const rows = await this.opts.sql`select 1 from threads.threads where id = ${thread} and access_revoked_at is not null`;
+    if (rows.length) throw new HostError(409, "thread paused because its acting-as user's access was revoked; an editor must take it over");
+  }
+
   private notArchived(row: Row) {
     if (row.status === "archived") throw new HostError(409, `thread ${row.thread_id} is archived`);
   }
@@ -836,6 +882,7 @@ export class Host {
   async submit(thread: string, req: Submit): Promise<{ submission_id: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     const conversation = await this.conversation(session, row);
     const requestId = req.mode === "queue" ? (req.request_id ?? crypto.randomUUID()) : `${STEER}${req.request_id ?? crypto.randomUUID()}`;
     const draft: SubmissionDraft = {
@@ -908,6 +955,7 @@ export class Host {
   async activity(thread: string, req: Activity): Promise<{ submission_id: number; conversation_id: number; at: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     const conversation = await this.conversation(session, row);
     const shown = await conversation.submit(
       {
@@ -957,6 +1005,7 @@ export class Host {
   async compact(thread: string, req: { instructions?: string }): Promise<ThreadState> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     await (await this.conversation(session, row)).compact(req.instructions, context);
     session.lastBusy = Date.now();
     return this.refresh(session, thread);
@@ -978,6 +1027,7 @@ export class Host {
   async clear(thread: string): Promise<ThreadState> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     const conversation = await this.conversation(session, row);
     const live = (await session.harness.snapshot(LiveDoc, row.conversation_id as ConversationId, context)) as LiveState | undefined;
     if (live?.run !== undefined) throw new HostError(409, "the thread is working: stop it, or wait for it to finish");
@@ -1008,6 +1058,7 @@ export class Host {
   async setAccess(thread: string, access: Access): Promise<ThreadState> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     row.access = access;
     await this.opts.sql`update pi.threads set access = ${access}, updated_at = now() where thread_id = ${thread}`;
     return this.refresh(session, thread);
@@ -1027,6 +1078,7 @@ export class Host {
   async editQueued(thread: string, id: number, req: EditQueued): Promise<ThreadState> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     const conversationId = row.conversation_id as ConversationId;
     const inbox = (await session.harness.snapshot(InboxDoc, conversationId, context)) as InboxState | undefined;
     const names = (await this.queuedOf(row, inbox)).find((q) => q.id === id)?.attachments ?? [];
@@ -1081,6 +1133,7 @@ export class Host {
   async steerQueued(thread: string, id: number): Promise<{ submission_id: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     const inbox = (await session.harness.snapshot(InboxDoc, row.conversation_id as ConversationId, context)) as InboxState | undefined;
     // Items only leave the inbox from here on: one not there now is refused below, as it isn't queued.
     const item = inbox?.items.find((i) => i.id === id);
@@ -1116,6 +1169,7 @@ export class Host {
   async retry(thread: string, settings: Settings & { request_id?: string; expected_entry?: number; expected_conversation?: number } = {}): Promise<{ submission_id: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     const conversation = await this.conversation(session, row);
     const live = (await session.harness.snapshot(LiveDoc, conversation.id, context)) as LiveState | undefined;
     if (live?.run) throw new HostError(409, "the thread is busy");
@@ -1190,6 +1244,8 @@ export class Host {
     if (left[0]!.n === 0) {
       await this.closeSession(row.session_id, true);
       await sql`delete from pi.sessions where id = ${row.session_id}`;
+    } else {
+      await pruneRetention(sql, session.id, session.fence.holder, session.fence.epoch, this.opts.rolledBackRetentionMs ?? 30 * 86400_000);
     }
   }
 
@@ -1239,6 +1295,7 @@ export class Host {
   async rollback(thread: string, req: { to_entry: number; conversation_id?: number }): Promise<ThreadState & { previous_conversation_id: number }> {
     const { session, row } = await this.sessionOf(thread);
     this.notArchived(row);
+    await this.requireAccess(row.thread_id);
     const current = await this.conversation(session, row);
     const sourceId = req.conversation_id ?? row.conversation_id;
     if (sourceId !== row.conversation_id) {
@@ -1258,7 +1315,7 @@ export class Host {
       await tx`update pi.threads set conversation_id = ${fork.id}, updated_at = now() where thread_id = ${thread}`;
       await tx`
         insert into pi.branches (thread_id, conversation_id, left_at_entry)
-        values (${thread}, ${previous}, ${req.to_entry}) on conflict do nothing`;
+        values (${thread}, ${previous}, ${req.to_entry}) on conflict (thread_id, conversation_id) do update set created_at = now(), left_at_entry = excluded.left_at_entry`;
       await tx`delete from pi.branches where thread_id = ${thread} and conversation_id = ${fork.id}`;
     });
     session.byConversation.delete(previous);

@@ -188,6 +188,7 @@ dependencies = [
  "anastro-inference",
  "anastro-integrations",
  "anastro-iroh-transport",
+ "anastro-keyd",
  "anastro-objstore",
  "anastro-scheduler",
  "anastro-secretd",
@@ -342,14 +343,17 @@ dependencies = [
  "anastro-dwfs-engine",
  "anastro-guest",
  "anyhow",
+ "async-trait",
  "fuser",
  "libc",
  "parking_lot",
  "rustix",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
+ "zerofs_nfsserve",
 ]
 
 [[package]]
@@ -650,14 +654,19 @@ name = "anastroctl"
 version = "0.1.0"
 dependencies = [
  "age",
+ "anastro-agent-proto",
  "anastro-api",
  "anastro-api-types",
  "anastro-config",
  "anastro-db",
+ "anastro-dwfs-engine",
+ "anastro-dwfs-frontends",
+ "anastro-dwfsd",
  "anastro-fakehost",
  "anastro-iroh-transport",
  "anastro-scheduler",
  "anyhow",
+ "async-trait",
  "axum",
  "clap",
  "data-encoding",
@@ -678,11 +687,13 @@ dependencies = [
  "time",
  "tokio",
  "tokio-tungstenite",
+ "tokio-util",
  "toml 1.1.8+spec-1.1.0",
  "toml_edit",
  "tower",
  "uuid",
  "yrs",
+ "zerofs_nfsserve",
 ]
 
 [[package]]
@@ -1228,6 +1239,15 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+
+[[package]]
+name = "bytestream"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04f720842a717d6afaf69fee2dc69b771edc165f12cc3eb1b0e8eeef53a86454"
+dependencies = [
+ "byteorder",
+]
 
 [[package]]
 name = "cbc"
@@ -2244,6 +2264,16 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+
+[[package]]
+name = "filetime"
+version = "0.2.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-crate"
@@ -4271,6 +4301,17 @@ name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "num-integer"
@@ -8091,6 +8132,25 @@ dependencies = [
  "quote",
  "syn 3.0.9",
  "synstructure 0.14.0",
+]
+
+[[package]]
+name = "zerofs_nfsserve"
+version = "0.19.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "byteorder",
+ "bytestream",
+ "filetime",
+ "futures",
+ "num-derive",
+ "num-traits",
+ "smallvec",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-attributes",
 ]
 
 [[package]]

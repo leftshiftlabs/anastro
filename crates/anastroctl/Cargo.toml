@@ -16,6 +16,13 @@ yrs.workspace = true
 # that work yet, so keep the source pinned to an exact commit.
 age = { git = "https://github.com/str4d/rage.git", rev = "b5b68c4f4f7ea5c368bc060f6fe0237549c3a13f", version = "0.12.1", features = ["armor"] }
 anastro-api-types.workspace = true
+anastro-agent-proto.workspace = true
+anastro-dwfsd.workspace = true
+anastro-dwfs-engine.workspace = true
+anastro-dwfs-frontends.workspace = true
+async-trait.workspace = true
+tokio-util = "0.7"
+zerofs_nfsserve = "0.19.1"
 anastro-config.workspace = true
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
@@ -30,7 +37,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rpassword = "7.5.4"
-rustix = { version = "1", features = ["termios"] }
+rustix = { version = "1", features = ["termios", "process"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true

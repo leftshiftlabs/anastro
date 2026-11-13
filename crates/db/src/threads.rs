@@ -393,7 +393,7 @@ pub async fn take_over(db: &Db, id: Uuid, user: Uuid) -> Result<bool, sqlx::Erro
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let previous: Option<(Uuid,)> = sqlx::query_as(
-        "update threads.threads t set acting_as = $2 from threads.threads old \
+        "update threads.threads t set acting_as = $2, access_revoked_at = null from threads.threads old \
          where t.id = $1 and old.id = t.id and t.archived_at is null returning old.acting_as",
     )
     .bind(id)
@@ -444,7 +444,7 @@ pub async fn mint_token(
     let mut conn = db.write().await?;
     let minted = sqlx::query(
         "insert into threads.tokens (hash, thread_id, expires_at) \
-         select $1, id, $3 from threads.threads where id = $2 and archived_at is null",
+         select $1, id, $3 from threads.threads where id = $2 and archived_at is null and access_revoked_at is null",
     )
     .bind(hash(&token))
     .bind(thread)
@@ -479,7 +479,7 @@ pub async fn identify_token(db: &Db, token: &str) -> Result<Option<ThreadIdentit
     let row: Option<(Uuid, Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
         "select t.id, t.project_id, t.acting_as, k.hash from threads.tokens k \
          join threads.threads t on t.id = k.thread_id \
-         where k.hash = $1 and k.expires_at > now() and t.archived_at is null",
+         where k.hash = $1 and k.expires_at > now() and t.archived_at is null and t.access_revoked_at is null",
     )
     .bind(hash(token))
     .fetch_optional(&mut *conn)

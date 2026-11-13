@@ -89,6 +89,9 @@ pub async fn shred(db: &Db, org: Uuid) -> Result<bool, sqlx::Error> {
     .rows_affected()
         == 1;
     if done {
+        sqlx::query("update dwfs.grants set revoked_at = now(), generation = generation + 1 where workspace_id in (select id from dwfs.workspaces where org_id = $1)").bind(org).execute(&mut *tx).await?;
+        sqlx::query("update dwfs.leases set released_at = now(), expires_at = least(expires_at, now()) where org_id = $1 and released_at is null").bind(org).execute(&mut *tx).await?;
+        sqlx::query("update dwfs.branches set epoch = epoch + 1 where workspace_id in (select id from dwfs.workspaces where org_id = $1)").bind(org).execute(&mut *tx).await?;
         anastro_db::emit_event(
             &mut *tx,
             "key.kek_shredded",

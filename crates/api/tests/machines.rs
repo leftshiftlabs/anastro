@@ -4223,3 +4223,43 @@ async fn archive_expiry_skips_a_workspace_while_a_pin_commits(pool: PgPool) {
     );
     assert_ne!(c.machine(&made["id"]).await["desired_state"], "destroyed");
 }
+
+
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn user_snapshot_pins_are_project_scoped_and_owned(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool.clone()).await;
+    let (host, _) = two_hosts(&c).await;
+    let m = c.running_on_cp1(&host, "pinned").await;
+    let path = format!("/v1/machines/{}", m["id"].as_str().unwrap());
+    let (status, checkpoint) = c.post(&format!("{path}/checkpoint"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{checkpoint}");
+    let snapshot = checkpoint["fs_id"].as_str().unwrap();
+    let pin = format!("{path}/pins/{snapshot}");
+    let (status, body) = c
+        .call(
+            Method::PUT,
+            &pin,
+            Some(c.alice),
+            Some(json!({"note":"release"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(c.get(&format!("{path}/pins")).await[0]["note"], "release");
+    let (status, _) = c.call(Method::DELETE, &pin, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = c
+        .call(
+            Method::PUT,
+            &format!("{path}/pins/{}", "00".repeat(32)),
+            Some(c.alice),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = c.call(Method::DELETE, &pin, Some(c.alice), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(c.get(&format!("{path}/pins")).await, json!([]));
+}
+
+

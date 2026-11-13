@@ -675,3 +675,85 @@ async fn commits_write_checkpoint_links(pool: PgPool) {
         "{deleted:?}"
     );
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn peer_reads_recheck_org_runner_grant_and_writer_epoch(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let org = Uuid::now_v7();
+    sqlx::query("insert into auth.orgs(id,name) values($1,'peers')")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (a, b) = (
+        SecretKey::generate().public(),
+        SecretKey::generate().public(),
+    );
+    let signer = Arc::new(LeaseSigner::new(SecretKey::generate()));
+    let app = dwfs_app(DwfsState {
+        db: db.clone(),
+        signer: Some(signer.clone()),
+        timing: LeaseTiming::default(),
+        credentials: None,
+        store: None,
+        links: None,
+    });
+    let mut conn = db.write().await.unwrap();
+    let ws = catalog::create_workspace(&mut conn, org, "peer")
+        .await
+        .unwrap();
+    for peer in [a, b] {
+        catalog::grant(
+            &mut conn,
+            ws.workspace,
+            &peer.to_string(),
+            LeaseMode::Rw,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let l = catalog::acquire_lease(
+        &mut conn,
+        &a.to_string(),
+        &catalog::Target::Branch(ws.branch),
+        LeaseMode::Rw,
+        LeaseTiming::default(),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let token = signer.sign(&l.claims(OffsetDateTime::now_utc()));
+    let body = json!({"token":token,"peer":a.to_string(),"org":org});
+    let request = |body: Value| {
+        call(
+            &app,
+            Method::POST,
+            "/v1/leases/authorize-peer",
+            Some(b),
+            Some(body),
+        )
+    };
+    assert_eq!(request(body.clone()).await.0, StatusCode::NO_CONTENT);
+    let mut wrong = body.clone();
+    wrong["peer"] = json!(b.to_string());
+    assert_eq!(request(wrong).await.0, StatusCode::FORBIDDEN);
+    let mut wrong = body.clone();
+    wrong["org"] = json!(Uuid::now_v7());
+    assert_eq!(request(wrong).await.0, StatusCode::FORBIDDEN);
+    sqlx::query("update dwfs.branches set epoch=epoch+1 where id=$1")
+        .bind(ws.branch)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(request(body.clone()).await.0, StatusCode::FORBIDDEN);
+    sqlx::query("update dwfs.branches set epoch=epoch-1 where id=$1")
+        .bind(ws.branch)
+        .execute(&pool)
+        .await
+        .unwrap();
+    catalog::revoke_grant(&mut db.write().await.unwrap(), ws.workspace, &a.to_string())
+        .await
+        .unwrap();
+    assert_eq!(request(body).await.0, StatusCode::FORBIDDEN);
+}

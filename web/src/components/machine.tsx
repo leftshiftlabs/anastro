@@ -1,7 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { ChevronDown, FileDiff, Hexagon, PanelRight, Pause, Play, SquareTerminal, Trash2, Unlink } from "lucide-react";
+import { ChevronDown, FileDiff, Hexagon, PanelRight, Pause, Pin, PinOff, Play, SquareTerminal, Trash2, Unlink } from "lucide-react";
 import { useMachineAction } from "@/api/machines";
+import { api, call, errorMessage } from "@/api/client";
+import { notify } from "./notices";
 import { machineHistoryQuery } from "@/api/queries";
 import type { Machine } from "@/api/types";
 import { bytes, duration, ago, short } from "@/lib/format";
@@ -191,12 +193,21 @@ function Group({ title, children, list }: { title: string; children: React.React
 function Snapshots({ machine: m }: { machine: Machine }) {
   const history = useQuery({ ...machineHistoryQuery(m.id, m.head), enabled: !!m.workspace });
   const inspectDiff = useUi((s) => s.inspectDiff);
+  const cache = useQueryClient();
+  const pins = useQuery({ queryKey: ["snapshot-pins", m.id], enabled: !!m.workspace,
+    queryFn: () => call(api.GET("/v1/machines/{id}/pins", { params: { path: { id: m.id } } })) });
+  const pin = useMutation({ mutationFn: async ({ fs_id, remove }: { fs_id: string; remove: boolean }) => {
+    const params = { path: { id: m.id, fs_id } };
+    if (remove) await call(api.DELETE("/v1/machines/{id}/pins/{fs_id}", { params }));
+    else await call(api.PUT("/v1/machines/{id}/pins/{fs_id}", { params, body: {} }));
+  }, onSuccess: () => cache.invalidateQueries({ queryKey: ["snapshot-pins", m.id] }),
+    onError: (e) => notify(`Couldn't change the snapshot pin: ${errorMessage(e)}`) });
   const list = (history.data ?? []).slice(0, 8);
   if (!m.workspace || list.length === 0) return null;
   return (
     <Group title="Snapshots" list>
       {list.map((s) => (
-        <li key={s.fs_id}>
+        <li key={s.fs_id} className="flex items-center">
           <button
             type="button"
             disabled={!s.parent}
@@ -215,6 +226,12 @@ function Snapshots({ machine: m }: { machine: Machine }) {
               {s.committed_at ? ago(s.committed_at) : s.state}
             </span>
           </button>
+          <Button variant="ghost" size="icon-xs" disabled={pin.isPending || pins.isPending || pins.isError}
+            aria-label={pins.data?.some((p) => p.snapshot === s.fs_id) ? "Unpin snapshot" : "Pin snapshot"}
+            title={pins.data?.some((p) => p.snapshot === s.fs_id) ? "Remove your retention pin" : "Keep this snapshot until you unpin it"}
+            onClick={() => pin.mutate({ fs_id: s.fs_id, remove: pins.data?.some((p) => p.snapshot === s.fs_id) ?? false })}>
+            {pins.data?.some((p) => p.snapshot === s.fs_id) ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+          </Button>
         </li>
       ))}
     </Group>

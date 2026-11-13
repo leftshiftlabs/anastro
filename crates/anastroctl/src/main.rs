@@ -6,6 +6,7 @@ mod config;
 mod drain;
 mod etcd_pki;
 mod fs;
+mod fs_mount;
 mod inference;
 mod integrations;
 mod machines;
@@ -814,9 +815,15 @@ enum BundleCmd {
     /// A new one in the bundle, sent to every node, every data key
     /// re-wrapped with it, and the old one dropped.
     Rekey {
-        /// The KEK (the only key this rotates).
-        #[arg(long, required = true)]
+        #[arg(
+            long,
+            required_unless_present = "dwfs_root",
+            conflicts_with = "dwfs_root"
+        )]
         kek: bool,
+        /// Rewrap org KEKs with a new DWFS root, keeping every workspace readable.
+        #[arg(long, required_unless_present = "kek")]
+        dwfs_root: bool,
     },
 }
 
@@ -1304,13 +1311,13 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         ClusterCmd::Bundle {
-            cmd: BundleCmd::Rekey { .. },
+            cmd: BundleCmd::Rekey { dwfs_root, .. },
         } => {
             let repo = Repo::load(&ctx.dir)?;
             let id = secrets::identity(&ctx.identity)?;
             let operator = ctx.open(true).await?;
             let device = ctx.session().await?;
-            let result = secret_store::rekey(&operator, &device, &repo, &id).await;
+            let result = secret_store::rekey(&operator, &device, &repo, &id, dwfs_root).await;
             operator.close().await;
             device.close().await;
             result.map(|()| ExitCode::SUCCESS)

@@ -172,23 +172,36 @@ pub async fn rekey(
     device: &Session,
     repo: &Repo,
     identity: &age::x25519::Identity,
+    root: bool,
 ) -> anyhow::Result<()> {
-    let mut bundle = secrets::load(repo, identity)?;
-    if bundle.contains_key(SECRETS_PREVIOUS_KEK) {
-        eprintln!("{BUNDLE} holds {SECRETS_PREVIOUS_KEK}: going on with the rekey it started");
+    let (key, previous, endpoint) = if root {
+        (
+            anastro_config::DWFS_ROOT_KEY,
+            anastro_config::DWFS_PREVIOUS_ROOT_KEY,
+            "/v1/fs/rekey",
+        )
     } else {
-        let old = bundle.get(SECRETS_KEK).cloned().with_context(|| {
-            format!("{BUNDLE} has no {SECRETS_KEK}: `anastroctl cluster bundle init`")
-        })?;
+        (
+            SECRETS_KEK,
+            SECRETS_PREVIOUS_KEK,
+            "/v1/cluster/secrets/rekey",
+        )
+    };
+    let mut bundle = secrets::load(repo, identity)?;
+    if bundle.contains_key(previous) {
+        eprintln!("{BUNDLE} holds {previous}: going on with the rekey it started");
+    } else {
+        let old = bundle
+            .get(key)
+            .cloned()
+            .with_context(|| format!("{BUNDLE} has no {key}: `anastroctl cluster bundle init`"))?;
         let mut new = [0u8; 32];
         getrandom::fill(&mut new).map_err(|e| anyhow::anyhow!("random: {e}"))?;
-        bundle.insert(SECRETS_PREVIOUS_KEK.into(), old);
-        bundle.insert(SECRETS_KEK.into(), data_encoding::HEXLOWER.encode(&new));
+        bundle.insert(previous.into(), old);
+        bundle.insert(key.into(), data_encoding::HEXLOWER.encode(&new));
         // Before any node has it: whatever fails next, the bundle opens both.
         secrets::save(repo, &bundle)?;
-        eprintln!(
-            "wrote {BUNDLE} with a new {SECRETS_KEK}, and the old one as {SECRETS_PREVIOUS_KEK}"
-        );
+        eprintln!("wrote {BUNDLE} with a new {key}, and the old one as {previous}");
     }
     secrets::unseal(operator, repo, &bundle, &[]).await?;
 
@@ -199,7 +212,13 @@ pub async fn rekey(
             .node
             .as_ref()
             .is_some_and(|n| n.roles.contains(&Role::Controlplane));
-        if cp && cfg.secrets.store {
+        if cp
+            && (if root {
+                cfg.filesystem.enabled
+            } else {
+                cfg.secrets.store
+            })
+        {
             nodes.push(node.name);
         }
     }
@@ -210,7 +229,7 @@ pub async fn rekey(
     for node in &nodes {
         loop {
             match device
-                .call::<RekeyStatus>(Some(node), Method::POST, "/v1/cluster/secrets/rekey", None)
+                .call::<RekeyStatus>(Some(node), Method::POST, endpoint, None)
                 .await
             {
                 // Holding the KEK before, it restarted with the new one.
@@ -237,31 +256,26 @@ pub async fn rekey(
     // Once more, now that every node is on the new KEK: what a node still
     // on the old one wrote meanwhile.
     let st: RekeyStatus = device
-        .call(
-            Some(&first),
-            Method::POST,
-            "/v1/cluster/secrets/rekey",
-            None,
-        )
+        .call(Some(&first), Method::POST, endpoint, None)
         .await?;
     if st.remaining > 0 {
         bail!(
-            "{} secret versions are under a KEK none of {} holds; {SECRETS_PREVIOUS_KEK} stays until they're re-wrapped",
+            "{} secret versions are under a KEK none of {} holds; {previous} stays until they're re-wrapped",
             st.remaining,
             nodes.join(", ")
         );
     }
 
-    bundle.remove(SECRETS_PREVIOUS_KEK);
+    bundle.remove(previous);
     secrets::save(repo, &bundle)?;
-    let forget = serde_json::json!({ "values": {}, "remove": [SECRETS_PREVIOUS_KEK] });
+    let forget = serde_json::json!({ "values": {}, "remove": [previous] });
     for node in &nodes {
         let _: SecretsStatus = operator
             .call_node(Some(node), Method::PUT, "/v1/secrets", Some(&forget))
             .await?;
     }
     println!(
-        "every data key is under KEK {}; {SECRETS_PREVIOUS_KEK} is gone from {BUNDLE} and {}. Commit {BUNDLE}",
+        "every data key is under KEK {}; {previous} is gone from {BUNDLE} and {}. Commit {BUNDLE}",
         st.kek,
         nodes.join(", ")
     );

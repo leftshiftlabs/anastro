@@ -58,6 +58,10 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_KEYD_ROOT_KEY_FILE")]
     root_key_file: PathBuf,
 
+    /// Previous root during a rolling rotation. Removed only after every node has the new root.
+    #[arg(long, env = "ANASTRO_KEYD_PREVIOUS_ROOT_KEY_FILE")]
+    previous_root_key_file: Option<PathBuf>,
+
     /// The lease signing key (`dwfs/lease_signing_key`); only its public half
     /// is kept, to verify tokens with.
     #[arg(long, env = "ANASTRO_KEYD_LEASE_KEY_FILE")]
@@ -81,11 +85,80 @@ pub struct Keyd {
     db: Db,
     root: Key,
     verifier: LeaseVerifier,
+    previous: Option<Key>,
 }
 
 impl Keyd {
     pub fn new(db: Db, root: Key, verifier: LeaseVerifier) -> Arc<Self> {
-        Arc::new(Self { db, root, verifier })
+        Self::with_previous(db, root, verifier, None)
+    }
+
+    pub fn with_previous(
+        db: Db,
+        root: Key,
+        verifier: LeaseVerifier,
+        previous: Option<Key>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            root,
+            verifier,
+            previous,
+        })
+    }
+
+    /// Rewrap KEKs atomically. CAS protects concurrent nodes, shredding and retries.
+    pub async fn rekey(&self) -> Result<anastro_api_types::secrets::RekeyStatus, KeyError> {
+        let mut rewrapped = 0;
+        if let Some(previous) = &self.previous {
+            loop {
+                let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as("select org_id, sealed from keyd.org_keks where root_key_id = $1 and sealed is not null limit 256")
+                    .bind(previous.id().as_slice()).fetch_all(self.db.pool()).await?;
+                if rows.is_empty() {
+                    break;
+                }
+                for (org, sealed) in rows {
+                    let aad = crypto::kek_aad(org);
+                    let plain = previous.open(&aad, &sealed).ok_or_else(|| {
+                        KeyError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "an org KEK won't open with the previous root",
+                        )
+                    })?;
+                    if plain.len() != 32 {
+                        return Err(KeyError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "invalid KEK length",
+                        ));
+                    }
+                    let new = self.root.seal(&aad, &plain);
+                    let mut conn = self.db.write().await?;
+                    let mut tx = conn.begin().await?;
+                    let done = sqlx::query("update keyd.org_keks set sealed = $3, root_key_id = $4 where org_id = $1 and sealed = $2 and root_key_id = $5 and shredded_at is null")
+                        .bind(org).bind(&sealed).bind(&new).bind(self.root.id().as_slice()).bind(previous.id().as_slice()).execute(&mut *tx).await?.rows_affected();
+                    if done > 0 {
+                        anastro_db::emit_event(&mut *tx, "key.root_rotated", &format!("org:{org}"), serde_json::json!({"root": data_encoding::HEXLOWER.encode(&self.root.id())})).await?;
+                    }
+                    tx.commit().await?;
+                    rewrapped += done;
+                }
+            }
+        }
+        let remaining: i64 = sqlx::query_scalar(
+            "select count(*) from keyd.org_keks where sealed is not null and root_key_id <> $1",
+        )
+        .bind(self.root.id().as_slice())
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(anastro_api_types::secrets::RekeyStatus {
+            kek: data_encoding::HEXLOWER.encode(&self.root.id()),
+            previous: self
+                .previous
+                .as_ref()
+                .map(|p| data_encoding::HEXLOWER.encode(&p.id())),
+            rewrapped,
+            remaining: remaining as u64,
+        })
     }
 
     /// The org's KEK, unsealed.
@@ -95,23 +168,28 @@ impl Keyd {
                 sealed,
                 root_key_id,
             } => {
-                if root_key_id != self.root.id() {
-                    tracing::error!(%org, "the org's KEK is sealed with another root key");
-                    return Err(KeyError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "the org's KEK is sealed with another DWFS root key than this node's",
-                    ));
-                }
-                let plain = self
-                    .root
-                    .open(&crypto::kek_aad(org), &sealed)
-                    .ok_or_else(|| {
-                        KeyError::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "the org's KEK won't open",
-                        )
-                    })?;
-                Ok(Key::from_slice(&plain).expect("a KEK is 32 bytes"))
+                let root = if root_key_id == self.root.id() {
+                    &self.root
+                } else {
+                    self.previous
+                        .as_ref()
+                        .filter(|p| root_key_id == p.id())
+                        .ok_or_else(|| {
+                            KeyError::new(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "the org's KEK is sealed with a DWFS root this node doesn't hold",
+                            )
+                        })?
+                };
+                let plain = root.open(&crypto::kek_aad(org), &sealed).ok_or_else(|| {
+                    KeyError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "the org's KEK won't open",
+                    )
+                })?;
+                Key::from_slice(&plain).ok_or_else(|| {
+                    KeyError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid KEK length")
+                })
             }
             store::Kek::Shredded => Err(KeyError::new(StatusCode::GONE, "the org was shredded")),
             store::Kek::Missing => Err(KeyError::new(StatusCode::NOT_FOUND, "the org has no KEK")),
@@ -206,6 +284,10 @@ pub fn runner_app(keyd: Arc<Keyd>) -> Router {
 pub fn admin_app(keyd: Arc<Keyd>) -> Router {
     Router::new()
         .route("/v1/health", get(|| async { "ok" }))
+        .route(
+            "/v1/rekey",
+            post(|State(k): State<Arc<Keyd>>| async move { k.rekey().await.map(Json) }),
+        )
         .route("/v1/orgs/{org}/keys", post(generate))
         .route("/v1/orgs/{org}/kek", delete(shred))
         .with_state(keyd)
@@ -413,7 +495,18 @@ pub async fn run(args: Args, shutdown: impl Future<Output = ()>) -> anyhow::Resu
     let db = anastro_db::connect(&args.database_url, password.as_deref())
         .await
         .context("connecting to postgres")?;
-    let keyd = Keyd::new(db, root, verifier);
+    let previous = args
+        .previous_root_key_file
+        .as_deref()
+        .map(|p| {
+            Key::from_hex(&zeroize::Zeroizing::new(read_secret(p)?))
+                .context("dwfs/root_key_previous isn't 32 bytes, hex")
+        })
+        .transpose()?;
+    let keyd = Keyd::with_previous(db, root, verifier, previous);
+    keyd.rekey()
+        .await
+        .map_err(|e| anyhow::anyhow!("rewrapping org KEKs: {e}"))?;
 
     let forwarded = bind(&args.socket, 0o600)?;
     let admin = bind(&args.admin_socket, 0o660)?;

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 # netwatch 0.19.3 with a failed rebind retried (crates/netwatch/src/udp.rs,
 # `UdpSocket::rebind`), not ours to lint or test.
-exclude = ["crates/netwatch"]
+exclude = ["crates/netwatch", "crates/nfsserve"]
 
 [workspace.package]
 version = "0.1.0"
@@ -70,6 +70,7 @@ lto = true
 codegen-units = 1
 
 [patch.crates-io]
+zerofs_nfsserve = { path = "crates/nfsserve" }
 # netwatch 0.19.3 with one change (src/udp.rs): a failed rebind marks the socket
 # broken, so the next send or receive binds it again instead of it staying closed.
 netwatch = { path = "crates/netwatch" }

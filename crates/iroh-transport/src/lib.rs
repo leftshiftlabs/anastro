@@ -52,6 +52,7 @@ pub const API_ALPN: &[u8] = b"anastro/api/1";
 /// Node API (§5.4).
 pub const NODE_ALPN: &[u8] = b"anastro/node/1";
 /// DWFS control API for runners (§13.10), served by `apid`.
+pub const PEER_ALPN: &[u8] = b"dwfs-peer/1";
 pub const DWFS_ALPN: &[u8] = b"dwfs/1";
 /// Quorum unseal (§8.4): a sealed control-plane node asks a peer for its
 /// secrets. Open to endpoints that aren't enrolled, since a replaced node's
@@ -70,7 +71,7 @@ pub const MIGRATE_ALPN: &[u8] = b"anastro/migrate/1";
 
 /// ALPNs unenrolled peers may reach: each checks its callers itself.
 fn open_alpn(alpn: &[u8]) -> bool {
-    alpn == UNSEAL_ALPN || alpn == AGENT_ALPN || alpn == MIGRATE_ALPN
+    alpn == PEER_ALPN || alpn == UNSEAL_ALPN || alpn == AGENT_ALPN || alpn == MIGRATE_ALPN
 }
 
 /// The authenticated iroh peer of a request.

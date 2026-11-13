@@ -542,3 +542,60 @@ async fn the_engine_unwraps_what_keyd_wraps(pool: PgPool) {
         .unwrap();
     assert_eq!(got, mine);
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn root_rotation_preserves_keks_and_never_revives_a_shred(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    let org = org(&pool).await;
+    let wrapped = w.wrapped(org, KeyKind::Ock, None).await;
+    let rotated = Keyd::with_previous(
+        Db::from(pool.clone()),
+        Key::from_hex(&"09".repeat(32)).unwrap(),
+        w.signer.verifier(),
+        Some(Key::from_hex(&"07".repeat(32)).unwrap()),
+    );
+    let before: (Vec<u8>,) = sqlx::query_as("select sealed from keyd.org_keks where org_id=$1")
+        .bind(org)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let st = rotated.rekey().await.unwrap();
+    assert_eq!(st.rewrapped, 1);
+    assert_eq!(st.remaining, 0);
+    assert_eq!(rotated.rekey().await.unwrap().rewrapped, 0);
+    let after: (Vec<u8>,) = sqlx::query_as("select sealed from keyd.org_keks where org_id=$1")
+        .bind(org)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_ne!(before, after);
+    let old_kek = Key::from_hex(&"07".repeat(32))
+        .unwrap()
+        .open(
+            &[b"anastro/keyd/kek/1\0".as_slice(), org.as_bytes()].concat(),
+            &before.0,
+        )
+        .unwrap();
+    let new_kek = Key::from_hex(&"09".repeat(32))
+        .unwrap()
+        .open(
+            &[b"anastro/keyd/kek/1\0".as_slice(), org.as_bytes()].concat(),
+            &after.0,
+        )
+        .unwrap();
+    assert_eq!(*old_kek, *new_kek);
+    assert!(!wrapped.wrapped.is_empty());
+    let (status, _) = call(
+        admin_app(rotated.clone()),
+        Request::delete(format!("/v1/orgs/{org}/kek"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(rotated.rekey().await.unwrap().rewrapped, 0);
+    assert_eq!(
+        rotated.ensure_kek(org).await.err().unwrap().status,
+        StatusCode::GONE
+    );
+}

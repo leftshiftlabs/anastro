@@ -18,6 +18,7 @@ mod restore;
 mod secrets;
 pub mod services;
 mod storage;
+mod store_consumers;
 mod system;
 pub mod unseal;
 mod upgrade;

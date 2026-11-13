@@ -98,6 +98,10 @@ impl LinkWriter for ThreadLinks {
 pub fn router() -> OpenApiRouter<DwfsState> {
     OpenApiRouter::with_openapi(DwfsDoc::openapi())
         .routes(routes!(acquire_lease))
+        .routes(routes!(authorize_peer))
+        .routes(routes!(peer_routes))
+        .routes(routes!(transfer_lease))
+        .routes(routes!(handoff_target))
         .routes(routes!(renew_lease))
         .routes(routes!(release_lease))
         .routes(routes!(presign_puts))
@@ -897,4 +901,190 @@ async fn usage(
         tombstoned_bytes: u.tombstoned_bytes,
         computed_at: u.computed_at,
     }))
+}
+
+/// Check both runners' live grants and the requesting peer's signed lease before serving ciphertext.
+#[utoipa::path(post, path = "/v1/leases/authorize-peer", tag = "leases", operation_id = "authorize_peer",
+    extensions(("x-roles" = json!(["runner"]))), request_body = anastro_api_types::dwfs::PeerAuthorization,
+    responses((status = 204), (status = 403, body = Problem)))]
+async fn authorize_peer(
+    State(state): State<DwfsState>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<anastro_api_types::dwfs::PeerAuthorization>,
+) -> Result<StatusCode, ApiError> {
+    let claims = dwfs_control::token::verify(
+        &state
+            .signer
+            .as_ref()
+            .ok_or_else(|| unavailable("lease signing key"))?
+            .public(),
+        &req.token,
+        OffsetDateTime::now_utc(),
+    )
+    .map_err(|_| ApiError::new(StatusCode::FORBIDDEN, "invalid lease token"))?;
+    if claims.runner != req.peer || claims.org != req.org {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "peer or org does not match lease",
+        ));
+    }
+    let mut conn = state.db.read().await?;
+    let held = catalog::held_lease(&mut conn, &req.peer, claims.lease, false).await?;
+    if held.org != req.org
+        || held.workspace != claims.workspace
+        || held.lineage != claims.lineage
+        || held.epoch != claims.epoch
+        || held.grant_generation != claims.grant_generation
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "lease no longer authorized",
+        ));
+    }
+    catalog::require_grant(&mut conn, held.workspace, &req.peer).await?;
+    if let Some(branch) = held.branch {
+        let epoch: i64 = sqlx::query_scalar("select epoch from dwfs.branches where id=$1")
+            .bind(branch)
+            .fetch_one(&mut *conn)
+            .await?;
+        if epoch != held.epoch {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "writer is fenced"));
+        }
+    }
+    let owns: bool=sqlx::query_scalar("select exists(select from dwfs.grants g join dwfs.workspaces w on w.id=g.workspace_id where w.org_id=$1 and g.runner=$2 and g.revoked_at is null and (g.expires_at is null or g.expires_at>now()))").bind(req.org).bind(runner(&p)?).fetch_one(&mut *conn).await?;
+    if !owns {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "serving runner has no grant in this org",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(post, path="/v1/leases/transfer", tag="leases", operation_id="transfer_lease", extensions(("x-roles"=json!(["runner"]))),request_body=anastro_api_types::dwfs::TransferLease,responses((status=200,body=Lease),(status=403,body=Problem)))]
+async fn transfer_lease(
+    State(state): State<DwfsState>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<anastro_api_types::dwfs::TransferLease>,
+) -> Result<Json<Lease>, ApiError> {
+    let claims = dwfs_control::token::verify(
+        &state
+            .signer
+            .as_ref()
+            .ok_or_else(|| unavailable("signer"))?
+            .public(),
+        &req.source_token,
+        OffsetDateTime::now_utc(),
+    )
+    .map_err(bad)?;
+    if claims.runner != req.source_peer {
+        return Err(bad("source token belongs to another peer"));
+    }
+    let mut conn = state.db.write().await?;
+    let source = catalog::held_lease(&mut conn, &claims.runner, claims.lease, true).await?;
+    let snapshot = snapshot_id(&req.snapshot)?;
+    let l =
+        catalog::acquire_transfer_reader(&mut conn, runner(&p)?, &source, &snapshot, state.timing)
+            .await?;
+    let (lmk, _) = catalog::wrapped_keys(&mut conn, l.lineage).await?;
+    drop(conn);
+    Ok(Json(
+        lease_response(
+            &state,
+            l,
+            vec![claims.runner],
+            (lmk.map(|k| data_encoding::BASE64.encode(&k)), None),
+        )
+        .await?,
+    ))
+}
+
+/// The scheduler's target, only for the current writer of this branch.
+#[utoipa::path(get,path="/v1/leases/{id}/handoff-target",tag="leases",operation_id="handoff_target",extensions(("x-roles"=json!(["runner"]))),params(("id"=Uuid,Path)),responses((status=200,body=Option<String>)))]
+async fn handoff_target(
+    State(state): State<DwfsState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Option<String>>, ApiError> {
+    let mut conn = state.db.read().await?;
+    let lease = catalog::held_lease(&mut conn, runner(&p)?, id, true).await?;
+    let target:Option<(String,serde_json::Value)>=sqlx::query_as("select h.endpoint_id,h.inventory from machines.machines m join machines.hosts h on h.id=m.move_to where m.branch_id=$1 and m.workspace_id=$2 and h.state='ready'").bind(lease.branch).bind(lease.workspace).fetch_optional(&mut *conn).await?;
+    Ok(Json(target.map(|(endpoint, inventory)| {
+        format!(
+            "{}@{}",
+            endpoint,
+            inventory["addrs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a
+                    .as_str()
+                    .filter(|s| s.parse::<std::net::SocketAddr>().is_ok()))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    })))
+}
+
+#[utoipa::path(post,path="/v1/peers",tag="leases",operation_id="peer_routes",extensions(("x-roles"=json!(["runner"]))),request_body=anastro_api_types::dwfs::PeerRoutes,responses((status=200,body=[anastro_api_types::dwfs::PeerRoute])))]
+async fn peer_routes(
+    State(state): State<DwfsState>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<anastro_api_types::dwfs::PeerRoutes>,
+) -> Result<Json<Vec<anastro_api_types::dwfs::PeerRoute>>, ApiError> {
+    if req.providers.len() > 16 {
+        return Err(bad("at most 16 provider hints"));
+    }
+    let mut conn = state.db.read().await?;
+    let l = catalog::held_lease(&mut conn, runner(&p)?, req.lease, false).await?;
+    let own: Option<serde_json::Value> =
+        sqlx::query_scalar("select inventory from machines.hosts where endpoint_id=$1")
+            .bind(runner(&p)?)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let addrs = |inventory: &serde_json::Value| -> Vec<std::net::SocketAddr> {
+        inventory["addrs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str()?.parse().ok())
+            .collect()
+    };
+    let local = own.as_ref().map(addrs).unwrap_or_default();
+    let rows:Vec<(String,serde_json::Value)>=sqlx::query_as("select h.endpoint_id,h.inventory from machines.hosts h where h.endpoint_id=any($1) and h.state='ready' and exists(select from dwfs.grants g join dwfs.workspaces w on w.id=g.workspace_id where w.org_id=$2 and g.runner=h.endpoint_id and g.revoked_at is null and (g.expires_at is null or g.expires_at>now()))").bind(&req.providers).bind(l.org).fetch_all(&mut *conn).await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(endpoint, inventory)| {
+                let addresses = addrs(&inventory);
+                let lan = addresses
+                    .iter()
+                    .any(|b| local.iter().any(|a| same_lan(a.ip(), b.ip())));
+                let ticket = format!(
+                    "{}@{}",
+                    endpoint,
+                    addresses
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                anastro_api_types::dwfs::PeerRoute {
+                    endpoint,
+                    ticket,
+                    lan,
+                }
+            })
+            .collect(),
+    ))
+}
+fn same_lan(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
+    match (a, b) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
+            a.is_private() && b.is_private() && a.octets()[..3] == b.octets()[..3]
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
+            a.is_unique_local() && b.is_unique_local() && a.octets()[..8] == b.octets()[..8]
+        }
+        _ => false,
+    }
 }

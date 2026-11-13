@@ -10,7 +10,9 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anastro_agent_proto::CheckpointLink;
@@ -89,13 +91,28 @@ impl LinkWriter for Links {
 
 /// The host agent's upstream socket for one host: `/dwfs/1/…` to `apid`,
 /// `/dwfs-key/1/…` to `keyd`, as `peer`.
-fn upstream(socket: &Path, peer: EndpointId, dwfs: Router, keyd: Router) {
+fn upstream(
+    socket: &Path,
+    peer: EndpointId,
+    dwfs: Router,
+    keyd: Router,
+    peers: Arc<Mutex<HashMap<String, Router>>>,
+    block: Arc<AtomicBool>,
+) {
     let app = Router::new().fallback(move |req: Request| {
-        let (dwfs, keyd) = (dwfs.clone(), keyd.clone());
+        let (dwfs, keyd, peers, block) = (dwfs.clone(), keyd.clone(), peers.clone(), block.clone());
         async move {
             let (mut parts, body) = req.into_parts();
             let path = parts.uri.path().to_owned();
-            let (app, rest) = if let Some(rest) = path.strip_prefix(UPSTREAM_DWFS) {
+            if path.ends_with("/presign") && block.load(Ordering::SeqCst) {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let (app, rest) = if let Some(route) = path.strip_prefix("/dwfs-peer/1/") {
+                let (ticket, rest) = route.split_once('/').unwrap();
+                let id = ticket.split('@').next().unwrap();
+                let app = peers.lock().unwrap().get(id).cloned().unwrap();
+                (app, format!("/{rest}"))
+            } else if let Some(rest) = path.strip_prefix(UPSTREAM_DWFS) {
                 (dwfs, rest.to_owned())
             } else if let Some(rest) = path.strip_prefix(UPSTREAM_KEY) {
                 (keyd, rest.to_owned())
@@ -135,6 +152,17 @@ async fn read(vol: Arc<Volume>, name: &'static str) -> Vec<u8> {
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn a_workspace_through_apid_and_keyd(pool: PgPool) {
+    workspace(pool, false).await;
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn peer_handoff_transfers_unuploaded_data_and_upload_duty(pool: PgPool) {
+    workspace(pool, true).await;
+}
+
+async fn workspace(pool: PgPool, handoff: bool) {
+    let peers = Arc::new(Mutex::new(HashMap::new()));
+    let block = Arc::new(AtomicBool::new(false));
     let dir = tempfile::tempdir().unwrap();
     let bucket = dir.path().join("bucket");
     std::fs::create_dir_all(&bucket).unwrap();
@@ -205,6 +233,12 @@ async fn a_workspace_through_apid_and_keyd(pool: PgPool) {
             peer,
             dwfs.clone(),
             anastro_keyd::runner_app(keyd.clone()),
+            peers.clone(),
+            if peer == a {
+                block.clone()
+            } else {
+                Arc::new(AtomicBool::new(false))
+            },
         );
         let cp = Arc::new(Upstream::new(&socket));
         let runner = Runner::new(
@@ -212,6 +246,14 @@ async fn a_workspace_through_apid_and_keyd(pool: PgPool) {
             Arc::new(Direct),
             settings(&dir.path().join(name)),
         );
+        if handoff {
+            let peer_client = Arc::new(anastro_dwfsd::peer::PeerClient::new(&socket));
+            runner.enable_peers(peer_client.clone());
+            peers.lock().unwrap().insert(
+                peer.to_string(),
+                anastro_dwfsd::peer::router(runner.clone(), peer_client),
+            );
+        }
         (cp, runner)
     };
     let (cp, host_a) = host("a", a);
@@ -250,6 +292,31 @@ async fn a_workspace_through_apid_and_keyd(pool: PgPool) {
     }
     assert!(portable(c1.snapshot.clone()).await);
 
+    if handoff {
+        let ha = Uuid::now_v7();
+        let hb = Uuid::now_v7();
+        for (id, endpoint, node, addr) in
+            [(ha, a, "a", "10.0.0.1:7446"), (hb, b, "b", "10.0.0.2:7446")]
+        {
+            sqlx::query(
+                "insert into machines.hosts(id,node,endpoint_id,inventory) values($1,$2,$3,$4)",
+            )
+            .bind(id)
+            .bind(node)
+            .bind(endpoint.to_string())
+            .bind(serde_json::json!({"addrs":[addr]}))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("insert into machines.machines(id,project_id,name,owner_id,creator_kind,creator_id,environment,cpus,memory_bytes,disk_bytes,workspace_id,branch_id,host_id,move_from,move_to) values($1,$2,'moving',$2,'user',$2,'{}',1,1048576,1048576,$3,$4,$5,$5,$6)")
+            .bind(machine).bind(thread).bind(ws.workspace).bind(ws.branch).bind(ha).bind(hb).execute(&pool).await.unwrap();
+        block.store(true, Ordering::SeqCst);
+    }
+    static LARGE: [u8; 131072] = [13; 131072];
+    if handoff {
+        write(host_a.volume(machine).unwrap(), "large", &LARGE).await;
+    }
     write(host_a.volume(machine).unwrap(), "later", b"at unmount").await;
     let last = host_a.unmount(machine, true).await.unwrap().unwrap();
     assert_eq!(last.parent.as_deref(), Some(c1.snapshot.as_str()));
@@ -272,7 +339,11 @@ async fn a_workspace_through_apid_and_keyd(pool: PgPool) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(released().await, "host a's lease is still held");
-    assert!(portable(last.snapshot.clone()).await);
+    assert_eq!(
+        portable(last.snapshot.clone()).await,
+        !handoff,
+        "source did not upload the handed-over snapshot"
+    );
 
     // Another host mounts the head from the store.
     let m = host_b.mount(machine, req("b")).await.unwrap();
@@ -282,6 +353,26 @@ async fn a_workspace_through_apid_and_keyd(pool: PgPool) {
     );
     let vol = host_b.volume(machine).unwrap();
     assert_eq!(read(vol.clone(), "hello").await, b"from a");
-    assert_eq!(read(vol, "later").await, b"at unmount");
+    assert_eq!(read(vol.clone(), "later").await, b"at unmount");
+    if handoff {
+        assert_eq!(read(vol, "large").await, LARGE);
+    }
+    if handoff {
+        for _ in 0..100 {
+            if portable(last.snapshot.clone()).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            portable(last.snapshot.clone()).await,
+            "target completed inherited upload duty"
+        );
+        sqlx::query("update machines.machines set move_to=null,move_from=null where id=$1")
+            .bind(machine)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     host_b.unmount(machine, false).await.unwrap();
 }

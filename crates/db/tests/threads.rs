@@ -141,7 +141,12 @@ async fn thread_tokens_act_as_the_user_while_they_may_edit(pool: PgPool) {
         threads::identify_token(&db, &token)
             .await
             .unwrap()
-            .is_some()
+            .is_none(),
+        "restored membership cannot resurrect a revoked token"
+    );
+    assert!(
+        threads::mint_token(&db, t.id).await.unwrap().is_none(),
+        "an editor must take over the paused thread"
     );
 
     // A takeover revokes the old tokens; new ones act as the new user.

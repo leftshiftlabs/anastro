@@ -420,3 +420,55 @@ pub struct Reindex {
     #[serde(with = "time::serde::rfc3339")]
     pub since: OffsetDateTime,
 }
+
+/// A person's snapshot retention pin. It requires no runner lease.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UserPin {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SnapshotPin {
+    pub snapshot: String,
+    pub note: Option<String>,
+}
+
+/// Deliberate confirmation of cryptographic org destruction.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ShredOrg {
+    /// Must be exactly `shred <org UUID>`.
+    pub confirmation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MountSnapshot {
+    pub snapshot: String,
+}
+
+/// A serving runner checks this lease online before returning ciphertext to a peer.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PeerAuthorization {
+    pub token: String,
+    pub peer: String,
+    pub org: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TransferLease {
+    pub source_token: String,
+    pub source_peer: String,
+    pub snapshot: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PeerRoutes {
+    pub lease: Uuid,
+    pub providers: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PeerRoute {
+    pub endpoint: String,
+    pub ticket: String,
+    pub lan: bool,
+}

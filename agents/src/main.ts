@@ -39,6 +39,7 @@ const host = new Host({
   sql,
   holder: `${hostname()}:${process.pid}:${crypto.randomUUID().slice(0, 8)}`,
   gateway: `${apid}/v1/inference`,
+  rolledBackRetentionMs: Number(env("ANASTRO_ROLLED_BACK_RETENTION_MS", String(30 * 86400_000))),
   defaultModel: env("ANASTRO_AGENTS_DEFAULT_MODEL", "gpt-5"),
   token: (thread, fresh) => tokens.get(thread, fresh),
   cluster: (thread) => anastrod({ baseUrl: apid, token: (fresh) => tokens.get(thread, fresh) }),

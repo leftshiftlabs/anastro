@@ -95,6 +95,25 @@ impl Client {
         self.call(Method::POST, "/v1/rekey", Some(by), None).await
     }
 
+    pub async fn claim_consumer_rollout(&self, node: &str) -> Result<bool, Error> {
+        self.call(
+            Method::POST,
+            "/v1/consumer-rollout",
+            None,
+            Some(json(&node)),
+        )
+        .await
+    }
+    pub async fn release_consumer_rollout(&self, node: &str) -> Result<(), Error> {
+        self.call(
+            Method::DELETE,
+            "/v1/consumer-rollout",
+            None,
+            Some(json(&node)),
+        )
+        .await
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         method: Method,

@@ -830,6 +830,26 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(left.length).toBe(0);
   });
 
+  it("pauses running work on access revocation and refuses new input until takeover", async () => {
+    const thread=crypto.randomUUID(), user=crypto.randomUUID(), org=crypto.randomUUID(), project=crypto.randomUUID();
+    await db.sql`insert into auth.users(id,name) values(${user},${user})`;
+    await db.sql`insert into auth.orgs(id,name) values(${org},${org})`;
+    await db.sql`insert into auth.projects(id,org_id,name) values(${project},${org},'revocation')`;
+    await db.sql`insert into auth.project_members(project_id,user_id,role) values(${project},${user},'editor')`;
+    await db.sql`insert into threads.threads(id,project_id,acting_as,created_by,access) values(${thread},${project},${user},${user},'full')`;
+    const fake=new FakeAnastrod();
+    const box={id:crypto.randomUUID(),name:"box",project,state:"running",thread};fake.machines.set(box.id,box);
+    let started!:()=>void, cancelled!:()=>void;
+    const running=new Promise<void>(r=>{started=r}), aborted=new Promise<void>(r=>{cancelled=r});
+    fake.bash=(_cmd,signal)=>new Promise((_resolve,reject)=>{started();signal?.addEventListener("abort",()=>{cancelled();reject(new Error("access revoked"));});});
+    const h=host(fake,new Map([[thread,[fauxAssistantMessage(fauxToolCall("bash",{machine:box.id,command:"sleep 1000"}),{stopReason:"toolUse"})]]]));
+    await h.create({thread_id:thread,project_id:project,access:"full",message:"go"});await running;
+    await db.sql`update auth.project_members set role='viewer' where project_id=${project} and user_id=${user}`;
+    await h.pauseRevoked();await aborted;
+    expect((await h.state(thread)).run_failure).toContain("access was revoked");
+    await expect(h.submit(thread,{message:"continue",mode:"queue"})).rejects.toThrow("thread paused");
+  });
+
   it("stops a thread's work when it's deleted", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();

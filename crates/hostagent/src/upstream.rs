@@ -93,6 +93,52 @@ async fn forward(State(up): State<Arc<Upstream>>, req: Request) -> Response {
         .path_and_query()
         .map(|p| p.as_str().to_owned())
         .unwrap_or_default();
+    if let Some(target) = target.strip_prefix("/dwfs-peer/1/") {
+        let Some((endpoint, path)) = target.split_once('/') else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let peer = match anastro_iroh_transport::parse_ticket(endpoint).or_else(|_| {
+            endpoint
+                .parse::<anastro_iroh_transport::EndpointId>()
+                .map(EndpointAddr::new)
+                .map_err(|e| anyhow::anyhow!("peer endpoint: {e}"))
+        }) {
+            Ok(p) => p,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        let method = req.method().clone();
+        let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
+            Ok(b) => b,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        let result = async {
+            let c = tokio::time::timeout(
+                CONNECT,
+                Client::connect(&up.endpoint, peer, anastro_iroh_transport::PEER_ALPN),
+            )
+            .await??;
+            let response = tokio::time::timeout(
+                REQUEST,
+                c.request_streaming(method, &format!("/{path}"), Some(body.to_vec())),
+            )
+            .await??;
+            let (parts, body) = response.into_parts();
+            let body =
+                tokio::time::timeout(REQUEST, axum::body::to_bytes(Body::new(body), 32 << 20))
+                    .await??;
+            Ok::<_, anyhow::Error>(axum::http::Response::from_parts(parts, body))
+        }
+        .await;
+        return match result {
+            Ok(r) => {
+                let (parts, body) = r.into_parts();
+                let mut r = Response::new(Body::from(body));
+                *r.status_mut() = parts.status;
+                r
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        };
+    }
     let (alpn, path) = if let Some(p) = target.strip_prefix(UPSTREAM_DWFS) {
         (DWFS_ALPN, p.to_owned())
     } else if let Some(p) = target.strip_prefix(UPSTREAM_KEY) {

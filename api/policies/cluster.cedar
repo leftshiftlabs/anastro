@@ -289,8 +289,15 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("fs_gc:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"fs_gc", resource);
 
+@id("fs_org_shred:org:owner")
+permit (principal, action == Action::"fs_org_shred", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_owner && principal in resource.org_owner };
+
 @id("fs_reindex:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"fs_reindex", resource);
+
+@id("fs_rekey:cluster:admin")
+permit (principal in Role::"cluster:admin", action == Action::"fs_rekey", resource);
 
 @id("fs_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"fs_status", resource);
@@ -599,6 +606,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"list_side_chats", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("list_snapshot_pins:project:viewer")
+permit (principal, action == Action::"list_snapshot_pins", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("list_subagents:project:viewer")
 permit (principal, action == Action::"list_subagents", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -698,6 +709,10 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("mint_thread_token:agents")
 permit (principal in Role::"agents", action == Action::"mint_thread_token", resource);
 
+@id("mount_snapshot:project:viewer")
+permit (principal, action == Action::"mount_snapshot", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("move_machine:project:editor")
 permit (principal, action == Action::"move_machine", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -745,6 +760,10 @@ permit (principal, action == Action::"operator_recovery", resource);
 @id("org_audit:org:admin")
 permit (principal, action == Action::"org_audit", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
+@id("pin_snapshot:project:viewer")
+permit (principal, action == Action::"pin_snapshot", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("probe_mcp_server:org:admin")
 permit (principal, action == Action::"probe_mcp_server", resource)
@@ -1099,6 +1118,10 @@ when { principal is User || principal is ServiceAccount };
 @id("unlink_thread_pull_request:project:editor")
 permit (principal, action == Action::"unlink_thread_pull_request", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("unpin_snapshot:project:viewer")
+permit (principal, action == Action::"unpin_snapshot", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("update_github_user:authenticated")
 permit (principal, action == Action::"update_github_user", resource)

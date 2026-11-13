@@ -85,6 +85,8 @@ pub struct Remote {
     prefix: String,
     org: Uuid,
     handle: tokio::runtime::Handle,
+    peers: Option<Arc<dyn PeerObjects>>,
+    object_cache: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for Remote {
@@ -105,6 +107,8 @@ impl Remote {
             prefix: prefix.trim_matches('/').to_owned(),
             org,
             handle,
+            peers: None,
+            object_cache: None,
         }
     }
 
@@ -156,12 +160,86 @@ impl Remote {
         }
     }
 
+    pub fn with_peers(mut self, peers: Arc<dyn PeerObjects>) -> Self {
+        self.peers = Some(peers);
+        self
+    }
+
     pub async fn get_range(&self, key: &ObjectKey, range: Range<u64>) -> Result<Bytes> {
+        if self.peers.is_some() && matches!(key, ObjectKey::Pack(_)) {
+            let bytes = self.get(key).await?;
+            if range.start > range.end || range.end > bytes.len() as u64 {
+                return Err(Error::corrupt("pack range exceeds verified bytes"));
+            }
+            return Ok(bytes.slice(range.start as usize..range.end as usize));
+        }
         Ok(self.store.get_range(&self.path(key), range).await?)
     }
 
+    pub fn with_object_cache(mut self, state: &std::path::Path) -> Self {
+        self.object_cache = Some(state.join("orgs").join(self.org.to_string()));
+        self
+    }
+
     pub async fn get(&self, key: &ObjectKey) -> Result<Bytes> {
-        Ok(self.store.get(&self.path(key)).await?.bytes().await?)
+        let b = self.get_from_sources(key).await?;
+        if let Some(root) = &self.object_cache {
+            let file = root
+                .join(match key {
+                    ObjectKey::Pack(_) => "packs",
+                    _ => "snap",
+                })
+                .join(match key {
+                    ObjectKey::Pack(p) => p.to_string(),
+                    ObjectKey::Snapshot(s) => s.to_string(),
+                });
+            let tmp = root.join("tmp");
+            let bytes = b.clone();
+            tokio::task::spawn_blocking(move || crate::store::write_durably(&tmp, &file, &bytes))
+                .await
+                .map_err(|e| Error::Other(e.to_string()))??;
+        }
+        Ok(b)
+    }
+
+    async fn get_from_sources(&self, key: &ObjectKey) -> Result<Bytes> {
+        let Some(peers) = &self.peers else {
+            return Ok(self.store.get(&self.path(key)).await?.bytes().await?);
+        };
+        // LAN first, store after the hedge delay, WAN only after the store reports NotFound.
+        let verified = |b: Bytes| -> Result<Bytes> {
+            if b.len() > 32 << 20 {
+                return Err(Error::corrupt("peer object exceeds limit"));
+            }
+            match key {
+                ObjectKey::Pack(id) => {
+                    crate::pack::Pack::parse(*id, &b)?;
+                }
+                ObjectKey::Snapshot(id) => {
+                    if crate::snapshot::SnapshotObject::parse(&b)?.id() != *id {
+                        return Err(Error::corrupt("peer snapshot hash mismatch"));
+                    }
+                }
+            }
+            Ok(b)
+        };
+        let lan = async { peers.get(*key, true).await.and_then(verified) };
+        let store = async {
+            match self.store.get(&self.path(key)).await {
+                Ok(r) => verified(r.bytes().await?),
+                Err(object_store::Error::NotFound { .. }) => {
+                    peers.get(*key, false).await.and_then(verified)
+                }
+                Err(e) => Err(e.into()),
+            }
+        };
+        tokio::pin!(lan, store);
+        tokio::select! {
+            r=&mut lan=>match r {Ok(b)=>Ok(b),Err(_)=>store.await},
+            _=tokio::time::sleep(peers.hedge_after())=>{
+                tokio::select! {r=&mut lan=>match r{Ok(b)=>Ok(b),Err(_)=>store.await},r=&mut store=>match r{Ok(b)=>Ok(b),Err(_)=>lan.await}}
+            }
+        }
     }
 
     pub async fn exists(&self, key: &ObjectKey) -> Result<bool> {
@@ -182,6 +260,15 @@ impl Remote {
 
     pub(crate) fn get_blocking(&self, key: &ObjectKey) -> Result<Bytes> {
         block_on(&self.handle, self.get(key))
+    }
+}
+
+/// Ciphertext sources. The caller supplies authenticated transport; Remote verifies complete objects before use.
+#[async_trait::async_trait]
+pub trait PeerObjects: Send + Sync {
+    async fn get(&self, key: ObjectKey, lan: bool) -> Result<Bytes>;
+    fn hedge_after(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(50)
     }
 }
 
@@ -298,4 +385,86 @@ fn put_file(path: &std::path::Path, body: &[u8]) -> Result<()> {
 /// client; called from blocking engine threads.
 pub trait LocationIndex: Send + Sync {
     fn lookup(&self, ids: &[EntryId]) -> Result<Vec<Option<Location>>>;
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    use std::sync::Mutex;
+    struct Peers {
+        lan: Option<Bytes>,
+        wan: Bytes,
+        calls: Mutex<Vec<bool>>,
+    }
+    #[async_trait::async_trait]
+    impl PeerObjects for Peers {
+        async fn get(&self, _: ObjectKey, lan: bool) -> Result<Bytes> {
+            self.calls.lock().unwrap().push(lan);
+            if lan {
+                self.lan.clone().ok_or_else(|| Error::Missing("LAN".into()))
+            } else {
+                Ok(self.wan.clone())
+            }
+        }
+    }
+    #[tokio::test]
+    async fn verifies_peer_objects_and_uses_wan_only_for_store_misses() {
+        let mut writer = crate::pack::PackWriter::new();
+        writer.add(crate::ids::EntryKind::Block, [7; 32], b"ciphertext");
+        let pack = writer.finish();
+        let key = ObjectKey::Pack(pack.id);
+        let bytes = Bytes::from(pack.bytes);
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let remote = Remote::new(
+            store.clone(),
+            "",
+            Uuid::now_v7(),
+            tokio::runtime::Handle::current(),
+        );
+        store
+            .put(&remote.path(&key), bytes.clone().into())
+            .await
+            .unwrap();
+        let peers = Arc::new(Peers {
+            lan: Some(Bytes::from_static(b"corrupt")),
+            wan: bytes.clone(),
+            calls: Mutex::default(),
+        });
+        assert_eq!(
+            remote
+                .clone()
+                .with_peers(peers.clone())
+                .get(&key)
+                .await
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(
+            *peers.calls.lock().unwrap(),
+            vec![true],
+            "a corrupt LAN response cannot win and WAN is not used for a stored object"
+        );
+        store.delete(&remote.path(&key)).await.unwrap();
+        let peers = Arc::new(Peers {
+            lan: None,
+            wan: bytes.clone(),
+            calls: Mutex::default(),
+        });
+        assert_eq!(
+            remote
+                .clone()
+                .with_peers(peers.clone())
+                .get(&key)
+                .await
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(*peers.calls.lock().unwrap(), vec![true, false]);
+        let corrupt = Arc::new(Peers {
+            lan: None,
+            wan: Bytes::from_static(b"corrupt"),
+            calls: Mutex::default(),
+        });
+        assert!(remote.with_peers(corrupt).get(&key).await.is_err());
+    }
 }

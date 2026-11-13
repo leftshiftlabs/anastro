@@ -49,8 +49,12 @@ CRATES = {
         "build_script": None,
         "declared_features": [],
         "deps": [
+            "//crates/agent-proto:anastro_agent_proto",
             "//crates/api-types:anastro_api_types",
             "//crates/config:anastro_config",
+            "//crates/dwfs-engine:anastro_dwfs_engine",
+            "//crates/dwfs-frontends:anastro_dwfs_frontends",
+            "//crates/dwfsd:anastro_dwfsd",
             "//crates/iroh-transport:anastro_iroh_transport"
         ],
         "dev_deps": [
@@ -118,6 +122,7 @@ CRATES = {
             "//crates/inference:anastro_inference",
             "//crates/integrations:anastro_integrations",
             "//crates/iroh-transport:anastro_iroh_transport",
+            "//crates/keyd:anastro_keyd",
             "//crates/objstore:anastro_objstore",
             "//crates/secretd:anastro_secretd"
         ],
@@ -303,13 +308,13 @@ CRATES = {
             "//crates/agent-proto:anastro_agent_proto",
             "//crates/api-types:anastro_api_types",
             "//crates/dwfs-engine:anastro_dwfs_engine",
-            "//crates/dwfs-frontends:anastro_dwfs_frontends"
+            "//crates/dwfs-frontends:anastro_dwfs_frontends",
+            "//crates/iroh-transport:anastro_iroh_transport"
         ],
         "dev_deps": [
             "//crates/api:anastro_api",
             "//crates/db:anastro_db",
             "//crates/dwfs-control:dwfs_control",
-            "//crates/iroh-transport:anastro_iroh_transport",
             "//crates/keyd:anastro_keyd"
         ],
         "edition": "2024",

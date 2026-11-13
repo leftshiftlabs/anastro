@@ -13,4 +13,5 @@ dist
 /user.bazelrc
 # crate_universe writes it when resolving the netwatch [patch] (MODULE.bazel).
 /crates/netwatch/BUILD.bazel
+/crates/nfsserve/BUILD.bazel
 /result-iso-*

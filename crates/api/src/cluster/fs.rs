@@ -1,10 +1,12 @@
 //! DWFS operations for cluster operators (§13.12, §13.14).
 
+use crate::auth::{Principal, resource::Resource};
 use anastro_api_types::Problem;
 use anastro_api_types::dwfs::{FsStatus, Reindex};
-use axum::Json;
+use axum::extract::Path;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use dwfs_control::restore;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -16,6 +18,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(fs_status))
         .routes(routes!(fs_reindex))
         .routes(routes!(fs_gc))
+        .routes(routes!(fs_rekey))
+        .routes(routes!(fs_org_shred))
 }
 
 async fn status(state: &AppState) -> Result<FsStatus, ApiError> {
@@ -86,4 +90,62 @@ async fn fs_gc(State(state): State<AppState>) -> Result<(StatusCode, Json<FsStat
     let mut st = status(&state).await?;
     st.gc_requested_at = Some(at);
     Ok((StatusCode::ACCEPTED, Json(st)))
+}
+
+fn keyd() -> anastro_keyd::client::Admin {
+    anastro_keyd::client::Admin::new(
+        std::env::var_os("ANASTRO_KEYD_ADMIN_SOCKET")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/run/anastro-keyd/admin.sock".into()),
+    )
+}
+
+/// Rewrap org KEKs with this node's DWFS root. The previous root must be supplied during a rolling rotation.
+#[utoipa::path(post, path = "/v1/fs/rekey", tag = "fs", operation_id = "fs_rekey",
+    extensions(("x-roles" = json!(["cluster:admin"]))),
+    responses((status = 200, body = anastro_api_types::secrets::RekeyStatus), (status = 503, body = Problem)))]
+async fn fs_rekey() -> Result<Json<anastro_api_types::secrets::RekeyStatus>, ApiError> {
+    keyd()
+        .rekey()
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, format!("keyd: {e:#}")))
+}
+
+/// Permanently destroy the org's workspace KEK. Backups retain old copies until backup retention expires.
+#[utoipa::path(post, path = "/v1/fs/orgs/{org}/shred", tag = "fs", operation_id = "fs_org_shred",
+    extensions(("x-roles" = json!(["org:owner"])), ("x-resource" = json!({"kind":"org", "path":"org"}))),
+    params(("org" = String, Path)), request_body = anastro_api_types::dwfs::ShredOrg,
+    responses((status = 204), (status = 400, body = Problem), (status = 503, body = Problem)))]
+async fn fs_org_shred(
+    State(state): State<AppState>,
+    Extension(resource): Extension<Resource>,
+    Extension(p): Extension<Principal>,
+    Path(_org): Path<String>,
+    Json(req): Json<anastro_api_types::dwfs::ShredOrg>,
+) -> Result<StatusCode, ApiError> {
+    if p.user().is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only an org's human owner can shred its workspace keys",
+        ));
+    }
+    if req.confirmation != format!("shred {}", resource.org) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "confirmation must be 'shred <org UUID>'",
+        ));
+    }
+    keyd()
+        .shred(resource.org)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, format!("keyd: {e:#}")))?;
+    anastro_db::emit_event(
+        &mut *db(&state)?.write().await?,
+        "fs.org_shredded",
+        &format!("org:{}", resource.org),
+        serde_json::json!({"by":p.subject()}),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

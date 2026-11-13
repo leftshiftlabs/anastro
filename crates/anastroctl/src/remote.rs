@@ -104,6 +104,7 @@ pub fn default_path() -> PathBuf {
         .join(".config/anastro/config.toml")
 }
 
+#[derive(Clone)]
 pub struct Session {
     endpoint: Endpoint,
     context: Context,
@@ -200,7 +201,7 @@ impl Session {
             .map_err(|e| enrollment_hint(e, &node.name, self.as_operator))
     }
 
-    async fn call_on<T: DeserializeOwned>(
+    pub async fn call_on<T: DeserializeOwned>(
         &self,
         alpn: &[u8],
         node: Option<&str>,

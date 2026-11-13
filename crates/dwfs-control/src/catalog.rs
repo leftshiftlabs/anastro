@@ -692,13 +692,13 @@ pub async fn acquire_lease(
         (LeaseMode::Rw, Target::Snapshot(_)) => Err(Error::Invalid(
             "an RW lease is on a branch: create one from the snapshot first".into(),
         )),
-        (LeaseMode::Ro, Target::Snapshot(s)) => acquire_ro(conn, runner, s, timing).await,
+        (LeaseMode::Ro, Target::Snapshot(s)) => acquire_ro(conn, runner, s, timing, false).await,
         (LeaseMode::Ro, Target::Branch(b)) => {
             let head = get_branch(conn, *b)
                 .await?
                 .head
                 .ok_or_else(|| Error::Conflict("the branch has no snapshot yet".into()))?;
-            acquire_ro(conn, runner, &head, timing).await
+            acquire_ro(conn, runner, &head, timing, false).await
         }
     }
 }
@@ -812,15 +812,36 @@ async fn rewind_to_portable(
     Ok(head)
 }
 
+pub async fn acquire_transfer_reader(
+    conn: &mut PgConnection,
+    runner: &str,
+    source: &Lease,
+    snapshot: &SnapshotId,
+    timing: LeaseTiming,
+) -> Result<Lease> {
+    let mut tx = conn.begin().await?;
+    let authorized: bool = sqlx::query_scalar("select exists(select from machines.machines m join machines.hosts target on target.id=m.move_to join dwfs.branches b on b.id=m.branch_id where b.id=$1 and b.head=$2 and b.epoch=$3 and target.endpoint_id=$4 and m.workspace_id=$5)")
+        .bind(source.branch).bind(snapshot.as_str()).bind(source.epoch).bind(runner).bind(source.workspace).fetch_one(&mut *tx).await?;
+    if source.mode != LeaseMode::Rw || !authorized {
+        return Err(Error::Forbidden("not the scheduled handoff target".into()));
+    }
+    check_grant(&mut tx, source.workspace, runner, LeaseMode::Rw).await?;
+    check_grant(&mut tx, source.workspace, &source.runner, LeaseMode::Rw).await?;
+    let reader = acquire_ro(&mut tx, runner, snapshot, timing, true).await?;
+    tx.commit().await?;
+    Ok(reader)
+}
+
 async fn acquire_ro(
     conn: &mut PgConnection,
     runner: &str,
     snapshot: &SnapshotId,
     timing: LeaseTiming,
+    transfer: bool,
 ) -> Result<Lease> {
     let mut tx = conn.begin().await?;
     let snap = get_snapshot(&mut tx, snapshot).await?;
-    if !snap.portable {
+    if !snap.portable && !transfer {
         return Err(Error::Conflict(
             "read-only leases are on Portable snapshots; this one isn't yet".into(),
         ));

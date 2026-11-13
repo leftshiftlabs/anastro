@@ -22,6 +22,7 @@ pub mod browse;
 pub mod control;
 #[cfg(target_os = "linux")]
 pub mod fuse;
+pub mod peer;
 pub mod runner;
 pub mod server;
 pub mod store;
@@ -140,6 +141,22 @@ mod linux {
                 pack_size: PackSize::default(),
             },
         );
+        let peer = std::sync::Arc::new(crate::peer::PeerClient::new(&args.upstream));
+        runner.enable_peers(peer.clone());
+        let peer_socket = args.socket.with_extension("peer.sock");
+        if let Some(dir) = peer_socket.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if peer_socket.exists() {
+            std::fs::remove_file(&peer_socket)?;
+        }
+        let peer_listener = tokio::net::UnixListener::bind(&peer_socket)?;
+        std::fs::set_permissions(&peer_socket, std::fs::Permissions::from_mode(0o600))?;
+        let peer_app = crate::peer::router(runner.clone(), peer);
+        let peer_task = tokio::spawn(anastro_iroh_transport::serve_forwarded(
+            peer_listener,
+            peer_app,
+        ));
         if let Some(dir) = args.socket.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -159,6 +176,7 @@ mod linux {
             () = shutdown_signal() => {}
         }
         runner.shutdown().await;
+        peer_task.abort();
         Ok(())
     }
 

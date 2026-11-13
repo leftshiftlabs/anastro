@@ -8,19 +8,26 @@ publish.workspace = true
 [dependencies]
 anastro-dwfs-engine.workspace = true
 tracing.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tokio-util = "0.7"
+zerofs_nfsserve = "0.19.1"
+anyhow.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.18", default-features = false }
 libc = "0.2"
 parking_lot = "0.12"
 
+[dev-dependencies]
+tempfile = "3"
+uuid.workspace = true
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 anastro-guest.workspace = true
 anyhow.workspace = true
 rustix = { version = "1", features = ["fs", "mount", "process"] }
-tempfile = "3"
 tokio.workspace = true
-uuid.workspace = true
 
 [lints]
 workspace = true

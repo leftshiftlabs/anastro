@@ -2289,6 +2289,63 @@
         ]
       }
     },
+    "/v1/fs/orgs/{org}/shred": {
+      "post": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Permanently destroy the org's workspace KEK. Backups retain old copies until backup retention expires.",
+        "operationId": "fs_org_shred",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShredOrg"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:owner"
+        ]
+      }
+    },
     "/v1/fs/reindex": {
       "post": {
         "tags": [
@@ -2312,6 +2369,38 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/FsStatus"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:admin"
+        ]
+      }
+    },
+    "/v1/fs/rekey": {
+      "post": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Rewrap org KEKs with this node's DWFS root. The previous root must be supplied during a rolling rotation.",
+        "operationId": "fs_rekey",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RekeyStatus"
                 }
               }
             }
@@ -5509,6 +5598,55 @@
         ]
       }
     },
+    "/v1/machines/{id}/mount": {
+      "post": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Authorize this enrolled workstation to mount a retained Portable snapshot read-only.\nThe grant expires quickly and the workstation must renew it through this authenticated API.",
+        "operationId": "mount_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MountSnapshot"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
     "/v1/machines/{id}/move": {
       "post": {
         "tags": [
@@ -5593,6 +5731,158 @@
         "x-roles": [
           "project:editor",
           "thread"
+        ]
+      }
+    },
+    "/v1/machines/{id}/pins": {
+      "get": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "List the caller's pins in this machine's workspace.",
+        "operationId": "list_snapshot_pins",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SnapshotPin"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
+    "/v1/machines/{id}/pins/{fs_id}": {
+      "put": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Keep a snapshot until this user removes their pin.",
+        "operationId": "pin_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "fs_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserPin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "fs"
+        ],
+        "summary": "Remove only the caller's pin. Other people's pins remain retention roots.",
+        "operationId": "unpin_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "fs_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
         ]
       }
     },
@@ -18477,6 +18767,17 @@
           }
         }
       },
+      "MountSnapshot": {
+        "type": "object",
+        "required": [
+          "snapshot"
+        ],
+        "properties": {
+          "snapshot": {
+            "type": "string"
+          }
+        }
+      },
       "MoveMachine": {
         "type": "object",
         "description": "`POST /v1/machines/{id}/move` (`Machine.Move`, §13.11).",
@@ -20748,6 +21049,19 @@
           }
         }
       },
+      "ShredOrg": {
+        "type": "object",
+        "description": "Deliberate confirmation of cryptographic org destruction.",
+        "required": [
+          "confirmation"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": "string",
+            "description": "Must be exactly `shred <org UUID>`."
+          }
+        }
+      },
       "SignalMachine": {
         "type": "object",
         "required": [
@@ -20775,6 +21089,23 @@
           "user": {
             "type": "string",
             "format": "uuid"
+          }
+        }
+      },
+      "SnapshotPin": {
+        "type": "object",
+        "required": [
+          "snapshot"
+        ],
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snapshot": {
+            "type": "string"
           }
         }
       },
@@ -22275,6 +22606,18 @@
               "null"
             ],
             "description": "For a sign-in: how the browser appears in the session list."
+          }
+        }
+      },
+      "UserPin": {
+        "type": "object",
+        "description": "A person's snapshot retention pin. It requires no runner lease.",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

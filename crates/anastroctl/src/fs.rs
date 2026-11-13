@@ -10,11 +10,24 @@ use anyhow::bail;
 use clap::Subcommand;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use uuid::Uuid;
 
 use crate::remote::Session;
 
 #[derive(Subcommand)]
 pub enum FsCmd {
+    /// Mount a Portable snapshot read-only on this workstation until Ctrl-C.
+    Mount {
+        machine: String,
+        path: std::path::PathBuf,
+        #[arg(long)]
+        snapshot: Option<String>,
+    },
+    /// Cryptographic destruction of an org's workspace keys.
+    Org {
+        #[command(subcommand)]
+        cmd: FsOrgCmd,
+    },
     /// Whether GC waits for a reindex after a restore, and its last pass.
     Status,
     /// Rebuild the location index from the pack indexes in the workspaces store.
@@ -44,7 +57,34 @@ pub enum FsCmd {
 }
 
 #[derive(Subcommand)]
+pub enum FsOrgCmd {
+    /// Destroy every workspace key in this org. Backup copies last until backup expiry.
+    Shred {
+        id: Uuid,
+        /// Must be exactly 'shred <org UUID>'.
+        #[arg(long)]
+        confirm: String,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum SnapshotCmd {
+    /// Keep a snapshot until you unpin it.
+    Pin {
+        fs_id: String,
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Remove your retention pin.
+    Unpin {
+        fs_id: String,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Your pins in a machine's workspace.
+    Pins { machine: String },
     /// What changed between two snapshots (§13.11).
     ///
     /// Computed on a worker host: a unified diff of the text files and a
@@ -127,6 +167,42 @@ async fn entry(
 
 pub async fn browse(session: &Session, cmd: SnapshotCmd) -> anyhow::Result<()> {
     match cmd {
+        SnapshotCmd::Pin {
+            fs_id,
+            machine,
+            note,
+        } => {
+            let id = machine_of(session, machine.as_deref(), &fs_id).await?;
+            let body = serde_json::to_value(anastro_api_types::dwfs::UserPin { note })?;
+            session
+                .call::<serde_json::Value>(
+                    None,
+                    Method::PUT,
+                    &format!("/v1/machines/{id}/pins/{}", crate::orgs::seg(&fs_id)),
+                    Some(&body),
+                )
+                .await?;
+        }
+        SnapshotCmd::Unpin { fs_id, machine } => {
+            let id = machine_of(session, machine.as_deref(), &fs_id).await?;
+            session
+                .call::<serde_json::Value>(
+                    None,
+                    Method::DELETE,
+                    &format!("/v1/machines/{id}/pins/{}", crate::orgs::seg(&fs_id)),
+                    None,
+                )
+                .await?;
+        }
+        SnapshotCmd::Pins { machine } => {
+            let id = crate::machines::resolve(session, &machine).await?;
+            let pins: Vec<anastro_api_types::dwfs::SnapshotPin> = session
+                .call(None, Method::GET, &format!("/v1/machines/{id}/pins"), None)
+                .await?;
+            for p in pins {
+                println!("{}\t{}", p.snapshot, p.note.unwrap_or_default());
+            }
+        }
         SnapshotCmd::Diff {
             from,
             to,
@@ -285,6 +361,45 @@ fn print_pass(report: &serde_json::Value) -> usize {
 
 pub async fn run(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
     let st: FsStatus = match cmd {
+        FsCmd::Mount {
+            machine,
+            path,
+            snapshot,
+        } => {
+            let snapshot = match snapshot {
+                Some(s) => s,
+                None => {
+                    let id = crate::machines::resolve(session, &machine).await?;
+                    let m: Machine = session
+                        .call(None, Method::GET, &format!("/v1/machines/{id}"), None)
+                        .await?;
+                    m.head
+                        .ok_or_else(|| anyhow::anyhow!("the machine has no committed snapshot"))?
+                }
+            };
+            return crate::fs_mount::mount(session, &machine, &snapshot, &path).await;
+        }
+        FsCmd::Org {
+            cmd: FsOrgCmd::Shred { id, confirm },
+        } => {
+            anyhow::ensure!(
+                confirm == format!("shred {id}"),
+                "--confirm must be 'shred {id}'"
+            );
+            let body = serde_json::json!({"confirmation":confirm});
+            let _: serde_json::Value = session
+                .call(
+                    None,
+                    Method::POST,
+                    &format!("/v1/fs/orgs/{id}/shred"),
+                    Some(&body),
+                )
+                .await?;
+            println!(
+                "destroyed workspace KEK for {id}; copies in backups remain until those backups expire"
+            );
+            return Ok(());
+        }
         FsCmd::Status => {
             session
                 .call(None, Method::GET, "/v1/fs/status", None)
