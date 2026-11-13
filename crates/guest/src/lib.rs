@@ -3,13 +3,15 @@
 //! vsock. Its init mode ([`init`]) is PID 1 itself: it mounts the root as an
 //! overlay, the workspace from virtiofs, and keeps the agent running.
 //!
-//! [`files`] saves what a person edited in the web UI (§13.11).
+//! [`files`] saves what a person edited in the web UI (§13.11), and
+//! [`browser`] runs the machine's headless Chromium (§15.3).
 //! [`host`] is what programs in the machine ask its host agent for: git
 //! credentials and saving secrets (§19); [`gateway`] carries their calls to
 //! the inference gateway (§17.4). [`session`] keeps commands and
 //! terminals across the host's connections (§9.6). [`testvm`] boots the guest
 //! image under Cloud Hypervisor for tests.
 
+pub mod browser;
 pub mod files;
 pub mod gateway;
 pub mod host;

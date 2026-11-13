@@ -24,6 +24,10 @@
 //!   [`anastro_agent_proto::terminal`] frames, the last `moved` if the machine
 //!   live-moved; `&offset=` too attaches to it again. `apid` hanging up ends
 //!   the terminal.
+//! - `GET /v1/machines/{id}/browser` with `Upgrade: <any>`: the machine's
+//!   browser (§15.3), started if it isn't running: `101` with the DevTools
+//!   WebSocket's path in [`anastro_agent_proto::DEVTOOLS_PATH`], then the raw
+//!   bytes of its DevTools port both ways. 409 if the guest can't run one.
 //! - `POST /v1/machines/{id}/checkpoint`: a [`CheckpointRequest`]; the
 //!   guest flushes, then `dwfsd` seals and commits the workspace (§13.7),
 //!   answering [`Checkpointed`]. 409 for a machine without a workspace or
@@ -75,6 +79,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route("/v1/machines/{id}/exec/{session}/attach", post(attach))
         .route("/v1/machines/{id}/signal", post(signal))
         .route("/v1/machines/{id}/terminal", get(terminal))
+        .route("/v1/machines/{id}/browser", get(browser))
         .route("/v1/machines/{id}/checkpoint", post(checkpoint))
         .route(
             "/v1/machines/{id}/files",
@@ -636,6 +641,74 @@ async fn terminal(
     Ok(resp.body(Body::empty()).expect("response"))
 }
 
+/// How long the guest has to start its browser.
+const BROWSER_WAIT: std::time::Duration = std::time::Duration::from_secs(40);
+
+async fn browser(
+    State(manager): State<Arc<Manager>>,
+    Path(id): Path<Uuid>,
+    req: Request,
+) -> Result<Response, Problem> {
+    let protocol = req
+        .headers()
+        .get(header::UPGRADE)
+        .cloned()
+        .ok_or_else(|| Problem(StatusCode::BAD_REQUEST, "a browser needs Upgrade".into()))?;
+    let m = running(&manager, id)?;
+    let mut stream = guest::connect(&m.vsock()).await.map_err(unreachable)?;
+    guest::send(&mut stream, &GuestRequest::Browser)
+        .await
+        .map_err(unreachable)?;
+    let answer = tokio::time::timeout(BROWSER_WAIT, guest::recv::<_, GuestEvent>(&mut stream))
+        .await
+        .map_err(|_| unreachable(anyhow::anyhow!("the browser didn't start")))?
+        .map_err(unreachable)?;
+    let path = match answer {
+        Some(GuestEvent::Browser { path }) => path,
+        // A guest agent from before browsers can't read the request.
+        Some(GuestEvent::Error { message }) => {
+            return Err(Problem(
+                StatusCode::CONFLICT,
+                format!("the machine has no browser: {message}"),
+            ));
+        }
+        other => {
+            return Err(unreachable(anyhow::anyhow!(
+                "the guest agent answered a browser with {other:?}"
+            )));
+        }
+    };
+    let path_header = header::HeaderValue::from_str(&path)
+        .map_err(|_| unreachable(anyhow::anyhow!("a DevTools path of {path:?}")))?;
+    m.touch();
+    let upgrade = hyper::upgrade::on(req);
+    tokio::spawn(async move {
+        let conn = match upgrade.await {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::warn!(machine = %m.id, error = %e, "browser upgrade");
+                return;
+            }
+        };
+        let (client_rd, mut client_wr) = tokio::io::split(TokioIo::new(conn));
+        let (mut guest_rd, guest_wr) = stream.into_split();
+        // What the agent or a person does in it counts as activity; what it
+        // paints doesn't.
+        tokio::select! {
+            _ = keystrokes(client_rd, guest_wr, &m) => {}
+            _ = tokio::io::copy(&mut guest_rd, &mut client_wr) => {}
+        }
+        let _ = client_wr.shutdown().await;
+    });
+    Ok(Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, protocol)
+        .header(anastro_agent_proto::DEVTOOLS_PATH, path_header)
+        .body(Body::empty())
+        .expect("response"))
+}
+
 /// The guest's answer to opening or attaching a terminal session: where its
 /// output starts.
 async fn attached(stream: &mut tokio::net::UnixStream) -> Result<u64, Problem> {
@@ -947,6 +1020,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "no Upgrade");
+
+        // The browser: its DevTools path, then raw bytes both ways.
+        let req = hyper::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/machines/{id}/browser"))
+            .header(header::HOST, "anastro")
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, anastro_agent_proto::BROWSER_UPGRADE)
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+        let resp = client.send_streaming(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers()[anastro_agent_proto::DEVTOOLS_PATH],
+            "/devtools/browser/fake"
+        );
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        io.write_all(b"get /json").await.unwrap();
+        let mut buf = [0u8; 9];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GET /JSON");
     }
 
     /// A stand-in for `apid`'s side of §19, counting what it's asked.

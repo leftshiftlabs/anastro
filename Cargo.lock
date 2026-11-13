@@ -413,6 +413,7 @@ dependencies = [
  "sqlx",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "uuid",
 ]

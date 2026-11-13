@@ -735,6 +735,93 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/cluster/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The store's secrets: paths, versions, consumers and when they were set
+         *     and rotated. Never values.
+         */
+        get: operations["list_cluster_secrets"];
+        /**
+         * Set a secret: a new one, or a new version of one. The version before is
+         *     kept for consumers that haven't reloaded.
+         */
+        put: operations["set_cluster_secret"];
+        post?: never;
+        /** Remove a secret, every version of it. */
+        delete: operations["remove_cluster_secret"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/secrets/rekey": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-wrap every data key the previous KEK wrapped with this node's KEK
+         *     (§8.3), once `anastroctl unseal` has given the node both. Safe to run
+         *     on every node at once; done when `remaining` is 0.
+         */
+        post: operations["rekey_cluster_secrets"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/secrets/reveal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A secret's value. Needs a device key, or a passkey or OIDC sign-in
+         *     within `[auth] step_up` (§18.2); recorded as `secret.revealed` before
+         *     it's sent.
+         */
+        post: operations["reveal_cluster_secret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/secrets/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A new version of a secret: the value given, or 32 random bytes (hex)
+         *     that `secretd` generates and no one sees unless it's revealed.
+         */
+        post: operations["rotate_cluster_secret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/fs/gc": {
         parameters: {
             query?: never;
@@ -1452,6 +1539,26 @@ export interface paths {
          *     it. The key is `idempotency_key`, or the `Idempotency-Key` header.
          */
         post: operations["bash"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/machines/{id}/browser": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The machine's browser's DevTools WebSocket. Starts the browser if it
+         *     isn't running. Counts as activity.
+         */
+        get: operations["machine_browser"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3533,6 +3640,11 @@ export interface components {
              *     or `anastroctl`'s loopback listener).
              */
             redirect_url: string;
+            /**
+             * @description The UI's origin, when the UI starts the flow: GitHub sends installs
+             *     and users' account links back to its GitHub settings.
+             */
+            ui_url?: string | null;
         };
         Approval: {
             args: Record<string, never>;
@@ -3682,7 +3794,7 @@ export interface components {
             signal?: number | null;
         };
         BindSecret: {
-            approval?: components["schemas"]["Approval"];
+            approval?: components["schemas"]["BindingApproval"];
             /**
              * Format: uuid
              * @description Which connection resolves it; default: the org's only one that has
@@ -3692,6 +3804,8 @@ export interface components {
             /** @description `op://vault/item[/section]/field`. */
             reference: string;
         };
+        /** @enum {string} */
+        BindingApproval: "none" | "first-use" | "every-use";
         Branch: {
             /** Format: int64 */
             conversation_id: number;
@@ -5276,6 +5390,24 @@ export interface components {
             /** Format: date-time */
             since: string;
         };
+        /** @description Which KEKs wrap the store's data keys, after a rekey pass (§8.3). */
+        RekeyStatus: {
+            /** @description The KEK `secretd` wraps with, by ID (8 bytes derived from it, hex). */
+            kek: string;
+            /** @description The KEK before it, which `secretd` re-wraps from, if it holds one. */
+            previous?: string | null;
+            /**
+             * Format: int64
+             * @description Versions still under another KEK: the previous one when `secretd`
+             *     doesn't hold it, or one it never held. Done when this is 0.
+             */
+            remaining: number;
+            /**
+             * Format: int64
+             * @description Versions this pass re-wrapped from the previous KEK.
+             */
+            rewrapped: number;
+        };
         RenameOrg: {
             name: string;
         };
@@ -5289,6 +5421,12 @@ export interface components {
         RestoreMachine: {
             /** @description A snapshot in the machine's history. */
             fs_id: string;
+        };
+        /** @description Which secret to reveal: its newest version, or the one before. */
+        RevealSecret: {
+            path: string;
+            /** Format: int32 */
+            version?: number | null;
         };
         /** @enum {string} */
         ReviewVerdict: "comment" | "approve" | "request_changes";
@@ -5316,6 +5454,14 @@ export interface components {
              */
             stopped: string[];
             thread: components["schemas"]["ThreadDetail"];
+        };
+        /**
+         * @description A new version of a secret: the value given, or one `secretd` generates
+         *     (32 random bytes, hex), which no one sees unless it's revealed.
+         */
+        RotateSecret: {
+            path: string;
+            value?: string | null;
         };
         /** @enum {string} */
         SaveApproval: "always" | "none";
@@ -5355,7 +5501,7 @@ export interface components {
         };
         /** @description Where a declared secret comes from (§19.5). */
         SecretBinding: {
-            approval: components["schemas"]["Approval"];
+            approval: components["schemas"]["BindingApproval"];
             /** Format: uuid */
             connection: string;
             /** @description Bound to an item Anastro created when an agent saved it. */
@@ -5411,6 +5557,13 @@ export interface components {
             allow_save: boolean;
             save_approval: components["schemas"]["SaveApproval"];
         };
+        /** @description A secret's value, revealed: audited as `secret.revealed` (§18.7). */
+        SecretValue: {
+            path: string;
+            value: string;
+            /** Format: int32 */
+            version: number;
+        };
         SendMessage: {
             attachments?: components["schemas"]["Attachment"][];
             /**
@@ -5465,6 +5618,13 @@ export interface components {
         };
         SetProjectRole: {
             role: components["schemas"]["ProjectRole"];
+        };
+        /** @description A secret's value: a new secret, or a new version of one. */
+        SetSecret: {
+            /** @description Replaces the consumers it had; left out, they're kept. */
+            consumers?: string[] | null;
+            path: string;
+            value: string;
         };
         SignalMachine: {
             /**
@@ -5554,6 +5714,26 @@ export interface components {
         };
         /** @enum {string} */
         SteerMode: "next_round" | "interrupt" | "queue";
+        /** @description A secret in the cluster store, never its value. */
+        StoredSecret: {
+            /** @description The services that read it (§8.6), as whoever set it named them. */
+            consumers: string[];
+            /** Format: date-time */
+            created_at: string;
+            /** @description Hierarchical, e.g. `storage/backups/access_key_id`. */
+            path: string;
+            /**
+             * Format: date-time
+             * @description When the newest version was written.
+             */
+            rotated_at: string;
+            /**
+             * Format: int32
+             * @description Its newest version; each write is a new one, and the one before is
+             *     kept for consumers that haven't reloaded.
+             */
+            version: number;
+        };
         /** @description A sub-agent as its parent sees it. */
         Subagent: {
             /** @description Its latest answer: what it reported when done. */
@@ -7355,6 +7535,232 @@ export interface operations {
             };
         };
     };
+    list_cluster_secrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredSecret"][];
+                };
+            };
+            /** @description No secret store on this node */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_cluster_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetSecret"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredSecret"];
+                };
+            };
+            /** @description An invalid path, value or consumer */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No secret store on this node */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_cluster_secret: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such secret */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No secret store on this node */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rekey_cluster_secrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RekeyStatus"];
+                };
+            };
+            /** @description No secret store on this node */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    reveal_cluster_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevealSecret"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretValue"];
+                };
+            };
+            /** @description Not allowed, or a fresh sign-in is needed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such secret, or version */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No secret store on this node, or its KEK doesn't open it */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rotate_cluster_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RotateSecret"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredSecret"];
+                };
+            };
+            /** @description No such secret */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No secret store on this node */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     fs_gc: {
         parameters: {
             query?: never;
@@ -8493,6 +8899,14 @@ export interface operations {
                     "application/json": components["schemas"]["AppManifest"];
                 };
             };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -8978,6 +9392,51 @@ export interface operations {
                 };
             };
             /** @description The machine didn't start, or its host can't be reached */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    machine_browser: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to the WebSocket */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The machine isn't running, or has no browser */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             503: {
                 headers: {
                     [name: string]: unknown;

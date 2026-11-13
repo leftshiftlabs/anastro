@@ -152,7 +152,8 @@ fn main() {
         GuestRequest::AttachExec { .. }
         | GuestRequest::AttachTerminal { .. }
         | GuestRequest::Close { .. }
-        | GuestRequest::WriteFile(_) => write(
+        | GuestRequest::WriteFile(_)
+        | GuestRequest::Browser => write(
             &out,
             &GuestEvent::Error {
                 message: "bad request".into(),

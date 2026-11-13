@@ -926,6 +926,43 @@ async fn one_schedd_leads(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn the_browser_is_its_devtools_socket_through_the_host(pool: PgPool) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let c = Cluster::new(pool, None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let m = c.create(json!({ "name": "web" })).await;
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+
+    let (client, server) = tokio::io::duplex(64 << 10);
+    tokio::spawn(anastro_iroh_transport::serve_http(
+        server,
+        Peer(c.alice),
+        c.api.clone(),
+    ));
+    let url = format!(
+        "ws://anastro/v1/machines/{}/browser",
+        m["id"].as_str().unwrap()
+    );
+    let (mut ws, _) = tokio_tungstenite::client_async(url, client).await.unwrap();
+    ws.send(Message::text(r#"{"id":7,"method":"Target.getTargets"}"#))
+        .await
+        .unwrap();
+    let Message::Text(t) = ws.next().await.unwrap().unwrap() else {
+        panic!("not text")
+    };
+    let answer: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+    assert_eq!(
+        answer,
+        json!({ "id": 7, "result": { "method": "Target.getTargets" } })
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn terminals_reach_the_machine_through_its_host(pool: PgPool) {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;

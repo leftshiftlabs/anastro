@@ -4,6 +4,7 @@ mod access;
 pub mod activity;
 mod auth;
 mod browse;
+mod browser;
 mod enrollments;
 mod exec;
 mod fs;

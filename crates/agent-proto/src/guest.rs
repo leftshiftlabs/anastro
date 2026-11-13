@@ -76,6 +76,12 @@ pub enum GuestRequest {
     WriteFile(crate::WriteFile),
     /// Power off cleanly: answered by [`GuestEvent::Done`], then the VM exits.
     Shutdown,
+    /// The machine's browser (§15.3): the guest starts its headless Chromium
+    /// if it isn't running and answers [`GuestEvent::Browser`]; then the
+    /// connection is raw bytes to the browser's DevTools port. Every
+    /// connection reaches the same browser, so what the agent does in it is
+    /// what a person watching it sees.
+    Browser,
 }
 
 /// Adjacently tagged (`{"type": "exec", "body": {...}}`): an [`ExecEvent`]
@@ -110,6 +116,10 @@ pub enum GuestEvent {
     },
     Error {
         message: String,
+    },
+    /// The browser's DevTools WebSocket path (`/devtools/browser/<id>`).
+    Browser {
+        path: String,
     },
 }
 
@@ -204,6 +214,9 @@ mod tests {
                 signal: Some(9),
             }),
             GuestEvent::Done,
+            GuestEvent::Browser {
+                path: "/devtools/browser/x".into(),
+            },
             GuestEvent::Error {
                 message: "m".into(),
             },

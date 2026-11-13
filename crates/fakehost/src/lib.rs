@@ -643,6 +643,7 @@ impl FakeHost {
             .route("/v1/machines/{id}/signal", post(signal))
             .route("/v1/machines/{id}/checkpoint", post(checkpoint))
             .route("/v1/machines/{id}/terminal", axum::routing::get(terminal))
+            .route("/v1/machines/{id}/browser", axum::routing::get(browser))
             .route("/v1/machines/{id}/files", axum::routing::put(write_file))
             .route("/v1/fs/diff", post(fs_diff))
             .route("/v1/fs/read", post(fs_read))
@@ -1030,6 +1031,46 @@ async fn checkpoint(
 struct TerminalQuery {
     session: Option<String>,
     offset: Option<u64>,
+}
+
+/// A browser whose DevTools socket answers every command with its method.
+async fn browser(
+    State(host): State<FakeHost>,
+    Path(id): Path<Uuid>,
+    mut req: Request<Body>,
+) -> Response {
+    let wants = req
+        .headers()
+        .get("upgrade")
+        .is_some_and(|v| v == anastro_agent_proto::BROWSER_UPGRADE);
+    if !running_here(&host, id) || !wants {
+        return (StatusCode::BAD_REQUEST, "no browser").into_response();
+    }
+    let on = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let Ok(upgraded) = on.await else { return };
+        let io = hyper_util::rt::TokioIo::new(upgraded);
+        let Ok(mut ws) = tokio_tungstenite::accept_async(io).await else {
+            return;
+        };
+        while let Some(Ok(Message::Text(t))) = ws.next().await {
+            let cmd: serde_json::Value = serde_json::from_str(t.as_str()).unwrap_or_default();
+            let answer =
+                serde_json::json!({ "id": cmd["id"], "result": { "method": cmd["method"] } });
+            if ws.send(Message::text(answer.to_string())).await.is_err() {
+                break;
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header("connection", "upgrade")
+        .header("upgrade", anastro_agent_proto::BROWSER_UPGRADE)
+        .header(anastro_agent_proto::DEVTOOLS_PATH, "/devtools/browser/fake")
+        .body(Body::empty())
+        .expect("valid response")
 }
 
 /// A terminal that echoes what it's sent, upper-cased so it's told apart.

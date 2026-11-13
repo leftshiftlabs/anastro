@@ -4376,6 +4376,74 @@
         ]
       }
     },
+    "/v1/machines/{id}/browser": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "The machine's browser's DevTools WebSocket. Starts the browser if it\nisn't running. Counts as activity.",
+        "operationId": "machine_browser",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to the WebSocket"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The machine isn't running, or has no browser",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "x-websocket": {
+        "client": {
+          "text": "a Chrome DevTools Protocol command"
+        },
+        "server": {
+          "text": "a Chrome DevTools Protocol response or event"
+        }
+      }
+    },
     "/v1/machines/{id}/checkpoint": {
       "post": {
         "tags": [

@@ -414,6 +414,20 @@ pub mod fake {
             GuestRequest::Sync => {
                 send(&mut w, &GuestEvent::Done).await.ok();
             }
+            // A DevTools port that answers in capitals.
+            GuestRequest::Browser => {
+                let path = "/devtools/browser/fake".to_owned();
+                if send(&mut w, &GuestEvent::Browser { path }).await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 1024];
+                let mut r = r;
+                while let Ok(n @ 1..) = r.read(&mut buf).await {
+                    if w.write_all(&buf[..n].to_ascii_uppercase()).await.is_err() {
+                        return;
+                    }
+                }
+            }
             GuestRequest::WriteFile(req) => {
                 let _ = std::fs::create_dir_all(&workspace);
                 let answer = match anastro_guest::files::write(&workspace, &req) {

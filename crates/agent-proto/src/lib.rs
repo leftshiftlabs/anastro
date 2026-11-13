@@ -39,6 +39,13 @@ pub const HOST_ALPN: &[u8] = b"anastro/host/1";
 pub const MIGRATE_ALPN: &[u8] = b"anastro/migrate/1";
 /// The `Upgrade:` protocol of a terminal on `anastro/host/1`.
 pub const TERMINAL_UPGRADE: &str = "anastro-terminal";
+/// The `Upgrade:` protocol of a machine's browser on `anastro/host/1`:
+/// `GET /v1/machines/{id}/browser`, answered with 101 and
+/// [`DEVTOOLS_PATH`], then the raw bytes of its DevTools port.
+pub const BROWSER_UPGRADE: &str = "anastro-browser";
+/// The 101's header naming the browser's DevTools WebSocket path
+/// (`/devtools/browser/<id>`), for the WebSocket handshake over the stream.
+pub const DEVTOOLS_PATH: &str = "x-anastro-devtools-path";
 
 /// `POST /v1/agent/register`. Open to endpoints that aren't enrolled yet: the
 /// proof is what enrolls the host agent's endpoint.

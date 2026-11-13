@@ -27,6 +27,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 time.workspace = true
 tokio.workspace = true
+tokio-tungstenite = "0.29"
 tower.workspace = true
 uuid.workspace = true
 

@@ -26,6 +26,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, sleep_until};
 
+use crate::browser::Browser;
 use crate::session::{self, BoxFuture, Control, End, Kind, STDERR, STDOUT, Session, Sessions};
 use crate::text::Utf8Stream;
 
@@ -48,8 +49,12 @@ pub enum Listen {
     Unix(PathBuf),
 }
 
+/// The browser's profile, on the machine's disk.
+const BROWSER_PROFILE: &str = "/root/.cache/anastro/browser";
+
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
+    let browser = Arc::new(Browser::new(BROWSER_PROFILE, browser_env()));
     tokio::spawn({
         let sessions = sessions.clone();
         async move {
@@ -72,7 +77,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                 if peer.cid() != VMADDR_CID_HOST {
                     continue;
                 }
-                tokio::spawn(handle(stream, sessions.clone(), in_vm));
+                tokio::spawn(handle(stream, sessions.clone(), browser.clone(), in_vm));
             }
         }
         Listen::Unix(path) => {
@@ -80,7 +85,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             let listener = tokio::net::UnixListener::bind(&path)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                tokio::spawn(handle(stream, sessions.clone(), in_vm));
+                tokio::spawn(handle(stream, sessions.clone(), browser.clone(), in_vm));
             }
         }
     }
@@ -93,6 +98,7 @@ pub fn log(msg: impl std::fmt::Display) {
 async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
     sessions: Sessions,
+    browser: Arc<Browser>,
     in_vm: bool,
 ) {
     let (mut r, mut w) = tokio::io::split(stream);
@@ -170,6 +176,17 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                     Err(e) => reply_error(&mut w, format!("writing {path}: {e}")).await,
                 }
             }
+            GuestRequest::Browser => match browser.connect().await {
+                Ok((mut devtools, path)) => {
+                    write_frame(&mut w, &GuestEvent::Browser { path }).await?;
+                    // Until either side hangs up; a reset is how they do.
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut tokio::io::join(r, w), &mut devtools)
+                            .await;
+                    Ok(())
+                }
+                Err(e) => reply_error(&mut w, e).await,
+            },
             GuestRequest::Shutdown => {
                 let _ = write_frame(&mut w, &GuestEvent::Done).await;
                 let _ = w.shutdown().await;
@@ -232,6 +249,15 @@ fn base_env() -> BTreeMap<&'static str, &'static str> {
         ("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
         ("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
     ])
+}
+
+/// The browser's: fontconfig's file is in the image's `/etc` (rootfs.nix).
+fn browser_env() -> Vec<(String, String)> {
+    base_env()
+        .into_iter()
+        .chain([("FONTCONFIG_FILE", "/etc/fonts/fonts.conf")])
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
 }
 
 /// A command's directory: relative to the workspace, which is the default.

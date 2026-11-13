@@ -340,6 +340,64 @@ impl Host {
         Ok(Ok((anastro_iroh_transport::upgraded(resp).await?, framed)))
     }
 
+    /// The machine's browser on `anastro/host/1` (§15.3): the stream to its
+    /// DevTools port and its WebSocket's path; or the host's refusal.
+    pub async fn browser(
+        &self,
+        machine: Uuid,
+    ) -> Result<(anastro_iroh_transport::Upgraded, String), ApiError> {
+        use anastro_iroh_transport::header;
+        let failed = |e: anyhow::Error| unavailable(&format!("opening the browser: {e:#}"));
+        let io = self
+            .link
+            .open(&self.endpoint, &self.addrs)
+            .await
+            .map_err(failed)?;
+        let path = format!("/v1/machines/{machine}/browser");
+        let mut req = anastro_iroh_transport::build(Method::GET, &path, None).map_err(failed)?;
+        req.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("upgrade"),
+        );
+        req.headers_mut().insert(
+            header::UPGRADE,
+            header::HeaderValue::from_static(anastro_agent_proto::BROWSER_UPGRADE),
+        );
+        let resp = send_over(io, req).await.map_err(failed)?;
+        let status = resp.status();
+        if status != StatusCode::SWITCHING_PROTOCOLS {
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|b| b.to_bytes())
+                .unwrap_or_default();
+            let detail = serde_json::from_slice::<Problem>(&bytes)
+                .ok()
+                .and_then(|p| p.detail)
+                .unwrap_or_else(|| format!("the host answered {status}"));
+            let status = if status == StatusCode::CONFLICT {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return Err(ApiError::new(
+                status,
+                format!("opening the browser: {detail}"),
+            ));
+        }
+        let path = resp
+            .headers()
+            .get(anastro_agent_proto::DEVTOOLS_PATH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .ok_or_else(|| unavailable("opening the browser: the host named no DevTools path"))?;
+        let upgraded = anastro_iroh_transport::upgraded(resp)
+            .await
+            .map_err(failed)?;
+        Ok((upgraded, path))
+    }
+
     /// The host `m` is on.
     pub async fn of(app: &AppState, m: &db::Machine) -> Result<Self, ApiError> {
         let db = database(app)?;
