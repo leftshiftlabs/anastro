@@ -175,7 +175,9 @@ async fn fetch(url: &str, version: &str, dir: &Path, trusted: &[String]) -> Resu
     let sig = get("SHA256SUMS.sig").await.map_err(|e| {
         ApiError::new(
             StatusCode::FORBIDDEN,
-            format!("the release isn't signed ({e}); sign it with `anastroctl cluster release sign`"),
+            format!(
+                "the release isn't signed ({e}); sign it with `anastroctl cluster release sign`"
+            ),
         )
     })?;
     let sig: ReleaseSignature = sig
