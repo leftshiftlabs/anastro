@@ -143,7 +143,9 @@ export function createTimelineScroll(
     const previousId = lastUser?.id;
     const appended = opened && nextUser?.kind === "user" && nextUser.id !== previousId && (sent || nextUser.pending || (previousId && nextRows.some((row) => row.id === previousId)));
     if (appended && !nextUser.steer && (following || sent || nextUser.pending)) {
-      anchor = nextUser.id;
+      // Match T3 Code's anchored end space: only the first prompt gets room
+      // beneath it. Later turns follow the real bottom of the conversation.
+      anchor = nextRows.find((row) => row.kind === "user")?.id === nextUser.id ? nextUser.id : null;
       following = true;
       sent = false;
     } else if (anchor && lastUser?.pending && nextUser?.kind === "user" && nextUser.text === lastUser.text) {

@@ -155,50 +155,89 @@ test("a remembered history position settles again when late content changes heig
   expect(back.status().following).toBe(false);
 });
 
-test("a new turn anchors its prompt 24px from the top and consumes the space as its answer grows", () => {
+test("a new turn and its streaming answer stay at the bottom without blank space below", () => {
   using f = fixture();
   f.controller.sent();
   f.append({ kind: "user", id: "new", entry: 20, text: "next", images: [], files: [], pending: true }, 80);
   f.controller.layout([...f.rows]);
   f.tick();
   const prompt = f.content.querySelector<HTMLElement>('[data-row-id="new"]')!;
-  expect(prompt.getBoundingClientRect().top - f.view.getBoundingClientRect().top).toBe(24);
-  expect(parseFloat(f.spacer.style.height)).toBeGreaterThan(0);
+  expect(f.view.scrollHeight).toBe(56 + 1200 + 80);
+  expect(f.content.getBoundingClientRect().bottom).toBe(f.view.getBoundingClientRect().bottom);
+  expect(prompt.getBoundingClientRect().top).toBeGreaterThan(f.view.getBoundingClientRect().top);
   f.append({ kind: "text", id: "reply", entry: 21, text: "short", streaming: true }, 100);
   f.controller.layout([...f.rows]);
   f.tick();
-  expect(prompt.getBoundingClientRect().top - f.view.getBoundingClientRect().top).toBe(24);
+  expect(f.view.scrollHeight).toBe(56 + 1200 + 80 + 100);
+  expect(f.content.getBoundingClientRect().bottom).toBe(f.view.getBoundingClientRect().bottom);
+  expect(f.view.scrollTop).toBe(f.view.scrollHeight - 500);
   f.heights[f.heights.length - 1] = 800;
   f.resize();
   f.tick();
-  expect(f.spacer.style.height).toBe("0px");
   expect(f.view.scrollTop).toBe(f.view.scrollHeight - 500);
 });
 
-test("sending from history and sending the first message both anchor the new prompt", () => {
+test("sending from history returns to the bottom of the new message", () => {
   using f = fixture();
   f.scroll(200);
   f.controller.sent();
   f.append({ kind: "user", id: "new", entry: 20, text: "next", images: [], files: [] }, 80);
   f.controller.layout([...f.rows]);
   f.tick();
-  expect(f.content.querySelector('[data-row-id="new"]')!.getBoundingClientRect().top).toBe(124);
+  expect(f.view.scrollHeight).toBe(56 + 1200 + 80);
+  expect(f.view.scrollTop).toBe(f.view.scrollHeight - 500);
+  expect(f.status().following).toBe(true);
+});
+
+test("the first message keeps its top anchor and consumes the space as its answer grows", () => {
   using empty = fixture(undefined, 0);
   empty.controller.sent();
   empty.append({ kind: "user", id: "first", entry: 1, text: "hello", images: [], files: [] }, 80);
   empty.controller.layout([...empty.rows]);
   empty.tick();
   expect(parseFloat(empty.spacer.style.height)).toBeGreaterThan(0);
+  expect(empty.view.scrollHeight).toBe(500);
+  expect(empty.view.scrollTop).toBe(0);
   expect(empty.content.querySelector('[data-row-id="first"]')!.getBoundingClientRect().top).toBe(124);
+  empty.append({ kind: "text", id: "reply", entry: 2, text: "hello", streaming: true }, 100);
+  empty.controller.layout([...empty.rows]);
+  empty.tick();
+  expect(empty.view.scrollHeight).toBe(500);
+  expect(empty.view.scrollTop).toBe(0);
+  empty.heights[1] = 800;
+  empty.resize();
+  empty.tick();
+  expect(empty.spacer.style.height).toBe("0px");
+  expect(empty.view.scrollTop).toBe(empty.view.scrollHeight - 500);
 });
 
-test("a new prompt anchors correctly when the entire previous conversation fits in the viewport", () => {
+test("sending a second message removes the first message's remaining end space", () => {
+  using f = fixture(undefined, 0);
+  f.controller.sent();
+  f.append({ kind: "user", id: "first", entry: 1, text: "hello", images: [], files: [] }, 80);
+  f.controller.layout([...f.rows]);
+  f.append({ kind: "text", id: "reply", entry: 2, text: "hello", streaming: false }, 100);
+  f.controller.layout([...f.rows]);
+  expect(parseFloat(f.spacer.style.height)).toBeGreaterThan(0);
+  f.controller.sent();
+  f.append({ kind: "user", id: "second", entry: 3, text: "next", images: [], files: [], pending: true }, 80);
+  f.controller.layout([...f.rows]);
+  f.tick();
+  expect(f.spacer.style.height).toBe("0px");
+  expect(f.view.scrollHeight).toBe(500);
+  expect(f.view.scrollTop).toBe(0);
+  expect(f.content.querySelector('[data-row-id="second"]')!.getBoundingClientRect().top).toBe(304);
+});
+
+test("a short conversation does not add scrollable blank space when a message is sent", () => {
   using f = fixture(undefined, 2);
   f.controller.sent();
   f.append({ kind: "user", id: "new", entry: 3, text: "next", images: [], files: [] }, 80);
   f.controller.layout([...f.rows]);
   f.tick();
-  expect(f.content.querySelector('[data-row-id="new"]')!.getBoundingClientRect().top).toBe(124);
+  expect(f.view.scrollHeight).toBe(500);
+  expect(f.view.scrollTop).toBe(0);
+  expect(f.content.querySelector('[data-row-id="new"]')!.getBoundingClientRect().top).toBe(324);
 });
 
 test("minimap jumps release follow immediately and can be interrupted by input", () => {
