@@ -265,6 +265,9 @@ impl Proxy {
         None
     }
 
+    /// Whether another site sent the browser to one of the UI's pages, as
+    /// GitHub does back to `/settings/github`. The cookie is SameSite=Strict,
+    /// so such a load arrives without it, and is refused as cross-site anyway.
     fn sent_from_elsewhere<B>(&self, req: &Request<B>) -> bool {
         let get = |name: &'static str| req.headers().get(name).and_then(|v| v.to_str().ok());
         let path = req.uri().path();
