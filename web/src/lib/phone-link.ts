@@ -1,7 +1,8 @@
 import type { components } from "@/api/cluster";
 import { qrcodegen } from "./vendor/qrcodegen";
 
-export type ClientNode = components["schemas"]["ClientNode"];
+/** A node as a client file names it (§5.5); a proxy also knows its direct addresses. */
+export type ClientNode = components["schemas"]["ClientNode"] & { addrs?: string[] };
 
 /** A new device key: the Ed25519 seed for the phone, and its endpoint ID (hex public key). */
 export async function newDeviceKey(): Promise<{ seed: Uint8Array; endpointId: string }> {
@@ -23,11 +24,19 @@ export function base64url(bytes: Uint8Array): string {
 }
 
 /**
- * The link the QR code carries, which the app takes as its device key and
- * client file (desktop/src/enroll.rs). Everything is in the fragment.
+ * The link the QR code carries, which the app takes as its pairing key and
+ * client file: everything it needs to connect, in the fragment. The format
+ * is `crates/anastroctl/src/phone.rs`, which `anastroctl devices
+ * connect-phone` also makes.
  */
 export function enrollLink(seed: Uint8Array, context: string, nodes: ClientNode[]): string {
-  const payload = { v: 1, key: base64url(seed), context, nodes: nodes.map(({ name, node_id, relay }) => ({ name, node_id, relay })) };
+  const node = ({ name, node_id, relay, addrs }: ClientNode) => ({
+    name,
+    node_id,
+    ...(relay ? { relay } : {}),
+    ...(addrs?.length ? { addrs } : {}),
+  });
+  const payload = { v: 1, key: base64url(seed), context, nodes: nodes.map(node) };
   return `anastro://enroll#${base64url(new TextEncoder().encode(JSON.stringify(payload)))}`;
 }
 
@@ -40,18 +49,32 @@ export function qrPath(text: string): { size: number; path: string } {
 }
 
 /**
- * The nodes as this browser's proxy reaches them (`anastroctl ui`, the
- * desktop app), else as the cluster names their relays.
+ * The cluster's control-plane nodes, the ones that answer a device, as this
+ * browser's proxy reaches them (`anastroctl ui`, the desktop app: their
+ * relays and direct addresses), else as the cluster names their relays.
  */
 export async function reachableNodes(fromCluster: ClientNode[]): Promise<ClientNode[]> {
   try {
     const res = await fetch("/.anastroctl/nodes", { headers: { accept: "application/json" } });
     if (res.ok && res.headers.get("content-type")?.includes("application/json")) {
       const nodes = (await res.json()) as ClientNode[];
-      if (Array.isArray(nodes) && nodes.length) return nodes;
+      if (Array.isArray(nodes) && nodes.length) return phoneNodes(nodes, fromCluster);
     }
   } catch {
     // Not behind a proxy.
   }
   return fromCluster;
+}
+
+/**
+ * The proxy's nodes that the cluster names, with the cluster's relay where
+ * the proxy has none. The proxy's client file may list workers too, which
+ * answer only an operator.
+ */
+export function phoneNodes(fromProxy: ClientNode[], fromCluster: ClientNode[]): ClientNode[] {
+  if (!fromCluster.length) return fromProxy;
+  return fromCluster.map((c) => {
+    const ours = fromProxy.find((n) => n.node_id === c.node_id);
+    return ours ? { ...ours, relay: ours.relay ?? c.relay } : c;
+  });
 }

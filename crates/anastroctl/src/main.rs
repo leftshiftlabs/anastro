@@ -564,6 +564,16 @@ enum DevicesCmd {
     },
     /// Revoke one of your devices, by name or endpoint ID prefix.
     Revoke { device: String },
+    /// Show a QR code that signs a phone's Anastro app in as you: once,
+    /// within ten minutes. Waits for the phone to connect.
+    ConnectPhone {
+        /// What to call the phone among your devices.
+        #[arg(long, default_value = "Phone")]
+        name: String,
+        /// Print the code's anastro://enroll link instead, and don't wait.
+        #[arg(long)]
+        link: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1241,6 +1251,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Cmd::Devices {
                     cmd: DevicesCmd::Revoke { device },
                 } => auth::revoke(&session, &device).await,
+                Cmd::Devices {
+                    cmd: DevicesCmd::ConnectPhone { name, link },
+                } => {
+                    let context = match cli.context.clone() {
+                        Some(c) => c,
+                        None => remote::contexts(&client_file)?
+                            .1
+                            .unwrap_or_else(|| "cluster".to_owned()),
+                    };
+                    auth::connect_phone(&session, &context, &name, link).await
+                }
                 _ => unreachable!(),
             };
             session.close().await;

@@ -219,20 +219,15 @@ impl Proxy {
         })
     }
 
-    /// Answer `GET /.anastroctl/nodes` with the context's nodes.
+    /// Answer `GET /.anastroctl/nodes` with the context's nodes, as a phone's
+    /// code carries them (`crate::phone`).
     pub fn with_nodes(mut self, context: &crate::remote::Context) -> Self {
         let nodes: Vec<_> = context
             .nodes
             .iter()
-            .map(|n| {
-                serde_json::json!({
-                    "name": n.name,
-                    "node_id": n.node_id.to_string(),
-                    "relay": n.relay.as_ref().map(|r| r.to_string()),
-                })
-            })
+            .map(crate::phone::Node::from)
             .collect();
-        self.nodes = Some(serde_json::Value::from(nodes).to_string());
+        self.nodes = Some(serde_json::to_string(&nodes).expect("serializable"));
         self
     }
 

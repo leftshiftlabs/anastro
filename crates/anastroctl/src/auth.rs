@@ -8,15 +8,17 @@ use anastro_api_types::sessions::{
     Passkey, RECOVERY_CONTEXT, RecoveryClaims, RecoveryLink, WebSession,
 };
 use anastro_api_types::{
-    Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, NodeInfo, StartDeviceLogin, WhoAmI,
+    Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, EnrolledDevice, NodeInfo,
+    StartDeviceLogin, WhoAmI,
 };
-use anastro_iroh_transport::{EndpointId, Method};
+use anastro_iroh_transport::{EndpointId, Method, SecretKey};
 use anyhow::{Context as _, bail};
 use serde_json::json;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::remote::{self, Session};
+use anastroctl_lib::phone;
 
 const POLL: Duration = Duration::from_secs(2);
 const ADMIT_WAIT: Duration = Duration::from_secs(20);
@@ -371,6 +373,137 @@ pub async fn approve(
         short(&device.endpoint_id),
         short(&device.endpoint_id)
     );
+    Ok(())
+}
+
+/// A code a phone scans to connect as one of your devices (§15.7): a pairing
+/// key enrolled for ten minutes, and the nodes as this client reaches them.
+/// Then wait for the phone to swap in its own key, unless `link_only`.
+pub async fn connect_phone(
+    session: &Session,
+    context: &str,
+    name: &str,
+    link_only: bool,
+) -> anyhow::Result<()> {
+    let key = SecretKey::generate();
+    let pairing = key.public().to_string();
+    let body = json!({ "endpoint_id": pairing, "name": name, "pairing": true });
+    let enrolled: EnrolledDevice = session
+        .call(None, Method::POST, "/v1/auth/devices", Some(&body))
+        .await?;
+    let nodes = phone_nodes(&session.context().nodes, &enrolled.nodes);
+    if !nodes
+        .iter()
+        .any(|n| n.relay.is_some() || !n.addrs.is_empty())
+    {
+        bail!("neither this context nor the cluster names a relay or address for a phone to reach a node by");
+    }
+    let link = phone::Payload::new(&key, context, nodes).link();
+    if link_only {
+        println!("{link}");
+        return Ok(());
+    }
+    print_qr(&link)?;
+    println!(
+        "Scan this with the phone's Camera, or with Scan code in the Anastro app.\n\
+         It signs the phone in as you, once, within ten minutes. Waiting for the phone (Ctrl-C to stop)…"
+    );
+    loop {
+        tokio::time::sleep(POLL).await;
+        let devices: Vec<Device> = session
+            .call(None, Method::GET, "/v1/auth/devices", None)
+            .await?;
+        let Some(code) = devices.iter().find(|d| d.endpoint_id == pairing) else {
+            bail!("the pairing key is gone; run this again");
+        };
+        if code.revoked_at.is_some() {
+            // `replace` enrolls the phone's key by the pairing key's name, then
+            // revokes the pairing key, in one transaction.
+            let phone = devices.iter().find(|d| {
+                d.name == code.name
+                    && d.revoked_at.is_none()
+                    && d.endpoint_id != pairing
+                    && d.approved_at >= code.approved_at
+            });
+            match phone {
+                Some(d) => println!("connected {:?} ({})", d.name, short(&d.endpoint_id)),
+                None => println!("the code was revoked before a phone used it"),
+            }
+            return Ok(());
+        }
+        if code.expires_at.is_some_and(|e| e <= OffsetDateTime::now_utc()) {
+            bail!("the code expired unused; run this again for a new one");
+        }
+    }
+}
+
+/// The cluster's control-plane nodes, the ones that answer a device, as this
+/// client reaches them: its relays and direct addresses where it has them.
+/// Workers in the client file answer only an operator, so they're left out.
+fn phone_nodes(
+    ours: &[remote::NodeRef],
+    cluster: &[anastro_api_types::ClientNode],
+) -> Vec<phone::Node> {
+    if cluster.is_empty() {
+        return ours.iter().map(phone::Node::from).collect();
+    }
+    cluster
+        .iter()
+        .map(|c| {
+            let mut node = ours
+                .iter()
+                .find(|n| n.node_id.to_string() == c.node_id)
+                .map(phone::Node::from)
+                .unwrap_or_else(|| phone::Node {
+                    name: c.name.clone(),
+                    node_id: c.node_id.clone(),
+                    relay: None,
+                    addrs: Vec::new(),
+                });
+            if node.relay.is_none() {
+                node.relay.clone_from(&c.relay);
+            }
+            node
+        })
+        .collect()
+}
+
+/// `text` as a QR code, dark on light whatever the terminal's colors: a
+/// phone reads an inverted code poorly.
+fn print_qr(text: &str) -> anyhow::Result<()> {
+    use qrcode::render::unicode::Dense1x2;
+    use std::io::IsTerminal as _;
+    let qr = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L)
+        .context("making the QR code")?;
+    let tty = std::io::stdout().is_terminal();
+    let art = qr
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Dark)
+        .light_color(Dense1x2::Light)
+        .quiet_zone(!tty)
+        .build();
+    let width = art.lines().next().map_or(0, |l| l.chars().count()) + 4;
+    if tty
+        && let Ok(w) = rustix::termios::tcgetwinsize(std::io::stdout())
+        && w.ws_col > 0
+        && usize::from(w.ws_col) < width
+    {
+        bail!(
+            "the code is {width} columns wide and the terminal {}: widen it, or pass --link for the link instead",
+            w.ws_col
+        );
+    }
+    if !tty {
+        println!("{art}");
+        return Ok(());
+    }
+    // Black on white, with a margin of two blocks.
+    let blank = " ".repeat(width);
+    println!("\x1b[30;107m{blank}\x1b[0m");
+    for line in art.lines() {
+        println!("\x1b[30;107m  {line}  \x1b[0m");
+    }
+    println!("\x1b[30;107m{blank}\x1b[0m");
     Ok(())
 }
 

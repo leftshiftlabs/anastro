@@ -661,6 +661,7 @@ dependencies = [
  "humantime",
  "hyper",
  "hyper-util",
+ "qrcode",
  "reqwest",
  "rpassword",
  "rustix",
