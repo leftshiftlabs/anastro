@@ -2144,6 +2144,17 @@ A desktop app for macOS and Linux (`desktop/`, Tauri 2, `com.leftshift.anastro`)
 
 What's built so far: all of the above, run on macOS against a cluster. Not yet: signing and notarizing the macOS bundle, a Nix package, `anastroctl login` from the app, Windows.
 
+### 15.7 iOS app
+
+The desktop app's crate builds for iOS too (`desktop/gen/apple`, Tauri's Xcode project, the same `com.leftshift.anastro`): the cluster's web UI in its phone layout (below 768 px the sidebar is a drawer from a menu button in each top bar and the inspector a full-width sheet, inside the safe area), served on loopback by the same in-process proxy and signed in as the phone's own device over iroh.
+
+- **Reaching the cluster.** As on a desktop, but the client file (`config.toml`) and the device key (`device.key`) are the app's own, in its data directory (`Library/Application Support/com.leftshift.anastro`). Nothing of the tray, single-instance or `notify-rust` is built for it.
+- **Enrolling a phone.** It has no `anastroctl` to log in with, and a node refuses a key it hasn't enrolled before it answers anything (§11.4), so the phone can't ask over iroh. Settings → Devices on a signed-in device will show a QR code: a key the browser generates and enrolls for you, with the cluster's nodes; the Camera opens it as an `anastro://enroll` link, which the app keeps as its client file and key.
+- **Push.** First with the operator's own APNs key in the cluster's config, for whoever signs the app with their own team and bundle ID. The App Store app's key can't be every cluster's, so later a relay we run holds it, and clusters send it only a device token and a thread ID.
+- **Building.** `just ios` (`cargo tauri ios dev`; `just ios build`), with Xcode and a simulator runtime matching its SDK. `libc` is held at 0.2.186 in `desktop/Cargo.lock`: 0.2.190 made `in6_ifreq` macOS-only, and `netdev` (under iroh's `netwatch`) uses it on every Apple platform.
+
+What's built so far: the app in the iOS simulator against the dev cluster, with a client file and key copied into its data directory. Not yet: enrolling from a QR code, push, local notifications and the badge, reconnecting after iOS suspends the app, signing for a device.
+
 ---
 
 ## 16. Software architecture and testing

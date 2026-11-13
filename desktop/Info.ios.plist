@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The web UI comes from the app's own proxy on loopback, over plain HTTP. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<!-- iroh finds a node directly on the LAN when it can. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Anastro connects directly to your cluster's nodes on this network when it can.</string>
+</dict>
+</plist>

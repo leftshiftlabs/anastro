@@ -32,13 +32,18 @@
       "deb": {
         "depends": ["libayatana-appindicator3-1"]
       }
+    },
+    "iOS": {
+      "minimumSystemVersion": "17.0",
+      "frameworks": ["SystemConfiguration"]
     }
   },
   "plugins": {
     "deep-link": {
       "desktop": {
         "schemes": ["anastro"]
-      }
+      },
+      "mobile": [{ "scheme": ["anastro"], "appLink": false }]
     }
   }
 }
