@@ -9,12 +9,19 @@ pub async fn sync(state: &NodeState, layout: &Layout) -> anyhow::Result<()> {
     if !std::path::Path::new("/run/anastro-secretd/secretd.sock").exists() {
         return Ok(());
     }
+    let services: Vec<_> = state
+        .services
+        .iter()
+        .filter(|(_, unit)| !super::services::held(unit, layout))
+        .cloned()
+        .collect();
     sync_from(
         &client,
         &state.node,
-        &state.services,
+        &services,
         &layout.run_dir,
         &layout.unit_dir,
+        &layout.secrets_dir,
         std::path::Path::new("systemctl"),
     )
     .await
@@ -26,6 +33,7 @@ async fn sync_from(
     services: &[(String, String)],
     run_dir: &std::path::Path,
     unit_dir: &std::path::Path,
+    secrets_dir: &std::path::Path,
     command: &std::path::Path,
 ) -> anyhow::Result<()> {
     let list = client.list().await?;
@@ -61,13 +69,18 @@ async fn sync_from(
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
     // Include units that lost their last secret so their old credentials are removed too.
     for (_, unit) in services {
-        if unit_dir.join(unit).join("60-store.conf").exists() {
+        if unit_dir
+            .join(format!("{unit}.d"))
+            .join("60-store.conf")
+            .exists()
+        {
             wanted.entry(unit.clone()).or_default();
         }
     }
     for (unit, mut secrets) in wanted {
         secrets.sort();
-        let manifest = serde_json::to_string(&secrets)?;
+        let inherited = credential_sources(unit_dir, &unit)?;
+        let manifest = serde_json::to_string(&(&secrets, &inherited))?;
         let marker = root.join(format!("{unit}.versions"));
         if std::fs::read_to_string(&marker).ok().as_deref() == Some(&manifest) {
             continue;
@@ -78,7 +91,8 @@ async fn sync_from(
         let result = async {
             let dir = root.join(&unit);
             std::fs::create_dir_all(&dir)?;
-            let mut conf = String::from("[Service]\n");
+            let mut sources = inherited.clone();
+            let mut conf = String::from("[Service]\nLoadCredential=\n");
             let mut keep = Vec::new();
             for (path, version) in &secrets {
                 let value = client.read(path).await?;
@@ -89,10 +103,25 @@ async fn sync_from(
                 let name = format!("store-{}", path.replace('/', "."));
                 let file = dir.join(&name);
                 anastro_iroh_transport::write_atomic(&file, value.value.as_bytes(), 0o600)?;
-                conf += &format!("LoadCredential={name}:{}\n", file.display());
+                let original = secrets_dir.join(path).display().to_string();
+                let ids: Vec<String> = sources
+                    .iter()
+                    .filter(|(_, p)| **p == original)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    sources.insert(name.clone(), file.display().to_string());
+                } else {
+                    for id in ids {
+                        sources.insert(id, file.display().to_string());
+                    }
+                }
                 keep.push(name);
             }
-            let dropin = unit_dir.join(&unit).join("60-store.conf");
+            for (id, path) in sources {
+                conf += &format!("LoadCredential={id}:{path}\n");
+            }
+            let dropin = unit_dir.join(format!("{unit}.d")).join("60-store.conf");
             std::fs::create_dir_all(dropin.parent().expect("parent"))?;
             anastro_iroh_transport::write_atomic(&dropin, conf.as_bytes(), 0o600)?;
             for entry in std::fs::read_dir(&dir)? {
@@ -117,6 +146,39 @@ async fn sync_from(
     }
     Ok(())
 }
+fn credential_sources(
+    unit_dir: &std::path::Path,
+    unit: &str,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let dir = unit_dir.join(format!("{unit}.d"));
+    let mut files = match std::fs::read_dir(dir) {
+        Ok(files) => files
+            .map(|f| f.map(|f| f.path()))
+            .collect::<Result<Vec<_>, _>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    files.sort();
+    let mut credentials = BTreeMap::new();
+    for file in files {
+        if file.file_name().is_some_and(|n| n == "60-store.conf")
+            || file.extension().is_none_or(|e| e != "conf")
+        {
+            continue;
+        }
+        for line in std::fs::read_to_string(file)?.lines() {
+            if let Some(value) = line.strip_prefix("LoadCredential=") {
+                if value.is_empty() {
+                    credentials.clear();
+                } else if let Some((id, path)) = value.split_once(':') {
+                    credentials.insert(id.into(), path.into());
+                }
+            }
+        }
+    }
+    Ok(credentials)
+}
+
 async fn systemctl(command: &std::path::Path, args: &[&str]) -> anyhow::Result<()> {
     let status = tokio::time::timeout(
         std::time::Duration::from_secs(60),
@@ -189,19 +251,38 @@ mod tests {
         ];
         let run = dir.path().join("run");
         let units = dir.path().join("units");
-        super::sync_from(&client, "node", &services, &run, &units, &command)
-            .await
-            .unwrap();
+        let bootstrap = dir.path().join("bootstrap");
+        let base = units.join("anastro-apid.service.d");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("50-anastro-credentials.conf"),format!("[Service]\nLoadCredential=password:{}/app/password\nLoadCredential=other:{}/unrelated\n",bootstrap.display(),bootstrap.display())).unwrap();
+        super::sync_from(
+            &client, "node", &services, &run, &units, &bootstrap, &command,
+        )
+        .await
+        .unwrap();
         let file = run.join("store-credentials/anastro-apid.service/store-app.password");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+        let dropin =
+            std::fs::read_to_string(units.join("anastro-apid.service.d/60-store.conf")).unwrap();
+        assert!(dropin.contains(&format!("LoadCredential=password:{}", file.display())));
+        assert!(dropin.contains(&format!(
+            "LoadCredential=other:{}/unrelated",
+            bootstrap.display()
+        )));
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(!units.join("anastro-schedd.service/60-store.conf").exists());
-        super::sync_from(&client, "node", &services, &run, &units, &command)
-            .await
-            .unwrap();
+        assert!(
+            !units
+                .join("anastro-schedd.service.d/60-store.conf")
+                .exists()
+        );
+        super::sync_from(
+            &client, "node", &services, &run, &units, &bootstrap, &command,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
         client
             .rotate(
@@ -213,14 +294,18 @@ mod tests {
             )
             .await
             .unwrap();
-        super::sync_from(&client, "node", &services, &run, &units, &command)
-            .await
-            .unwrap();
+        super::sync_from(
+            &client, "node", &services, &run, &units, &bootstrap, &command,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
         client.remove("test", "app/password").await.unwrap();
-        super::sync_from(&client, "node", &services, &run, &units, &command)
-            .await
-            .unwrap();
+        super::sync_from(
+            &client, "node", &services, &run, &units, &bootstrap, &command,
+        )
+        .await
+        .unwrap();
         assert!(!file.exists());
         assert_eq!(
             std::fs::read_to_string(log)

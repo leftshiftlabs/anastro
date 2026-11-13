@@ -9,7 +9,7 @@ use anastro_api_types::SecretsStatus;
 use anastro_api_types::secrets::{
     RekeyStatus, RevealSecret, RotateSecret, SecretValue, SetSecret, StoredSecret,
 };
-use anastro_config::{Repo, Role, SECRETS_KEK, SECRETS_PREVIOUS_KEK};
+use anastro_config::{Repo, SECRETS_KEK, SECRETS_PREVIOUS_KEK};
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
 use clap::Subcommand;
@@ -187,6 +187,25 @@ pub async fn rekey(
             "/v1/cluster/secrets/rekey",
         )
     };
+    let candidates = operator.nodes(&[])?;
+    let available: Vec<String> = candidates.iter().map(|n| n.name.clone()).collect();
+    let mut nodes = Vec::new();
+    for name in &repo.cluster_config()?.cluster.control_plane {
+        let cfg = repo.node_config(name)?;
+        if if root {
+            cfg.filesystem.enabled
+        } else {
+            cfg.secrets.store
+        } {
+            nodes.push(name.clone());
+        }
+    }
+    ensure_rotation_nodes(&nodes, &available)?;
+    anyhow::ensure!(
+        !nodes.is_empty(),
+        "no control-plane node runs the requested key provider"
+    );
+    let kind = if root { "DWFS root" } else { "KEK" };
     let mut bundle = secrets::load(repo, identity)?;
     if bundle.contains_key(previous) {
         eprintln!("{BUNDLE} holds {previous}: going on with the rekey it started");
@@ -205,26 +224,17 @@ pub async fn rekey(
     }
     secrets::unseal(operator, repo, &bundle, &[]).await?;
 
-    let mut nodes = Vec::new();
-    for node in operator.nodes(&[])? {
-        let cfg = repo.node_config(&node.name)?;
-        let cp = cfg
-            .node
-            .as_ref()
-            .is_some_and(|n| n.roles.contains(&Role::Controlplane));
-        if cp
-            && (if root {
-                cfg.filesystem.enabled
-            } else {
-                cfg.secrets.store
-            })
-        {
-            nodes.push(node.name);
-        }
-    }
     let Some(first) = nodes.first().cloned() else {
-        bail!("no control-plane node in the context runs the secret store");
+        bail!("no control-plane node runs the requested key provider");
     };
+    let bytes = data_encoding::HEXLOWER_PERMISSIVE.decode(bundle[key].trim().as_bytes())?;
+    anyhow::ensure!(bytes.len() == 32, "{key} must be 32 bytes, hex");
+    let context = if root {
+        "anastro keyd root key id 1"
+    } else {
+        "anastro secretd kek id 1"
+    };
+    let expected = data_encoding::HEXLOWER.encode(&blake3::derive_key(context, &bytes)[..8]);
     let deadline = Instant::now() + REKEY_WAIT;
     for node in &nodes {
         loop {
@@ -233,9 +243,9 @@ pub async fn rekey(
                 .await
             {
                 // Holding the KEK before, it restarted with the new one.
-                Ok(st) if st.previous.is_some() => {
+                Ok(st) if st.previous.is_some() && st.kek == expected => {
                     println!(
-                        "{node}: on KEK {}; re-wrapped {} data keys",
+                        "{node}: on {kind} {}; re-wrapped {} keys",
                         st.kek, st.rewrapped
                     );
                     break;
@@ -246,7 +256,7 @@ pub async fn rekey(
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "{node}: secretd didn't come back with the new KEK in {} min; run `anastroctl cluster bundle rekey --kek` again",
+                    "{node}: the key provider didn't come back with the new {kind} in {} min; retry this rotation",
                     REKEY_WAIT.as_secs() / 60
                 );
             }
@@ -275,9 +285,40 @@ pub async fn rekey(
             .await?;
     }
     println!(
-        "every data key is under KEK {}; {previous} is gone from {BUNDLE} and {}. Commit {BUNDLE}",
+        "every wrapped key is under {kind} {}; {previous} is gone from {BUNDLE} and {}. Commit {BUNDLE}",
         st.kek,
         nodes.join(", ")
     );
     Ok(())
+}
+
+fn ensure_rotation_nodes(required: &[String], available: &[String]) -> anyhow::Result<()> {
+    let missing: Vec<_> = required
+        .iter()
+        .filter(|n| !available.contains(n))
+        .cloned()
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "the context is missing control-plane nodes {}; include every key-provider node before rotating",
+        missing.join(", ")
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    #[test]
+    fn cannot_retire_the_previous_key_with_an_unvisited_node() {
+        assert!(
+            super::ensure_rotation_nodes(&["cp1".into(), "cp2".into()], &["cp1".into()]).is_err()
+        );
+        assert!(
+            super::ensure_rotation_nodes(
+                &["cp1".into(), "cp2".into()],
+                &["cp2".into(), "cp1".into()]
+            )
+            .is_ok()
+        );
+    }
 }

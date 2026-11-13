@@ -810,7 +810,7 @@ enum BundleCmd {
     /// Remove a secret.
     #[command(alias = "rm")]
     Delete { path: String },
-    /// Rotate the cluster KEK (§8.3).
+    /// Rotate the cluster secret-store KEK or DWFS root (§8.3, §13.13).
     ///
     /// A new one in the bundle, sent to every node, every data key
     /// re-wrapped with it, and the old one dropped.
