@@ -1465,12 +1465,89 @@ async fn invites_and_recovery_links(pool: PgPool) {
     let (status, ..) = enroll(&api, other_token, None, &mut Authenticator::new()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Recovery: Dana, a member, can't recover the admin; the admin (a
-    // cluster admin) recovers Dana, who registers a new passkey with it.
+    // Recovery: Olga manufactures shared membership by creating an org and
+    // adding the admin. Owning that org does not let her recover the admin.
+    let (status, _, trap) = api.post("/v1/orgs", &olga, json!({ "name": "trap" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{trap}");
+    let (status, _, members) = api
+        .call(
+            Method::PUT,
+            "/v1/orgs/trap/members/admin",
+            Call {
+                cookie: Some(&olga),
+                body: Some(json!({ "role": "member" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{members}");
+    let (status, _, _) = api
+        .post("/v1/users/admin/recovery-links", &olga, json!({}))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "manufactured membership grants no recovery authority"
+    );
     let (status, _, _) = api
         .post("/v1/users/admin/recovery-links", &dana, json!({}))
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // A non-admin link issued before the policy change is rejected when it is
+    // consumed. It cannot turn the manufactured membership into an admin
+    // session, and the victim keeps the cluster role.
+    let olga_id: uuid::Uuid = sqlx::query_scalar("select id from auth.users where name = 'Olga'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let legacy_id = uuid::Uuid::now_v7();
+    let legacy = anastro_db::enrollments::recovery_link(&db, legacy_id, admin, Some(olga_id), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = legacy.token;
+    let (status, headers, _) = enroll(&api, &token, None, &mut Authenticator::new()).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "stale non-admin-issued link is invalid"
+    );
+    assert!(session_cookie(&headers).is_none());
+    assert_eq!(
+        roles(&pool, "admin").await.1.as_deref(),
+        Some("cluster:admin")
+    );
+
+    // Deleting an old link's issuer sets issued_by to null. That must not make
+    // the link look like one created by the operator bundle.
+    let orphaned = anastro_db::enrollments::recovery_link(
+        &db,
+        uuid::Uuid::now_v7(),
+        admin,
+        Some(olga_id),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    sqlx::query("update auth.enrollments set issued_by = null where id = $1")
+        .bind(orphaned.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        anastro_db::enrollments::use_link(&mut tx, orphaned.id, None)
+            .await
+            .unwrap(),
+        anastro_db::enrollments::Use::Gone
+    );
+    tx.rollback().await.unwrap();
+
+    sqlx::query("update auth.users set cluster_role = 'cluster:operator' where name = 'Dana'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let (status, _, recovery) =
         as_device(Method::POST, "/v1/users/Dana/recovery-links", None).await;
     assert_eq!(status, StatusCode::CREATED, "{recovery}");
@@ -1483,6 +1560,11 @@ async fn invites_and_recovery_links(pool: PgPool) {
     let (status, headers, body) = enroll(&api, token, None, &mut new_key).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
+        roles(&pool, "Dana").await.1.as_deref(),
+        Some("cluster:operator"),
+        "recovery retains existing roles"
+    );
+    assert_eq!(
         api.whoami(&session_cookie(&headers).unwrap()).await["name"],
         "Dana"
     );
@@ -1493,6 +1575,26 @@ async fn invites_and_recovery_links(pool: PgPool) {
     assert_eq!(n, 2);
     let (status, ..) = enroll(&api, token, None, &mut Authenticator::new()).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "once");
+
+    // Operator-bundle recovery has no user issuer. Its audit event preserves
+    // that distinct authority and lets the cluster admin recover.
+    let operator = anastro_db::enrollments::recovery_link(
+        &db,
+        uuid::Uuid::now_v7(),
+        admin,
+        None,
+        Some("operator_bundle"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (status, headers, body) =
+        enroll(&api, &operator.token, None, &mut Authenticator::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        api.whoami(&session_cookie(&headers).unwrap()).await["name"],
+        "admin"
+    );
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

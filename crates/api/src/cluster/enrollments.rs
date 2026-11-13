@@ -233,8 +233,9 @@ async fn revoke_invite(
     }
 }
 
-/// A recovery link for a user who lost every passkey and device: a cluster
-/// admin's, or an owner's of a shared org they're in. A sensitive action.
+/// A recovery link for a user who lost every passkey and device. Only a
+/// cluster admin may issue it; organization ownership grants no account
+/// recovery authority. A sensitive action.
 #[utoipa::path(
     post,
     path = "/v1/users/{user}/recovery-links",
@@ -260,10 +261,10 @@ async fn create_recovery_link(
     let (user, _) = anastro_db::orgs::find_user(db, &user)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such user"))?;
-    if !enrollments::may_recover(db, by, user).await? {
+    if !enrollments::may_recover(db, by).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "only cluster admins and owners of an org they're in recover a user",
+            "only cluster admins recover a user",
         ));
     }
     let issued = enrollments::recovery(db, user, by).await?;
@@ -343,7 +344,7 @@ async fn operator_recovery(
     if admin.as_deref() != Some("cluster:admin") {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "the operator bundle recovers cluster admins; an admin or an owner of their org recovers others",
+            "the operator bundle recovers cluster admins",
         ));
     }
     let issued = enrollments::recovery_link(db, claims.nonce, user, None, Some("operator_bundle"))

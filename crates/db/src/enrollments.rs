@@ -38,12 +38,14 @@ pub struct Enrollment {
     pub project_role: Option<String>,
     /// A recovery link's user's name.
     pub user_name: Option<String>,
+    /// A recovery link's user issuer, if that user still exists.
+    pub issued_by: Option<Uuid>,
     pub created_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
 }
 
 const SELECT: &str = "select e.id, e.kind, e.user_id, e.email, e.org_id, o.name as org_name, e.org_role, \
-       e.project_id, p.name as project_name, e.project_role, u.name as user_name, e.created_at, e.expires_at \
+       e.project_id, p.name as project_name, e.project_role, u.name as user_name, e.issued_by, e.created_at, e.expires_at \
      from auth.enrollments e left join auth.orgs o on o.id = e.org_id \
        left join auth.projects p on p.id = e.project_id left join auth.users u on u.id = e.user_id";
 
@@ -274,7 +276,25 @@ pub async fn use_link(
         return Ok(Use::Gone);
     };
     if e.kind == "recovery" {
-        if !crate::sessions::enabled(tx, e.user_id).await? {
+        let authorized = match e.issued_by {
+            Some(issuer) => sqlx::query_scalar::<_, Uuid>(
+                "select id from auth.users where id = $1 and cluster_role = 'cluster:admin' \
+                 and disabled_at is null for share",
+            )
+            .bind(issuer)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some(),
+            None => sqlx::query_scalar(
+                "select exists (select 1 from core.events where type = 'user.recovery_link_created' \
+                 and subject = $1 and payload->>'link' = $2 and payload->>'via' = 'operator_bundle')",
+            )
+            .bind(format!("user:{}", e.user_id))
+            .bind(e.id.to_string())
+            .fetch_one(&mut **tx)
+            .await?,
+        };
+        if !authorized || !crate::sessions::enabled(tx, e.user_id).await? {
             return Ok(Use::Gone);
         }
     } else {
@@ -346,18 +366,15 @@ pub async fn use_link(
     Ok(Use::User(e.user_id))
 }
 
-/// Whether `by` may issue `user` a recovery link: a cluster admin, or an
-/// owner of a shared org `user` is in.
-pub async fn may_recover(db: &Db, by: Uuid, user: Uuid) -> Result<bool, sqlx::Error> {
+/// Whether `by` may issue a recovery link. Only cluster admins may recover
+/// accounts; shared organization membership does not imply trust over a
+/// user's credentials.
+pub async fn may_recover(db: &Db, by: Uuid) -> Result<bool, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_scalar(
-        "select exists (select 1 from auth.users where id = $1 and cluster_role = 'cluster:admin' and disabled_at is null) \
-           or exists (select 1 from auth.org_members mine join auth.org_members theirs on theirs.org_id = mine.org_id \
-                      join auth.orgs o on o.id = mine.org_id \
-                      where mine.user_id = $1 and mine.role = 'owner' and theirs.user_id = $2 and o.personal_of is null)",
+        "select exists (select 1 from auth.users where id = $1 and cluster_role = 'cluster:admin' and disabled_at is null)",
     )
     .bind(by)
-    .bind(user)
     .fetch_one(&mut *conn)
     .await
 }

@@ -12954,7 +12954,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "A recovery link for a user who lost every passkey and device: a cluster\nadmin's, or an owner's of a shared org they're in. A sensitive action.",
+        "summary": "A recovery link for a user who lost every passkey and device. Only a\ncluster admin may issue it; organization ownership grants no account\nrecovery authority. A sensitive action.",
         "operationId": "create_recovery_link",
         "parameters": [
           {
