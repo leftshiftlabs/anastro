@@ -1056,7 +1056,9 @@ impl Integrations {
         for (token, hint) in tokens {
             let revoked = tokio::time::timeout(
                 Duration::from_secs(10),
-                self.mcp.client.revoke(endpoint, &g.client, token, hint),
+                self.mcp
+                    .client
+                    .revoke(endpoint, &g.client, token, hint, &g.resource),
             )
             .await;
             match revoked {

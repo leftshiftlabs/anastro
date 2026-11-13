@@ -1,21 +1,55 @@
 //! The MCP client and its OAuth flow against the fake MCP and authorization
-//! servers (§19.9).
+//! servers (§19.9), including hostile response and redirect behavior.
+
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anastro_integrations::mcp::fake::{Auth, FakeMcp};
 use anastro_integrations::mcp::oauth::{self, OAuthError};
 use anastro_integrations::mcp::reach::Reach;
-use anastro_integrations::mcp::{McpClient, McpError};
+use anastro_integrations::mcp::{McpClient, McpError, TransportLimits};
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{Redirect, Response};
+use axum::routing::post;
+use futures_util::stream;
 use serde_json::json;
 
 fn tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+async fn serve(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn tight_client() -> McpClient {
+    tls();
+    McpClient::with_limits(
+        Reach::loopback_for_tests(),
+        TransportLimits {
+            response_bytes: 512,
+            error_bytes: 128,
+            event_bytes: 128,
+            events_per_response: 4,
+            connect_timeout: Duration::from_millis(100),
+            request_timeout: Duration::from_millis(150),
+            idle_timeout: Duration::from_millis(30),
+            redirects: 2,
+        },
+    )
+}
+
 #[tokio::test]
 async fn lists_and_calls_tools_without_auth() {
     let fake = FakeMcp::start(Auth::None).await;
     tls();
-    let client = McpClient::new(Reach::anywhere());
+    let client = McpClient::new(Reach::loopback_for_tests());
     let mut s = client.connect(&fake.mcp_url(), None).await.unwrap();
     assert_eq!(s.info.name.as_deref(), Some("fake-mcp"));
     assert_eq!(s.info.protocol_version, "2025-06-18");
@@ -34,7 +68,7 @@ async fn lists_and_calls_tools_without_auth() {
 async fn header_auth() {
     let fake = FakeMcp::start(Auth::Header("Bearer k1".into())).await;
     tls();
-    let client = McpClient::new(Reach::anywhere());
+    let client = McpClient::new(Reach::loopback_for_tests());
     assert!(matches!(
         client.connect(&fake.mcp_url(), None).await.err(),
         Some(McpError::Unauthorized {
@@ -53,7 +87,7 @@ async fn header_auth() {
 async fn oauth_discovery_registration_code_and_refresh() {
     let fake = FakeMcp::start(Auth::OAuth).await;
     tls();
-    let client = McpClient::new(Reach::anywhere());
+    let client = McpClient::new(Reach::loopback_for_tests());
     let Err(McpError::Unauthorized {
         resource_metadata,
         scope,
@@ -182,11 +216,12 @@ async fn refuses_internal_servers_and_the_urls_they_advertise() {
     let fake = FakeMcp::start(Auth::None).await;
     tls();
     let client = McpClient::new(Reach::public(Vec::new()));
-    let Err(McpError::Unreachable(why)) = client.connect(&fake.mcp_url(), None).await else {
+    let https = fake.mcp_url().replacen("http://", "https://", 1);
+    let Err(McpError::Unreachable(why)) = client.connect(&https, None).await else {
         panic!("connected to {}", fake.mcp_url());
     };
     assert!(why.contains("internal address"), "{why}");
-    let named = fake.mcp_url().replace("127.0.0.1", "localhost");
+    let named = https.replace("127.0.0.1", "localhost");
     let Err(McpError::Unreachable(why)) = client.connect(&named, None).await else {
         panic!("connected to {named}");
     };
@@ -198,7 +233,7 @@ async fn refuses_internal_servers_and_the_urls_they_advertise() {
     let err = client
         .discover(
             "https://1.1.1.1/mcp",
-            Some("http://169.254.169.254/latest/meta-data"),
+            Some("https://169.254.169.254/latest/meta-data"),
             None,
         )
         .await
@@ -207,4 +242,207 @@ async fn refuses_internal_servers_and_the_urls_they_advertise() {
         matches!(&err, OAuthError::Unreachable { detail, .. } if detail.contains("internal address")),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn rejects_large_fixed_and_chunked_bodies() {
+    let fixed = "x".repeat(2048);
+    let chunked = stream::iter(
+        (0..20)
+            .map(|_| Ok::<_, Infallible>(Bytes::from_static(b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))),
+    );
+    let router = Router::new()
+        .route(
+            "/fixed",
+            post(move || {
+                let fixed = fixed.clone();
+                async move { ([(header::CONTENT_TYPE, "application/json")], fixed) }
+            }),
+        )
+        .route(
+            "/chunked",
+            post(move || async move {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from_stream(chunked))
+                    .unwrap()
+            }),
+        );
+    let base = serve(router).await;
+    for path in ["fixed", "chunked"] {
+        let error = tight_client()
+            .connect(&format!("{base}/{path}"), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, McpError::Invalid(message) if message.contains("512-byte limit")),
+            "{path}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bounds_sse_events_and_event_count() {
+    let oversized = format!("data: {}\n\n", "x".repeat(256));
+    let too_many = "data: {}\n\n".repeat(5);
+    let router = Router::new()
+        .route(
+            "/event",
+            post(move || {
+                let body = oversized.clone();
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
+            }),
+        )
+        .route(
+            "/events",
+            post(move || {
+                let body = too_many.clone();
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
+            }),
+        );
+    let base = serve(router).await;
+    let event = tight_client()
+        .connect(&format!("{base}/event"), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&event, McpError::Invalid(e) if e.contains("SSE event exceeds")),
+        "{event}"
+    );
+    let count = tight_client()
+        .connect(&format!("{base}/events"), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&count, McpError::Invalid(e) if e.contains("4-event limit")),
+        "{count}"
+    );
+}
+
+#[tokio::test]
+async fn stops_endless_sse_and_slowloris_responses() {
+    let router = Router::new()
+        .route(
+            "/endless",
+            post(|| async move {
+                let endless = stream::unfold((), |_| async {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    Some((
+                        Ok::<_, Infallible>(Bytes::from_static(b": keepalive\n\n")),
+                        (),
+                    ))
+                });
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(endless))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/slow",
+            post(|| async move {
+                let slow = stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+                });
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from_stream(slow))
+                    .unwrap()
+            }),
+        );
+    let base = serve(router).await;
+    let started = Instant::now();
+    let endless_error = tight_client()
+        .connect(&format!("{base}/endless"), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(endless_error, McpError::Unreachable(_)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let started = Instant::now();
+    let slow_error = tight_client()
+        .connect(&format!("{base}/slow"), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(slow_error, McpError::Unreachable(_)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn limits_redirects_and_never_forwards_credentials_cross_origin() {
+    let received = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+    let target_received = received.clone();
+    let target = serve(Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap| {
+            let target_received = target_received.clone();
+            async move {
+                target_received.lock().unwrap().push(headers);
+                StatusCode::NO_CONTENT
+            }
+        }),
+    ))
+    .await;
+    let target_url = format!("{target}/mcp");
+    let source = serve(
+        Router::new()
+            .route("/loop", post(|| async { Redirect::temporary("/loop") }))
+            .route(
+                "/cross",
+                post(move || {
+                    let target_url = target_url.clone();
+                    async move { Redirect::temporary(&target_url) }
+                }),
+            ),
+    )
+    .await;
+
+    let loop_error = tight_client()
+        .connect(&format!("{source}/loop"), None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&loop_error, McpError::Unreachable(e) if e.contains("too many redirects")),
+        "{loop_error}"
+    );
+
+    let cross_error = tight_client()
+        .connect(
+            &format!("{source}/cross"),
+            Some(("Authorization", "Bearer secret")),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&cross_error, McpError::Unreachable(e) if e.contains("cross-origin")),
+        "{cross_error}"
+    );
+    assert!(received.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rejects_downgrades_url_credentials_and_cross_origin_discovery() {
+    let reach = Reach::public(Vec::new());
+    for url in ["http://1.1.1.1/mcp", "https://user:secret@1.1.1.1/mcp"] {
+        assert!(reach.check_url(url).is_err(), "{url}");
+    }
+    let client = McpClient::new(reach);
+    for metadata in [
+        "http://1.1.1.1/.well-known/oauth-protected-resource",
+        "https://8.8.8.8/.well-known/oauth-protected-resource",
+    ] {
+        let error = client
+            .discover("https://1.1.1.1/mcp", Some(metadata), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, OAuthError::Unreachable { .. }));
+    }
 }

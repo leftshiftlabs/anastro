@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::McpClient;
 use super::reach::Blocked;
+use super::{BodyError, McpClient, read_bytes};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
@@ -140,7 +140,24 @@ fn detail(e: reqwest::Error) -> String {
 }
 
 fn parse(url: &str) -> Result<Url> {
-    Url::parse(url).map_err(|_| OAuthError::Discovery(format!("not a URL: {url}")))
+    Url::parse(url).map_err(|_| OAuthError::Discovery("not a valid URL".into()))
+}
+
+fn normalized(url: &Url) -> String {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    if url.path().len() > 1 {
+        let path = url.path().trim_end_matches('/').to_owned();
+        url.set_path(&path);
+    }
+    url.to_string()
+}
+
+fn response_error(error: BodyError, what: &'static str) -> OAuthError {
+    match error {
+        BodyError::Limit(detail) => OAuthError::Invalid(format!("{what}: {detail}")),
+        BodyError::Transport(detail) => OAuthError::Unreachable { what, detail },
+    }
 }
 
 impl McpClient {
@@ -154,11 +171,17 @@ impl McpClient {
             })
     }
 
-    async fn get_json(&self, url: &str, what: &'static str) -> Result<Option<Value>> {
-        self.reachable(url, what)?;
+    async fn get_json(&self, source: &Url, url: &str, what: &'static str) -> Result<Option<Value>> {
+        let target = parse(url)?;
+        self.reach
+            .check_discovered(source, &target)
+            .map_err(|e| OAuthError::Unreachable {
+                what,
+                detail: e.to_string(),
+            })?;
         let res = self
             .http
-            .get(url)
+            .get(target)
             .header("accept", "application/json")
             .send()
             .await
@@ -169,7 +192,56 @@ impl McpClient {
         if !res.status().is_success() {
             return Ok(None);
         }
-        Ok(res.json().await.ok())
+        let body = read_bytes(res, self.limits.response_bytes)
+            .await
+            .map_err(|e| response_error(e, what))?;
+        Ok(serde_json::from_slice(&body).ok())
+    }
+
+    fn discovered_url(&self, source: &Url, url: &str, what: &'static str) -> Result<Url> {
+        let target = parse(url)?;
+        self.reach
+            .check_discovered(source, &target)
+            .map_err(|e| OAuthError::Unreachable {
+                what,
+                detail: e.to_string(),
+            })?;
+        Ok(target)
+    }
+
+    fn validate_metadata(&self, expected_issuer: &Url, meta: &ServerMetadata) -> Result<()> {
+        let issuer = self.discovered_url(
+            expected_issuer,
+            &meta.issuer,
+            "the authorization server issuer",
+        )?;
+        if normalized(&issuer) != normalized(expected_issuer) {
+            return Err(OAuthError::Discovery(format!(
+                "authorization server metadata has issuer {}, expected {}",
+                issuer, expected_issuer
+            )));
+        }
+        for (url, what) in [
+            (&meta.authorization_endpoint, "the authorization endpoint"),
+            (&meta.token_endpoint, "the token endpoint"),
+        ] {
+            self.discovered_url(&issuer, url, what)?;
+        }
+        for (url, what) in [
+            (
+                meta.registration_endpoint.as_deref(),
+                "the registration endpoint",
+            ),
+            (
+                meta.revocation_endpoint.as_deref(),
+                "the revocation endpoint",
+            ),
+        ] {
+            if let Some(url) = url {
+                self.discovered_url(&issuer, url, what)?;
+            }
+        }
+        Ok(())
     }
 
     /// Find the authorization server for the MCP server at `server_url`.
@@ -180,6 +252,7 @@ impl McpClient {
         resource_metadata: Option<&str>,
         scope: Option<&str>,
     ) -> Result<Discovery> {
+        self.reachable(server_url, "the MCP server")?;
         let server = parse(server_url)?;
         let candidates = match resource_metadata {
             Some(u) => vec![u.to_owned()],
@@ -188,7 +261,7 @@ impl McpClient {
         let mut prm = None;
         for u in candidates {
             if let Some(v) = self
-                .get_json(&u, "the protected-resource metadata")
+                .get_json(&server, &u, "the protected-resource metadata")
                 .await?
                 .filter(|v| v.is_object())
             {
@@ -205,6 +278,7 @@ impl McpClient {
                 u.set_fragment(None);
                 u.to_string()
             });
+        self.discovered_url(&server, &resource, "the protected resource")?;
         let issuer = prm
             .as_ref()
             .and_then(|p| p["authorization_servers"][0].as_str())
@@ -221,7 +295,7 @@ impl McpClient {
                 .filter(|s| !s.is_empty())
         });
         let issuer_url = match &issuer {
-            Some(i) => parse(i)?,
+            Some(i) => self.discovered_url(&server, i, "the authorization server")?,
             None => {
                 let mut u = server.clone();
                 u.set_path("");
@@ -244,7 +318,9 @@ impl McpClient {
         }
         let mut meta = None;
         for u in candidates {
-            if let Some(v) = self.get_json(&u, "the authorization server").await?
+            if let Some(v) = self
+                .get_json(&issuer_url, &u, "the authorization server")
+                .await?
                 && let Ok(m) = serde_json::from_value::<ServerMetadata>(v)
             {
                 meta = Some(m);
@@ -264,6 +340,7 @@ impl McpClient {
                 ));
             }
         };
+        self.validate_metadata(&issuer_url, &server_meta)?;
         if let Some(methods) = &server_meta.code_challenge_methods_supported
             && !methods.iter().any(|m| m == "S256")
         {
@@ -280,6 +357,9 @@ impl McpClient {
 
     /// Register a client for `redirect_uri` (RFC 7591).
     pub async fn register(&self, meta: &ServerMetadata, redirect_uri: &str) -> Result<Client> {
+        let issuer = parse(&meta.issuer)?;
+        self.reachable(&meta.issuer, "the authorization server issuer")?;
+        self.validate_metadata(&issuer, meta)?;
         let Some(endpoint) = &meta.registration_endpoint else {
             return Err(OAuthError::Discovery(
                 "the authorization server takes no registrations: give a client ID".into(),
@@ -303,7 +383,15 @@ impl McpClient {
                 detail: detail(e),
             })?;
         let status = res.status();
-        let body: Value = res.json().await.unwrap_or_default();
+        let limit = if status.is_success() {
+            self.limits.response_bytes
+        } else {
+            self.limits.error_bytes
+        };
+        let body = read_bytes(res, limit)
+            .await
+            .map_err(|e| response_error(e, "the registration endpoint"))?;
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
         if !status.is_success() {
             return Err(OAuthError::Rejected(format!(
                 "registration: {}",
@@ -352,6 +440,7 @@ impl McpClient {
                 ("redirect_uri", redirect_uri),
                 ("resource", resource),
             ],
+            resource,
         )
         .await
     }
@@ -371,6 +460,7 @@ impl McpClient {
                 ("refresh_token", refresh_token),
                 ("resource", resource),
             ],
+            resource,
         )
         .await
     }
@@ -382,8 +472,10 @@ impl McpClient {
         client: &Client,
         token: &str,
         hint: &str,
+        resource: &str,
     ) -> Result<()> {
-        self.reachable(endpoint, "the revocation endpoint")?;
+        let resource = parse(resource)?;
+        self.discovered_url(&resource, endpoint, "the revocation endpoint")?;
         let res = self
             .authenticated(
                 endpoint,
@@ -398,7 +490,10 @@ impl McpClient {
             })?;
         let status = res.status();
         if !status.is_success() {
-            let body: Value = res.json().await.unwrap_or_default();
+            let body = read_bytes(res, self.limits.error_bytes)
+                .await
+                .map_err(|e| response_error(e, "the revocation endpoint"))?;
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
             return Err(OAuthError::Rejected(error_text(&body, status.as_u16())));
         }
         Ok(())
@@ -434,8 +529,10 @@ impl McpClient {
         endpoint: &str,
         client: &Client,
         params: &[(&str, &str)],
+        resource: &str,
     ) -> Result<Tokens> {
-        self.reachable(endpoint, "the token endpoint")?;
+        let resource = parse(resource)?;
+        self.discovered_url(&resource, endpoint, "the token endpoint")?;
         let res = self
             .authenticated(endpoint, client, params)
             .send()
@@ -445,7 +542,15 @@ impl McpClient {
                 detail: detail(e),
             })?;
         let status = res.status();
-        let body: Value = res.json().await.unwrap_or_default();
+        let limit = if status.is_success() {
+            self.limits.response_bytes
+        } else {
+            self.limits.error_bytes
+        };
+        let body = read_bytes(res, limit)
+            .await
+            .map_err(|e| response_error(e, "the token endpoint"))?;
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
         if !status.is_success() {
             return Err(OAuthError::Rejected(error_text(&body, status.as_u16())));
         }

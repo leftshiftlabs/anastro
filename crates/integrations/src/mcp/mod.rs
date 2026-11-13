@@ -10,6 +10,7 @@ pub mod fake;
 pub mod oauth;
 pub mod reach;
 
+use std::error::Error as StdError;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,34 @@ use reach::{Blocked, Reach};
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SESSION_HEADER: &str = "mcp-session-id";
 const VERSION_HEADER: &str = "mcp-protocol-version";
+
+/// Resource bounds for every MCP and OAuth exchange.
+#[derive(Debug, Clone, Copy)]
+pub struct TransportLimits {
+    pub response_bytes: usize,
+    pub error_bytes: usize,
+    pub event_bytes: usize,
+    pub events_per_response: usize,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub redirects: usize,
+}
+
+impl Default for TransportLimits {
+    fn default() -> Self {
+        Self {
+            response_bytes: 8 * 1024 * 1024,
+            error_bytes: 64 * 1024,
+            event_bytes: 1024 * 1024,
+            events_per_response: 1024,
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(120),
+            idle_timeout: Duration::from_secs(15),
+            redirects: 3,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
@@ -78,16 +107,28 @@ fn empty_schema() -> Value {
 pub struct McpClient {
     pub(crate) http: reqwest::Client,
     pub(crate) reach: Arc<Reach>,
+    pub(crate) limits: TransportLimits,
 }
 
 impl McpClient {
     pub fn new(reach: Reach) -> Self {
+        Self::with_limits(reach, TransportLimits::default())
+    }
+
+    /// Build a client with explicit limits. Production uses `new`; this is
+    /// also useful to keep timeout and oversized-body tests fast.
+    pub fn with_limits(reach: Reach, limits: TransportLimits) -> Self {
+        assert!(limits.response_bytes > 0);
+        assert!(limits.error_bytes > 0);
+        assert!(limits.event_bytes > 0);
+        assert!(limits.events_per_response > 0);
         let reach = Arc::new(reach);
         Self {
             http: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(120))
-                .redirect(reach.redirects(3))
+                .connect_timeout(limits.connect_timeout)
+                .timeout(limits.request_timeout)
+                .read_timeout(limits.idle_timeout)
+                .redirect(reach.redirects(limits.redirects))
                 .dns_resolver(reach.resolver())
                 // A proxy would resolve names where they aren't checked.
                 .no_proxy()
@@ -95,6 +136,7 @@ impl McpClient {
                 .build()
                 .expect("http client builds"),
             reach,
+            limits,
         }
     }
 
@@ -122,6 +164,7 @@ impl McpClient {
             version: None,
             next: 0,
             info: ServerInfo::default(),
+            limits: self.limits,
         };
         let init = session
             .request(
@@ -159,6 +202,7 @@ pub struct Session {
     version: Option<String>,
     next: i64,
     pub info: ServerInfo,
+    limits: TransportLimits,
 }
 
 impl Session {
@@ -191,7 +235,9 @@ impl Session {
             return Err(unauthorized(res.headers()));
         }
         if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
+            let body = read_text(res, self.limits.error_bytes)
+                .await
+                .unwrap_or_else(|e| e);
             return Err(McpError::Status {
                 status: status.as_u16(),
                 body: body.chars().take(300).collect(),
@@ -210,7 +256,7 @@ impl Session {
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
-        let res = self
+        let mut res = self
             .send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await?;
         let sse = res
@@ -218,27 +264,23 @@ impl Session {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
-        let text = res
-            .text()
-            .await
-            .map_err(|e| McpError::Unreachable(without_url(e)))?;
-        let messages: Vec<Value> = if sse {
-            sse_data(&text)
-                .filter_map(|d| serde_json::from_str(&d).ok())
-                .collect()
+        let answer = if sse {
+            read_sse_answer(&mut res, id, method, self.limits).await?
         } else {
-            match serde_json::from_str(&text) {
-                Ok(Value::Array(batch)) => batch,
-                Ok(v) => vec![v],
-                Err(e) => return Err(McpError::Invalid(e.to_string())),
-            }
+            let bytes = read_bytes(res, self.limits.response_bytes)
+                .await
+                .map_err(mcp_body_error)?;
+            let value: Value =
+                serde_json::from_slice(&bytes).map_err(|e| McpError::Invalid(e.to_string()))?;
+            let mut messages = match value {
+                Value::Array(batch) => batch,
+                value => vec![value],
+            };
+            messages
+                .drain(..)
+                .find(|m| is_answer(m, id))
+                .ok_or_else(|| McpError::Invalid(format!("no answer to {method}")))?
         };
-        let answer = messages
-            .into_iter()
-            .find(|m| {
-                m["id"] == json!(id) && (m.get("result").is_some() || m.get("error").is_some())
-            })
-            .ok_or_else(|| McpError::Invalid(format!("no answer to {method}")))?;
         if let Some(e) = answer.get("error") {
             return Err(McpError::Rpc {
                 code: e["code"].as_i64().unwrap_or(0),
@@ -256,7 +298,9 @@ impl Session {
 
     /// Every tool, following `nextCursor`.
     pub async fn list_tools(&mut self) -> Result<Vec<Tool>> {
+        const MAX_TOOLS: usize = 4096;
         let mut tools = Vec::new();
+        let mut retained_bytes = 0usize;
         let mut cursor: Option<String> = None;
         for _ in 0..50 {
             let params = match &cursor {
@@ -266,6 +310,20 @@ impl Session {
             let page = self.request("tools/list", params).await?;
             let list: Vec<Tool> = serde_json::from_value(page["tools"].clone())
                 .map_err(|e| McpError::Invalid(format!("tools: {e}")))?;
+            retained_bytes = retained_bytes
+                .checked_add(serde_json::to_vec(&list).map_or(usize::MAX, |v| v.len()))
+                .filter(|bytes| *bytes <= self.limits.response_bytes)
+                .ok_or_else(|| {
+                    McpError::Invalid(format!(
+                        "tool list exceeds the {}-byte retained-data limit",
+                        self.limits.response_bytes
+                    ))
+                })?;
+            if tools.len().saturating_add(list.len()) > MAX_TOOLS {
+                return Err(McpError::Invalid(format!(
+                    "tool list exceeds the {MAX_TOOLS}-tool limit"
+                )));
+            }
             tools.extend(list);
             match page["nextCursor"].as_str() {
                 Some(c) if !c.is_empty() => cursor = Some(c.to_owned()),
@@ -301,7 +359,185 @@ impl Session {
 fn without_url(e: reqwest::Error) -> String {
     match Blocked::of(&e) {
         Some(b) => b.to_string(),
-        None => e.without_url().to_string(),
+        None => {
+            let mut detail = None;
+            let mut source = e.source();
+            while let Some(error) = source {
+                detail = Some(error.to_string());
+                source = error.source();
+            }
+            detail.unwrap_or_else(|| e.without_url().to_string())
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    Limit(String),
+    Transport(String),
+}
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(message) | Self::Transport(message) => f.write_str(message),
+        }
+    }
+}
+
+fn mcp_body_error(error: BodyError) -> McpError {
+    match error {
+        BodyError::Limit(message) => McpError::Invalid(message),
+        BodyError::Transport(message) => McpError::Unreachable(message),
+    }
+}
+
+fn declared_too_large(res: &reqwest::Response, limit: usize) -> bool {
+    res.content_length().is_some_and(|n| n > limit as u64)
+}
+
+/// Read one response without ever retaining more than `limit` bytes. Dropping
+/// the response and buffer on an error cancels the remaining body.
+pub(crate) async fn read_bytes(
+    mut res: reqwest::Response,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, BodyError> {
+    if declared_too_large(&res, limit) {
+        return Err(BodyError::Limit(format!(
+            "response exceeds the {limit}-byte limit"
+        )));
+    }
+    let capacity = res.content_length().unwrap_or(0).min(limit as u64) as usize;
+    let mut body = Vec::with_capacity(capacity);
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|e| BodyError::Transport(without_url(e)))?
+    {
+        let next = body
+            .len()
+            .checked_add(chunk.len())
+            .filter(|n| *n <= limit)
+            .ok_or_else(|| BodyError::Limit(format!("response exceeds the {limit}-byte limit")))?;
+        body.reserve_exact(next - body.len());
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(crate) async fn read_text(
+    res: reqwest::Response,
+    limit: usize,
+) -> std::result::Result<String, String> {
+    let body = read_bytes(res, limit).await.map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn is_answer(message: &Value, id: i64) -> bool {
+    message["id"] == json!(id)
+        && (message.get("result").is_some() || message.get("error").is_some())
+}
+
+async fn read_sse_answer(
+    res: &mut reqwest::Response,
+    id: i64,
+    method: &str,
+    limits: TransportLimits,
+) -> Result<Value> {
+    if declared_too_large(res, limits.response_bytes) {
+        return Err(McpError::Invalid(format!(
+            "response exceeds the {}-byte limit",
+            limits.response_bytes
+        )));
+    }
+    let mut total = 0usize;
+    let mut events = 0usize;
+    let mut parser = SseParser::new(limits.event_bytes);
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|e| McpError::Unreachable(without_url(e)))?
+    {
+        total = total
+            .checked_add(chunk.len())
+            .filter(|n| *n <= limits.response_bytes)
+            .ok_or_else(|| {
+                McpError::Invalid(format!(
+                    "response exceeds the {}-byte limit",
+                    limits.response_bytes
+                ))
+            })?;
+        for byte in chunk {
+            if let Some(data) = parser.push(byte).map_err(McpError::Invalid)? {
+                events += 1;
+                if events > limits.events_per_response {
+                    return Err(McpError::Invalid(format!(
+                        "SSE response exceeds the {}-event limit",
+                        limits.events_per_response
+                    )));
+                }
+                if let Ok(message) = serde_json::from_slice::<Value>(&data)
+                    && is_answer(&message, id)
+                {
+                    return Ok(message);
+                }
+            }
+        }
+    }
+    Err(McpError::Invalid(format!("no answer to {method}")))
+}
+
+/// An incremental SSE parser with one bounded line and one bounded event.
+struct SseParser {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    event_bytes: usize,
+    limit: usize,
+    saw_data: bool,
+}
+
+impl SseParser {
+    fn new(limit: usize) -> Self {
+        Self {
+            line: Vec::new(),
+            data: Vec::new(),
+            event_bytes: 0,
+            limit,
+            saw_data: false,
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> std::result::Result<Option<Vec<u8>>, String> {
+        self.event_bytes = self
+            .event_bytes
+            .checked_add(1)
+            .filter(|n| *n <= self.limit)
+            .ok_or_else(|| format!("SSE event exceeds the {}-byte limit", self.limit))?;
+        if byte != b'\n' {
+            self.line.push(byte);
+            return Ok(None);
+        }
+        if self.line.last() == Some(&b'\r') {
+            self.line.pop();
+        }
+        if self.line.is_empty() {
+            self.event_bytes = 0;
+            if !self.saw_data {
+                return Ok(None);
+            }
+            self.saw_data = false;
+            return Ok(Some(std::mem::take(&mut self.data)));
+        }
+        if let Some(value) = self.line.strip_prefix(b"data:") {
+            let value = value.strip_prefix(b" ").unwrap_or(value);
+            if self.saw_data {
+                self.data.push(b'\n');
+            }
+            self.data.extend_from_slice(value);
+            self.saw_data = true;
+        }
+        self.line.clear();
+        Ok(None)
     }
 }
 
@@ -365,23 +601,6 @@ fn auth_params(s: &str) -> Vec<(String, String)> {
     out
 }
 
-/// The `data` of each event in an SSE body.
-fn sse_data(body: &str) -> impl Iterator<Item = String> + '_ {
-    body.replace("\r\n", "\n")
-        .split("\n\n")
-        .map(|event| {
-            event
-                .lines()
-                .filter_map(|l| l.strip_prefix("data:"))
-                .map(|d| d.strip_prefix(' ').unwrap_or(d))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .filter(|d| !d.is_empty())
-        .collect::<Vec<_>>()
-        .into_iter()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,7 +637,12 @@ mod tests {
     fn reads_sse_events() {
         let body =
             "event: message\ndata: {\"a\":1}\n\n: comment\n\ndata: {\"b\":\ndata: 2}\r\n\r\n";
-        let events: Vec<String> = sse_data(body).collect();
+        let mut parser = SseParser::new(1024);
+        let events: Vec<String> = body
+            .bytes()
+            .filter_map(|byte| parser.push(byte).unwrap())
+            .map(|event| String::from_utf8(event).unwrap())
+            .collect();
         assert_eq!(events, vec!["{\"a\":1}", "{\"b\":\n2}"]);
     }
 }

@@ -110,9 +110,9 @@ impl Integrations {
         }
     }
 
-    /// Take `http://` MCP servers at any address, for tests and local development.
+    /// Take loopback `http://` MCP servers, for tests and local development.
     pub fn with_mcp_http(mut self) -> Self {
-        self.mcp = mcp::Mcp::new(true, Reach::anywhere());
+        self.mcp = mcp::Mcp::new(true, Reach::loopback_for_tests());
         self
     }
 

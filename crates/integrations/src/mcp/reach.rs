@@ -10,6 +10,7 @@
 //! check and an internal one for the connection. Addresses in URLs (and in
 //! redirects) are checked before the request.
 
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -70,8 +71,12 @@ impl Net {
 #[derive(Debug, Clone, Default)]
 pub struct Reach {
     allow_private: bool,
+    /// Plain HTTP is only for the loopback fake used by tests and local dev.
+    allow_http_loopback: bool,
     /// The cluster's own networks, refused even when public.
     cluster: Vec<Net>,
+    /// Origins an administrator explicitly trusts for OAuth discovery.
+    trusted_origins: BTreeSet<String>,
 }
 
 impl Reach {
@@ -79,7 +84,9 @@ impl Reach {
     pub fn public(cluster: Vec<Net>) -> Self {
         Self {
             allow_private: false,
+            allow_http_loopback: false,
             cluster,
+            trusted_origins: BTreeSet::new(),
         }
     }
 
@@ -87,7 +94,35 @@ impl Reach {
     pub fn anywhere() -> Self {
         Self {
             allow_private: true,
+            allow_http_loopback: false,
             cluster: Vec::new(),
+            trusted_origins: BTreeSet::new(),
+        }
+    }
+
+    /// Trust loopback HTTP as well as private addresses. This is deliberately
+    /// separate from `anywhere`: production's `allow_private` still requires
+    /// TLS, while test and local-development fakes can opt into plain HTTP.
+    pub fn loopback_for_tests() -> Self {
+        Self {
+            allow_private: true,
+            allow_http_loopback: true,
+            cluster: Vec::new(),
+            trusted_origins: BTreeSet::new(),
+        }
+    }
+
+    /// Permit OAuth discovery to cross to this administrator-approved HTTPS
+    /// origin. Redirects carrying MCP or OAuth credentials remain same-origin.
+    pub fn with_trusted_origin(mut self, origin: &str) -> Result<Self, Blocked> {
+        let url = Url::parse(origin).map_err(|_| Blocked(format!("{origin:?} is not a URL")))?;
+        self.check(&url)?;
+        if url.origin().is_tuple() && url.path() == "/" && url.query().is_none() {
+            self.trusted_origins
+                .insert(url.origin().ascii_serialization());
+            Ok(self)
+        } else {
+            Err(Blocked(format!("{origin:?} is not an origin")))
         }
     }
 
@@ -99,17 +134,34 @@ impl Reach {
         !internal(ip) && !self.cluster.iter().any(|n| n.contains(ip))
     }
 
-    /// Refuse a URL whose host is an address `apid` may not reach; names are
-    /// checked when they're resolved.
+    /// Refuse malformed, credential-bearing, non-HTTPS, or directly unsafe
+    /// URLs. Names are checked again when they're resolved.
     pub fn check_url(&self, url: &str) -> Result<(), Blocked> {
-        let Ok(url) = Url::parse(url) else {
-            return Ok(());
-        };
+        let url = Url::parse(url).map_err(|_| Blocked("not a valid URL".into()))?;
         self.check(&url)
     }
 
     fn check(&self, url: &Url) -> Result<(), Blocked> {
-        let host = url.host_str().unwrap_or_default();
+        let host = url
+            .host_str()
+            .ok_or_else(|| Blocked("the URL has no host".into()))?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Blocked("credentials in URLs are not allowed".into()));
+        }
+        if url.fragment().is_some() {
+            return Err(Blocked("URL fragments are not allowed".into()));
+        }
+        let loopback_http = self.allow_http_loopback
+            && url.scheme() == "http"
+            && (host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| canonical(ip).is_loopback()));
+        if url.scheme() != "https" && !loopback_http {
+            return Err(Blocked("the URL must use HTTPS".into()));
+        }
         let Ok(ip) = host
             .trim_start_matches('[')
             .trim_end_matches(']')
@@ -124,19 +176,49 @@ impl Reach {
         }
     }
 
+    /// A discovered URL may stay on the source origin or cross to an origin
+    /// an administrator explicitly trusted. The destination still passes all
+    /// ordinary URL and address checks.
+    pub(crate) fn check_discovered(&self, source: &Url, target: &Url) -> Result<(), Blocked> {
+        self.check(target)?;
+        let target_origin = target.origin().ascii_serialization();
+        if source.origin() == target.origin() || self.trusted_origins.contains(&target_origin) {
+            Ok(())
+        } else {
+            Err(Blocked(format!(
+                "cross-origin discovery from {} to {target_origin} is not trusted",
+                source.origin().ascii_serialization()
+            )))
+        }
+    }
+
+    fn check_redirect(&self, source: &Url, target: &Url) -> Result<(), Blocked> {
+        self.check(target)?;
+        if source.origin() == target.origin() {
+            Ok(())
+        } else {
+            Err(Blocked("cross-origin redirects are not allowed".into()))
+        }
+    }
+
     /// Resolves names to the addresses `apid` may reach, for the client.
     pub(crate) fn resolver(self: &Arc<Self>) -> Arc<dyn Resolve> {
         Arc::new(Resolver(self.clone()))
     }
 
-    /// Follows up to `max` redirects, refusing any to an address it may not reach.
+    /// Follows up to `max` same-origin redirects, refusing downgrades and
+    /// cross-origin hops so credentials never leave their original origin.
     pub(crate) fn redirects(self: &Arc<Self>, max: usize) -> reqwest::redirect::Policy {
         let reach = self.clone();
         reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() > max {
                 return attempt.error("too many redirects");
             }
-            match reach.check(attempt.url()) {
+            let previous = attempt.previous().last();
+            match previous.map_or_else(
+                || reach.check(attempt.url()),
+                |source| reach.check_redirect(source, attempt.url()),
+            ) {
                 Ok(()) => attempt.follow(),
                 Err(e) => attempt.error(e),
             }
@@ -172,18 +254,13 @@ impl Resolve for Resolver {
         Box::pin(async move {
             let found: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let allowed: Vec<SocketAddr> = found
-                .iter()
-                .copied()
-                .filter(|a| reach.allows(a.ip()))
-                .collect();
-            if allowed.is_empty() && !found.is_empty() {
+            if let Some(blocked) = found.iter().find(|a| !reach.allows(a.ip())) {
                 return Err(Box::new(Blocked(format!(
                     "{host} resolves to an internal address ({})",
-                    found[0].ip()
+                    blocked.ip()
                 ))) as Box<dyn StdError + Send + Sync>);
             }
-            Ok(Box::new(allowed.into_iter()) as Addrs)
+            Ok(Box::new(found.into_iter()) as Addrs)
         })
     }
 }
@@ -298,8 +375,47 @@ mod tests {
         assert!(reach.check_url("https://[::1]/mcp").is_err());
         assert!(reach.check_url("https://169.254.169.254/latest").is_err());
         assert!(reach.check_url("https://1.1.1.1/mcp").is_ok());
+        assert!(reach.check_url("https://user:secret@1.1.1.1/mcp").is_err());
+        assert!(reach.check_url("https://1.1.1.1/mcp#secret").is_err());
         // Names are the resolver's to check.
         assert!(reach.check_url("https://localhost/mcp").is_ok());
+    }
+
+    #[test]
+    fn refuses_redirect_downgrades_and_cross_origin_hops() {
+        let reach = Reach::public(Vec::new());
+        let source = Url::parse("https://1.1.1.1/mcp").unwrap();
+        assert!(
+            reach
+                .check_redirect(&source, &Url::parse("http://1.1.1.1/mcp").unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("HTTPS")
+        );
+        assert!(
+            reach
+                .check_redirect(&source, &Url::parse("https://8.8.8.8/mcp").unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("cross-origin")
+        );
+        assert!(
+            reach
+                .check_redirect(&source, &Url::parse("https://1.1.1.1/next").unwrap())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn permits_explicitly_trusted_discovery_origins() {
+        let reach = Reach::public(Vec::new())
+            .with_trusted_origin("https://8.8.8.8")
+            .unwrap();
+        let source = Url::parse("https://1.1.1.1/mcp").unwrap();
+        let trusted = Url::parse("https://8.8.8.8/oauth").unwrap();
+        let unknown = Url::parse("https://9.9.9.9/oauth").unwrap();
+        assert!(reach.check_discovered(&source, &trusted).is_ok());
+        assert!(reach.check_discovered(&source, &unknown).is_err());
     }
 
     #[tokio::test]
