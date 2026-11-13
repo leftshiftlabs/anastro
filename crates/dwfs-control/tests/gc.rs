@@ -34,6 +34,85 @@ fn now_opts() -> GcOptions {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn pins_wait_for_collection_and_recheck_retention(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a"]).await;
+    let lease = acquire(&db, "a", ws.branch).await.unwrap();
+    let pack = upload_pack(&db, &store, &lease, &[oid(1)], long_ago()).await;
+    let (snapshot, _) = commit(&db, &store, &lease, None, &[oid(1)], &[]).await;
+    portable(&db, &lease, &snapshot).await;
+    let mut collector = pool.acquire().await.unwrap();
+    catalog::retire_branch(&mut collector, ws.branch)
+        .await
+        .unwrap();
+    sqlx::query("select pg_advisory_lock($1)")
+        .bind(gc::GC_LOCK)
+        .execute(&mut *collector)
+        .await
+        .unwrap();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let pool_for_pin = pool.clone();
+    let snapshot_for_pin = snapshot.clone();
+    let pin = tokio::spawn(async move {
+        let mut conn = pool_for_pin.acquire().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        ready.send(pid).unwrap();
+        catalog::pin(&mut conn, &snapshot_for_pin, "user:test", None).await
+    });
+    let pid = started.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("select exists(select from pg_locks where pid=$1 and locktype='advisory' and not granted)")
+                .bind(pid).fetch_one(&mut *collector).await.unwrap();
+            if waiting { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("pin must wait for the collection pass");
+    // Emulate the collector retiring this root while the pin is waiting.
+    sqlx::query("update dwfs.snapshots set unreferenced_at=now() where id=$1")
+        .bind(snapshot.as_str())
+        .execute(&mut *collector)
+        .await
+        .unwrap();
+    sqlx::query("select pg_advisory_unlock($1)")
+        .bind(gc::GC_LOCK)
+        .execute(&mut *collector)
+        .await
+        .unwrap();
+    assert!(matches!(
+        pin.await.unwrap(),
+        Err(catalog::Error::Conflict(_))
+    ));
+    let count: i64 = sqlx::query_scalar("select count(*) from dwfs.pins")
+        .fetch_one(&mut *collector)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "a failed pin must not claim to preserve collected data"
+    );
+
+    // A pin completed before the next collection is included in its roots.
+    sqlx::query("update dwfs.snapshots set unreferenced_at=null where id=$1")
+        .bind(snapshot.as_str())
+        .execute(&mut *collector)
+        .await
+        .unwrap();
+    catalog::pin(&mut collector, &snapshot, "user:test", None)
+        .await
+        .unwrap();
+    drop(collector);
+    let report = gc::run_once(&db, &store, &now_opts()).await.unwrap();
+    assert_eq!(report.orgs[0].live_snapshots, 1);
+    assert!(store.contains(&pack_key(org, &pack)));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn marks_tombstones_then_deletes(pool: PgPool) {
     let db = Db::from(pool);
     let store = MemoryStore::new();

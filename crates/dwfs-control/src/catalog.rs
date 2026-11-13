@@ -1580,8 +1580,15 @@ pub async fn pin(
     owner: &str,
     note: Option<&str>,
 ) -> Result<()> {
-    get_snapshot(conn, snapshot).await?;
-    retained(conn, snapshot).await?;
+    let mut tx = conn.begin().await?;
+    // GC chooses its roots before sweeping packs. Serialize creation of a new
+    // retention root with that whole pass, then recheck that its data survived.
+    sqlx::query("select pg_advisory_xact_lock_shared($1)")
+        .bind(crate::gc::GC_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    get_snapshot(&mut tx, snapshot).await?;
+    retained(&mut tx, snapshot).await?;
     sqlx::query(
         "insert into dwfs.pins (snapshot_id, owner, note) values ($1, $2, $3) \
          on conflict (snapshot_id, owner) do update set note = excluded.note",
@@ -1589,8 +1596,9 @@ pub async fn pin(
     .bind(snapshot.as_str())
     .bind(owner)
     .bind(note)
-    .execute(conn)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
