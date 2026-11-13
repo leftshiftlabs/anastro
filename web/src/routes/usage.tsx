@@ -64,11 +64,12 @@ export function UsageSettings() {
         title="Tokens"
         description="Your model calls through the gateway, as it recorded them."
         headerAction={
-          <div className="flex items-center gap-2">
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2 @min-[36rem]/settings-section:w-auto">
             {admin && (
               <Choice
                 label="Whose usage"
                 size="xs"
+                className="min-w-0 flex-1 @min-[36rem]/settings-section:min-w-32 @min-[36rem]/settings-section:flex-none"
                 value={all ? "all" : "me"}
                 onChange={(v) => setAll(v === "all")}
                 options={[
@@ -77,7 +78,7 @@ export function UsageSettings() {
                 ]}
               />
             )}
-            <Choice label="Usage period" size="xs" value={String(days)} onChange={(v) => setDays(Number(v))} options={PERIODS.map((p) => [String(p.days), p.label] as const)} />
+            <Choice label="Usage period" size="xs" className="min-w-0 flex-1 @min-[36rem]/settings-section:min-w-32 @min-[36rem]/settings-section:flex-none" value={String(days)} onChange={(v) => setDays(Number(v))} options={PERIODS.map((p) => [String(p.days), p.label] as const)} />
           </div>
         }
         variant="plain"
@@ -87,7 +88,7 @@ export function UsageSettings() {
         ) : usage.isPending ? (
           <SettingsLoading rows={1} />
         ) : (
-          <div className="grid gap-6 px-3 sm:px-4 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+          <div className="grid min-w-0 gap-6 px-3 sm:px-4 @min-[42rem]/settings-section:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
             <div className="flex min-w-0 flex-col gap-5">
               <div className="flex flex-col gap-1">
                 <span className="text-4xl font-semibold text-foreground tabular-nums" aria-label={`${total.toLocaleString()} tokens`}>

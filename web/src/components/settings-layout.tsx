@@ -42,16 +42,16 @@ export function SettingsSection({
   variant?: "grouped" | "plain";
 }) {
   return (
-    <section aria-label={title} className={cn("space-y-2.5", className)} {...props}>
-      <div className="flex min-h-7 items-start justify-between gap-4 px-3 sm:px-4">
-        <div className="min-w-0">
+    <section aria-label={title} className={cn("@container/settings-section space-y-2.5", className)} {...props}>
+      <div className="flex min-h-7 flex-col items-start gap-3 px-3 sm:px-4 @min-[36rem]/settings-section:flex-row @min-[36rem]/settings-section:justify-between @min-[36rem]/settings-section:gap-4">
+        <div className="min-w-0 @min-[36rem]/settings-section:flex-1">
           <h2 className="flex min-h-7 items-center gap-2 text-base font-semibold text-foreground">
             {icon}
             {title}
           </h2>
           {description && <p className="max-w-2xl text-xs text-muted-foreground">{description}</p>}
         </div>
-        {headerAction && <div className="flex min-h-7 shrink-0 items-center gap-2">{headerAction}</div>}
+        {headerAction && <div className="flex min-h-7 w-full min-w-0 flex-wrap items-center gap-2 @min-[36rem]/settings-section:w-auto @min-[36rem]/settings-section:shrink-0">{headerAction}</div>}
       </div>
       <SettingsGroup variant={variant}>{children}</SettingsGroup>
     </section>
