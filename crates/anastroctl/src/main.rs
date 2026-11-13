@@ -567,8 +567,8 @@ enum DevicesCmd {
     /// Show a QR code that signs a phone's Anastro app in as you: once,
     /// within ten minutes. Waits for the phone to connect.
     ConnectPhone {
-        /// What to call the phone among your devices.
-        #[arg(long, default_value = "Phone")]
+        /// What to call it among your devices.
+        #[arg(long, default_value = "Anastro app")]
         name: String,
         /// Print the code's anastro://enroll link instead, and don't wait.
         #[arg(long)]

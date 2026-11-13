@@ -8,6 +8,9 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<!-- Scan code, on the start page: the code a signed-in device shows. -->
+	<key>NSCameraUsageDescription</key>
+	<string>Anastro scans the code another of your devices shows, to sign this phone in.</string>
 	<!-- iroh finds a node directly on the LAN when it can. -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Anastro connects directly to your cluster's nodes on this network when it can.</string>

@@ -44,6 +44,8 @@ libc = "=0.2.186"
 security-framework = "3"
 # The URL a cold launch opens with (src/launch_url.rs).
 objc2 = "0.6"
+# Scan code, on the start page (ui/index.html).
+tauri-plugin-barcode-scanner = "2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

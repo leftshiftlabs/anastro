@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Anastro</title>
     <style>
       :root {
@@ -85,6 +85,52 @@
       section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
       #signin-error { margin-top: 8px; color: #d9534f; }
       [hidden] { display: none !important; }
+      /* The phone's welcome, before it's signed in to any cluster. */
+      body.welcome { place-items: stretch; }
+      #welcome {
+        display: flex; flex-direction: column; min-height: 100%;
+        padding: calc(env(safe-area-inset-top) + 56px) 28px calc(env(safe-area-inset-bottom) + 24px);
+        text-align: left; max-width: 480px; margin: 0 auto; width: 100%;
+      }
+      #welcome .mark { width: 64px; height: 64px; }
+      #welcome h1 { font-size: 30px; line-height: 1.15; font-weight: 650; letter-spacing: -0.02em; margin: 22px 0 6px; }
+      #welcome .tagline { font-size: 17px; color: var(--foreground); margin: 0; }
+      #welcome .about { font-size: 15px; margin: 14px 0 0; }
+      #welcome ol { list-style: none; padding: 0; margin: 32px 0 0; display: grid; gap: 18px; counter-reset: step; }
+      #welcome li { display: grid; grid-template-columns: 28px 1fr; gap: 12px; font-size: 15px; color: var(--muted); counter-increment: step; }
+      #welcome li::before {
+        content: counter(step); width: 28px; height: 28px; border-radius: 50%;
+        display: grid; place-items: center; font-weight: 600; font-size: 13px;
+        color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
+      }
+      #welcome li b { color: var(--foreground); font-weight: 600; }
+      #welcome code { font-size: 13px; padding: 1px 5px; border-radius: 5px; background: var(--card); border: 1px solid var(--border); -webkit-user-select: text; user-select: text; }
+      #welcome .actions { margin-top: auto; padding-top: 32px; }
+      #welcome .wide {
+        width: 100%; margin: 0; padding: 14px 18px; border-radius: 14px;
+        font-size: 17px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 10px;
+      }
+      #welcome .wide svg { width: 22px; height: 22px; }
+      #welcome .fine { font-size: 13px; text-align: center; margin-top: 12px; }
+      #welcome .problem { font-size: 14px; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin: 0 0 14px; }
+      #welcome .problem button { margin: 10px 0 0; }
+
+      /* Scanning: the camera shows through the page, around a frame. */
+      html.scanning, html.scanning body { background: transparent !important; }
+      html.scanning #welcome, html.scanning main { visibility: hidden; }
+      #viewfinder { position: fixed; inset: 0; display: grid; grid-template-rows: 1fr auto 1fr; justify-items: center; color: #fff; }
+      #viewfinder .frame {
+        grid-row: 2; width: min(72vw, 300px); aspect-ratio: 1; border-radius: 28px;
+        box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.55);
+        outline: 3px solid rgba(255, 255, 255, 0.92); outline-offset: -3px;
+      }
+      #viewfinder .caption { grid-row: 1; align-self: end; margin: 0 32px 28px; text-align: center; font-size: 17px; font-weight: 600; text-shadow: 0 1px 3px rgba(0,0,0,.5); }
+      #viewfinder .cancel {
+        grid-row: 3; align-self: end; margin: 0 0 calc(env(safe-area-inset-bottom) + 32px);
+        padding: 12px 28px; border-radius: 999px; font-size: 17px; font-weight: 600;
+        color: #fff; background: rgba(0, 0, 0, 0.5); border: 1px solid rgba(255, 255, 255, 0.35);
+        -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+      }
     </style>
   </head>
   <body>
@@ -98,7 +144,10 @@
       <p id="detail"></p>
       <pre id="error" hidden></pre>
       <p id="hint" hidden></p>
-      <button id="retry" type="button" hidden>Try again</button>
+      <div class="row">
+        <button id="retry" type="button" hidden>Try again</button>
+        <button id="rescan" class="primary" type="button" hidden>Scan code</button>
+      </div>
       <section id="signin" hidden>
         <p>
           To sign this computer in, open <b>Settings → Devices → Connect a device</b> in a browser that's signed in,
@@ -112,8 +161,8 @@
       </section>
       <section id="confirm" hidden>
         <p>
-          Sign this computer in to <b id="confirm-cluster"></b> as you? Only if you opened this link yourself, from
-          your own browser: whoever made it gets this computer signed in to their cluster.
+          Sign this <span class="device">computer</span> in to <b id="confirm-cluster"></b> as you? Only if you opened
+          this link yourself: whoever made it gets this <span class="device">computer</span> signed in to their cluster.
         </p>
         <div class="row">
           <button id="confirm-no" type="button">Cancel</button>
@@ -121,13 +170,46 @@
         </div>
       </section>
     </main>
+    <section id="welcome" hidden>
+      <svg class="mark" viewBox="0 0 48 48" fill="none" stroke-linecap="round" aria-hidden="true">
+        <path d="M11 42C13.5 30 17 17 21.5 7" stroke="#52bb9c" stroke-width="5.2" />
+        <path d="M37 42C34.5 30 31 17 26.5 7" stroke="#b59de8" stroke-width="5.2" />
+        <path d="M15.6 28C20 25 28 25 32.4 28" stroke="currentColor" stroke-width="5.8" />
+      </svg>
+      <h1>Anastro</h1>
+      <p class="tagline">Coding agents on hardware you own.</p>
+      <p class="about">Follow your agents' threads from your phone: answer their questions, approve what they ask to do, and see what they made.</p>
+      <ol>
+        <li><span><b>On a computer that's signed in,</b> open Settings → Devices → Connect a device, or run <code>anastroctl devices connect-phone</code>.</span></li>
+        <li><span><b>Scan the code it shows.</b> It signs this phone in as you, once, within ten minutes.</span></li>
+      </ol>
+      <div class="actions">
+        <div id="scan-problem" class="problem" hidden>
+          <span id="scan-problem-text"></span>
+          <button id="scan-settings" type="button" hidden>Open Settings</button>
+        </div>
+        <button id="scan" class="primary wide" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" />
+            <rect x="8" y="8" width="8" height="8" rx="1" />
+          </svg>
+          Scan code
+        </button>
+        <p class="fine">The Camera app can scan it too.</p>
+      </div>
+    </section>
+    <div id="viewfinder" hidden>
+      <p class="caption">Point at the code on your other device</p>
+      <div class="frame"></div>
+      <button id="scan-cancel" class="cancel" type="button">Cancel</button>
+    </div>
     <script>
       const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
       const $ = (id) => document.getElementById(id);
 
       function hint(message, file, mobile) {
         if (mobile && /no such file|reading .*config\.toml|isn't signed in|doesn't know this device|not enrolled/i.test(message))
-          return "On a signed-in device, open Settings → Devices → Connect a phone, and scan its code with the Camera.";
+          return "This phone was signed out. On a signed-in computer, open Settings → Devices → Connect a device, and scan its code.";
         if (/no such file|reading .*config\.toml/i.test(message))
           return `No client file at <code>${file.replace(/[&<]/g, (c) => (c === "&" ? "&amp;" : "&lt;"))}</code>. Add a cluster with <code>anastroctl</code> first.`;
         if (/isn't signed in|doesn't know this device|not enrolled/i.test(message))
@@ -149,6 +231,17 @@
           return setTimeout(poll, 500);
         }
         const at = s.context ?? "the cluster";
+        // A phone with no key of its own yet: what the app is, and how to sign in.
+        const welcome = s.mobile && !s.signed_in && !s.sign_in && s.state === "failed";
+        document.body.classList.toggle("welcome", welcome);
+        $("welcome").hidden = !welcome;
+        $("main").hidden = welcome;
+        if (welcome) {
+          // A sign-in that failed says why; not being signed in is why we're here.
+          if (!scanProblem) problem(signedOut(s.message) ? "" : s.message);
+          return setTimeout(poll, 1000);
+        }
+        for (const d of document.querySelectorAll(".device")) d.textContent = s.mobile ? "phone" : "computer";
         $("main").className = s.state;
         $("confirm").hidden = !s.sign_in;
         if (s.sign_in) {
@@ -168,10 +261,11 @@
           $("hint").hidden = !h;
           $("retry").hidden = false;
           $("signin").hidden = s.mobile || !signedOut(s.message);
+          $("rescan").hidden = !s.mobile || !signedOut(s.message);
         } else {
           $("title").textContent = s.state === "ready" ? "Opening…" : "Connecting…";
           $("detail").textContent = s.state === "ready" ? `as ${s.user}` : `to ${at}, over iroh`;
-          $("error").hidden = $("hint").hidden = $("retry").hidden = $("signin").hidden = true;
+          $("error").hidden = $("hint").hidden = $("retry").hidden = $("signin").hidden = $("rescan").hidden = true;
         }
         setTimeout(poll, s.state === "failed" ? 2000 : 400);
       }
@@ -189,6 +283,48 @@
       });
       $("confirm-yes").addEventListener("click", () => invoke("sign_in", { link: null }));
       $("confirm-no").addEventListener("click", () => invoke("cancel_sign_in"));
+      // Scan code: the camera behind the page, which turns transparent around
+      // a frame, then the code's link signs this phone in.
+      const scanner = (cmd, args) => invoke(`plugin:barcode-scanner|${cmd}`, args);
+      let scanProblem = false;
+      // Mobile plugins reject with an object; commands with a string.
+      const errorText = (e) => (typeof e === "string" ? e : (e?.message ?? JSON.stringify(e)));
+      function problem(text, settings = false) {
+        $("scan-problem-text").textContent = text;
+        $("scan-settings").hidden = !settings;
+        $("scan-problem").hidden = !text;
+      }
+      function scanning(on) {
+        document.documentElement.classList.toggle("scanning", on);
+        $("viewfinder").hidden = !on;
+      }
+      async function scan() {
+        scanProblem = false;
+        problem("");
+        try {
+          let { camera } = await scanner("check_permissions");
+          if (camera !== "granted") ({ camera } = await scanner("request_permissions"));
+          if (camera !== "granted") {
+            scanProblem = true;
+            return problem("Anastro needs the camera to scan the code. Allow it in Settings, or scan the code with the Camera app.", true);
+          }
+          scanning(true);
+          const { content } = await scanner("scan", { windowed: true, formats: ["QR_CODE"] });
+          scanning(false);
+          await invoke("sign_in", { link: content });
+        } catch (e) {
+          scanning(false);
+          const text = errorText(e);
+          if (text === "cancelled") return;
+          scanProblem = true;
+          problem(/isn't a sign-in link|base64|reading the code/i.test(text) ? "That isn't an Anastro sign-in code. Scan the one Connect a device shows." : text);
+        }
+      }
+      $("scan").addEventListener("click", scan);
+      $("rescan").addEventListener("click", scan);
+      $("scan-cancel").addEventListener("click", () => scanner("cancel"));
+      $("scan-settings").addEventListener("click", () => scanner("open_app_settings"));
+
       $("retry").addEventListener("click", () => {
         $("retry").hidden = true;
         invoke("retry");

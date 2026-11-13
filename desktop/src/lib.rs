@@ -48,6 +48,9 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
         show_window(app);
     }));
+    // Scan code, on the start page (§15.7).
+    #[cfg(target_os = "ios")]
+    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
     let app = builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
@@ -106,6 +109,17 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
             .permission("allow-take-link")
             .permission("allow-notify")
             .permission("allow-set-waiting"),
+    )?;
+    // The start page's camera, to scan a sign-in code.
+    #[cfg(target_os = "ios")]
+    app.add_capability(
+        CapabilityBuilder::new("scanner")
+            .window("main")
+            .permission("barcode-scanner:allow-check-permissions")
+            .permission("barcode-scanner:allow-request-permissions")
+            .permission("barcode-scanner:allow-open-app-settings")
+            .permission("barcode-scanner:allow-scan")
+            .permission("barcode-scanner:allow-cancel"),
     )?;
     app.manage(cluster.clone());
     app.manage(SignIn::default());
@@ -291,19 +305,18 @@ fn link_path(url: &Url) -> Option<String> {
 }
 
 fn open_link(app: &AppHandle, url: &Url) {
-    // A phone takes the key and nodes a signed-in browser's QR code carries
-    // at once. On a desktop, where any web page can open a link, the start
-    // page asks first.
+    // A phone that isn't signed in yet takes the key and nodes a QR code
+    // carries at once: it has nothing to lose. Anywhere else, since any web
+    // page can open a link, the start page asks first.
     if url.scheme() == "anastro" && url.host_str() == Some("enroll") {
-        #[cfg(target_os = "ios")]
-        enroll::take(app, url);
-        #[cfg(not(target_os = "ios"))]
-        {
-            *app.state::<SignIn>().0.lock().unwrap() = Some(url.clone());
-            cluster(app).show(Status::Connecting);
-            show_start_page(app);
-            show_window(app);
+        if cfg!(target_os = "ios") && !signed_in() {
+            enroll::take(app, url);
+            return;
         }
+        *app.state::<SignIn>().0.lock().unwrap() = Some(url.clone());
+        cluster(app).show(Status::Connecting);
+        show_start_page(app);
+        show_window(app);
         return;
     }
     if let Some(path) = link_path(url) {
@@ -320,7 +333,16 @@ pub fn go(app: &AppHandle, path: String) {
     }
 }
 
-/// A sign-in link opened on a desktop, until the start page confirms or drops it.
+/// Whether this phone has a key of its own yet. A desktop is signed in by
+/// anastroctl's device key, which it always has.
+fn signed_in() -> bool {
+    #[cfg(target_os = "ios")]
+    return keychain::load(keychain::DEVICE).is_ok_and(|k| k.is_some());
+    #[cfg(not(target_os = "ios"))]
+    true
+}
+
+/// A sign-in link opened, until the start page confirms or drops it.
 #[derive(Default)]
 struct SignIn(std::sync::Mutex<Option<Url>>);
 
@@ -333,6 +355,7 @@ fn status(app: AppHandle) -> serde_json::Value {
     v["context"] = cluster.context().into();
     v["client_file"] = cluster.client_file.display().to_string().into();
     v["mobile"] = cfg!(mobile).into();
+    v["signed_in"] = signed_in().into();
     v
 }
 

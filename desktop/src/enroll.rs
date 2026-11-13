@@ -1,7 +1,8 @@
-//! `anastro://enroll#<payload>`: the QR code a signed-in browser shows to
-//! connect a phone (Settings → Devices, §15.7). The payload, base64url JSON,
-//! is a pairing key the browser made and enrolled, good for ten minutes and
-//! only to replace itself, and the nodes to reach. The app keeps the nodes as
+//! `anastro://enroll#<payload>`: the QR code a signed-in browser (Settings →
+//! Devices) or `anastroctl devices connect-phone` shows to connect a phone
+//! (§15.7). The payload (`anastroctl_lib::phone`) is a pairing key enrolled
+//! for ten minutes and only to replace itself, and the nodes to reach, each
+//! by its relay and direct addresses. The app keeps the nodes as
 //! its client file, connects with the pairing key once to swap in a key it
 //! makes and keeps in the Keychain, then connects as itself.
 //!
@@ -12,26 +13,9 @@
 
 use std::path::Path;
 
+use anastroctl_lib::phone::{Node, Payload};
 use anyhow::{Context as _, bail};
-use serde::{Deserialize, Serialize};
-
-#[derive(Deserialize)]
-struct Payload {
-    v: u32,
-    /// The Ed25519 secret key, 32 bytes, base64url.
-    key: String,
-    /// What the client file calls the cluster.
-    context: String,
-    nodes: Vec<Node>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Node {
-    name: String,
-    node_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    relay: Option<String>,
-}
+use serde::Serialize;
 
 #[derive(Serialize)]
 struct ClientFile {
@@ -65,10 +49,14 @@ pub fn take(app: &tauri::AppHandle, url: &tauri::Url) {
 
 /// The cluster a pairing link names, if it's one this app can use.
 pub fn cluster_of(url: &tauri::Url) -> anyhow::Result<String> {
-    if url.scheme() != "anastro" || url.host_str() != Some("enroll") {
+    Ok(payload(url)?.context)
+}
+
+fn payload(url: &tauri::Url) -> anyhow::Result<Payload> {
+    if url.scheme() != anastroctl_lib::phone::SCHEME || url.host_str() != Some("enroll") {
         bail!("that isn't a sign-in link (anastro://enroll#…)");
     }
-    Ok(parse(url.fragment().unwrap_or(""))?.context)
+    Payload::parse(url.fragment().unwrap_or(""))
 }
 
 #[cfg(target_os = "ios")]
@@ -76,12 +64,8 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
     use anastro_iroh_transport::{Method, SecretKey};
     use anastroctl_lib::remote::{As, Session};
 
-    let payload = parse(url.fragment().unwrap_or(""))?;
-    let seed: [u8; 32] = data_encoding::BASE64URL_NOPAD
-        .decode(payload.key.as_bytes())
-        .ok()
-        .and_then(|k| k.try_into().ok())
-        .context("the code's key isn't 32 bytes")?;
+    let payload = payload(url)?;
+    let pairing = payload.key()?;
     let file = crate::client_file(app)?;
     let context = payload.context.clone();
     let client = ClientFile {
@@ -100,7 +84,6 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
     // way in; but aside, so a spent or expired code leaves a working key be.
     let own = SecretKey::generate();
     crate::keychain::store(crate::keychain::PENDING, &own)?;
-    let pairing = SecretKey::from_bytes(&seed);
     let session = Session::open(&file, Some(&context), As::Key(Box::new(pairing))).await?;
     let swapped: anyhow::Result<serde_json::Value> = session
         .call(
@@ -146,16 +129,12 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
 
 #[cfg(desktop)]
 async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String> {
-    use anastro_iroh_transport::{Method, SecretKey};
+    use anastro_iroh_transport::Method;
     use anastroctl_lib::remote::{self, As, Session};
     use tauri::Manager as _;
 
-    let payload = parse(url.fragment().unwrap_or(""))?;
-    let seed: [u8; 32] = data_encoding::BASE64URL_NOPAD
-        .decode(payload.key.as_bytes())
-        .ok()
-        .and_then(|k| k.try_into().ok())
-        .context("the link's key isn't 32 bytes")?;
+    let payload = payload(url)?;
+    let pairing = payload.key()?;
     let context = payload.context.clone();
     // The link's own nodes, not whatever the client file calls by that name.
     let reach = app.path().app_data_dir()?.join("pairing.toml");
@@ -174,7 +153,6 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
     let file = crate::client_file(app)?;
     let own = remote::device_key(&file)?;
     let result = async {
-        let pairing = SecretKey::from_bytes(&seed);
         let session = Session::open(&reach, Some(&context), As::Key(Box::new(pairing))).await?;
         let swapped: anyhow::Result<serde_json::Value> = session
             .call(
@@ -221,6 +199,7 @@ async fn admitted(session: &anastroctl_lib::remote::Session) -> anyhow::Result<(
 /// The client file's name for the link's cluster: a context naming one of its
 /// nodes already, or a new one appended under the link's name (`-2`, `-3`, …
 /// if that's taken), made `current` if the file has none.
+#[cfg(desktop)]
 fn add_context(file: &Path, name: &str, nodes: &[Node]) -> anyhow::Result<String> {
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
@@ -281,26 +260,6 @@ fn add_context(file: &Path, name: &str, nodes: &[Node]) -> anyhow::Result<String
     Ok(chosen)
 }
 
-fn parse(fragment: &str) -> anyhow::Result<Payload> {
-    let json = data_encoding::BASE64URL_NOPAD
-        .decode(fragment.as_bytes())
-        .context("the code isn't base64url")?;
-    let payload: Payload = serde_json::from_slice(&json).context("reading the code")?;
-    if payload.v != 1 {
-        bail!(
-            "this code is from a newer Anastro (v{}); update the app",
-            payload.v
-        );
-    }
-    if payload.nodes.is_empty() {
-        bail!("the code names no nodes");
-    }
-    if payload.context.is_empty() || payload.context.contains(['"', '\n']) {
-        bail!("the code's cluster name isn't usable");
-    }
-    Ok(payload)
-}
-
 fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write as _;
     #[cfg(unix)]
@@ -325,27 +284,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    fn encode(json: serde_json::Value) -> String {
-        data_encoding::BASE64URL_NOPAD.encode(json.to_string().as_bytes())
-    }
-
-    #[test]
-    fn reads_a_code() {
-        let p = parse(&encode(serde_json::json!({
-            "v": 1,
-            "key": "a",
-            "context": "home",
-            "nodes": [{ "name": "cp1", "node_id": "ab", "relay": "https://r.example.com" }],
-        })))
-        .unwrap();
-        assert_eq!((p.context.as_str(), p.nodes.len()), ("home", 1));
-    }
-
     fn node(id: &str) -> Node {
         Node {
             name: "cp1".into(),
             node_id: id.into(),
             relay: Some("https://r.example.com".into()),
+            addrs: vec!["10.0.0.1:7444".into()],
         }
     }
 
@@ -386,19 +330,5 @@ mod tests {
             Some("cc")
         );
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn refuses_what_it_cant_use() {
-        let code = |v: serde_json::Value| parse(&encode(v)).map(|_| ()).unwrap_err().to_string();
-        assert!(
-            code(serde_json::json!({ "v": 2, "key": "", "context": "x", "nodes": [] }))
-                .contains("newer")
-        );
-        assert!(
-            code(serde_json::json!({ "v": 1, "key": "", "context": "x", "nodes": [] }))
-                .contains("no nodes")
-        );
-        assert!(parse("not base64!").is_err());
     }
 }
