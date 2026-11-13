@@ -89,6 +89,16 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
     let version = vm.ping().await?;
     println!("ok ping (anastro-guest {version})");
 
+    let r = vm
+        .exec(cmd(
+            "awk '$5 == \"/workspace\" { for (i = 7; i <= NF && $i != \"-\"; i++); \
+             if ($6 ~ /(^|,)nodev(,|$)/ && $(i + 1) == \"virtiofs\" && $(i + 2) == \"workspace\") ok = 1 } \
+             END { exit !ok }' /proc/self/mountinfo",
+        ))
+        .await?;
+    ensure!(r.code == Some(0), "workspace mount is not nodev: {r:?}");
+    println!("ok workspace mount type, source, and nodev flag");
+
     let r = vm.exec(cmd("echo out; echo err >&2; exit 3")).await?;
     ensure!(
         r.stdout == "out\n" && r.stderr == "err\n" && r.code == Some(3) && r.signal.is_none(),
