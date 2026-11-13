@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::db;
 use super::sessions::{browser_name, leave_session, session_cookie};
+use crate::auth::admission::FlowSource;
 use crate::auth::oidc::Provider;
 use crate::auth::{Principal, session};
 use crate::{ApiError, AppState};
@@ -107,6 +108,7 @@ impl Starter {
 async fn start(
     state: &AppState,
     headers: &HeaderMap,
+    source: FlowSource,
     provider: &str,
     who: Starter,
     req: StartOidc,
@@ -139,6 +141,7 @@ async fn start(
             name,
             return_to,
         },
+        source.0,
     )
     .await?
     .ok_or_else(|| {
@@ -187,6 +190,7 @@ async fn start(
 )]
 async fn start_oidc_sign_in(
     State(state): State<AppState>,
+    Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
     Path(provider): Path<String>,
     Json(req): Json<StartOidc>,
@@ -194,6 +198,7 @@ async fn start_oidc_sign_in(
     start(
         &state,
         &headers,
+        source,
         &provider,
         Starter::new(Purpose::SignIn, None, None),
         req,
@@ -219,6 +224,7 @@ async fn start_oidc_sign_in(
 async fn start_oidc_reauth(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
     Path(provider): Path<String>,
     Json(req): Json<StartOidc>,
@@ -232,6 +238,7 @@ async fn start_oidc_reauth(
     start(
         &state,
         &headers,
+        source,
         &provider,
         Starter::new(Purpose::Reauth, Some(user), Some(session)),
         req,
@@ -254,6 +261,7 @@ async fn start_oidc_reauth(
 async fn start_oidc_link(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
     Path(provider): Path<String>,
     Json(req): Json<StartOidc>,
@@ -264,6 +272,7 @@ async fn start_oidc_link(
     start(
         &state,
         &headers,
+        source,
         &provider,
         Starter::new(Purpose::Link, Some(user), principal.web_session()),
         req,
@@ -288,6 +297,7 @@ async fn start_oidc_link(
 )]
 async fn start_oidc_enrollment(
     State(state): State<AppState>,
+    Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
     Json(req): Json<StartOidcEnrollment>,
 ) -> Result<Response, ApiError> {
@@ -317,6 +327,7 @@ async fn start_oidc_enrollment(
     start(
         &state,
         &headers,
+        source,
         &req.provider,
         Starter {
             purpose: Purpose::Enroll,

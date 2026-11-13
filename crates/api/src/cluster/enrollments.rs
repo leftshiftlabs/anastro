@@ -25,6 +25,7 @@ use webauthn_rs::prelude::{Passkey, PasskeyRegistration, RegisterPublicKeyCreden
 use super::db;
 use super::passkeys::{bad, expired, internal, passkey_name, too_many, webauthn};
 use super::sessions::{browser_name, leave_session, session_cookie};
+use crate::auth::admission::FlowSource;
 use crate::auth::{Access, Principal, Resource};
 use crate::{ApiError, AppState};
 
@@ -431,6 +432,7 @@ pub(crate) fn user_name(name: Option<&str>) -> Result<Option<String>, ApiError> 
 )]
 async fn start_enrollment(
     State(state): State<AppState>,
+    Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
     Json(req): Json<StartEnrollment>,
 ) -> Result<Json<PasskeyChallenge>, ApiError> {
@@ -468,6 +470,7 @@ async fn start_enrollment(
         e.id,
         &origin.rp_id,
         serde_json::to_value(&registration).map_err(internal)?,
+        source.0,
     )
     .await?
     .ok_or_else(too_many)?;

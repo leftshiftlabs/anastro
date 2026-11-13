@@ -2,6 +2,7 @@
 //! operation, on both transports.
 
 pub mod access;
+pub mod admission;
 pub mod oidc;
 pub mod policy;
 pub mod resource;

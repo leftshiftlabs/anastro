@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::db;
 use crate::auth::Principal;
+use crate::auth::admission::FlowSource;
 use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -101,6 +102,7 @@ async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
 )]
 async fn start_device_login(
     State(state): State<AppState>,
+    Extension(source): Extension<FlowSource>,
     Json(req): Json<StartDeviceLogin>,
 ) -> Result<(StatusCode, Json<DeviceLogin>), ApiError> {
     let endpoint_id: EndpointId = req.endpoint_id.parse().map_err(|_| {
@@ -110,7 +112,7 @@ async fn start_device_login(
         )
     })?;
     let name = device_name(&req.name)?;
-    match auth::start_device_login(db(&state)?, &endpoint_id.to_string(), name).await? {
+    match auth::start_device_login(db(&state)?, &endpoint_id.to_string(), name, source.0).await? {
         StartLogin::Started {
             id,
             code,

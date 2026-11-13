@@ -772,6 +772,11 @@ pub struct Auth {
     /// The longest an API token may last (§18.4).
     #[serde(default = "default_api_token_max_ttl")]
     pub api_token_max_ttl: String,
+    /// Direct reverse-proxy addresses whose `X-Forwarded-For` chain may name
+    /// the client for authentication-flow admission control. Forwarding
+    /// headers from every other peer are ignored.
+    #[serde(default)]
+    pub trusted_proxies: Vec<std::net::IpAddr>,
     #[serde(default)]
     pub oidc: Vec<OidcProvider>,
     #[serde(default)]
@@ -817,6 +822,7 @@ impl Default for Auth {
             session_max: default_session_max(),
             step_up: default_step_up(),
             api_token_max_ttl: default_api_token_max_ttl(),
+            trusted_proxies: Vec::new(),
             oidc: Vec::new(),
             cloudflare_access: CloudflareAccess::default(),
         }

@@ -24,6 +24,7 @@ use webauthn_rs::prelude::{
 use super::db;
 use super::sessions::{browser_name, leave_session, session_cookie};
 use crate::auth::Principal;
+use crate::auth::admission::FlowSource;
 use crate::auth::web::UiOrigin;
 use crate::{ApiError, AppState};
 
@@ -140,6 +141,7 @@ async fn list_passkeys(
 async fn start_passkey_registration(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
 ) -> Result<Json<PasskeyChallenge>, ApiError> {
     let (id, name) = user(&principal)?;
@@ -167,6 +169,7 @@ async fn start_passkey_registration(
         None,
         &origin.rp_id,
         serde_json::to_value(&registration).map_err(internal)?,
+        source.0,
     )
     .await?
     .ok_or_else(too_many)?;
@@ -308,27 +311,36 @@ async fn remove_passkey(
 )]
 async fn start_passkey_sign_in(
     State(state): State<AppState>,
+    Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
 ) -> Result<Json<PasskeyChallenge>, ApiError> {
-    let (origin, wa) = webauthn(&state, &headers)?;
-    let (rcr, auth) = wa
-        .start_discoverable_authentication()
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("passkeys: {e}")))?;
-    let mut options = serde_json::to_value(&rcr).map_err(internal)?;
-    // A button press, not autofill.
-    if let Some(o) = options.as_object_mut() {
-        o.remove("mediation");
+    let origin = state.auth.origin(&headers)?;
+    let db = db(&state)?;
+    let challenge = passkeys::reserve_sign_in(db, &origin.rp_id, source.0)
+        .await?
+        .ok_or_else(too_many)?;
+    let generated = (|| {
+        let wa = state.auth.webauthn(&origin)?;
+        let (rcr, auth) = wa
+            .start_discoverable_authentication()
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("passkeys: {e}")))?;
+        let mut options = serde_json::to_value(&rcr).map_err(internal)?;
+        // A button press, not autofill.
+        if let Some(o) = options.as_object_mut() {
+            o.remove("mediation");
+        }
+        Ok::<_, ApiError>((options, serde_json::to_value(&auth).map_err(internal)?))
+    })();
+    let (options, stored) = match generated {
+        Ok(generated) => generated,
+        Err(error) => {
+            passkeys::cancel_reservation(db, challenge).await?;
+            return Err(error);
+        }
+    };
+    if !passkeys::finish_reservation(db, challenge, stored).await? {
+        return Err(too_many());
     }
-    let challenge = passkeys::put_challenge(
-        db(&state)?,
-        Ceremony::SignIn,
-        None,
-        None,
-        &origin.rp_id,
-        serde_json::to_value(&auth).map_err(internal)?,
-    )
-    .await?
-    .ok_or_else(too_many)?;
     Ok(Json(PasskeyChallenge { challenge, options }))
 }
 
@@ -451,6 +463,7 @@ async fn finish_passkey_sign_in(
 async fn start_passkey_reauth(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
 ) -> Result<Json<PasskeyChallenge>, ApiError> {
     let (id, _) = user(&principal)?;
@@ -497,6 +510,7 @@ async fn start_passkey_reauth(
         Some(session),
         &origin.rp_id,
         serde_json::to_value(&auth).map_err(internal)?,
+        source.0,
     )
     .await?
     .ok_or_else(too_many)?;

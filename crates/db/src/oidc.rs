@@ -7,6 +7,7 @@ use sqlx::{Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::admission::Source;
 use crate::sessions::{hash, random};
 use crate::{Db, emit_event};
 
@@ -14,6 +15,12 @@ use crate::{Db, emit_event};
 pub const LOGIN_TTL: Duration = Duration::minutes(10);
 /// At most this many unfinished sign-ins, since starting one needs no credentials.
 pub const MAX_PENDING_LOGINS: i64 = 1000;
+/// Public sign-ins leave this many slots for reauthentication and enrollment.
+pub const RESERVED_PENDING_LOGINS: i64 = 200;
+pub const MAX_PENDING_LOGINS_PER_SOURCE: i64 = 8;
+pub const MAX_RESERVED_LOGINS_PER_SOURCE: i64 = 16;
+pub const MAX_PENDING_LOGINS_PER_ACCOUNT: i64 = 16;
+pub const MAX_PENDING_LOGINS_PER_ENROLLMENT: i64 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -73,16 +80,69 @@ pub struct Started {
 }
 
 /// Keep a sign-in in progress. None when too many are pending.
-pub async fn start(db: &Db, login: &Login) -> Result<Option<Started>, sqlx::Error> {
+pub async fn start(db: &Db, login: &Login, source: Source) -> Result<Option<Started>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    sqlx::query("delete from auth.oidc_logins where expires_at <= now()")
+    sqlx::query("select pg_advisory_xact_lock(hashtext('auth.oidc_logins'))")
         .execute(&mut *tx)
         .await?;
-    let (pending,): (i64,) = sqlx::query_as("select count(*) from auth.oidc_logins")
-        .fetch_one(&mut *tx)
-        .await?;
-    if pending >= MAX_PENDING_LOGINS {
+    sqlx::query(
+        "delete from auth.oidc_logins where state_hash in (\
+           select state_hash from auth.oidc_logins where expires_at <= now() limit 100\
+         )",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let public = login.purpose == Purpose::SignIn;
+    let (pending, public_pending, source_pending, account_pending, enrollment_pending): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "select count(*) filter (where expires_at > now()), \
+                count(*) filter (where expires_at > now() and purpose = 'sign_in'), \
+                count(*) filter (where expires_at > now() and source_hash = $1 and \
+                    (($4 and purpose = 'sign_in') or (not $4 and purpose <> 'sign_in'))), \
+                count(*) filter (where expires_at > now() and user_id = $2), \
+                count(*) filter (where expires_at > now() and enrollment_id = $3) \
+         from auth.oidc_logins",
+    )
+    .bind(source.bytes())
+    .bind(login.user_id)
+    .bind(login.enrollment_id)
+    .bind(public)
+    .fetch_one(&mut *tx)
+    .await?;
+    let source_limit = if public {
+        MAX_PENDING_LOGINS_PER_SOURCE
+    } else {
+        MAX_RESERVED_LOGINS_PER_SOURCE
+    };
+    let rejected = if pending >= MAX_PENDING_LOGINS {
+        Some("global")
+    } else if public && public_pending >= MAX_PENDING_LOGINS - RESERVED_PENDING_LOGINS {
+        Some("public")
+    } else if source_pending >= source_limit {
+        Some("source")
+    } else if login.user_id.is_some() && account_pending >= MAX_PENDING_LOGINS_PER_ACCOUNT {
+        Some("account")
+    } else if login.enrollment_id.is_some()
+        && enrollment_pending >= MAX_PENDING_LOGINS_PER_ENROLLMENT
+    {
+        Some("identifier")
+    } else {
+        None
+    };
+    if let Some(limit) = rejected {
+        tracing::warn!(
+            flow = "oidc",
+            purpose = login.purpose.as_str(),
+            limit,
+            source = source.tag(),
+            "authentication flow admission refused"
+        );
         return Ok(None);
     }
     let started = Started {
@@ -91,8 +151,8 @@ pub async fn start(db: &Db, login: &Login) -> Result<Option<Started>, sqlx::Erro
     };
     sqlx::query(
         "insert into auth.oidc_logins (state_hash, binding_hash, provider, purpose, user_id, session_id, \
-           nonce, pkce_verifier, redirect_uri, name, return_to, expires_at, enrollment_id, user_name) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+           nonce, pkce_verifier, redirect_uri, name, return_to, expires_at, enrollment_id, user_name, source_hash) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(hash(&started.state))
     .bind(hash(&started.binding))
@@ -108,6 +168,7 @@ pub async fn start(db: &Db, login: &Login) -> Result<Option<Started>, sqlx::Erro
     .bind(OffsetDateTime::now_utc() + LOGIN_TTL)
     .bind(login.enrollment_id)
     .bind(&login.user_name)
+    .bind(source.bytes())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

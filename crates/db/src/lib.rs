@@ -1,5 +1,6 @@
 //! Postgres access shared by every `anastrod` role (§6).
 
+pub mod admission;
 pub mod api_tokens;
 pub mod auth;
 pub mod control;

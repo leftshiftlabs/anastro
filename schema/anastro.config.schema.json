@@ -181,6 +181,7 @@
         "session_max": "7d",
         "step_up": "5m",
         "api_token_max_ttl": "90d",
+        "trusted_proxies": [],
         "oidc": [],
         "cloudflare_access": {
           "enabled": false,
@@ -1237,6 +1238,15 @@
           "description": "The longest an API token may last (§18.4).",
           "type": "string",
           "default": "90d"
+        },
+        "trusted_proxies": {
+          "description": "Direct reverse-proxy addresses whose `X-Forwarded-For` chain may name\nthe client for authentication-flow admission control. Forwarding\nheaders from every other peer are ignored.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ip"
+          },
+          "default": []
         },
         "oidc": {
           "type": "array",

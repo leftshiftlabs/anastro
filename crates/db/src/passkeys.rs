@@ -6,6 +6,7 @@ use sqlx::{Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::admission::Source;
 use crate::{Db, emit_event};
 
 /// How long a ceremony may take, from the challenge to the browser's answer.
@@ -13,6 +14,12 @@ pub const CHALLENGE_TTL: Duration = Duration::minutes(5);
 /// At most this many unfinished ceremonies, since starting a sign-in needs no
 /// credentials.
 pub const MAX_PENDING_CHALLENGES: i64 = 1000;
+/// Public sign-ins leave these slots for registration, reauth, and recovery.
+pub const RESERVED_PENDING_CHALLENGES: i64 = 200;
+pub const MAX_PENDING_CHALLENGES_PER_SOURCE: i64 = 8;
+pub const MAX_RESERVED_CHALLENGES_PER_SOURCE: i64 = 16;
+pub const MAX_PENDING_CHALLENGES_PER_ACCOUNT: i64 = 16;
+pub const MAX_PENDING_CHALLENGES_PER_ENROLLMENT: i64 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ceremony {
@@ -53,8 +60,21 @@ pub async fn put_challenge(
     session: Option<Uuid>,
     rp_id: &str,
     state: serde_json::Value,
+    source: Source,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    put(db, kind, user, session, None, rp_id, state).await
+    put(
+        db,
+        Reservation {
+            kind,
+            user,
+            session,
+            enrollment: None,
+            rp_id,
+            source,
+        },
+        state,
+    )
+    .await
 }
 
 /// A registration for whoever holds invite or recovery link `enrollment`.
@@ -63,43 +83,171 @@ pub async fn put_enroll_challenge(
     enrollment: Uuid,
     rp_id: &str,
     state: serde_json::Value,
+    source: Source,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     put(
         db,
-        Ceremony::Enroll,
-        None,
-        None,
-        Some(enrollment),
-        rp_id,
+        Reservation {
+            kind: Ceremony::Enroll,
+            user: None,
+            session: None,
+            enrollment: Some(enrollment),
+            rp_id,
+            source,
+        },
         state,
     )
     .await
 }
 
-async fn put(
+/// Reserve a public sign-in slot before generating WebAuthn state.
+pub async fn reserve_sign_in(
     db: &Db,
+    rp_id: &str,
+    source: Source,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    reserve(
+        db,
+        Reservation {
+            kind: Ceremony::SignIn,
+            user: None,
+            session: None,
+            enrollment: None,
+            rp_id,
+            source,
+        },
+    )
+    .await
+}
+
+/// Fill a reserved challenge with the WebAuthn state sent to the browser.
+pub async fn finish_reservation(
+    db: &Db,
+    id: Uuid,
+    state: serde_json::Value,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    Ok(sqlx::query(
+        "update auth.webauthn_challenges set state = $2 where id = $1 and expires_at > now()",
+    )
+    .bind(id)
+    .bind(state)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Release a reservation when local WebAuthn setup fails.
+pub async fn cancel_reservation(db: &Db, id: Uuid) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("delete from auth.webauthn_challenges where id = $1 and state = '{}'::jsonb")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Reservation<'a> {
     kind: Ceremony,
     user: Option<Uuid>,
     session: Option<Uuid>,
     enrollment: Option<Uuid>,
-    rp_id: &str,
+    rp_id: &'a str,
+    source: Source,
+}
+
+async fn put(
+    db: &Db,
+    reservation: Reservation<'_>,
     state: serde_json::Value,
 ) -> Result<Option<Uuid>, sqlx::Error> {
+    let Some(id) = reserve(db, reservation).await? else {
+        return Ok(None);
+    };
+    if finish_reservation(db, id, state).await? {
+        Ok(Some(id))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn reserve(db: &Db, reservation: Reservation<'_>) -> Result<Option<Uuid>, sqlx::Error> {
+    let Reservation {
+        kind,
+        user,
+        session,
+        enrollment,
+        rp_id,
+        source,
+    } = reservation;
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    sqlx::query("delete from auth.webauthn_challenges where expires_at <= now()")
+    sqlx::query("select pg_advisory_xact_lock(hashtext('auth.webauthn_challenges'))")
         .execute(&mut *tx)
         .await?;
-    let (pending,): (i64,) = sqlx::query_as("select count(*) from auth.webauthn_challenges")
-        .fetch_one(&mut *tx)
-        .await?;
-    if pending >= MAX_PENDING_CHALLENGES {
+    sqlx::query(
+        "delete from auth.webauthn_challenges where id in (\
+           select id from auth.webauthn_challenges where expires_at <= now() limit 100\
+         )",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let public = kind == Ceremony::SignIn;
+    let (pending, public_pending, source_pending, account_pending, enrollment_pending): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "select count(*) filter (where expires_at > now()), \
+                count(*) filter (where expires_at > now() and kind = 'sign_in'), \
+                count(*) filter (where expires_at > now() and source_hash = $1 and \
+                    (($4 and kind = 'sign_in') or (not $4 and kind <> 'sign_in'))), \
+                count(*) filter (where expires_at > now() and user_id = $2), \
+                count(*) filter (where expires_at > now() and enrollment_id = $3) \
+         from auth.webauthn_challenges",
+    )
+    .bind(source.bytes())
+    .bind(user)
+    .bind(enrollment)
+    .bind(public)
+    .fetch_one(&mut *tx)
+    .await?;
+    let source_limit = if public {
+        MAX_PENDING_CHALLENGES_PER_SOURCE
+    } else {
+        MAX_RESERVED_CHALLENGES_PER_SOURCE
+    };
+    let rejected = if pending >= MAX_PENDING_CHALLENGES {
+        Some("global")
+    } else if public && public_pending >= MAX_PENDING_CHALLENGES - RESERVED_PENDING_CHALLENGES {
+        Some("public")
+    } else if source_pending >= source_limit {
+        Some("source")
+    } else if user.is_some() && account_pending >= MAX_PENDING_CHALLENGES_PER_ACCOUNT {
+        Some("account")
+    } else if enrollment.is_some() && enrollment_pending >= MAX_PENDING_CHALLENGES_PER_ENROLLMENT {
+        Some("identifier")
+    } else {
+        None
+    };
+    if let Some(limit) = rejected {
+        tracing::warn!(
+            flow = "passkey",
+            ceremony = kind.as_str(),
+            limit,
+            source = source.tag(),
+            "authentication flow admission refused"
+        );
         return Ok(None);
     }
     let id = Uuid::new_v4();
     sqlx::query(
-        "insert into auth.webauthn_challenges (id, kind, user_id, session_id, enrollment_id, rp_id, state, expires_at) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "insert into auth.webauthn_challenges (id, kind, user_id, session_id, enrollment_id, rp_id, state, expires_at, source_hash) \
+         values ($1, $2, $3, $4, $5, $6, '{}'::jsonb, $7, $8)",
     )
     .bind(id)
     .bind(kind.as_str())
@@ -107,8 +255,8 @@ async fn put(
     .bind(session)
     .bind(enrollment)
     .bind(rp_id)
-    .bind(state)
     .bind(OffsetDateTime::now_utc() + CHALLENGE_TTL)
+    .bind(source.bytes())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

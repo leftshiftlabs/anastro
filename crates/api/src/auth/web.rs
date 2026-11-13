@@ -1,6 +1,7 @@
 //! `[auth]` as `apid` runs it (§18.2, §18.9): session lifetimes, step-up,
 //! passkeys and OIDC providers, and the origins the UI is served from.
 
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +29,9 @@ pub struct AuthFile {
     /// `[auth] api_token_max_ttl`; 0: the default, 90 days.
     #[serde(default)]
     pub api_token_max_secs: u64,
+    /// Direct proxy addresses trusted to append `X-Forwarded-For`.
+    #[serde(default)]
+    pub trusted_proxies: Vec<IpAddr>,
     #[serde(default)]
     pub cloudflare_access: Option<access::AccessConfig>,
     /// `auth/recovery_public_key`: what `anastroctl cluster recover` signs with (§18.3).
@@ -48,6 +52,7 @@ impl AuthFile {
             step_up_secs: auth.step_up().as_secs(),
             ui_hostname: cfg.api.ui_hostname.clone(),
             api_token_max_secs: auth.api_token_max_ttl().as_secs(),
+            trusted_proxies: auth.trusted_proxies.clone(),
             cloudflare_access: match &auth.cloudflare_access {
                 cf if cf.enabled => Some(access::AccessConfig {
                     issuer: format!("https://{}", cf.team_domain),
@@ -96,6 +101,9 @@ pub struct WebAuth {
     pub oidc: Vec<Arc<oidc::Provider>>,
     /// The longest API token (§18.4).
     pub api_token_max: Duration,
+    /// Direct peers whose `X-Forwarded-For` chain is trusted for rate limits.
+    /// Forwarding headers from other peers never affect the source key.
+    pub trusted_proxies: Vec<IpAddr>,
     /// Cloudflare Access, when the UI is behind it (§18.2).
     pub cloudflare_access: Option<Arc<access::Access>>,
     /// The public half of `auth/recovery_key` (§18.3).
@@ -114,6 +122,7 @@ impl Default for WebAuth {
             ui_hostname: None,
             oidc: Vec::new(),
             api_token_max: API_TOKEN_MAX,
+            trusted_proxies: Vec::new(),
             cloudflare_access: None,
             recovery_key: None,
         }
@@ -140,6 +149,7 @@ impl WebAuth {
                 0 => API_TOKEN_MAX,
                 s => Duration::from_secs(s),
             },
+            trusted_proxies: file.trusted_proxies,
             cloudflare_access: file
                 .cloudflare_access
                 .map(|c| Arc::new(access::Access::new(c))),

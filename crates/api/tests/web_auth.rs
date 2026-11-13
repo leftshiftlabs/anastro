@@ -3,6 +3,7 @@
 //! (discovery, JWKS, token endpoint) on a local port.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use anastro_api::auth::access::{Access, AccessConfig};
@@ -13,6 +14,7 @@ use anastro_db::{Db, PgPool};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use data_encoding::BASE64URL_NOPAD as B64;
 use http_body_util::BodyExt;
@@ -35,6 +37,8 @@ struct Call<'a> {
     host: Option<&'a str>,
     body: Option<Value>,
     access: Option<&'a str>,
+    client: Option<SocketAddr>,
+    forwarded_for: Option<&'a str>,
 }
 
 impl Api {
@@ -69,11 +73,17 @@ impl Api {
         if let Some(assertion) = c.access {
             req = req.header("cf-access-jwt-assertion", assertion);
         }
+        if let Some(forwarded_for) = c.forwarded_for {
+            req = req.header("x-forwarded-for", forwarded_for);
+        }
         let mut req = req
             .body(c.body.map_or(Body::empty(), |b| Body::from(b.to_string())))
             .unwrap();
         if let Some(id) = c.peer {
             req.extensions_mut().insert(Peer(id));
+        }
+        if let Some(client) = c.client {
+            req.extensions_mut().insert(ConnectInfo(client));
         }
         let res = self.0.clone().oneshot(req).await.unwrap();
         let (status, headers) = (res.status(), res.headers().clone());
@@ -152,6 +162,124 @@ impl Api {
 /// `anastro_session=…` from a response's `Set-Cookie`s.
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
     cookie(headers, "anastro_session").filter(|c| !c.ends_with('='))
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn public_passkey_limits_have_one_error_and_ignore_spoofed_forwarding(pool: PgPool) {
+    let api = Api::new(pool.clone(), WebAuth::default());
+    let client: SocketAddr = "198.51.100.10:43000".parse().unwrap();
+    let mut source_problem = None;
+    for i in 0..=anastro_db::passkeys::MAX_PENDING_CHALLENGES_PER_SOURCE {
+        let (status, _, body) = api
+            .call(
+                Method::POST,
+                "/v1/auth/passkeys/sign-ins",
+                Call {
+                    client: Some(client),
+                    forwarded_for: Some(if i % 2 == 0 {
+                        "203.0.113.1"
+                    } else {
+                        "203.0.113.2"
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if i < anastro_db::passkeys::MAX_PENDING_CHALLENGES_PER_SOURCE {
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "legitimate burst request {i}: {body}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            source_problem = Some(body);
+        }
+    }
+
+    sqlx::query("delete from auth.webauthn_challenges")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let public_cap = anastro_db::passkeys::MAX_PENDING_CHALLENGES
+        - anastro_db::passkeys::RESERVED_PENDING_CHALLENGES;
+    sqlx::query(
+        "insert into auth.webauthn_challenges \
+           (id, kind, rp_id, state, expires_at, source_hash) \
+         select md5(('api-' || i)::text)::uuid, 'sign_in', 'localhost', '{}'::jsonb, \
+                now() + interval '5 minutes', \
+                decode(repeat(md5(('source-' || i)::text), 2), 'hex') \
+         from generate_series(1, $1) i",
+    )
+    .bind(public_cap)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, _, global_problem) = api
+        .call(
+            Method::POST,
+            "/v1/auth/passkeys/sign-ins",
+            Call {
+                client: Some("198.51.100.11:43001".parse().unwrap()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(source_problem.unwrap(), global_problem);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn concurrent_passkey_api_starts_stop_exactly_at_the_public_cap(pool: PgPool) {
+    let api = Api::new(pool.clone(), WebAuth::default());
+    let public_cap = anastro_db::passkeys::MAX_PENDING_CHALLENGES
+        - anastro_db::passkeys::RESERVED_PENDING_CHALLENGES;
+    sqlx::query(
+        "insert into auth.webauthn_challenges \
+           (id, kind, rp_id, state, expires_at, source_hash) \
+         select md5(('api-race-' || i)::text)::uuid, 'sign_in', 'localhost', '{}'::jsonb, \
+                now() + interval '5 minutes', \
+                decode(repeat(md5(('source-' || i)::text), 2), 'hex') \
+         from generate_series(1, $1) i",
+    )
+    .bind(public_cap - 10)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let calls = (0..32).map(|i| {
+        let client = format!("198.51.100.{}:43000", i + 20).parse().unwrap();
+        api.call(
+            Method::POST,
+            "/v1/auth/passkeys/sign-ins",
+            Call {
+                client: Some(client),
+                ..Default::default()
+            },
+        )
+    });
+    let responses = futures::future::join_all(calls).await;
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|(status, _, _)| *status == StatusCode::OK)
+            .count(),
+        10
+    );
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|(status, _, _)| *status == StatusCode::TOO_MANY_REQUESTS)
+            .count(),
+        22
+    );
+    let (stored,): (i64,) = sqlx::query_as(
+        "select count(*) from auth.webauthn_challenges where kind = 'sign_in' and expires_at > now()",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, public_cap);
 }
 
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {

@@ -181,6 +181,7 @@ pub fn dwfs_app(state: dwfs::DwfsState) -> Router {
 
 /// The full HTTP app served by `apid`: cluster API, docs, and the UI.
 pub fn app(state: AppState, opts: ServeOptions) -> Router {
+    let source_auth = state.auth.clone();
     let (router, spec) = cluster::router().split_for_parts();
     let policies = Arc::new(
         auth::Policies::from_spec_with_rules(&spec, auth::policy::CLUSTER_RULES)
@@ -214,6 +215,10 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
 
     let ui = ui::Ui::new(opts.ui_dir);
     app.fallback(move |req| ui::serve(ui.clone(), req))
+        .layer(axum::middleware::from_fn_with_state(
+            source_auth,
+            auth::admission::attach,
+        ))
         .layer(TraceLayer::new_for_http())
 }
 
