@@ -105,6 +105,10 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_RELAY_ENROLLED")]
     relay_enrolled: Option<PathBuf>,
 
+    /// Refresh removed-host relay denials here from the primary database.
+    #[arg(long, env = "ANASTRO_RELAY_DENIED")]
+    relay_denied: Option<PathBuf>,
+
     /// A file holding one endpoint ID. While the cluster has no users, that
     /// device becomes the first cluster admin (§18.3). Checked until it applies.
     #[arg(long, env = "ANASTRO_BOOTSTRAP_ADMIN_FILE")]
@@ -404,6 +408,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             db: db.clone(),
             identities_file: args.identities_file.clone(),
             relay_file: args.relay_enrolled.clone(),
+            denied_file: args.relay_denied.clone(),
+            node_config: args.node_config.clone(),
             bootstrap_admin_file: args.bootstrap_admin_file.clone(),
         });
     }

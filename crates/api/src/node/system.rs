@@ -148,6 +148,7 @@ async fn list_services(State(state): State<NodeState>) -> Result<Json<Vec<Servic
     responses(
         (status = 200, description = "Restarted", body = ServiceInfo),
         (status = 404, body = Problem),
+        (status = 409, description = "Etcd restart is locked or would lose quorum", body = Problem),
         (status = 500, description = "systemd couldn't restart it", body = Problem),
     )
 )]
@@ -156,6 +157,27 @@ async fn restart_service(
     Path(name): Path<String>,
 ) -> Result<Json<ServiceInfo>, ApiError> {
     let unit = unit(&state, &name)?;
+    let mut etcd_restart = if unit == super::services::ETCD {
+        let conflict = |e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}"));
+        let cfg = state
+            .config
+            .config()
+            .ok_or_else(|| conflict(anyhow::anyhow!("no etcd configuration")))?;
+        let lock = super::etcd::lock_restart(&super::etcd::peers(&cfg), &state.node)
+            .await
+            .map_err(conflict)?;
+        super::etcd::quorum_without(&cfg, &state.node, "restarting")
+            .await
+            .map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+        Some(lock)
+    } else {
+        None
+    };
+    if let Some(lock) = etcd_restart.as_mut() {
+        lock.pin()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    }
     tracing::info!(service = name, unit, "restarting");
     let out = tokio::time::timeout(
         RESTART_TIMEOUT,
@@ -169,6 +191,11 @@ async fn restart_service(
             StatusCode::INTERNAL_SERVER_ERROR,
             String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         ));
+    }
+    if let Some(lock) = etcd_restart {
+        lock.release()
+            .await
+            .map_err(|e| internal(format!("{e:#}")))?;
     }
     Ok(Json(show(&name, unit).await?))
 }

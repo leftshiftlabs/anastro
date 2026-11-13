@@ -2510,6 +2510,15 @@ pub async fn enrollment_revoked(db: &Db, node: &str, endpoint: &str) -> Result<b
     .await
 }
 
+/// Read revocations from the primary: a lagging replica must never refresh a
+/// relay's admission snapshot with a pre-removal view.
+pub async fn removed_host_endpoints(db: &Db) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as("select node, endpoint_id from machines.removed_hosts order by node")
+        .fetch_all(&mut *conn)
+        .await
+}
+
 /// Remove an empty, cordoned worker. Locks exclude placements, heartbeats,
 /// registrations and new/renewed leases until revocation commits. Never fence
 /// a live runner or discard the only copy of a machine's disk.

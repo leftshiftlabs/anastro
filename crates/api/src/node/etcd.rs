@@ -497,7 +497,7 @@ pub(super) async fn migrate_peer_tls(plan: &Plan, layout: &Layout) -> anyhow::Re
     {
         return Ok(());
     }
-    let restart = lock_restart(&plan.peers, &plan.node).await?;
+    let mut restart = lock_restart(&plan.peers, &plan.node).await?;
     // Retiring a listener restarts this member. Keep a healthy quorum outside it.
     let cfg_quorum = members.len() / 2 + 1;
     let mut up = 0;
@@ -523,6 +523,7 @@ pub(super) async fn migrate_peer_tls(plan: &Plan, layout: &Layout) -> anyhow::Re
     let text = std::fs::read_to_string(&file)?;
     let ip = plan.ip.context("no private address")?;
     std::fs::write(file, text.replace(&format!("http://{ip}:2380,"), ""))?;
+    restart.pin().await?;
     let status = tokio::process::Command::new("systemctl")
         .args(["restart", services::ETCD])
         .status()
@@ -535,15 +536,49 @@ pub(super) async fn migrate_peer_tls(plan: &Plan, layout: &Layout) -> anyhow::Re
     Ok(())
 }
 
-/// Cluster-wide serialization for a peer restart. The lease expires if machined
-/// dies; the lock lives on another member so restarting this one can release it.
+/// Cluster-wide serialization for a peer restart. Acquisition is leased, but
+/// immediately before starting a job we atomically detach the lease. An etcd
+/// restart can wait indefinitely, so neither lease expiry nor a network outage
+/// may admit a second job. A crash during a pinned job needs operator recovery.
 pub(super) struct RestartLock {
     http: reqwest::Client,
     url: String,
     lease: Value,
+    value: String,
+    pinned: bool,
 }
+const RESTART_KEY: &[u8] = b"/anastro/operations/etcd-restart";
+
 impl RestartLock {
-    pub(super) async fn release(mut self) -> anyhow::Result<()> {
+    /// Fence the transition into an unbounded systemd job. If acquisition has
+    /// expired, the compare fails and the caller must not start the restart.
+    pub(super) async fn pin(&mut self) -> anyhow::Result<()> {
+        let response = gateway(&self.http, &self.url, "/v3/kv/txn", &json!({
+            "compare": [{"key": data_encoding::BASE64.encode(RESTART_KEY), "target": "VALUE", "result": "EQUAL", "value": self.value}],
+            "success": [{"request_put": {"key": data_encoding::BASE64.encode(RESTART_KEY), "value": self.value, "lease": "0"}}],
+        })).await?;
+        anyhow::ensure!(
+            response["succeeded"] == true,
+            "etcd restart reservation expired; no restart started"
+        );
+        self.pinned = true;
+        Ok(())
+    }
+
+    pub(super) async fn release(self) -> anyhow::Result<()> {
+        self.release_healthy(LOCAL).await
+    }
+
+    async fn release_healthy(mut self, local: &str) -> anyhow::Result<()> {
+        if self.pinned {
+            // A successful systemctl job must also have restored this member's
+            // service before another member can take its turn.
+            anyhow::ensure!(
+                healthy(&self.http, local).await,
+                "etcd is not healthy after restart; retaining restart lock"
+            );
+            self.unpin().await?;
+        }
         gateway(
             &self.http,
             &self.url,
@@ -554,11 +589,29 @@ impl RestartLock {
         self.lease = Value::Null;
         Ok(())
     }
+
+    async fn unpin(&mut self) -> anyhow::Result<()> {
+        let response = gateway(&self.http, &self.url, "/v3/kv/txn", &json!({
+            "compare": [{"key": data_encoding::BASE64.encode(RESTART_KEY), "target": "VALUE", "result": "EQUAL", "value": self.value}],
+            "success": [{"request_delete_range": {"key": data_encoding::BASE64.encode(RESTART_KEY)}}],
+        })).await?;
+        anyhow::ensure!(
+            response["succeeded"] == true,
+            "etcd restart lock ownership changed"
+        );
+        self.pinned = false;
+        Ok(())
+    }
 }
 impl Drop for RestartLock {
     fn drop(&mut self) {
         if self.lease.is_null() {
             return;
+        }
+        if self.pinned {
+            tracing::error!(
+                "etcd restart unfinished; retaining /anastro/operations/etcd-restart until operator recovery"
+            );
         }
         let (http, url, lease) = (self.http.clone(), self.url.clone(), self.lease.clone());
         tokio::spawn(async move {
@@ -592,12 +645,25 @@ async fn acquire_restart_lock(
         .filter(|v| !v.is_null())
         .context("etcd returned no lease ID")?
         .clone();
-    let guard = RestartLock { http, url, lease };
-    let key = data_encoding::BASE64.encode(b"/anastro/operations/etcd-restart");
-    let response = gateway(&guard.http, &guard.url, "/v3/kv/txn", &json!({
-        "compare": [{"key": key, "target": "VERSION", "result": "EQUAL", "version": "0"}],
-        "success": [{"request_put": {"key": key, "value": data_encoding::BASE64.encode(node.as_bytes()), "lease": guard.lease}}],
-    })).await?;
+    let value = data_encoding::BASE64.encode(format!("{node}:{lease}").as_bytes());
+    let guard = RestartLock {
+        http,
+        url,
+        lease,
+        value,
+        pinned: false,
+    };
+    let key = data_encoding::BASE64.encode(RESTART_KEY);
+    let response = gateway(
+        &guard.http,
+        &guard.url,
+        "/v3/kv/txn",
+        &json!({
+            "compare": [{"key": key, "target": "VERSION", "result": "EQUAL", "version": "0"}],
+            "success": [{"request_put": {"key": key, "value": guard.value, "lease": guard.lease}}],
+        }),
+    )
+    .await?;
     anyhow::ensure!(
         response["succeeded"] == true,
         "another node is restarting etcd; retry when it is healthy"
@@ -624,23 +690,33 @@ async fn gateway(
 #[cfg(test)]
 mod restart_tests {
     use super::*;
-    use axum::{Router, extract::State, routing::post};
+    use axum::{
+        Router,
+        extract::State,
+        routing::{get, post},
+    };
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     };
 
+    #[derive(Clone)]
+    struct Holder {
+        lease: String,
+        value: String,
+    }
+
     #[derive(Clone, Default)]
     struct Locks {
         next: Arc<AtomicU64>,
-        holder: Arc<Mutex<Option<String>>>,
+        holder: Arc<Mutex<Option<Holder>>>,
         revoked: Arc<tokio::sync::Notify>,
     }
 
-    #[tokio::test]
-    async fn cluster_restart_lock_excludes_other_nodes_and_releases_its_lease() {
+    async fn fake_etcd() -> (Locks, String, tokio::task::JoinHandle<()>) {
         let state = Locks::default();
         let app = Router::new()
+            .route("/health", get(|| async { Json(json!({"health": "true"})) }))
             .route(
                 "/v3/lease/grant",
                 post(
@@ -656,14 +732,27 @@ mod restart_tests {
                 "/v3/kv/txn",
                 post(
                     |State(s): State<Locks>, Json(body): Json<Value>| async move {
-                        assert_eq!(body["compare"][0]["target"], "VERSION");
-                        assert_eq!(body["compare"][0]["version"], "0");
-                        let put = &body["success"][0]["request_put"];
-                        assert_eq!(body["compare"][0]["key"], put["key"]);
                         let mut holder = s.holder.lock().unwrap();
-                        let free = holder.is_none();
+                        let compare = &body["compare"][0];
+                        let free = if compare["target"] == "VERSION" {
+                            assert_eq!(compare["version"], "0");
+                            holder.is_none()
+                        } else {
+                            assert_eq!(compare["target"], "VALUE");
+                            holder.as_ref().is_some_and(|h| compare["value"] == h.value)
+                        };
+                        let op = &body["success"][0];
                         if free {
-                            *holder = Some(put["lease"].as_str().unwrap().to_owned());
+                            if let Some(put) = op.get("request_put") {
+                                assert_eq!(compare["key"], put["key"]);
+                                *holder = Some(Holder {
+                                    lease: put["lease"].as_str().unwrap().into(),
+                                    value: put["value"].as_str().unwrap().into(),
+                                });
+                            } else {
+                                assert_eq!(compare["key"], op["request_delete_range"]["key"]);
+                                *holder = None;
+                            }
                         }
                         Json(json!({"succeeded": free}))
                     },
@@ -674,7 +763,7 @@ mod restart_tests {
                 post(
                     |State(s): State<Locks>, Json(body): Json<Value>| async move {
                         let mut holder = s.holder.lock().unwrap();
-                        if holder.as_deref() == body["ID"].as_str() {
+                        if holder.as_ref().is_some_and(|h| body["ID"] == h.lease) {
                             *holder = None;
                         }
                         s.revoked.notify_one();
@@ -688,6 +777,12 @@ mod restart_tests {
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+        (state, url, task)
+    }
+
+    #[tokio::test]
+    async fn cluster_restart_lock_excludes_other_nodes_and_releases_its_lease() {
+        let (state, url, task) = fake_etcd().await;
         let first = acquire_restart_lock(http(), url.clone(), "cp1")
             .await
             .unwrap();
@@ -696,15 +791,83 @@ mod restart_tests {
                 .await
                 .is_err()
         );
-        // Releasing the unsuccessful contender's lease must leave the holder.
         state.revoked.notified().await;
         assert!(state.holder.lock().unwrap().is_some());
         drop(first);
         state.revoked.notified().await;
         assert!(state.holder.lock().unwrap().is_none());
         let second = acquire_restart_lock(http(), url, "cp2").await.unwrap();
-        drop(second);
+        second.release().await.unwrap();
+        assert!(state.holder.lock().unwrap().is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn long_or_interrupted_restarts_remain_exclusive_after_lease_expiry() {
+        let (state, url, task) = fake_etcd().await;
+        let mut first = acquire_restart_lock(http(), url.clone(), "cp1")
+            .await
+            .unwrap();
+        first.pin().await.unwrap();
+        // Model expiration of every leased key, arbitrarily far past 120s.
+        // The active restart reservation has no lease, so it survives.
+        {
+            let mut holder = state.holder.lock().unwrap();
+            if holder.as_ref().is_some_and(|h| h.lease != "0") {
+                *holder = None;
+            }
+        }
+        assert!(
+            acquire_restart_lock(http(), url.clone(), "cp2")
+                .await
+                .is_err()
+        );
         state.revoked.notified().await;
+        assert_eq!(state.holder.lock().unwrap().as_ref().unwrap().lease, "0");
+        // The normal completion path removes only its own reservation.
+        first.release_healthy(&url).await.unwrap();
+        let mut second = acquire_restart_lock(http(), url.clone(), "cp2")
+            .await
+            .unwrap();
+        second.pin().await.unwrap();
+        drop(second); // cancelled task or failed restart must not unlock it
+        state.revoked.notified().await;
+        assert!(acquire_restart_lock(http(), url, "cp3").await.is_err());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_replaced_reservation_cannot_start_a_restart_or_delete_the_new_holder() {
+        let (state, url, task) = fake_etcd().await;
+        let mut first = acquire_restart_lock(http(), url.clone(), "cp1")
+            .await
+            .unwrap();
+        *state.holder.lock().unwrap() = None; // acquisition lease expired
+        let second = acquire_restart_lock(http(), url, "cp2").await.unwrap();
+        assert!(first.pin().await.is_err());
+        assert!(first.unpin().await.is_err());
+        drop(first);
+        state.revoked.notified().await;
+        assert!(state.holder.lock().unwrap().is_some());
+        second.release().await.unwrap();
+        task.abort();
+    }
+    #[tokio::test]
+    async fn an_unhealthy_completion_keeps_the_restart_lock() {
+        let (state, url, task) = fake_etcd().await;
+        let mut first = acquire_restart_lock(http(), url.clone(), "cp1")
+            .await
+            .unwrap();
+        first.pin().await.unwrap();
+        assert!(
+            first
+                .release_healthy(&format!("{url}/unhealthy"))
+                .await
+                .is_err()
+        );
+        state.revoked.notified().await;
+        assert_eq!(state.holder.lock().unwrap().as_ref().unwrap().lease, "0");
+        assert!(acquire_restart_lock(http(), url, "cp2").await.is_err());
         task.abort();
     }
 }

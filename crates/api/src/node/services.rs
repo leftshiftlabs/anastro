@@ -1485,7 +1485,7 @@ pub(super) async fn reconcile_peer_tls(
     if plan.ha
         && !recover
         && plan.files.iter().any(|f| {
-            f.path.starts_with(layout.run_dir.join("etcd-tls"))
+            f.unit == Some(ETCD)
                 && std::fs::read_to_string(&f.path).ok().as_deref() != Some(f.content.as_str())
         })
         && Command::new("systemctl")
@@ -1495,7 +1495,7 @@ pub(super) async fn reconcile_peer_tls(
             .success()
     {
         etcd_restart = Some(super::etcd::lock_restart(&plan.peers, &plan.node).await?);
-        super::etcd::quorum_for_peers(&plan.peers, &plan.node, "rotating certificates on")
+        super::etcd::quorum_for_peers(&plan.peers, &plan.node, "restarting")
             .await
             .map_err(anyhow::Error::msg)?;
     }
@@ -1530,7 +1530,13 @@ pub(super) async fn reconcile_peer_tls(
         tracing::info!(unit, verb, "service");
         reset_start_limit(unit).await;
         if unit == ETCD && verb == "restart" && !recover {
+            if let Some(lock) = etcd_restart.as_mut() {
+                lock.pin().await?;
+            }
             run(Command::new("systemctl").args([verb, unit])).await?;
+            if let Some(lock) = etcd_restart.take() {
+                lock.release().await?;
+            }
         } else {
             run(Command::new("systemctl").args([verb, "--no-block", unit])).await?;
         }
@@ -1689,7 +1695,7 @@ pub(super) async fn failing_ha(patroni: &str, http: &reqwest::Client) -> Vec<Str
 async fn converge(cfg: &Config, plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
     if plan.ha
         && plan.files.iter().any(|f| {
-            f.path.starts_with(layout.run_dir.join("etcd-tls"))
+            f.unit == Some(ETCD)
                 && std::fs::read_to_string(&f.path).ok().as_deref() != Some(f.content.as_str())
         })
     {

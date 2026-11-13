@@ -1294,6 +1294,16 @@
               }
             }
           },
+          "409": {
+            "description": "Etcd restart is locked or would lose quorum",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "500": {
             "description": "systemd couldn't restart it",
             "content": {

@@ -56,7 +56,10 @@ async fn callers_are_identified_from_the_snapshot() {
     let app = node_app(
         NodeState {
             node: "cp1".into(),
-            services: vec![("apid".into(), "anastro-apid.service".into())],
+            services: vec![
+                ("apid".into(), "anastro-apid.service".into()),
+                ("etcd".into(), "etcd.service".into()),
+            ],
             postgres: Postgres::Single {
                 unit: "postgresql.service".into(),
             },
@@ -92,6 +95,20 @@ async fn callers_are_identified_from_the_snapshot() {
             .await
             .0,
         StatusCode::NOT_FOUND
+    );
+
+    assert_eq!(
+        call(&app, Method::POST, "/v1/services/etcd/restart", operator)
+            .await
+            .0,
+        StatusCode::CONFLICT,
+        "etcd restart without configuration is refused before systemctl"
+    );
+    assert_eq!(
+        call(&app, Method::POST, "/v1/services/etcd/restart", viewer)
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
     );
 
     for peer in [viewer, operator] {

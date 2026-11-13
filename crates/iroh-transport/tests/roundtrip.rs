@@ -291,3 +291,148 @@ fn tempdir() -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+/// Removed hosts must lose an existing relay socket and fail the next relay
+/// handshake with their old bootstrap proof, even before enrollment catches up.
+#[tokio::test]
+async fn removed_hosts_cannot_reconnect_with_old_proofs_and_admin_admission_restores_bootstrap() {
+    use anastro_iroh_transport::{Denied, render_denied, write_atomic};
+    use iroh::Watcher;
+    use std::collections::HashSet;
+
+    let path = tempdir().join("denied");
+    let empty = || render_denied(&HashSet::new(), &HashSet::new());
+    write_atomic(&path, empty().as_bytes(), 0o644).unwrap();
+    let key = SecretKey::generate();
+    let host = key.public();
+    let (enroll, rx) = tokio::sync::watch::channel(std::sync::Arc::new(HashSet::new()));
+    let relay = Relay::spawn_guarded(
+        "127.0.0.1:0".parse().unwrap(),
+        Enrolled::from_receiver(rx),
+        Some(std::sync::Arc::new(move |id, token| {
+            *id == host && token == "old-valid-proof"
+        })),
+        Some(Denied::watch_file(path.clone())),
+    )
+    .await
+    .unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap())
+        .parse()
+        .unwrap();
+    let opts = Options {
+        relays: vec![url],
+        ..local()
+    };
+    let ep = bind_vouched(key.clone(), &opts, "old-valid-proof".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), ep.online())
+        .await
+        .unwrap();
+    // Simulate a still-enrolled snapshot on a recovering node. Denial must win.
+    enroll.send_replace(std::sync::Arc::new(HashSet::from([host])));
+    write_atomic(
+        &path,
+        render_denied(&HashSet::from([host]), &HashSet::new()).as_bytes(),
+        0o644,
+    )
+    .unwrap();
+    let denied = |ep: Endpoint| async move {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if ep
+                    .home_relay_status()
+                    .get()
+                    .iter()
+                    .any(|s| s.auth_denied_reason().is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("live relay connection closed and reconnection denied");
+    };
+    denied(ep.clone()).await;
+    ep.close().await;
+    let retry = bind_vouched(key, &opts, "old-valid-proof".into())
+        .await
+        .unwrap();
+    denied(retry.clone()).await;
+    enroll.send_replace(std::sync::Arc::new(HashSet::new()));
+    // Explicit admission clears the tombstone; first registration needs proof again.
+    write_atomic(&path, empty().as_bytes(), 0o644).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), retry.online())
+        .await
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    denied(retry.clone()).await;
+    retry.close().await;
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sealed_node_recovery_survives_missing_denials_but_never_admits_host_proofs() {
+    use anastro_iroh_transport::{Denied, render_denied, write_atomic};
+    use std::collections::HashSet;
+    let path = tempdir().join("denied");
+    let key = SecretKey::generate();
+    let recovery = key.public();
+    let relay = Relay::spawn_guarded_with_recovery(
+        "127.0.0.1:0".parse().unwrap(),
+        Enrolled::fixed([]),
+        Some(std::sync::Arc::new(|_, _| true)),
+        Some(Denied::watch_file(path.clone())),
+        Enrolled::fixed([recovery]),
+    )
+    .await
+    .unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap())
+        .parse()
+        .unwrap();
+    let opts = Options {
+        relays: vec![url],
+        ..local()
+    };
+    let node = bind(key, &opts).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), node.online())
+        .await
+        .expect("signed-config recovery endpoint remains reachable before Postgres starts");
+    let host = bind_vouched(SecretKey::generate(), &opts, "valid-proof".into())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), host.online())
+            .await
+            .is_err(),
+        "a valid bootstrap proof cannot bypass missing denial state"
+    );
+    write_atomic(
+        &path,
+        render_denied(&HashSet::from([recovery]), &HashSet::new()).as_bytes(),
+        0o644,
+    )
+    .unwrap();
+    // A fresh endpoint denial takes precedence over static recovery trust.
+    use iroh::Watcher;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if node
+                .home_relay_status()
+                .get()
+                .iter()
+                .any(|s| s.auth_denied_reason().is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.close().await;
+    node.close().await;
+    relay.shutdown().await.unwrap();
+    std::fs::remove_file(path).unwrap();
+}

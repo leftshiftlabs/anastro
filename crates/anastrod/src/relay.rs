@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_api::node::ConfigStore;
-use anastro_iroh_transport::{EndpointId, Enrolled, Relay, Vouch, write_atomic};
+use anastro_iroh_transport::{Denied, EndpointId, Enrolled, Relay, Vouch, write_atomic};
 use anyhow::Context;
 
 #[derive(clap::Args)]
@@ -19,6 +19,11 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_IROH_ENROLLED")]
     enrolled: PathBuf,
 
+    /// Fresh removed-host denial snapshot written by apid. Missing or stale
+    /// state denies host-agent relay traffic until the primary can refresh it.
+    #[arg(long, env = "ANASTRO_RELAY_DENIED")]
+    denied: PathBuf,
+
     /// The config's operator keys, as machined renders them: allowed too.
     #[arg(long, env = "ANASTRO_RELAY_OPERATORS")]
     operators: Option<PathBuf>,
@@ -31,30 +36,36 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
-    let mut allowed = Enrolled::watch_file(args.enrolled);
-    if let Some(operators) = args.operators {
-        allowed = allowed.union(Enrolled::watch_file(operators));
-    }
-    let vouch = args
+    let allowed = Enrolled::watch_file(args.enrolled);
+    let operators = args
+        .operators
+        .map(Enrolled::watch_file)
+        .unwrap_or_else(|| Enrolled::fixed([]));
+    let nodes = args
         .nodes
-        .map(|path| vouched_by(Enrolled::watch_file(path)));
-    let relay = Relay::spawn_vouched(args.listen, allowed, vouch)
-        .await
-        .with_context(|| format!("starting relay on {}", args.listen))?;
+        .map(Enrolled::watch_file)
+        .unwrap_or_else(|| Enrolled::fixed([]));
+    let recovery = operators.union(nodes.clone());
+    let denied = Denied::watch_file(args.denied);
+    let vouch = Some(vouched_by(nodes, Some(denied.clone())));
+    let relay =
+        Relay::spawn_guarded_with_recovery(args.listen, allowed, vouch, Some(denied), recovery)
+            .await
+            .with_context(|| format!("starting relay on {}", args.listen))?;
     tracing::info!(addr = ?relay.http_addr(), "relay listening");
     crate::shutdown_signal().await;
     relay.shutdown().await
 }
 
 /// Lets in a host agent whose token is one of `nodes`' proofs for it.
-fn vouched_by(nodes: Enrolled) -> Vouch {
+fn vouched_by(nodes: Enrolled, denied: Option<Denied>) -> Vouch {
     Arc::new(move |host: &EndpointId, token: &str| {
         let Some((node, proof)) = anastro_agent_proto::parse_relay_token(token) else {
             return false;
         };
-        node.parse::<EndpointId>()
-            .is_ok_and(|id| nodes.contains(&id))
-            && anastro_api::agent::proof_holds(node, host, proof)
+        node.parse::<EndpointId>().is_ok_and(|id| {
+            nodes.contains(&id) && denied.as_ref().is_none_or(|d| d.allows_proof_by(&id))
+        }) && anastro_api::agent::proof_holds(node, host, proof)
     })
 }
 
@@ -99,14 +110,55 @@ mod tests {
             &node.public().to_string(),
             &data_encoding::HEXLOWER.encode(&sig.to_bytes()),
         );
-        let vouch = vouched_by(Enrolled::fixed([node.public()]));
+        let vouch = vouched_by(Enrolled::fixed([node.public()]), None);
         assert!(vouch(&host, &token));
         assert!(
             !vouch(&SecretKey::generate().public(), &token),
             "another host"
         );
         assert!(!vouch(&host, "garbage"));
-        let stranger = vouched_by(Enrolled::fixed([SecretKey::generate().public()]));
+        let stranger = vouched_by(Enrolled::fixed([SecretKey::generate().public()]), None);
         assert!(!stranger(&host, &token), "a node the config doesn't name");
+    }
+    #[tokio::test]
+    async fn removing_a_worker_revokes_its_proofs_without_revoking_the_node_identity() {
+        use anastro_iroh_transport::render_denied;
+        use std::collections::HashSet;
+        let node = SecretKey::generate();
+        let host = SecretKey::generate().public();
+        let sig = node.sign(&anastro_agent_proto::node_proof_message(&host.to_string()));
+        let token = anastro_agent_proto::relay_token(
+            &node.public().to_string(),
+            &data_encoding::HEXLOWER.encode(&sig.to_bytes()),
+        );
+        let path = std::env::temp_dir().join(format!("anastro-proof-denials-{host}"));
+        write_atomic(
+            &path,
+            render_denied(&HashSet::new(), &HashSet::from([node.public()])).as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        let denied = Denied::watch_file(path.clone());
+        let vouch = vouched_by(Enrolled::fixed([node.public()]), Some(denied.clone()));
+        assert!(
+            denied.allows(&node.public()),
+            "control-plane membership is independent of host-agent removal"
+        );
+        assert!(
+            !vouch(&host, &token),
+            "even an unlisted host endpoint cannot reuse the removed worker's proof"
+        );
+        write_atomic(
+            &path,
+            render_denied(&HashSet::new(), &HashSet::new()).as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        assert!(
+            vouch(&host, &token),
+            "explicit admission restores valid bootstrap proofs"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }

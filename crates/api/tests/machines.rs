@@ -3675,11 +3675,24 @@ async fn host_removal_requires_admin_and_drain_and_revokes_enrollment(pool: PgPo
     );
     assert_eq!(c.events("host.removed").await, 1);
     assert_eq!(
+        anastro_db::machines::removed_host_endpoints(&c.db)
+            .await
+            .unwrap(),
+        vec![("cp1".to_owned(), host.endpoint_id().to_string())],
+        "each relay receives the removed endpoint from the primary"
+    );
+    assert_eq!(
         c.post("/v1/hosts/enrollments/cp1", json!({})).await.0,
         StatusCode::NO_CONTENT
     );
     host.register().await.unwrap();
     assert_eq!(c.events("host.admitted").await, 1);
+    assert!(
+        anastro_db::machines::removed_host_endpoints(&c.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

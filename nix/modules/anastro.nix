@@ -514,6 +514,7 @@ in
         ANASTRO_IDENTITIES_FILE = identitiesFile;
         ANASTRO_BOOTSTRAP_ADMIN_FILE = cfg.bootstrapAdminFile;
         ANASTRO_RELAY_ENROLLED = cfg.enrolledFile;
+        ANASTRO_RELAY_DENIED = "${cfg.enrolledFile}.denied";
         RUST_LOG = "info";
       }
       // lib.optionalAttrs (cfg.apid.uiDir != null) { ANASTRO_UI_DIR = cfg.apid.uiDir; };
@@ -764,6 +765,7 @@ in
       wants = [ "network-online.target" ];
       environment = {
         ANASTRO_IROH_ENROLLED = cfg.enrolledFile;
+        ANASTRO_RELAY_DENIED = "${cfg.enrolledFile}.denied";
         RUST_LOG = "info";
       };
       serviceConfig = hardening // {

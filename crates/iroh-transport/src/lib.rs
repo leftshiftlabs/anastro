@@ -7,6 +7,7 @@
 //! `apid` over a Unix socket, prefixed with the peer's endpoint ID
 //! ([`Handler::Forward`]).
 
+mod denied;
 #[cfg(unix)]
 mod dial;
 mod enrolled;
@@ -32,6 +33,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tower::ServiceExt;
 
 pub use bytes::Bytes;
+pub use denied::{Denied, render_denied};
 #[cfg(unix)]
 pub use dial::{Allowed, dial, dial_addr, serve_dial};
 pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};

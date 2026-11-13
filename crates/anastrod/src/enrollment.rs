@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anastro_db::Db;
 use anastro_db::auth::Identity;
-use anastro_iroh_transport::{EndpointId, render_enrolled, write_atomic};
+use anastro_iroh_transport::{EndpointId, render_denied, render_enrolled, write_atomic};
 
 /// How quickly approvals and revocations reach every node.
 const POLL: Duration = Duration::from_secs(2);
@@ -19,6 +19,8 @@ pub struct Follow {
     pub identities_file: Option<PathBuf>,
     /// Where the local relay reads the set (`anastrod relay --enrolled`).
     pub relay_file: Option<PathBuf>,
+    pub denied_file: Option<PathBuf>,
+    pub node_config: Option<PathBuf>,
     /// An endpoint ID that becomes the first cluster admin while no user exists (§18.3).
     pub bootstrap_admin_file: Option<PathBuf>,
 }
@@ -43,9 +45,45 @@ pub fn follow(f: Follow) {
                     tracing::warn!(error = %e, "reading enrolled endpoints; keeping the previous set")
                 }
             }
+            if let Err(e) = publish_denials(&f).await {
+                tracing::warn!(error = %e, "relay denials not refreshed; relay will fail closed on expiry");
+            }
             tokio::time::sleep(POLL).await;
         }
     });
+}
+
+async fn publish_denials(f: &Follow) -> anyhow::Result<()> {
+    let Some(path) = &f.denied_file else {
+        return Ok(());
+    };
+    // The freshness deadline must include query time: a stalled query must not
+    // turn an old result into a newly valid snapshot.
+    let started = std::time::Instant::now();
+    let removed = anastro_db::machines::removed_host_endpoints(&f.db).await?;
+    let mut ids = HashSet::new();
+    let mut issuers = HashSet::new();
+    let config = match &f.node_config {
+        Some(path) => Some(serde_json::from_str::<anastro_api_types::SignedConfig>(
+            &std::fs::read_to_string(path)?,
+        )?),
+        None if removed.is_empty() => None,
+        None => anyhow::bail!("no signed config for removed-host node denials"),
+    };
+    for (node, endpoint) in removed {
+        ids.insert(endpoint.parse::<EndpointId>()?);
+        // Also revoke bootstrap proofs issued by this worker's node key,
+        // including older or freshly generated host-agent keys.
+        if let Some(endpoint) = config.as_ref().and_then(|s| s.endpoints.get(&node)) {
+            issuers.insert(endpoint.parse::<EndpointId>()?);
+        }
+    }
+    anyhow::ensure!(
+        started.elapsed() < POLL,
+        "revocation query exceeded refresh interval"
+    );
+    write_atomic(path, render_denied(&ids, &issuers).as_bytes(), 0o644)?;
+    Ok(())
 }
 
 fn publish(f: &Follow, identities: &BTreeMap<String, Identity>) {
