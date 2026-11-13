@@ -396,9 +396,13 @@ async fn register(
     }
     let id = Uuid::new_v4().to_string();
     let mut conn = crate::cluster::db(&s)?.write().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('mcp.register',0))")
+        .execute(&mut *tx)
+        .await?;
     // A public registration endpoint has a hard storage bound.
     let count: i64 = sqlx::query_scalar("select count(*) from auth.mcp_clients")
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *tx)
         .await?;
     if count >= 1000 {
         return Err(ApiError::new(
@@ -410,8 +414,9 @@ async fn register(
         .bind(&id)
         .bind(name)
         .bind(&redirects)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(
@@ -479,11 +484,15 @@ async fn authorize(
     if !valid {
         return Err(bad("unknown client or redirect URI"));
     }
+    let mut tx = conn.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('mcp.authorize',0))")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("delete from auth.mcp_authorizations where expires_at < now()")
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
     let count: i64 = sqlx::query_scalar("select count(*) from auth.mcp_authorizations")
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *tx)
         .await?;
     if count >= 1000 {
         return Err(ApiError::new(
@@ -493,7 +502,8 @@ async fn authorize(
     }
     let id = Uuid::new_v4();
     sqlx::query("insert into auth.mcp_authorizations(id,client_id,redirect_uri,state,challenge,resource,scopes,expires_at) values($1,$2,$3,$4,$5,$6,$7,now()+interval '10 minutes')")
-        .bind(id).bind(q.client_id).bind(q.redirect_uri).bind(q.state).bind(q.code_challenge).bind(q.resource).bind(scopes).execute(&mut *conn).await?;
+        .bind(id).bind(q.client_id).bind(q.redirect_uri).bind(q.state).bind(q.code_challenge).bind(q.resource).bind(scopes).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(Redirect::to(&format!("/mcp/consent?request={id}")))
 }
 #[utoipa::path(get, path="/v1/mcp/consent/{id}", tag="mcp", operation_id="get_mcp_consent", extensions(("x-roles"=json!(["authenticated"]))), params(("id"=Uuid,Path)), responses((status=200, body=McpConsent)))]
@@ -710,6 +720,23 @@ async fn no_store(mut response: Response) -> Response {
     response
 }
 
+async fn admit(
+    state: &AppState,
+    source: FlowSource,
+    flow: &str,
+    limit: i32,
+) -> Result<(), ApiError> {
+    if !anastro_db::mcp::admit_public_flow(crate::cluster::db(state)?, source.0, flow, limit)
+        .await?
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many MCP OAuth attempts from this source; try again later",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,21 +799,4 @@ mod tests {
                 .contains(&json!("project"))
         );
     }
-}
-
-async fn admit(
-    state: &AppState,
-    source: FlowSource,
-    flow: &str,
-    limit: i32,
-) -> Result<(), ApiError> {
-    if !anastro_db::mcp::admit_public_flow(crate::cluster::db(state)?, source.0, flow, limit)
-        .await?
-    {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many MCP OAuth attempts from this source; try again later",
-        ));
-    }
-    Ok(())
 }

@@ -30,6 +30,8 @@ pub type Result<T, E = OAuthError> = std::result::Result<T, E>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerMetadata {
     pub issuer: String,
+    #[serde(default)]
+    pub authorization_response_iss_parameter_supported: bool,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -640,6 +642,7 @@ mod tests {
     fn authorization_url_has_pkce_and_resource() {
         let meta = ServerMetadata {
             issuer: "https://as.example".into(),
+            authorization_response_iss_parameter_supported: false,
             authorization_endpoint: "https://as.example/authorize?x=1".into(),
             token_endpoint: "https://as.example/token".into(),
             registration_endpoint: None,

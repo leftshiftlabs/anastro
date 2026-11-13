@@ -346,13 +346,15 @@ async fn admins_add_servers_and_users_connect_with_oauth(pool: PgPool) {
             Some(json!({})),
         )
         .await;
-    assert_eq!(
-        auth["redirect_uri"],
-        format!("http://{HOST}/v1/mcp/oauth/callback")
-    );
+    assert!(auth["redirect_uri"].as_str().unwrap().starts_with(&format!(
+        "http://{HOST}/v1/mcp/oauth/callback?mcp_server={id}&mcp_issuer="
+    )));
     assert_eq!(fake.state.lock().unwrap().clients.len(), 1);
     let back = authorize(auth["authorization_url"].as_str().unwrap()).await;
-    assert!(back.starts_with("/v1/mcp/oauth/callback?code="), "{back}");
+    assert!(
+        back.starts_with("/v1/mcp/oauth/callback?mcp_server="),
+        "{back}"
+    );
     let (status, headers, _) = c.send(Method::GET, &back, Call::default()).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(location(&headers), "/settings/mcp?mcp_connected=fake");
@@ -1454,7 +1456,7 @@ async fn removing_or_replacing_a_server_revokes_grants_and_invalidates_pending_o
         assert!(fake.state.lock().unwrap().access.is_empty());
         assert!(fake.state.lock().unwrap().refresh.is_empty());
         assert!(
-            !anastro_db::mcp::save_connection(&c.db, &old, &connection)
+            !anastro_db::mcp::save_connection(&c.db, &old, &connection, 0)
                 .await
                 .unwrap(),
             "a stale callback cannot restore a grant"
@@ -1506,4 +1508,310 @@ async fn public_mcp_registration_uses_transport_source_admission(pool: PgPool) {
         .0,
         StatusCode::CREATED
     );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn disconnect_invalidates_inflight_callbacks_and_header_saves(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let fake = FakeMcp::start(Auth::OAuth).await;
+    let (_, server) = c
+        .add(json!({"name":"disconnect-race","url":fake.mcp_url()}))
+        .await;
+    let id = Uuid::parse_str(server["id"].as_str().unwrap()).unwrap();
+    let endpoint = format!("/v1/mcp-servers/{id}");
+    let start = c
+        .ok(
+            Method::POST,
+            &format!("{endpoint}/connect"),
+            c.bob.1,
+            Some(json!({})),
+        )
+        .await;
+    let back = authorize(start["authorization_url"].as_str().unwrap()).await;
+    c.send(Method::GET, &back, Call::default()).await;
+    let old = anastro_db::mcp::server(&c.db, id).await.unwrap().unwrap();
+    let grant = anastro_db::mcp::connection(&c.db, id, c.bob.0)
+        .await
+        .unwrap()
+        .unwrap();
+    let epoch = anastro_db::mcp::connection_epoch(&c.db, id, c.bob.0)
+        .await
+        .unwrap();
+    let start = c
+        .ok(
+            Method::POST,
+            &format!("{endpoint}/connect"),
+            c.bob.1,
+            Some(json!({})),
+        )
+        .await;
+    let back = authorize(start["authorization_url"].as_str().unwrap()).await;
+    c.ok(
+        Method::DELETE,
+        &format!("{endpoint}/connection"),
+        c.bob.1,
+        None,
+    )
+    .await;
+    let (_, headers, _) = c.send(Method::GET, &back, Call::default()).await;
+    assert!(location(&headers).contains("mcp_error="));
+    // The same CAS guards a callback that already took its state, or a header
+    // probe that finished after disconnect.
+    assert!(
+        !anastro_db::mcp::save_connection(&c.db, &old, &grant, epoch)
+            .await
+            .unwrap()
+    );
+    assert!(
+        anastro_db::mcp::connection(&c.db, id, c.bob.0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A new, explicitly initiated connection still works.
+    let start = c
+        .ok(
+            Method::POST,
+            &format!("{endpoint}/connect"),
+            c.bob.1,
+            Some(json!({})),
+        )
+        .await;
+    let back = authorize(start["authorization_url"].as_str().unwrap()).await;
+    let (_, headers, _) = c.send(Method::GET, &back, Call::default()).await;
+    assert!(location(&headers).contains("mcp_connected="));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn list_change_before_cache_insertion_keeps_the_list_invalid(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let fake = FakeMcp::start(Auth::None).await;
+    fake.state.lock().unwrap().notify_tools_on_list = true;
+    let (_, server) = c.add(json!({"name":"changing","url":fake.mcp_url()})).await;
+    let path = format!("/v1/mcp-servers/{}/tools", server["id"].as_str().unwrap());
+    c.ok(Method::GET, &path, c.bob.1, None).await;
+    let before = fake.state.lock().unwrap().lists;
+    c.ok(Method::GET, &path, c.bob.1, None).await;
+    assert_eq!(fake.state.lock().unwrap().lists, before + 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn disconnect_waits_for_a_rotating_refresh_and_removes_its_new_credential(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let fake = FakeMcp::start(Auth::OAuth).await;
+    let (_, server) = c.add(json!({"name":"rotating","url":fake.mcp_url()})).await;
+    let id = Uuid::parse_str(server["id"].as_str().unwrap()).unwrap();
+    let start = c
+        .ok(
+            Method::POST,
+            &format!("/v1/mcp-servers/{id}/connect"),
+            c.bob.1,
+            Some(json!({})),
+        )
+        .await;
+    let back = authorize(start["authorization_url"].as_str().unwrap()).await;
+    c.send(Method::GET, &back, Call::default()).await;
+    let mut rotating = anastro_db::mcp::connection(&c.db, id, c.bob.0)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut conn = c.db.write().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    // Hold the same locks as the network refresh while it rotates its token.
+    sqlx::query("select id from integrations.mcp_servers where id=$1 for share")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    anastro_db::mcp::lock_connection(&mut tx, id, c.bob.0)
+        .await
+        .unwrap();
+    rotating.ciphertext = vec![42];
+    anastro_db::mcp::save_tokens(&mut tx, &rotating, c.org, false)
+        .await
+        .unwrap();
+    let db = c.db.clone();
+    let (user, org) = (c.bob.0, c.org);
+    let mut removing = tokio::spawn(async move {
+        anastro_db::mcp::remove_connection(&db, id, user, org)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut removing)
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    let removed = tokio::time::timeout(std::time::Duration::from_secs(2), removing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.ciphertext, rotating.ciphertext);
+    assert!(
+        anastro_db::mcp::connection(&c.db, id, user)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn remote_oauth_binds_the_callback_to_its_server_and_issuer(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let fake = FakeMcp::start(Auth::OAuth).await;
+    let (_, server) = c
+        .add(json!({"name":"issuer-bound","url":fake.mcp_url()}))
+        .await;
+    let id = server["id"].as_str().unwrap();
+    for field in ["iss", "mcp_server", "mcp_issuer"] {
+        let start = c
+            .ok(
+                Method::POST,
+                &format!("/v1/mcp-servers/{id}/connect"),
+                c.bob.1,
+                Some(json!({})),
+            )
+            .await;
+        let back = authorize(start["authorization_url"].as_str().unwrap()).await;
+        let mut callback = url::Url::parse(&format!("http://{HOST}{back}")).unwrap();
+        let query: Vec<_> = callback
+            .query_pairs()
+            .filter(|(k, _)| k != field)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        callback.query_pairs_mut().clear().extend_pairs(query);
+        let path = format!("{}?{}", callback.path(), callback.query().unwrap());
+        let (_, headers, _) = c.send(Method::GET, &path, Call::default()).await;
+        assert!(location(&headers).contains("mcp_error="), "{field}");
+        assert!(fake.state.lock().unwrap().access.is_empty());
+    }
+    let start = c
+        .ok(
+            Method::POST,
+            &format!("/v1/mcp-servers/{id}/connect"),
+            c.bob.1,
+            Some(json!({})),
+        )
+        .await;
+    let back = authorize(start["authorization_url"].as_str().unwrap()).await;
+    let mut callback = url::Url::parse(&format!("http://{HOST}{back}")).unwrap();
+    let query: Vec<_> = callback
+        .query_pairs()
+        .filter(|(k, _)| k != "iss")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    callback
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(query)
+        .append_pair("iss", "https://other.example");
+    let path = format!("{}?{}", callback.path(), callback.query().unwrap());
+    let (_, headers, _) = c.send(Method::GET, &path, Call::default()).await;
+    assert!(location(&headers).contains("mcp_error="));
+    assert!(fake.state.lock().unwrap().access.is_empty());
+    let replacement = FakeMcp::start(Auth::OAuth).await;
+    let (_, other) = c
+        .add(json!({"name":"other-issuer","url":replacement.mcp_url()}))
+        .await;
+    let next = c
+        .ok(
+            Method::POST,
+            &format!("/v1/mcp-servers/{}/connect", other["id"].as_str().unwrap()),
+            c.bob.1,
+            Some(json!({})),
+        )
+        .await;
+    assert_ne!(start["redirect_uri"], next["redirect_uri"]);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn concurrent_public_registration_obeys_the_global_storage_bound(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    sqlx::query("insert into auth.mcp_clients(id,name,redirects) select n::text,'existing',array['https://client.example/cb'] from generate_series(1,999) n")
+        .execute(&c.pool).await.unwrap();
+    let registration = || Call {
+        body: Some(json!({"client_name":"racing","redirect_uris":["http://localhost/cb"]})),
+        ..Default::default()
+    };
+    let (a, b) = tokio::join!(
+        c.send(Method::POST, "/v1/mcp/register", registration()),
+        c.send(Method::POST, "/v1/mcp/register", registration())
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::TOO_MANY_REQUESTS]
+    );
+    let count: i64 = sqlx::query_scalar("select count(*) from auth.mcp_clients")
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1000);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn elicitation_rechecks_access_after_human_approval(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    let fake = FakeMcp::start(Auth::None).await;
+    c.add(json!({"name":"question","url":fake.mcp_url()})).await;
+    let (thread, token) = c.thread(c.project, c.bob.0).await;
+    fake.state.lock().unwrap().server_request = Some((
+        "elicitation/create".into(),
+        json!({"message":"Label","requestedSchema":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}}),
+    ));
+    let api = c.api.clone();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/v1/threads/{thread}/mcp/call"))
+        .header("host", HOST)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(
+            json!({"server":"question","tool":"echo","arguments":{"text":"done"}}).to_string(),
+        ))
+        .unwrap();
+    let calling = tokio::spawn(async move { api.oneshot(request).await.unwrap() });
+    let interaction: Uuid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let row = sqlx::query_scalar(
+                "select id from integrations.mcp_interactions where thread_id=$1",
+            )
+            .bind(thread)
+            .fetch_optional(&c.pool)
+            .await
+            .unwrap();
+            if let Some(id) = row {
+                break id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Commit an accepted response and membership removal together before the
+    // waiting request sees either. It must not disclose the approved content.
+    let mut tx = c.pool.begin().await.unwrap();
+    sqlx::query("update integrations.mcp_interactions set result=$2 where id=$1")
+        .bind(interaction)
+        .bind(json!({"action":"accept","content":{"label":"do not disclose"}}))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("delete from auth.project_members where project_id=$1 and user_id=$2")
+        .bind(c.project)
+        .bind(c.bob.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), calling)
+        .await
+        .unwrap()
+        .unwrap();
+    let replies = &fake.state.lock().unwrap().replies;
+    assert!(replies[0].get("error").is_some(), "{replies:?}");
+    assert!(!replies[0].to_string().contains("do not disclose"));
 }

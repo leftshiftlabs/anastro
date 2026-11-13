@@ -597,9 +597,20 @@ async fn streamable_get_delivers_server_requests_while_the_post_waits() {
         }
     }}).get(||async{open_sse(format!("data: {}\n\n",json!({"jsonrpc":"2.0","id":"over-get","method":"elicitation/create","params":{"message":"Choose","requestedSchema":{"type":"object","properties":{}}}})))}));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = McpClient::new(Reach::loopback_for_tests());
-    let handler: anastro_integrations::mcp::RequestHandler =
-        Arc::new(|_, _| Box::pin(async { Ok(json!({"action":"cancel"})) }));
+    let client = McpClient::with_limits(
+        Reach::loopback_for_tests(),
+        TransportLimits {
+            request_timeout: Duration::from_millis(150),
+            idle_timeout: Duration::from_millis(30),
+            ..TransportLimits::default()
+        },
+    );
+    let handler: anastro_integrations::mcp::RequestHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            Ok(json!({"action":"cancel"}))
+        })
+    });
     let mut session = client
         .connect_with_handler(&format!("http://{addr}/mcp"), None, Some(handler))
         .await
@@ -642,4 +653,24 @@ async fn a_resource_only_server_is_usable_without_tools() {
         session.request("resources/list", json!({})).await.unwrap()["resources"][0]["uri"],
         "opaque://notice"
     );
+}
+
+#[tokio::test]
+async fn refuses_missing_or_unsupported_negotiated_protocol_versions() {
+    tls();
+    for version in [json!("1900-01-01"), json!(null)] {
+        let base = serve(Router::new().route("/mcp", post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+            let version = version.clone();
+            async move { axum::Json(json!({"jsonrpc":"2.0","id":v["id"],"result":{"protocolVersion":version,"serverInfo":{"name":"unsupported"}}})) }
+        }))).await;
+        let err = McpClient::new(Reach::loopback_for_tests())
+            .connect(&format!("{base}/mcp"), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, McpError::Invalid(ref message) if message.contains("protocol version")),
+            "{err}"
+        );
+    }
 }

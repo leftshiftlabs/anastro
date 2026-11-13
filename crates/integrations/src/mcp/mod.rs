@@ -28,6 +28,7 @@ pub type RequestHandler =
     Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Result<Value>> + Send>> + Send + Sync>;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const SESSION_HEADER: &str = "mcp-session-id";
 const VERSION_HEADER: &str = "mcp-protocol-version";
 
@@ -113,6 +114,7 @@ fn empty_schema() -> Value {
 #[derive(Clone)]
 pub struct McpClient {
     pub(crate) http: reqwest::Client,
+    interactive_http: reqwest::Client,
     pub(crate) reach: Arc<Reach>,
     pub(crate) limits: TransportLimits,
 }
@@ -130,18 +132,25 @@ impl McpClient {
         assert!(limits.event_bytes > 0);
         assert!(limits.events_per_response > 0);
         let reach = Arc::new(reach);
-        Self {
-            http: reqwest::Client::builder()
+        let make_http = |timeout, idle| {
+            reqwest::Client::builder()
                 .connect_timeout(limits.connect_timeout)
-                .timeout(limits.request_timeout)
-                .read_timeout(limits.idle_timeout)
+                .timeout(timeout)
+                .read_timeout(idle)
                 .redirect(reach.redirects(limits.redirects))
                 .dns_resolver(reach.resolver())
                 // A proxy would resolve names where they aren't checked.
                 .no_proxy()
                 .user_agent(concat!("anastro/", env!("CARGO_PKG_VERSION")))
                 .build()
-                .expect("http client builds"),
+                .expect("http client builds")
+        };
+        // A separate GET stream can carry the question while a tool POST waits
+        // for human review. Its ordinary idle timeout must not cancel that POST.
+        let review_timeout = limits.request_timeout.max(Duration::from_secs(600));
+        Self {
+            http: make_http(limits.request_timeout, limits.idle_timeout),
+            interactive_http: make_http(review_timeout, review_timeout),
             reach,
             limits,
         }
@@ -174,7 +183,11 @@ impl McpClient {
             .transpose()?;
         let mut session = Session {
             limits: self.limits,
-            http: self.http.clone(),
+            http: if handler.is_some() {
+                self.interactive_http.clone()
+            } else {
+                self.http.clone()
+            },
             url: url.to_owned(),
             auth,
             id: None,
@@ -248,7 +261,8 @@ impl McpClient {
         };
         let version = init["protocolVersion"]
             .as_str()
-            .unwrap_or(PROTOCOL_VERSION)
+            .filter(|v| SUPPORTED_VERSIONS.contains(v))
+            .ok_or_else(|| McpError::Invalid("unsupported or missing protocol version".into()))?
             .to_owned();
         session.info = ServerInfo {
             name: init["serverInfo"]["name"].as_str().map(str::to_owned),
@@ -284,7 +298,7 @@ pub struct Session {
 impl Session {
     fn operation_timeout(&self) -> Duration {
         if self.handler.is_some() {
-            self.limits.request_timeout.max(Duration::from_secs(300))
+            self.limits.request_timeout.max(Duration::from_secs(600))
         } else {
             self.limits.request_timeout
         }
@@ -312,6 +326,7 @@ impl Session {
             let mut req = reader_session
                 .http
                 .get(&reader_session.url)
+                .timeout(reader_session.operation_timeout())
                 .header(ACCEPT, "text/event-stream");
             if let Some((k, v)) = &reader_session.auth {
                 req = req.header(k.clone(), v.clone());
@@ -827,52 +842,6 @@ fn auth_params(s: &str) -> Vec<(String, String)> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_www_authenticate() {
-        let p = auth_params(
-            r#"resource_metadata="https://x.example/.well-known/oauth-protected-resource", scope="read write", error=invalid_token"#,
-        );
-        assert_eq!(
-            p,
-            vec![
-                (
-                    "resource_metadata".into(),
-                    "https://x.example/.well-known/oauth-protected-resource".into()
-                ),
-                ("scope".into(), "read write".into()),
-                ("error".into(), "invalid_token".into()),
-            ]
-        );
-        let mut h = HeaderMap::new();
-        h.append(WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=x"));
-        h.append(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Bearer realm="a\"b", scope=read"#),
-        );
-        assert!(matches!(
-            unauthorized(&h),
-            McpError::Unauthorized { resource_metadata: None, scope: Some(s) } if s == "read"
-        ));
-    }
-
-    #[test]
-    fn reads_sse_events() {
-        let body =
-            "event: message\ndata: {\"a\":1}\n\n: comment\n\ndata: {\"b\":\ndata: 2}\r\n\r\n";
-        let mut parser = SseParser::new(1024);
-        let events: Vec<String> = body
-            .bytes()
-            .filter_map(|byte| parser.push(byte).unwrap())
-            .map(|event| String::from_utf8(event).unwrap())
-            .collect();
-        assert_eq!(events, vec!["{\"a\":1}", "{\"b\":\n2}"]);
-    }
-}
-
 struct SseReader {
     response: reqwest::Response,
     pending: Vec<u8>,
@@ -967,5 +936,51 @@ impl SseReader {
                 })?;
             self.pending.extend_from_slice(&chunk);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_www_authenticate() {
+        let p = auth_params(
+            r#"resource_metadata="https://x.example/.well-known/oauth-protected-resource", scope="read write", error=invalid_token"#,
+        );
+        assert_eq!(
+            p,
+            vec![
+                (
+                    "resource_metadata".into(),
+                    "https://x.example/.well-known/oauth-protected-resource".into()
+                ),
+                ("scope".into(), "read write".into()),
+                ("error".into(), "invalid_token".into()),
+            ]
+        );
+        let mut h = HeaderMap::new();
+        h.append(WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=x"));
+        h.append(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static(r#"Bearer realm="a\"b", scope=read"#),
+        );
+        assert!(matches!(
+            unauthorized(&h),
+            McpError::Unauthorized { resource_metadata: None, scope: Some(s) } if s == "read"
+        ));
+    }
+
+    #[test]
+    fn reads_sse_events() {
+        let body =
+            "event: message\ndata: {\"a\":1}\n\n: comment\n\ndata: {\"b\":\ndata: 2}\r\n\r\n";
+        let mut parser = SseParser::new(1024);
+        let events: Vec<String> = body
+            .bytes()
+            .filter_map(|byte| parser.push(byte).unwrap())
+            .map(|event| String::from_utf8(event).unwrap())
+            .collect();
+        assert_eq!(events, vec!["{\"a\":1}", "{\"b\":\n2}"]);
     }
 }

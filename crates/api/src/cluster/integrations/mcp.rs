@@ -5,6 +5,7 @@
 //! `apid`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,7 +65,7 @@ const SETTINGS: &str = "/settings/mcp";
 
 /// Tool lists by server and user (none for servers without user
 /// credentials), with when they were listed.
-type ToolCache = HashMap<(Uuid, Option<Uuid>), (Instant, Arc<Vec<Tool>>)>;
+type ToolCache = HashMap<(Uuid, Option<Uuid>), (Instant, Arc<Vec<Tool>>, Arc<AtomicBool>)>;
 
 /// `apid`'s MCP client and its tool lists.
 pub struct Mcp {
@@ -121,6 +122,12 @@ struct Grant {
 /// An authorization in progress.
 #[derive(Serialize, Deserialize)]
 struct Pending {
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    require_iss: bool,
+    #[serde(default)]
+    connection_epoch: i64,
     #[serde(default)]
     server_revision: Vec<u8>,
     verifier: String,
@@ -324,7 +331,7 @@ impl Integrations {
             }
             "user_header" => {
                 let user = user.ok_or_else(|| needs_connection(s))?;
-                let c = store::connection(db, s.id, user)
+                let c = store::connection_for_server(db, s, user)
                     .await?
                     .ok_or_else(|| needs_connection(s))?;
                 if c.status != "connected" {
@@ -339,7 +346,7 @@ impl Integrations {
             }
             "oauth" => {
                 let user = user.ok_or_else(|| needs_connection(s))?;
-                let c = store::connection(db, s.id, user)
+                let c = store::connection_for_server(db, s, user)
                     .await?
                     .ok_or_else(|| needs_connection(s))?;
                 if c.status != "connected" {
@@ -371,6 +378,15 @@ impl Integrations {
         let context = connection_context(s.id, user);
         let mut conn = db.write().await?;
         let mut tx = conn.begin().await?;
+        let current: Option<Vec<u8>> = sqlx::query_scalar(
+            "select ciphertext from integrations.mcp_servers where id=$1 for share",
+        )
+        .bind(s.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.as_deref() != Some(s.ciphertext.as_slice()) {
+            return Err(needs_reconnect(s));
+        }
         store::lock_connection(&mut tx, s.id, user).await?;
         let c = store::connection_in(&mut tx, s.id, user)
             .await?
@@ -458,7 +474,7 @@ impl Integrations {
                     .connect_with_handler(&s.url, auth, handler.clone())
                     .await?;
                 let out = match &op {
-                    Op::List => Out::Tools(session.list_tools().await?),
+                    Op::List => Out::Tools(session.list_tools().await?, Arc::default()),
                     Op::Request(method, params) => {
                         Out::Result(session.request(method, (*params).clone()).await?)
                     }
@@ -476,7 +492,9 @@ impl Integrations {
                         },
                     );
                 }
-                if matches!(&op, Op::List) {
+                if let Out::Tools(_, invalidated) = &out {
+                    invalidated.store(session.catalog_changed(), Ordering::Relaxed);
+                    let invalidated = invalidated.clone();
                     let cache = self.mcp.tools.clone();
                     let key = (
                         s.id,
@@ -485,6 +503,8 @@ impl Integrations {
                             .flatten(),
                     );
                     tokio::spawn(session.watch_tools(move || {
+                        // The notification may arrive before tools() inserts this list.
+                        invalidated.store(true, Ordering::Relaxed);
                         cache.lock().expect("tool cache").remove(&key);
                     }));
                 } else {
@@ -555,12 +575,13 @@ impl Integrations {
                 .then_some(user)
                 .flatten(),
         );
-        if let Some((at, tools)) = self.mcp.tools.lock().expect("tool cache").get(&key)
+        if let Some((at, tools, invalidated)) = self.mcp.tools.lock().expect("tool cache").get(&key)
             && at.elapsed() < TOOLS_TTL
+            && !invalidated.load(Ordering::Relaxed)
         {
             return Ok(tools.clone());
         }
-        let Out::Tools(list) = self.run(db, s, user, Op::List).await? else {
+        let Out::Tools(list, invalidated) = self.run(db, s, user, Op::List).await? else {
             unreachable!("a list lists");
         };
         let list = Arc::new(list);
@@ -568,7 +589,7 @@ impl Integrations {
             .tools
             .lock()
             .expect("tool cache")
-            .insert(key, (Instant::now(), list.clone()));
+            .insert(key, (Instant::now(), list.clone(), invalidated));
         Ok(list)
     }
 
@@ -614,7 +635,7 @@ enum Op<'a> {
 }
 
 enum Out {
-    Tools(Vec<Tool>),
+    Tools(Vec<Tool>, Arc<AtomicBool>),
     Result(Value),
 }
 
@@ -1009,10 +1030,10 @@ async fn connect_mcp_server(
     if s.auth != "oauth" {
         return Err(bad(format!("{} needs no connection", s.name)));
     }
+    let connection_epoch = store::connection_epoch(db, s.id, user).await?;
     let return_to =
         crate::cluster::oidc::return_path(Some(req.return_to.as_deref().unwrap_or(SETTINGS)))?
             .into_string();
-    let redirect_uri = redirect_uri(&state, &headers)?;
     let probed: Probed = serde_json::from_value(s.probe.clone()).unwrap_or_default();
     let d = i
         .mcp
@@ -1024,6 +1045,18 @@ async fn connect_mcp_server(
         )
         .await
         .map_err(|e| upstream(&s, e))?;
+    // Distinct redirects prevent authorization-server mix-up even for issuers
+    // that do not implement RFC 9207. Manual clients must register this exact URI.
+    let mut redirect = url::Url::parse(&redirect_uri(&state, &headers)?)
+        .map_err(|_| bad("invalid redirect URI"))?;
+    redirect
+        .query_pairs_mut()
+        .append_pair("mcp_server", &s.id.to_string())
+        .append_pair(
+            "mcp_issuer",
+            &data_encoding::HEXLOWER.encode(&state_hash(&d.server.issuer)),
+        );
+    let redirect_uri = redirect.to_string();
     let secrets = i.server_secrets(&s)?;
     let client = match secrets.client_id {
         Some(id) => Client::manual(id, secrets.client_secret),
@@ -1056,6 +1089,9 @@ async fn connect_mcp_server(
     let (state_text, hash) = new_state();
     let binding = principal.web_session().map(|_| new_state());
     let pending = Pending {
+        issuer: Some(d.server.issuer.clone()),
+        require_iss: d.server.authorization_response_iss_parameter_supported,
+        connection_epoch,
         server_revision: s.ciphertext.clone(),
         verifier: pkce.verifier,
         redirect_uri: redirect_uri.clone(),
@@ -1122,19 +1158,15 @@ async fn disconnect_mcp_server(
     let (i, db) = integrations(&state)?;
     let user = user_of(&principal)?;
     let s = server_for(db, &principal, id, "org:viewer").await?;
-    let grant = store::connection(db, s.id, user).await?.and_then(|c| {
-        i.open_row::<Grant>(
-            &connection_context(s.id, user),
-            (&c.wrapped_dek, &c.ciphertext),
-        )
-        .ok()
-    });
-    if !store::remove_connection(db, s.id, user, s.org_id).await? {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "you're not connected to it",
-        ));
-    }
+    let grant = store::remove_connection(db, s.id, user, s.org_id)
+        .await?
+        .and_then(|c| {
+            i.open_row::<Grant>(
+                &connection_context(s.id, user),
+                (&c.wrapped_dek, &c.ciphertext),
+            )
+            .ok()
+        });
     i.mcp.forget(s.id, Some(user));
     if let Some(g) = grant {
         i.revoke(&s, g).await;
@@ -1202,6 +1234,9 @@ async fn list_mcp_server_tools(
 
 #[derive(Debug, Deserialize, IntoParams)]
 struct Callback {
+    iss: Option<String>,
+    mcp_server: Option<Uuid>,
+    mcp_issuer: Option<String>,
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
@@ -1340,6 +1375,16 @@ async fn finish(
     {
         return Err(fail(&to, "the server changed; connect again"));
     }
+    if let Some(issuer) = &pending.issuer {
+        let expected = data_encoding::HEXLOWER.encode(&state_hash(issuer));
+        if q.mcp_server != Some(s.id)
+            || q.mcp_issuer.as_deref() != Some(expected.as_str())
+            || (pending.require_iss && q.iss.is_none())
+            || q.iss.as_ref().is_some_and(|actual| actual != issuer)
+        {
+            return Err(fail(&to, "authorization issuer mismatch; connect again"));
+        }
+    }
     let t = i
         .mcp
         .client
@@ -1374,7 +1419,7 @@ async fn finish(
         connected_at: now(),
         updated_at: now(),
     };
-    if !store::save_connection(db, &s, &row)
+    if !store::save_connection(db, &s, &row, pending.connection_epoch)
         .await
         .map_err(|_| fail(&to, "couldn't save the connection"))?
     {
@@ -1712,6 +1757,7 @@ async fn set_mcp_header(
     if s.auth != "user_header" {
         return Err(bad("this server does not take per-user headers"));
     }
+    let connection_epoch = store::connection_epoch(db, s.id, user).await?;
     let header = check_header(&h)?;
     match i.probe(&s.url, Some(&header)).await {
         ProbeOutcome::Ok(_) => {}
@@ -1730,7 +1776,7 @@ async fn set_mcp_header(
         connected_at: now(),
         updated_at: now(),
     };
-    if !store::save_connection(db, &s, &c).await? {
+    if !store::save_connection(db, &s, &c, connection_epoch).await? {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "server changed while checking your header; try again",

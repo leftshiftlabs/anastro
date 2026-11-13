@@ -244,6 +244,18 @@ pub async fn connection_in(
     .await
 }
 
+/// Read a grant and its server identity in one snapshot. An old request must
+/// never attach credentials saved for a replacement URL to the original URL.
+pub async fn connection_for_server(
+    db: &Db,
+    s: &Server,
+    user: Uuid,
+) -> Result<Option<Connection>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(connection!(), " where server_id=$1 and user_id=$2 and exists(select from integrations.mcp_servers where id=$1 and ciphertext=$3)"))
+        .bind(s.id).bind(user).bind(&s.ciphertext).fetch_optional(&mut *conn).await
+}
+
 /// Serialize refreshes of one connection across nodes, for the rest of the
 /// transaction: refresh tokens may rotate.
 pub async fn lock_connection(
@@ -327,32 +339,58 @@ pub async fn needs_auth(
     Ok(())
 }
 
+pub async fn connection_epoch(db: &Db, server: Uuid, user: Uuid) -> Result<i64, sqlx::Error> {
+    let mut conn = db.read().await?;
+    epoch_in(&mut conn, server, user).await
+}
+
+async fn epoch_in(conn: &mut PgConnection, server: Uuid, user: Uuid) -> Result<i64, sqlx::Error> {
+    Ok(sqlx::query_scalar(
+        "select epoch from integrations.mcp_connection_epochs where server_id=$1 and user_id=$2",
+    )
+    .bind(server)
+    .bind(user)
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or(0))
+}
+
+/// Return the grant actually removed, after any rotating refresh has finished.
 pub async fn remove_connection(
     db: &Db,
     server: Uuid,
     user: Uuid,
     org: Uuid,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<Connection>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let removed = sqlx::query(
-        "delete from integrations.mcp_connections where server_id = $1 and user_id = $2",
-    )
-    .bind(server)
-    .bind(user)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
-    if removed {
-        emit_event(
-            &mut *tx,
-            "mcp.disconnected",
-            &format!("user:{user}"),
-            json!({ "org": org, "server": server, "user": user }),
-        )
+    // Server locks precede connection locks in every writer.
+    sqlx::query("select id from integrations.mcp_servers where id=$1 for share")
+        .bind(server)
+        .execute(&mut *tx)
         .await?;
-    }
+    lock_connection(&mut tx, server, user).await?;
+    sqlx::query("insert into integrations.mcp_connection_epochs(server_id,user_id,epoch) values($1,$2,1) on conflict(server_id,user_id) do update set epoch=integrations.mcp_connection_epochs.epoch+1")
+        .bind(server).bind(user).execute(&mut *tx).await?;
+    sqlx::query("delete from integrations.mcp_oauth_states where server_id=$1 and user_id=$2")
+        .bind(server)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from integrations.mcp_interactions where server_id=$1 and user_id=$2")
+        .bind(server)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+    let removed = sqlx::query_as("delete from integrations.mcp_connections where server_id=$1 and user_id=$2 returning server_id,user_id,status,status_detail,wrapped_dek,ciphertext,expires_at,scope,connected_at,updated_at")
+        .bind(server).bind(user).fetch_optional(&mut *tx).await?;
+    emit_event(
+        &mut *tx,
+        "mcp.disconnected",
+        &format!("user:{user}"),
+        json!({ "org": org, "server": server, "user": user }),
+    )
+    .await?;
     tx.commit().await?;
     Ok(removed)
 }
@@ -488,7 +526,12 @@ pub async fn update_server(
 
 /// Prevent an authorization or header probe in flight from restoring a grant
 /// after an administrator changes or removes the server.
-pub async fn save_connection(db: &Db, s: &Server, c: &Connection) -> Result<bool, sqlx::Error> {
+pub async fn save_connection(
+    db: &Db,
+    s: &Server,
+    c: &Connection,
+    epoch: i64,
+) -> Result<bool, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let current: Option<Vec<u8>> =
@@ -497,6 +540,10 @@ pub async fn save_connection(db: &Db, s: &Server, c: &Connection) -> Result<bool
             .fetch_optional(&mut *tx)
             .await?;
     if current.as_deref() != Some(s.ciphertext.as_slice()) {
+        return Ok(false);
+    }
+    lock_connection(&mut tx, s.id, c.user_id).await?;
+    if epoch_in(&mut tx, s.id, c.user_id).await? != epoch {
         return Ok(false);
     }
     save_tokens(&mut tx, c, s.org_id, true).await?;

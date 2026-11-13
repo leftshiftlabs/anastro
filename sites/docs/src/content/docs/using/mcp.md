@@ -31,7 +31,9 @@ it checks first that it answers, and whether it describes OAuth.
 | OAuth | Each person connects their own account, and threads act as that person |
 
 For an OAuth server whose authorization server doesn't register clients itself, pass a client you
-registered by hand with `--client-id` and `--client-secret-file`. `--project` limits a server to
+registered by hand with `--client-id` and `--client-secret-file`. Register the exact redirect URI
+returned by Connect, including its server and issuer query parameters. Older manual registrations
+need this URI added before reconnecting. `--project` limits a server to
 some projects; by default every project in the org can use it.
 
 ```sh
@@ -89,6 +91,10 @@ the thread's composer with the server's name. Only the person the thread acts as
 Never provide passwords or API tokens through these forms. Sampling asks you to review the prompt
 before generation and the response before sharing it, even in full-access threads. It uses your
 org's default model and shares no conversation context automatically.
+
+Elicitation supports flat forms with string, number, integer and boolean fields, string choices,
+length limits and numeric bounds. Schemas with other constraints are rejected. URL-mode elicitation
+and image or audio sampling are not supported. Each review expires after four minutes.
 
 ## Use Anastro from an MCP client
 

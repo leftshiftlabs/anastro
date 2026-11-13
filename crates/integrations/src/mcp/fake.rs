@@ -49,6 +49,7 @@ pub struct McpState {
     pub calls: Vec<(String, Value, Option<String>)>,
     pub lists: u32,
     pub server_request: Option<(String, Value)>,
+    pub notify_tools_on_list: bool,
     pub replies: Vec<Value>,
     pub notify_tools: bool,
     pub resources: Vec<String>,
@@ -83,6 +84,7 @@ impl FakeMcp {
             calls: Vec::new(),
             lists: 0,
             server_request: None,
+            notify_tools_on_list: false,
             replies: Vec::new(),
             notify_tools: false,
             resources: Vec::new(),
@@ -198,7 +200,7 @@ async fn mcp(State(s): State<Shared>, headers: HeaderMap, Json(body): Json<Value
         }
         "tools/list" => {
             st.lists += 1;
-            json!({ "tools": [
+            let tools = json!({ "tools": [
                 {
                     "name": "echo",
                     "description": "Says the text back.",
@@ -210,7 +212,19 @@ async fn mcp(State(s): State<Shared>, headers: HeaderMap, Json(body): Json<Value
                     "inputSchema": { "type": "object" },
                     "annotations": { "readOnlyHint": true },
                 },
-            ]})
+            ]});
+            if st.notify_tools_on_list {
+                return (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+                        json!({"jsonrpc":"2.0","id":id,"result":tools})
+                    ),
+                )
+                    .into_response();
+            }
+            tools
         }
         "tools/call" => {
             let name = body["params"]["name"]
@@ -285,6 +299,7 @@ async fn server_metadata(State(s): State<Shared>) -> Json<Value> {
     let url = s.lock().unwrap().url.clone();
     Json(json!({
         "issuer": format!("{url}/as"),
+        "authorization_response_iss_parameter_supported": true,
         "authorization_endpoint": format!("{url}/as/authorize"),
         "token_endpoint": format!("{url}/as/token"),
         "registration_endpoint": format!("{url}/as/register"),
@@ -348,12 +363,13 @@ async fn authorize(State(s): State<Shared>, Query(q): Query<BTreeMap<String, Str
             subject,
         ),
     );
-    let sep = if redirect.contains('?') { '&' } else { '?' };
-    Redirect::to(&format!(
-        "{redirect}{sep}code={code}&state={}",
-        get("state")
-    ))
-    .into_response()
+    let mut callback = reqwest::Url::parse(&redirect).unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", &get("state"))
+        .append_pair("iss", &format!("{}/as", st.url));
+    Redirect::to(callback.as_str()).into_response()
 }
 
 fn issue(st: &mut McpState, subject: String) -> Json<Value> {

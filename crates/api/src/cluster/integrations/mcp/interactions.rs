@@ -20,12 +20,25 @@ pub(super) fn handler(state: AppState, server: Server, thread: Uuid, user: Uuid)
     Arc::new(move |method, params| {
         let (state, server) = (state.clone(), server.clone());
         Box::pin(async move {
+            let db = crate::cluster::db(&state).map_err(|e| protocol_error(e.to_string()))?;
+            let epoch = store::connection_epoch(db, server.id, user)
+                .await
+                .map_err(|e| protocol_error(e.to_string()))?;
             if method == "elicitation/create" {
                 validate_schema(&params["requestedSchema"]).map_err(protocol_error)?;
                 if params.get("url").is_some() || params.get("mode").is_some_and(|v| v != "form") {
                     return Err(protocol_error("only form elicitation is supported"));
                 }
-                let reply = ask(&state, &server, thread, user, &method, params.clone()).await?;
+                let reply = ask(
+                    &state,
+                    &server,
+                    thread,
+                    user,
+                    epoch,
+                    &method,
+                    params.clone(),
+                )
+                .await?;
                 if reply["action"] == "accept" {
                     validate_content(&params["requestedSchema"], &reply["content"])
                         .map_err(protocol_error)?;
@@ -39,7 +52,16 @@ pub(super) fn handler(state: AppState, server: Server, thread: Uuid, user: Uuid)
                     ));
                 }
                 sampling_prompt(&params).map_err(protocol_error)?;
-                let approved = ask(&state, &server, thread, user, &method, params.clone()).await?;
+                let approved = ask(
+                    &state,
+                    &server,
+                    thread,
+                    user,
+                    epoch,
+                    &method,
+                    params.clone(),
+                )
+                .await?;
                 if approved["action"] != "accept" {
                     return Err(protocol_error("the person declined sampling"));
                 }
@@ -108,6 +130,7 @@ pub(super) fn handler(state: AppState, server: Server, thread: Uuid, user: Uuid)
                     &server,
                     thread,
                     user,
+                    epoch,
                     "sampling/review",
                     result.clone(),
                 )
@@ -184,10 +207,12 @@ async fn ask(
     server: &Server,
     thread: Uuid,
     user: Uuid,
+    epoch: i64,
     method: &str,
     params: Value,
 ) -> Result<Value, McpError> {
     let db = crate::cluster::db(state).map_err(|e| protocol_error(e.to_string()))?;
+    validate_interaction(db, server, thread, user, epoch).await?;
     let id = Uuid::new_v4();
     let _cleanup = InteractionCleanup { db: db.clone(), id };
     let mut conn = db
@@ -232,7 +257,50 @@ async fn ask(
             .execute(&mut *conn)
             .await;
     }
+    validate_interaction(db, server, thread, user, epoch).await?;
     answer
+}
+
+// Recheck after every human wait. Approval cannot preserve a removed server,
+// project grant, acting-as identity or connection.
+async fn validate_interaction(
+    db: &Db,
+    server: &Server,
+    thread: Uuid,
+    user: Uuid,
+    epoch: i64,
+) -> Result<(), McpError> {
+    let current = store::server(db, server.id)
+        .await
+        .map_err(|e| protocol_error(e.to_string()))?
+        .ok_or_else(|| protocol_error("server removed"))?;
+    let t = anastro_db::threads::get(db, thread)
+        .await
+        .map_err(|e| protocol_error(e.to_string()))?
+        .ok_or_else(|| protocol_error("thread removed"))?;
+    if current.ciphertext != server.ciphertext
+        || t.acting_as != user
+        || (!current.projects.is_empty() && !current.projects.contains(&t.project_id))
+        || store::connection_epoch(db, server.id, user)
+            .await
+            .map_err(|e| protocol_error(e.to_string()))?
+            != epoch
+    {
+        return Err(protocol_error("server access changed during interaction"));
+    }
+    let p = person(db, user)
+        .await
+        .map_err(|e| protocol_error(e.to_string()))?;
+    require(
+        db,
+        &p,
+        Kind::Project,
+        &t.project_id.to_string(),
+        "project:editor",
+    )
+    .await
+    .map_err(|e| protocol_error(e.to_string()))?;
+    Ok(())
 }
 
 // MCP form elicitation is a flat object of primitive values. Reject anything
@@ -241,13 +309,84 @@ fn validate_schema(schema: &Value) -> Result<(), String> {
     if schema["type"] != "object" {
         return Err("elicitation schema must be an object".into());
     }
+    if schema.as_object().is_none_or(|o| {
+        o.keys().any(|k| {
+            ![
+                "type",
+                "properties",
+                "required",
+                "title",
+                "description",
+                "$schema",
+                "additionalProperties",
+            ]
+            .contains(&k.as_str())
+        })
+    }) || schema
+        .get("additionalProperties")
+        .is_some_and(|v| v != false)
+    {
+        return Err("unsupported elicitation object constraint".into());
+    }
     let props = schema["properties"]
         .as_object()
         .ok_or("elicitation requires properties")?;
     if props.len() > 30 {
         return Err("too many elicitation fields".into());
     }
+    if let Some(required) = schema.get("required") {
+        let fields = required.as_array().ok_or("required must be an array")?;
+        if fields
+            .iter()
+            .any(|v| v.as_str().is_none_or(|k| !props.contains_key(k)))
+        {
+            return Err("required must name declared fields".into());
+        }
+    }
     for (name, p) in props {
+        if p.as_object().is_none_or(|o| {
+            o.keys().any(|k| {
+                ![
+                    "type",
+                    "title",
+                    "description",
+                    "default",
+                    "enum",
+                    "enumNames",
+                    "minLength",
+                    "maxLength",
+                    "minimum",
+                    "maximum",
+                ]
+                .contains(&k.as_str())
+            })
+        }) {
+            return Err("unsupported elicitation field constraint".into());
+        }
+        if let Some(choices) = p.get("enum") {
+            // The UI sends string selections. Never coerce numeric or boolean enums.
+            if p["type"] != "string"
+                || choices
+                    .as_array()
+                    .is_none_or(|a| a.is_empty() || a.iter().any(|v| !v.is_string()))
+            {
+                return Err("elicitation choices must be strings".into());
+            }
+        }
+        for key in ["minLength", "maxLength"] {
+            if p.get(key)
+                .is_some_and(|v| p["type"] != "string" || v.as_u64().is_none())
+            {
+                return Err("invalid string length constraint".into());
+            }
+        }
+        for key in ["minimum", "maximum"] {
+            if p.get(key).is_some_and(|v| {
+                !matches!(p["type"].as_str(), Some("integer" | "number")) || !v.is_number()
+            }) {
+                return Err("invalid numeric constraint".into());
+            }
+        }
         if name.len() > 100
             || !matches!(
                 p["type"].as_str(),
@@ -499,6 +638,24 @@ async fn status(
     }
     Ok(Json(out))
 }
+struct InteractionCleanup {
+    db: Db,
+    id: Uuid,
+}
+impl Drop for InteractionCleanup {
+    fn drop(&mut self) {
+        let (db, id) = (self.db.clone(), self.id);
+        tokio::spawn(async move {
+            if let Ok(mut conn) = db.write().await {
+                let _ = sqlx::query("delete from integrations.mcp_interactions where id=$1")
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await;
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +678,32 @@ mod tests {
         );
     }
     #[test]
+    fn refuses_elicitation_constraints_the_ui_cannot_enforce() {
+        for extra in [
+            json!({"format":"email"}),
+            json!({"oneOf":[{"const":"a"}]}),
+            json!({"allOf":[]}),
+            json!({"exclusiveMinimum":0}),
+            json!({"enum":[1,2]}),
+            json!({"minLength":-1}),
+        ] {
+            let mut property = json!({"type":"string"});
+            property
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(
+                validate_schema(&json!({"type":"object","properties":{"answer":property}}))
+                    .is_err(),
+                "{extra}"
+            );
+        }
+        for required in [json!("answer"), json!(["missing"]), json!([true])] {
+            assert!(validate_schema(&json!({"type":"object","properties":{"answer":{"type":"string"}},"required":required})).is_err());
+        }
+        assert!(validate_schema(&json!({"type":"object","properties":{},"oneOf":[]})).is_err());
+    }
+    #[test]
     fn sampling_uses_only_supplied_text() {
         assert_eq!(
             sampling_prompt(
@@ -535,23 +718,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-}
-
-struct InteractionCleanup {
-    db: Db,
-    id: Uuid,
-}
-impl Drop for InteractionCleanup {
-    fn drop(&mut self) {
-        let (db, id) = (self.db.clone(), self.id);
-        tokio::spawn(async move {
-            if let Ok(mut conn) = db.write().await {
-                let _ = sqlx::query("delete from integrations.mcp_interactions where id=$1")
-                    .bind(id)
-                    .execute(&mut *conn)
-                    .await;
-            }
-        });
     }
 }
