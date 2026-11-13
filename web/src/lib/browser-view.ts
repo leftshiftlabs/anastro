@@ -32,11 +32,23 @@ export function browserUrl(machine: string, loc: Location = window.location): st
 export function addressUrl(input: string): string | undefined {
   const s = input.trim();
   if (!s) return undefined;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^(about|data|view-source):/i.test(s)) return s;
-  if (/^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(:\d+)?(\/.*)?$/i.test(s)) return `http://${s}`;
-  if (/^:\d+/.test(s)) return `http://localhost${s}`;
-  if (!/\s/.test(s) && /^[^/]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(s)) return `https://${s}`;
-  return `https://duckduckgo.com/?q=${encodeURIComponent(s)}`;
+  if (/[\u0000-\u001f\u007f]/.test(s)) return undefined;
+  if (/^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(:\d+)?(\/.*)?$/i.test(s)) return safeNavigationUrl(`http://${s}`);
+  if (/^:\d+/.test(s)) return safeNavigationUrl(`http://localhost${s}`);
+  if (!/\s/.test(s) && /^[^/:]+\.[a-z]{2,}:\d+(?:\/.*)?$/i.test(s)) return safeNavigationUrl(`https://${s}`);
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return safeNavigationUrl(s);
+  if (!/\s/.test(s) && /^[^/]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(s)) return safeNavigationUrl(`https://${s}`);
+  return safeNavigationUrl(`https://duckduckgo.com/?q=${encodeURIComponent(s)}`);
+}
+
+function safeNavigationUrl(value: string): string | undefined {
+  if (/[\u0000-\u001f\u007f]/.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** CDP's modifier bits from an event's. */
@@ -210,17 +222,23 @@ export class BrowserView {
   }
 
   async navigate(url: string) {
-    const r = await this.send("Page.navigate", { url });
-    if (r.errorText) this.set({ error: `Couldn't load ${url}: ${String(r.errorText)}` });
+    const safe = safeNavigationUrl(url);
+    if (!safe) {
+      this.set({ error: "Only http:// and https:// destinations are allowed" });
+      return;
+    }
+    const r = await this.send("Page.navigate", { url: safe });
+    if (r.errorText) this.set({ error: `Couldn't load ${safe}: ${String(r.errorText)}` });
   }
 
   async go(step: -1 | 1) {
-    const h = (await this.send("Page.getNavigationHistory")) as { currentIndex: number; entries: { id: number }[] };
+    const h = (await this.send("Page.getNavigationHistory")) as { currentIndex: number; entries: { id: number; url: string }[] };
     const entry = h.entries[h.currentIndex + step];
-    if (entry) await this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
+    if (entry && safeNavigationUrl(entry.url)) await this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
   }
 
   reload(ignoreCache = false) {
+    if (!safeNavigationUrl(this.state.url)) return Promise.resolve({});
     return this.send("Page.reload", { ignoreCache });
   }
 

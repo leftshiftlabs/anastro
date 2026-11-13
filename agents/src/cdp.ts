@@ -3,6 +3,8 @@
 // the page as an accessibility tree with refs, and click, type and scroll as a
 // person would (real input events, at the element's center).
 
+import { isNavigationUrl, navigationUrl } from "./browser-url";
+
 /** The part of a WebSocket the client uses: a fake in tests. */
 export type Socket = {
   send(data: string): void;
@@ -116,6 +118,9 @@ export class Page {
   /** A dialog the page waits on (alert, confirm, prompt, beforeunload). */
   dialog?: { type: string; message: string };
   private gone = false;
+  /** Page targets whose top-level and child-frame navigations this connection guards. */
+  private readonly guarded = new Map<string, string>();
+  private readonly blockedWaiters = new Map<string, Set<() => void>>();
 
   private constructor(
     readonly cdp: Cdp,
@@ -123,6 +128,21 @@ export class Page {
     readonly targetId: string,
   ) {
     cdp.on((e) => {
+      if (e.method === "Target.attachedToTarget") void this.guardAttachedTarget(e.params).catch(() => undefined);
+      if (e.sessionId && e.method === "Fetch.requestPaused") void this.guardRequest(e.sessionId, e.params).catch(() => undefined);
+      if (e.sessionId && e.method === "Page.frameRequestedNavigation") this.guardRequestedNavigation(e.sessionId, e.params);
+      if (e.method === "Target.detachedFromTarget") {
+        this.guarded.delete(String(e.params.sessionId));
+        this.blockedWaiters.delete(String(e.params.sessionId));
+      }
+      if (e.method === "Target.targetDestroyed") {
+        for (const [guardedSession, guardedTarget] of this.guarded) {
+          if (guardedTarget === e.params.targetId) {
+            this.guarded.delete(guardedSession);
+            this.blockedWaiters.delete(guardedSession);
+          }
+        }
+      }
       if (e.method === "anastro.closed") this.gone = true;
       if (e.method === "Target.detachedFromTarget" && e.params.sessionId === sessionId) this.gone = true;
       if (e.method === "Target.targetDestroyed" && e.params.targetId === targetId) this.gone = true;
@@ -153,16 +173,28 @@ export class Page {
   static async attach(cdp: Cdp): Promise<Page> {
     await cdp.send("Target.setDiscoverTargets", { discover: true });
     const { targetInfos } = await cdp.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>("Target.getTargets");
-    let targetId = targetInfos.find((t) => t.type === "page" && !t.url.startsWith("devtools://"))?.targetId;
+    const pages = targetInfos.filter((t) => t.type === "page" && !t.url.startsWith("devtools://"));
+    for (const target of pages) {
+      if (!isNavigationUrl(target.url, true)) await cdp.send("Target.closeTarget", { targetId: target.targetId });
+    }
+    let targetId = pages.find((t) => isNavigationUrl(t.url, true))?.targetId;
     targetId ??= (await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" })).targetId;
     const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
     const page = new Page(cdp, sessionId, targetId);
+    page.guarded.set(sessionId, targetId);
     await Promise.all([
       page.send("Page.enable"),
       page.send("Runtime.enable"),
       page.send("Network.enable", { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }),
       page.send("Page.setLifecycleEventsEnabled", { enabled: true }),
+      page.enableNavigationGuard(sessionId),
     ]);
+    await cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+      filter: [{ type: "page", exclude: false }],
+    });
     return page;
   }
 
@@ -189,32 +221,138 @@ export class Page {
 
   /** Navigate and wait for the page to load (up to `timeoutMs`); the network error if it couldn't. */
   async navigate(url: string, timeoutMs = 15_000): Promise<{ error?: string; loading?: boolean }> {
-    const loaded = this.loaded(timeoutMs);
+    url = navigationUrl(url);
+    const finished = this.navigationFinished(timeoutMs);
     const r = await this.send<{ errorText?: string; loaderId?: string }>("Page.navigate", { url });
-    if (r.errorText) return { error: r.errorText };
+    if (r.errorText) {
+      finished.cancel();
+      return { error: r.errorText === "net::ERR_BLOCKED_BY_CLIENT" ? "blocked an unsafe server redirect" : r.errorText };
+    }
     // A navigation within the document (a fragment) loads nothing.
-    if (!r.loaderId) return {};
-    return (await loaded) ? {} : { loading: true };
+    if (!r.loaderId) {
+      finished.cancel();
+      return {};
+    }
+    const done = await finished.wait;
+    return done === "loaded" ? {} : done === "blocked" ? { error: "blocked an unsafe server redirect" } : { loading: true };
   }
 
-  async history(step: -1 | 1, timeoutMs = 15_000): Promise<{ moved: boolean; loading?: boolean }> {
-    const h = await this.send<{ currentIndex: number; entries: { id: number }[] }>("Page.getNavigationHistory");
+  async history(step: -1 | 1, timeoutMs = 15_000): Promise<{ moved: boolean; error?: string; loading?: boolean }> {
+    const h = await this.send<{ currentIndex: number; entries: { id: number; url: string }[] }>("Page.getNavigationHistory");
     const entry = h.entries[h.currentIndex + step];
     if (!entry) return { moved: false };
-    const loaded = this.loaded(timeoutMs);
+    navigationUrl(entry.url);
+    const finished = this.navigationFinished(timeoutMs);
     await this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
-    return { moved: true, ...((await loaded) ? {} : { loading: true }) };
+    const done = await finished.wait;
+    return { moved: true, ...(done === "loaded" ? {} : done === "blocked" ? { error: "blocked an unsafe server redirect" } : { loading: true }) };
   }
 
-  async reload(timeoutMs = 15_000): Promise<{ loading?: boolean }> {
-    const loaded = this.loaded(timeoutMs);
+  async reload(timeoutMs = 15_000): Promise<{ error?: string; loading?: boolean }> {
+    navigationUrl((await this.status()).url);
+    const finished = this.navigationFinished(timeoutMs);
     await this.send("Page.reload");
-    return (await loaded) ? {} : { loading: true };
+    const done = await finished.wait;
+    return done === "loaded" ? {} : done === "blocked" ? { error: "blocked an unsafe server redirect" } : { loading: true };
   }
 
-  private async loaded(timeoutMs: number): Promise<boolean> {
-    const e = await this.cdp.wait((e) => e.sessionId === this.sessionId && e.method === "Page.loadEventFired", timeoutMs);
-    return e !== undefined;
+  private navigationFinished(timeoutMs: number): { wait: Promise<"loaded" | "blocked" | "timeout">; cancel(): void } {
+    let cancel: () => void = () => undefined;
+    const wait = new Promise<"loaded" | "blocked" | "timeout">((resolve) => {
+      let done = false;
+      const finish = (result: "loaded" | "blocked" | "timeout") => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        off();
+        blocked.delete(block);
+        if (!blocked.size) this.blockedWaiters.delete(this.sessionId);
+        resolve(result);
+      };
+      const off = this.cdp.on((event) => {
+        if (event.sessionId === this.sessionId && event.method === "Page.loadEventFired") finish("loaded");
+      });
+      const blocked = this.blockedWaiters.get(this.sessionId) ?? new Set<() => void>();
+      this.blockedWaiters.set(this.sessionId, blocked);
+      const block = () => finish("blocked");
+      blocked.add(block);
+      const timer = setTimeout(() => finish("timeout"), timeoutMs);
+      cancel = () => finish("timeout");
+    });
+    return { wait, cancel: () => cancel() };
+  }
+
+  private async enableNavigationGuard(sessionId: string): Promise<void> {
+    await Promise.all([
+      this.cdp.send(
+        "Fetch.enable",
+        {
+          patterns: [
+            { urlPattern: "*", resourceType: "Document", requestStage: "Request" },
+            { urlPattern: "*", resourceType: "Document", requestStage: "Response" },
+          ],
+        },
+        sessionId,
+      ),
+      this.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: SAFE_WINDOW_OPEN }, sessionId),
+    ]);
+    await this.cdp.send("Runtime.evaluate", { expression: SAFE_WINDOW_OPEN }, sessionId);
+  }
+
+  /** Guard a popup before Chromium lets its renderer run. */
+  private async guardAttachedTarget(params: Record<string, unknown>): Promise<void> {
+    const sessionId = String(params.sessionId);
+    const info = params.targetInfo as { targetId: string; type: string; url: string };
+    if (info.type !== "page" || this.guarded.has(sessionId)) return;
+    if (info.url && !isNavigationUrl(info.url, true)) {
+      await this.cdp.send("Target.closeTarget", { targetId: info.targetId });
+      return;
+    }
+    this.guarded.set(sessionId, info.targetId);
+    try {
+      await Promise.all([this.cdp.send("Page.enable", {}, sessionId), this.enableNavigationGuard(sessionId)]);
+      await this.cdp.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
+    } catch (error) {
+      this.guarded.delete(sessionId);
+      await this.cdp.send("Target.closeTarget", { targetId: info.targetId }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Fail direct document loads and the target of each redirect before Chromium follows it. */
+  private async guardRequest(sessionId: string, params: Record<string, unknown>): Promise<void> {
+    if (!this.guarded.has(sessionId)) return;
+    const requestId = String(params.requestId);
+    const request = params.request as { url: string };
+    let url = request.url;
+    const status = Number(params.responseStatusCode ?? 0);
+    if (status >= 300 && status < 400) {
+      const headers = (params.responseHeaders ?? []) as { name: string; value: string }[];
+      const location = headers.find((h) => h.name.toLowerCase() === "location")?.value;
+      if (location !== undefined) {
+        try {
+          url = new URL(location, request.url).href;
+        } catch {
+          this.navigationBlocked(sessionId);
+          await this.cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, sessionId).catch(() => undefined);
+          return;
+        }
+      }
+    }
+    const method = isNavigationUrl(url) ? "Fetch.continueRequest" : "Fetch.failRequest";
+    const args = method === "Fetch.continueRequest" ? { requestId } : { requestId, errorReason: "BlockedByClient" };
+    if (method === "Fetch.failRequest") this.navigationBlocked(sessionId);
+    await this.cdp.send(method, args, sessionId).catch(() => undefined);
+  }
+
+  private navigationBlocked(sessionId: string) {
+    for (const notify of [...(this.blockedWaiters.get(sessionId) ?? [])]) notify();
+  }
+
+  /** Stop non-network navigations such as javascript:, data: and blob:. */
+  private guardRequestedNavigation(sessionId: string, params: Record<string, unknown>) {
+    if (!this.guarded.has(sessionId) || isNavigationUrl(String(params.url))) return;
+    void this.cdp.send("Page.stopLoading", {}, sessionId).catch(() => undefined);
   }
 
   /** Evaluate in the page: its value, or the exception's text. */
@@ -273,6 +411,14 @@ export class Page {
   }
 
   async click(x: number, y: number, opts: { button?: "left" | "right" | "middle"; count?: number; modifiers?: number } = {}) {
+    await this.checkNavigation(
+      `(() => {
+        const e = document.elementFromPoint(${JSON.stringify(x)}, ${JSON.stringify(y)})?.closest("a[href],area[href],form[action],button[formaction],input[formaction]");
+        if (e instanceof HTMLAnchorElement || e instanceof HTMLAreaElement) return e.href;
+        if (e instanceof HTMLFormElement) return e.action;
+        if (e instanceof HTMLButtonElement || e instanceof HTMLInputElement) return e.formAction;
+      })()`,
+    );
     const button = opts.button ?? "left";
     const modifiers = opts.modifiers ?? 0;
     await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers });
@@ -323,6 +469,14 @@ export class Page {
   async press(chord: string) {
     const parts = chord.split("+");
     const name = parts.pop() || "+";
+    if (name.toLowerCase() === "enter") {
+      await this.checkNavigation(`(() => {
+        const e = document.activeElement?.closest("a[href],area[href],form[action],button[formaction],input[formaction]");
+        if (e instanceof HTMLAnchorElement || e instanceof HTMLAreaElement) return e.href;
+        if (e instanceof HTMLFormElement) return e.action;
+        if (e instanceof HTMLButtonElement || e instanceof HTMLInputElement) return e.formAction;
+      })()`);
+    }
     let modifiers = 0;
     for (const m of parts) {
       const bit = MODIFIERS[m.toLowerCase()];
@@ -337,6 +491,11 @@ export class Page {
     await this.send("Input.dispatchKeyEvent", { ...base, type: text ? "keyDown" : "rawKeyDown", ...(text ? { text, unmodifiedText: text } : {}) });
     await this.send("Input.dispatchKeyEvent", { ...base, type: "keyUp" });
   }
+
+  private async checkNavigation(expression: string): Promise<void> {
+    const destination = (await this.evaluate(expression)).value;
+    if (typeof destination === "string" && destination) navigationUrl(destination);
+  }
 }
 
 const SELECT_ALL = `function () {
@@ -347,6 +506,26 @@ const SELECT_ALL = `function () {
   selection.removeAllRanges();
   selection.addRange(range);
 }`;
+
+/** A popup can run a javascript: URL before its new target emits a CDP event, so reject it in the opener. */
+const SAFE_WINDOW_OPEN = `(() => {
+  const original = globalThis.open;
+  if (typeof original !== "function" || original.__anastroSafe) return;
+  const safe = function (url, ...rest) {
+    try {
+      const parsed = new URL(String(url), location.href);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return Reflect.apply(original, globalThis, [parsed.href, ...rest]);
+    } catch {
+      return null;
+    }
+  };
+  Object.defineProperty(safe, "__anastroSafe", { value: true });
+  let owner = globalThis;
+  while (owner && !Object.prototype.hasOwnProperty.call(owner, "open")) owner = Object.getPrototypeOf(owner);
+  if (owner && owner !== globalThis) Object.defineProperty(owner, "open", { value: safe, configurable: false, writable: false });
+  Object.defineProperty(globalThis, "open", { value: safe, configurable: false, writable: false });
+})()`;
 
 const SELECT_OPTIONS = `function (values) {
   if (!(this instanceof HTMLSelectElement)) throw new Error("not a <select>");

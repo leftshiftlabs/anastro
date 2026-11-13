@@ -6,6 +6,7 @@ import type { Context, JsonValue } from "@earendil-works/chord";
 import { defineExtension, defineTool, type Extension, type ToolExecutionApi, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Cluster } from "./anastrod/client";
+import { navigationUrl, UnsafeNavigationError } from "./browser-url";
 import { Cdp, CdpError, Page, type Socket } from "./cdp";
 import { gate, resolve, text, ToolError, unwrap, type ThreadInfo, type ToolDeps } from "./tools";
 
@@ -89,13 +90,16 @@ export class Browsers {
 export function target(a: { url?: string; port?: number }): string | undefined {
   if (a.port !== undefined) {
     const path = a.url?.startsWith("/") ? a.url : "/";
-    return `http://localhost:${a.port}${path}`;
+    return navigationUrl(`http://localhost:${a.port}${path}`);
   }
   const url = a.url?.trim();
   if (!url) return undefined;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(url) && !/^(localhost|[\d.]+):\d+/i.test(url)) return url;
-  const local = /^(localhost|127\.|0\.0\.0\.0|\[::1\])/i.test(url);
-  return `${local ? "http" : "https"}://${url}`;
+  const scheme = url.replace(/[\t\n\r]/g, "").match(/^[a-z][a-z0-9+.-]*:/i);
+  const hostWithPort = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|[^\s/:]+\.[^\s/:]+):\d+(?:[/?#]|$)/i.test(url);
+  if (scheme && !hostWithPort) return navigationUrl(url);
+  if (/^[\\/]/.test(url)) return navigationUrl(url);
+  const local = /^(localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+|[/?#]|$)/i.test(url);
+  return navigationUrl(`${local ? "http" : "https"}://${url}`);
 }
 
 const describe = (s: { url: string; title: string }) => (s.title && s.title !== s.url ? `${s.url} ("${s.title}")` : s.url);
@@ -118,7 +122,7 @@ export function browserTools(deps: ToolDeps, browsers: Browsers): Extension {
         const page = await reach(cluster, browsers, info.thread, id, args.machine, context);
         return await body(args, page, info, api, context, id);
       } catch (error) {
-        if (error instanceof ToolError || error instanceof CdpError) return text(error.message, true);
+        if (error instanceof ToolError || error instanceof CdpError || error instanceof UnsafeNavigationError) return text(error.message, true);
         throw error;
       }
     };
@@ -163,8 +167,10 @@ export function browserTools(deps: ToolDeps, browsers: Browsers): Extension {
         if (a.action === "back" || a.action === "forward") {
           const r = await page.history(a.action === "back" ? -1 : 1);
           if (!r.moved) return text(`there's no page to go ${a.action} to`, true);
+          if (r.error) return text(r.error, true);
         } else if (a.action === "reload") {
-          await page.reload();
+          const r = await page.reload();
+          if (r.error) return text(r.error, true);
         } else if (url !== undefined) {
           const r = await page.navigate(url);
           if (r.error) return text(hint(r.error, url), true);
