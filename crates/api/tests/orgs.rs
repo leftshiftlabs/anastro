@@ -77,6 +77,30 @@ async fn user(pool: &PgPool, name: &str, cluster_role: Option<&str>) -> (Uuid, A
     (id, As::Device(key))
 }
 
+async fn service_account(
+    db: &Db,
+    org: Uuid,
+    project: Option<Uuid>,
+    name: &str,
+    role: &str,
+    creator: Uuid,
+) -> anastro_db::orgs::ServiceAccount {
+    let anastro_db::orgs::Created::Created(sa) = anastro_db::orgs::create_service_account(
+        db,
+        org,
+        project,
+        name,
+        role,
+        Some(creator),
+        "test",
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    sa
+}
+
 fn names(v: &Value) -> Vec<String> {
     v.as_array()
         .unwrap()
@@ -589,6 +613,200 @@ async fn service_accounts_use_short_lived_tokens(pool: PgPool) {
         .await
         .0,
         StatusCode::NO_CONTENT
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn service_account_credentials_respect_issuer_role_ceiling(pool: PgPool) {
+    let api = Api::new(pool.clone());
+    let db = Db::from(pool.clone());
+    let (owner_id, owner) = user(&pool, "owner", None).await;
+    let (admin_id, admin) = user(&pool, "admin", None).await;
+    let (_, cluster_admin) = user(&pool, "cluster-admin", Some("cluster:admin")).await;
+    let anastro_db::orgs::Created::Created(org) =
+        anastro_db::orgs::create_org(&db, "ceiling", owner_id)
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+    anastro_db::orgs::set_org_member(&db, org.id, admin_id, "admin", "test")
+        .await
+        .unwrap();
+    let anastro_db::orgs::Created::Created(project) =
+        anastro_db::orgs::create_project(&db, org.id, "app", Some(owner_id), "test")
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
+
+    let owner_sa = service_account(&db, org.id, None, "owner-bot", "owner", owner_id).await;
+    let owner_short = format!("/v1/service-accounts/{}/tokens", owner_sa.id);
+    let owner_api = format!("/v1/service-accounts/{}/api-tokens", owner_sa.id);
+
+    assert_eq!(
+        api.call(admin, Method::POST, &owner_short, Some(json!({})))
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "an org admin cannot mint an org owner's short token"
+    );
+    assert_eq!(
+        api.call(
+            admin,
+            Method::POST,
+            &owner_api,
+            Some(json!({ "ttl_seconds": 600 })),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "an org admin cannot mint an org owner's API token"
+    );
+    assert_eq!(
+        api.call(
+            admin,
+            Method::POST,
+            &owner_api,
+            Some(json!({ "ttl_seconds": 600, "projects": [project.id] })),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "narrowing the owner token to a project cannot bypass the org-role ceiling"
+    );
+    for path in [&owner_short, &owner_api] {
+        let body = path
+            .ends_with("api-tokens")
+            .then(|| json!({ "ttl_seconds": 600 }));
+        assert_eq!(
+            api.call(cluster_admin, Method::POST, path, body).await.0,
+            StatusCode::FORBIDDEN,
+            "a cluster role alone grants no access inside an org"
+        );
+    }
+
+    let (status, owner_token) = api
+        .call(owner, Method::POST, &owner_short, Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(owner_token["token"].as_str().is_some());
+    let (status, owner_api_token) = api
+        .call(
+            owner,
+            Method::POST,
+            &owner_api,
+            Some(json!({ "ttl_seconds": 600, "projects": [project.id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let owner_api_token_id = owner_api_token["id"].as_str().unwrap();
+    assert_eq!(
+        api.call(
+            admin,
+            Method::DELETE,
+            &format!("{owner_api}/{owner_api_token_id}"),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "an admin cannot rotate an owner's API token"
+    );
+    assert_eq!(
+        api.call(
+            admin,
+            Method::POST,
+            &format!("/v1/service-accounts/{}/revoke-tokens", owner_sa.id),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "an admin cannot rotate an owner's credentials"
+    );
+    assert_eq!(
+        api.call(
+            owner,
+            Method::DELETE,
+            &format!("{owner_api}/{owner_api_token_id}"),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT,
+        "the owner can rotate the owner's API token"
+    );
+    assert_eq!(
+        api.call(
+            owner,
+            Method::POST,
+            &format!("/v1/service-accounts/{}/revoke-tokens", owner_sa.id),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT,
+        "the owner can rotate all of the owner's credentials"
+    );
+
+    for (name, role) in [("admin-bot", "admin"), ("viewer-bot", "viewer")] {
+        let sa = service_account(&db, org.id, None, name, role, owner_id).await;
+        let short = format!("/v1/service-accounts/{}/tokens", sa.id);
+        let api_tokens = format!("/v1/service-accounts/{}/api-tokens", sa.id);
+        assert_eq!(
+            api.call(admin, Method::POST, &short, Some(json!({})))
+                .await
+                .0,
+            StatusCode::CREATED,
+            "an admin can mint a {role} account's short token"
+        );
+        let (status, api_token) = api
+            .call(
+                admin,
+                Method::POST,
+                &api_tokens,
+                Some(json!({ "ttl_seconds": 600 })),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "an admin can mint a {role} account's API token"
+        );
+        if role == "admin" {
+            assert_eq!(
+                api.call(
+                    admin,
+                    Method::DELETE,
+                    &format!("{api_tokens}/{}", api_token["id"].as_str().unwrap()),
+                    None,
+                )
+                .await
+                .0,
+                StatusCode::NO_CONTENT,
+                "an admin can rotate an equal-role account's API token"
+            );
+        }
+    }
+
+    let project_owner = service_account(
+        &db,
+        org.id,
+        Some(project.id),
+        "project-owner-bot",
+        "owner",
+        owner_id,
+    )
+    .await;
+    let project_owner_short = format!("/v1/service-accounts/{}/tokens", project_owner.id);
+    assert_eq!(
+        api.call(admin, Method::POST, &project_owner_short, Some(json!({})),)
+            .await
+            .0,
+        StatusCode::CREATED,
+        "an org admin is an effective project owner"
     );
 }
 

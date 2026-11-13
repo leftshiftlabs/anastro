@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::db;
 use crate::auth::resource::{self, Kind};
-use crate::auth::{Principal, Resource, token};
+use crate::auth::{Access, Principal, Resource, token};
 use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -290,9 +290,11 @@ async fn create_service_account_api_token(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Extension(resource): Extension<Resource>,
+    Extension(access): Extension<Access>,
     Json(req): Json<CreateApiToken>,
 ) -> Result<(StatusCode, Json<ApiToken>), ApiError> {
     let sa = service_account(&state, &resource).await?;
+    super::orgs::require_service_account_credential_access(&access, &sa)?;
     let (name, expires_at, scopes) = new_token(&state, &Principal::from(sa.clone()), &req).await?;
     let db = db(&state)?;
     let owner = Owner::ServiceAccount(sa.id);
@@ -332,9 +334,11 @@ async fn revoke_service_account_api_token(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Extension(resource): Extension<Resource>,
+    Extension(access): Extension<Access>,
     Path((_service_account, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let sa = service_account(&state, &resource).await?;
+    super::orgs::require_service_account_credential_access(&access, &sa)?;
     if api_tokens::revoke(
         db(&state)?,
         Owner::ServiceAccount(sa.id),

@@ -92,6 +92,27 @@ pub(crate) fn service_account_body(sa: orgs::ServiceAccount) -> ServiceAccount {
     }
 }
 
+/// Require a credential manager to hold at least the service account's role
+/// in the scope where that account lives. Org admins count as project owners,
+/// as they do everywhere else. Cluster roles grant no org access (§18.8).
+pub(crate) fn require_service_account_credential_access(
+    access: &Access,
+    sa: &orgs::ServiceAccount,
+) -> Result<(), ApiError> {
+    let required = match sa.project_id {
+        Some(_) => format!("project:{}", sa.role),
+        None => format!("org:{}", sa.role),
+    };
+    if access.has(&required) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "cannot manage credentials above your effective role",
+        ))
+    }
+}
+
 pub(crate) fn name_taken(what: &str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, format!("that {what} name is taken"))
 }

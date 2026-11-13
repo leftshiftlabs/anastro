@@ -11,8 +11,8 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::service_account_body;
-use crate::auth::{Principal, Resource, token};
+use super::{require_service_account_credential_access, service_account_body};
+use crate::auth::{Access, Principal, Resource, token};
 use crate::cluster::db;
 use crate::{ApiError, AppState};
 
@@ -98,6 +98,7 @@ async fn create_service_account_token(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Extension(resource): Extension<Resource>,
+    Extension(access): Extension<Access>,
     Json(req): Json<CreateServiceAccountToken>,
 ) -> Result<(StatusCode, Json<ServiceAccountToken>), ApiError> {
     let ttl = req
@@ -113,6 +114,7 @@ async fn create_service_account_token(
         ));
     }
     let sa = load(&state, &resource).await?;
+    require_service_account_credential_access(&access, &sa)?;
     let secret = token::generate();
     let expires_at = time::OffsetDateTime::now_utc() + ttl;
     orgs::add_service_account_token(
@@ -150,8 +152,11 @@ async fn revoke_service_account_tokens(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Extension(resource): Extension<Resource>,
+    Extension(access): Extension<Access>,
 ) -> Result<StatusCode, ApiError> {
-    if orgs::revoke_service_account_tokens(db(&state)?, resource.id, &principal.subject()).await? {
+    let sa = load(&state, &resource).await?;
+    require_service_account_credential_access(&access, &sa)?;
+    if orgs::revoke_service_account_tokens(db(&state)?, sa.id, &principal.subject()).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(
