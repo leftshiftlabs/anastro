@@ -4224,8 +4224,6 @@ async fn archive_expiry_skips_a_workspace_while_a_pin_commits(pool: PgPool) {
     assert_ne!(c.machine(&made["id"]).await["desired_state"], "destroyed");
 }
 
-
-
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn user_snapshot_pins_are_project_scoped_and_owned(pool: PgPool) {
     let c = Cluster::with_workspaces(pool.clone()).await;
@@ -4261,8 +4259,6 @@ async fn user_snapshot_pins_are_project_scoped_and_owned(pool: PgPool) {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(c.get(&format!("{path}/pins")).await, json!([]));
 }
-
-
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn workstation_takeover_fences_hosts_and_revoked_users(pool: PgPool) {
@@ -4547,5 +4543,68 @@ async fn workstation_reservations_require_editor_and_current_device(pool: PgPool
     assert_eq!(
         c.call(Method::DELETE, &path, Some(c.alice), None).await.0,
         StatusCode::NO_CONTENT
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn archived_cleanup_waits_for_workstation_recovery(pool: PgPool) {
+    use dwfs_control::catalog::{self, LeaseTiming, Target};
+    let c = Cluster::with_workspaces(pool).await;
+    let thread = c.thread().await;
+    let m = c
+        .create(json!({"thread":thread,"name":"recover-before-expiry"}))
+        .await;
+    let id: Uuid = m["id"].as_str().unwrap().parse().unwrap();
+    let branch: Uuid = m["branch"].as_str().unwrap().parse().unwrap();
+    sqlx::query("update machines.machines set creator_kind='thread',creator_id=$2,desired_state='stopped',state='stopped' where id=$1")
+        .bind(id).bind(thread).execute(&c.pool).await.unwrap();
+    let path = format!("/v1/machines/{id}/mount/writable");
+    assert_eq!(
+        c.call(
+            Method::PUT,
+            &path,
+            Some(c.alice),
+            Some(json!({"confirmation":format!("take over {id}")}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let mut conn = c.db.write().await.unwrap();
+    let runner = c.alice.to_string();
+    let lease = catalog::acquire_lease(
+        &mut conn,
+        &runner,
+        &Target::Branch(branch),
+        anastro_api_types::dwfs::LeaseMode::Rw,
+        LeaseTiming::default(),
+    )
+    .await
+    .unwrap();
+    catalog::release_lease(&mut conn, &runner, lease.id)
+        .await
+        .unwrap();
+    sqlx::query("update dwfs.workstation_mounts set expires_at=now()-interval '1 second' where machine_id=$1").bind(id).execute(&mut *conn).await.unwrap();
+    drop(conn);
+    anastro_db::threads::archive(&c.db, thread, c.alice_id)
+        .await
+        .unwrap();
+    assert!(
+        anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_ne!(c.machine(&m["id"]).await["desired_state"], "destroyed");
+    sqlx::query("update dwfs.workstation_mounts set closed_at=now() where machine_id=$1")
+        .bind(id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
+            .await
+            .unwrap(),
+        [id]
     );
 }

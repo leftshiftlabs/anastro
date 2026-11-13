@@ -2734,8 +2734,12 @@ pub async fn destroy_archived(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-        if !pinned {
-            request_in(&mut tx, id, Request::Destroy, "schedd:archive_expired").await?;
+        if !pinned
+            && matches!(
+                request_in(&mut tx, id, Request::Destroy, "schedd:archive_expired").await?,
+                Transition::Changed(_)
+            )
+        {
             destroyed.push(id);
         }
     }
