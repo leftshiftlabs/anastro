@@ -1,9 +1,10 @@
-use std::io::Read;
+use std::io::{Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
 use anyhow::Context;
-use rustix::fs::{FileType, Mode, OFlags, Stat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
+use sha2::{Digest, Sha256};
 
 /// A file secret, inside the workspace, with its mode from the start.
 pub fn write_file(workspace: &Path, rel: &str, mode: u32, value: &str) -> anyhow::Result<()> {
@@ -118,6 +119,291 @@ pub fn read_file(workspace: &Path, rel: &str, max: usize) -> anyhow::Result<Vec<
         let (fd, stat) = open_regular_at(parent, name)?;
         read_bounded(fd, &stat, max)
     })
+}
+
+/// Largest existing file accepted for an optimistic `WriteFile` comparison.
+pub const WRITE_HASH_MAX: usize = 64 << 20;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConditionalWrite {
+    Written,
+    Conflict(Option<String>),
+}
+
+/// Atomically replace a regular file only if its stable contents have the
+/// expected hash. The directory walk, compared file, and commit point all use
+/// pinned descriptors. An atomic exchange makes the object displaced at the
+/// commit point available for a second identity and content check.
+pub fn write_file_if_hash(
+    workspace: &Path,
+    rel: &str,
+    expected: &str,
+    data: &[u8],
+) -> anyhow::Result<ConditionalWrite> {
+    write_file_if_hash_inner(
+        workspace,
+        rel,
+        expected,
+        data,
+        ConditionalWriteOptions {
+            max: WRITE_HASH_MAX,
+            require_nodev: true,
+            after_hash: || {},
+            after_exchange: || {},
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn write_file_if_hash_for_test(
+    workspace: &Path,
+    rel: &str,
+    expected: &str,
+    data: &[u8],
+    max: usize,
+    after_hash: impl FnOnce(),
+    after_exchange: impl FnOnce(),
+) -> anyhow::Result<ConditionalWrite> {
+    write_file_if_hash_inner(
+        workspace,
+        rel,
+        expected,
+        data,
+        ConditionalWriteOptions {
+            max,
+            require_nodev: false,
+            after_hash,
+            after_exchange,
+        },
+    )
+}
+
+struct ConditionalWriteOptions<AfterHash, AfterExchange> {
+    max: usize,
+    require_nodev: bool,
+    after_hash: AfterHash,
+    after_exchange: AfterExchange,
+}
+
+fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
+    workspace: &Path,
+    rel: &str,
+    expected: &str,
+    data: &[u8],
+    options: ConditionalWriteOptions<AfterHash, AfterExchange>,
+) -> anyhow::Result<ConditionalWrite> {
+    let ConditionalWriteOptions {
+        max,
+        require_nodev,
+        after_hash,
+        after_exchange,
+    } = options;
+    with_secret_parent(workspace, rel, false, |parent, name| {
+        let parent_stat = rustix::fs::fstat(parent)?;
+        let (fd, initial) = match open_regular_at_for_write(parent, name, require_nodev) {
+            Ok(opened) => opened,
+            Err(error)
+                if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+            {
+                return Ok(ConditionalWrite::Conflict(None));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut original = std::fs::File::from(fd);
+        let actual = hash_stable(&mut original, &initial, max)?;
+        if actual != expected.to_ascii_lowercase() {
+            return Ok(ConditionalWrite::Conflict(Some(actual)));
+        }
+
+        after_hash();
+        let (temporary, replacement) = create_write_temporary(parent, &initial, data)?;
+        if let Err(error) = exchange(parent, temporary.as_str(), name) {
+            let _ = rustix::fs::unlinkat(parent, temporary.as_str(), AtFlags::empty());
+            return Err(error).context("atomically exchanging the compared file");
+        }
+
+        after_exchange();
+        let verify = (|| {
+            let displaced =
+                rustix::fs::statat(parent, temporary.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            same_file(&initial, &displaced)
+                .context("write target changed before the atomic exchange")?;
+            let committed_hash = hash_stable(&mut original, &initial, max)
+                .context("write target changed while committing")?;
+            anyhow::ensure!(
+                committed_hash == actual,
+                "write target contents changed while committing"
+            );
+            ensure_path_points_to(workspace, rel, &parent_stat, &replacement)?;
+            Ok(())
+        })();
+
+        if let Err(error) = verify {
+            rollback_exchange(parent, name, temporary.as_str(), &replacement);
+            return Err(error);
+        }
+        // The exchange is the commit point. A concurrent permission change can
+        // prevent cleanup, but must not turn an already committed save into an
+        // error that the caller may retry.
+        let _ = rustix::fs::unlinkat(parent, temporary.as_str(), AtFlags::empty());
+        Ok(ConditionalWrite::Written)
+    })
+}
+
+fn open_regular_at_for_write(
+    parent: &OwnedFd,
+    name: &str,
+    require_nodev: bool,
+) -> anyhow::Result<(OwnedFd, Stat)> {
+    #[cfg(target_os = "macos")]
+    return open_regular_at_darwin(parent, name, require_nodev);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = require_nodev;
+        open_regular_at(parent, name)
+    }
+}
+
+fn hash_stable(file: &mut std::fs::File, initial: &Stat, max: usize) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        initial.st_size >= 0 && initial.st_size as u64 <= max as u64,
+        "write comparison target is too large (maximum {max} bytes)"
+    );
+    ensure_dense(file, initial)?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let sentinel = u64::try_from(max)
+        .ok()
+        .and_then(|max| max.checked_add(1))
+        .context("write comparison limit is too large")?;
+    let mut reader = (&mut *file).take(sentinel);
+    let mut digest = Sha256::new();
+    let mut total = 0_usize;
+    let mut chunk = [0_u8; 64 << 10];
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(read)
+            .context("write comparison size overflow")?;
+        digest.update(&chunk[..read]);
+    }
+    anyhow::ensure!(
+        total <= max,
+        "write comparison target grew too large while reading (maximum {max} bytes)"
+    );
+    anyhow::ensure!(
+        total as u64 == initial.st_size as u64,
+        "write comparison target changed size while reading"
+    );
+    let final_stat = rustix::fs::fstat(&*file)?;
+    same_file(initial, &final_stat)?;
+    anyhow::ensure!(
+        final_stat.st_size == initial.st_size,
+        "write comparison target changed size while reading"
+    );
+    ensure_dense(file, &final_stat)?;
+    Ok(data_encoding::HEXLOWER.encode(&digest.finalize()))
+}
+
+fn ensure_dense(file: &std::fs::File, stat: &Stat) -> anyhow::Result<()> {
+    if stat.st_size == 0 {
+        return Ok(());
+    }
+    let data = match rustix::fs::seek(file, rustix::fs::SeekFrom::Data(0)) {
+        Ok(data) => data,
+        Err(rustix::io::Errno::NXIO) => anyhow::bail!("write comparison target is sparse"),
+        Err(error) => {
+            return Err(error).context("checking write comparison target allocation");
+        }
+    };
+    let hole = rustix::fs::seek(file, rustix::fs::SeekFrom::Hole(0))
+        .context("checking write comparison target allocation")?;
+    anyhow::ensure!(
+        data == 0 && hole >= stat.st_size as u64,
+        "write comparison target is sparse"
+    );
+    Ok(())
+}
+
+fn create_write_temporary(
+    parent: &OwnedFd,
+    original: &Stat,
+    data: &[u8],
+) -> anyhow::Result<(String, Stat)> {
+    static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..128 {
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(".anastro-save-{}-{id}.tmp", std::process::id());
+        let fd = match rustix::fs::openat(
+            parent,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_bits_truncate((original.st_mode as u32 & 0o7777) as _),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => return Err(error).context("creating a temporary saved file"),
+        };
+        let result: anyhow::Result<Stat> = (|| {
+            let mut file = std::fs::File::from(fd);
+            file.write_all(data)?;
+            rustix::fs::fchmod(
+                &file,
+                Mode::from_bits_truncate((original.st_mode as u32 & 0o7777) as _),
+            )?;
+            Ok(rustix::fs::fstat(&file)?)
+        })();
+        match result {
+            Ok(stat) => return Ok((name, stat)),
+            Err(error) => {
+                let _ = rustix::fs::unlinkat(parent, name.as_str(), AtFlags::empty());
+                return Err(error).context("writing a temporary saved file");
+            }
+        }
+    }
+    anyhow::bail!("cannot allocate a unique temporary saved-file name")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exchange(parent: &OwnedFd, left: &str, right: &str) -> anyhow::Result<()> {
+    rustix::fs::renameat_with(
+        parent,
+        left,
+        parent,
+        right,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exchange(_parent: &OwnedFd, _left: &str, _right: &str) -> anyhow::Result<()> {
+    anyhow::bail!("atomic conditional writes are unsupported on this operating system")
+}
+
+fn ensure_path_points_to(
+    workspace: &Path,
+    rel: &str,
+    expected_parent: &Stat,
+    expected_target: &Stat,
+) -> anyhow::Result<()> {
+    with_secret_parent(workspace, rel, false, |parent, name| {
+        same_object(expected_parent, &rustix::fs::fstat(parent)?)
+            .context("write target parent changed while committing")?;
+        let target = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        same_file(expected_target, &target).context("write target path changed while committing")
+    })
+}
+
+fn rollback_exchange(parent: &OwnedFd, name: &str, temporary: &str, replacement: &Stat) {
+    let target_is_replacement = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| same_file(replacement, &stat).is_ok());
+    if target_is_replacement {
+        let _ = exchange(parent, name, temporary);
+    }
+    let _ = rustix::fs::unlinkat(parent, temporary, AtFlags::empty());
 }
 
 fn read_bounded(fd: OwnedFd, stat: &Stat, max: usize) -> anyhow::Result<Vec<u8>> {
@@ -247,9 +533,16 @@ fn ensure_regular(stat: &Stat) -> anyhow::Result<()> {
 fn same_file(expected: &Stat, actual: &Stat) -> anyhow::Result<()> {
     anyhow::ensure!(
         FileType::from_raw_mode(actual.st_mode) == FileType::RegularFile
-            && actual.st_dev == expected.st_dev
-            && actual.st_ino == expected.st_ino,
+            && same_object(expected, actual).is_ok(),
         "workspace input changed while opening"
+    );
+    Ok(())
+}
+
+fn same_object(expected: &Stat, actual: &Stat) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino,
+        "filesystem object changed"
     );
     Ok(())
 }
@@ -429,5 +722,241 @@ mod tests {
                 "workspace filesystem isn't mounted nodev"
             );
         }
+    }
+
+    #[test]
+    fn conditional_write_rejects_special_files_and_repeated_fifos_without_blocking() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(workspace.path().join("fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _socket = UnixListener::bind(workspace.path().join("socket")).unwrap();
+        std::fs::create_dir(workspace.path().join("directory")).unwrap();
+        std::fs::write(workspace.path().join("regular"), b"old").unwrap();
+        std::os::unix::fs::symlink("regular", workspace.path().join("symlink")).unwrap();
+
+        let started = Instant::now();
+        for _ in 0..100 {
+            let error = write_file_if_hash_for_test(
+                workspace.path(),
+                "fifo",
+                "irrelevant",
+                b"new",
+                1024,
+                || {},
+                || {},
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("isn't a regular file"),
+                "{error}"
+            );
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        for name in ["socket", "directory", "symlink"] {
+            assert!(
+                write_file_if_hash_for_test(
+                    workspace.path(),
+                    name,
+                    "irrelevant",
+                    b"new",
+                    1024,
+                    || {},
+                    || {},
+                )
+                .is_err(),
+                "{name}"
+            );
+        }
+
+        let error = write_file_if_hash_for_test(
+            Path::new("/dev"),
+            "null",
+            "irrelevant",
+            b"new",
+            1024,
+            || {},
+            || {},
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("isn't a regular file"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn conditional_write_enforces_boundary_and_rejects_sparse_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert_eq!(WRITE_HASH_MAX, 64 << 20);
+        let boundary = vec![b'x'; WRITE_HASH_MAX];
+        std::fs::write(workspace.path().join("boundary"), &boundary).unwrap();
+        assert_eq!(
+            write_file_if_hash_for_test(
+                workspace.path(),
+                "boundary",
+                &crate::files::sha256_hex(&boundary),
+                b"new",
+                WRITE_HASH_MAX,
+                || {},
+                || {},
+            )
+            .unwrap(),
+            ConditionalWrite::Written
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join("boundary")).unwrap(),
+            b"new"
+        );
+
+        let oversized = std::fs::File::create(workspace.path().join("oversized")).unwrap();
+        oversized.set_len(WRITE_HASH_MAX as u64 + 1).unwrap();
+        let error = write_file_if_hash_for_test(
+            workspace.path(),
+            "oversized",
+            "irrelevant",
+            b"new",
+            WRITE_HASH_MAX,
+            || {},
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "write comparison target is too large (maximum {} bytes)",
+                WRITE_HASH_MAX
+            )
+        );
+
+        let sparse = std::fs::File::create(workspace.path().join("sparse")).unwrap();
+        sparse.set_len(1024).unwrap();
+        let error = write_file_if_hash_for_test(
+            workspace.path(),
+            "sparse",
+            "irrelevant",
+            b"new",
+            1024,
+            || {},
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "write comparison target is sparse");
+    }
+
+    #[test]
+    fn conditional_write_rolls_back_final_and_parent_replacement() {
+        let workspace = tempfile::tempdir().unwrap();
+        let parent = workspace.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("input"), b"original").unwrap();
+        let expected = crate::files::sha256_hex(b"original");
+
+        let error = write_file_if_hash_for_test(
+            workspace.path(),
+            "parent/input",
+            &expected,
+            b"ours",
+            1024,
+            || {
+                std::fs::rename(parent.join("input"), parent.join("moved")).unwrap();
+                std::fs::write(parent.join("input"), b"replacement").unwrap();
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed before the atomic exchange"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(parent.join("input")).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(parent.join("moved")).unwrap(), b"original");
+
+        std::fs::write(parent.join("input"), b"original").unwrap();
+        let error = write_file_if_hash_for_test(
+            workspace.path(),
+            "parent/input",
+            &expected,
+            b"ours",
+            1024,
+            || {
+                std::fs::rename(&parent, workspace.path().join("old-parent")).unwrap();
+                std::fs::create_dir(&parent).unwrap();
+                std::fs::write(parent.join("input"), b"replacement").unwrap();
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("parent changed"), "{error}");
+        assert_eq!(std::fs::read(parent.join("input")).unwrap(), b"replacement");
+        assert_eq!(
+            std::fs::read(workspace.path().join("old-parent/input")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn conditional_write_rejects_growth_and_truncation_at_commit() {
+        for (name, original, mutate) in [
+            ("growth", b"old".as_slice(), b"old-extra".as_slice()),
+            ("truncation", b"original".as_slice(), b"cut".as_slice()),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let input = workspace.path().join("input");
+            let alias = workspace.path().join("alias");
+            std::fs::write(&input, original).unwrap();
+            std::fs::hard_link(&input, &alias).unwrap();
+            let expected = crate::files::sha256_hex(original);
+            let error = write_file_if_hash_for_test(
+                workspace.path(),
+                "input",
+                &expected,
+                b"ours",
+                1024,
+                || {},
+                || std::fs::write(&alias, mutate).unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("changed while committing"),
+                "{name}: {error}"
+            );
+            assert_eq!(std::fs::read(&input).unwrap(), mutate, "{name}");
+        }
+    }
+
+    #[test]
+    fn conditional_write_does_not_overwrite_a_post_exchange_replacement() {
+        let workspace = tempfile::tempdir().unwrap();
+        let input = workspace.path().join("input");
+        let moved = workspace.path().join("moved");
+        std::fs::write(&input, b"original").unwrap();
+        let expected = crate::files::sha256_hex(b"original");
+        let error = write_file_if_hash_for_test(
+            workspace.path(),
+            "input",
+            &expected,
+            b"ours",
+            1024,
+            || {},
+            || {
+                std::fs::rename(&input, &moved).unwrap();
+                std::fs::write(&input, b"replacement").unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("path changed"), "{error}");
+        assert_eq!(std::fs::read(&input).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"ours");
     }
 }

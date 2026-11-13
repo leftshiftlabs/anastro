@@ -28,10 +28,22 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 /// Replace `req.path` under `root` with `req.content`, unless it no longer
-/// holds what `expected_sha256` says. A symlink is written through, if it
-/// stays in `root`. The new contents go to a file beside it, renamed over
-/// it, with its mode, so nothing reads half a save.
+/// holds what `expected_sha256` says. Without an expected hash, a symlink is
+/// written through if it stays in `root`. Conditional writes accept only a
+/// regular file reached without symlinks. The new contents go to a file beside
+/// it and are atomically installed with its mode, so nothing reads half a save.
 pub fn write(root: &Path, req: &WriteFile) -> io::Result<Outcome> {
+    write_with(root, req, crate::workspace_io::write_file_if_hash)
+}
+
+type CompareAndWrite =
+    fn(&Path, &str, &str, &[u8]) -> anyhow::Result<crate::workspace_io::ConditionalWrite>;
+
+fn write_with(
+    root: &Path,
+    req: &WriteFile,
+    compare_and_write: CompareAndWrite,
+) -> io::Result<Outcome> {
     let rel = Path::new(&req.path);
     if req.path.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err(invalid(format!(
@@ -43,6 +55,23 @@ pub fn write(root: &Path, req: &WriteFile) -> io::Result<Outcome> {
         .decode(req.content.as_bytes())
         .map_err(|e| invalid(format!("the contents aren't base64: {e}")))?;
     let root = fs::canonicalize(root)?;
+    if let Some(expected) = &req.expected_sha256 {
+        return match compare_and_write(&root, &req.path, expected, &data) {
+            Ok(crate::workspace_io::ConditionalWrite::Written) => {
+                Ok(Outcome::Written(FileWritten {
+                    sha256: sha256_hex(&data),
+                }))
+            }
+            Ok(crate::workspace_io::ConditionalWrite::Conflict(actual)) => {
+                Ok(Outcome::Conflict(actual))
+            }
+            Err(error) => Err(invalid(format!(
+                "cannot compare {} safely: {error}; expected a stable, non-sparse regular file no larger than {} bytes",
+                req.path,
+                crate::workspace_io::WRITE_HASH_MAX
+            ))),
+        };
+    }
     let path = root.join(rel);
     let target = match fs::canonicalize(&path) {
         Ok(p) => p,
@@ -72,15 +101,6 @@ pub fn write(root: &Path, req: &WriteFile) -> io::Result<Outcome> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    if let Some(expected) = &req.expected_sha256 {
-        let now = match &meta {
-            Some(_) => Some(sha256_hex(&fs::read(&target)?)),
-            None => None,
-        };
-        if now.as_deref() != Some(expected.to_ascii_lowercase().as_str()) {
-            return Ok(Outcome::Conflict(now));
-        }
-    }
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(invalid(format!("{} has no parent", req.path)));
     };
@@ -139,6 +159,27 @@ mod tests {
         }
     }
 
+    fn compare_for_test(
+        root: &Path,
+        path: &str,
+        expected: &str,
+        data: &[u8],
+    ) -> anyhow::Result<crate::workspace_io::ConditionalWrite> {
+        crate::workspace_io::write_file_if_hash_for_test(
+            root,
+            path,
+            expected,
+            data,
+            crate::workspace_io::WRITE_HASH_MAX,
+            || {},
+            || {},
+        )
+    }
+
+    fn write_for_test(root: &Path, request: &WriteFile) -> io::Result<Outcome> {
+        write_with(root, request, compare_for_test)
+    }
+
     #[test]
     fn writes_keeping_the_mode_and_refuses_a_changed_file() {
         let d = dir("write");
@@ -146,7 +187,8 @@ mod tests {
         fs::write(&file, "old").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let out = write(&d.0, &req("src/main.rs", "new", Some(&sha256_hex(b"old")))).unwrap();
+        let out =
+            write_for_test(&d.0, &req("src/main.rs", "new", Some(&sha256_hex(b"old")))).unwrap();
         assert_eq!(
             out,
             Outcome::Written(FileWritten {
@@ -165,11 +207,27 @@ mod tests {
         );
 
         // Saved over what was read: what it holds now is someone else's.
-        let out = write(&d.0, &req("src/main.rs", "mine", Some(&sha256_hex(b"old")))).unwrap();
+        let out =
+            write_for_test(&d.0, &req("src/main.rs", "mine", Some(&sha256_hex(b"old")))).unwrap();
         assert_eq!(out, Outcome::Conflict(Some(sha256_hex(b"new"))));
         assert_eq!(fs::read_to_string(&file).unwrap(), "new");
-        let out = write(&d.0, &req("src/gone.rs", "x", Some(&sha256_hex(b"old")))).unwrap();
+        let out =
+            write_for_test(&d.0, &req("src/gone.rs", "x", Some(&sha256_hex(b"old")))).unwrap();
         assert_eq!(out, Outcome::Conflict(None));
+
+        let oversized = fs::File::create(d.0.join("src/oversized")).unwrap();
+        oversized
+            .set_len(crate::workspace_io::WRITE_HASH_MAX as u64 + 1)
+            .unwrap();
+        let error = write_for_test(&d.0, &req("src/oversized", "x", Some(&sha256_hex(b"old"))))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains(
+                "expected a stable, non-sparse regular file no larger than 67108864 bytes"
+            ),
+            "{error}"
+        );
 
         // Without a hash it's replaced, or made.
         write(&d.0, &req("src/main.rs", "forced", None)).unwrap();

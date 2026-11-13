@@ -393,7 +393,9 @@ pub struct WriteFile {
     /// Base64.
     pub content: String,
     /// The SHA-256 (hex) of what the writer read: the write is refused if
-    /// the file holds anything else. Without it the file is replaced.
+    /// the file holds anything else. The compared target must be a stable,
+    /// non-sparse regular file no larger than 64 MiB and reached without
+    /// symlinks. Without this field, the file is replaced unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
 }
