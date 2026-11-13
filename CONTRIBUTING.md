@@ -7,9 +7,7 @@ version.
 
 ```sh
 nix develop                  # or `direnv allow`
-pnpm install                 # the sites
-(cd web && pnpm install)     # the web UI
-(cd agents && bun install)   # the agents sidecar
+pnpm install                 # the web UI, the agents sidecar and the sites: one workspace
 ```
 
 ## Run it
@@ -45,7 +43,7 @@ Whole clusters on your machine: `just cluster up ha` (QEMU VMs) or `just kvm-clu
 | --- | --- |
 | Rust unit and database tests, in each crate and its `tests/` | `just test` |
 | Linux-only Rust tests | `just linux-test` |
-| Web UI (`web/src/**/*.test.{ts,tsx}`) and sidecar (`agents/src/*.test.ts`) | `pnpm test`, `bun run test` |
+| Web UI (`web/src/**/*.test.{ts,tsx}`) and sidecar (`agents/src/*.test.ts`) | `pnpm test` in each |
 | UI end to end (`web/e2e/`) | `just web-e2e` |
 | Against a real S3 store | `just s3-test` |
 | Machines on KVM (`nix/guest/`, `nix/kvm-e2e/`) | `just kvm-test`, `just kvm-e2e` |

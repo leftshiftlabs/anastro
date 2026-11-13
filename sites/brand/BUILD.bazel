@@ -1,0 +1,16 @@
+load("@aspect_rules_js//npm:defs.bzl", "npm_package")
+
+# The sites stay outside Bazel (docs/bazel.md), but the pnpm workspace's
+# package store, at the root, links every package another one depends on
+# by `workspace:`, and the sites depend on this one.
+npm_package(
+    name = "pkg",
+    srcs = [
+        "favicon.svg",
+        "mark.svg",
+        "mark-ink.svg",
+        "package.json",
+        "tokens.css",
+    ],
+    visibility = ["//visibility:public"],
+)

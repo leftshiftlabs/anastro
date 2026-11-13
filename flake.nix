@@ -131,8 +131,7 @@
             pkgs.cargo-nextest
             pkgs.sqlx-cli
             pkgs.just
-            pkgs.bun
-            pkgs.nodejs_22
+            pkgs.nodejs
             pkgs.pnpm
             pkgs.oasdiff
             pkgs.vde2

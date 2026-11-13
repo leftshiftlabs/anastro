@@ -70,7 +70,7 @@ what isn't yet.
 |---|---|
 | [`crates/`](crates) | The Rust workspace: `anastrod` (every node service, one binary), `anastroctl` (the CLI), the API, scheduler, workspace filesystem, host agent and guest agent |
 | [`web/`](web) | The web UI, embedded in `anastrod` |
-| [`agents/`](agents) | The agent runtime sidecar (TypeScript, Bun) |
+| [`agents/`](agents) | The agent runtime sidecar (TypeScript, Node) |
 | [`nix/`](nix) | The node OS image, guest images, VM tests and local clusters |
 | [`api/`](api), [`schema/`](schema) | Generated OpenAPI documents, Cedar policies and the config's JSON Schema |
 | [`examples/`](examples) | Config repos for a single node and a three-node cluster |

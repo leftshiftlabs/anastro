@@ -30,10 +30,9 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --filter @anastro/web
       - run: pnpm codegen && git diff --exit-code src/api/cluster.d.ts
       - run: pnpm typecheck
       - run: pnpm test
@@ -46,11 +45,16 @@ jobs:
         working-directory: agents
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - run: bun install --frozen-lockfile
-      - run: bun run codegen && git diff --exit-code ../api/openapi/agents.json src/anastrod/cluster.d.ts
-      - run: bun run typecheck
-      - run: bun run test
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --filter @anastro/agents
+      - run: pnpm codegen && git diff --exit-code ../api/openapi/agents.json src/anastrod/cluster.d.ts
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
 
   sites:
     runs-on: ubuntu-latest
@@ -59,9 +63,8 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -r check
-      - run: pnpm -r build
+      - run: pnpm install --frozen-lockfile --filter "./sites/*"
+      - run: pnpm --filter "./sites/*" check
+      - run: pnpm --filter "./sites/*" build

@@ -1,6 +1,15 @@
+load("@bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
 load("//bazel:cargo.bzl", "cargo_package")
 
 cargo_package(
     # sqlx::migrate!("./migrations") reads them while it compiles.
     compile_data = glob(["migrations/**"]),
+)
+
+# The migrations, for the agents sidecar's tests (agents/src/testing/pg.ts),
+# in the output tree as a JavaScript test's data must be.
+copy_to_bin(
+    name = "migrations",
+    srcs = glob(["migrations/**"]),
+    visibility = ["//agents:__pkg__"],
 )

@@ -64,20 +64,21 @@ ctl() {
   "$cargo_target/debug/anastroctl" "$@"
 }
 
-# The binaries and the UI the nodes run, each put in place by a rename, so a
-# running one keeps its own file.
+# The binaries, the UI and the agents sidecar the nodes run, each put in
+# place by a rename, so a running one keeps its own file.
 # With Bazel (bazelisk on PATH, docs/bazel.md) from its shared cache, else
 # with cargo zigbuild and pnpm.
 build_bin() {
-  local arch=$1 b zig=(cargo zigbuild) bin ui
+  local arch=$1 b zig=(cargo zigbuild) bin ui agents
   log "building anastrod and anastroctl for $arch-unknown-linux-musl"
   mkdir -p "$share/bin"
   if command -v bazelisk >/dev/null; then
-    local targets=(//crates/anastrod:anastrod //crates/anastroctl:anastroctl //web:dist)
+    local targets=(//crates/anastrod:anastrod //crates/anastroctl:anastroctl //web:dist //agents:dist)
     (cd "$root" && bazelisk build --config="linux_$arch" --noshow_progress --ui_event_filters=-info "${targets[@]}") ||
       die "bazel failed to build ${targets[*]}"
     bin=$root/bazel-out/linux_${arch}_musl-fastbuild/bin
     ui=$bin/web/dist
+    agents=$bin/agents/dist/main.js
     for b in anastrod anastroctl; do
       cp "$bin/crates/$b/$b" "$share/bin/.$b.new"
       chmod u+w "$share/bin/.$b.new"
@@ -90,14 +91,15 @@ build_bin() {
       cp "$cargo_target/$arch-unknown-linux-musl/debug/$b" "$share/bin/.$b.new"
       mv -f "$share/bin/.$b.new" "$share/bin/$b"
     done
-    (cd "$root/web" && pnpm build >/dev/null)
+    (cd "$root" && pnpm --filter @anastro/web --filter @anastro/agents build >/dev/null)
     ui=$root/web/dist
+    agents=$root/agents/dist/main.js
   fi
   rm -rf "$share/.ui.new" && cp -R "$ui" "$share/.ui.new" && chmod -R u+w "$share/.ui.new"
   rm -rf "$share/ui" && mv "$share/.ui.new" "$share/ui"
-  rm -rf "$share/.agents.new" && mkdir -p "$share/.agents.new"
-  cp -R "$root/agents/package.json" "$root/agents/src" "$share/.agents.new/"
-  rm -rf "$share/agents" && mv "$share/.agents.new" "$share/agents"
+  mkdir -p "$share/agents"
+  cp "$agents" "$share/agents/.main.js.new" && chmod u+w "$share/agents/.main.js.new"
+  mv -f "$share/agents/.main.js.new" "$share/agents/main.js"
 }
 
 # The system's closure in its own volume: what it lacks is copied in, and

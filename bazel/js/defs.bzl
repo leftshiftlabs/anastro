@@ -1,6 +1,6 @@
 """Runs a pnpm project's package.json scripts as Bazel tests and actions.
 
-The web UI (web/) keeps its checks and
+The web UI and the agents sidecar (web/, agents/) keep their checks and
 builds as scripts in package.json (`pnpm test`, `pnpm run typecheck`,
 `pnpm run build`). These rules run those same scripts, with Node and the
 packages Bazel fetched from the lockfile, over the whole project at once: a

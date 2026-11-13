@@ -44,11 +44,14 @@
 import { spawn } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
   cpSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -130,7 +133,19 @@ if (!command) {
 
 // pnpm puts each direct dependency's commands in node_modules/.bin. Bazel's
 // layout has the packages and not that directory, so the same commands are
-// made here, from each package's own `bin` field, for the run.
+// made here, from each package's own `bin` field, for the run. A command is
+// run by Node unless it is a native binary, as esbuild's is once its install
+// script has put the binary in place of its JavaScript.
+const MAGIC = [0x7f454c46, 0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe];
+function isNative(file) {
+  const head = Buffer.alloc(4);
+  const fd = openSync(file, 'r');
+  try {
+    return readSync(fd, head, 0, 4, 0) === 4 && MAGIC.includes(head.readUInt32BE(0));
+  } finally {
+    closeSync(fd);
+  }
+}
 const bins = join(project, '.npm-script-bin');
 mkdirSync(bins);
 const modules = join(cwd, 'node_modules');
@@ -146,7 +161,8 @@ for (const name of packages) {
   const commands = typeof bin === 'string' ? { [name.split('/').pop()]: bin } : (bin ?? {});
   for (const [name_, file] of Object.entries(commands)) {
     const shim = join(bins, name_);
-    writeFileSync(shim, `#!/bin/sh\nexec node "${join(modules, name, file)}" "$@"\n`);
+    const target = join(modules, name, file);
+    writeFileSync(shim, `#!/bin/sh\nexec ${isNative(target) ? '' : 'node '}"${target}" "$@"\n`);
     chmodSync(shim, 0o755);
   }
 }

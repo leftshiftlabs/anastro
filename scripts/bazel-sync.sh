@@ -10,7 +10,7 @@
 #                         path dependencies and build script
 #                         (scripts/bazel-derive.py workspace)
 #   MODULE.bazel.lock     the pinned crates (Cargo.lock) and packages
-#                         (web/pnpm-lock.yaml)
+#                         (pnpm-lock.yaml)
 # Checked: a BUILD.bazel in every workspace crate, and bazel/third_party's
 # once_cell at Cargo.lock's version. Said: Bazel's pinned Rust differing
 # from the stable rustc on PATH (rust-toolchain.toml follows stable).
@@ -61,7 +61,7 @@ grep -q "crates__once_cell-$locked//" bazel/third_party/BUILD.bazel ||
   fail "bazel/third_party/BUILD.bazel and MODULE.bazel name another once_cell than Cargo.lock's $locked"
 
 # The lockfile records the hashes of Cargo.toml, Cargo.lock and
-# web/pnpm-lock.yaml, so resolving the modules is enough to notice a change.
+# pnpm-lock.yaml, so resolving the modules is enough to notice a change.
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 if [ "$mode" = write ]; then

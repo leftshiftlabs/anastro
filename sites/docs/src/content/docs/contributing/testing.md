@@ -12,7 +12,7 @@ them), and the lane that matches what you touched before you push.
 | --- | --- | --- |
 | Rust unit and database tests | `just test` | The dev shell |
 | Linux-only Rust tests | `just linux-test` | Docker (Colima on a Mac) |
-| Web UI and sidecar | `pnpm test` in `web/`, `bun run test` in `agents/` | The dev shell |
+| Web UI and sidecar | `pnpm test` in `web/` and in `agents/` | The dev shell |
 | UI end to end | `just web-e2e` | Chrome |
 | Real S3 store | `just s3-test` | Docker |
 | Guest image in a microVM | `just kvm-test` | Docker with `/dev/kvm` |
@@ -43,7 +43,7 @@ just linux-test -p anastro-hostagent   # or any cargo test arguments
 
 ```sh
 cd web && pnpm typecheck && pnpm test        # Vitest and Testing Library
-cd agents && bun run typecheck && bun run test
+cd agents && pnpm typecheck && pnpm test
 ```
 
 `just web-e2e` is the UI's end-to-end suite: Playwright against `apid` serving the built UI, with
@@ -119,7 +119,7 @@ VMs. On Linux the VM tests are also flake checks (`vm-single`, `vm-ha`, `vm-iso`
 | --- | --- |
 | `rust` | `cargo fmt --check`, `clippy -D warnings`, `cargo xtask codegen --check`, `cargo test --workspace` |
 | `web` | `pnpm codegen` with no diff, `pnpm typecheck`, `pnpm test`, `pnpm build` |
-| `agents` | `bun run codegen` with no diff, `bun run typecheck`, `bun run test` |
+| `agents` | `pnpm codegen` with no diff, `pnpm typecheck`, `pnpm test`, `pnpm build` |
 
 CI doesn't run the S3, KVM or VM test lanes, the UI's end-to-end tests, or the sites' checks: run
 the ones your change touches yourself.

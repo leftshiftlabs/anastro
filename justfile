@@ -1,4 +1,4 @@
-# Run `nix develop` (or direnv) first so postgres, bun, pnpm etc. are on PATH.
+# Run `nix develop` (or direnv) first so postgres, node, pnpm etc. are on PATH.
 
 pgdata := justfile_directory() / ".data/pg"
 db_url := "postgres:///anastro?host=" + pgdata + "&user=anastro"
@@ -61,7 +61,7 @@ web:
     cd web && pnpm dev
 
 agents:
-    cd agents && bun run dev
+    cd agents && pnpm dev
 
 # The desktop app (desktop/, Tauri) on the client file's cluster. `just desktop web` serves the UI
 # from a local build (web/dist) instead of the cluster's, with only the API from the cluster.
@@ -91,24 +91,25 @@ landing:
 # and a scratch database (web/e2e/stack.ts). Uses the installed Chrome (E2E_CHANNEL to change).
 web-e2e: db-up
     cargo build -p anastrod
-    cd agents && bun install --frozen-lockfile
-    cd web && pnpm build && pnpm e2e
+    pnpm install --frozen-lockfile
+    pnpm --filter @anastro/agents --filter @anastro/web build
+    cd web && pnpm e2e
 
 # Regenerate OpenAPI documents, config JSON Schema and TS clients.
 codegen:
     cargo xtask codegen
     cd web && pnpm codegen
-    cd agents && bun run codegen
+    cd agents && pnpm codegen
 
 test *args: db-up
     cargo test --workspace {{args}}
 
-# Bazel (docs/bazel.md): the Rust workspace's and the web UI's tests from the shared cache, in
-# parallel: `just bazel-test`, `just bazel-test //crates/api:machines`.
+# Bazel (docs/bazel.md): the Rust workspace's, the web UI's and the agents sidecar's tests from the
+# shared cache, in parallel: `just bazel-test`, `just bazel-test //crates/api:machines`.
 bazel-test *targets="//...": db-up
     bazelisk test {{targets}}
 
-# Bazel's twin of `just check` for Rust and the web UI: derived files, rustfmt, clippy, tests.
+# Bazel's twin of `just check`: derived files, rustfmt, clippy, and every test.
 bazel-check: db-up
     scripts/bazel-sync.sh --check
     bazelisk build --config=fmt --config=clippy //...
@@ -140,7 +141,7 @@ check: db-up
     cargo xtask codegen --check
     cargo test --workspace
     cd web && pnpm typecheck && pnpm test
-    cd agents && bun run typecheck && bun run test
+    cd agents && pnpm typecheck && pnpm test
 
 fmt:
     cargo fmt --all

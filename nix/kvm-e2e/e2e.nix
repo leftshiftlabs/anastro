@@ -13,7 +13,7 @@
     unitConfig.ConditionHost = "node1";
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
-      ExecStart = "${lib.getExe pkgs.bun} ${./fake-model.ts}";
+      ExecStart = "${lib.getExe pkgs.nodejs} ${./fake-model.ts}";
       DynamicUser = true;
       Restart = "always";
     };

@@ -1,0 +1,52 @@
+load("@bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
+load("@npm//:defs.bzl", "npm_link_all_packages")
+load("//bazel/js:defs.bzl", "npm_script_build", "npm_script_test")
+
+# The agents sidecar under Bazel (docs/bazel.md): its package.json scripts,
+# run over the whole project with packages from the workspace's
+# pnpm-lock.yaml.
+
+npm_link_all_packages(name = "node_modules")
+
+copy_to_bin(
+    name = "files",
+    srcs = glob(["src/**"]) + [
+        "package.json",
+        "tsconfig.json",
+    ],
+)
+
+# pnpm build: dist/main.js, the sidecar and its dependencies in one file, as
+# nix/agents.nix builds it and the dev cluster runs it.
+npm_script_build(
+    name = "dist",
+    srcs = [
+        ":files",
+        ":node_modules",
+    ],
+    out_dirs = ["dist"],
+    script = "build",
+    visibility = ["//visibility:public"],
+)
+
+# pnpm typecheck
+npm_script_test(
+    name = "typecheck",
+    data = [
+        ":files",
+        ":node_modules",
+    ],
+    script = "typecheck",
+)
+
+# pnpm test: against the Postgres DATABASE_URL names (.bazelrc), a scratch
+# database per test file with apid's migrations.
+npm_script_test(
+    name = "unit",
+    data = [
+        ":files",
+        ":node_modules",
+        "//crates/db:migrations",
+    ],
+    script = "test",
+)

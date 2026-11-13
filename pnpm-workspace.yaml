@@ -1,9 +1,41 @@
-# The public sites. web/ (the product UI, embedded in anastrod) and agents/ (Bun)
-# keep their own lockfiles: Nix builds them on their own (nix/web.nix, nix/agents.nix).
+# One workspace and one lockfile for every JavaScript project: the web UI
+# (embedded in anastrod), the agents sidecar and the public sites. Nix builds
+# web/ and agents/ from this lockfile (nix/web.nix, nix/agents.nix), Bazel
+# too (docs/bazel.md).
 packages:
+  - web
+  - agents
   - sites/*
 
+# Whose install scripts run: the sites' esbuild, sharp and workerd fetch or
+# check their native binaries. The sidecar's providers need none of theirs.
 allowBuilds:
+  '@google/genai': false
   esbuild: true
+  protobufjs: false
   sharp: true
   workerd: true
+
+minimumReleaseAgeExclude:
+  - '@tailwindcss/node@4.3.4'
+  - '@tailwindcss/oxide-android-arm64@4.3.4'
+  - '@tailwindcss/oxide-darwin-arm64@4.3.4'
+  - '@tailwindcss/oxide-darwin-x64@4.3.4'
+  - '@tailwindcss/oxide-freebsd-x64@4.3.4'
+  - '@tailwindcss/oxide-linux-arm-gnueabihf@4.3.4'
+  - '@tailwindcss/oxide-linux-arm64-gnu@4.3.4'
+  - '@tailwindcss/oxide-linux-arm64-musl@4.3.4'
+  - '@tailwindcss/oxide-linux-x64-gnu@4.3.4'
+  - '@tailwindcss/oxide-linux-x64-musl@4.3.4'
+  - '@tailwindcss/oxide-wasm32-wasi@4.3.4'
+  - '@tailwindcss/oxide-win32-arm64-msvc@4.3.4'
+  - '@tailwindcss/oxide-win32-x64-msvc@4.3.4'
+  - '@tailwindcss/oxide@4.3.4'
+  - '@tailwindcss/vite@4.3.4'
+  - '@tanstack/query-core@5.105.3'
+  - '@tanstack/react-query@5.105.3'
+  - '@vitejs/plugin-react@6.2.1'
+  - '@vitest/mocker@5.1.0'
+  - '@vitest/spy@5.1.0'
+  - tailwindcss@4.3.4
+  - vitest@5.1.0

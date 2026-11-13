@@ -13,14 +13,11 @@ in
   services.anastro = {
     apid.listen = "0.0.0.0:7443";
     apid.uiDir = "/anastro-e2e/ui";
-    # The sidecar's sources as `deploy` shares them, on the image's Bun and
-    # dependencies; the image's own until the first deploy.
+    # The sidecar's build as `deploy` shares it, on the image's Node; the
+    # image's own until the first deploy.
     agentsPackage = pkgs.writeShellScriptBin "anastro-agents" ''
-      [ -f /anastro-e2e/agents/src/main.ts ] || exec ${lib.getExe agents} "$@"
-      d=$(${pkgs.coreutils}/bin/mktemp -d)
-      ${pkgs.coreutils}/bin/cp -R /anastro-e2e/agents/package.json /anastro-e2e/agents/src "$d/"
-      ${pkgs.coreutils}/bin/ln -s ${agents.nodeModules}/node_modules "$d/node_modules"
-      exec ${lib.getExe agents.bun} "$d/src/main.ts" "$@"
+      [ -f /anastro-e2e/agents/main.js ] || exec ${lib.getExe agents} "$@"
+      exec ${lib.getExe agents.nodejs} /anastro-e2e/agents/main.js "$@"
     '';
     # This machine's device key becomes the first admin.
     bootstrapAdminFile = "/anastro-e2e/bootstrap-admin";

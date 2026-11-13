@@ -336,7 +336,7 @@ async fn sidecar(fake: Shared) -> String {
                 Json(s)
             }),
         )
-        // As Bun takes up to 128 MiB.
+        // As the sidecar takes any size.
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(fake);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

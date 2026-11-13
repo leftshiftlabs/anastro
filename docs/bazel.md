@@ -1,24 +1,25 @@
 # Building with Bazel
 
-Bazel builds and tests the Rust workspace and the web UI, and cross-builds the
-nodes' binaries, from one cache that every worktree shares. Cargo, pnpm and Nix
-stay the source of truth and keep working on their own: Bazel's view of the
-workspace is derived from `Cargo.toml`, `Cargo.lock` and `web/pnpm-lock.yaml`,
-and checked.
+Bazel builds and tests the Rust workspace, the web UI and the agents sidecar,
+and cross-builds the nodes' binaries, from one cache that every worktree
+shares. Cargo, pnpm and Nix stay the source of truth and keep working on their
+own: Bazel's view of the workspace is derived from `Cargo.toml`, `Cargo.lock`
+and `pnpm-lock.yaml`, and checked.
 
 What Bazel speeds up:
 
 - **Rust.** Each crate is its own action, cached by its inputs, so an edit
   rebuilds that crate and what depends on it, and the test binaries run in
   parallel. A new worktree starts from the shared cache, with no `target/`.
-- **The web UI.** `pnpm build`, `pnpm typecheck` and `pnpm test` run as
-  cached actions over packages fetched from the lockfile; no `node_modules` is
-  installed in the worktree.
+- **The web UI and the agents sidecar.** `pnpm build`, `pnpm typecheck` and
+  `pnpm test` run as cached actions over packages fetched from the
+  workspace's one lockfile; no `node_modules` is installed in the worktree.
 - **The nodes' binaries.** Static musl builds for x86_64 and aarch64 from any
   host (zig's C toolchain, as `cargo zigbuild`), so `just kvm-cluster deploy`
   and a dev ISO (`just iso`) reuse what is already built.
 
-The agents sidecar (Bun) and the sites stay outside Bazel.
+The sites stay outside Bazel: they are deployed on their own, and nothing
+built here uses them.
 
 ## Set up
 
@@ -36,8 +37,9 @@ toolchain, Node and zig by checksum.
 | `cargo test -p anastro-api --test machines` | `just bazel-test //crates/api:machines` |
 | `cargo fmt --check`, `cargo clippy -- -D warnings` | `bazelisk build --config=fmt --config=clippy //...` |
 | `pnpm build`, `pnpm typecheck`, `pnpm test` in `web/` | `bazelisk build //web:dist`, `bazelisk test //web:typecheck //web:unit` |
+| The same in `agents/` | `bazelisk build //agents:dist`, `bazelisk test //agents:typecheck //agents:unit` |
 | `cargo zigbuild -p anastrod --target aarch64-unknown-linux-musl` | `bazelisk build --config=linux_aarch64 //crates/anastrod` |
-| `just check` (Rust and web) | `just bazel-check` |
+| `just check` | `just bazel-check` |
 
 `just kvm-cluster up` and `deploy` build with Bazel when `bazelisk` is on
 `PATH`, and with `cargo zigbuild` and pnpm when it is not.
@@ -62,7 +64,7 @@ Everywhere else the UI is not embedded, so an edit to it rebuilds no Rust.
 ## Keeping Bazel in step with Cargo
 
 A new source file, test or use of a crate already in a `Cargo.toml` needs
-nothing. A change to any `Cargo.toml`, `Cargo.lock` or `web/pnpm-lock.yaml`
+nothing. A change to any `Cargo.toml`, `Cargo.lock` or `pnpm-lock.yaml`
 needs `just bazel-sync`, committed with it. It writes `bazel/workspace.bzl`
 (each crate's targets, features and path dependencies, from `cargo metadata`)
 and `MODULE.bazel.lock`. `scripts/bazel-sync.sh --check` writes nothing and
@@ -116,3 +118,11 @@ the workspace rebuilds only its crates. Release images use that path.
   resolves (git-ignored).
 - **PATH.** Tests see `/usr/bin:/bin:/usr/sbin:/sbin` (`.bazelrc`), not the
   developer's PATH, and `DATABASE_URL` from the environment.
+- **Hoisting.** rules_js links each project's own dependencies and no
+  others, where pnpm also puts every package within reach of the rest.
+  `@types/react`, which packages use without depending on it, is hoisted to
+  the workspace's `node_modules` (`MODULE.bazel`), and the web targets
+  depend on it.
+- **The sidecar's bundle** names its modules by where esbuild found them,
+  Bazel's package store rather than `node_modules/.pnpm`; the code is the
+  same.

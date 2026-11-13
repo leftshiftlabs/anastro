@@ -11,18 +11,23 @@
 let
   fs = lib.fileset;
   pnpm = pnpm_12;
+  # What pins its dependencies: the workspace's lockfile and its package.json.
+  manifests = fs.unions [
+    ../package.json
+    ../pnpm-lock.yaml
+    ../pnpm-workspace.yaml
+    ../web/package.json
+  ];
 in
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "anastro-web";
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
 
   src = fs.toSource {
-    root = ../web;
+    root = ../.;
     fileset = fs.unions [
+      manifests
       ../web/index.html
-      ../web/package.json
-      ../web/pnpm-lock.yaml
-      ../web/pnpm-workspace.yaml
       ../web/tsconfig.json
       ../web/vite.config.ts
       ../web/playwright.config.ts
@@ -33,21 +38,18 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     ];
   };
 
-  # Update after changing web/pnpm-lock.yaml: set it to "", build, and take the hash it reports.
+  pnpmWorkspaces = [ "@anastro/web" ];
+  # Update after changing its dependencies in pnpm-lock.yaml: set it to "", build, and take the hash it reports.
   pnpmDeps = fetchPnpmDeps {
-    inherit (finalAttrs) pname version;
+    inherit (finalAttrs) pname version pnpmWorkspaces;
     # Only what pins the dependencies, so a change to the UI fetches nothing.
     src = fs.toSource {
-      root = ../web;
-      fileset = fs.unions [
-        ../web/package.json
-        ../web/pnpm-lock.yaml
-        ../web/pnpm-workspace.yaml
-      ];
+      root = ../.;
+      fileset = manifests;
     };
     inherit pnpm;
     fetcherVersion = 5;
-    hash = "sha256-hrFd57FDLtDInjhdKO5e3/ttzaZUNyvz0gJoB8Jecag=";
+    hash = "sha256-G/UiDA1GGS/8WX6AvnAcxnfpFoZzPDffA7rQUtHhLvk=";
   };
 
   nativeBuildInputs = [
@@ -58,13 +60,13 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
   buildPhase = ''
     runHook preBuild
-    pnpm build
+    pnpm --filter @anastro/web build
     runHook postBuild
   '';
 
   installPhase = ''
     runHook preInstall
-    cp -r dist $out
+    cp -r web/dist $out
     runHook postInstall
   '';
 })

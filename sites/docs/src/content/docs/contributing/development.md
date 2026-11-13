@@ -17,16 +17,15 @@ nix develop            # or `direnv allow`: .envrc is `use flake`
 ```
 
 It provides rustup (the toolchain comes from `rust-toolchain.toml`), `just`, `cargo-nextest`,
-`sqlx-cli`, Bun, Node 22, pnpm, PostgreSQL 17, `oasdiff`, `cargo-zigbuild` and Zig (static Linux
+`sqlx-cli`, Node 24, pnpm, PostgreSQL 17, `oasdiff`, `cargo-zigbuild` and Zig (static Linux
 builds for the dev clusters), `llvm-objcopy` and `vde_switch` (the VM cluster's network). It sets
 `DATABASE_URL` to the local database in `.data/pg`.
 
-Install the JavaScript dependencies once, in each place that has its own lockfile:
+Install the JavaScript dependencies once: the product UI, the agents sidecar and the sites are one
+pnpm workspace, with one lockfile at the repo root.
 
 ```sh
-pnpm install                 # the sites (the workspace at the repo root)
-(cd web && pnpm install)     # the product UI
-(cd agents && bun install)   # the agents sidecar
+pnpm install
 ```
 
 ## Run the services locally
@@ -90,7 +89,8 @@ own check: `pnpm check` at the repo root.
 
 ## The sites
 
-The public sites are a pnpm workspace at the repo root (`pnpm-workspace.yaml`):
+The public sites are part of the pnpm workspace at the repo root (`pnpm-workspace.yaml`), with
+`web/` and `agents/`:
 
 | Directory | Site | Dev server |
 | --- | --- | --- |
@@ -98,8 +98,9 @@ The public sites are a pnpm workspace at the repo root (`pnpm-workspace.yaml`):
 | `sites/landing` | The landing page (Vite) | `pnpm dev:landing` |
 | `sites/brand` | Shared brand assets: `tokens.css` and the mark, used by both | — |
 
-`pnpm build` builds every site. `web/` and `agents/` aren't part of this workspace: they keep
-their own lockfiles because Nix builds them separately (`nix/web.nix`, `nix/agents.nix`).
+`pnpm build` at the repo root builds every project, the sites with the UI and the sidecar;
+`pnpm --filter './sites/*' build` builds the sites alone. Nix builds `web/` and `agents/` from the
+same lockfile (`nix/web.nix`, `nix/agents.nix`), each fetching only its own dependencies.
 Writing guidelines for the docs are in `sites/docs/STYLE.md`.
 
 ## Repository layout
@@ -107,7 +108,7 @@ Writing guidelines for the docs are in `sites/docs/STYLE.md`.
 ```
 crates/            the Rust workspace (below)
 web/               the web UI: Vite, React 19, TanStack Router and Query, Tailwind v4
-agents/            the Pi Durable sidecar (Bun, Hono + zod-openapi)
+agents/            the Pi Durable sidecar (Node, Hono + zod-openapi)
 api/openapi/       committed OpenAPI documents
 api/policies/      Cedar schemas and policies generated from the documents' x-roles
 schema/            JSON Schema for anastro.toml

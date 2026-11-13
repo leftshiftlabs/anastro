@@ -1,5 +1,9 @@
 // The anastro-agents unit (§14.9): `machined` runs it on control-plane nodes.
+import { readFile } from "node:fs/promises";
+import type { Server } from "node:http";
 import { hostname } from "node:os";
+import { serve } from "@hono/node-server";
+import { Agent } from "undici";
 import { anastrod } from "./anastrod/client";
 import { openSocket } from "./browser";
 import { createApp } from "./app";
@@ -23,11 +27,12 @@ const apidSocket = env("ANASTRO_APID_AGENTS_SOCKET", "/run/anastro-agents/apid.s
 
 const sql = connect(env("ANASTRO_DATABASE_URL"), {
   password: process.env.ANASTRO_DATABASE_PASSWORD_FILE
-    ? (await Bun.file(process.env.ANASTRO_DATABASE_PASSWORD_FILE).text()).trimEnd()
+    ? (await readFile(process.env.ANASTRO_DATABASE_PASSWORD_FILE, "utf8")).trimEnd()
     : undefined,
 });
+const apidAgents = new Agent({ connect: { socketPath: apidSocket } });
 const tokens = new ThreadTokens((thread) =>
-  fetch(`http://apid/v1/threads/${thread}/token`, { method: "POST", unix: apidSocket } as RequestInit),
+  fetch(`http://apid/v1/threads/${thread}/token`, { method: "POST", dispatcher: apidAgents } as RequestInit),
 );
 const host = new Host({
   sql,
@@ -48,12 +53,16 @@ const commands = new Commands(sql, host);
 await commands.start();
 host.startRecovery();
 
-const server = Bun.serve({ port, hostname: listen, idleTimeout: 0, fetch: createApp(host, commands).fetch });
-console.log(`anastro-agents listening on http://${listen}:${server.port}`);
+const server = serve({ port, hostname: listen, fetch: createApp(host, commands).fetch }, (info) =>
+  console.log(`anastro-agents listening on http://${listen}:${info.port}`),
+) as Server;
 
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, async () => {
-    await server.stop();
+    // Requests in flight get a few seconds; event streams, which never end on their own, are cut then.
+    const closed = new Promise((resolve) => server.close(resolve));
+    setTimeout(() => server.closeAllConnections(), 5_000).unref();
+    await closed;
     await commands.stop();
     // Release the leases: another node takes the threads over at once rather than after they expire.
     await host.stop();

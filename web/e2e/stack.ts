@@ -79,10 +79,11 @@ export default async function stack() {
   const apid = `http://127.0.0.1:${PORT}`;
   await until("apid", async () => (await fetch(`${apid}/healthz`)).ok);
   await until("the first admin", async () => sql("select count(*) from auth.users") === "1");
+  // Its build (`pnpm build` in agents/), on the Node running this.
   run(
     "agents",
-    "bun",
-    ["src/main.ts"],
+    process.execPath,
+    ["dist/main.js"],
     {
       ANASTRO_AGENTS_PORT: String(AGENTS_PORT),
       ANASTRO_APID_URL: apid,

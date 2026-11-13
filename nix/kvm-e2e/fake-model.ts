@@ -12,7 +12,9 @@
 // `done`, with the last tool result. Lines that are neither are ignored, so a
 // steering message replaces what was left of the one before.
 //
-//   bun fake-model.ts   (ANASTRO_E2E_MODEL_PORT, default 7480)
+//   node fake-model.ts   (ANASTRO_E2E_MODEL_PORT, default 7480)
+
+import { createServer } from "node:http";
 
 type Part = { type: string; text?: string };
 type Message = {
@@ -100,22 +102,31 @@ function reply(model: string, messages: Message[], stream: boolean): Response {
   return new Response(body, { headers: { "content-type": "text/event-stream" } });
 }
 
-Bun.serve({
-  port,
-  hostname: "127.0.0.1",
-  async fetch(req) {
-    const url = new URL(req.url);
-    if (req.headers.get("authorization") !== `Bearer ${KEY}`) {
-      return Response.json({ error: { message: "bad key", type: "invalid_request_error" } }, { status: 401 });
-    }
-    if (req.method === "GET" && url.pathname === "/v1/models") {
-      return Response.json({ object: "list", data: [{ id: "e2e", object: "model", owned_by: "e2e" }] });
-    }
-    if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
-      const body = (await req.json()) as { model: string; messages: Message[]; stream?: boolean };
-      return reply(body.model, body.messages, body.stream === true);
-    }
-    return new Response("not found", { status: 404 });
-  },
-});
-console.log(`fake model on http://127.0.0.1:${port}/v1 (key ${KEY})`);
+async function handle(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  if (req.headers.get("authorization") !== `Bearer ${KEY}`) {
+    return Response.json({ error: { message: "bad key", type: "invalid_request_error" } }, { status: 401 });
+  }
+  if (req.method === "GET" && url.pathname === "/v1/models") {
+    return Response.json({ object: "list", data: [{ id: "e2e", object: "model", owned_by: "e2e" }] });
+  }
+  if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+    const body = (await req.json()) as { model: string; messages: Message[]; stream?: boolean };
+    return reply(body.model, body.messages, body.stream === true);
+  }
+  return new Response("not found", { status: 404 });
+}
+
+createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const r = await handle(
+    new Request(`http://127.0.0.1:${port}${req.url}`, {
+      method: req.method,
+      headers: req.headers as Record<string, string>,
+      body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
+    }),
+  );
+  res.writeHead(r.status, Object.fromEntries(r.headers));
+  res.end(Buffer.from(await r.arrayBuffer()));
+}).listen(port, "127.0.0.1", () => console.log(`fake model on http://127.0.0.1:${port}/v1 (key ${KEY})`));

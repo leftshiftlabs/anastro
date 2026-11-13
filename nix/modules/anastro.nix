@@ -251,7 +251,7 @@ in
       type = types.package;
       default = pkgs.callPackage ../agents.nix { };
       defaultText = lib.literalExpression "pkgs.callPackage ./nix/agents.nix { }";
-      description = "The Pi Durable sidecar (`anastro-agents`, §14.9), with the Bun it runs on.";
+      description = "The Pi Durable sidecar (`anastro-agents`, §14.9), with the Node it runs on.";
     };
 
     opCli = mkOption {
@@ -585,7 +585,7 @@ in
     # §14.9: the Pi Durable sidecar, when the config turns threads on. It
     # talks to apid on this node (loopback and its socket) and to Postgres,
     # in a slice of its own so busy threads can't starve Postgres. No
-    # MemoryDenyWriteExecute: Bun's JIT writes code.
+    # MemoryDenyWriteExecute: Node's JIT writes code.
     systemd.slices.anastro-agents = {
       description = "Anastro agents sidecar";
       sliceConfig = {

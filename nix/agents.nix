@@ -1,72 +1,81 @@
-# The anastro-agents sidecar (§14.9): its TypeScript sources and production
-# dependencies, run by the Bun the image pins. No build step: Bun runs the
-# sources as they are.
+# The anastro-agents sidecar (§14.9): its TypeScript bundled with its
+# dependencies into one file (`pnpm build` in agents/), run by the image's
+# Node.
 {
   lib,
   stdenvNoCC,
-  bun,
+  nodejs,
+  pnpm_12,
+  fetchPnpmDeps,
+  pnpmConfigHook,
   makeWrapper,
 }:
 
 let
   fs = lib.fileset;
+  pnpm = pnpm_12;
+  # What pins its dependencies: the workspace's lockfile and its package.json.
+  manifests = fs.unions [
+    ../package.json
+    ../pnpm-lock.yaml
+    ../pnpm-workspace.yaml
+    ../agents/package.json
+  ];
+in
+stdenvNoCC.mkDerivation (finalAttrs: {
+  pname = "anastro-agents";
+  version = "0.1.0";
+
   src = fs.toSource {
-    root = ../agents;
+    root = ../.;
     fileset = fs.unions [
-      ../agents/package.json
-      ../agents/bun.lock
+      manifests
       ../agents/tsconfig.json
       (fs.difference ../agents/src (fs.fileFilter (f: lib.hasSuffix ".test.ts" f.name) ../agents/src))
     ];
   };
 
-  # The production dependencies, as `bun install` lays them out from the
-  # lockfile. None of them is platform-specific, so one hash serves both
-  # architectures; update it when bun.lock changes.
-  nodeModules = stdenvNoCC.mkDerivation {
-    pname = "anastro-agents-node-modules";
-    version = "0.1.0";
+  pnpmWorkspaces = [ "@anastro/agents" ];
+  # Update after changing its dependencies in pnpm-lock.yaml: set it to "",
+  # build, and take the hash it reports. None of them is platform-specific,
+  # so one hash serves every architecture.
+  pnpmDeps = fetchPnpmDeps {
+    inherit (finalAttrs) pname version pnpmWorkspaces;
+    # Only what pins the dependencies, so a change to the sources fetches nothing.
     src = fs.toSource {
-      root = ../agents;
-      fileset = fs.unions [
-        ../agents/package.json
-        ../agents/bun.lock
-      ];
+      root = ../.;
+      fileset = manifests;
     };
-    nativeBuildInputs = [ bun ];
-    dontConfigure = true;
-    buildPhase = ''
-      export HOME=$TMPDIR
-      bun install --frozen-lockfile --production --ignore-scripts --no-progress
-    '';
-    installPhase = ''
-      mkdir -p $out
-      cp -R node_modules $out/
-    '';
-    dontFixup = true;
-    outputHashMode = "recursive";
-    outputHashAlgo = "sha256";
-    outputHash = "sha256-PA9PgfXDFlQf27XWYgx5NnbHNpwgiPjSXqaFibMeDmU=";
+    inherit pnpm;
+    fetcherVersion = 5;
+    hash = "sha256-L+RIb/ModnyOJ1WxVek+qYMU/sMLAHKRjhg/JAY1IfQ=";
   };
-in
-stdenvNoCC.mkDerivation {
-  pname = "anastro-agents";
-  version = "0.1.0";
-  inherit src;
-  nativeBuildInputs = [ makeWrapper ];
-  dontConfigure = true;
-  dontBuild = true;
-  installPhase = ''
-    mkdir -p $out/lib/anastro-agents $out/bin
-    cp -R package.json src $out/lib/anastro-agents/
-    ln -s ${nodeModules}/node_modules $out/lib/anastro-agents/node_modules
-    makeWrapper ${lib.getExe bun} $out/bin/anastro-agents \
-      --add-flags "$out/lib/anastro-agents/src/main.ts"
+
+  nativeBuildInputs = [
+    nodejs
+    pnpm
+    pnpmConfigHook
+    makeWrapper
+  ];
+
+  buildPhase = ''
+    runHook preBuild
+    pnpm --filter @anastro/agents build
+    runHook postBuild
   '';
-  passthru = { inherit nodeModules bun; };
+
+  installPhase = ''
+    runHook preInstall
+    install -Dm644 agents/dist/main.js $out/lib/anastro-agents/main.js
+    makeWrapper ${lib.getExe nodejs} $out/bin/anastro-agents \
+      --add-flags "$out/lib/anastro-agents/main.js"
+    runHook postInstall
+  '';
+
+  passthru = { inherit nodejs; };
   meta = {
     description = "Anastro's Pi Durable sidecar";
     license = lib.licenses.asl20;
     mainProgram = "anastro-agents";
   };
-}
+})
