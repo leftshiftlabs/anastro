@@ -48,19 +48,19 @@ settings, extend the configuration from a small file kept outside the repository
 
 ```nix
 # node-image.nix
-{ arch ? "x86_64", version, keys ? null }:
+{ arch ? "x86_64", version, publicKeys ? null }:
 let
   anastro = builtins.getFlake "git+file:///path/to/anastro";
   node = anastro.nixosConfigurations."node-${arch}".extendModules {
-    modules = [ { anastro.image = { inherit version; secureBoot.keys = keys; }; } ];
+    modules = [ { anastro.image = { inherit version; secureBoot.publicKeys = publicKeys; }; } ];
   };
 in
 node.config.system.build
 ```
 
 ```sh
-nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anastro-keys installer
-nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anastro-keys release
+nix build --impure -f node-image.nix --argstr version 2 \
+  --arg publicKeys /secure/anastro-keys/public installer -o result-unsigned
 ```
 
 `git+file:` builds what's committed in your clone. The options under `anastro.image`:
@@ -69,7 +69,7 @@ nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anast
 |---|---|---|
 | `version` | `"1"` | The image's version: in the UKI's name and the partition labels, and what `anastroctl cluster upgrade --version` names |
 | `epoch` | `1` | Raise it for a release that older ones must never replace, such as a security fix |
-| `secureBoot.keys` | none | A keys directory, below |
+| `secureBoot.publicKeys` | none | The public key directory, below. It must contain no private keys |
 | `secureBoot.enroll` | `"if-safe"` | When systemd-boot enrolls the keys: `off`, `manual`, `if-safe` or `force` |
 | `slotSize` | `"3G"` | Size of each of the two OS slots |
 
@@ -86,29 +86,53 @@ firmware booted an image signed with your keys.
    nix run .#secureboot-keys -- /secure/anastro-keys
    ```
 
-   This writes a PK, KEK and db (keys and certificates), the signed EFI variables that enroll them
-   (`PK.auth`, `KEK.auth`, `db.auth`), and the PCR signing key pair
-   (`tpm2-pcr-private-key.pem`, `tpm2-pcr-public-key.pem`).
+   This creates two directories. `public` contains the certificates, the signed EFI variables that
+   enroll them (`PK.auth`, `KEK.auth`, `db.auth`), and the PCR public key. `private` contains every
+   private key. Keep `private` on the local signing machine. Do not add it to a Nix expression, Git,
+   a remote builder, or a binary cache.
 
-2. Build the installer and every release with `secureBoot.keys` set to that directory.
+2. Build an unsigned installer with `secureBoot.publicKeys` set to the public directory. Nix may
+   copy this directory to its store because it contains no secrets.
 
-3. On each node, put the firmware's Secure Boot into setup mode, boot the installer, and pick the
+   ```sh
+   nix build --impure -f node-image.nix --argstr version 2 \
+     --arg publicKeys /secure/anastro-keys/public installer -o result-unsigned
+   ```
+
+3. Build the signing command, then run it locally. The private directory is a runtime argument. Nix
+   never evaluates it or passes it to a builder, and the command refuses keys under `/nix/store`.
+
+   ```sh
+   signer=$(nix build --no-link --print-out-paths --impure -f node-image.nix \
+     --argstr version 2 --arg publicKeys /secure/anastro-keys/public secureBootSign)
+   "$signer/bin/anastro-secureboot-sign" /secure/anastro-keys/private \
+     installer result-unsigned installer-2
+   ```
+
+   The signed artifact is `installer-2/anastro-installer.raw`. Use `image`, `iso`, or `release` in
+   place of `installer` when signing those outputs. Signing writes outside the Nix store, runs only
+   on the local machine, and produces no cacheable derivation.
+
+4. On each node, put the firmware's Secure Boot into setup mode, boot the installer, and pick the
    enroll entry in systemd-boot's menu (hold a key while it starts to see the menu). In a VM whose
    firmware is in setup mode, systemd-boot enrolls the keys on its own and reboots.
 
-4. Set `secure_boot = true` under `[node.boot]` in the node's file. The node then reports
+5. Set `secure_boot = true` under `[node.boot]` in the node's file. The node then reports
    `secure-boot` failing unless the firmware booted it with Secure Boot on, so a release that boots
    without it is never kept.
 
 </Steps>
 
-:::danger[Keep the keys and use the same ones forever]
+:::danger[Rotate keys from the old workflow]
+- If you ever passed the old combined directory through `secureBoot.keys`, assume every private key
+  in it was copied to a world-readable Nix store and may have reached remote builders or caches.
+  Rotate the PK, KEK, db, and PCR key before using this workflow. Reinstall nodes to move them to the
+  new PCR key. Deleting the local store path does not retract a key from builders or caches.
 - Every release must be signed with the same keys as the installer. A node's data partition opens
   only for images whose PCR key it was sealed to, and **the PCR key can't be rotated**. A release
   signed with other keys fails to open it and the node falls back to the version before.
-- `db.key` and `tpm2-pcr-private-key.pem` are copied into the Nix store of the machine that builds
-  the image. Build on a machine kept for it. `PK.key` and `KEK.key` aren't needed to build; keep
-  them offline.
+- After rotation and reinstall, keep `PK.key` and `KEK.key` offline. The local signing step needs only
+  `db.key` and `tpm2-pcr-private-key.pem`.
 :::
 
 Without keys, the data partition is sealed to the TPM's Secure Boot state alone (PCR 7).
@@ -120,8 +144,12 @@ a later `version` than the nodes run, then sign it with the operator key that's 
 `cluster.operator_keys`:
 
 ```sh
-nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anastro-keys release
-cp -rL result release-2 && chmod -R u+w release-2
+nix build --impure -f node-image.nix --argstr version 2 \
+  --arg publicKeys /secure/anastro-keys/public release -o result-unsigned
+signer=$(nix build --no-link --print-out-paths --impure -f node-image.nix \
+  --argstr version 2 --arg publicKeys /secure/anastro-keys/public secureBootSign)
+"$signer/bin/anastro-secureboot-sign" /secure/anastro-keys/private \
+  release result-unsigned release-2
 anastroctl cluster release sign release-2
 ```
 

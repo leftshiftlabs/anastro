@@ -1,0 +1,235 @@
+{
+  coreutils,
+  lib,
+  mtools,
+  openssl,
+  python3,
+  sbsigntool,
+  systemdUkify,
+  writeShellApplication,
+  xorriso,
+  bootEfi,
+  imageFile,
+  installerUki,
+  installerUkiFile,
+  isoLabel,
+  isoUki,
+  publicKeys,
+  systemdBoot,
+  uki,
+  ukiFile,
+  version,
+}:
+
+writeShellApplication {
+  name = "anastro-secureboot-sign";
+  runtimeInputs = [
+    coreutils
+    mtools
+    openssl
+    python3
+    sbsigntool
+    systemdUkify
+    xorriso
+  ];
+  text = ''
+    usage() {
+      echo "usage: anastro-secureboot-sign <private-keys> <image|installer|iso|release> <unsigned-input> <output>" >&2
+      exit 2
+    }
+
+    [ "$#" -eq 4 ] || usage
+    private_keys=$1
+    kind=$2
+    source=$3
+    output=$4
+
+    case "$kind" in
+      image|installer|iso|release) ;;
+      *) usage ;;
+    esac
+    case "$private_keys" in
+      /*) ;;
+      *) echo "private key directory must be an absolute path" >&2; exit 2 ;;
+    esac
+    case "$private_keys" in
+      /nix/store/*) echo "refusing private keys from the Nix store" >&2; exit 1 ;;
+    esac
+    [ -d "$private_keys" ] || { echo "private key directory does not exist" >&2; exit 1; }
+    [ -e "$output" ] && { echo "output already exists: $output" >&2; exit 1; }
+
+    db_key=$private_keys/db.key
+    pcr_key=$private_keys/tpm2-pcr-private-key.pem
+    for key in "$db_key" "$pcr_key"; do
+      [ -f "$key" ] || { echo "missing private signing key: ''${key##*/}" >&2; exit 1; }
+      mode=$(stat -c '%a' "$key")
+      if (( (8#$mode & 077) != 0 )); then
+        echo "private signing key ''${key##*/} must not be readable by group or other users" >&2
+        exit 1
+      fi
+    done
+
+    umask 077
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+
+    # Refuse a mismatched public/private split before producing any artifact.
+    openssl pkey -in "$db_key" -pubout -outform DER >"$work/db-private.pub"
+    openssl x509 -in ${publicKeys}/db.crt -pubkey -noout \
+      | openssl pkey -pubin -outform DER >"$work/db-public.pub"
+    cmp -s "$work/db-private.pub" "$work/db-public.pub" || {
+      echo "db.key does not match the configured public db certificate" >&2
+      exit 1
+    }
+    openssl pkey -in "$pcr_key" -pubout -outform DER >"$work/pcr-private.pub"
+    openssl pkey -pubin -in ${publicKeys}/tpm2-pcr-public-key.pem -outform DER >"$work/pcr-public.pub"
+    cmp -s "$work/pcr-private.pub" "$work/pcr-public.pub" || {
+      echo "PCR private key does not match the configured PCR public key" >&2
+      exit 1
+    }
+
+    python3 - ${uki}/${ukiFile}.pcrs "$pcr_key" "$work/pcrs.json" <<'PY'
+    import base64
+    import json
+    import subprocess
+    import sys
+
+    source, private_key, output = sys.argv[1:]
+    with open(source, encoding="utf-8") as f:
+        policies = json.load(f)
+    for bank, entries in policies.items():
+        for entry in entries:
+            digest = base64.b16decode(entry["pol"].upper())
+            signature = subprocess.run(
+                ["openssl", "dgst", f"-{bank}", "-sign", private_key],
+                input=digest,
+                check=True,
+                capture_output=True,
+            ).stdout
+            entry["sig"] = base64.b64encode(signature).decode()
+    with open(output, "w", encoding="utf-8") as f:
+        json.dump(policies, f, separators=(",", ":"), sort_keys=True)
+    PY
+
+    ukify build \
+      --join-pcrsig=${uki}/${ukiFile} \
+      --pcrsig="@$work/pcrs.json" \
+      --output="$work/uki-pcr.efi"
+    sbsign --key "$db_key" --cert ${publicKeys}/db.crt \
+      --output "$work/${ukiFile}" "$work/uki-pcr.efi"
+    sbsign --key "$db_key" --cert ${publicKeys}/db.crt \
+      --output "$work/installer-${installerUkiFile}" ${installerUki}/${installerUkiFile}
+    sbsign --key "$db_key" --cert ${publicKeys}/db.crt \
+      --output "$work/iso-${installerUkiFile}" ${isoUki}/${installerUkiFile}
+    sbsign --key "$db_key" --cert ${publicKeys}/db.crt \
+      --output "$work/systemd-boot.efi" ${systemdBoot}
+
+    for signed in "$work/${ukiFile}" "$work/installer-${installerUkiFile}" "$work/iso-${installerUkiFile}" "$work/systemd-boot.efi"; do
+      sbverify --cert ${publicKeys}/db.crt "$signed" >/dev/null
+    done
+
+    patch_esp() {
+      local image=$1
+      local prefix=$2
+      mcopy -o -i "$image@@1M" "$work/systemd-boot.efi" "::$prefix${bootEfi}"
+    }
+
+    verify_esp() {
+      local image=$1
+      local path=$2
+      local expected=$3
+      local extracted
+      extracted=$work/check-$(basename "$path")
+      rm -f "$extracted"
+      mcopy -i "$image@@1M" "::$path" "$extracted"
+      cmp -s "$extracted" "$expected" || {
+        echo "unsigned input does not match this signing configuration: $path" >&2
+        exit 1
+      }
+    }
+
+    copy_image() {
+      [ -f "$source/${imageFile}" ] || { echo "unsigned image is missing ${imageFile}" >&2; exit 1; }
+      mkdir -p "$output"
+      cp --reflink=auto "$source/${imageFile}" "$output/${imageFile}"
+      chmod u+w "$output/${imageFile}"
+      verify_esp "$output/${imageFile}" "${bootEfi}" ${systemdBoot}
+      verify_esp "$output/${imageFile}" "/EFI/Linux/${ukiFile}" ${uki}/${ukiFile}
+      patch_esp "$output/${imageFile}" ""
+      mcopy -o -i "$output/${imageFile}@@1M" "$work/${ukiFile}" "::/EFI/Linux/${ukiFile}"
+    }
+
+    copy_installer() {
+      [ -f "$source/anastro-installer.raw" ] || { echo "unsigned installer is missing anastro-installer.raw" >&2; exit 1; }
+      mkdir -p "$output"
+      cp --reflink=auto -L "$source/anastro-installer.raw" "$output/anastro-installer.raw"
+      chmod u+w "$output/anastro-installer.raw"
+      verify_esp "$output/anastro-installer.raw" "${bootEfi}" ${systemdBoot}
+      verify_esp "$output/anastro-installer.raw" "/EFI/Linux/${installerUkiFile}" ${installerUki}/${installerUkiFile}
+      verify_esp "$output/anastro-installer.raw" "/anastro${bootEfi}" ${systemdBoot}
+      verify_esp "$output/anastro-installer.raw" "/anastro/EFI/Linux/${ukiFile}" ${uki}/${ukiFile}
+      patch_esp "$output/anastro-installer.raw" ""
+      patch_esp "$output/anastro-installer.raw" "/anastro"
+      mcopy -o -i "$output/anastro-installer.raw@@1M" "$work/installer-${installerUkiFile}" "::/EFI/Linux/${installerUkiFile}"
+      mcopy -o -i "$output/anastro-installer.raw@@1M" "$work/${ukiFile}" "::/anastro/EFI/Linux/${ukiFile}"
+    }
+
+    copy_iso() {
+      local name=anastro-installer_${version}.iso
+      [ -f "$source/$name" ] || { echo "unsigned ISO is missing $name" >&2; exit 1; }
+      mkdir "$work/iso"
+      xorriso -osirrox on -indev "$source/$name" -extract / "$work/iso" >/dev/null 2>&1
+      cmp -s "$work/iso/anastro${bootEfi}" ${systemdBoot} || {
+        echo "unsigned ISO does not match this signing configuration: systemd-boot" >&2
+        exit 1
+      }
+      cmp -s "$work/iso/anastro/EFI/Linux/${ukiFile}" ${uki}/${ukiFile} || {
+        echo "unsigned ISO does not match this signing configuration: installed UKI" >&2
+        exit 1
+      }
+      mcopy -i "$work/iso/esp.img" "::${bootEfi}" "$work/iso-systemd-boot.efi"
+      mcopy -i "$work/iso/esp.img" "::/EFI/Linux/${installerUkiFile}" "$work/iso-installer.efi"
+      cmp -s "$work/iso-systemd-boot.efi" ${systemdBoot} || {
+        echo "unsigned ISO does not match this signing configuration: boot image" >&2
+        exit 1
+      }
+      cmp -s "$work/iso-installer.efi" ${isoUki}/${installerUkiFile} || {
+        echo "unsigned ISO does not match this signing configuration: installer UKI" >&2
+        exit 1
+      }
+      chmod -R u+w "$work/iso"
+      mcopy -o -i "$work/iso/esp.img" "$work/systemd-boot.efi" "::${bootEfi}"
+      mcopy -o -i "$work/iso/esp.img" "$work/iso-${installerUkiFile}" "::/EFI/Linux/${installerUkiFile}"
+      install -m 0644 "$work/systemd-boot.efi" "$work/iso/anastro${bootEfi}"
+      install -m 0644 "$work/${ukiFile}" "$work/iso/anastro/EFI/Linux/${ukiFile}"
+      mkdir -p "$output"
+      xorriso -as mkisofs -o "$output/$name" \
+        -iso-level 3 -rational-rock -volid "$(cat ${isoLabel})" \
+        -e /esp.img -no-emul-boot -efi-boot-part --efi-boot-image \
+        "$work/iso"
+    }
+
+    copy_release() {
+      [ -f "$source/${ukiFile}" ] || { echo "unsigned release is missing ${ukiFile}" >&2; exit 1; }
+      cmp -s "$source/${ukiFile}" ${uki}/${ukiFile} || {
+        echo "unsigned release does not match this signing configuration" >&2
+        exit 1
+      }
+      mkdir -p "$output"
+      cp -aL "$source/." "$output/"
+      chmod -R u+w "$output"
+      install -m 0644 "$work/${ukiFile}" "$output/${ukiFile}"
+      rm -f "$output/SHA256SUMS" "$output/SHA256SUMS.sig"
+      (cd "$output" && sha256sum * >SHA256SUMS)
+    }
+
+    case "$kind" in
+      image) copy_image ;;
+      installer) copy_installer ;;
+      iso) copy_iso ;;
+      release) copy_release ;;
+    esac
+    echo "wrote signed $kind to $output"
+  '';
+  meta.platforms = lib.platforms.linux;
+}

@@ -220,6 +220,7 @@ nix/
   web.nix          the web UI build that anastrod embeds
   agents.nix       the agents sidecar build
   secureboot-keys.nix  `nix run .#secureboot-keys -- <dir>`: Secure Boot and PCR keys
+  secureboot-sign.nix  local signing of unsigned images without putting private keys in Nix
   modules/         the node image: anastro.nix (services), image.nix (disk image, UKI, installer, ISO), slim.nix
   cluster.nix      a config repo as one QEMU VM per node on a shared network
   clusters/        config repos for the VM clusters: single, ha

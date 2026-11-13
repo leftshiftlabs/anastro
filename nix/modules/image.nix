@@ -21,11 +21,12 @@
 # loop devices for dm-verity to check, and its ESP is El Torito's boot image
 # (and a GPT partition, so it boots from a USB stick too).
 #
-# With anastro.image.secureBoot.keys, systemd-boot and the UKIs are signed for
-# Secure Boot (§3.3), and the ESPs carry the keys for systemd-boot to enroll.
-# The installed UKI (not the installer's) also carries its PCR 11 values signed
-# with the keys' PCR key, once for each epoch up to the image's: /var's key is
-# sealed to one epoch's signatures, so a UKI of an earlier epoch can't open it.
+# With anastro.image.secureBoot.publicKeys, the reproducible image carries the
+# public enrollment material and an unsigned PCR policy. The private db and PCR
+# keys are supplied only to system.build.secureBootSign at runtime; that local
+# command signs copies outside the Nix store. The installed UKI (not the
+# installer's) carries its PCR 11 values signed once for each epoch up to the
+# image's, so a UKI of an earlier epoch can't open /var.
 {
   config,
   lib,
@@ -43,35 +44,66 @@ let
   # The hash tree for a full slot, with room to spare.
   veritySize = "64M";
 
-  keys = cfg.secureBoot.keys;
-  sbsign = src: dst: "sbsign --key ${keys}/db.key --cert ${keys}/db.crt --output ${dst} ${src}";
+  legacyKeys = cfg.secureBoot.keys;
+  suppliedPublicKeys = cfg.secureBoot.publicKeys;
+  requiredPublicFiles = [
+    "PK.auth"
+    "KEK.auth"
+    "db.auth"
+    "db.crt"
+    "tpm2-pcr-public-key.pem"
+  ];
+  privateKeyNames = [
+    "PK.key"
+    "KEK.key"
+    "db.key"
+    "tpm2-pcr-private-key.pem"
+  ];
+  publicFilesPresent =
+    suppliedPublicKeys == null
+    || lib.all (name: builtins.pathExists (suppliedPublicKeys + "/${name}")) requiredPublicFiles;
+  publicDirectorySafe =
+    suppliedPublicKeys == null
+    || lib.all (name: !(builtins.pathExists (suppliedPublicKeys + "/${name}"))) privateKeyNames;
+  legacyKeysMessage = "anastro.image.secureBoot.keys is unsafe and has been removed; rotate keys previously passed through it, set secureBoot.publicKeys to the new public directory, and use system.build.secureBootSign with the private directory at runtime";
+  missingPublicFilesMessage = "anastro.image.secureBoot.publicKeys must contain PK.auth, KEK.auth, db.auth, db.crt and tpm2-pcr-public-key.pem";
+  unsafePublicDirectoryMessage = "anastro.image.secureBoot.publicKeys contains private keys or the old combined key layout; rotate exposed keys and pass only the public directory";
+  # Assertions protect normal NixOS evaluation. These throws also protect
+  # callers that evaluate system.build.image or another output directly.
+  publicKeys =
+    if legacyKeys != null then
+      throw legacyKeysMessage
+    else if !publicDirectorySafe then
+      throw unsafePublicDirectoryMessage
+    else if !publicFilesPresent then
+      throw missingPublicFilesMessage
+    else
+      suppliedPublicKeys;
+  secureBootEnabled = publicKeys != null;
 
   # /var's TPM policy: PCR 7, and PCR 11 as any UKI measures it whose PCR 11
   # values the PCR key signed for this epoch (policy reference
-  # anastro-epoch-<n>). The public key on its own: the node's store must not
-  # hold the keys directory.
-  pcrPublicKey = pkgs.runCommand "tpm2-pcr-public-key.pem" { } ''
-    cp ${keys}/tpm2-pcr-public-key.pem $out
-  '';
+  # anastro-epoch-<n>). Only the public key enters the image's store closure.
+  pcrPublicKey = "${publicKeys}/tpm2-pcr-public-key.pem";
   policyref = epoch: "anastro-epoch-${toString epoch}";
   tpm2Args = [
     "--tpm2-pcrs=7"
   ]
-  ++ lib.optionals (keys != null) [
+  ++ lib.optionals secureBootEnabled [
     "--tpm2-public-key=${pcrPublicKey}"
     "--tpm2-public-key-pcrs=11"
     "--tpm2-public-key-policyref=${policyref cfg.epoch}"
   ];
-  # ukify's: the PCR 11 values for each boot phase from entering the initrd
-  # on, signed for every epoch up to this one, so a node sealed to any of them
-  # opens /var with this UKI.
-  pcrSign = toString (
+  # Ask ukify for the unsigned policy digests. The local signer fills their
+  # signatures and joins the .pcrsig section before applying the db signature.
+  pcrPolicy = toString (
     [
       "--pcr-banks=sha256"
       "--pcrpkey=${pcrPublicKey}"
+      "--policy-digest"
+      "--json=short"
     ]
     ++ lib.concatMap (epoch: [
-      "--pcr-private-key=${keys}/tpm2-pcr-private-key.pem"
       "--pcr-public-key=${pcrPublicKey}"
       "--policyref=${policyref epoch}"
     ]) (lib.range 1 cfg.epoch)
@@ -82,20 +114,11 @@ let
       timeout 0
       editor no
     ''
-    + lib.optionalString (keys != null) ''
+    + lib.optionalString secureBootEnabled ''
       secure-boot-enroll ${cfg.secureBoot.enroll}
     ''
   );
-  systemdBoot =
-    let
-      unsigned = "${pkgs.systemd}/lib/systemd/boot/efi/systemd-boot${efiArch}.efi";
-    in
-    if keys == null then
-      unsigned
-    else
-      pkgs.runCommand "systemd-boot${efiArch}.efi" {
-        nativeBuildInputs = [ pkgs.buildPackages.sbsigntool ];
-      } (sbsign unsigned "$out");
+  systemdBoot = "${pkgs.systemd}/lib/systemd/boot/efi/systemd-boot${efiArch}.efi";
   bootEfi = "/EFI/BOOT/BOOT${lib.toUpper efiArch}.EFI";
   # An ESP's files: systemd-boot, its settings and the Secure Boot keys it
   # enrolls, under `prefix`.
@@ -105,9 +128,9 @@ let
       "${prefix}${bootEfi}".source = systemdBoot;
       "${prefix}/loader/loader.conf".source = loaderConf;
     }
-    // lib.optionalAttrs (keys != null) (
+    // lib.optionalAttrs secureBootEnabled (
       lib.genAttrs' [ "PK" "KEK" "db" ] (
-        k: lib.nameValuePair "${prefix}/loader/keys/auto/${k}.auth" { source = "${keys}/${k}.auth"; }
+        k: lib.nameValuePair "${prefix}/loader/keys/auto/${k}.auth" { source = "${publicKeys}/${k}.auth"; }
       )
     );
 
@@ -191,8 +214,7 @@ let
         nativeBuildInputs = [
           pkgs.buildPackages.jq
           pkgs.buildPackages.systemdUkify
-        ]
-        ++ lib.optional (keys != null) pkgs.buildPackages.sbsigntool;
+        ];
       }
       ''
         ${verityVars}
@@ -200,16 +222,18 @@ let
         ukify build \
           --config=${config.boot.uki.configFile} \
           --cmdline="init=${config.system.build.toplevel}/init ${toString config.boot.kernelParams} usrhash=$usrhash ${extra}" \
-          ${lib.optionalString (pcr && keys != null) pcrSign} \
-          --output=uki.efi
-        ${if keys == null then "mv uki.efi $out/${file}" else sbsign "uki.efi" "$out/${file}"}
+          ${lib.optionalString (pcr && secureBootEnabled) pcrPolicy} \
+          --output=$out/${file} ${lib.optionalString (pcr && secureBootEnabled) "> $out/${file}.pcrs"}
       '';
 
   # The installer's UKI: the same system, from the installer's own copies of
   # the store and hash partitions, with machined in install mode. Its PCR 11
   # values aren't signed: signed with the same db key, it would otherwise open
   # an installed node's /var.
-  installerUki = mkUki installerUkiFile "systemd.verity_usr_data=PARTUUID=$(installer_uuid $datauuid) systemd.verity_usr_hash=PARTUUID=$(installer_uuid $hashuuid) anastro.installer systemd.setenv=ANASTRO_INSTALL=${payload}" false;
+  installerUki =
+    mkUki installerUkiFile
+      "systemd.verity_usr_data=PARTUUID=$(installer_uuid $datauuid) systemd.verity_usr_hash=PARTUUID=$(installer_uuid $hashuuid) anastro.installer systemd.setenv=ANASTRO_INSTALL=${payload}"
+      false;
 
   # The installer's ESP: what it boots, and under /anastro the installed
   # node's ESP (systemd-boot only looks in /EFI/Linux).
@@ -253,7 +277,10 @@ let
 
   # The ISO's UKI: the installer's, its store from the ISO with this volume ID
   # (anastro.iso=) rather than from partitions.
-  isoUki = mkUki installerUkiFile "systemd.verity_usr_data=${isoStore} systemd.verity_usr_hash=${isoVerity} anastro.installer anastro.iso=$isolabel systemd.setenv=ANASTRO_INSTALL=${payload}" false;
+  isoUki =
+    mkUki installerUkiFile
+      "systemd.verity_usr_data=${isoStore} systemd.verity_usr_hash=${isoVerity} anastro.installer anastro.iso=$isolabel systemd.setenv=ANASTRO_INSTALL=${payload}"
+      false;
 
   # Shell that puts espFiles-style `files` under `dir`.
   installFiles =
@@ -293,16 +320,26 @@ in
       '';
     };
 
+    # Kept only to turn the old, dangerous interface into a direct migration
+    # error. `raw` avoids coercing a supplied path and copying it to the store.
     secureBoot.keys = lib.mkOption {
+      type = lib.types.raw;
+      default = null;
+      description = ''
+        Removed because a Nix path copies private keys into the store. Use
+        secureBoot.publicKeys and sign the unsigned output with
+        system.build.secureBootSign.
+      '';
+    };
+
+    secureBoot.publicKeys = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
       description = ''
-        A directory from `nix run .#secureboot-keys`: systemd-boot and the UKIs
-        are signed with its db.key and db.crt, the installed UKI's PCR 11
-        values with its tpm2-pcr-private-key.pem, and the ESPs carry its
-        PK.auth, KEK.auth and db.auth for systemd-boot to enroll. db.key and
-        tpm2-pcr-private-key.pem end up in the Nix store of the machine that
-        builds the image.
+        A directory containing only PK.auth, KEK.auth, db.auth, db.crt and
+        tpm2-pcr-public-key.pem. Nix builds reproducible unsigned artifacts
+        from these public files. Run system.build.secureBootSign locally with
+        the separate private directory to produce deployable signed copies.
       '';
     };
 
@@ -326,8 +363,16 @@ in
   config = {
     assertions = [
       {
-        assertion = keys == null || builtins.pathExists "${keys}/tpm2-pcr-private-key.pem";
-        message = "anastro.image.secureBoot.keys has no tpm2-pcr-private-key.pem: add one with `nix run .#secureboot-keys -- <dir>`";
+        assertion = legacyKeys == null;
+        message = legacyKeysMessage;
+      }
+      {
+        assertion = publicFilesPresent;
+        message = missingPublicFilesMessage;
+      }
+      {
+        assertion = publicDirectorySafe;
+        message = unsafePublicDirectoryMessage;
       }
     ];
 
@@ -391,8 +436,36 @@ in
       };
     };
     environment.usrbinenv = null;
-    # The root hash's UKI, signed with the image's key if it has one.
+    # The root hash's reproducible UKI. The local signer adds PCR and db
+    # signatures to a copy when Secure Boot is configured.
     system.build.uki = lib.mkForce (mkUki ukiFile "" true);
+
+    # Public metadata used by the local signer. The private paths are runtime
+    # arguments to that command and are absent from every derivation here.
+    system.build.secureBootMetadata = lib.mkIf secureBootEnabled (
+      pkgs.runCommand "anastro-secureboot-metadata-${cfg.version}" { nativeBuildInputs = [ pkgs.jq ]; } ''
+        ${verityVars}
+        mkdir $out
+        printf '%s\n' "$isolabel" >$out/iso-label
+      ''
+    );
+    system.build.secureBootSign = lib.mkIf secureBootEnabled (
+      pkgs.callPackage ../secureboot-sign.nix {
+        inherit
+          bootEfi
+          installerUki
+          installerUkiFile
+          isoUki
+          publicKeys
+          systemdBoot
+          ukiFile
+          ;
+        imageFile = config.image.filePath;
+        isoLabel = "${config.system.build.secureBootMetadata}/iso-label";
+        uki = config.system.build.uki;
+        version = cfg.version;
+      }
+    );
 
     fileSystems."/" = {
       fsType = "tmpfs";
@@ -628,14 +701,14 @@ in
       storePaths = [
         "${config.boot.initrd.systemd.package}/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so"
       ]
-      ++ lib.optional (keys != null) pcrPublicKey;
+      ++ lib.optional secureBootEnabled pcrPublicKey;
 
       # PCR 11 gets enter-initrd, and leave-initrd at the switch to the
       # system, as the signed policy has them. The UKI's signatures and public
       # key, which systemd-stub put in /.extra, are copied to /run/systemd for
       # the system too (anastro-var-epoch unlocks with them).
-      tpm2.pcrphases.enable = keys != null;
-      tmpfiles.settings."20-systemd-stub" = lib.mkIf (keys != null) {
+      tpm2.pcrphases.enable = secureBootEnabled;
+      tmpfiles.settings."20-systemd-stub" = lib.mkIf secureBootEnabled {
         "/run/systemd/tpm2-pcr-signature.json".C = {
           mode = "0444";
           argument = "/.extra/tpm2-pcr-signature.json";
@@ -778,7 +851,7 @@ in
     # which no earlier release's UKI is signed for. systemd-cryptenroll checks
     # the new slot opens with this UKI's signatures before the old one goes.
     # Also moves a /var sealed to PCR 7 alone onto the signed policy.
-    systemd.services.anastro-var-epoch = lib.mkIf (keys != null) {
+    systemd.services.anastro-var-epoch = lib.mkIf secureBootEnabled {
       description = "Seal /var's key to this image's epoch";
       wantedBy = [ "multi-user.target" ];
       requires = [ "boot-complete.target" ];

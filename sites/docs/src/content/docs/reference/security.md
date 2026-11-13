@@ -42,9 +42,10 @@ Set `node.boot.secure_boot = true` and a node isn't healthy unless the firmware 
 Secure Boot on, so an upgrade that boots without it rolls back.
 
 :::caution
-The image's db and PCR private keys end up in the Nix store of whatever builds the image. Build
-releases on a machine kept for it. The VM tests and dev clusters sign with public dev keys
-(`nix/dev/secureboot`).
+Nix builds unsigned images from public certificates and a PCR public key. The local
+`anastro-secureboot-sign` command reads the db and PCR private keys at runtime and writes the signed
+copy outside the Nix store. Never pass the private directory to Nix. The VM tests sign with
+checked-in keys that are public test fixtures (`nix/dev/secureboot`).
 :::
 
 ## Signed configs and releases

@@ -237,6 +237,11 @@ ctl *args:
     fi
     exec cargo run -q -p anastroctl -- {{args}}
 
+# Check that image evaluation rejects private key inputs and keeps the private
+# fixture out of the unsigned image and signer derivation closures.
+secureboot-eval:
+    nix/tests/secureboot-eval.sh
+
 # Run a NixOS VM test from nix/tests (single, iso, ha).
 # Each run has its own temp dir (VM state and the VLAN's sockets), so several
 # can run at once; the driver is rooted so a GC can't take it mid-run; and on

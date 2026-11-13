@@ -93,7 +93,7 @@ let
               # Signed with the dev keys (public: VMs only); systemd-boot
               # enrolls them on the first boot, the firmware being in setup mode.
               anastro.image.secureBoot = {
-                keys = ./dev/secureboot;
+                publicKeys = ./dev/secureboot/public;
                 # systemd-boot doesn't tell an aarch64 VM from hardware.
                 enroll = "force";
               };
@@ -102,7 +102,9 @@ let
       );
       services.anastro.enable = true;
       # The tests' operator works from the nodes.
-      environment.systemPackages = [ (config.services.anastro.package.ctl or config.services.anastro.package) ];
+      environment.systemPackages = [
+        (config.services.anastro.package.ctl or config.services.anastro.package)
+      ];
 
       # Tests boot the node image from a disk (nix/modules/image.nix), the
       # first node's for every node: see bootFromImage. The dev cluster
@@ -138,7 +140,7 @@ let
       environment.etc."anastro-dev/age.key".source = ./dev/age.key;
       # The dev PCR key, for tests that sign PCR 11 values as a UKI would.
       environment.etc."anastro-dev/tpm2-pcr-private-key.pem" = lib.mkIf (!dev) {
-        source = ./dev/secureboot/tpm2-pcr-private-key.pem;
+        source = ./dev/secureboot/private/tpm2-pcr-private-key.pem;
       };
     };
 in
@@ -185,6 +187,24 @@ pkgs.testers.runNixOSTest {
     { nodes, ... }:
     let
       first = nodes.${lib.head nodeNames};
+      # These checked-in VM keys are intentionally public test fixtures. Keep
+      # their build-time use here, outside the production image module.
+      signForTest =
+        node: kind: source:
+        pkgs.runCommand "anastro-test-signed-${kind}-${node.anastro.image.version}"
+          { nativeBuildInputs = [ node.system.build.secureBootSign ]; }
+          ''
+            mkdir private
+            cp ${./dev/secureboot/private}/db.key ${./dev/secureboot/private}/tpm2-pcr-private-key.pem private/
+            chmod 0600 private/*
+            anastro-secureboot-sign "$PWD/private" ${kind} ${source} $out
+          '';
+      signedImage = signForTest first "image" first.system.build.image;
+      signedInstaller = signForTest first "installer" first.system.build.installer;
+      signedIso = signForTest first "iso" first.system.build.iso;
+      signedReleases = lib.mapAttrs (
+        version: _: signForTest nodes."v${version}" "release" nodes."v${version}".system.build.release
+      ) releases;
     in
     lib.optionalString (!dev) ''
       import os
@@ -217,7 +237,7 @@ pkgs.testers.runNixOSTest {
               disk = machine.state_dir / "disk.qcow2"
               if not disk.exists():
                   backing = [] if INSTALLER else [
-                      "-F", "raw", "-b", "${first.system.build.image}/${first.image.filePath}",
+                      "-F", "raw", "-b", "${signedImage}/${first.image.filePath}",
                   ]
                   subprocess.run(
                       ["${first.virtualisation.qemu.package}/bin/qemu-img", "create", "-f", "qcow2"]
@@ -246,13 +266,19 @@ pkgs.testers.runNixOSTest {
               if INSTALLER == "disk" and machine.name not in DETACHED:
                   os.environ["QEMU_OPTS"] += (
                       " -drive if=none,id=installer,format=raw,readonly=on,"
-                      "file=${lib.optionalString (installer == true) "${first.system.build.installer}/anastro-installer.raw"}"
+                      "file=${
+                        lib.optionalString (installer == true) "${signedInstaller}/anastro-installer.raw"
+                      }"
                       " -device virtio-blk-pci,drive=installer,bootindex=2"
                   )
               if INSTALLER == "iso" and machine.name not in DETACHED:
                   os.environ["QEMU_OPTS"] += (
                       " -drive if=none,id=installer,media=cdrom,format=raw,readonly=on,"
-                      "file=${lib.optionalString (installer == "iso") "${first.system.build.iso}/anastro-installer_${first.anastro.image.version}.iso"}"
+                      "file=${
+                        lib.optionalString (
+                          installer == "iso"
+                        ) "${signedIso}/anastro-installer_${first.anastro.image.version}.iso"
+                      }"
                       " -device virtio-scsi-pci,id=installer-scsi"
                       " -device scsi-cd,bus=installer-scsi.0,drive=installer,bootindex=2"
                   )
@@ -310,9 +336,7 @@ pkgs.testers.runNixOSTest {
 
 
       RELEASES = {${
-        lib.concatStringsSep ", " (
-          lib.mapAttrsToList (v: _: ''"${v}": "${nodes."v${v}".system.build.release}"'') releases
-        )
+        lib.concatStringsSep ", " (lib.mapAttrsToList (v: _: ''"${v}": "${signedReleases.${v}}"'') releases)
       }}
 
     ''
