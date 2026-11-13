@@ -7,12 +7,15 @@
 //! `apid` over a Unix socket, prefixed with the peer's endpoint ID
 //! ([`Handler::Forward`]).
 
+#[cfg(unix)]
 mod dial;
 mod enrolled;
 mod relay;
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use anyhow::Context;
 use http_body_util::BodyExt;
@@ -22,11 +25,14 @@ use iroh::endpoint::{
     AfterHandshakeOutcome, Builder, Connection, EndpointHooks, RelayMode, VarInt, presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tower::ServiceExt;
 
 pub use bytes::Bytes;
+#[cfg(unix)]
 pub use dial::{Allowed, dial, dial_addr, serve_dial};
 pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};
 pub use http_body_util::Full;
@@ -117,7 +123,7 @@ pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
 }
 
 /// Write a file with `mode` so that a crash leaves either the old or the whole new one.
-pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8], _mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -128,7 +134,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()>
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, _mode);
     let mut file = opts.open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -217,6 +223,7 @@ pub enum Handler {
     /// An axum router in this process.
     Router(axum::Router),
     /// Another local process, through [`serve_forwarded`] on this Unix socket.
+    #[cfg(unix)]
     Forward(PathBuf),
 }
 
@@ -269,6 +276,7 @@ impl ProtocolHandler for Http {
                 Handler::Router(router) => {
                     tokio::spawn(serve_http(stream, peer, router.clone()));
                 }
+                #[cfg(unix)]
                 Handler::Forward(socket) => {
                     let socket = socket.clone();
                     tokio::spawn(async move {
@@ -303,6 +311,7 @@ where
     }
 }
 
+#[cfg(unix)]
 async fn forward<S>(mut stream: S, peer: Peer, socket: &Path) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -316,6 +325,7 @@ where
 /// Serve `router` to the streams [`Handler::Forward`] hands over on `listener`.
 /// Whoever can connect to the socket can claim any peer, so it must be reachable
 /// only by `machined`: keep it in a directory nobody else can enter.
+#[cfg(unix)]
 pub async fn serve_forwarded(listener: UnixListener, router: axum::Router) {
     loop {
         let mut stream = match listener.accept().await {
@@ -337,6 +347,7 @@ pub async fn serve_forwarded(listener: UnixListener, router: axum::Router) {
 
 /// The `<endpoint id>\n` line in front of a forwarded stream. Read a byte at a
 /// time so nothing after it is consumed.
+#[cfg(unix)]
 async fn read_peer(stream: &mut UnixStream) -> anyhow::Result<Peer> {
     let mut line = Vec::with_capacity(64);
     loop {
