@@ -7,7 +7,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b",
-    "test": "vitest run",
+    "test": "node --test dev-tunnel.test.mjs && vitest run",
     "e2e": "playwright test",
     "codegen": "openapi-typescript ../api/openapi/cluster.json -o src/api/cluster.d.ts"
   },

@@ -33,6 +33,7 @@ pub struct Cluster {
     pub client_file: PathBuf,
     pub addr: SocketAddr,
     local_ui: Option<PathBuf>,
+    dev_url: Option<String>,
     inner: Mutex<Inner>,
 }
 
@@ -57,6 +58,7 @@ impl Cluster {
             client_file,
             addr,
             local_ui: std::env::var_os("ANASTRO_DESKTOP_UI").map(PathBuf::from),
+            dev_url: std::env::var("ANASTRO_DESKTOP_DEV_URL").ok(),
             inner: Mutex::new(Inner {
                 context,
                 status: Status::Connecting,
@@ -153,9 +155,12 @@ impl Cluster {
             let connect = ui::connector(session.clone());
             let client = connect().await?;
             let user = ui::user(&client).await?;
-            let proxy = Arc::new(
-                Proxy::new(self.addr, connect, Some(client))?.with_nodes(session.context()),
-            );
+            let mut proxy =
+                Proxy::new(self.addr, connect, Some(client))?.with_nodes(session.context());
+            if let Some(url) = &self.dev_url {
+                proxy = proxy.with_dev_url(url)?;
+            }
+            let proxy = Arc::new(proxy);
             anyhow::Ok((user, proxy))
         }
         .await;
@@ -200,6 +205,7 @@ async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
                 let local = cluster
                     .local_ui
                     .as_deref()
+                    .filter(|_| cluster.dev_url.is_none())
                     .and_then(|dir| local_ui(dir, req.uri().path()));
                 async move {
                     Ok::<_, Infallible>(match (local, proxy) {

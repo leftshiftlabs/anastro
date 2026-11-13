@@ -61,6 +61,19 @@ schedd: db-up
 web:
     cd web && pnpm dev
 
+# UI with HMR against your real cluster. Uses the current context unless named.
+# Add --no-open to print the browser's sign-in link.
+dev context="" *args:
+    node web/dev.mjs browser "{{context}}" {{args}}
+
+# The desktop app with UI HMR and Rust rebuilds, alongside the installed app.
+dev-app context="" *args:
+    node web/dev.mjs desktop "{{context}}" {{args}}
+
+# Vite inside an Anastro machine, with API access over its terminal connection.
+dev-machine machine context="" checkout="/workspace/anastro":
+    node web/dev-machine.mjs "{{machine}}" "{{context}}" "{{checkout}}"
+
 agents:
     cd agents && pnpm dev
 

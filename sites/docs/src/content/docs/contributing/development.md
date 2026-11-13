@@ -28,6 +28,106 @@ pnpm workspace, with one lockfile at the repo root.
 pnpm install
 ```
 
+## Develop against your own cluster
+
+Run the UI from your checkout with HMR while API calls use your real cluster:
+
+```sh
+just dev personal
+```
+
+Replace `personal` with a context in your client file, or run `just dev` to use
+`ANASTRO_CONTEXT` or the file's current context. Your device must already be
+enrolled in that cluster. Use `anastroctl login` or
+[enroll its public key](#enroll-another-device-without-an-https-login-endpoint).
+The command builds the CLI from source, starts Vite,
+and opens a single-use sign-in link. Open that link rather than Vite's private
+port. Changes to React components and CSS update through HMR.
+
+The page, API requests, terminals, and Vite's HMR socket share one authenticated
+loopback origin. API calls travel over iroh as your enrolled device. They use
+the cluster's real projects and machines, so actions in this UI change that
+cluster. No local database or daemon is needed. Ctrl-C stops Vite and the proxy.
+
+For the native app, install `tauri-cli` once, then run:
+
+```sh
+cargo install tauri-cli --locked
+just dev-app personal
+```
+
+This opens **Anastro Dev**, with its own application identity so your installed
+Anastro app can stay open. UI changes use HMR. Tauri watches the desktop Rust
+code and the shared CLI and transport crates, rebuilding and restarting the
+development app when they change. `ANASTRO_CONTEXT` also overrides the desktop
+app's saved context at startup.
+
+Both commands give Vite an available private port automatically. To keep the
+browser proxy on a specific port or print its link without opening it:
+
+```sh
+just dev personal --listen 127.0.0.1:7482 --no-open
+```
+
+If you already have Vite running, the shared proxy is available directly:
+
+```sh
+cargo run -p anastroctl -- --context personal ui --dev-url http://127.0.0.1:5173
+```
+
+For a complete local install rather than a development session, `just cli`
+rebuilds and installs the CLI in `~/.local/bin`, `just app` rebuilds and restarts
+the macOS app in `~/Applications`, and `just local` does both.
+
+### Build Anastro inside an Anastro machine
+
+Put a checkout at `/workspace/anastro` in a running machine, enter its dev
+shell, and run `pnpm install`. Then run this companion on your signed-in computer:
+
+```sh
+just dev-machine <machine> personal
+```
+
+For another checkout location:
+
+```sh
+just dev-machine <machine> personal /workspace/my-checkout
+```
+
+The companion starts Vite inside the machine and prints a loopback URL. Open
+that URL in the machine's Browser tab, or ask the agent to open it with
+`browser_open`. Edit the remote checkout in the outer Anastro session and the
+inner UI updates through HMR. The outer session keeps running while you change
+the inner UI.
+
+Guests cannot reach the cluster's private network. The companion carries API
+requests, streaming responses and WebSockets over the existing authenticated
+terminal connection. It uses your computer's enrolled device, so the machine
+can act as you while the companion runs. No device key or sign-in cookie goes
+into the guest, and no firewall change or public port is needed.
+
+Ctrl-C closes the development server and API connection. If the companion
+disappears, the guest closes them after about 20 seconds without its heartbeat.
+
+This workflow updates the UI against the cluster's deployed API. Rust API or
+agent-sidecar changes still need their own local stack or a cluster deployment.
+Viewing a machine's dev server directly in your computer's browser needs port
+forwarding, which is not built yet; use the machine's Browser tab for now.
+
+### Enroll another device without an HTTPS login endpoint
+
+For a computer that can reach the cluster's nodes over iroh, generate its key
+there with `anastroctl account device id`. From a computer already signed in,
+enroll the printed public endpoint ID:
+
+```sh
+cargo run -p anastroctl -- --context personal account device enroll <endpoint-id> --name anastro-dev
+```
+
+Add `--expires-in-days 1` for a temporary device. The private key stays on the
+new computer. If its context has a reachable `https_api`, the usual
+`anastroctl login` and `anastroctl account device approve <code>` flow also works.
+
 ## Run the services locally
 
 Each recipe runs one service in the foreground; use a terminal per service.

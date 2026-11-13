@@ -79,6 +79,7 @@ anastroctl ui [OPTIONS]
 | --- | --- |
 | `--listen <LISTEN>` | Where to serve it (loopback). Default: 127.0.0.1:7480, or the next port up that's free. |
 | `--no-open` | Print the link instead of opening a browser. |
+| `--dev-url <DEV_URL>` | Serve UI pages and HMR from this loopback Vite origin, with the API from the cluster. |
 
 ## anastroctl thread
 
@@ -1592,6 +1593,7 @@ anastroctl account device [OPTIONS] <COMMAND>
 | --- | --- |
 | [`id`](#anastroctl-account-device-id) | Print this device's endpoint ID (creating its key if needed), for enrollment. |
 | [`list`](#anastroctl-account-device-list) | List your devices. |
+| [`enroll`](#anastroctl-account-device-enroll) | Enroll a device by its public endpoint ID, without an HTTPS login endpoint. |
 | [`approve`](#anastroctl-account-device-approve) | Approve a device waiting in `anastroctl login`, as one of yours. |
 | [`revoke`](#anastroctl-account-device-revoke) | Revoke one of your devices, by name or endpoint ID prefix. |
 | [`connect-phone`](#anastroctl-account-device-connect-phone) | Show a QR code that signs a phone's Anastro app in as you. |
@@ -1611,6 +1613,23 @@ List your devices.
 ```sh
 anastroctl account device list [OPTIONS]
 ```
+
+## anastroctl account device enroll
+
+Enroll a device by its public endpoint ID, without an HTTPS login endpoint.
+
+```sh
+anastroctl account device enroll [OPTIONS] --name <NAME> <ENDPOINT_ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ENDPOINT_ID>` | The new device's `anastroctl account device id` output. |
+
+| Option | Description |
+| --- | --- |
+| `--name <NAME>` | How it appears in your device list. |
+| `--expires-in-days <EXPIRES_IN_DAYS>` | The device stops working after this many days. |
 
 ## anastroctl account device approve
 

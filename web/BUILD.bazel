@@ -18,6 +18,9 @@ copy_to_bin(
         "e2e/**",
     ]) + [
         "THIRD_PARTY_NOTICES.md",
+        "dev-tunnel.mjs",
+        "dev-tunnel.test.mjs",
+        "dev-machine-guest.mjs",
         "index.html",
         "package.json",
         "playwright.config.ts",

@@ -32,6 +32,8 @@ use tokio::net::TcpListener;
 
 use crate::remote::{As, Session};
 
+mod dev;
+
 /// The proxy's own page, where the printed link signs the browser in.
 const SIGN_IN: &str = "/.anastroctl/sign-in";
 /// The context's nodes as this device reaches them, for the UI to hand a
@@ -48,7 +50,9 @@ pub async fn ui(
     context: Option<&str>,
     listen: Option<SocketAddr>,
     open: bool,
+    dev_url: Option<&str>,
 ) -> anyhow::Result<()> {
+    let dev = dev_url.map(dev::Server::new).transpose()?;
     // Asked for an address, that one; otherwise the usual port or the next free one.
     let (listen, fixed) = match listen {
         Some(l) => (l, true),
@@ -70,7 +74,9 @@ pub async fn ui(
     .with_context(|| format!("binding {listen}"))?;
     let first = listeners.remove(0);
     let addr = first.local_addr()?;
-    let proxy = Arc::new(Proxy::new(addr, connect, Some(client))?.with_nodes(session.context()));
+    let mut proxy = Proxy::new(addr, connect, Some(client))?.with_nodes(session.context());
+    proxy.dev = dev;
+    let proxy = Arc::new(proxy);
     let link = proxy.link();
     println!(
         "the web UI as {name}, on http://localhost:{}/; Ctrl-C to stop",
@@ -186,6 +192,7 @@ pub struct Proxy {
     connect: Connect,
     client: tokio::sync::Mutex<Option<Client>>,
     nodes: Option<String>,
+    dev: Option<dev::Server>,
 }
 
 fn random() -> anyhow::Result<String> {
@@ -216,7 +223,15 @@ impl Proxy {
             connect,
             client: tokio::sync::Mutex::new(client),
             nodes: None,
+            dev: None,
         })
+    }
+
+    /// Serve UI pages and their HMR socket from a loopback Vite server.
+    /// API requests keep using this device's authenticated cluster connection.
+    pub fn with_dev_url(mut self, url: &str) -> anyhow::Result<Self> {
+        self.dev = Some(dev::Server::new(url)?);
+        Ok(self)
     }
 
     /// Answer `GET /.anastroctl/nodes` with the context's nodes, as a phone's
@@ -362,6 +377,11 @@ impl Proxy {
                 .body(Either::Right(Either::Right(Empty::new())))
                 .expect("valid response");
         }
+        if let Some(dev) = &self.dev
+            && !cluster_path(req.uri().path())
+        {
+            return dev.forward(req).await;
+        }
         self.forward(req).await
     }
 
@@ -449,6 +469,13 @@ impl Proxy {
         }
         resp.map(Either::Left)
     }
+}
+
+/// Routes owned by the cluster or the authenticated proxy, never by Vite.
+fn cluster_path(path: &str) -> bool {
+    ["/v1", "/api", "/healthz", "/.anastroctl"]
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
 /// A plain page saying `text`.
@@ -598,6 +625,10 @@ mod tests {
     }
 
     async fn stack() -> Stack {
+        stack_with_dev(None).await
+    }
+
+    async fn stack_with_dev(dev_url: Option<&str>) -> Stack {
         let node = bind(SecretKey::generate(), &local()).await.unwrap();
         let node_addr = EndpointAddr::new(node.id()).with_ip_addr(node.bound_sockets()[0]);
         let node_id = node.id();
@@ -623,11 +654,13 @@ mod tests {
             org: None,
             project: None,
         };
-        let proxy = Arc::new(
-            Proxy::new(addr, connect, None)
-                .unwrap()
-                .with_nodes(&context),
-        );
+        let mut proxy = Proxy::new(addr, connect, None)
+            .unwrap()
+            .with_nodes(&context);
+        if let Some(url) = dev_url {
+            proxy = proxy.with_dev_url(url).unwrap();
+        }
+        let proxy = Arc::new(proxy);
         tokio::spawn(serve(proxy.clone(), listener, std::future::pending()));
         Stack {
             addr,
@@ -863,6 +896,130 @@ mod tests {
             s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await.0,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn dev_pages_and_hmr_share_the_sign_in_gate_and_api_stays_remote() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dev_addr = listener.local_addr().unwrap();
+        let vite = axum::Router::new()
+            .route(
+                "/",
+                get(|headers: HeaderMap| async move {
+                    assert!(!headers.contains_key(header::COOKIE));
+                    assert!(!headers.contains_key(header::AUTHORIZATION));
+                    ([(header::SET_COOKIE, "vite=unwanted")], "local UI")
+                }),
+            )
+            .route("/v1/auth/whoami", get(|| async { "API reached Vite" }))
+            .route(
+                "/@vite/ws",
+                get(|ws: WebSocketUpgrade| async {
+                    ws.on_upgrade(|mut s| async move {
+                        while let Some(Ok(m)) = s.recv().await {
+                            if s.send(m).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, vite).await.unwrap() });
+        let s = stack_with_dev(Some(&format!("http://{dev_addr}"))).await;
+        assert_eq!(s.get("/", &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(s.get("/@vite/ws", &[]).await.0, StatusCode::UNAUTHORIZED);
+        let cookie = s.sign_in().await;
+        let (status, headers, body) = s
+            .get(
+                "/",
+                &[("cookie", &cookie), ("authorization", "Bearer hidden")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "local UI");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let (status, _, body) = s.get("/v1/auth/whoami", &[("cookie", &cookie)]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["peer"],
+            s.device
+        );
+        assert_eq!(
+            s.get(
+                "/",
+                &[("cookie", &cookie), ("origin", "http://localhost:3000")]
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let origin = format!("http://{}", s.addr);
+        let req = s.request(
+            "/@vite/ws?token=hmr-token",
+            &[
+                ("cookie", &cookie),
+                ("origin", &origin),
+                ("connection", "upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+        );
+        let resp = s.send(req).await;
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut ws =
+            WebSocketStream::from_raw_socket(upgraded(resp).await.unwrap(), Role::Client, None)
+                .await;
+        ws.send(Message::text("update")).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("update"));
+        ws.close(None).await.unwrap();
+        // A failed dev server must not silently show the cluster's older UI.
+        server.abort();
+        let (status, _, body) = s.get("/", &[("cookie", &cookie)]).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body.contains("Is Vite running?"));
+    }
+
+    #[test]
+    fn dev_urls_are_loopback_origins_and_reserved_routes_stay_with_the_cluster() {
+        for url in [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://[::1]:5173",
+        ] {
+            assert!(dev::Server::new(url).is_ok(), "{url}");
+        }
+        for url in [
+            "https://localhost:5173",
+            "http://example.com",
+            "http://127.0.0.1.evil.example",
+            "http://user@localhost",
+            "http://localhost/path",
+            "http://localhost/?token=x",
+            "http://localhost/#fragment",
+        ] {
+            assert!(dev::Server::new(url).is_err(), "{url}");
+        }
+        for path in [
+            "/v1",
+            "/v1/machines/x/terminal",
+            "/api",
+            "/api/docs",
+            "/healthz",
+            "/.anastroctl/nodes",
+        ] {
+            assert!(cluster_path(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/@vite/client",
+            "/@vite/ws",
+            "/src/app.tsx",
+            "/settings/github",
+            "/apiary",
+        ] {
+            assert!(!cluster_path(path), "{path}");
+        }
     }
 
     #[tokio::test]

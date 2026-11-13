@@ -376,6 +376,33 @@ pub async fn approve(
     Ok(())
 }
 
+/// Enroll another device's public key over this device's signed-in connection.
+pub async fn enroll(
+    session: &Session,
+    endpoint_id: anastro_iroh_transport::EndpointId,
+    name: &str,
+    expires_in_days: Option<u16>,
+) -> anyhow::Result<()> {
+    let enrolled: EnrolledDevice = session
+        .call(
+            None,
+            Method::POST,
+            "/v1/auth/devices",
+            Some(&json!({
+                "endpoint_id": endpoint_id.to_string(),
+                "name": name,
+                "expires_in_days": expires_in_days,
+                "pairing": false,
+            })),
+        )
+        .await?;
+    println!(
+        "enrolled {:?} ({})",
+        enrolled.device.name, enrolled.device.endpoint_id
+    );
+    Ok(())
+}
+
 /// A code a phone scans to connect as one of your devices (§15.7): a pairing
 /// key enrolled for ten minutes, and the nodes as this client reaches them.
 /// Then wait for the phone to swap in its own key, unless `link_only`.

@@ -12,6 +12,22 @@ pnpm install                 # the web UI, the agents sidecar and the sites: one
 
 ## Run it
 
+Use your own cluster while editing the UI:
+
+```sh
+just dev personal       # browser UI with HMR, using the personal context
+just dev-app personal   # Anastro Dev, with UI HMR and Rust rebuilds
+```
+
+To edit a checkout inside an Anastro machine, run
+`just dev-machine <machine> personal` on your signed-in computer. It starts Vite
+in the machine's `/workspace/anastro` checkout and prints a URL to open in that
+machine's Browser tab. API requests travel through your computer over the
+terminal connection. See the [development guide](https://docs.anastro.dev/contributing/development/#build-anastro-inside-an-anastro-machine)
+for setup and another checkout location.
+
+For a local stack, run each service in its own terminal:
+
 ```sh
 just apid       # local Postgres in .data/pg + apid on 127.0.0.1:7443 (HTTP; API docs at /api/docs)
 just machined   # the node's iroh endpoint on 127.0.0.1:7444
@@ -43,7 +59,7 @@ Whole clusters on your machine: `just cluster up ha` (QEMU VMs) or `just kvm-clu
 | --- | --- |
 | Rust unit and database tests, in each crate and its `tests/` | `just test` |
 | Linux-only Rust tests | `just linux-test` |
-| Web UI (`web/src/**/*.test.{ts,tsx}`) and sidecar (`agents/src/*.test.ts`) | `pnpm test` in each |
+| Web UI and development transport (`web/src/**/*.test.{ts,tsx}`, `web/dev-tunnel.test.mjs`) and sidecar (`agents/src/*.test.ts`) | `pnpm test` in each |
 | UI end to end (`web/e2e/`) | `just web-e2e` |
 | Against a real S3 store | `just s3-test` |
 | Machines on KVM (`nix/guest/`, `nix/kvm-e2e/`) | `just kvm-test`, `just kvm-e2e` |

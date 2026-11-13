@@ -14,6 +14,7 @@ export default defineConfig({
       "/v1": { target: apid, ws: true },
       "/api": apid,
       "/healthz": apid,
+      "/.anastroctl": apid,
     },
   },
   test: {

@@ -96,10 +96,17 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
     let _ = notify_rust::set_application(&app.config().identifier);
 
     let client_file = client_file(app)?;
-    let context = std::fs::read_to_string(context_file(app)?)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let saved_context = context_file(app)?;
+    let context = std::env::var("ANASTRO_CONTEXT").ok().or_else(|| {
+        // Dev recipes use the client file's current context unless named.
+        if std::env::var_os("ANASTRO_DESKTOP_DEV_URL").is_some() {
+            return None;
+        }
+        std::fs::read_to_string(saved_context)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    });
     let cluster = tauri::async_runtime::block_on(Cluster::bind(client_file, context))?;
     // The cluster's UI, from its origin: notifications, the count, links. Nothing else.
     app.add_capability(
@@ -178,7 +185,7 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
     #[cfg(desktop)]
     let builder = builder
-        .title("Anastro")
+        .title(app.config().product_name.as_deref().unwrap_or("Anastro"))
         .inner_size(1440.0, 900.0)
         .min_inner_size(800.0, 560.0);
     builder

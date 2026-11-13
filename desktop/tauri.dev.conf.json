@@ -1,0 +1,7 @@
+{
+  "identifier": "com.leftshift.anastro.dev",
+  "productName": "Anastro Dev",
+  "build": {
+    "additionalWatchFolders": ["../crates/anastroctl", "../crates/iroh-transport"]
+  }
+}

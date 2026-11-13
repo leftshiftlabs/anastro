@@ -164,6 +164,9 @@ enum Cmd {
         /// Print the link instead of opening a browser.
         #[arg(long)]
         no_open: bool,
+        /// Serve UI pages and HMR from this loopback Vite origin, with the API from the cluster.
+        #[arg(long)]
+        dev_url: Option<String>,
     },
     /// Threads: conversations with an agent that works on machines (§14).
     #[command(alias = "threads")]
@@ -619,6 +622,17 @@ enum DeviceCmd {
     /// List your devices.
     #[command(alias = "ls")]
     List,
+    /// Enroll a device by its public endpoint ID, without an HTTPS login endpoint.
+    Enroll {
+        /// The new device's `anastroctl account device id` output.
+        endpoint_id: anastro_iroh_transport::EndpointId,
+        /// How it appears in your device list.
+        #[arg(long)]
+        name: String,
+        /// The device stops working after this many days.
+        #[arg(long)]
+        expires_in_days: Option<u16>,
+    },
     /// Approve a device waiting in `anastroctl login`, as one of yours.
     Approve {
         /// The code `anastroctl login` printed, e.g. KQ7-4MZ.
@@ -887,8 +901,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
-        Cmd::Ui { listen, no_open } => {
-            ui::ui(&ctx.client_file, ctx.context(), listen, !no_open).await?;
+        Cmd::Ui {
+            listen,
+            no_open,
+            dev_url,
+        } => {
+            ui::ui(
+                &ctx.client_file,
+                ctx.context(),
+                listen,
+                !no_open,
+                dev_url.as_deref(),
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Thread { cmd } => {
@@ -1001,6 +1026,11 @@ async fn account(ctx: &Ctx, session: &Session, cmd: AccountCmd) -> anyhow::Resul
         AccountCmd::Device { cmd } => match cmd {
             DeviceCmd::Id => unreachable!("needs no session"),
             DeviceCmd::List => auth::list_devices(session).await,
+            DeviceCmd::Enroll {
+                endpoint_id,
+                name,
+                expires_in_days,
+            } => auth::enroll(session, endpoint_id, &name, expires_in_days).await,
             DeviceCmd::Approve {
                 code,
                 expires_in_days,
