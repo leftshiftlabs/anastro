@@ -1,11 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Outlet, useNavigate, useParams } from "@tanstack/react-router";
+import { Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelLeftIcon, SquarePenIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
 import { threadQuery, threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
 import { useSidebarProject, useTrackLastProject } from "@/lib/org";
 import { useApplyAppearance } from "@/lib/appearance";
+import { useCompact, useMediaQuery, useNavDrawer } from "@/lib/compact";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useWorkspaceFocus, workspaceArea } from "@/lib/workspace-focus";
 import { useUi } from "@/lib/store";
@@ -128,19 +129,6 @@ const MIN_CHAT = 360;
 // T3 Code's rightPanelLayout.ts: at this width or less, the panel slides over the chat.
 const SHEET_MEDIA_QUERY = "(max-width: 980px)";
 
-function useMediaQuery(query: string) {
-  const subscribe = useCallback(
-    (onChange: () => void) => {
-      if (typeof window.matchMedia !== "function") return () => {};
-      const media = window.matchMedia(query);
-      media.addEventListener("change", onChange);
-      return () => media.removeEventListener("change", onChange);
-    },
-    [query],
-  );
-  return useSyncExternalStore(subscribe, () => typeof window.matchMedia === "function" && window.matchMedia(query).matches);
-}
-
 // Three-panel layout (§15.2): navigation, conversation, inspector.
 export function Shell() {
   useAuthError();
@@ -153,13 +141,15 @@ export function Shell() {
   const panel = useUi((s) => s.panel);
   const chatWidth = useUi((s) => s.chatWidth);
   const sheet = useMediaQuery(SHEET_MEDIA_QUERY);
+  const compact = useCompact();
+  useCompactPanels(compact);
   // Maximized, the panel takes the chat's room (T3 Code's ChatView); a sheet can't be.
   const maximized = panel.open && !!panel.maximized && !sheet;
   return (
     <TooltipProvider delay={400}>
       <ToastProvider>
-        <div className="flex h-dvh text-sm">
-          {sidebar ? <Sidebar /> : <SidebarRail />}
+        <div className="flex h-dvh pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-sm">
+          {compact ? <NavDrawer /> : sidebar ? <Sidebar /> : <SidebarRail />}
           <main
             className={cn("flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background", maximized ? "w-0 flex-none" : "flex-1")}
             data-chat-column-maximized-away={maximized}
@@ -183,6 +173,30 @@ export function Shell() {
   );
 }
 
+/** On a phone the inspector starts closed, and the drawer closes once a link in it is followed. */
+function useCompactPanels(compact: boolean) {
+  const path = useRouterState({ select: (s) => s.location.pathname });
+  useEffect(() => {
+    if (compact) useUi.getState().setPanel({ open: false });
+  }, [compact]);
+  useEffect(() => {
+    useNavDrawer.getState().setOpen(false);
+  }, [path]);
+}
+
+/** The sidebar on a phone: over the chat from the left. */
+function NavDrawer() {
+  const open = useNavDrawer((s) => s.open);
+  const setOpen = useNavDrawer((s) => s.setOpen);
+  return (
+    <Sheet open={open} onOpenChange={setOpen}>
+      <SheetPopup side="left" aria-label="Navigation" className="w-[min(85vw,20rem)] bg-sidebar pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+        <Sidebar drawer />
+      </SheetPopup>
+    </Sheet>
+  );
+}
+
 /** The inspector on a narrow screen: over the chat from the right, closed by a click outside or Escape (T3 Code's RightPanelSheet). */
 function RightPanelSheet({ open }: { open: boolean }) {
   const setPanel = useUi((s) => s.setPanel);
@@ -193,7 +207,7 @@ function RightPanelSheet({ open }: { open: boolean }) {
         aria-label="Inspector"
         {...workspaceArea("panel", 2)}
         data-preview-panel-mode="sheet"
-        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0"
+        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:pt-[env(safe-area-inset-top)] max-md:pb-[env(safe-area-inset-bottom)]"
       >
         <Inspector sheet />
       </SheetPopup>

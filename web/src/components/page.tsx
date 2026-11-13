@@ -2,6 +2,7 @@ import { Check, Copy } from "lucide-react";
 import { type ComponentProps, type ReactNode, useState } from "react";
 import { cn } from "@/lib/utils";
 import { RightPanelReopen } from "./inspector";
+import { NavToggle } from "./nav-toggle";
 import { Button } from "./ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 
@@ -90,6 +91,7 @@ export function PageHeader({
     <header
       className={cn("flex h-(--workspace-topbar-height) shrink-0 items-center gap-3 border-b ps-5 pe-3", className)}
     >
+      <NavToggle />
       <h1 className="truncate text-sm font-semibold">{title}</h1>
       {context && <span className="truncate text-sm text-muted-foreground">{context}</span>}
       <div className="ms-auto flex shrink-0 items-center gap-2">

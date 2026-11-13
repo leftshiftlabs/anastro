@@ -7,6 +7,7 @@ import type { Project } from "@/api/types";
 import { type Access, AccessPicker } from "@/components/chat/access-picker";
 import { ChatDropZone, Composer, type Message } from "@/components/chat/composer";
 import { RightPanelReopen } from "@/components/inspector";
+import { NavToggle } from "@/components/nav-toggle";
 import { InlineButton } from "@/components/ui/button";
 import {
   Combobox,
@@ -42,7 +43,8 @@ export function Home() {
   }, [first, navigate]);
   return (
     <>
-      <header className="flex h-(--workspace-topbar-height) shrink-0 items-center border-b px-4">
+      <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-4">
+        <NavToggle />
         <span className="text-sm font-medium text-foreground md:text-muted-foreground/60">No active thread</span>
         <RightPanelReopen className="ms-auto" />
       </header>
@@ -198,8 +200,9 @@ export function NewThread({ project }: { project: Project }) {
   };
   return (
     <>
-      <header className="flex h-(--workspace-topbar-height) shrink-0 items-center border-b px-4">
-        <h1 className="text-sm font-medium">
+      <header className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-4">
+        <NavToggle />
+        <h1 className="truncate text-sm font-medium">
           New thread <span className="ml-1 font-normal text-muted-foreground">in {project.name}</span>
         </h1>
         <RightPanelReopen className="ms-auto" />

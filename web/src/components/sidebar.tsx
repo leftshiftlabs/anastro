@@ -40,6 +40,7 @@ import { MENTION_TYPE } from "@/lib/chat-context";
 import { threadMention, threadUrl } from "@/lib/composer-menu";
 import { useDrafts } from "@/lib/drafts";
 import { findOccurrences, requestFind } from "@/lib/find";
+import { useNavDrawer } from "@/lib/compact";
 import { useCurrent, useSidebarProject } from "@/lib/org";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { updateSettings } from "@/lib/settings";
@@ -95,7 +96,7 @@ const THREAD_TYPE = "application/x-anastro-thread";
 const maxWidth = () => Math.max(MIN_SIDEBAR, window.innerWidth - MIN_MAIN);
 
 /** Projects, threads and machines on the left (§15.2), in T3 Code's sidebar. */
-export function Sidebar() {
+export function Sidebar({ drawer = false }: { drawer?: boolean }) {
   const { org, orgs, projects } = useCurrent();
   const project = useSidebarProject();
   const navigate = useNavigate();
@@ -122,8 +123,8 @@ export function Sidebar() {
 
   return (
     <aside
-      className="relative flex h-full shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground"
-      style={{ width: Math.min(width, maxWidth()) }}
+      className={cn("relative flex h-full shrink-0 flex-col bg-sidebar text-sidebar-foreground", !drawer && "border-r")}
+      style={drawer ? undefined : { width: Math.min(width, maxWidth()) }}
       aria-label="Navigation"
       {...workspaceArea("sidebar", 0)}
     >
@@ -152,7 +153,14 @@ export function Sidebar() {
         )}
         <ThemeToggle />
         <Tooltip>
-          <TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label="Hide the sidebar" onClick={() => setSidebar({ open: false })} />}>
+          <TooltipTrigger render={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="Hide the sidebar"
+                onClick={() => (drawer ? useNavDrawer.getState().setOpen(false) : setSidebar({ open: false }))}
+              />
+            }>
             <PanelLeftCloseIcon />
           </TooltipTrigger>
           <TooltipPopup>Hide the sidebar ({shortcutLabel("sidebar.toggle")})</TooltipPopup>
@@ -241,7 +249,7 @@ export function Sidebar() {
           <Me />
         </div>
       </div>
-      <ResizeHandle />
+      {!drawer && <ResizeHandle />}
     </aside>
   );
 }

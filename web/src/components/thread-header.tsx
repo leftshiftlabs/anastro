@@ -13,6 +13,7 @@ import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useUi } from "@/lib/store";
 import { threadActionItems } from "@/lib/thread-actions";
 import { cn } from "@/lib/utils";
+import { NavToggle } from "./nav-toggle";
 import { notify } from "./notices";
 import { copyThreadReference, ThreadMenuItems, useThreadActions } from "./thread-menu";
 import { Menu, MenuPopup } from "./ui/menu";
@@ -188,6 +189,7 @@ export function ThreadHeader({
         openAt(e.clientX, e.clientY);
       }}
     >
+      <NavToggle />
       <nav aria-label="Thread breadcrumb" className="min-w-0 shrink overflow-clip [overflow-clip-margin:2px]">
         <ol className="m-0 flex min-w-0 list-none items-center gap-2 p-0 text-sm sm:gap-3">
           {project && (

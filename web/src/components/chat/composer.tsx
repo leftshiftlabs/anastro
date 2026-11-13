@@ -867,27 +867,29 @@ export function Composer({
                   e.target.value = "";
                 }}
               />
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      aria-label="Attach files"
-                      onClick={() => picker.current?.click()}
-                      className="flex size-7 items-center justify-center rounded-(--control-radius) text-muted-foreground hover:bg-accent hover:text-foreground"
-                    />
-                  }
-                >
-                  <PaperclipIcon className="size-4" />
-                </TooltipTrigger>
-                <TooltipPopup>Attach files or images</TooltipPopup>
-              </Tooltip>
-              {onModel && <ModelPicker model={model ?? null} onModel={onModel} open={modelOpen} onOpenChange={setModelOpen} />}
-              {traits && onTraits && (
-                <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} open={traitsOpen} onOpenChange={setTraitsOpen} />
-              )}
-              {footer}
-              <div className="ml-auto flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        aria-label="Attach files"
+                        onClick={() => picker.current?.click()}
+                        className="flex size-7 items-center justify-center rounded-(--control-radius) text-muted-foreground hover:bg-accent hover:text-foreground"
+                      />
+                    }
+                  >
+                    <PaperclipIcon className="size-4" />
+                  </TooltipTrigger>
+                  <TooltipPopup>Attach files or images</TooltipPopup>
+                </Tooltip>
+                {onModel && <ModelPicker model={model ?? null} onModel={onModel} open={modelOpen} onOpenChange={setModelOpen} />}
+                {traits && onTraits && (
+                  <TraitsPicker model={model ?? null} traits={traits} onTraits={onTraits} open={traitsOpen} onOpenChange={setTraitsOpen} />
+                )}
+                {footer}
+              </div>
+              <div className="ml-auto flex shrink-0 items-center gap-2">
                 <DictationButton dictation={{ ...dictation, start: startDictation }} shortcut={`${MOD}${SHIFT}D`} />
                 {context && (
                   <ContextMeter usage={context.usage} onCompact={context.onCompact} compactDisabledReason={context.compactDisabledReason} />
