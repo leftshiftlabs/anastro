@@ -21,7 +21,21 @@ pub async fn prepare(
     if vm_disk.is_none() && cap.is_none() {
         return Ok(());
     }
-    if mounted(vm_dir)? {
+    if let Some(nodev) = mount_nodev(vm_dir)? {
+        if !nodev {
+            command(
+                Command::new("mount")
+                    .args(["-o", "remount,nodev"])
+                    .arg(vm_dir),
+            )
+            .await
+            .with_context(|| format!("remounting {} nodev", vm_dir.display()))?;
+            anyhow::ensure!(
+                mount_nodev(vm_dir)? == Some(true),
+                "{} remained mounted without nodev",
+                vm_dir.display()
+            );
+        }
         return Ok(());
     }
     let (source, loop_) = match (vm_disk, cap) {
@@ -56,11 +70,19 @@ pub async fn prepare(
     }
     let mut cmd = Command::new("mount");
     if loop_ {
-        cmd.args(["-o", "loop"]);
+        cmd.args(["-o", "loop,nodev"]);
+    } else {
+        cmd.args(["-o", "nodev"]);
     }
     command(cmd.arg(&source).arg(vm_dir))
         .await
-        .with_context(|| format!("mounting {} at {}", source.display(), vm_dir.display()))
+        .with_context(|| format!("mounting {} at {}", source.display(), vm_dir.display()))?;
+    anyhow::ensure!(
+        mount_nodev(vm_dir)? == Some(true),
+        "{} was mounted without nodev",
+        vm_dir.display()
+    );
+    Ok(())
 }
 
 async fn mkfs(target: &Path) -> anyhow::Result<()> {
@@ -73,11 +95,21 @@ async fn mkfs(target: &Path) -> anyhow::Result<()> {
     .with_context(|| format!("formatting {}", target.display()))
 }
 
-fn mounted(dir: &Path) -> anyhow::Result<bool> {
+/// Whether `dir` is a mount point, and if so whether that mount is `nodev`.
+fn mount_nodev(dir: &Path) -> anyhow::Result<Option<bool>> {
     let dir = dir.canonicalize()?;
     let info = std::fs::read_to_string("/proc/self/mountinfo")?;
-    Ok(info
-        .lines()
-        .filter_map(|l| l.split(' ').nth(4))
-        .any(|m| Path::new(&m.replace("\\040", " ")) == dir))
+    for line in info.lines() {
+        let mut fields = line.split(' ');
+        let Some(mount_point) = fields.nth(4) else {
+            continue;
+        };
+        let Some(options) = fields.next() else {
+            continue;
+        };
+        if Path::new(&mount_point.replace("\\040", " ")) == dir {
+            return Ok(Some(options.split(',').any(|option| option == "nodev")));
+        }
+    }
+    Ok(None)
 }

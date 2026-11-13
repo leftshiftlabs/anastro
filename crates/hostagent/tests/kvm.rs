@@ -298,6 +298,23 @@ async fn machines_on_kvm() {
         inv.disk_bytes > 1 << 30 && inv.disk_bytes <= 2 << 30,
         "the capped image"
     );
+    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
+    let vm_dir = dir.join("vms");
+    let vm_options = mounts
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [_, mount_point, _, options, ..] = fields.as_slice() else {
+                return None;
+            };
+            (*mount_point == vm_dir.to_str().unwrap()).then_some(*options)
+        })
+        .next()
+        .expect("the capped VM filesystem mount");
+    assert!(
+        vm_options.split(',').any(|option| option == "nodev"),
+        "VM storage isn't mounted nodev: {vm_options}"
+    );
 
     // A machine.
     let m = Uuid::new_v4();
@@ -345,6 +362,16 @@ async fn machines_on_kvm() {
     let (out, _, _) = sh(&client, m, "grep -E ' /(rw|workspace) ' /proc/mounts").await;
     assert!(out.contains("/dev/vdb /rw ext4"), "{out}");
     assert!(out.contains("workspace /workspace virtiofs"), "{out}");
+    assert!(
+        out.lines().any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.get(1) == Some(&"/workspace")
+                && fields
+                    .get(3)
+                    .is_some_and(|options| options.split(',').any(|option| option == "nodev"))
+        }),
+        "workspace isn't mounted nodev: {out}"
+    );
     sh(
         &client,
         m,

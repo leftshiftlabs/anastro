@@ -143,13 +143,18 @@ step "its workspace: dwfsd's FUSE mount on the host, shared at /workspace (§13.
 for unit in anastro-keyd anastro-dwfsd; do
   active "$unit.service" || fail "$unit isn't running"
 done
+contains nodev "$(on findmnt -n -o OPTIONS --mountpoint /var/lib/anastro-vms)" "the host VM storage mount options"
 m1=$(machine_field m1 id)
 ws1=$(machine_field m1 workspace)
 [ -n "$ws1" ] || fail "m1 has no workspace: $(ctl machine get m1)"
 contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace on the host"
+contains nodev "$(on findmnt -n -o OPTIONS --mountpoint "/var/lib/anastro-vms/workspaces/$m1")" "m1's host workspace mount options"
 run ctl machine exec m1 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts; pwd'
 expect 0 "$code" "reading the guest's mounts"
 expect "$(printf 'virtiofs\n/workspace')" "$out" "/workspace in the guest, and bash's directory"
+run ctl machine exec m1 'awk '\''$2 == "/workspace" { print $4 }'\'' /proc/mounts'
+expect 0 "$code" "reading the guest workspace's mount options"
+contains nodev "$out" "the guest workspace mount options"
 
 step "bash: output, streams and exit codes"
 run ctl machine exec m1 'echo out; echo err >&2; exit 3'

@@ -8,7 +8,7 @@ mount -t sysfs sys /sys
 mount -t tmpfs tmp /tmp
 mkdir -p /tmp/rw
 mount -t ext4 /dev/vdb /rw || echo "init: no /dev/vdb"
-mount -t virtiofs workspace /workspace || echo "init: no workspace"
+mount -t virtiofs -o nodev workspace /workspace || echo "init: no workspace"
 
 # ip=<address>::<gateway>:<netmask>:<hostname>:<device>:off:<dns0>:<dns1>
 for arg in $(cat /proc/cmdline); do

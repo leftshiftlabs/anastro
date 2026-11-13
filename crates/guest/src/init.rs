@@ -129,7 +129,7 @@ fn setup() -> anyhow::Result<()> {
     }
 
     mkdir(WORKSPACE)?;
-    if let Err(e) = mount_fs("workspace", WORKSPACE, "virtiofs", MountFlags::empty(), "") {
+    if let Err(e) = mount_fs("workspace", WORKSPACE, "virtiofs", MountFlags::NODEV, "") {
         log(format!("init: no workspace: {e:#}"));
     }
     Ok(())
