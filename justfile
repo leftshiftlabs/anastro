@@ -70,9 +70,22 @@ desktop ui="":
     cd desktop && {{ if ui == "web" { "ANASTRO_DESKTOP_UI=" + justfile_directory() / "web/dist" } else { "" } }} cargo run
 
 # The desktop app bundled (`cargo install tauri-cli`): Anastro.app and a .dmg on macOS, a .deb and
-# an AppImage on Linux, in desktop/target/release/bundle.
+# an AppImage on Linux, in desktop/target/release/bundle. With desktop/.env (desktop/.env.example)
+# the macOS app is signed with a Developer ID and notarized.
 desktop-bundle:
-    cd desktop && cargo tauri build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd desktop
+    set -a; [ ! -f .env ] || . ./.env; set +a
+    cargo tauri build
+    # Tauri notarizes the app inside the .dmg; the .dmg itself needs its own ticket.
+    if [ "$(uname)" = Darwin ] && [ -n "${APPLE_API_KEY:-}" ]; then
+      for dmg in target/release/bundle/dmg/*.dmg; do
+        xcrun notarytool submit "$dmg" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" \
+          --issuer "$APPLE_API_ISSUER" --wait
+        xcrun stapler staple "$dmg"
+      done
+    fi
 
 # The iOS app (desktop/gen/apple): `just ios` in a simulator, `just ios build` for one. Needs Xcode
 # and a simulator runtime matching its SDK (`cargo install tauri-cli`).
