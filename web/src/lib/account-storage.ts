@@ -52,6 +52,35 @@ const storage = () => {
   }
 };
 
+type StoredValue = { available: true; value: string | null } | { available: false };
+
+/** Keep browser persistence failures inside the individual storage operation. */
+function storedValue(key: string): StoredValue {
+  const local = storage();
+  if (!local) return { available: false };
+  try {
+    return { available: true, value: local.getItem(key) };
+  } catch {
+    return { available: false };
+  }
+}
+
+function storeValue(key: string, value: string) {
+  try {
+    storage()?.setItem(key, value);
+  } catch {
+    // Persistence is best effort. Account-owned memory remains isolated.
+  }
+}
+
+function removeStoredValue(key: string) {
+  try {
+    storage()?.removeItem(key);
+  } catch {
+    // Persistence is best effort. Mandatory invalidation must keep running.
+  }
+}
+
 /** The exact localStorage key for one cluster and authenticated user UUID. */
 export const accountStorageKey = (cluster: string, user: string) => `${PREFIX}:${encodeURIComponent(cluster)}:${encodeURIComponent(user)}`;
 
@@ -60,14 +89,10 @@ export const accountStorageKey = (cluster: string, user: string) => `${PREFIX}:$
  * per-tab source and sequence so every account change reaches the other tabs.
  */
 function signalAccountChange() {
-  try {
-    storage()?.setItem(
-      ACCOUNT_CHANGE_SIGNAL_KEY,
-      JSON.stringify({ version: 1, source: accountChangeSource, sequence: ++accountChangeSequence }),
-    );
-  } catch {
-    // The local invalidation still applies when storage is unavailable.
-  }
+  storeValue(
+    ACCOUNT_CHANGE_SIGNAL_KEY,
+    JSON.stringify({ version: 1, source: accountChangeSource, sequence: ++accountChangeSequence }),
+  );
 }
 
 /**
@@ -144,12 +169,13 @@ function parseRecord(raw: string): AccountRecord | undefined {
   }
 }
 
-function readRecord(key: string): AccountRecord | undefined {
-  const raw = storage()?.getItem(key);
-  if (!raw) return undefined;
-  const record = parseRecord(raw);
-  if (!record) storage()?.removeItem(key);
-  return record;
+function readRecord(key: string): { available: boolean; record?: AccountRecord } {
+  const result = storedValue(key);
+  if (!result.available) return { available: false };
+  if (result.value === null) return { available: true };
+  const record = parseRecord(result.value);
+  if (!record) removeStoredValue(key);
+  return { available: true, record };
 }
 
 function clean(record: AccountRecord): AccountRecord {
@@ -211,12 +237,8 @@ function persistAccountState() {
     stash: useDrafts.getState().stash,
   });
   touched = record.touched;
-  try {
-    if (hasContent(record)) storage()?.setItem(active.key, JSON.stringify(record));
-    else storage()?.removeItem(active.key);
-  } catch {
-    // Quota or privacy mode: the in-memory draft still works for this tab.
-  }
+  if (hasContent(record)) storeValue(active.key, JSON.stringify(record));
+  else removeStoredValue(active.key);
 }
 
 function replaceMemory(record?: AccountRecord) {
@@ -245,17 +267,22 @@ export function activateAccountStorage(cluster: string, user: string) {
   const key = accountStorageKey(cluster, user);
   if (active?.key === key) return;
   invalidateSensitiveStateLeases();
-  if (active) {
-    signalAccountChange();
-    storage()?.removeItem(active.key);
-  }
+  const previous = active;
+  active = undefined;
+  touched = {};
   replaceMemory();
+  if (previous) {
+    signalAccountChange();
+    removeStoredValue(previous.key);
+  }
   active = { cluster, user, key };
-  const record = readRecord(key);
+  const result = readRecord(key);
+  if (!result.available) return;
+  const record = result.record;
   touched = record?.touched ?? {};
   replaceMemory(record);
-  if (record && hasContent(record)) storage()?.setItem(key, JSON.stringify(record));
-  else storage()?.removeItem(key);
+  if (record && hasContent(record)) storeValue(key, JSON.stringify(record));
+  else if (record) removeStoredValue(key);
 }
 
 /**
@@ -264,11 +291,12 @@ export function activateAccountStorage(cluster: string, user: string) {
  */
 function resetSensitiveAccountState(deletePersisted: boolean, notifyOtherTabs: boolean) {
   invalidateSensitiveStateLeases();
-  if (notifyOtherTabs) signalAccountChange();
-  if (deletePersisted && active) storage()?.removeItem(active.key);
+  const previous = active;
   active = undefined;
   touched = {};
   replaceMemory();
+  if (notifyOtherTabs) signalAccountChange();
+  if (deletePersisted && previous) removeStoredValue(previous.key);
   void clearLegacyBrowserContainers();
 }
 
@@ -287,20 +315,20 @@ export function clearSensitiveAccountStateForSignIn() {
 
 /** Delete records written before account scoping existed. */
 export function purgeLegacySensitiveStorage() {
-  const local = storage();
-  for (const key of LEGACY_LOCAL_KEYS) local?.removeItem(key);
+  for (const key of LEGACY_LOCAL_KEYS) removeStoredValue(key);
   try {
     if (typeof sessionStorage !== "undefined") for (const key of LEGACY_LOCAL_KEYS) sessionStorage.removeItem(key);
   } catch {
     // Unavailable in privacy mode.
   }
+  const stored = storedValue("anastro.ui");
+  if (!stored.available || !stored.value) return;
   try {
-    const raw = local?.getItem("anastro.ui");
-    if (!raw) return;
+    const raw = stored.value;
     const value = JSON.parse(raw) as { state?: Record<string, unknown> };
     if (!value.state || !("drafts" in value.state)) return;
     delete value.state.drafts;
-    local?.setItem("anastro.ui", JSON.stringify(value));
+    storeValue("anastro.ui", JSON.stringify(value));
   } catch {
     // A malformed preference record will be replaced by Zustand later.
   }

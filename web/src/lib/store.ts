@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import type { SendKey } from "./composer";
 import { type TimestampFormat, setClock } from "./format";
 import type { ToolCallVisibility } from "./turns";
@@ -26,6 +26,30 @@ export const sideChatTab = (thread: string): PanelTab => ({ id: `side:${thread}`
 export const pullRequestTab = (repo: string, number: number): PanelTab => ({ id: `pr:${repo}#${number}`, kind: "pr", repo, number });
 
 const MAX_CLOSED = 20;
+
+const uiStorage = createJSONStorage(() => ({
+  getItem: (key) => {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  setItem: (key, value) => {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // UI preferences remain usable in memory when storage is unavailable.
+    }
+  },
+  removeItem: (key) => {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // UI preferences remain usable in memory when storage is unavailable.
+    }
+  },
+}));
 
 /**
  * What the Diff tab compares on a machine: two of its snapshots (`to`
@@ -442,6 +466,7 @@ export const useUi = create<Ui>()(
     },
     {
       name: "anastro.ui",
+      storage: uiStorage,
       partialize: (s) => ({
         org: s.org,
         lastProject: s.lastProject,

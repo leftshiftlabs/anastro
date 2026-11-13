@@ -154,7 +154,7 @@ function appServer() {
   return { server, threadWrites: () => threadWrites };
 }
 
-test("an account replacement invalidates an empty-draft tab before stale handlers can run", async ({
+test("an account replacement survives throwing draft removal before stale handlers can run", async ({
   context,
   page,
 }) => {
@@ -204,11 +204,31 @@ test("an account replacement invalidates an empty-draft tab before stale handler
       ),
     ).toEqual([]);
 
-    await replacement.goto(`${origin}/sign-in/finish`);
+    await replacement.evaluate(() => {
+      const removeItem = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (key) {
+        if (this === localStorage && key.startsWith("anastro.account-drafts.v1:")) {
+          const state = window as typeof window & { storageRemoveFailures?: number };
+          state.storageRemoveFailures = (state.storageRemoveFailures ?? 0) + 1;
+          throw new DOMException("storage disabled", "SecurityError");
+        }
+        removeItem.call(this, key);
+      };
+      window.history.pushState({}, "", "/sign-in/finish");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+
     await expect(replacement).toHaveURL(`${origin}/`);
     await expect(
       replacement.getByText("Bob private project").first(),
     ).toBeVisible();
+    expect(
+      await replacement.evaluate(
+        () =>
+          (window as typeof window & { storageRemoveFailures?: number })
+            .storageRemoveFailures ?? 0,
+      ),
+    ).toBeGreaterThan(0);
     await expect(page).toHaveURL(`${origin}/sign-in`);
     await expect(page.getByText("Alice private project")).toHaveCount(0);
     await expect(page.getByRole("textbox", { name: "Message" })).toHaveCount(0);

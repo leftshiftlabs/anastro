@@ -1,4 +1,5 @@
 import { expect, test, vi } from "vitest";
+import { sensitiveStateLease } from "./account-generation";
 import {
   ACCOUNT_CHANGE_SIGNAL_KEY,
   accountStorageKey,
@@ -17,6 +18,40 @@ const CLUSTER_A = "c_01JCLUSTERA";
 const CLUSTER_B = "c_01JCLUSTERB";
 const USER_A = "00000000-0000-4000-8000-000000000001";
 const USER_B = "00000000-0000-4000-8000-000000000002";
+
+type StorageMethod = "getItem" | "setItem" | "removeItem";
+
+function failStorageCall(method: StorageMethod, position: number) {
+  let calls = 0;
+  const keys: string[] = [];
+  const failed = (key: string) => {
+    keys.push(key);
+    calls++;
+    if (calls === position) throw new DOMException("storage disabled", "SecurityError");
+  };
+  if (method === "getItem") {
+    const original = Storage.prototype.getItem;
+    const spy = vi.spyOn(Storage.prototype, method).mockImplementation(function (this: Storage, key) {
+      failed(key);
+      return original.call(this, key);
+    });
+    return { calls: () => calls, keys, restore: () => spy.mockRestore() };
+  }
+  if (method === "setItem") {
+    const original = Storage.prototype.setItem;
+    const spy = vi.spyOn(Storage.prototype, method).mockImplementation(function (this: Storage, key, value) {
+      failed(key);
+      original.call(this, key, value);
+    });
+    return { calls: () => calls, keys, restore: () => spy.mockRestore() };
+  }
+  const original = Storage.prototype.removeItem;
+  const spy = vi.spyOn(Storage.prototype, method).mockImplementation(function (this: Storage, key) {
+    failed(key);
+    original.call(this, key);
+  });
+  return { calls: () => calls, keys, restore: () => spy.mockRestore() };
+}
 
 function draft(text: string) {
   useUi.getState().setDraft("thread-1", text);
@@ -51,6 +86,87 @@ test("separates one user across clusters", () => {
   activateAccountStorage(CLUSTER_B, USER_A);
   expect(useUi.getState().drafts).toEqual({});
   expect(localStorage.getItem(old)).toBeNull();
+});
+
+test("an account replacement finishes at every throwing storage call position", () => {
+  const cases: { method: StorageMethod; positions: number[]; calls: number }[] = [
+    { method: "getItem", positions: [1], calls: 1 },
+    { method: "setItem", positions: [1, 2, 3, 4], calls: 4 },
+    { method: "removeItem", positions: [1], calls: 1 },
+  ];
+
+  for (const { method, positions, calls } of cases) {
+    for (const position of positions) {
+      clearSensitiveAccountState();
+      localStorage.clear();
+      activateAccountStorage(CLUSTER_A, USER_A);
+      draft("alice before switch");
+      const alice = accountStorageKey(CLUSTER_A, USER_A);
+      const bob = accountStorageKey(CLUSTER_A, USER_B);
+      localStorage.setItem(bob, JSON.stringify(record({ drafts: { "thread-1": "bob saved draft" } })));
+      const bobBefore = localStorage.getItem(bob);
+      const lease = sensitiveStateLease();
+      const failure = failStorageCall(method, position);
+      let result: void = undefined;
+      try {
+        result = activateAccountStorage(CLUSTER_A, USER_B);
+      } finally {
+        failure.restore();
+      }
+
+      expect(result).toBeUndefined();
+      expect(failure.calls()).toBe(calls);
+      expect(sensitiveStateLease()).toBe(lease + 1);
+      expect(localStorage.getItem(bob)).toContain("bob saved draft");
+      if (method === "getItem") expect(localStorage.getItem(bob)).toBe(bobBefore);
+      if (method === "getItem") expect(useUi.getState().drafts).toEqual({});
+      else expect(useUi.getState().drafts).toEqual({ "thread-1": "bob saved draft" });
+      expect(failure.keys.filter((key) => key === ACCOUNT_CHANGE_SIGNAL_KEY)).toHaveLength(method === "setItem" ? 1 : 0);
+
+      draft("bob after switch");
+      expect(localStorage.getItem(bob)).toContain("bob after switch");
+      expect(localStorage.getItem(alice) ?? "").not.toContain("bob after switch");
+    }
+  }
+});
+
+test("reset completes once when every local storage method throws", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  draft("logout secret");
+  useFileDrafts.setState({
+    drafts: {
+      "machine:path": { text: "edited", base: "original", sha256: "hash", bom: false, fsId: "snapshot", opened: 1 },
+    },
+  });
+  const lease = sensitiveStateLease();
+  const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    throw new DOMException("storage disabled", "SecurityError");
+  });
+  const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("storage full", "QuotaExceededError");
+  });
+  const remove = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+    throw new Error("monkey-patched storage failure");
+  });
+  let result: void = undefined;
+  try {
+    result = clearSensitiveAccountState();
+    expect(result).toBeUndefined();
+    expect(get).not.toHaveBeenCalled();
+    expect(set).toHaveBeenCalledTimes(2);
+    expect(set).toHaveBeenCalledWith(ACCOUNT_CHANGE_SIGNAL_KEY, expect.any(String));
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith(accountStorageKey(CLUSTER_A, USER_A));
+  } finally {
+    get.mockRestore();
+    set.mockRestore();
+    remove.mockRestore();
+  }
+
+  expect(sensitiveStateLease()).toBe(lease + 1);
+  expect(useUi.getState().drafts).toEqual({});
+  expect(useDrafts.getState()).toMatchObject({ files: {}, stash: [] });
+  expect(useFileDrafts.getState().drafts).toEqual({});
 });
 
 test("logout removes text, attachments and unsaved file edits before login", () => {
@@ -120,6 +236,44 @@ test("storage events sync valid same-account drafts and reject invalid account r
   expect(localStorage.getItem(key)).toBeNull();
   expect(invalidated).toHaveBeenCalledTimes(1);
   dispose();
+});
+
+test("a remote invalid record finishes cleanup without echo when removal throws", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  draft("remote secret");
+  const key = accountStorageKey(CLUSTER_A, USER_A);
+  const invalidated = vi.fn();
+  const dispose = registerAccountInvalidationHandler(invalidated);
+  const signal = localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY);
+  const failure = failStorageCall("removeItem", 1);
+  try {
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: "not json", storageArea: localStorage }));
+  } finally {
+    failure.restore();
+  }
+
+  expect(failure.calls()).toBe(1);
+  expect(useUi.getState().drafts).toEqual({});
+  expect(useDrafts.getState().files).toEqual({});
+  expect(invalidated).toHaveBeenCalledTimes(1);
+  expect(localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY)).toBe(signal);
+
+  window.dispatchEvent(new StorageEvent("storage", { key, newValue: null, storageArea: localStorage }));
+  expect(invalidated).toHaveBeenCalledTimes(1);
+  dispose();
+});
+
+test("unexpected memory cleanup errors are not masked as storage failures", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  const failure = new Error("broken state store");
+  const setState = vi.spyOn(useFileDrafts, "setState").mockImplementation(() => {
+    throw failure;
+  });
+  try {
+    expect(() => clearSensitiveAccountState()).toThrow(failure);
+  } finally {
+    setState.mockRestore();
+  }
 });
 
 test("an account-change signal preserves drafts while invalidating memory and the app", () => {

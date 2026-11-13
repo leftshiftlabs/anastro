@@ -258,7 +258,7 @@ test("StrictMode polls once per mount and a stale mount cannot commit", async ()
   second.unmount();
 });
 
-test("a session that ends sends you back to sign in", async () => {
+test("a session that ends clears caches and routes when draft removal throws", async () => {
   activateAccountStorage(window.location.origin, me.id);
   useUi.getState().setDraft("t1", "session secret");
   useDrafts.getState().setFiles("t1", [{ name: "secret.txt", media_type: "text/plain", data: "c2VjcmV0" }]);
@@ -272,11 +272,20 @@ test("a session that ends sends you back to sign in", async () => {
       }),
     "POST /v1/auth/web-logins": { secret: "s", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
   });
-  const { router } = renderApp("/");
-  await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
-  expect(useUi.getState().drafts).toEqual({});
-  expect(useDrafts.getState().files).toEqual({});
-  expect(localStorage.getItem(key)).toBeNull();
+  const remove = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+    throw new DOMException("storage disabled", "SecurityError");
+  });
+  try {
+    const { queryClient, router } = renderApp("/");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
+    expect(queryClient.getQueryData(["whoami"])).toEqual({ kind: "anonymous" });
+    expect(useUi.getState().drafts).toEqual({});
+    expect(useDrafts.getState().files).toEqual({});
+    expect(remove).toHaveBeenCalledWith(key);
+  } finally {
+    remove.mockRestore();
+  }
+  expect(localStorage.getItem(key)).toContain("session secret");
 });
 
 test("signing out clears the active account draft", async () => {
