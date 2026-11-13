@@ -9,11 +9,12 @@ first with `pnpm --filter @anastro/web build`.
 `ANASTRO_DESKTOP_UI` and `ANASTRO_DESKTOP_DEV_URL` remain explicit development
 overrides. The old `ui-override/` directory is no longer loaded automatically.
 
-After a background return or app switcher dismissal, the app restores its
+After returning from another app, the app restores its
 loopback listeners and cluster session and signs the web view in again. WebKit
 process recovery uses the same path. Concurrent recovery events share one
 reconnect, and a new sign-in challenges any cached credential from the previous
-session.
+session. Ordinary window focus changes do not reconnect, so native file pickers
+and camera permission dialogs can return to the page that opened them.
 
 The device suite checks repeated background returns, a cold launch, thread
 long-press actions and the model chooser. Install the app and enroll the phone

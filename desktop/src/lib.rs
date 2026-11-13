@@ -101,7 +101,7 @@ pub fn run() {
         #[cfg(mobile)]
         RunEvent::WindowEvent {
             label,
-            event: WindowEvent::Resumed | WindowEvent::Focused(true),
+            event: WindowEvent::Resumed,
             ..
         } if label == "main" => {
             if lifecycle.activate() {

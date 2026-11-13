@@ -1,5 +1,5 @@
-//! Both entering the foreground and becoming active can end an iOS pause.
-//! Opening and dismissing the app switcher only produces the latter.
+//! Recover once after a foreground return. Ordinary focus changes from
+//! native file pickers and permission dialogs must not restart the page.
 
 #[derive(Default)]
 pub struct Lifecycle {
@@ -21,12 +21,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_focus_does_not_restart_the_initial_connection() {
+    fn startup_does_not_restart_the_initial_connection() {
         assert!(!Lifecycle::default().activate());
     }
 
     #[test]
-    fn app_switcher_reactivation_recovers_once() {
+    fn foreground_return_recovers_once() {
         let mut lifecycle = Lifecycle::default();
         lifecycle.suspend();
         assert!(lifecycle.activate());
