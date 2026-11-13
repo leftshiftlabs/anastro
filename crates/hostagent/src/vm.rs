@@ -895,11 +895,15 @@ impl Manager {
         if self.settings.tart.is_some()
             && self.supervisor.running(&m.vm_unit()).await
             && !self.supervisor.running(&m.fs_unit()).await
-            && let Err(e) = self.reconnect_tart(m).await
         {
-            // A connection failure must not kill a VM holding unsealed writes.
-            m.set(|s| s.error = Some(format!("reconnecting Tart: {e:#}")));
-            return;
+            match self.reconnect_tart(m).await {
+                Ok(()) => m.set(|s| s.state = ObservedState::Running),
+                Err(e) => {
+                    // A connection failure must not kill a VM holding unsealed writes.
+                    m.set(|s| s.error = Some(format!("reconnecting Tart: {e:#}")));
+                    return;
+                }
+            }
         }
         let result = match record.state {
             DesiredState::Running => {
@@ -1257,9 +1261,9 @@ impl Manager {
         for other in self.machines() {
             if other.id != m.id && self.supervisor.running(&other.vm_unit()).await {
                 let other = other.record();
+                let other = other.booted.as_ref().unwrap_or(&other.spec);
                 anyhow::ensure!(
                     !other
-                        .spec
                         .capabilities
                         .iter()
                         .any(|c| crate::devices::exclusive(c)

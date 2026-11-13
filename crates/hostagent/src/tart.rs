@@ -152,17 +152,16 @@ impl Tart {
             "-oExitOnForwardFailure=yes".into(),
             "-oStreamLocalBindUnlink=yes".into(),
         ]);
-        for socket in ["guest", "dwfsd"] {
+        for (socket, remote) in [
+            ("guest", "agent/guest.sock"),
+            ("dwfsd", "dwfsd.sock"),
+            ("peer", "dwfsd.peer.sock"),
+        ] {
             args.extend([
                 "-L".into(),
                 format!(
-                    "{}:{GUEST_DIR}/{}",
+                    "{}:{GUEST_DIR}/{remote}",
                     dir.join(format!("{socket}.sock")).display(),
-                    if socket == "guest" {
-                        "agent/guest.sock"
-                    } else {
-                        "dwfsd.sock"
-                    }
                 ),
             ]);
         }
@@ -368,10 +367,6 @@ mod lifecycle_tests {
         let adopted = Manager::open(settings, supervisor).await.unwrap();
         assert_eq!(adopted.observed()[0].state, ObservedState::Starting);
         until(&adopted, &run, |s| {
-            s.iter().any(|m| m.state == ObservedState::Starting)
-        })
-        .await;
-        until(&adopted, &run, |s| {
             s.iter().any(|m| m.state == ObservedState::Running)
         })
         .await;
@@ -416,6 +411,8 @@ mod lifecycle_tests {
                 < calls.iter().position(|c| c.starts_with("unmount")).unwrap()
         );
         // A real base image creates its sockets again at boot.
+        // A crash after clone and before recording its marker is recoverable.
+        std::fs::remove_file(vm_dir.join("tart.created")).unwrap();
         let run = [desired(id, 3, DesiredState::Running, image)];
         until(&adopted, &run, |s| {
             s.iter().any(|m| m.state == ObservedState::Running)

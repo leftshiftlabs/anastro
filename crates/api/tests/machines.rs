@@ -4100,6 +4100,15 @@ async fn passthrough_capabilities_are_exclusive_across_passes_and_resumes(pool: 
     host.heartbeat().await.unwrap();
     host.heartbeat().await.unwrap();
     assert_eq!(c.machine(&b["id"]).await["state"], "pending");
+    // A failed machine still belongs to this host and will retry there. Its
+    // device cannot be promised to a second VM between retry heartbeats.
+    sqlx::query("update machines.machines set state = 'failed' where id = $1")
+        .bind(a["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert!(c.pass().await.placed.is_empty());
+    host.heartbeat().await.unwrap();
     c.post(
         &format!("/v1/machines/{}/spin-down", a["id"].as_str().unwrap()),
         json!({}),
@@ -4149,4 +4158,44 @@ async fn archive_cleanup_catches_up_with_archives_from_older_nodes(pool: PgPool)
     let direct = c.machine(&direct["id"]).await;
     assert!(direct["thread"].is_null());
     assert_eq!(direct["desired_state"], "stopped");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn archive_expiry_skips_a_workspace_while_a_pin_commits(pool: PgPool) {
+    let c = Cluster::with_workspaces(pool).await;
+    let thread = c.thread().await;
+    let made = c.create(json!({"thread":thread})).await;
+    let id: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("update machines.machines set creator_kind='thread', creator_id=$2 where id=$1")
+        .bind(id)
+        .bind(thread)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let snapshot = "cd".repeat(32);
+    sqlx::query("insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, branch_id, epoch, state, format_version, manifest_key) select $1, w.org_id, w.lineage_id, w.id, m.branch_id, 1, 'portable', '1', 'test' from machines.machines m join dwfs.workspaces w on w.id=m.workspace_id where m.id=$2")
+        .bind(&snapshot).bind(id).execute(&c.pool).await.unwrap();
+    anastro_db::threads::archive(&c.db, thread, c.alice_id)
+        .await
+        .unwrap();
+    let mut pin = c.pool.begin().await.unwrap();
+    sqlx::query("insert into dwfs.pins (snapshot_id, owner) values ($1,'user')")
+        .bind(&snapshot)
+        .execute(&mut *pin)
+        .await
+        .unwrap();
+    assert!(
+        anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    pin.commit().await.unwrap();
+    assert!(
+        anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_ne!(c.machine(&made["id"]).await["desired_state"], "destroyed");
 }

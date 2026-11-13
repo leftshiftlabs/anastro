@@ -1,7 +1,7 @@
 //! The agent outside a VM (`anastro-guest --listen <socket>`): exec, signals,
-//! timeouts and terminals, on Linux. `just kvm-test` checks the same and the
+//! timeouts and terminals, on Linux and macOS. `just kvm-test` checks the same and the
 //! rest (vsock, the image's init, the workspace, sync, shutdown) in a guest.
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

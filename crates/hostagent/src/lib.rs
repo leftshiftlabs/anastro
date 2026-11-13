@@ -7,9 +7,8 @@
 //! control plane. The host's `dwfsd` mounts each machine's workspace for it
 //! ([`dwfsd`]) and reaches the control plane through it ([`upstream`]).
 //!
-//! Linux only: the library builds everywhere, so the rest of the workspace
-//! does, and its tests run against stand-ins for Cloud Hypervisor and the
-//! guest agent.
+//! Linux runs Cloud Hypervisor; dedicated Apple Silicon Macs run Tart with
+//! a DWFS runner inside each VM. Runtime tests use stand-ins for both.
 
 pub mod agent;
 pub mod ch;
@@ -21,6 +20,7 @@ pub mod guest;
 pub mod hooks;
 pub mod host_api;
 pub mod inventory;
+pub mod mac_peer;
 pub mod mac_upstream;
 pub mod migrate;
 pub mod net;
@@ -277,6 +277,17 @@ mod runtime {
             std::fs::create_dir_all(&args.vm_dir)?;
         }
         let devices = crate::devices::Devices::load(&args.devices, args.dedicated_worker)?;
+        anyhow::ensure!(
+            !args
+                .capabilities
+                .iter()
+                .any(|c| crate::devices::exclusive(c)),
+            "GPU/USB capabilities must be declared with --device"
+        );
+        anyhow::ensure!(
+            args.tart_image.is_none() || (1..=2).contains(&args.tart_max_vms),
+            "Tart supports one or two macOS VMs per worker"
+        );
         let key = iroh::load_or_create_key(&args.state_dir.join("iroh.key"))?;
         iroh::write_atomic(
             &args.state_dir.join("iroh.id"),
@@ -473,20 +484,23 @@ mod runtime {
         )
         .await
         .context("binding iroh endpoint")?;
-        let router = iroh::serve(
-            endpoint.clone(),
-            vec![
-                (
-                    HOST_ALPN,
-                    Handler::Router(host_api::router(manager.clone())),
-                ),
-                (
-                    anastro_agent_proto::MIGRATE_ALPN,
-                    Handler::Router(migrate::router(manager.clone())),
-                ),
-            ],
-            Some(enrolled),
-        );
+        let mut handlers = vec![
+            (
+                HOST_ALPN,
+                Handler::Router(host_api::router(manager.clone())),
+            ),
+            (
+                anastro_agent_proto::MIGRATE_ALPN,
+                Handler::Router(migrate::router(manager.clone())),
+            ),
+        ];
+        if args.tart_image.is_some() {
+            handlers.push((
+                b"dwfs-peer/1",
+                Handler::Router(crate::mac_peer::router(manager.clone())),
+            ));
+        }
+        let router = iroh::serve(endpoint.clone(), handlers, Some(enrolled));
         manager.set_dialer(Arc::new(migrate::Iroh(endpoint.clone())));
         tracing::info!(addr = %args.iroh_listen, "host agent serving anastro/host/1 and anastro/migrate/1");
         serve_upstream(

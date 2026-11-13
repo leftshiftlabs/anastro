@@ -9,6 +9,9 @@
 let
   cfg = config.services.anastro-tart-worker;
   state = "/var/lib/anastro-hostagent";
+  # The ordinary Tart package disables Softnet. The worker runs as root and
+  # requires its isolated network for every VM.
+  tart = pkgs.tart.override { enableSoftnet = true; };
   args = [
     "${cfg.package}/bin/anastrod"
     "hostagent"
@@ -25,7 +28,7 @@ let
     "--tart-image"
     cfg.image
     "--tart"
-    "${pkgs.tart}/bin/tart"
+    "${tart}/bin/tart"
     "--tart-identity"
     cfg.identity
     "--tart-known-hosts"
@@ -81,7 +84,7 @@ in
     ];
     environment.systemPackages = [
       cfg.package
-      pkgs.tart
+      tart
     ];
     launchd.daemons.anastro-hostagent.serviceConfig = {
       ProgramArguments = args;

@@ -829,8 +829,8 @@ macro_rules! host {
     coalesce(u.slots, 0)::bigint as used_slots, coalesce(u.cpus, 0)::bigint as used_cpus, coalesce(u.memory, 0)::bigint as used_memory_bytes, \
     coalesce(u.disk, 0)::bigint as used_disk_bytes, coalesce(u.machines, 0)::bigint as machines \
     from machines.hosts h left join lateral ( \
-      select count(*) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as slots, sum(m.cpus) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as cpus, \
-             sum(m.memory_bytes) filter (where m.state in ('starting', 'running', 'stopping') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as memory, \
+      select count(*) filter (where m.state in ('starting', 'running', 'stopping', 'destroying') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as slots, sum(m.cpus) filter (where m.state in ('starting', 'running', 'stopping', 'destroying') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as cpus, \
+             sum(m.memory_bytes) filter (where m.state in ('starting', 'running', 'stopping', 'destroying') or (m.desired_state = 'running' and m.state <> 'pending') or m.host_id <> h.id) as memory, \
              sum(m.disk_bytes) as disk, count(*) filter (where m.host_id = h.id) as machines \
       from machines.machines m where m.state <> 'destroyed' and (m.host_id = h.id \
         or (m.move_to = h.id and m.state = 'pending' and m.desired_state = 'running') \
@@ -2706,7 +2706,7 @@ pub async fn destroy_archived(
          where m.creator_kind = 'thread' and t.archived_at < now() - make_interval(secs => $1) \
          and not m.retained and m.thread_id is null and m.desired_state <> 'destroyed' \
          and not exists (select from dwfs.pins p join dwfs.snapshots s on s.id = p.snapshot_id \
-           join dwfs.workspaces w on w.id = s.workspace_id where w.id = m.workspace_id) \
+           where s.workspace_id = m.workspace_id or p.snapshot_id = (select head from dwfs.branches where id = m.branch_id)) \
          order by m.id for update of m, t skip locked",
     )
     .bind(after.as_secs_f64())
@@ -2718,8 +2718,9 @@ pub async fn destroy_archived(
         // lock. Recheck with a fresh statement snapshot under the same lock
         // the pins trigger takes, before making destruction irreversible.
         let pinned: bool = sqlx::query_scalar(
-            "select exists (select from dwfs.pins p join dwfs.snapshots s on s.id = p.snapshot_id \
-             join machines.machines m on m.workspace_id = s.workspace_id where m.id = $1)",
+            "select exists (select from machines.machines m left join dwfs.branches b on b.id = m.branch_id \
+             join dwfs.pins p on true join dwfs.snapshots s on s.id = p.snapshot_id \
+             where m.id = $1 and (m.workspace_id = s.workspace_id or b.head = p.snapshot_id))",
         )
         .bind(id)
         .fetch_one(&mut *tx)

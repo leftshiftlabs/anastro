@@ -9,7 +9,7 @@ use axum::{
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::{
@@ -23,6 +23,7 @@ struct Scope {
     leases: HashMap<String, String>,
     snapshots: HashSet<String>,
     lineage: Option<String>,
+    providers: HashSet<String>,
 }
 
 impl Scope {
@@ -45,9 +46,34 @@ impl Scope {
             ["", "dwfs", "1", "v1", "leases", id, "renew"] => {
                 method == Method::POST && lease(Some(id))
             }
-            ["", "dwfs", "1", "v1", "leases", id] => method == Method::DELETE && lease(Some(id)),
             ["", "dwfs", "1", "v1", "leases", id, "presign"] => {
                 method == Method::POST && lease(Some(id))
+            }
+            ["", "dwfs", "1", "v1", "leases", id, "handoff-target"] => {
+                method == Method::GET && lease(Some(id))
+            }
+            ["", "dwfs", "1", "v1", "peers"] => {
+                method == Method::POST && lease(body["lease"].as_str())
+            }
+            // The root-owned peer server in this VM verifies an incoming
+            // peer's lease online before serving ciphertext from this org.
+            ["", "dwfs", "1", "v1", "leases", "authorize-peer"] => {
+                method == Method::POST && body["org"] == ws.org.to_string()
+            }
+            ["", "dwfs", "1", "v1", "leases", id] => method == Method::DELETE && lease(Some(id)),
+            ["", "dwfs-peer", "1", provider, "v1", action] => {
+                method == Method::POST
+                    && self.providers.contains(*provider)
+                    && body["token"]
+                        .as_str()
+                        .is_some_and(|t| !t.is_empty() && self.leases.values().any(|own| own == t))
+                    && match *action {
+                        "object" => body["org"] == ws.org.to_string(),
+                        "handoff" => body["snapshot"]
+                            .as_str()
+                            .is_some_and(|s| self.snapshots.contains(s)),
+                        _ => false,
+                    }
             }
             ["", "dwfs", "1", "v1", "branches", branch, "commit"] => {
                 method == Method::POST
@@ -130,6 +156,18 @@ impl Scope {
             && let Some(snapshot) = request["snapshot"].as_str()
         {
             self.snapshots.insert(snapshot.into());
+        } else if path == "/dwfs/1/v1/peers" {
+            if let Some(routes) = response.as_array() {
+                self.providers.extend(
+                    routes
+                        .iter()
+                        .filter_map(|r| r["ticket"].as_str().map(str::to_owned)),
+                );
+            }
+        } else if path.ends_with("/handoff-target")
+            && let Some(target) = response.as_str()
+        {
+            self.providers.insert(target.into());
         }
         true
     }
@@ -141,6 +179,8 @@ struct SavedScope {
     lease_ids: Vec<String>,
     snapshots: HashSet<String>,
     lineage: Option<String>,
+    #[serde(default)]
+    providers: HashSet<String>,
 }
 
 struct Proxy {
@@ -164,6 +204,7 @@ pub async fn serve(listener: tokio::net::UnixListener, manager: Arc<Manager>, ma
             .collect();
         scope.snapshots = saved.snapshots;
         scope.lineage = saved.lineage;
+        scope.providers = saved.providers;
     }
     let proxy = Arc::new(Proxy {
         manager,
@@ -209,7 +250,7 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Response {
             .body(Full::new(body))?;
         let response = client.send_request(request).await?;
         let (parts, body) = response.into_parts();
-        let body = body.collect().await?.to_bytes();
+        let body = to_bytes(Body::new(body), 64 << 20).await?;
         if parts.status.is_success() {
             let mut scope = proxy.scope.lock().await;
             if !scope.accept(
@@ -226,6 +267,7 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Response {
                     lease_ids: scope.leases.keys().cloned().collect(),
                     snapshots: scope.snapshots.clone(),
                     lineage: scope.lineage.clone(),
+                    providers: scope.providers.clone(),
                 };
                 // Persist IDs only. Lease tokens and unwrapped keys stay in memory.
                 anastro_iroh_transport::write_atomic(
@@ -237,10 +279,11 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Response {
         }
         let mut response = Response::new(Body::from(body));
         *response.status_mut() = parts.status;
-        response.headers_mut().insert(
-            "content-type",
-            "application/json".parse().expect("content type"),
-        );
+        if let Some(content_type) = parts.headers.get("content-type") {
+            response
+                .headers_mut()
+                .insert("content-type", content_type.clone());
+        }
         Ok(response)
     };
     match tokio::time::timeout(std::time::Duration::from_secs(65), result).await {
