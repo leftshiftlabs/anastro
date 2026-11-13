@@ -142,7 +142,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       "#123",
       "release #{SHA} is pinned",
       SHA,
-      "v4.4"
+      "v4.4",
+      "Master"
     ]
 
     invalid_annotations.each do |annotation|
@@ -255,6 +256,148 @@ class WorkflowSecurityCheckerTest < Minitest::Test
             - { uses: "actions/setup-node@#{SHA}", with: { "node-version": "24" } } # v4
             - uses: "dtolnay/rust-toolchain@#{SHA}" # master
               with: { "toolchain": "stable" }
+    YAML
+
+    assert_error errors, "setup-node runtime"
+    assert_error errors, "Rust toolchain"
+  end
+
+  def test_runtime_policies_canonicalize_ascii_owner_and_repository_case
+    errors = check(<<~YAML)
+      name: runtimes
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - { uses: "ACTIONS/setup-node@#{SHA}", with: { "node-version": "latest" } } # v4.4.0
+            - { uses: "actions/SETUP-NODE@#{SHA}", with: { "node-version": "24" } } # v4.4.0
+            - { uses: "AcTiOnS/SeTuP-NoDe@#{SHA}", with: { "node-version": "24.x" } } # v4.4.0
+            - { uses: "DTOLNAY/rust-toolchain@#{SHA}", with: { "toolchain": "stable" } } # master
+            - { uses: "dtolnay/RUST-TOOLCHAIN@#{SHA}", with: { "toolchain": "1.82" } } # master
+            - { uses: "DtOlNaY/RuSt-ToOlChAiN@#{SHA}", with: { "toolchain": "nightly" } } # master
+    YAML
+
+    assert_equal 3, errors.count { |error| error.include?("setup-node runtime") }
+    assert_equal 3, errors.count { |error| error.include?("Rust toolchain") }
+  end
+
+  def test_case_varied_runtime_actions_accept_exact_pinned_versions
+    errors = check(<<~YAML)
+      name: runtimes
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - { uses: "ACTIONS/setup-node@#{SHA}", with: { "node-version": "24.1.2" } } # v4.4.0
+            - { uses: "actions/SETUP-NODE@#{SHA}", with: { "node-version": "24.1.2" } } # v4.4.0
+            - { uses: "AcTiOnS/SeTuP-NoDe@#{SHA}", with: { "node-version": "24.1.2" } } # v4.4.0
+            - { uses: "DTOLNAY/rust-toolchain@#{SHA}", with: { "toolchain": "1.82.0" } } # master
+            - { uses: "dtolnay/RUST-TOOLCHAIN@#{SHA}", with: { "toolchain": "1.82.0" } } # master
+            - { uses: "DtOlNaY/RuSt-ToOlChAiN@#{SHA}", with: { "toolchain": "1.82.0" } } # master
+    YAML
+
+    assert_empty errors
+  end
+
+  def test_action_identity_canonicalization_preserves_other_uses_namespaces
+    errors = check(<<~YAML)
+      name: identity boundaries
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          uses: Actions/setup-node/.github/workflows/Release.YML@#{SHA} # v1.2.3
+        steps:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: Actions/setup-node/Nested-Action@#{SHA} # v1.2.3
+            - uses: DTOLNAY/rust-toolchain/Nested-Action@#{SHA} # v1.2.3
+            - uses: Actions/setup-node/Nеsted-Action@#{SHA} # v1.2.3
+            - uses: ./Actions/setup-node
+            - uses: ./DTOLNAY/rust-toolchain
+            - uses: docker://alpine@sha256:#{DIGEST}
+    YAML
+
+    assert_empty errors
+  end
+
+  def test_rejects_ambiguous_remote_action_authorities
+    references = [
+      "Actıons/setup-node@#{SHA}",
+      "actions/setuр-node@#{SHA}",
+      "actions%2Fsetup-node/action@#{SHA}",
+      "actions/setup-node%2Faction@#{SHA}",
+      "actions/setup-node/%2ENested@#{SHA}",
+      "actions//setup-node@#{SHA}",
+      "/actions/setup-node@#{SHA}",
+      "actions/setup-node/@#{SHA}",
+      " actions/setup-node@#{SHA}",
+      "actions/setup-node@#{SHA} "
+    ]
+    steps = references.map { |reference| %Q{      - uses: #{reference.dump}\n} }.join
+    errors = check(<<~YAML)
+      name: ambiguous identities
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+      #{steps}
+    YAML
+
+    assert_equal references.length, errors.count { |error| error.include?("unsupported uses reference") }
+  end
+
+  def test_canonical_action_identity_does_not_fold_path_or_ref
+    checker = WorkflowSecurityChecker.new(".")
+    action = checker.send(
+      :remote_action_reference,
+      "OwNeR/RePo/Nested/Case-Sensitive@Feature/Case-Sensitive"
+    )
+
+    assert_equal "owner/repo/Nested/Case-Sensitive", action.canonical_identity
+    assert_equal "Feature/Case-Sensitive", action.ref
+  end
+
+  def test_runtime_policy_does_not_canonicalize_input_names
+    errors = check(<<~YAML)
+      name: input names
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: ACTIONS/SETUP-NODE@#{SHA} # v4.4.0
+              with: { Node-Version: 24.1.2 }
+            - uses: DTOLNAY/RUST-TOOLCHAIN@#{SHA} # master
+              with: { Toolchain: 1.82.0 }
+    YAML
+
+    assert_error errors, "setup-node runtime"
+    assert_error errors, "Rust toolchain"
+  end
+
+  def test_case_varied_runtime_policies_apply_to_yaml_scalar_styles
+    errors = check(<<~YAML)
+      name: scalar styles
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: >- # v4.4.0
+                ACTIONS/SETUP-NODE@#{SHA}
+              with:
+                node-version: latest
+            - uses: 'DTOLNAY/RUST-TOOLCHAIN@#{SHA}' # master
+              with: { toolchain: stable }
     YAML
 
     assert_error errors, "setup-node runtime"

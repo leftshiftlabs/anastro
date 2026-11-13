@@ -550,6 +550,13 @@ class WorkflowSecurityChecker
   # exact SemVer-style tags and conventional default branches, not prose.
   ACTION_VERSION_ANNOTATION = /\A(?:v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?|main|master)\z/
   BLOCK_SCALAR_STYLES = [Psych::Nodes::Scalar::LITERAL, Psych::Nodes::Scalar::FOLDED].freeze
+  GITHUB_OWNER = /\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\z/
+  GITHUB_REPOSITORY = /\A[A-Za-z0-9_.-]+\z/
+  REMOTE_ACTION = /\A([^\/@\s]+)\/([^\/@\s]+)((?:\/[^\/@\s]+)*)@([^@\s]+)\z/
+  RUNTIME_VERSION_RULES = {
+    "actions/setup-node" => ["node-version", "setup-node runtime"],
+    "dtolnay/rust-toolchain" => ["toolchain", "Rust toolchain"]
+  }.freeze
 
   attr_reader :errors
 
@@ -585,6 +592,15 @@ class WorkflowSecurityChecker
   ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
   Directory = Struct.new(:path, :label, :components, :stream, :parent, :name, :fingerprint, keyword_init: true)
   YamlFile = Struct.new(:path, :label, :components, :parent, :name, :fingerprint, :source, :workflow, keyword_init: true)
+  RemoteActionReference = Struct.new(:owner, :repository, :path, :ref, keyword_init: true) do
+    def canonical_identity
+      # GitHub owner and repository lookup is ASCII case-insensitive. Action
+      # subpaths and refs retain their spelling because Git and the runner may
+      # treat them as case-sensitive.
+      repository_identity = "#{owner.tr("A-Z", "a-z")}/#{repository.tr("A-Z", "a-z")}"
+      path ? "#{repository_identity}/#{path}" : repository_identity
+    end
+  end
 
   def discover_yaml_sources(github)
     @directories = []
@@ -1104,7 +1120,7 @@ class WorkflowSecurityChecker
       return
     end
 
-    reference = value.value.strip
+    reference = value.value
     return if reference.start_with?("./")
 
     if reference.start_with?("docker://")
@@ -1115,13 +1131,13 @@ class WorkflowSecurityChecker
       return
     end
 
-    match = /\A[^\/@\s]+\/[^@\s]+@([^@\s]+)\z/.match(reference)
-    unless match
+    action = remote_action_reference(reference)
+    unless action
       add_node_error(parsed, value, "unsupported uses reference: #{reference.inspect}")
       return
     end
 
-    unless SHA_40.match?(match[1])
+    unless SHA_40.match?(action.ref)
       add_node_error(parsed, value, "action reference must be a full commit SHA: #{reference}")
       return
     end
@@ -1204,11 +1220,8 @@ class WorkflowSecurityChecker
     uses = mapping_value(mapping, "uses")
     return unless uses.is_a?(Psych::Nodes::Scalar)
 
-    action = uses.value.strip.sub(/@[^@]+\z/, "")
-    setting = case action
-              when "actions/setup-node" then ["node-version", "setup-node runtime"]
-              when "dtolnay/rust-toolchain" then ["toolchain", "Rust toolchain"]
-              end
+    action = remote_action_reference(uses.value)
+    setting = RUNTIME_VERSION_RULES[action&.canonical_identity]
     return unless setting
 
     with = mapping_value(mapping, "with")
@@ -1216,6 +1229,27 @@ class WorkflowSecurityChecker
     return if version.is_a?(Psych::Nodes::Scalar) && EXACT_VERSION.match?(version.value.strip)
 
     add_node_error(parsed, uses, "must pin #{setting[1]} to an exact major.minor.patch version")
+  end
+
+  def remote_action_reference(reference)
+    match = REMOTE_ACTION.match(reference)
+    return unless match
+
+    owner = match[1]
+    repository = match[2]
+    return unless GITHUB_OWNER.match?(owner) && GITHUB_REPOSITORY.match?(repository)
+
+    path = match[3]
+    # A uses value is not a URL. Refuse percent escapes in action paths rather
+    # than guessing whether a later layer will treat them as literal or encoded.
+    return if path.include?("%")
+
+    RemoteActionReference.new(
+      owner: owner,
+      repository: repository,
+      path: path.empty? ? nil : path.delete_prefix("/"),
+      ref: match[4]
+    )
   end
 
   def check_run_command(parsed, value)
