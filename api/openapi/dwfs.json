@@ -440,6 +440,16 @@
               }
             }
           },
+          "403": {
+            "description": "The read-only grant expired or was revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -450,7 +460,7 @@
             }
           },
           "409": {
-            "description": "Released, or fenced by a newer lease",
+            "description": "Expired, released, or fenced by a newer lease",
             "content": {
               "application/json": {
                 "schema": {

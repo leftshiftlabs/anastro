@@ -172,7 +172,9 @@ CRATES = {
         "build_script": None,
         "declared_features": [],
         "deps": [],
-        "dev_deps": [],
+        "dev_deps": [
+            "//crates/iroh-transport:anastro_iroh_transport"
+        ],
         "edition": "2024",
         "examples": {},
         "features": [],
