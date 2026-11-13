@@ -110,7 +110,9 @@ impl Keyd {
     /// Rewrap KEKs atomically. CAS protects concurrent nodes, shredding and retries.
     pub async fn rekey(&self) -> Result<anastro_api_types::secrets::RekeyStatus, KeyError> {
         let mut rewrapped = 0;
-        if let Some(previous) = &self.previous {
+        // An accidentally repeated root is already current. Rewrapping it to
+        // itself would leave it in the next batch forever.
+        if let Some(previous) = self.previous.as_ref().filter(|p| p.id() != self.root.id()) {
             loop {
                 let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as("select org_id, sealed from keyd.org_keks where root_key_id = $1 and sealed is not null limit 256")
                     .bind(previous.id().as_slice()).fetch_all(self.db.pool()).await?;

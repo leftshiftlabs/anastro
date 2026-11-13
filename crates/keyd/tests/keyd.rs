@@ -599,3 +599,33 @@ async fn root_rotation_preserves_keks_and_never_revives_a_shred(pool: PgPool) {
         StatusCode::GONE
     );
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn repeated_current_root_finishes_without_rewrapping(pool: PgPool) {
+    let w = world(pool.clone()).await;
+    let org = org(&pool).await;
+    w.wrapped(org, KeyKind::Ock, None).await;
+    let repeated = Keyd::with_previous(
+        Db::from(pool.clone()),
+        Key::from_hex(&"07".repeat(32)).unwrap(),
+        w.signer.verifier(),
+        Some(Key::from_hex(&"07".repeat(32)).unwrap()),
+    );
+    let before: Vec<u8> = sqlx::query_scalar("select sealed from keyd.org_keks where org_id=$1")
+        .bind(org)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let st = tokio::time::timeout(std::time::Duration::from_secs(2), repeated.rekey())
+        .await
+        .expect("identical root keys must not loop")
+        .unwrap();
+    assert_eq!(st.rewrapped, 0);
+    assert_eq!(st.remaining, 0);
+    let after: Vec<u8> = sqlx::query_scalar("select sealed from keyd.org_keks where org_id=$1")
+        .bind(org)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+}
