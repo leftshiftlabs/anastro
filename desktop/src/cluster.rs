@@ -36,6 +36,7 @@ pub enum Status {
 pub struct Cluster {
     pub client_file: PathBuf,
     pub addr: SocketAddr,
+    hostname: String,
     local_ui: Option<PathBuf>,
     dev_url: Option<String>,
     servers: tokio::sync::Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
@@ -61,10 +62,12 @@ impl Cluster {
     pub async fn bind(client_file: PathBuf, context: Option<String>) -> anyhow::Result<Arc<Self>> {
         let mut listeners = ui::bind_from(SocketAddr::from((Ipv4Addr::LOCALHOST, PORT))).await?;
         let addr = listeners[0].local_addr()?;
+        let hostname = ui::proxy_hostname()?;
         let local_ui = std::env::var_os("ANASTRO_DESKTOP_UI").map(PathBuf::from);
         let cluster = Arc::new(Self {
             client_file,
             addr,
+            hostname,
             local_ui,
             dev_url: std::env::var("ANASTRO_DESKTOP_DEV_URL").ok(),
             servers: tokio::sync::Mutex::new(Vec::new()),
@@ -173,7 +176,7 @@ impl Cluster {
 
     /// The web UI's origin.
     pub fn origin(&self) -> String {
-        format!("http://localhost:{}", self.addr.port())
+        format!("http://{}:{}", self.hostname, self.addr.port())
     }
 
     pub fn status(&self) -> Status {
@@ -270,7 +273,8 @@ impl Cluster {
                 return Ok((user, proxy.clone()));
             }
             let mut proxy =
-                Proxy::new(self.addr, connect, Some(client))?.with_nodes(session.context());
+                Proxy::new_at_hostname(self.addr, self.hostname.clone(), connect, Some(client))?
+                    .with_nodes(session.context());
             if let Some(url) = &self.dev_url {
                 proxy = proxy.with_dev_url(url)?;
             }
@@ -373,8 +377,9 @@ async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
                 });
                 async move {
                     Ok::<_, Infallible>(match (local, proxy) {
-                        (Some(page), Some(_)) => page,
+                        (Some(page), Some(p)) if p.accepts_host(req.headers()) => page,
                         (None, Some(p)) => p.handle(req).await,
+                        (Some(_), Some(p)) => p.handle(req).await,
                         (_, None) => {
                             ui::page(StatusCode::SERVICE_UNAVAILABLE, "Not connected yet.")
                         }
@@ -445,12 +450,10 @@ mod tests {
         assert_eq!(ui_path("/assets/app.js"), Some("assets/app.js"));
     }
 
-    async fn serves_startup_response(addr: SocketAddr) {
+    async fn serves_startup_response(addr: SocketAddr, host: &str) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -469,17 +472,18 @@ mod tests {
             .await
             .unwrap();
         let origin = cluster.origin();
+        let host = format!("{}:{}", cluster.hostname, cluster.addr.port());
         let addr = cluster.addr;
         let other = Cluster::bind(PathBuf::from("unused.toml"), None)
             .await
             .unwrap();
         assert_ne!(cluster.origin(), other.origin());
-        serves_startup_response(addr).await;
+        serves_startup_response(addr, &host).await;
         cluster.rebind().await.unwrap();
         assert_eq!(cluster.origin(), origin);
-        serves_startup_response(addr).await;
+        serves_startup_response(addr, &host).await;
         let ipv6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), addr.port());
-        serves_startup_response(ipv6).await;
+        serves_startup_response(ipv6, &host).await;
         for task in cluster.servers.lock().await.drain(..) {
             task.abort();
             let _ = task.await;

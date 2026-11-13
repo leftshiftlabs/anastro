@@ -87,7 +87,7 @@ fn loopback(headers: &HeaderMap) -> bool {
         Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
         _ => host.as_str(),
     };
-    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+    matches!(name, "localhost" | "127.0.0.1" | "[::1]") || super::web::local_proxy_hostname(name)
 }
 
 /// `Set-Cookie` for a new session token, for `max_age` seconds.
@@ -144,7 +144,18 @@ mod tests {
     fn secure_except_on_loopback() {
         let local = set(&headers(&[("host", "127.0.0.1:7443")]), "t", 60);
         assert!(!local.to_str().unwrap().contains("Secure"));
+        let proxy = set(
+            &headers(&[(
+                "host",
+                "anastro-0123456789abcdef0123456789abcdef.localhost:49152",
+            )]),
+            "t",
+            60,
+        );
+        assert!(!proxy.to_str().unwrap().contains("Secure"));
         let remote = set(&headers(&[("host", "anastro.example.com")]), "t", 60);
         assert!(remote.to_str().unwrap().ends_with("; Secure"));
+        let arbitrary_localhost = set(&headers(&[("host", "other.localhost:49152")]), "t", 60);
+        assert!(arbitrary_localhost.to_str().unwrap().ends_with("; Secure"));
     }
 }

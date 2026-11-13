@@ -14,6 +14,7 @@ use objc2_foundation::{
 #[derive(Clone)]
 struct Credential {
     webview: usize,
+    host: String,
     port: u16,
     user: String,
     password: String,
@@ -57,14 +58,18 @@ pub fn install(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 }
 
 pub fn prepare(window: &tauri::WebviewWindow, url: &mut tauri::Url) -> tauri::Result<()> {
-    if url.scheme() != "http" || url.host_str() != Some("localhost") {
+    let Some(host) = url
+        .host_str()
+        .filter(|host| url.scheme() == "http" && anastroctl_lib::ui::is_proxy_hostname(host))
+    else {
         return Ok(());
-    }
+    };
     let (Some(port), Some(password)) = (url.port(), url.password()) else {
         return Ok(());
     };
     let credential = Credential {
         webview: 0,
+        host: host.to_owned(),
         port,
         user: url.username().to_owned(),
         password: password.to_owned(),
@@ -95,7 +100,7 @@ unsafe extern "C-unwind" fn challenge(
     let credential = saved.filter(|saved| {
         saved.webview == webview as usize
             && !space.isProxy()
-            && space.host().to_string() == "localhost"
+            && space.host().to_string() == saved.host
             && space.port() == saved.port as isize
             && space
                 .protocol()

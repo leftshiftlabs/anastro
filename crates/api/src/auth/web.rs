@@ -15,6 +15,21 @@ use webauthn_rs::{Webauthn, WebauthnBuilder};
 use super::{access, oidc};
 use crate::ApiError;
 
+const LOCAL_PROXY_PREFIX: &str = "anastro-";
+const LOCAL_PROXY_SUFFIX: &str = ".localhost";
+const LOCAL_PROXY_NONCE_LEN: usize = 32;
+
+pub(super) fn local_proxy_hostname(name: &str) -> bool {
+    name.strip_prefix(LOCAL_PROXY_PREFIX)
+        .and_then(|name| name.strip_suffix(LOCAL_PROXY_SUFFIX))
+        .is_some_and(|nonce| {
+            nonce.len() == LOCAL_PROXY_NONCE_LEN
+                && nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
 /// What `machined` renders for `apid` from `[auth]`, `[api] ui_hostname`
 /// and the OIDC client secrets (`ANASTRO_AUTH_CONFIG`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -174,8 +189,10 @@ impl WebAuth {
     }
 
     /// The UI origin a browser request came from: the UI's hostname over
-    /// HTTPS, or `localhost` on any port. Passkeys are for its hostname, and
-    /// OIDC redirects back to it.
+    /// HTTPS, `localhost`, or an anastroctl-generated hostname below
+    /// `.localhost`. OIDC redirects to the exact origin. Random local proxy
+    /// hostnames share the `localhost` passkey RP ID so passkeys survive proxy
+    /// restarts.
     pub fn origin(&self, headers: &HeaderMap) -> Result<UiOrigin, ApiError> {
         let host = headers
             .get(header::HOST)
@@ -188,7 +205,8 @@ impl WebAuth {
             }
             _ => host.as_str(),
         };
-        let url = if name == "localhost" {
+        let local_proxy = local_proxy_hostname(name);
+        let url = if name == "localhost" || local_proxy {
             format!("http://{host}")
         } else if self.ui_hostname.as_deref() == Some(name) && name == host {
             format!("https://{host}")
@@ -205,7 +223,7 @@ impl WebAuth {
         let url = Url::parse(&url)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unusable Host header"))?;
         Ok(UiOrigin {
-            rp_id: name.to_owned(),
+            rp_id: if local_proxy { "localhost" } else { name }.to_owned(),
             url,
         })
     }
@@ -241,8 +259,56 @@ impl WebAuth {
 /// Where the UI is, as the browser sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiOrigin {
-    /// The WebAuthn relying party ID: the hostname.
+    /// The WebAuthn relying party ID: the hostname, or `localhost` for a
+    /// randomized anastroctl proxy hostname.
     pub rp_id: String,
-    /// `https://<ui_hostname>`, or `http://localhost:<port>`.
+    /// The exact browser origin.
     pub url: Url,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(host: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn random_local_proxy_origins_keep_the_localhost_passkey_rp() {
+        let auth = WebAuth::default();
+        let host = "anastro-0123456789abcdef0123456789abcdef.localhost:49152";
+        let origin = auth.origin(&at(host)).unwrap();
+        assert_eq!(origin.rp_id, "localhost");
+        assert_eq!(origin.url.as_str(), format!("http://{host}/"));
+        assert!(auth.webauthn(&origin).is_ok());
+    }
+
+    #[test]
+    fn local_proxy_origin_format_does_not_admit_arbitrary_localhost_names() {
+        let auth = WebAuth::default();
+        for host in [
+            "other.localhost:49152",
+            "anastro-0123456789abcdef.localhost:49152",
+            "anastro-0123456789abcdef0123456789abcdef0.localhost:49152",
+            "anastro-0123456789abcdef0123456789abcdeg.localhost:49152",
+            "anastro-0123456789abcdef0123456789abcdef.localhost.evil:49152",
+            "xanastro-0123456789abcdef0123456789abcdef.localhost:49152",
+        ] {
+            assert!(auth.origin(&at(host)).is_err(), "{host}");
+        }
+    }
+
+    #[test]
+    fn oidc_uses_the_exact_random_proxy_origin() {
+        let auth = WebAuth::default();
+        let host = "anastro-fedcba9876543210fedcba9876543210.localhost:54321";
+        let origin = auth.origin(&at(host)).unwrap();
+        assert_eq!(
+            origin.url.join("/v1/auth/oidc/callback").unwrap().as_str(),
+            format!("http://{host}/v1/auth/oidc/callback")
+        );
+    }
 }

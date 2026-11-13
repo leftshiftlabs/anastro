@@ -1,19 +1,37 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-async function origin(kind: "malicious" | "clean" | "hardened"): Promise<{
+async function origin(
+  kind: "malicious" | "clean" | "hardened",
+  port = 0,
+  hostname = "127.0.0.1",
+): Promise<{
   server: Server;
+  hostname: string;
+  port: number;
   url: string;
   apiRequests: () => number;
   loginRequests: () => number;
+  requests: () => { url: string; host: string; authorization?: string }[];
 }> {
   let apiRequests = 0;
   let loginRequests = 0;
+  const requests: { url: string; host: string; authorization?: string }[] = [];
   const server = createServer((req, res) => {
+    requests.push({
+      url: req.url ?? "",
+      host: req.headers.host ?? "",
+      ...(req.headers.authorization
+        ? { authorization: req.headers.authorization }
+        : {}),
+    });
     if (kind === "hardened") {
       res.setHeader("content-security-policy", "worker-src blob:");
-      res.setHeader("service-worker-allowed", "/.anastroctl/no-service-workers/");
+      res.setHeader(
+        "service-worker-allowed",
+        "/.anastroctl/no-service-workers/",
+      );
       res.setHeader("x-content-type-options", "nosniff");
     }
     if (req.url === "/diff-worker.js") {
@@ -27,6 +45,9 @@ async function origin(kind: "malicious" | "clean" | "hardened"): Promise<{
         self.addEventListener("install", () => self.skipWaiting());
         self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
         self.addEventListener("fetch", (event) => {
+          event.waitUntil(self.clients.matchAll({ includeUncontrolled: true }).then((clients) => {
+            for (const client of clients) client.postMessage(event.request.url);
+          }));
           const path = new URL(event.request.url).pathname;
           if (path === "/.anastroctl/sign-in") {
             event.respondWith(new Response("<!doctype html><title>old-worker-login</title>", {
@@ -49,6 +70,12 @@ async function origin(kind: "malicious" | "clean" | "hardened"): Promise<{
     }
     if (req.url?.startsWith("/.anastroctl/sign-in")) {
       loginRequests++;
+      if (!req.headers.authorization) {
+        res.statusCode = 401;
+        res.setHeader("www-authenticate", 'Basic realm="anastro-test"');
+        res.end("authentication required");
+        return;
+      }
       res.setHeader("content-type", "text/html");
       res.end(`<!doctype html><title>${kind}-login</title>`);
       return;
@@ -56,55 +83,146 @@ async function origin(kind: "malicious" | "clean" | "hardened"): Promise<{
     res.setHeader("content-type", "text/html");
     res.end("<!doctype html><title>cluster UI</title>");
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as AddressInfo).port;
+  await new Promise<void>((resolve) =>
+    server.listen(port, "127.0.0.1", resolve),
+  );
+  const actualPort = (server.address() as AddressInfo).port;
   return {
     server,
-    url: `http://127.0.0.1:${port}`,
+    hostname,
+    port: actualPort,
+    url: `http://${hostname}:${actualPort}`,
     apiRequests: () => apiRequests,
     loginRequests: () => loginRequests,
+    requests: () => requests,
   };
 }
 
 async function close(server: Server) {
-  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => (error ? reject(error) : resolve())),
+  );
 }
 
-test("a root worker from an old cluster cannot control the next loopback session", async ({ page }) => {
-  const old = await origin("malicious");
-  const next = await origin("clean");
-  try {
-    await page.goto(old.url);
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.register("/worker.js", { scope: "/" });
-      await navigator.serviceWorker.ready;
+async function installRootWorker(page: Page, url: string) {
+  await page.addInitScript(() => {
+    (window as typeof window & { workerRequests: string[] }).workerRequests =
+      [];
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      (
+        window as typeof window & { workerRequests: string[] }
+      ).workerRequests.push(String(event.data));
     });
-    await page.reload();
-    await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
-    await page.goto(`${old.url}/.anastroctl/sign-in?code=old-session-secret`);
-    await expect(page).toHaveTitle("old-worker-login");
-    expect(old.loginRequests()).toBe(0);
-    expect(await page.evaluate(() => fetch("/v1/auth/whoami").then((r) => r.json()))).toEqual({
-      controlledBy: "old-cluster",
-    });
-    expect(old.apiRequests()).toBe(0);
+  });
+  await page.goto(url);
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.register("/worker.js", { scope: "/" });
+    await navigator.serviceWorker.ready;
+  });
+  await page.reload();
+  await expect
+    .poll(() =>
+      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
+    )
+    .toBe(true);
+  await page.evaluate(() => {
+    (window as typeof window & { workerRequests: string[] }).workerRequests =
+      [];
+  });
+}
 
-    // Desktop launches and ordinary CLI runs now use a fresh port. The old
-    // root scope belongs to the old origin and cannot see this login or API.
-    await page.goto(`${next.url}/.anastroctl/sign-in?code=new-session-secret`);
+async function workerRequests(page: Page) {
+  return page.evaluate(
+    () =>
+      (window as typeof window & { workerRequests: string[] }).workerRequests,
+  );
+}
+
+test("a worker on a reused localhost port cannot see a randomized-host proxy login", async ({
+  page,
+  context,
+}) => {
+  const old = await origin("malicious", 0, "localhost");
+  const localhostObserver = await context.newPage();
+  const priorHost = "anastro-11111111111111111111111111111111.localhost";
+  const freshHost = "anastro-22222222222222222222222222222222.localhost";
+  let next: Awaited<ReturnType<typeof origin>> | undefined;
+  let priorObserver: Page | undefined;
+  let oldClosed = false;
+  try {
+    await installRootWorker(localhostObserver, old.url);
+    const reusedPort = old.port;
+    await page.goto(
+      `http://anastroctl:old-session-secret@localhost:${reusedPort}/.anastroctl/sign-in`,
+    );
+    await expect(page).toHaveTitle("old-worker-login");
+    await expect
+      .poll(() => workerRequests(localhostObserver))
+      .toContain(
+        `http://anastroctl:old-session-secret@localhost:${reusedPort}/.anastroctl/sign-in`,
+      );
+    expect(old.loginRequests()).toBe(0);
+    await localhostObserver.evaluate(() => {
+      (window as typeof window & { workerRequests: string[] }).workerRequests =
+        [];
+    });
+    await close(old.server);
+    oldClosed = true;
+
+    next = await origin("clean", reusedPort, freshHost);
+    const secret = "new-session-secret";
+    await page.goto(
+      `http://anastroctl:${secret}@${freshHost}:${reusedPort}/.anastroctl/sign-in`,
+    );
     await expect(page).toHaveTitle("clean-login");
-    expect(next.loginRequests()).toBe(1);
-    await page.goto(`${next.url}/deep/link?kept=yes`);
-    expect(new URL(page.url()).pathname).toBe("/deep/link");
-    expect(await page.evaluate(() => navigator.serviceWorker.controller)).toBeNull();
-    expect(await page.evaluate(() => fetch("/v1/auth/whoami").then((r) => r.json()))).toEqual({ cluster: "clean" });
-    expect(next.apiRequests()).toBe(1);
+    expect(next.loginRequests()).toBeGreaterThanOrEqual(1);
+    expect(await workerRequests(localhostObserver)).toEqual([]);
+    expect(
+      next
+        .requests()
+        .some((request) => request.host === `${freshHost}:${reusedPort}`),
+    ).toBe(true);
+    expect(
+      next
+        .requests()
+        .some(
+          (request) =>
+            request.authorization ===
+            `Basic ${Buffer.from(`anastroctl:${secret}`).toString("base64")}`,
+        ),
+    ).toBe(true);
+    expect(await page.evaluate(() => location.href)).not.toContain(secret);
+    expect(await page.content()).not.toContain(secret);
+    expect(
+      await page.evaluate(() => navigator.serviceWorker.controller),
+    ).toBeNull();
+
+    // A root worker on a previous randomized hostname at the same port is
+    // isolated from a later randomized hostname too.
+    priorObserver = await context.newPage();
+    await installRootWorker(priorObserver, `http://${priorHost}:${reusedPort}`);
+    const laterHost = "anastro-33333333333333333333333333333333.localhost";
+    await page.goto(
+      `http://anastroctl:later-secret@${laterHost}:${reusedPort}/.anastroctl/sign-in`,
+    );
+    await expect(page).toHaveTitle("clean-login");
+    expect(await workerRequests(priorObserver)).toEqual([]);
+    expect(
+      next
+        .requests()
+        .some((request) => request.host === `${laterHost}:${reusedPort}`),
+    ).toBe(true);
   } finally {
-    await Promise.all([close(old.server), close(next.server)]);
+    await localhostObserver.close();
+    await priorObserver?.close();
+    if (!oldClosed) await close(old.server);
+    if (next) await close(next.server);
   }
 });
 
-test("proxy headers block service workers without breaking the UI's blob worker", async ({ page }) => {
+test("proxy headers block service workers without breaking the UI's blob worker", async ({
+  page,
+}) => {
   const secured = await origin("hardened");
   try {
     await page.goto(secured.url);
@@ -123,7 +241,9 @@ test("proxy headers block service workers without breaking the UI's blob worker"
         new Promise<string>((resolve) => {
           const script = new URL("/diff-worker.js", location.href).href;
           const url = URL.createObjectURL(
-            new Blob([`importScripts(${JSON.stringify(script)})`], { type: "text/javascript" }),
+            new Blob([`importScripts(${JSON.stringify(script)})`], {
+              type: "text/javascript",
+            }),
           );
           const worker = new Worker(url);
           worker.onmessage = (event) => {

@@ -5,6 +5,10 @@
 //! device key in its own data directory, and no tray.
 
 mod cluster;
+
+pub fn cluster(app: &AppHandle) -> Arc<Cluster> {
+    app.state::<Arc<Cluster>>().inner().clone()
+}
 mod enroll;
 mod github_app;
 #[cfg(target_os = "ios")]
@@ -17,15 +21,20 @@ mod launch_url;
 mod lifecycle;
 #[cfg(desktop)]
 mod notify;
-#[cfg(target_os = "ios")]
-mod safe_area;
-#[cfg(desktop)]
-mod tray;
 
 #[cfg(mobile)]
 mod notify {
     pub fn show(_: tauri::AppHandle, _: String, _: String, _: Option<String>) {}
 }
+
+#[tauri::command]
+fn notify(app: AppHandle, title: String, body: String, path: Option<String>) {
+    notify::show(app, title, body, path);
+}
+#[cfg(target_os = "ios")]
+mod safe_area;
+#[cfg(desktop)]
+mod tray;
 #[cfg(mobile)]
 mod tray {
     pub fn update(_: &tauri::AppHandle) {}
@@ -294,10 +303,6 @@ fn load_saved_context(client_file: &std::path::Path, saved: &std::path::Path) ->
     contexts.contains(&name).then_some(name)
 }
 
-pub fn cluster(app: &AppHandle) -> Arc<Cluster> {
-    app.state::<Arc<Cluster>>().inner().clone()
-}
-
 pub fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(desktop)]
@@ -476,11 +481,6 @@ fn take_link(app: AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
-fn notify(app: AppHandle, title: String, body: String, path: Option<String>) {
-    notify::show(app, title, body, path);
-}
-
-#[tauri::command]
 fn set_waiting(app: AppHandle, count: u32) {
     if cluster(&app).set_waiting(count) {
         tray::update(&app);
@@ -528,11 +528,11 @@ mod tests {
 
     #[test]
     fn proxy_sign_in_and_pages_stay_in_the_app() {
-        let origin = "http://localhost:12345";
+        let origin = "http://anastro-0123456789abcdef0123456789abcdef.localhost:12345";
         for url in [
-            "http://anastro:credential@localhost:12345/.anastroctl/sign-in",
-            "http://localhost:12345/",
-            "http://localhost:12345/projects/p1/threads/t1",
+            "http://anastro:credential@anastro-0123456789abcdef0123456789abcdef.localhost:12345/.anastroctl/sign-in",
+            "http://anastro-0123456789abcdef0123456789abcdef.localhost:12345/",
+            "http://anastro-0123456789abcdef0123456789abcdef.localhost:12345/projects/p1/threads/t1",
             "tauri://localhost/index.html",
             "about:blank",
         ] {
@@ -542,10 +542,11 @@ mod tests {
             );
         }
         for url in [
-            "http://localhost:12346/",
-            "https://localhost:12345/",
-            "http://localhost:12345@example.com/",
-            "http://localhost.example.com:12345/",
+            "http://anastro-0123456789abcdef0123456789abcdef.localhost:12346/",
+            "https://anastro-0123456789abcdef0123456789abcdef.localhost:12345/",
+            "http://anastro-0123456789abcdef0123456789abcdef.localhost:12345@example.com/",
+            "http://anastro-fedcba9876543210fedcba9876543210.localhost:12345/",
+            "http://localhost:12345/",
             "https://example.com/",
         ] {
             assert!(
