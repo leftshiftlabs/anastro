@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import { useUi } from "@/lib/store";
+import { useDrafts } from "@/lib/drafts";
 import { choose, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const methods = { passkeys: true, oidc: [{ name: "google" }] };
@@ -235,6 +236,28 @@ test("a sensitive action that wants a fresh sign-in asks to confirm it's you", a
   expect(api.find("POST", "/v1/auth/device-logins/approve")[0].body).toEqual({ code: "kq7-4mz" });
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+test("a failed reauthentication clears account-owned drafts and attachments", async () => {
+  fakeApi({
+    ...signedIn,
+    ...account,
+    "POST /v1/auth/device-logins/approve": stepUp,
+    "POST /v1/auth/passkeys/reauths": () =>
+      new Response(JSON.stringify({ title: "Reauthentication failed", status: 400, detail: "that passkey could not confirm the account" }), {
+        status: 400,
+        headers: { "content-type": "application/problem+json" },
+      }),
+  });
+  renderApp("/settings/devices");
+  fireEvent.change(await screen.findByRole("textbox", { name: "Code" }), { target: { value: "kq7-4mz" } });
+  fireEvent.click(screen.getByRole("button", { name: "Approve device" }));
+  await screen.findByRole("dialog");
+  useUi.getState().setDraft("t1", "reauth secret");
+  useDrafts.getState().setFiles("t1", [{ name: "secret.txt", media_type: "text/plain", data: "c2VjcmV0" }]);
+  fireEvent.click(screen.getByRole("button", { name: /Use a passkey/ }));
+  await waitFor(() => expect(useUi.getState().drafts).toEqual({}));
+  expect(useDrafts.getState().files).toEqual({});
 });
 
 test("sign-in identities link and unlink", async () => {

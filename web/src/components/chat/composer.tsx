@@ -35,6 +35,7 @@ import {
 import { addMention, fileMention, MENTION_TYPE } from "@/lib/chat-context";
 import { type Command, detectTrigger, machineMention, replaceRange, threadMention, threadOfLink, threadUrl, type Trigger } from "@/lib/composer-menu";
 import { type DraftFile, draftFiles, type StashEntry, useDrafts } from "@/lib/drafts";
+import { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "@/lib/account-storage";
 import { capabilitiesOf, type Effort, hasTraits, stepEffort, type Traits } from "@/lib/traits";
 import { insertDictation, speechRecognition, useDictation } from "@/lib/dictation";
 import { compressImage } from "@/lib/image-compression";
@@ -139,6 +140,7 @@ const MAX_TEXT_BYTES = 512 * 1024;
 
 /** Add files to a draft, within what a message may carry (§14.6). What it refused, if anything. */
 export async function attachFiles(draftKey: string, list: FileList | File[]): Promise<string | undefined> {
+  const lease = sensitiveStateLease();
   const next: Attachment[] = [];
   let refused: string | undefined;
   for (let f of Array.from(list)) {
@@ -159,6 +161,7 @@ export async function attachFiles(draftKey: string, list: FileList | File[]): Pr
     const data = await base64(f);
     next.push({ name: f.name || "pasted", media_type: f.type || "application/octet-stream", data });
   }
+  if (!sensitiveStateLeaseIsCurrent(lease)) return "The attachments were discarded because the signed-in account changed.";
   useDrafts.getState().setFiles(draftKey, (have) => [...have, ...next]);
   return refused;
 }
@@ -408,6 +411,7 @@ export function Composer({
       setLengthError(tooLong);
       return;
     }
+    const lease = sensitiveStateLease();
     const message: Message = {
       text: text.trim(),
       attachments: files,
@@ -428,9 +432,11 @@ export function Composer({
       if (opts.thenNew) onNewThread?.();
     } catch (e) {
       // Keep what was typed when it didn't go through.
-      setDraft(draftKey, message.text);
-      setFiles(draftKey, message.attachments);
-      setError(e instanceof Error ? e.message : String(e));
+      if (sensitiveStateLeaseIsCurrent(lease)) {
+        setDraft(draftKey, message.text);
+        setFiles(draftKey, message.attachments);
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setSending(false);
       input.current?.focus();

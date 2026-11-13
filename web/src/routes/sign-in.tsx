@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { providerLabel, signInWithPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
+import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
 export { browserName };
@@ -117,6 +118,8 @@ export function SignInFinish() {
   useEffect(() => {
     if (started.current) return;
     started.current = true;
+    // OIDC sign-in may replace a still-valid session with another account.
+    clearSensitiveAccountState();
     mutate();
   }, [mutate]);
   return (

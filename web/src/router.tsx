@@ -39,6 +39,7 @@ import { SignIn, SignInFinish } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
 import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
+import { activateAccountStorage, clearSensitiveAccountState } from "./lib/account-storage";
 
 type Context = { queryClient: QueryClient };
 
@@ -56,6 +57,7 @@ const signInRoute = createRoute({
   beforeLoad: async ({ context }) => {
     const me = await context.queryClient.ensureQueryData(whoamiQuery).catch(() => undefined);
     if (me?.kind === "user") throw redirect({ to: "/" });
+    clearSensitiveAccountState();
   },
 });
 
@@ -82,6 +84,10 @@ const appRoute = createRoute({
   beforeLoad: async ({ context }) => {
     const me = await context.queryClient.ensureQueryData(whoamiQuery);
     if (me.kind !== "user") throw redirect({ to: "/sign-in" });
+    // Old servers omit cluster_id during a rolling upgrade. Their origin is
+    // still a safe temporary boundary; production servers return the
+    // immutable configured ID, including through the desktop proxy.
+    activateAccountStorage(me.cluster_id?.trim() || window.location.origin, me.id);
   },
 });
 
@@ -232,6 +238,8 @@ export function createApp(history?: RouterHistory) {
   const onError = (e: unknown, meta?: Record<string, unknown>) => {
     if (isStepUp(e) && meta?.stepUp !== "inline") useStepUp.getState().request((e as ApiError).message);
     if (e instanceof ApiError && e.status === 401) {
+      clearSensitiveAccountState();
+      queryClient.clear();
       queryClient.setQueryData(whoamiQuery.queryKey, { kind: "anonymous" });
       void router.navigate({ to: "/sign-in" });
     }

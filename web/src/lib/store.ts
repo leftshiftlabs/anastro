@@ -458,7 +458,6 @@ export const useUi = create<Ui>()(
         filePrefs: s.filePrefs,
         terminalFontSize: s.terminalFontSize,
         drawers: s.drawers,
-        drafts: s.drafts,
         favoriteModels: s.favoriteModels,
         notifications: s.notifications,
         followUp: s.followUp,
@@ -475,6 +474,10 @@ export const useUi = create<Ui>()(
       // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<Ui>;
+        // Drafts used to live in this unscoped store. Never hydrate them;
+        // account-storage.ts removes the legacy field and persists drafts only
+        // after the cluster and authenticated user are known.
+        delete p.drafts;
         const threads = p.threads ?? current.threads;
         const { width, maximized, ...shown } = restore(threads[""]);
         setClock(p.timestampFormat ?? current.timestampFormat);

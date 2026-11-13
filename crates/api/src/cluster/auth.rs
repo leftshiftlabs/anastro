@@ -36,7 +36,10 @@ pub fn router() -> OpenApiRouter<AppState> {
     extensions(("x-roles" = json!(["public"]))),
     responses((status = 200, body = WhoAmI))
 )]
-async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
+async fn whoami(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Json<WhoAmI> {
     Json(match principal {
         Principal::Anonymous => WhoAmI::Anonymous,
         Principal::User {
@@ -46,6 +49,7 @@ async fn whoami(Extension(principal): Extension<Principal>) -> Json<WhoAmI> {
             device,
             ..
         } => WhoAmI::User {
+            cluster_id: state.cluster_id,
             id,
             name,
             cluster_role,

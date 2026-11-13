@@ -69,6 +69,10 @@ fn about_blank() -> String {
 pub enum WhoAmI {
     Anonymous,
     User {
+        /// The immutable ID from `[cluster]`, used to separate browser state
+        /// belonging to different clusters.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cluster_id: Option<String>,
         id: Uuid,
         name: String,
         cluster_role: Option<String>,

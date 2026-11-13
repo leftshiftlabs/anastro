@@ -14,6 +14,10 @@ use dwfs_control::token::LeaseSigner;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// The immutable `[cluster].id`, returned with authenticated web identity.
+    #[arg(long, env = "ANASTRO_CLUSTER_ID")]
+    cluster_id: Option<String>,
+
     /// HTTP listen address (loopback; cloudflared and `anastroctl ui` reach it locally).
     #[arg(long, env = "ANASTRO_LISTEN", default_value = "127.0.0.1:7443")]
     listen: SocketAddr,
@@ -327,6 +331,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     #[allow(clippy::needless_update)]
     let state = AppState {
         db: db.clone(),
+        cluster_id: args.cluster_id.clone(),
         inference: inference(&args)?,
         agents: args
             .agents_url

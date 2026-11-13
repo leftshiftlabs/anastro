@@ -24,6 +24,9 @@ pub use problem::ApiError;
 #[derive(Clone, Default)]
 pub struct AppState {
     pub db: Option<Db>,
+    /// The immutable `[cluster].id`, exposed with authenticated user identity
+    /// so clients can scope account-owned local state.
+    pub cluster_id: Option<String>,
     /// The project notes this apid's editors have open, live (§15.3).
     pub notes: Arc<cluster::notes_live::NotesHub>,
     /// The inference gateway's keys and caches (§17); None when inference

@@ -39,6 +39,7 @@ import type { Project, Thread, ThreadMatch } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
 import { threadMention, threadUrl } from "@/lib/composer-menu";
 import { desktop } from "@/lib/desktop";
+import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { useDrafts } from "@/lib/drafts";
 import { findOccurrences, requestFind } from "@/lib/find";
 import { useNavDrawer } from "@/lib/compact";
@@ -1224,6 +1225,7 @@ function Me() {
   const signOut = useMutation({
     mutationFn: () => call(api.POST("/v1/auth/sign-out")),
     onSettled: () => {
+      clearSensitiveAccountState();
       qc.clear();
       void navigate({ to: "/sign-in" });
     },

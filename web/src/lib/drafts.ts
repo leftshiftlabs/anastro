@@ -1,5 +1,4 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
 
 /** A file in a draft, as a message sends it: `data` is base64. */
 export type DraftFile = { name: string; media_type: string; data: string };
@@ -30,46 +29,33 @@ type Drafts = {
 
 const NONE: DraftFile[] = [];
 
-/** The files a draft keeps and the stash, kept apart from the UI store so its writes stay small. */
-export const useDrafts = create<Drafts>()(
-  persist(
-    (set, get) => ({
-      files: {},
-      stash: [],
-      setFiles: (key, files) =>
-        set((s) => {
-          const next = typeof files === "function" ? files(s.files[key] ?? NONE) : files;
-          const all = { ...s.files };
-          if (next.length) all[key] = next;
-          else delete all[key];
-          return { files: all };
-        }),
-      stashPrompt: (text, files) =>
-        set((s) => ({ stash: [{ id: crypto.randomUUID(), at: Date.now(), text, files }, ...s.stash].slice(0, MAX_STASH) })),
-      unstash: (id) => {
-        const entry = get().stash.find((e) => e.id === id);
-        if (entry) set((s) => ({ stash: s.stash.filter((e) => e.id !== id) }));
-        return entry;
-      },
+/**
+ * The files a draft keeps and the stash. Persistence is installed only after
+ * the cluster and authenticated user are known; see account-storage.ts.
+ */
+export const useDrafts = create<Drafts>()((set, get) => ({
+  files: {},
+  stash: [],
+  setFiles: (key, files) =>
+    set((s) => {
+      const next = typeof files === "function" ? files(s.files[key] ?? NONE) : files;
+      const all = { ...s.files };
+      if (next.length) all[key] = next;
+      else delete all[key];
+      return { files: all };
     }),
-    {
-      name: "anastro.drafts",
-      partialize: (s) => {
-        const budget = { left: PERSISTED_FILE_CHARS };
-        const files: Record<string, DraftFile[]> = {};
-        for (const [key, list] of Object.entries(s.files)) {
-          const kept = within(list, budget);
-          if (kept.length) files[key] = kept;
-        }
-        return { files, stash: s.stash.map((e) => ({ ...e, files: within(e.files, budget) })) };
-      },
-    },
-  ),
-);
+  stashPrompt: (text, files) =>
+    set((s) => ({ stash: [{ id: crypto.randomUUID(), at: Date.now(), text, files }, ...s.stash].slice(0, MAX_STASH) })),
+  unstash: (id) => {
+    const entry = get().stash.find((e) => e.id === id);
+    if (entry) set((s) => ({ stash: s.stash.filter((e) => e.id !== id) }));
+    return entry;
+  },
+}));
 
 export const draftFiles = (key: string) => (s: Drafts) => s.files[key] ?? NONE;
 
-function within(list: DraftFile[], budget: { left: number }): DraftFile[] {
+export function withinFileBudget(list: DraftFile[], budget: { left: number }): DraftFile[] {
   return list.filter((f) => {
     if (f.data.length > budget.left) return false;
     budget.left -= f.data.length;

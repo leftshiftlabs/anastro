@@ -350,7 +350,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
 
     let mut files = Vec::new();
     let mut services = Vec::new();
-    let mut apid_env = vec![("ANASTRO_NODE_NAME", node.name.clone())];
+    let mut apid_env = vec![
+        ("ANASTRO_NODE_NAME", node.name.clone()),
+        ("ANASTRO_CLUSTER_ID", cfg.cluster.id.clone()),
+    ];
     let mut apid_creds = Credentials::new(APID);
     let major = super::pg_upgrade::active(layout);
     let prefix = super::pg_upgrade::prefix(layout);
@@ -1811,7 +1814,9 @@ mod tests {
                 conf.contains("Environment=\"ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password\"\n")
             );
         }
-        assert!(!file(&plan, "apid/apid.env").content.contains("PASSWORD"));
+        let env = &file(&plan, "apid/apid.env").content;
+        assert!(!env.contains("PASSWORD"));
+        assert!(env.contains("ANASTRO_CLUSTER_ID=\"c_1\""), "{env}");
         // A changed value changes the drop-in, so the unit restarts.
         std::fs::write(dir.join("postgres/anastro"), "pw2").unwrap();
         let after = super::plan(&cfg, &layout(&dir)).unwrap();

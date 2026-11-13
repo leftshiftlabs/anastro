@@ -1,6 +1,9 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { fakeApi, me, problem, renderApp, signedIn } from "@/test/fake-api";
+import { accountStorageKey, activateAccountStorage } from "@/lib/account-storage";
+import { useDrafts } from "@/lib/drafts";
+import { useUi } from "@/lib/store";
 import { browserName } from "./sign-in";
 
 afterEach(() => vi.useRealTimers());
@@ -46,6 +49,10 @@ test("offers a new code when one expires", async () => {
 });
 
 test("a session that ends sends you back to sign in", async () => {
+  activateAccountStorage(window.location.origin, me.id);
+  useUi.getState().setDraft("t1", "session secret");
+  useDrafts.getState().setFiles("t1", [{ name: "secret.txt", media_type: "text/plain", data: "c2VjcmV0" }]);
+  const key = accountStorageKey(window.location.origin, me.id);
   fakeApi({
     ...signedIn,
     "GET /v1/projects": () =>
@@ -57,6 +64,19 @@ test("a session that ends sends you back to sign in", async () => {
   });
   const { router } = renderApp("/");
   await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
+  expect(useUi.getState().drafts).toEqual({});
+  expect(useDrafts.getState().files).toEqual({});
+  expect(localStorage.getItem(key)).toBeNull();
+});
+
+test("signing out clears the active account draft", async () => {
+  fakeApi({ ...signedIn, "POST /v1/auth/sign-out": {} });
+  const { router } = renderApp("/");
+  const signOut = await screen.findByRole("button", { name: "Sign out" });
+  useUi.getState().setDraft("t1", "logout secret");
+  fireEvent.click(signOut);
+  await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
+  expect(useUi.getState().drafts).toEqual({});
 });
 
 test("an OIDC sign-in is finished from the UI, then goes where it was headed", async () => {

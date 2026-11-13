@@ -18,6 +18,7 @@ impl Api {
         Self(app(
             AppState {
                 db: Some(pool.into()),
+                cluster_id: Some("c_test".into()),
                 ..Default::default()
             },
             ServeOptions { ui_dir: None },
@@ -101,6 +102,7 @@ async fn callers_get_what_their_roles_allow(pool: PgPool) {
 
     let (_, body) = api.get("/v1/auth/whoami", Some(admin)).await;
     assert_eq!(body["kind"], "user");
+    assert_eq!(body["cluster_id"], "c_test");
     assert_eq!(body["cluster_role"], "cluster:admin");
     let (status, body) = api.get("/v1/cluster/nodes", Some(admin)).await;
     assert_eq!(status, StatusCode::OK);

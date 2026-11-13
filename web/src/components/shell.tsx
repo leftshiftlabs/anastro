@@ -10,6 +10,7 @@ import { useCompact, useMediaQuery, useNavDrawer } from "@/lib/compact";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useWorkspaceFocus, workspaceArea } from "@/lib/workspace-focus";
 import { useUi } from "@/lib/store";
+import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { settled } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
@@ -116,14 +117,17 @@ function SidebarRail() {
 
 /** An OIDC link or re-authentication that failed comes back with `auth_error`. */
 function useAuthError() {
+  const qc = useQueryClient();
   useEffect(() => {
     const url = new URL(window.location.href);
     const error = url.searchParams.get("auth_error");
     if (!error) return;
+    clearSensitiveAccountState();
+    qc.clear();
     notify(error);
     url.searchParams.delete("auth_error");
     window.history.replaceState(window.history.state, "", url);
-  }, []);
+  }, [qc]);
 }
 
 const MIN_PANEL = 360;

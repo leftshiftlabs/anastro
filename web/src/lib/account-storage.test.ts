@@ -1,0 +1,154 @@
+import { expect, test, vi } from "vitest";
+import {
+  accountStorageKey,
+  activateAccountStorage,
+  clearSensitiveAccountState,
+  DRAFT_RETENTION_MS,
+  MAX_PERSISTED_DRAFTS,
+  purgeLegacySensitiveStorage,
+} from "./account-storage";
+import { PERSISTED_FILE_CHARS, useDrafts } from "./drafts";
+import { useFileDrafts } from "./file-drafts";
+import { useUi } from "./store";
+
+const CLUSTER_A = "c_01JCLUSTERA";
+const CLUSTER_B = "c_01JCLUSTERB";
+const USER_A = "00000000-0000-4000-8000-000000000001";
+const USER_B = "00000000-0000-4000-8000-000000000002";
+
+function draft(text: string) {
+  useUi.getState().setDraft("thread-1", text);
+  useDrafts.getState().setFiles("thread-1", [{ name: "secret.txt", media_type: "text/plain", data: btoa(text) }]);
+}
+
+test("does not load account state before identity is known", () => {
+  const key = accountStorageKey(CLUSTER_A, USER_A);
+  localStorage.setItem(key, JSON.stringify(record({ drafts: { "thread-1": "private" } })));
+  expect(useUi.getState().drafts).toEqual({});
+  expect(useDrafts.getState().files).toEqual({});
+});
+
+test("separates two users on one cluster and deletes the switched-away account", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  draft("alice");
+  const alice = accountStorageKey(CLUSTER_A, USER_A);
+  expect(localStorage.getItem(alice)).toContain("alice");
+
+  activateAccountStorage(CLUSTER_A, USER_B);
+  expect(useUi.getState().drafts).toEqual({});
+  expect(useDrafts.getState().files).toEqual({});
+  expect(localStorage.getItem(alice)).toBeNull();
+  draft("bob");
+  expect(localStorage.getItem(accountStorageKey(CLUSTER_A, USER_B))).toContain("bob");
+});
+
+test("separates one user across clusters", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  draft("cluster a");
+  const old = accountStorageKey(CLUSTER_A, USER_A);
+  activateAccountStorage(CLUSTER_B, USER_A);
+  expect(useUi.getState().drafts).toEqual({});
+  expect(localStorage.getItem(old)).toBeNull();
+});
+
+test("logout removes text, attachments and unsaved file edits before login", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  draft("logout secret");
+  useFileDrafts.setState({
+    drafts: {
+      "machine:path": { text: "edited", base: "original", sha256: "hash", bom: false, fsId: "snapshot", opened: 1 },
+    },
+  });
+  const key = accountStorageKey(CLUSTER_A, USER_A);
+  clearSensitiveAccountState();
+  expect(localStorage.getItem(key)).toBeNull();
+  expect(useUi.getState().drafts).toEqual({});
+  expect(useDrafts.getState()).toMatchObject({ files: {}, stash: [] });
+  expect(useFileDrafts.getState().drafts).toEqual({});
+
+  activateAccountStorage(CLUSTER_A, USER_B);
+  expect(useUi.getState().drafts).toEqual({});
+});
+
+test("a crash or reload restores drafts only for the same identity", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  draft("recover me");
+  useDrafts.getState().stashPrompt("stashed", []);
+  clearSensitiveAccountState(false); // A reload loses memory, not localStorage.
+
+  activateAccountStorage(CLUSTER_A, USER_A);
+  expect(useUi.getState().drafts["thread-1"]).toBe("recover me");
+  expect(useDrafts.getState().files["thread-1"][0].name).toBe("secret.txt");
+  expect(useDrafts.getState().stash[0].text).toBe("stashed");
+});
+
+test("legacy unscoped records are deleted instead of assigned to a user", () => {
+  localStorage.setItem("anastro.drafts", JSON.stringify({ state: { files: { t: [{ data: "old secret" }] } } }));
+  localStorage.setItem("anastro.ui", JSON.stringify({ state: { theme: "dark", drafts: { t: "old draft" } }, version: 0 }));
+  purgeLegacySensitiveStorage();
+  expect(localStorage.getItem("anastro.drafts")).toBeNull();
+  expect(JSON.parse(localStorage.getItem("anastro.ui")!).state).toEqual({ theme: "dark" });
+
+  activateAccountStorage(CLUSTER_A, USER_A);
+  expect(useUi.getState().drafts).toEqual({});
+});
+
+test("expired drafts and attachment blobs are cleaned during restoration", () => {
+  const now = new Date("2026-11-13T12:00:00Z").getTime();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const key = accountStorageKey(CLUSTER_A, USER_A);
+  localStorage.setItem(
+    key,
+    JSON.stringify(
+      record({
+        touched: { old: now - DRAFT_RETENTION_MS - 1, live: now },
+        drafts: { old: "expired", live: "kept" },
+        files: {
+          old: [{ name: "old.bin", media_type: "application/octet-stream", data: "old blob" }],
+          live: [
+            { name: "fits.bin", media_type: "application/octet-stream", data: "x".repeat(PERSISTED_FILE_CHARS) },
+            { name: "overflow.bin", media_type: "application/octet-stream", data: "x" },
+          ],
+        },
+      }),
+    ),
+  );
+
+  activateAccountStorage(CLUSTER_A, USER_A);
+  expect(useUi.getState().drafts).toEqual({ live: "kept" });
+  expect(useDrafts.getState().files.live.map((file) => file.name)).toEqual(["fits.bin"]);
+  expect(useDrafts.getState().files.old).toBeUndefined();
+  expect(localStorage.getItem(key)).not.toContain("old blob");
+  vi.restoreAllMocks();
+});
+
+test("retains only the most recently touched draft records", () => {
+  const now = Date.now();
+  const drafts = Object.fromEntries(Array.from({ length: MAX_PERSISTED_DRAFTS + 2 }, (_, i) => [`t${i}`, `draft ${i}`]));
+  const touched = Object.fromEntries(Object.keys(drafts).map((key, i) => [key, now - i]));
+  const key = accountStorageKey(CLUSTER_A, USER_A);
+  localStorage.setItem(key, JSON.stringify(record({ drafts, touched })));
+  activateAccountStorage(CLUSTER_A, USER_A);
+  expect(Object.keys(useUi.getState().drafts)).toHaveLength(MAX_PERSISTED_DRAFTS);
+  expect(useUi.getState().drafts.t0).toBe("draft 0");
+  expect(useUi.getState().drafts[`t${MAX_PERSISTED_DRAFTS + 1}`]).toBeUndefined();
+});
+
+function record(overrides: Partial<{
+  touched: Record<string, number>;
+  drafts: Record<string, string>;
+  files: Record<string, { name: string; media_type: string; data: string }[]>;
+  stash: unknown[];
+}> = {}) {
+  const now = Date.now();
+  const drafts = overrides.drafts ?? {};
+  const files = overrides.files ?? {};
+  return {
+    version: 1,
+    savedAt: now,
+    touched: overrides.touched ?? Object.fromEntries([...new Set([...Object.keys(drafts), ...Object.keys(files)])].map((key) => [key, now])),
+    drafts,
+    files,
+    stash: overrides.stash ?? [],
+  };
+}

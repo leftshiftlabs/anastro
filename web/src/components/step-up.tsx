@@ -1,10 +1,11 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, KeyRound } from "lucide-react";
 import { useState } from "react";
 import { create } from "zustand";
 import { errorMessage, isStepUp } from "@/api/client";
 import { methodsQuery } from "@/api/queries";
 import { providerLabel, reauthWithPasskey, startOidc } from "@/lib/auth";
+import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { browserName } from "@/lib/browser";
 import { cancelled } from "@/lib/webauthn";
 import { Alert, AlertDescription } from "./ui/alert";
@@ -29,6 +30,7 @@ export const inlineStepUp = { stepUp: "inline" } as const;
 
 /** A passkey here, or a linked OIDC identity: the ways to confirm it's you. */
 export function StepUpChoices({ onConfirmed }: { onConfirmed(): void }) {
+  const qc = useQueryClient();
   const methods = useQuery(methodsQuery);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -39,7 +41,11 @@ export function StepUpChoices({ onConfirmed }: { onConfirmed(): void }) {
       await reauthWithPasskey();
       onConfirmed();
     } catch (e) {
-      if (!cancelled(e)) setError(errorMessage(e));
+      if (!cancelled(e)) {
+        clearSensitiveAccountState();
+        qc.clear();
+        setError(errorMessage(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -47,7 +53,11 @@ export function StepUpChoices({ onConfirmed }: { onConfirmed(): void }) {
   const oidc = (provider: string) => {
     setError(undefined);
     const here = window.location.pathname + window.location.search;
-    startOidc(provider, "reauth", browserName(), here).catch((e) => setError(errorMessage(e)));
+    startOidc(provider, "reauth", browserName(), here).catch((e) => {
+      clearSensitiveAccountState();
+      qc.clear();
+      setError(errorMessage(e));
+    });
   };
   return (
     <div className="space-y-2">

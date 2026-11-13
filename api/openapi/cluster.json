@@ -20465,6 +20465,13 @@
               "kind"
             ],
             "properties": {
+              "cluster_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The immutable ID from `[cluster]`, used to separate browser state\nbelonging to different clusters."
+              },
               "cluster_role": {
                 "type": [
                   "string",

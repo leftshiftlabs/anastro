@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
 import { afterEach, vi } from "vitest";
 import { useDrafts } from "./lib/drafts";
+import { clearSensitiveAccountState } from "./lib/account-storage";
 import { useKeybindings } from "./lib/keybindings";
 import { DEFAULT_SETTINGS, useSettings } from "./lib/settings";
 import { SIDEBAR_WIDTH, useUi } from "./lib/store";
@@ -14,6 +15,7 @@ configure({ asyncUtilTimeout: 5000 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  clearSensitiveAccountState();
   localStorage.clear();
   useUi.setState({ org: undefined, thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], closed: [], diff: undefined, drafts: {}, favoriteModels: [], notifications: false, followUp: "steer", drawers: {}, sidebar: { open: true, width: SIDEBAR_WIDTH }, shelves: { working: false, snoozed: false, settled: false }, autoSettleDays: 7, wordWrap: false, math: false, sendKey: "enter", timestampFormat: "locale", chatWidth: "comfortable", toolCalls: "showAll" });
   useThreadUndo.setState({ notice: null });

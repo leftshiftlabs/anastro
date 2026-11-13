@@ -3,12 +3,13 @@ import { act, cleanup, fireEvent, render as renderInto, screen, within } from "@
 import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { MENTION_TYPE } from "@/lib/chat-context";
+import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { MAX_PROMPT_CHARS, PASTE_AS_FILE_BYTES } from "@/lib/composer";
 import { useVoice } from "@/lib/dictation";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { fakeApi, machine, thread } from "@/test/fake-api";
-import { ChatDropZone, Composer } from "./composer";
+import { attachFiles, ChatDropZone, Composer } from "./composer";
 
 beforeEach(() => {
   useUi.setState({ drafts: {} });
@@ -64,6 +65,42 @@ test("the message box keeps the caret through a send, to type the next one", asy
   await act(async () => done());
   expect(input).toHaveFocus();
   expect(input).not.toHaveAttribute("aria-busy", "true");
+});
+
+test("a send failure after logout cannot restore the prior account's draft", async () => {
+  let fail = (_error: Error) => {};
+  useUi.getState().setDraft("t1", "private prompt");
+  useDrafts.getState().setFiles("t1", [{ name: "private.txt", media_type: "text/plain", data: "cHJpdmF0ZQ==" }]);
+  const { input } = composer({ onSend: vi.fn(() => new Promise<void>((_resolve, reject) => (fail = reject))) });
+  fireEvent.keyDown(input, { key: "Enter" });
+  clearSensitiveAccountState();
+  await act(async () => fail(new Error("session ended")));
+  expect(useUi.getState().drafts).toEqual({});
+  expect(useDrafts.getState().files).toEqual({});
+});
+
+test("an attachment read finishing after logout is discarded", async () => {
+  let finish = () => {};
+  vi.stubGlobal(
+    "FileReader",
+    class {
+      result: string | null = null;
+      error: DOMException | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL() {
+        finish = () => {
+          this.result = "data:text/plain;base64,c2VjcmV0";
+          this.onload?.();
+        };
+      }
+    },
+  );
+  const pending = attachFiles("t1", [new File(["secret"], "secret.txt", { type: "text/plain" })]);
+  clearSensitiveAccountState();
+  finish();
+  await expect(pending).resolves.toMatch(/discarded/);
+  expect(useDrafts.getState().files).toEqual({});
 });
 
 test("while an approval waits, Enter steers even when follow-ups queue", () => {
