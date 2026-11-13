@@ -202,7 +202,7 @@ export function machineTools(deps: ToolDeps): Extension {
       name: "machine_create",
       description:
         "Create a machine (a sandbox with its own workspace) in this thread's project and attach it to this thread. " +
-        "Spin it down or detach it when you're done with it.",
+        "Spin it down when no work or service still needs it; keep requested dev servers, HMR and ongoing jobs running.",
       parameters: obj({
         name: opt(str()),
         environment: opt(
@@ -279,7 +279,8 @@ export function machineTools(deps: ToolDeps): Extension {
         description:
           action === "detach"
             ? "Let go of an attached machine. It keeps running until it's idle long enough to spin down."
-            : "Checkpoint and stop an attached machine. It stays attached and resumes on next use.",
+            : "Checkpoint and stop an attached machine when no work or service still needs it. " +
+              "It stays attached and resumes on next use; running processes stop.",
         parameters: obj({ machine: str({ description: "machine ID or name" }) }),
         execute: run(async (a, info, cluster, api, context) => {
           const id = await resolve(cluster, info, a.machine, context);
@@ -426,7 +427,12 @@ export function machineTools(deps: ToolDeps): Extension {
 export const MACHINES_PROMPT =
   "You work on machines: sandboxes with their own workspace. A new thread has none; create one with " +
   "machine_create, or attach an unattached one, when you need to run anything. Every committing bash call " +
-  "snapshots the machine's files. When you're finished with a machine, spin it down or detach it. Every machine " +
+  "snapshots the machine's files. Before finishing a task, save any results you still need and use machine_spin_down " +
+  "on machines whose work is complete and that have no service or job still needed by the user or another agent. " +
+  "Keep machines running and attached for user-requested dev servers, HMR, previews and ongoing work, including " +
+  "across replies and while awaiting feedback. Spin them down once those services and jobs are no longer needed " +
+  "or the user asks. Detaching allows idle spin-down, so keep a machine attached while its processes need to " +
+  "stay alive. Every machine " +
   "has Nix with flakes: get tools with `nix shell nixpkgs#<pkg> -c <cmd>` or `nix profile install nixpkgs#<pkg>` " +
   "inside it, rather than through machine_create's environment. A message in <activity> tags isn't from the person " +
   "talking to you: it says what someone did to one of your machines outside this thread (saved a file, used a " +

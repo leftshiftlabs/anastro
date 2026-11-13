@@ -46,7 +46,13 @@ export const SUBAGENTS_PROMPT =
   "(agent_models lists them; another provider's model is fine, e.g. a Codex model for a focused change while you " +
   "plan). Start several for parallel work, then agent_wait for their answers. Each gets stopped copies of your " +
   "machines, so its changes don't reach yours: have it push a branch or report back, or lend it a machine to work on " +
-  "directly (lend), which comes back when it's done.";
+  "directly (lend), which comes back when it's done. The main thread normally owns persistent dev servers, HMR " +
+  "and ongoing jobs, and processes the sub-agents' results. When delegating, include any services or jobs that " +
+  "must stay alive. If you are a sub-agent, save your results and spin down machines you no longer need, then " +
+  "return findings, data and artifact locations to your parent for processing. Preserve work the parent still " +
+  "needs running, including on lent machines. Leave persistent services to the main thread unless it explicitly " +
+  "delegates their management; " +
+  "report any service left running with its machine, URL or port, and how to stop it.";
 
 export function subagentTools(deps: ToolDeps): Extension {
   const run = <A extends JsonObject>(
