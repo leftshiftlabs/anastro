@@ -6410,6 +6410,11 @@ export interface components {
             /** @enum {string} */
             kind: "anonymous";
         } | {
+            /**
+             * @description The immutable ID from `[cluster]`, used to separate browser state
+             *     belonging to different clusters.
+             */
+            cluster_id?: string | null;
             cluster_role?: string | null;
             /**
              * @description Endpoint ID of the device key this request came from, or
