@@ -74,15 +74,15 @@ export function MachineChip({ machine: m }: { machine: Machine }) {
     <Menu>
       <MenuTrigger
         className={cn(
-          "group/chip flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs hover:bg-accent data-popup-open:bg-accent",
+          "group/chip flex min-h-7 max-w-full shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs hover:bg-accent data-popup-open:bg-accent",
           selected && "border-primary",
         )}
       >
-        <Hexagon className="size-3 text-muted-foreground" />
-        <span className="font-medium">{m.name}</span>
-        <span className="text-muted-foreground">· {machineState(m)}</span>
+        <Hexagon className="size-3 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 truncate font-medium">{m.name}</span>
+        <span className="shrink-0 text-muted-foreground">· {machineState(m)}</span>
         <MachineDot state={m.state} />
-        <ChevronDown className="size-3 text-muted-foreground" />
+        <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
       </MenuTrigger>
       <MenuPopup align="start">
         <MenuItem onClick={() => inspect("machine", m.id)}>

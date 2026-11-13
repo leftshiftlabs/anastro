@@ -38,6 +38,30 @@ test("tool results join their calls, in log order", () => {
   expect(describe(a.tools[1])).toBe("bench");
 });
 
+test.each(["approved", "denied"] as const)("%s decisions join the right request when five approvals overlap", (decision) => {
+  const requests: RawEntry[] = Array.from({ length: 5 }, (_, i) => ({
+    id: i + 1,
+    kind: "anastro.approval",
+    data: { id: `a${i}`, tool: "bash", summary: `os-check-${i + 1}$ cat /etc/os-release`, status: "pending" },
+  }));
+  const decisions: RawEntry[] = Array.from({ length: 5 }, (_, i) => ({
+    id: i + 6,
+    kind: "anastro.approval-decision",
+    data: { id: `a${4 - i}`, decision, by: "user:frank" },
+  }));
+  const out = items([...decisions, ...requests].reverse());
+  expect(out.filter((i) => i.kind === "decision").map((i) => i.approval)).toEqual(
+    decisions.map((_, i) => ({ id: `a${4 - i}`, tool: "bash", summary: `os-check-${5 - i}$ cat /etc/os-release`, status: decision, decidedBy: "user:frank" })),
+  );
+  expect(out.filter((i) => i.kind === "approval").every((i) => i.approval.status === "pending")).toBe(true);
+});
+
+test("a decision still has its outcome and author before the request's older page loads", () => {
+  expect(items([{ id: 10, kind: "anastro.approval-decision", data: { id: "a1", decision: "approved", by: "user:frank" } }])).toEqual([
+    { kind: "decision", id: 10, approval: { id: "a1", tool: "", summary: "Request a1", status: "approved", decidedBy: "user:frank" } },
+  ]);
+});
+
 test("items carry when they happened: a call when its answer ended", () => {
   const out = items([
     { id: 1, kind: "pi.user", model: [{ role: "user", content: "hi", timestamp: 1000 }] },

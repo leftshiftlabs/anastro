@@ -1,8 +1,9 @@
 // Pi Durable's log as the conversation shows it (§14.5, §15.3). Entries are Pi's
 // records as stored: `pi.user`, `pi.assistant` and `pi.tool-result` carry their
 // message in `model`; Anastro's approvals are `anastro.approval` and
-// `anastro.approval-decision` with the approval in `data`, and the agent's
-// questions `anastro.question` and `anastro.question-answer` with the question;
+// `anastro.approval-decision`, whose `data` has the approval ID, decision and
+// author, and the agent's questions `anastro.question` and
+// `anastro.question-answer` with the question;
 // its task lists `anastro.todos`, and the plans an older thread's agent
 // proposed `anastro.plan` (§14.11); what a person did to one of the thread's
 // machines from outside it is `anastro.activity` (§14.5), and what the agent was
@@ -255,14 +256,13 @@ function calls(content: Message["content"]): ToolCall[] {
     .map((c) => ({ callId: c.id, name: c.name, args: c.arguments ?? {} }));
 }
 
-function approval(data: unknown): ApprovalData {
-  return data as ApprovalData;
-}
+type ApprovalDecision = { id: string; decision: "approved" | "denied"; by: string };
 
 /** The log, oldest first, as conversation items: tool results join their calls. */
 export function items(entries: RawEntry[], live?: Live): Item[] {
   const out: Item[] = [];
   const byCall = new Map<string, ToolCall>();
+  const byApproval = new Map<string, ApprovalData>();
   // A compaction shows the context before it and what the next request read after it (T3 Code's before → after).
   let context = 0;
   let summary: { item: Extract<Item, { kind: "note" }>; before: number } | undefined;
@@ -306,12 +306,29 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         else out.push({ kind: "note", id: e.id, text: `${m?.toolName ?? "tool"}: ${result.text}` });
         break;
       }
-      case "anastro.approval":
-        out.push({ kind: "approval", id: e.id, approval: approval(e.data) });
+      case "anastro.approval": {
+        const approval = e.data as ApprovalData;
+        byApproval.set(approval.id, approval);
+        out.push({ kind: "approval", id: e.id, approval });
         break;
-      case "anastro.approval-decision":
-        out.push({ kind: "decision", id: e.id, approval: approval(e.data) });
+      }
+      case "anastro.approval-decision": {
+        const decision = e.data as ApprovalDecision;
+        const requested = byApproval.get(decision.id);
+        out.push({
+          kind: "decision",
+          id: e.id,
+          approval: {
+            id: decision.id,
+            tool: requested?.tool ?? "",
+            // The request may be on an older page that hasn't loaded yet.
+            summary: requested?.summary ?? `Request ${decision.id}`,
+            status: decision.decision,
+            decidedBy: decision.by,
+          },
+        });
         break;
+      }
       case "anastro.question":
         out.push({ kind: "question", id: e.id, question: e.data as QuestionData });
         break;

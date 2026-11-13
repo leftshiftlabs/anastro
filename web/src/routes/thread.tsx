@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SubagentApprovals, SubagentBar, SubagentOf, SubagentsNeedYou } from "@/components/chat/subagents";
 import { useNavigate } from "@tanstack/react-router";
-import { CircleAlertIcon, Link2Icon, PanelRightIcon, RotateCwIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, CircleAlertIcon, HexagonIcon, Link2Icon, RotateCwIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
@@ -21,6 +21,7 @@ import { ThreadActivityAnnouncer } from "@/components/chat/thread-activity-annou
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
 import { ConfirmDialog } from "@/components/confirm";
+import { RightPanelReopen } from "@/components/inspector";
 import { MachineChip, ResumingBanner } from "@/components/machine";
 import { notify } from "@/components/notices";
 import { SideChatsMenu, sideChatDisabledReason, useStartSideChat } from "@/components/side-chat";
@@ -31,6 +32,7 @@ import { ThreadVisitWatermark } from "@/components/thread-watermark";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
+import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Rows } from "@/components/ui/skeleton";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { isClearCommand, parseSideCommand } from "@/lib/composer-menu";
@@ -104,7 +106,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const live = useThreadEvents(threadId, after?.entry, after !== undefined && detail.data?.thread.status !== "archived");
 
   // The panel as this thread left it; then an attached machine in it when it shows none of them.
-  const { inspector, showMachine, inspectDiff, panel, setPanel, showThread } = useUi();
+  const { inspector, showMachine, inspectDiff, showThread } = useUi();
   useEffect(() => {
     showThread(threadId);
     return () => showThread(undefined);
@@ -475,12 +477,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         onRename={archived ? undefined : (title) => update.mutate({ title })}
       >
         <StatusPill status={t.status} asking={pendingQuestions.length > 0 && pendingApprovals.length === 0} />
-        <div className="ml-2 flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
-          {attached.map((m) => (
-            <MachineChip key={m.id} machine={m} />
-          ))}
-          {!archived && <AttachMachine projectId={projectId} threadId={threadId} />}
-        </div>
+        <ThreadMachines machines={attached} projectId={projectId} threadId={threadId} archived={archived} />
         {t.status === "failed" && (
           <Button variant="outline" size="xs" onClick={() => control.mutate("retry")}>
             <RotateCwIcon /> Retry
@@ -489,9 +486,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         <SideChatsMenu thread={threadId} />
         <ThreadDetails detail={d} entries={entries.data?.entries ?? []} machines={attached} context={context?.usage} />
         <TerminalDrawerToggle />
-        <HeaderAction label={panel.open ? "Hide the panel" : "Show the panel"} onClick={() => setPanel({ open: !panel.open })}>
-          <PanelRightIcon />
-        </HeaderAction>
+        <RightPanelReopen />
       </ThreadHeader>
       <ChatDropZone draftKey={draftKey} disabled={archived}>
         <ResumingBanner machines={attached} />
@@ -711,19 +706,36 @@ function StatusPill({ status, asking }: { status: ThreadDetail["thread"]["status
   const pill = status === "waiting" && asking ? (["Waiting for your answer", "text-info-foreground"] as const) : pills[status];
   if (!pill) return null;
   return (
-    <span className={cn("flex shrink-0 items-center gap-1.5 text-xs", pill[1])}>
-      {(status === "running" || status === "starting") && <span className="size-1.5 animate-status-pulse rounded-full bg-current" />}
-      {pill[0]}
-    </span>
+    <Tooltip>
+      <TooltipTrigger render={<span role="img" aria-label={pill[0]} className={cn("flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs", pill[1])} />}>
+        <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full bg-current", (status === "running" || status === "starting") && "animate-status-pulse")} />
+        <span aria-hidden className="@max-[600px]/thread-header:hidden">{pill[0]}</span>
+      </TooltipTrigger>
+      <TooltipPopup>{pill[0]}</TooltipPopup>
+    </Tooltip>
   );
 }
 
-function HeaderAction({ label, onClick, children }: { label: string; onClick(): void; children: React.ReactNode }) {
+/** Keep the attached machines accessible without making the header grow with their count. */
+function ThreadMachines({ machines, projectId, threadId, archived }: { machines: Machine[]; projectId: string; threadId: string; archived: boolean }) {
+  const attach = !archived && <AttachMachine projectId={projectId} threadId={threadId} />;
+  if (machines.length === 0) return attach;
+  const label = `${machines.length} ${machines.length === 1 ? "machine" : "machines"}`;
   return (
-    <Tooltip>
-      <TooltipTrigger render={<Button variant="ghost" size="icon-xs" aria-label={label} onClick={onClick} />}>{children}</TooltipTrigger>
-      <TooltipPopup>{label}</TooltipPopup>
-    </Tooltip>
+    <Popover>
+      <PopoverTrigger render={<Button variant="ghost-muted" size="xs" aria-label={label} />}>
+        <HexagonIcon />
+        <span>{machines.length}<span className="@max-[600px]/thread-header:hidden"> {machines.length === 1 ? "machine" : "machines"}</span></span>
+        <ChevronDownIcon />
+      </PopoverTrigger>
+      <PopoverPopup align="end" width="md" padding="compact">
+        <PopoverTitle className="mb-2 text-xs text-muted-foreground">Attached machines</PopoverTitle>
+        <div className="flex flex-col items-start gap-1.5">
+          {machines.map((m) => <MachineChip key={m.id} machine={m} />)}
+          {attach}
+        </div>
+      </PopoverPopup>
+    </Popover>
   );
 }
 

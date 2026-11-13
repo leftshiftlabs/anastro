@@ -708,7 +708,7 @@ function RightPanelEmptyState() {
           })}
         </div>
         <p className="mt-4 text-center text-muted-foreground text-xs">
-          Pick a machine to show it here: a thread's machine chip, or one under Machines in the sidebar.
+          Pick a machine from the thread's machine picker or under Machines in the sidebar.
         </p>
       </div>
     </div>

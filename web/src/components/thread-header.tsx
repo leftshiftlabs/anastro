@@ -48,8 +48,8 @@ function Crumb({ current, className, children }: { current?: boolean; className?
   );
 }
 
-const Separator = () => (
-  <li aria-hidden="true" className="flex shrink-0 items-center text-icon-muted">
+const Separator = ({ className }: { className?: string }) => (
+  <li aria-hidden="true" className={cn("flex shrink-0 items-center text-icon-muted", className)}>
     <CrumbText>/</CrumbText>
   </li>
 );
@@ -182,7 +182,7 @@ export function ThreadHeader({
   return (
     <header
       ref={container}
-      className="flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-4"
+      className="@container/thread-header flex h-(--workspace-topbar-height) min-w-0 shrink-0 items-center gap-2 border-b px-4"
       onContextMenu={(e) => {
         if (editing !== null) return;
         e.preventDefault();
@@ -190,11 +190,11 @@ export function ThreadHeader({
       }}
     >
       <NavToggle />
-      <nav aria-label="Thread breadcrumb" className="min-w-0 shrink overflow-clip [overflow-clip-margin:2px]">
+      <nav aria-label="Thread breadcrumb" className="min-w-0 flex-1 overflow-clip [overflow-clip-margin:2px]">
         <ol className="m-0 flex min-w-0 list-none items-center gap-2 p-0 text-sm sm:gap-3">
           {project && (
             <>
-              <Crumb className="shrink">
+              <Crumb className="shrink @max-[420px]/thread-header:hidden">
                 <Tooltip>
                   <TooltipTrigger
                     render={
@@ -212,7 +212,7 @@ export function ThreadHeader({
                   <TooltipPopup side="top">New thread in {project.name}</TooltipPopup>
                 </Tooltip>
               </Crumb>
-              <Separator />
+              <Separator className="@max-[420px]/thread-header:hidden" />
             </>
           )}
           {parentId && (

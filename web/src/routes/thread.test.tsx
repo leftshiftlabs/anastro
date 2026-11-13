@@ -93,8 +93,7 @@ test("shows the log as turns, with tool calls, snapshots and the pending approva
   expect(screen.getByText("pnpm test")).toBeInTheDocument();
   // The committing step opens what it changed.
   expect(screen.getByRole("button", { name: "Diff" })).toBeInTheDocument();
-  // The machine chip in the header.
-  expect(await screen.findByRole("button", { name: /auth-repro.*running on cp1/ })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "1 machine" })).toBeInTheDocument();
 
   // The log says it waits; the composer asks.
   expect(screen.getByText("Waiting for approval:")).toBeInTheDocument();
@@ -159,6 +158,28 @@ test("follows the event stream from the newest entry", async () => {
 
   act(() => events.emit("status", { status: "running", conversation_id: 1, pending_approvals: [], branches: [] }));
   expect(await screen.findByPlaceholderText(/Steer the agent/)).toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "Command approval" })).not.toBeInTheDocument();
+});
+
+test.each([
+  ["Approve", "approve", "approved", "Approved"],
+  ["Decline", "deny", "denied", "Denied"],
+] as const)("%s shows the actual decision, command and author in the timeline", async (button, decision, status, label) => {
+  const api = setup();
+  renderApp("/projects/p1/threads/t1");
+  fireEvent.click(await screen.findByRole("button", { name: button }));
+  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/approvals/a1")).toHaveLength(1));
+  expect(api.find("POST", "/v1/threads/t1/approvals/a1")[0].body).toEqual({ decision, remember: false });
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  act(() => {
+    FakeEventSource.instances[0].emit("entry", {
+      conversation_id: 1,
+      entry: { id: 5, kind: "anastro.approval-decision", data: { id: "a1", decision: status, by: "user:frank" } },
+    });
+    FakeEventSource.instances[0].emit("status", { status: "running", conversation_id: 1, pending_approvals: [], branches: [] });
+  });
+  expect(await screen.findByText(new RegExp(`^${label}`))).toHaveTextContent(`${label} ${approval.summary} · user:frank`);
+  expect(screen.queryByText(label === "Approved" ? /^Denied/ : /^Approved/)).not.toBeInTheDocument();
   expect(screen.queryByRole("group", { name: "Command approval" })).not.toBeInTheDocument();
 });
 
@@ -545,12 +566,37 @@ describe("queued messages", () => {
   });
 });
 
+test("five attached machines share one header picker and the panel has one toggle", async () => {
+  setup("waiting", Array.from({ length: 5 }, (_, i) => machine({ id: `m${i + 1}`, name: `os-check-${i + 1}` })));
+  renderApp("/projects/p1/threads/t1");
+  const picker = await screen.findByRole("button", { name: "5 machines" });
+  act(() => useUi.getState().setPanel({ open: true }));
+  const header = picker.closest("header")!;
+  expect(within(header).queryByRole("button", { name: /os-check/ })).not.toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: "Toggle right panel" })).toHaveLength(1);
+  expect(within(header).queryByRole("button", { name: "Toggle right panel" })).not.toBeInTheDocument();
+
+  const user = userEvent.setup();
+  await user.click(picker);
+  const machines = await screen.findByRole("dialog", { name: "Attached machines" });
+  expect(within(machines).getAllByRole("button", { name: /os-check-.*running on cp1/ })).toHaveLength(5);
+  await user.keyboard("{Escape}");
+
+  await user.click(screen.getByRole("button", { name: "Toggle right panel" }));
+  expect(within(header).getByRole("button", { name: "Toggle right panel" })).toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: "Toggle right panel" })).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "Toggle right panel" }));
+  expect(within(header).queryByRole("button", { name: "Toggle right panel" })).not.toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: "Toggle right panel" })).toHaveLength(1);
+});
+
 test("a machine chip's menu shows it in the panel, spins it down, and detaches it from the thread", async () => {
   const api = setup("idle", [machine()], {
     "POST /v1/machines/:id/spin-down": machine({ desired_state: "stopped" }),
     "POST /v1/machines/:id/detach": machine({ thread: null }),
   });
   renderApp("/projects/p1/threads/t1");
+  fireEvent.click(await screen.findByRole("button", { name: "1 machine" }));
   const chip = await screen.findByRole("button", { name: /auth-repro.*running on cp1/ });
 
   fireEvent.click(chip);
@@ -567,7 +613,7 @@ test("a machine chip's menu shows it in the panel, spins it down, and detaches i
   fireEvent.click(chip);
   fireEvent.click(await screen.findByRole("menuitem", { name: "Detach from thread" }));
   await waitFor(() => expect(api.find("POST", "/v1/machines/m1/detach")).toHaveLength(1));
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.getByRole("dialog", { name: "Attached machines" })).toBeInTheDocument();
 });
 
 test("the header's breadcrumb leads to the project and the thread this was forked from", async () => {
@@ -863,7 +909,7 @@ test("a shell block in an answer runs in the running machine's terminal", async 
   withShellBlock([machine()]);
   const run = vi.spyOn(terminals, "runInTerminal").mockImplementation(() => {});
   renderApp("/projects/p1/threads/t1");
-  await screen.findByRole("button", { name: /auth-repro.*running on cp1/ });
+  await screen.findByRole("button", { name: "1 machine" });
   fireEvent.click(await screen.findByRole("button", { name: "Run in terminal" }));
   expect(run).toHaveBeenCalledWith("t1", "m1", "pnpm test");
   expect(drawerOf(useUi.getState())).toMatchObject({ open: true, machine: "m1" });
@@ -1301,7 +1347,7 @@ test("mod+P finds a file on the thread's machine and opens it; mod+Shift+F searc
   });
   renderApp("/projects/p1/threads/t1");
   await screen.findByText("The auth test fails ~1 in 10");
-  await screen.findByRole("button", { name: /auth-repro/ });
+  await screen.findByRole("button", { name: "1 machine" });
   fireEvent.keyDown(window, { code: "KeyP", key: "p", metaKey: true, ctrlKey: true });
   const picker = await screen.findByRole("dialog", { name: "File picker" });
   await userEvent.setup().type(within(picker).getByRole("combobox"), "sess");
