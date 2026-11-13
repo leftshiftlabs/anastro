@@ -76,7 +76,7 @@ def psql(sql, db="postgres"):
 
 
 def base_backups():
-    out = node1.succeed(f"{ctl} backup status")
+    out = node1.succeed(f"{ctl} cluster backup status")
     print(out)
     return [line.split()[0] for line in out.splitlines() if line.startswith("base_")]
 
@@ -90,7 +90,7 @@ def operator_files():
     node1.succeed("mkdir -p /var/lib/operator")
     raw = "".join(f"\\x{OPERATOR_KEY[i:i + 2]}" for i in range(0, 64, 2))
     node1.succeed(f"printf '{raw}' > /var/lib/operator/operator.key")
-    node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key operator-key id")
+    node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key cluster key operator")
 
 
 # The partitions under /dev/mapper/usr: the store and its hash tree.
@@ -113,21 +113,21 @@ with subtest("maintenance mode: no config, so only the maintenance API runs"):
     node1.fail("ip -4 addr show eth1 | grep -q 192.168.1.1/24")
     # The store runs from the installer's own disk, through dm-verity.
     node1.succeed(f"{STORE_PARTS} | grep -q vdb")
-    info = node1.succeed(f"{ctl} maintenance {ticket}")
+    info = node1.succeed(f"{ctl} node inspect {ticket}")
     print(info)
     assert node_id in info and "eth1" in info and "vda" in info and "installer:" in info, info
 
 with subtest("maintenance mode: takes a first config that vouches for itself"):
     out = node1.fail(
-        f"{ctl} -C /etc/anastro-repo --operator-key /var/lib/operator/stranger.key apply -n node1 --maintenance {ticket} 2>&1"
+        f"{ctl} -C /etc/anastro-repo --operator-key /var/lib/operator/stranger.key cluster apply -n node1 --maintenance {ticket} 2>&1"
     )
     assert "isn't one of" in out, out
     # Not onto the installer's own disk; the node keeps no config then.
     node1.succeed("cp -rL /etc/anastro-repo /tmp/bad && chmod -R u+w /tmp/bad")
     node1.succeed("sed -i 's|^install_disk = .*|install_disk = \"/dev/vdb\"|' /tmp/bad/nodes/node1.toml")
-    out = node1.fail(f"{ctl} -C /tmp/bad apply -n node1 --maintenance {ticket} 2>&1")
+    out = node1.fail(f"{ctl} -C /tmp/bad cluster apply -n node1 --maintenance {ticket} 2>&1")
     assert "/dev/vdb is the installer's own disk" in out, out
-    out = node1.succeed(f"{ctl} -C /etc/anastro-repo apply -n node1 --maintenance {ticket}")
+    out = node1.succeed(f"{ctl} -C /etc/anastro-repo cluster apply -n node1 --maintenance {ticket}")
     print(out)
     assert "node1: adopted its config; installed to /dev/vda, rebooting into it" in out and node_id in out, out
 
@@ -159,7 +159,7 @@ with subtest("apid comes up on local Postgres"):
     node1.wait_until_succeeds(
         "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'", timeout=120
     )
-    node1.succeed("anastroctl -C /etc/anastro-repo validate")
+    node1.succeed("anastroctl -C /etc/anastro-repo cluster validate")
 
 with subtest("migrations applied"):
     node1.succeed("runuser -u anastro -- psql -d anastro -c 'select count(*) from core.events'")
@@ -180,20 +180,20 @@ with subtest("machined owns the node key; apid registers it"):
 with subtest("operator keys reach the node API before anyone has logged in"):
     client = f'current = "s"\n[contexts.s]\nnodes = [{{ name = "node1", node_id = "{node_id}", addrs = ["127.0.0.1:7444"] }}]\n'
     node1.succeed(f"printf %s {shlex.quote(client)} > /var/lib/operator/client.toml")
-    out = node1.fail(f"{ctl} config get -n node1 2>&1")
+    out = node1.fail(f"{ctl} cluster config get -n node1 2>&1")
     assert "doesn't know this device" in out, out
-    node1.succeed(f"{ctl} --as-operator config get -n node1 | grep -q 'name = \"node1\"'")
-    out = node1.fail(f"{ctl} --operator-key /var/lib/operator/stranger.key --as-operator config get -n node1 2>&1")
+    node1.succeed(f"{ctl} --as-operator cluster config get -n node1 | grep -q 'name = \"node1\"'")
+    out = node1.fail(f"{ctl} --operator-key /var/lib/operator/stranger.key --as-operator cluster config get -n node1 2>&1")
     assert "doesn't trust this operator key" in out, out
 
 with subtest("config: a signed change restarts Postgres with it"):
-    device = node1.succeed(f"{ctl} device id").strip()
+    device = node1.succeed(f"{ctl} account device id").strip()
     node1.succeed(f"mkdir -p /var/lib/anastro-bootstrap && echo {device} > /var/lib/anastro-bootstrap/admin")
     node1.wait_until_succeeds(f"{ctl} whoami | grep -q cluster:admin", timeout=60)
     assert max_connections() == "200"
     node1.succeed("cp -rL /etc/anastro-repo /var/lib/operator/repo && chmod -R u+w /var/lib/operator/repo")
     node1.succeed("sed -i 's/^mode = \"single\"/mode = \"single\"\\nmax_connections = 250/' /var/lib/operator/repo/anastro.toml")
-    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster apply")
     print(out)
     assert "restarted postgresql.service" in out, out
     assert max_connections() == "250"
@@ -235,7 +235,7 @@ with subtest("web UI: built into anastrod, client routes get index.html; anastro
     node1.succeed("systemctl stop anastroctl-ui")
 
 with subtest("alerts: a node without backups says so; turning them on clears it"):
-    node1.wait_until_succeeds(f"{ctl} status | grep -q '^  alert BackupsDisabled: backups are off'", timeout=90)
+    node1.wait_until_succeeds(f"{ctl} node status | grep -q '^  alert BackupsDisabled: backups are off'", timeout=90)
     # Recorded once Postgres takes it, the round after if not this one.
     node1.wait_until_succeeds(
         "[ \"$(runuser -u postgres -- psql -d anastro -tAc \"select count(*) from core.events where type = 'alert.raised' and subject = 'alert:BackupsDisabled'\")\" = 1 ]",
@@ -245,13 +245,13 @@ with subtest("alerts: a node without backups says so; turning them on clears it"
 with subtest("otlp: a live config change exports metrics and alerts, with a header from a secret"):
     otel.wait_for_open_port(4318)
     node1.succeed(
-        f"printf %s 'Bearer otlp-test-token' | {ctl} -C /var/lib/operator/repo secret set observability/otlp_token"
+        f"printf %s 'Bearer otlp-test-token' | {ctl} -C /var/lib/operator/repo cluster bundle set observability/otlp_token"
     )
     node1.succeed(f"printf %s {shlex.quote(OBSERVABILITY)} >> /var/lib/operator/repo/anastro.toml")
-    out = node1.fail(f"{ctl} -C /var/lib/operator/repo apply 2>&1")
+    out = node1.fail(f"{ctl} -C /var/lib/operator/repo cluster apply 2>&1")
     assert "needs secrets this node doesn't have: observability/otlp_token" in out, out
-    node1.succeed(f"{ctl} -C /var/lib/operator/repo unseal")
-    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
+    node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster unseal")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster apply")
     print(out)
     assert "OTLP: metrics to http://192.168.1.2:4318/v1/metrics every 30 s" in out, out
     otel_wait(lambda: otel_metric("anastro.alert.active", alert="BackupsDisabled")[1] == "1")
@@ -287,12 +287,12 @@ with subtest("otlp: a live config change exports metrics and alerts, with a head
 
 with subtest("secret store: secretd holds the KEK; admins set, reveal and rotate through apid"):
     node1.wait_until_succeeds("systemctl is-active anastro-secretd.service", timeout=60)
-    node1.succeed(f"printf %s s3cr3t-value | {ctl} secret store set app/token --consumer apid")
-    assert node1.succeed(f"{ctl} secret store get app/token --reveal").strip() == "s3cr3t-value"
-    out = node1.succeed(f"{ctl} secret store rotate app/token")
+    node1.succeed(f"printf %s s3cr3t-value | {ctl} cluster secret set app/token --consumer apid")
+    assert node1.succeed(f"{ctl} cluster secret get app/token --reveal").strip() == "s3cr3t-value"
+    out = node1.succeed(f"{ctl} cluster secret rotate app/token")
     assert out.startswith("app/token  v2 "), out
-    assert len(node1.succeed(f"{ctl} secret store get app/token --reveal").strip()) == 64
-    assert "consumers: apid" in node1.succeed(f"{ctl} secret store ls")
+    assert len(node1.succeed(f"{ctl} cluster secret get app/token --reveal").strip()) == 64
+    assert "consumers: apid" in node1.succeed(f"{ctl} cluster secret list")
     # Postgres holds ciphertext; the events name who, never the value.
     psql_anastro = "runuser -u anastro -- psql -d anastro -tAc"
     rows = node1.succeed(f"{psql_anastro} \"select encode(ciphertext, 'escape') from secrets.secrets\"")
@@ -309,40 +309,40 @@ with subtest("secret store: secretd holds the KEK; admins set, reveal and rotate
 with subtest("secret store: a KEK rekey re-wraps every data key, then drops the old KEK"):
     kek_ids = f"{psql_anastro} \"select distinct encode(kek_id, 'hex') from secrets.secrets\""
     before = node1.succeed(kek_ids).strip()
-    value = node1.succeed(f"{ctl} secret store get app/token --reveal").strip()
-    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo secret rekey --kek")
+    value = node1.succeed(f"{ctl} cluster secret get app/token --reveal").strip()
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster bundle rekey --kek")
     print(out)
     assert "is gone from secrets.age and node1" in out, out
     after = node1.succeed(kek_ids).strip()
     assert after != before and len(after.split()) == 1, (before, after)
-    assert node1.succeed(f"{ctl} secret store get app/token --reveal").strip() == value
+    assert node1.succeed(f"{ctl} cluster secret get app/token --reveal").strip() == value
     node1.fail("test -e /run/anastro-secrets/secrets/kek_previous")
     node1.fail("ls /var/lib/anastro-node/secrets | grep -q kek_previous")
     node1.wait_until_succeeds(
         "! grep -q previous-kek /run/systemd/system/anastro-secretd.service.d/50-anastro.conf", timeout=60
     )
     node1.wait_until_succeeds("systemctl is-active anastro-secretd.service", timeout=60)
-    bundle = node1.succeed(f"{ctl} -C /var/lib/operator/repo secret ls")
+    bundle = node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster bundle list")
     assert "secrets/kek\n" in bundle and "kek_previous" not in bundle, bundle
-    node1.succeed(f"{ctl} secret store rm app/token")
-    assert node1.succeed(f"{ctl} secret store ls").strip() == ""
+    node1.succeed(f"{ctl} cluster secret delete app/token")
+    assert node1.succeed(f"{ctl} cluster secret list").strip() == ""
 
 with subtest("backups: on by config; a base backup plus archived WAL restore to a new instance"):
     node1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/repo/anastro.toml")
     node1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/repo/anastro.toml")
     # The new config needs a secret the node doesn't have yet (§8).
-    out = node1.fail(f"{ctl} -C /var/lib/operator/repo apply 2>&1")
+    out = node1.fail(f"{ctl} -C /var/lib/operator/repo cluster apply 2>&1")
     assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
-    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo unseal")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster unseal")
     # The filesystem is off in this cluster, so the DWFS keys stay behind:
     # the OTLP token, the backup key and the KEK (§8.2).
     assert "node1: sent 3 secrets; unsealed" in out, out
-    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster apply")
     assert "WAL-G: backups on, to store backups, base backups daily 03:15 UTC" in out, out
-    out = node1.succeed(f"{ctl} backup now")
+    out = node1.succeed(f"{ctl} cluster backup now")
     assert out.startswith("node1: base backup base_"), out
-    node1.wait_until_succeeds(f"{ctl} status | grep -qx 'node1 *ok'", timeout=90)
-    node1.wait_until_succeeds(f"! {ctl} status | grep -q alert", timeout=90)
+    node1.wait_until_succeeds(f"{ctl} node status | grep -q '^node1  *ok  '", timeout=90)
+    node1.wait_until_succeeds(f"! {ctl} node status | grep -q alert", timeout=90)
     # The filesystem is off, so keyd has nothing to serve.
     node1.fail("systemctl is-active anastro-keyd.service")
     assert psql("select count(*) from core.events where type = 'alert.cleared' and subject = 'alert:BackupsDisabled'", db="anastro") == "1"
@@ -381,14 +381,14 @@ with subtest("backups: on by config; a base backup plus archived WAL restore to 
     # retain_full = 2 keeps the newest two.
     first = base_backups()[0]
     for _ in range(2):
-        node1.succeed(f"{ctl} backup now")
+        node1.succeed(f"{ctl} cluster backup now")
     kept = base_backups()
     assert len(kept) == 2 and first not in kept, kept
 
 with subtest("backups: a live schedule change takes a base backup on time"):
     at = node1.succeed("date -u -d '+2 min' +%H:%M").strip()
     node1.succeed(f"sed -i 's/^base_backup    = .*/base_backup    = \"daily {at}\"/' /var/lib/operator/repo/anastro.toml")
-    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
+    out = node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster apply")
     assert f"base backups daily {at} UTC" in out, out
     node1.wait_until_succeeds("journalctl -u anastro-machined | grep -q 'scheduled base backup'", timeout=240)
 
@@ -424,7 +424,7 @@ with subtest("survives a restart"):
     node1.succeed("[ \"$(cat /run/anastro-secrets/backup/encryption_key)\" = \"$(printf '%064d' 7)\" ]")
     node1.fail("journalctl -b -u anastro-machined | grep -q 'stored secrets'")
     assert max_connections() == "250"
-    node1.wait_until_succeeds(f"{ctl} config get -n node1 | grep -qx 'max_connections = 250'", timeout=60)
+    node1.wait_until_succeeds(f"{ctl} cluster config get -n node1 | grep -qx 'max_connections = 250'", timeout=60)
     assert len(base_backups()) == 2
 
 def events(subject):
@@ -450,9 +450,9 @@ with subtest("restore: back to a moment, then archiving on a new timeline"):
     node1.succeed("sleep 1")
     psql("insert into core.events (type, subject, payload) values ('test', 'after', '{}')", db="anastro")
     archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
-    out = node1.fail(f"{ctl} backup restore -n node1 --target-time 2001-01-01T00:00:00Z 2>&1")
+    out = node1.fail(f"{ctl} cluster backup restore -n node1 --target-time 2001-01-01T00:00:00Z 2>&1")
     assert "no base backup finished by 2001-01-01T00:00:00Z" in out, out
-    out = node1.succeed(f"{ctl} backup restore -n node1 --target-time {target}")
+    out = node1.succeed(f"{ctl} cluster backup restore -n node1 --target-time {target}")
     print(out)
     assert out.startswith("node1: restored base_") and "it writes on timeline 2" in out, out
     assert (events("canary"), events("before"), events("after")) == ("1", "1", "0")
@@ -471,18 +471,18 @@ with subtest("restore: a new database finds the store holds another's backups, a
     apid_up()
     assert events("canary") == "0"
     # The new database doesn't know the operator's device: the operator key does.
-    out = node1.fail(f"{ctl} --as-operator backup now 2>&1")
+    out = node1.fail(f"{ctl} --as-operator cluster backup now 2>&1")
     assert "the store holds base backups of another database" in out, out
-    out = node1.succeed(f"{ctl} --as-operator backup restore -n node1")
+    out = node1.succeed(f"{ctl} --as-operator cluster backup restore -n node1")
     print(out)
     assert "to the end of the archive; it writes on timeline 3" in out, out
     assert (events("canary"), events("after"), events("restored")) == ("1", "0", "1")
     apid_up()
     node1.wait_until_succeeds(f"{ctl} whoami | grep -q cluster:admin", timeout=60)
-    node1.succeed(f"{ctl} backup now")
+    node1.succeed(f"{ctl} cluster backup now")
 
 with subtest("backups: verification restores the newest into a scratch instance, and finds a gap in the archive"):
-    out = node1.succeed(f"{ctl} backup verify")
+    out = node1.succeed(f"{ctl} cluster backup verify")
     print(out)
     assert out.startswith("node1: base_") and "passed verification" in out, out
     for check in ("restore", "amcheck", "rows", "events"):
@@ -499,15 +499,15 @@ with subtest("backups: verification restores the newest into a scratch instance,
     archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
     wal = "/var/lib/anastro-objects/backups/c_local_single/wal-g/wal_005"
     node1.succeed(f"mkdir -p /tmp/gap && mv {wal}/{gap}.* /tmp/gap/")
-    out = node1.fail(f"{ctl} backup verify 2>&1")
+    out = node1.fail(f"{ctl} cluster backup verify 2>&1")
     print(out)
     assert "failed verification" in out and "FAILED rows: public.probe: 1000 live, missing from the restore" in out, out
     assert psql("select count(*) from core.events where type = 'backup.verify_failed'", db="anastro") == "1"
-    node1.wait_until_succeeds(f"{ctl} status | grep -q '^  alert BackupVerifyFailed: .*public.probe: 1000 live'", timeout=90)
+    node1.wait_until_succeeds(f"{ctl} node status | grep -q '^  alert BackupVerifyFailed: .*public.probe: 1000 live'", timeout=90)
     node1.succeed(f"mv /tmp/gap/* {wal}/")
     psql("drop table public.probe", db="anastro")
-    node1.succeed(f"{ctl} backup verify")
-    node1.wait_until_succeeds(f"! {ctl} status | grep -q BackupVerifyFailed", timeout=90)
+    node1.succeed(f"{ctl} cluster backup verify")
+    node1.wait_until_succeeds(f"! {ctl} node status | grep -q BackupVerifyFailed", timeout=90)
 
 with subtest("otlp: backups' metrics, and alerts raised and cleared as log records"):
     otel_wait(lambda: ("anastro.alert.cleared", "BackupVerifyFailed") in otel_alerts())
@@ -533,7 +533,7 @@ def server_major():
 
 
 def copied():
-    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -qE 'tables copied: ([1-9][0-9]*)/\\1;'", timeout=120)
+    node1.wait_until_succeeds(f"{ctl} cluster postgres upgrade status | grep -qE 'tables copied: ([1-9][0-9]*)/\\1;'", timeout=120)
 
 
 def green_backed_up():
@@ -578,7 +578,7 @@ def through_apid(switch):
     apid pauses rather than stops, so none of them fail: they wait."""
     global switches
     switches += 1
-    stranger = node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key operator-key id").strip()
+    stranger = node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key cluster key operator").strip()
     node1.succeed(f"printf %s {shlex.quote(APID_CLIENT)} > /tmp/apid-client.sh && rm -f /tmp/apid-writes /tmp/apid-reads")
     node1.succeed(
         f"systemd-run --unit=apid-client-{switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh {stranger}"
@@ -601,10 +601,10 @@ def through_apid(switch):
 
 def cutover():
     def switch():
-        out = node1.succeed(f"{ctl} postgres upgrade cutover")
+        out = node1.succeed(f"{ctl} cluster postgres upgrade cutover")
         print(out)
         # machined restarts with the major it now runs.
-        node1.wait_until_succeeds(f"{ctl} postgres upgrade status", timeout=60)
+        node1.wait_until_succeeds(f"{ctl} cluster postgres upgrade status", timeout=60)
         apid_up()
         return out
 
@@ -612,10 +612,10 @@ def cutover():
 
 
 with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finished once its rollback window passed; no acknowledged write lost, no request through apid failed"):
-    out = node1.succeed(f"{ctl} postgres upgrade plan --to 18")
+    out = node1.succeed(f"{ctl} cluster postgres upgrade plan --to 18")
     print(out)
     assert "Postgres 17 -> 18: ready" in out, out
-    assert "FAILED" in node1.fail(f"{ctl} postgres upgrade plan --to 16 2>&1")
+    assert "FAILED" in node1.fail(f"{ctl} cluster postgres upgrade plan --to 16 2>&1")
     # Writes throughout; each insert Postgres acknowledged is recorded.
     writer = (
         "while true; do psql -h /run/postgresql -d anastro -tAc "
@@ -625,7 +625,7 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     node1.succeed(f"printf %s {shlex.quote(writer)} > /tmp/writer.sh && touch /tmp/acked && chmod 666 /tmp/acked")
     node1.succeed("systemd-run --unit=writer -p User=postgres -p Environment=PATH=/run/current-system/sw/bin sh /tmp/writer.sh")
 
-    out = node1.succeed(f"{ctl} postgres upgrade start --to 18")
+    out = node1.succeed(f"{ctl} cluster postgres upgrade start --to 18")
     print(out)
     assert "Postgres 18 follows 17" in out, out
     # Green archives under its own prefix, from a base backup of its own taken
@@ -656,17 +656,17 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     out = cutover()
     assert "writes moved from Postgres 17 to 18" in out, out
     assert server_major() == "18"
-    out = node1.succeed(f"{ctl} postgres upgrade status")
+    out = node1.succeed(f"{ctl} cluster postgres upgrade status")
     assert "cut over: writes go to 18; 17 follows it" in out, out
     assert frozen() and frozen(5433)
-    out = node1.succeed(f"{ctl} backup verify")
+    out = node1.succeed(f"{ctl} cluster backup verify")
     print(out)
     assert "passed verification" in out, out
 
-    out = through_apid(lambda: node1.succeed(f"{ctl} postgres upgrade rollback"))
+    out = through_apid(lambda: node1.succeed(f"{ctl} cluster postgres upgrade rollback"))
     print(out)
     assert "writes moved from Postgres 18 to 17" in out, out
-    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)
+    node1.wait_until_succeeds(f"{ctl} cluster postgres upgrade status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)
     apid_up()
     assert server_major() == "17"
     node1.fail("test -e /var/lib/postgresql/18")
@@ -675,8 +675,8 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     node1.wait_until_succeeds("jq -e '.base_backup_due == false' /var/lib/anastro-node/postgres.json", timeout=120)
 
     node1.succeed(f"printf %s {shlex.quote(ROLLBACK_WINDOW)} >> /var/lib/operator/repo/anastro.toml")
-    node1.succeed(f"{ctl} -C /var/lib/operator/repo apply")
-    node1.succeed(f"{ctl} postgres upgrade start --to 18")
+    node1.succeed(f"{ctl} -C /var/lib/operator/repo cluster apply")
+    node1.succeed(f"{ctl} cluster postgres upgrade start --to 18")
     green_backed_up()
     # A moment on 17 before this cutover, to restore to once 18 runs.
     psql("insert into core.events (type, subject, payload) values ('test', 'on-17', '{}')", db="anastro")
@@ -686,9 +686,9 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
     archive_through(psql("select pg_walfile_name(pg_switch_wal())"))
     copied()
     cutover()
-    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 18; no major upgrade under way'", timeout=120)
+    node1.wait_until_succeeds(f"{ctl} cluster postgres upgrade status | grep -q 'Postgres 18; no major upgrade under way'", timeout=120)
     node1.succeed("journalctl -u anastro-machined | grep -q 'the rollback window has passed'")
-    assert "no cutover to finish" in node1.fail(f"{ctl} postgres upgrade finish 2>&1")
+    assert "no cutover to finish" in node1.fail(f"{ctl} cluster postgres upgrade finish 2>&1")
     node1.fail("test -e /var/lib/postgresql/17/PG_VERSION")
     assert not frozen()
 
@@ -709,12 +709,12 @@ with subtest("postgres upgrade: 17 to 18 online, rolled back, again, and finishe
 
 with subtest("restore: to before a cutover, from the old major's backups and with its binaries"):
     machined = node1.succeed("systemctl show -p MainPID --value anastro-machined").strip()
-    out = node1.succeed(f"{ctl} backup restore -n node1 --target-time {on_17}")
+    out = node1.succeed(f"{ctl} cluster backup restore -n node1 --target-time {on_17}")
     print(out)
     assert out.startswith("node1: restored base_"), out
     # machined starts again with the major the node now runs.
     node1.wait_until_succeeds(f"[ \"$(systemctl show -p MainPID --value anastro-machined)\" != {machined} ]", timeout=60)
-    node1.wait_until_succeeds(f"{ctl} postgres upgrade status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)
+    node1.wait_until_succeeds(f"{ctl} cluster postgres upgrade status | grep -q 'Postgres 17; no major upgrade under way'", timeout=60)
     apid_up()
     assert server_major() == "17"
     assert (events("on-17"), events("later-on-17")) == ("1", "0")
@@ -730,9 +730,9 @@ with subtest("reset --full: the node forgets everything, /var too, and comes bac
     old_id = node1.succeed("cat /var/lib/anastro-node/iroh.id").strip()
     machine_id = node1.succeed("cat /etc/machine-id").strip()
     luks = node1.succeed("cat /sys/dev/block/$(mountpoint -d /var)/dm/uuid").strip()
-    out = node1.fail(f"{ctl} reset -n node1 --full 2>&1")
+    out = node1.fail(f"{ctl} node reset -n node1 --full 2>&1")
     assert "pass --yes" in out, out
-    out = node1.succeed(f"{ctl} reset -n node1 --full --yes")
+    out = node1.succeed(f"{ctl} node reset -n node1 --full --yes")
     print(out)
     assert "erased /var's key slots and dropped its partition (/dev/vda6)" in out, out
     assert "comes back in maintenance mode as a new endpoint" in out, out
@@ -752,7 +752,7 @@ with subtest("reset --full: the node forgets everything, /var too, and comes bac
     node1.fail("test -e /var/lib/operator || test -e /var/lib/postgresql/18")
     node1.fail("systemctl is-active postgresql.service")
     operator_files()
-    out = node1.succeed(f"{ctl} -C /etc/anastro-repo apply -n node1 --maintenance {ticket}")
+    out = node1.succeed(f"{ctl} -C /etc/anastro-repo cluster apply -n node1 --maintenance {ticket}")
     print(out)
     assert "node1: adopted its config; starting its services" in out and node_id in out, out
     apid_up()

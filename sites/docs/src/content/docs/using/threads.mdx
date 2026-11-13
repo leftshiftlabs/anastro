@@ -26,7 +26,7 @@ From the CLI, naming the project (in the current org) or giving its ID:
 ```sh
 anastroctl thread create --project <project> --title "Fix flaky auth test" \
   "The auth test fails about one run in ten. Find out why and fix it."
-anastroctl thread show <thread>      # state, machines, tasks, and the log with entry IDs
+anastroctl thread get <thread>      # state, machines, tasks, and the log with entry IDs
 anastroctl thread wait <thread>      # until it's idle; fails if the run failed
 ```
 
@@ -58,7 +58,7 @@ one you set in **Settings → Defaults**. Switch a thread at any time from the c
 with:
 
 ```sh
-anastroctl thread access <thread> full
+anastroctl thread set <thread> --access full
 ```
 
 The next tool call goes by the new mode. A call already waiting for approval still waits.
@@ -154,7 +154,7 @@ From the CLI, take an entry ID from `thread show`:
 
 ```sh
 anastroctl thread rollback <thread> <entry>
-anastroctl thread show <thread> --branch <branch>              # read a side branch
+anastroctl thread get <thread> --branch <branch>              # read a side branch
 anastroctl thread rollback <thread> <entry> --branch <branch>  # roll forward onto it
 ```
 
@@ -244,10 +244,10 @@ Use the buttons on a row's hover, its right-click menu, or pick several with `�
 **Settings → Threads**.
 
 ```sh
-anastroctl thread pin <thread>
-anastroctl thread settle <thread>
-anastroctl thread snooze <thread> 3h
-anastroctl thread wake <thread>
+anastroctl thread set <thread> --pinned true
+anastroctl thread set <thread> --settled true
+anastroctl thread set <thread> --snooze 3h
+anastroctl thread set <thread> --wake
 ```
 
 ## Archive or delete a thread
@@ -263,7 +263,7 @@ from it keep working.
 ```sh
 anastroctl thread archive <thread>
 anastroctl thread unarchive <thread>
-anastroctl thread delete <thread> --destroy-machines
+anastroctl thread delete <thread> --delete-machines
 ```
 
 ## Take over a thread

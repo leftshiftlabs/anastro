@@ -12,7 +12,7 @@ and machines get short-lived tokens for the gateway instead.
 
 ## Account kinds
 
-| Kind | `anastroctl inference add` | What it is |
+| Kind | `anastroctl inference account add` | What it is |
 |---|---|---|
 | ChatGPT (Codex) | `codex` | A ChatGPT plan, signed in the way the Codex CLI signs in: a link and a one-time code |
 | OpenAI API key | `openai` | An OpenAI key, or a key for another OpenAI-compatible API at its base URL |
@@ -41,15 +41,15 @@ Org owners and admins link accounts. In the web UI, open **Settings → Inferenc
 From the CLI, which works the same over SSH:
 
 ```sh
-anastroctl inference add codex --label "Team Pro"
-anastroctl inference add anthropic                 # reads the key from stdin or a prompt
-anastroctl inference add openai --base-url https://llm.example.com/v1 --label "Internal"
+anastroctl inference account add codex --label "Team Pro"
+anastroctl inference account add anthropic                 # reads the key from stdin or a prompt
+anastroctl inference account add openai --base-url https://llm.example.com/v1 --label "Internal"
 ```
 
 To move an existing Codex CLI login into the org instead:
 
 ```sh
-anastroctl inference import codex --clear-local
+anastroctl inference account import codex --clear-local
 ```
 
 Refresh tokens rotate, so the login is moved, not shared: afterwards the local Codex CLI has to sign
@@ -58,12 +58,12 @@ in again. `--clear-local` deletes `~/.codex/auth.json` so the two can't clash.
 ## Manage accounts
 
 ```sh
-anastroctl inference list              # status, plan, limits, last refresh
-anastroctl inference test <id>         # a tiny streamed request (--model to pick one)
-anastroctl inference default <id>      # the org's default for new threads
-anastroctl inference set <id> --label "Team Pro" --budget 2000000
-anastroctl inference reauth <id>       # new credentials; same account, threads carry on
-anastroctl inference remove <id>
+anastroctl inference account list              # status, plan, limits, last refresh
+anastroctl inference account test <id>         # a tiny streamed request (--model to pick one)
+anastroctl inference account default <id>      # the org's default for new threads
+anastroctl inference account set <id> --label "Team Pro" --budget 2000000
+anastroctl inference account reauth <id>       # new credentials; same account, threads carry on
+anastroctl inference account delete <id>
 ```
 
 The UI has the same actions on each account: **Re-authenticate**, **Test**, **Set default** and
@@ -115,9 +115,9 @@ Where the proxy won't do, make a personal gateway token and use it as the API ke
 cluster's HTTPS address (`https://<cluster>/v1/inference`):
 
 ```sh
-anastroctl inference token --ttl 12h --model gpt-5
-anastroctl inference tokens
-anastroctl inference revoke-token <id>
+anastroctl inference token create --ttl 12h --model gpt-5
+anastroctl inference token list
+anastroctl inference token revoke <id>
 ```
 
 ## Agents inside machines
@@ -126,7 +126,7 @@ A project can let programs inside its machines use the gateway too, for an agent
 terminal. A project owner turns it on under **Settings → Inference → Agents in machines**, or:
 
 ```sh
-anastroctl project inference <project> --machine-tokens true
+anastroctl project set --project <project> --machine-tokens true
 ```
 
 Your operator has to allow it for the cluster as well. Each machine then gets `OPENAI_BASE_URL`,

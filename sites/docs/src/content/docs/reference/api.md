@@ -23,8 +23,8 @@ they drift from the code, so the committed files always match what ships.
 | `agents.json` | The agents sidecar's API, which only `apid` on the same node calls | `anastro-agents` on `127.0.0.1:7445` | Loopback HTTP (internal) |
 
 The cluster API is the one you script against. The node API keeps working while Postgres or
-`apid` is down, which is when you need it; `anastroctl` uses it for `health`, `status`,
-`services`, `logs`, `apply`, `upgrade`, `backup` and the other node commands.
+`apid` is down, which is when you need it. `anastroctl node status`, `node services`, `node logs`,
+`cluster apply`, `cluster upgrade` and `cluster backup` use it.
 
 Authorization is declared in the documents too: each operation's `x-roles` names the minimum
 role it needs, and those compile into the Cedar policies committed in
@@ -60,7 +60,7 @@ Cloudflare Tunnel isn't built: the image runs no `cloudflared`, and the `[cloudf
 table is accepted but ignored. So there's no public HTTPS endpoint out of the box. Browsers reach
 the API through `anastroctl ui`, which listens on loopback and forwards over iroh as your device,
 or through an ingress you put in front of `apid` yourself. `anastroctl login` and
-`anastroctl recover` need an HTTPS API (`https_api` in the client file); plain HTTP is allowed
+`anastroctl cluster recover` need an HTTPS API (`https_api` in the client file); plain HTTP is allowed
 only to `localhost`.
 :::
 
@@ -68,11 +68,11 @@ only to `localhost`.
 
 | Credential | Sent as | Used by |
 | --- | --- | --- |
-| Device key | The iroh connection itself | `anastroctl`, `anastroctl ui`, `anastroctl inference proxy`. Each device has its own key, approved once with `anastroctl login` and `anastroctl devices approve <code>`. |
+| Device key | The iroh connection itself | `anastroctl`, `anastroctl ui`, `anastroctl inference proxy`. Each device has its own key, approved once with `anastroctl login` and `anastroctl account device approve <code>`. |
 | Operator key | The iroh connection (`anastroctl --as-operator`) | The keys in `cluster.operator_keys`. On the node API they're admins, with no database needed. On the cluster API they may only list and drain nodes and hosts. |
 | Web session | Cookie `anastro_session` (`HttpOnly`, `SameSite=Strict`, and `Secure` except over plain HTTP to loopback) | The web UI. Signed in by a code another device approves, a passkey, an OIDC provider, or Cloudflare Access. Accepted only from the UI's own origin. |
-| API token | `Authorization: Bearer anastro_at_…` | Scripts and CI. Made with `anastroctl tokens create --ttl <ttl>`, optionally limited to projects (`--project`) and operations (`--scope`, or `read` for every `GET`). At most `[auth] api_token_max_ttl` (90 days by default). |
-| Service-account token | `Authorization: Bearer anastro_sat_…` | Automation acting as a service account. `anastroctl service-accounts token <name>`, an hour by default, a day at most. |
+| API token | `Authorization: Bearer anastro_at_…` | Scripts and CI. Made with `anastroctl account token create --ttl <ttl>`, optionally limited to projects (`--project`) and operations (`--scope`, or `read` for every `GET`). At most `[auth] api_token_max_ttl` (90 days by default). |
+| Service-account token | `Authorization: Bearer anastro_sat_…` | Automation acting as a service account. `anastroctl org service-account token <name>`, an hour by default, a day at most. |
 | Gateway token | `Authorization: Bearer agw1.…` or `x-api-key` | The inference gateway (`/v1/inference/…`) only: thread, machine and personal tokens. |
 
 Tokens are shown once and stored only as hashes. A session lasts `[auth] session_idle` unused

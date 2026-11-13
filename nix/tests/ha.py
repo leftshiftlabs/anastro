@@ -69,7 +69,7 @@ def make_client(m, who):
             + "]\n"
         )
         m.succeed(f"mkdir -p /var/lib/operator/{who} && printf %s {shlex.quote(text)} > /var/lib/operator/{who}/{variant}.toml")
-    return m.succeed(f"anastroctl --anastroconfig /var/lib/operator/{who}/both.toml device id").strip()
+    return m.succeed(f"anastroctl --anastroconfig /var/lib/operator/{who}/both.toml account device id").strip()
 
 
 def anastroctl(who, variant, args):
@@ -78,7 +78,7 @@ def anastroctl(who, variant, args):
 
 def ctl(who, variant, node=None):
     target = f" -n {node}" if node else ""
-    return anastroctl(who, variant, f"health{target}")
+    return anastroctl(who, variant, f"node status{target}")
 
 
 def reachable(m, who, variant, node):
@@ -97,7 +97,7 @@ def login(m, who, approver):
     code = m.wait_until_succeeds(
         f"grep -o 'approve [0-9A-Z]\\{{3\\}}-[0-9A-Z]\\{{3\\}}' {out} | cut -d' ' -f2", timeout=60
     ).strip()
-    m.succeed(anastroctl(approver, "relay", f"devices approve {code.lower()}"))
+    m.succeed(anastroctl(approver, "relay", f"account device approve {code.lower()}"))
     m.wait_until_succeeds(f"grep -q 'Approved.' {out}", timeout=30)
 
 
@@ -152,7 +152,7 @@ encryption_key = "secret:backup/encryption_key"
 
 def base_backups(m, node=None):
     target = f" -n {node}" if node else ""
-    out = m.succeed(anastroctl("operator", "both", f"backup status{target}"))
+    out = m.succeed(anastroctl("operator", "both", f"cluster backup status{target}"))
     print(out)
     return [line.split()[0] for line in out.splitlines() if line.startswith("base_")]
 
@@ -179,7 +179,7 @@ with subtest("secrets: nodes come up sealed; unseal starts them"):
     write_operator_key(cp1, "/var/lib/operator/unseal/operator.key")
     out = cp1.succeed(
         "anastroctl --anastroconfig /var/lib/operator/unseal/client.toml --identity /etc/anastro-dev/age.key"
-        " -C /etc/anastro-repo unseal"
+        " -C /etc/anastro-repo cluster unseal"
     )
     print(out)
     assert out.count("unsealed") == 3, out
@@ -200,7 +200,7 @@ with subtest("bootstrap: etcd quorum, Patroni leader + 2 streaming replicas, api
         # The first boot made /var encrypted, its key sealed by the node's TPM.
         m.succeed("grep -q '^CRYPT-LUKS2-' /sys/dev/block/$(mountpoint -d /var)/dm/uuid")
     write(cp1)
-    cp1.succeed("anastroctl -C /etc/anastro-repo validate")
+    cp1.succeed("anastroctl -C /etc/anastro-repo cluster validate")
 
 with subtest("iroh: nothing gets in until enrolled; the bootstrap device becomes admin"):
     operator = make_client(cp1, "operator")
@@ -211,7 +211,7 @@ with subtest("iroh: nothing gets in until enrolled; the bootstrap device becomes
     cp1.wait_until_succeeds(ctl("operator", "both"), timeout=60)
     me = cp1.succeed(anastroctl("operator", "both", "whoami"))
     assert "admin (cluster:admin)" in me, me
-    listed = cp1.succeed(anastroctl("operator", "both", "nodes"))
+    listed = cp1.succeed(anastroctl("operator", "both", "node list"))
     for name, id in node_ids().items():
         assert f"{name} " in listed and id in listed, listed
     assert not reachable(cp1, "stranger", "both", "cp2")
@@ -234,7 +234,7 @@ with subtest("devices: a new device logs in, is approved, and revocation reaches
     login(cp1, "phone", approver="operator")
     cp1.wait_until_succeeds(ctl("phone", "relay"), timeout=60)
     assert "admin (cluster:admin)" in cp1.succeed(anastroctl("phone", "relay", "whoami"))
-    cp1.succeed(anastroctl("operator", "relay", "devices revoke phone"))
+    cp1.succeed(anastroctl("operator", "relay", "account device revoke phone"))
     for node in nodes:
         cp1.wait_until_fails(ctl("phone", "relay", node), timeout=30)
     cp1.succeed(ctl("operator", "relay"))
@@ -242,21 +242,21 @@ with subtest("devices: a new device logs in, is approved, and revocation reaches
         m.succeed("nft delete table inet test_block")
 
 with subtest("node API: services, logs and restart work with apid down"):
-    out = cp1.succeed(anastroctl("operator", "both", "version"))
+    out = cp1.succeed(anastroctl("operator", "both", "node status"))
     for name in nodes:
         assert f"{name} " in out, out
-    out = cp1.succeed(anastroctl("operator", "both", "services -n cp2"))
+    out = cp1.succeed(anastroctl("operator", "both", "node services -n cp2"))
     for service in ("apid", "postgres", "etcd", "relay"):
         assert f" {service} " in out, out
     cp2.succeed("systemctl stop anastro-apid")
-    out = cp1.fail(anastroctl("operator", "both", "services -n cp2"))
+    out = cp1.fail(anastroctl("operator", "both", "node services -n cp2"))
     assert "inactive/dead" in out, out
     cp1.fail(ctl("operator", "both", "cp2"))
-    cp1.succeed(anastroctl("operator", "both", "restart apid -n cp2"))
-    cp1.wait_until_succeeds(anastroctl("operator", "both", "services -n cp2"), timeout=30)
-    logs = cp1.succeed(anastroctl("operator", "both", "logs apid -n cp2 --lines 200"))
+    cp1.succeed(anastroctl("operator", "both", "node restart apid -n cp2"))
+    cp1.wait_until_succeeds(anastroctl("operator", "both", "node services -n cp2"), timeout=30)
+    logs = cp1.succeed(anastroctl("operator", "both", "node logs apid -n cp2 --lines 200"))
     assert "serving anastro/api/1 streams from machined" in logs, logs
-    out = cp1.fail(anastroctl("stranger", "both", "version -n cp2") + " 2>&1")
+    out = cp1.fail(anastroctl("stranger", "both", "node status -n cp2") + " 2>&1")
     assert "run `anastroctl login`" in out, out
 
 def cut_off(name):
@@ -275,17 +275,17 @@ def cut_off(name):
 
 
 with subtest("health: a replica cut off from the cluster isn't healthy, though its services run"):
-    out = cp1.succeed(anastroctl("operator", "both", "status"))
-    assert out.count(" ok") == 3, out
+    out = cp1.succeed(anastroctl("operator", "both", "node status"))
+    assert sum(len(row.split()) > 1 and row.split()[1] == "ok" for row in out.splitlines()) == 3, out
     lead = leader(cp1)
     # Not cp1: the test's operator works from there.
     name, victim = next((n, m) for n, m in nodes.items() if n not in (lead, "cp1"))
     cut_off(name)
     # iroh is UDP, so the node API still answers.
     for _ in range(60):
-        _, out = cp1.execute(anastroctl("operator", "both", f"status -n {name}") + " 2>&1")
+        _, out = cp1.execute(anastroctl("operator", "both", f"node status -n {name}") + " 2>&1")
         print(out)
-        if "degraded: etcd-member" in out:
+        if "degraded" in out and "etcd-member" in out:
             break
         time.sleep(3)
     else:
@@ -293,13 +293,13 @@ with subtest("health: a replica cut off from the cluster isn't healthy, though i
     victim.succeed("systemctl is-active --quiet etcd.service patroni.service anastro-apid.service")
     # The primary sees one more loss would stop etcd.
     cp1.wait_until_succeeds(
-        anastroctl("operator", "both", f"status -n {lead}") + f" | grep -q '^  alert EtcdQuorumAtRisk: 2 of 3 etcd members are healthy ({name} down)'",
+        anastroctl("operator", "both", f"node status -n {lead}") + f" | grep -q '^  alert EtcdQuorumAtRisk: 2 of 3 etcd members are healthy ({name} down)'",
         timeout=120,
     )
     victim.succeed("nft delete table inet cut")
-    cp1.wait_until_succeeds(anastroctl("operator", "both", f"status -n {name}") + f" | grep -qx '{name} *ok'", timeout=300)
+    cp1.wait_until_succeeds(anastroctl("operator", "both", f"node status -n {name}") + f" | grep -q '^{name}  *ok  '", timeout=300)
     wait_cluster(cp1, 2)
-    cp1.wait_until_succeeds("! " + anastroctl("operator", "both", f"status -n {lead}") + " | grep -q EtcdQuorumAtRisk", timeout=120)
+    cp1.wait_until_succeeds("! " + anastroctl("operator", "both", f"node status -n {lead}") + " | grep -q EtcdQuorumAtRisk", timeout=120)
 
 with subtest("node API: a planned switchover moves the primary without losing writes"):
     old, target = leader(cp1), sync_standby(cp1)
@@ -310,9 +310,9 @@ with subtest("node API: a planned switchover moves the primary without losing wr
         )
         assert code == "401", code
     cp1.succeed("curl -sf http://192.168.1.2:8008/cluster")
-    status = cp1.succeed(anastroctl("operator", "both", "postgres status"))
+    status = cp1.succeed(anastroctl("operator", "both", "cluster postgres status"))
     assert old in status and "leader" in status, status
-    out = cp1.succeed(anastroctl("operator", "both", f"postgres switchover --to {target}"))
+    out = cp1.succeed(anastroctl("operator", "both", f"cluster postgres switchover --to {target}"))
     assert f"switched over from {old} to {target}" in out, out
     wait_cluster(cp1, 2)
     assert leader(cp1) == target
@@ -326,15 +326,15 @@ with subtest("config: a signed restart-mode change rolls through every node, lea
     cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /var/lib/operator/repo/anastro.toml")
     # A key the nodes don't trust gets nowhere: apply connects with it, and
     # nodes admit only their config's operator keys and enrolled endpoints.
-    cp1.succeed(anastroctl("operator", "both", "--operator-key /var/lib/operator/rogue.key operator-key id"))
-    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo --operator-key /var/lib/operator/rogue.key apply") + " 2>&1")
+    cp1.succeed(anastroctl("operator", "both", "--operator-key /var/lib/operator/rogue.key cluster key operator"))
+    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo --operator-key /var/lib/operator/rogue.key cluster apply") + " 2>&1")
     assert "doesn't trust this operator key" in out, out
-    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply --dry-run"))
+    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo cluster apply --dry-run"))
     for name in nodes:
         assert f"{name}:" in out, out
     assert out.count("postgres.max_connections  restart    200 -> 250") == 3, out
     old = leader(cp1)
-    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply"))
+    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo cluster apply"))
     print(out)
     assert f"switched over from {old}" in out, out
     assert out.rstrip().endswith(f"restarted Postgres on {old}"), out
@@ -346,37 +346,37 @@ with subtest("config: a signed restart-mode change rolls through every node, lea
     write(cp1)
     # Applied configs outlive machined restarts; applying again changes nothing.
     cp2.succeed("systemctl restart anastro-machined")
-    cp1.wait_until_succeeds(anastroctl("operator", "both", "config get -n cp2"), timeout=30)
-    got = cp1.succeed(anastroctl("operator", "both", "config get -n cp2"))
+    cp1.wait_until_succeeds(anastroctl("operator", "both", "cluster config get -n cp2"), timeout=30)
+    got = cp1.succeed(anastroctl("operator", "both", "cluster config get -n cp2"))
     assert "max_connections = 250" in got, got
-    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply --dry-run"))
+    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo cluster apply --dry-run"))
     assert out.count("no changes") == 3, out
     # Some fields can't change on a running cluster; nothing is applied anywhere.
     cp1.succeed("sed -i 's/^id *= .*/id = \"c_other\"/' /var/lib/operator/repo/anastro.toml")
     cp1.succeed("sed -i 's/^max_connections = 250/max_connections = 300/' /var/lib/operator/repo/anastro.toml")
-    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo apply"))
+    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo cluster apply"))
     assert "refused: can't change on a running cluster: cluster.id" in out, out
     assert show_max_connections(cp1, "192.168.1.1") == "250"
 
 with subtest("backups: a live config change turns them on; WAL and base backups reach S3, encrypted"):
     s3.wait_for_open_port(9000)
-    out = cp1.fail(anastroctl("operator", "both", "backup now") + " 2>&1")
+    out = cp1.fail(anastroctl("operator", "both", "cluster backup now") + " 2>&1")
     assert "backups are off" in out, out
     cp1.succeed("rm -rf /var/lib/operator/repo && cp -rL /etc/anastro-repo /var/lib/operator/repo && chmod -R u+w /var/lib/operator/repo")
     cp1.succeed("sed -i 's/^max_connections = 200/max_connections = 250/' /var/lib/operator/repo/anastro.toml")
     cp1.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/repo/anastro.toml")
     cp1.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/repo/anastro.toml")
     # The new config needs secrets the nodes don't have yet.
-    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo apply") + " 2>&1")
+    out = cp1.fail(anastroctl("operator", "both", "-C /var/lib/operator/repo cluster apply") + " 2>&1")
     assert "needs secrets this node doesn't have: backup/encryption_key" in out, out
-    out = cp1.succeed(anastroctl("operator", "both", "--identity /etc/anastro-dev/age.key -C /var/lib/operator/repo unseal"))
+    out = cp1.succeed(anastroctl("operator", "both", "--identity /etc/anastro-dev/age.key -C /var/lib/operator/repo cluster unseal"))
     print(out)
-    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo apply"))
+    out = cp1.succeed(anastroctl("operator", "both", "-C /var/lib/operator/repo cluster apply"))
     print(out)
     assert out.count("WAL-G: backups on, to store backups") == 3, out
     # The next subtest may crash cp1: its edits to the repo must be on disk.
     cp1.succeed("sync")
-    out = cp1.succeed(anastroctl("operator", "both", "backup now"))
+    out = cp1.succeed(anastroctl("operator", "both", "cluster backup now"))
     primary = leader(cp1)
     assert out.startswith(f"{primary}: base backup base_"), out
     assert len(base_backups(cp1, "cp2")) == 1
@@ -386,7 +386,7 @@ with subtest("backups: a live config change turns them on; WAL and base backups 
     ).strip()
     root = "/var/lib/s3/anastro-backups/pg/c_local_ha/wal-g"
     s3.wait_until_succeeds(f"ls {root}/wal_005/ | grep -q {segment}", timeout=60)
-    status = cp1.succeed(anastroctl("operator", "both", f"backup status -n {primary}"))
+    status = cp1.succeed(anastroctl("operator", "both", f"cluster backup status -n {primary}"))
     assert f"WAL archive on {primary}: last 0000" in status, status
     s3.succeed(f"ls {root}/basebackups_005/ | grep -q base_")
     # Client-side encryption: the store never sees a plain lz4 frame.
@@ -412,7 +412,7 @@ with subtest("old primary rejoins as a replica"):
     # The new primary takes base backups; retain_full = 2 keeps the newest two.
     first = base_backups(cp1)[0]
     for _ in range(2):
-        out = cp1.succeed(anastroctl("operator", "both", "backup now"))
+        out = cp1.succeed(anastroctl("operator", "both", "cluster backup now"))
         assert out.startswith(f"{leader(cp1)}: base backup"), out
     kept = base_backups(cp1)
     assert len(kept) == 2 and first not in kept, kept
@@ -440,7 +440,7 @@ with subtest("restore: the cluster goes back to a moment; every node copies the 
     s3.wait_until_succeeds(f"ls {root}/wal_005/ | grep -q {segment}", timeout=60)
     # Whichever node restores leads the restored cluster: here a replica.
     restorer = next(n for n in nodes if n != primary)
-    out = cp1.succeed(anastroctl("operator", "both", f"backup restore -n {restorer} --target-time {target}"))
+    out = cp1.succeed(anastroctl("operator", "both", f"cluster backup restore -n {restorer} --target-time {target}"))
     print(out)
     assert out.count("held: stopped apid and Patroni, set its database aside") == 3, out
     assert f"{restorer}: restored base_" in out, out
@@ -459,11 +459,11 @@ with subtest("restore: the cluster goes back to a moment; every node copies the 
             )
             assert events(cp1, "after", f"192.168.1.{i}") == "0"
     # The restored database is the store's: base backups go on.
-    out = cp1.succeed(anastroctl("operator", "both", "backup now"))
+    out = cp1.succeed(anastroctl("operator", "both", "cluster backup now"))
     assert out.startswith(f"{restorer}: base backup base_"), out
 
 with subtest("backups: verification runs on a replica and records its result on the primary"):
-    out = cp1.succeed(anastroctl("operator", "both", "backup verify"))
+    out = cp1.succeed(anastroctl("operator", "both", "cluster backup verify"))
     print(out)
     verifier = sorted(n for n in nodes if n != leader(cp1))[0]
     assert out.startswith(f"{verifier}: base_") and "passed verification" in out, out
@@ -492,7 +492,7 @@ with subtest("config: a change that needs a reboot rolls through every node, one
             f" /var/lib/operator/repo/nodes/{n}.toml"
         )
     s3ctl = "anastroctl --anastroconfig /var/lib/operator/s3/client.toml -C /var/lib/operator/repo"
-    out = s3.fail(f"{s3ctl} apply 2>&1")
+    out = s3.fail(f"{s3ctl} cluster apply 2>&1")
     assert "apply with --reboot" in out, out
     # With one etcd member cut off, rebooting another would cost etcd its
     # quorum: refused before anything changes.
@@ -500,16 +500,16 @@ with subtest("config: a change that needs a reboot rolls through every node, one
     target, victim = [n for n in nodes if n != before]
     boot = nodes[target].succeed("cat /proc/sys/kernel/random/boot_id")
     cut_off(victim)
-    out = s3.fail(f"{s3ctl} apply --reboot -n {target} 2>&1", timeout=300)
+    out = s3.fail(f"{s3ctl} cluster apply --reboot -n {target} 2>&1", timeout=300)
     print(out)
     assert f"rebooting {target} would leave etcd without quorum: 2 of its 3 members must be healthy, and without it 1 would be" in out, out
     nodes[victim].succeed("nft delete table inet cut")
     assert nodes[target].succeed("cat /proc/sys/kernel/random/boot_id") == boot
     nodes[target].fail(f"ip -4 addr show eth1 | grep -q 192.168.1.{list(nodes).index(target) + 11}/24")
-    cp1.wait_until_succeeds(anastroctl("operator", "both", f"status -n {victim}") + f" | grep -qx '{victim} *ok'", timeout=300)
+    cp1.wait_until_succeeds(anastroctl("operator", "both", f"node status -n {victim}") + f" | grep -q '^{victim}  *ok  '", timeout=300)
     wait_cluster(cp1, 2)
     kept = events(cp1, "vm")
-    out = s3.succeed(f"{s3ctl} apply --reboot", timeout=1800)
+    out = s3.succeed(f"{s3ctl} cluster apply --reboot", timeout=1800)
     print(out)
     assert out.count("rebooting into the new config") == 3 and out.count("back up") == 3, out
     assert f"switched over from {before}" in out, out
@@ -536,13 +536,13 @@ with subtest("upgrade: every node moves to image version 2, leader last, and kee
     for m in nodes.values():
         m.succeed("grep -qE '^IMAGE_VERSION=\"?1\"?$' /etc/os-release")
     # Nodes take only releases an operator key signed.
-    out = s3.fail(f"{S3CTL} upgrade -n cp1 --url http://192.168.1.4:8082 --version 2 2>&1")
+    out = s3.fail(f"{S3CTL} cluster upgrade -n cp1 --url http://192.168.1.4:8082 --version 2 2>&1")
     assert "the release isn't signed" in out, out
     for version in ("2", "3"):
-        out = s3.succeed(f"{S3CTL} release sign /var/lib/operator/release-{version}")
+        out = s3.succeed(f"{S3CTL} cluster release sign /var/lib/operator/release-{version}")
         assert "signed /var/lib/operator/release-" in out, out
     before = leader(cp1)
-    out = s3.succeed(f"{S3CTL} upgrade --url http://192.168.1.4:8082 --version 2", timeout=3600)
+    out = s3.succeed(f"{S3CTL} cluster upgrade --url http://192.168.1.4:8082 --version 2", timeout=3600)
     print(out)
     assert out.count("back up on version 2") == 3, out
     assert f"switched over from {before}" in out, out
@@ -567,7 +567,7 @@ with subtest("upgrade: every node moves to image version 2, leader last, and kee
 
 with subtest("upgrade: a version that never gets healthy falls back on its own"):
     out = s3.fail(
-        f"{S3CTL} upgrade -n cp3 --url http://192.168.1.4:8083 --version 3 2>&1", timeout=3600
+        f"{S3CTL} cluster upgrade -n cp3 --url http://192.168.1.4:8083 --version 3 2>&1", timeout=3600
     )
     print(out)
     assert "rolled back to version 2" in out, out
@@ -581,13 +581,13 @@ with subtest("upgrade: a version that never gets healthy falls back on its own")
 
 
 def etcd_members():
-    out = cp1.succeed(anastroctl("operator", "both", "etcd members"))
+    out = cp1.succeed(anastroctl("operator", "both", "cluster etcd members"))
     print(out)
     return {l.split()[0]: l.split() for l in out.splitlines()[1:]}
 
 
 with subtest("replace: a node with a new disk rejoins as a new etcd member and a new replica"):
-    out = cp1.fail(anastroctl("operator", "both", "etcd remove-member cp3") + " 2>&1")
+    out = cp1.fail(anastroctl("operator", "both", "cluster etcd remove-member cp3") + " 2>&1")
     assert "cp3's etcd answers" in out, out
     old_id = etcd_members()["cp3"][1]
     # New hardware under cp3's name: an empty disk and another TPM.
@@ -625,7 +625,7 @@ with subtest("replace: a node with a new disk rejoins as a new etcd member and a
     wait_cluster(cp1, 2)
     healthy(cp3)
     make_client(cp1, "operator")
-    cp1.succeed(anastroctl("operator", "both", "config get -n cp3") + " | grep -qx 'max_connections = 250'")
+    cp1.succeed(anastroctl("operator", "both", "cluster config get -n cp3") + " | grep -qx 'max_connections = 250'")
     members = etcd_members()
     assert len(members) == 3 and members["cp3"][1] != old_id and members["cp3"][2] == "yes", members
     write(cp1)
@@ -641,7 +641,7 @@ with subtest("reset: a replica forgets its cluster, comes back by its ticket, an
     name, node = next((n, m) for n, m in nodes.items() if n not in (lead, "cp1"))
     old_id = node.succeed("cat /var/lib/anastro-node/iroh.id").strip()
     old_member = etcd_members()[name][1]
-    reset = anastroctl("operator", "both", f"reset -n {name}")
+    reset = anastroctl("operator", "both", f"node reset -n {name}")
     out = cp1.fail(f"{reset} 2>&1")
     assert "pass --yes" in out, out
     out = cp1.succeed(f"{reset} --yes")
@@ -693,7 +693,7 @@ with subtest("reset: a replica forgets its cluster, comes back by its ticket, an
     healthy(node)
     # The same endpoint: the operator's client file still reaches it.
     cp1.wait_until_succeeds(
-        anastroctl("operator", "both", f"config get -n {name}") + " | grep -qx 'max_connections = 250'", timeout=120
+        anastroctl("operator", "both", f"cluster config get -n {name}") + " | grep -qx 'max_connections = 250'", timeout=120
     )
     node.fail("test -e /var/lib/anastro-node/reset")
     members = etcd_members()
@@ -738,7 +738,7 @@ with subtest("lose everything: bootstrap --restore-from brings the cluster back 
     s3.succeed("cp -rL /etc/anastro-repo /var/lib/operator/lost && chmod -R u+w /var/lib/operator/lost")
     s3.succeed("sed -i '/^\\[backup\\]/,/^$/d' /var/lib/operator/lost/anastro.toml")
     s3.succeed(f"printf %s {shlex.quote(BACKUPS)} >> /var/lib/operator/lost/anastro.toml")
-    boot = f"{S3CTL} --identity /etc/anastro-dev/age.key -C /var/lib/operator/lost bootstrap"
+    boot = f"{S3CTL} --identity /etc/anastro-dev/age.key -C /var/lib/operator/lost cluster bootstrap"
     # A cluster restores from the store it backs up to.
     out = s3.fail(f"{boot} --restore-from elsewhere 2>&1")
     assert "anastro.toml has no [storage.elsewhere]" in out, out
@@ -762,7 +762,7 @@ with subtest("lose everything: bootstrap --restore-from brings the cluster back 
                 timeout=60,
             )
     # Base backups go on, and it's the store's database again.
-    status = s3.succeed(f"{S3CTL} --as-operator backup status -n cp2")
+    status = s3.succeed(f"{S3CTL} --as-operator cluster backup status -n cp2")
     print(status)
     assert "another database" not in status, status
     write(cp1)
@@ -771,7 +771,7 @@ with subtest("lose everything: bootstrap --restore-from brings the cluster back 
     assert "there's nothing to restore it from" in out, out
 
 
-S3UP = f"{S3CTL} --as-operator postgres upgrade"
+S3UP = f"{S3CTL} --as-operator cluster postgres upgrade"
 IPS = {n: f"192.168.1.{i}" for i, n in enumerate(nodes, start=1)}
 OTHER = "patronictl -c /run/anastro/patroni-other/patroni.yml list -f json"
 # apid's migrations wait while an upgrade is under way.
@@ -811,7 +811,7 @@ def through_apid(switch):
     """Run `switch` under requests through apid: they wait out the pause, none fails."""
     global ha_switches
     ha_switches += 1
-    probe = s3.succeed(f"{S3CTL} --operator-key /var/lib/operator/s3/probe.key operator-key id").strip()
+    probe = s3.succeed(f"{S3CTL} --operator-key /var/lib/operator/s3/probe.key cluster key operator").strip()
     cp1.succeed(f"printf %s {shlex.quote(HA_APID_CLIENT)} > /tmp/apid-client.sh && rm -f /tmp/apid-writes /tmp/apid-reads")
     cp1.succeed(
         f"systemd-run --unit=apid-client-{ha_switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh {probe}"
@@ -922,7 +922,7 @@ with subtest("postgres upgrade: the Patroni cluster moves from 17 to 18 online, 
     found = sql(cp1, f"select count(*) from core.events where id in ({','.join(acked)})")
     assert found == str(len(acked)), (found, len(acked))
     # Once the base backup the cutover left due is done.
-    out = s3.wait_until_succeeds(f"{S3CTL} --as-operator backup now", timeout=180)
+    out = s3.wait_until_succeeds(f"{S3CTL} --as-operator cluster backup now", timeout=180)
     assert ": base backup base_" in out, out
 
     # Patroni fails over on 18 as it did on 17.

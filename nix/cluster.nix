@@ -69,7 +69,7 @@ let
       ''
         printf '${operatorKeyBytes}' > operator.key
         ${anastroctl} -C ${configDir} --operator-key operator.key \
-          config sign -n ${node} --issued-at 1 -o config.json
+          cluster config sign -n ${node} --issued-at 1 -o config.json
         truncate -s 4M $out
         mkfs.vfat -n ANASTROCFG $out
         mcopy -i $out config.json ::config.json
@@ -134,7 +134,7 @@ let
       };
 
       # The dev age identity, which decrypts the clusters' secrets.age for
-      # `anastroctl unseal` (§8). Publicly known: VMs only.
+      # `anastroctl cluster unseal` (§8). Publicly known: VMs only.
       environment.etc."anastro-dev/age.key".source = ./dev/age.key;
       # The dev PCR key, for tests that sign PCR 11 values as a UKI would.
       environment.etc."anastro-dev/tpm2-pcr-private-key.pem" = lib.mkIf (!dev) {

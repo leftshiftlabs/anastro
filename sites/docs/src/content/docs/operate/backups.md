@@ -30,11 +30,11 @@ schedule = "weekly sun 05:00"       # UTC
 ```
 
 ```sh
-openssl rand -hex 32 | anastroctl secret set backup/encryption_key
-anastroctl unseal
-anastroctl storage test backups
-anastroctl apply
-anastroctl backup now
+openssl rand -hex 32 | anastroctl cluster bundle set backup/encryption_key
+anastroctl cluster unseal
+anastroctl cluster storage test backups
+anastroctl cluster apply
+anastroctl cluster backup now
 ```
 
 Backups are encrypted on the node with `encryption_key` (32 bytes, hex); the store sees only
@@ -59,8 +59,8 @@ config repo, the bundle, and access to the backups bucket.
   cluster pointed at an old cluster's store can't delete them.
 
 ```sh
-anastroctl backup status          # base backups in the store, and WAL archiving on the primary
-anastroctl backup now             # a base backup now
+anastroctl cluster backup status          # base backups in the store, and WAL archiving on the primary
+anastroctl cluster backup now             # a base backup now
 ```
 
 Alerts: `BaseBackupMissed` (none in the store, or the next one is an hour late) and
@@ -75,8 +75,8 @@ the live database's, and its newest event is recent. The scratch instance is the
 writes to the store.
 
 ```sh
-anastroctl backup verify             # now, on the node it would pick
-anastroctl backup verify -n cp3
+anastroctl cluster backup verify             # now, on the node it would pick
+anastroctl cluster backup verify -n cp3
 ```
 
 A failure raises `BackupVerifyFailed` until a verification passes.
@@ -84,8 +84,8 @@ A failure raises `BackupVerifyFailed` until a verification passes.
 ## Restore to a point in time
 
 ```sh
-anastroctl backup restore -n cp1 --target-time 2026-11-02T13:55:00Z
-anastroctl backup restore -n cp1                # to the end of the archive
+anastroctl cluster backup restore -n cp1 --target-time 2026-11-02T13:55:00Z
+anastroctl cluster backup restore -n cp1                # to the end of the archive
 ```
 
 This **replaces the cluster's database** with the newest base backup finished by the target, plus
@@ -103,8 +103,8 @@ collection waits until the next pass has reindexed what was uploaded after the t
 taken after it become **orphaned**: kept for `orphan_retention`, and adoptable.
 
 ```sh
-anastroctl fs status                               # is GC waiting for the reindex?
-anastroctl fs reindex --since 2026-11-02T13:55:00Z # ask for one by hand
+anastroctl cluster fs status                               # is GC waiting for the reindex?
+anastroctl cluster fs reindex --since 2026-11-02T13:55:00Z # ask for one by hand
 ```
 
 ## Restore into a new cluster
@@ -112,8 +112,8 @@ anastroctl fs reindex --since 2026-11-02T13:55:00Z # ask for one by hand
 When every node is gone, install new nodes with the same config repo (with backups on), then:
 
 ```sh
-anastroctl bootstrap --restore-from backups
-anastroctl bootstrap --restore-from backups --target-time 2026-11-02T13:55:00Z -n cp2
+anastroctl cluster bootstrap --restore-from backups
+anastroctl cluster bootstrap --restore-from backups --target-time 2026-11-02T13:55:00Z -n cp2
 ```
 
 See [recovery](/operate/recovery/#lose-every-node) for the whole procedure.

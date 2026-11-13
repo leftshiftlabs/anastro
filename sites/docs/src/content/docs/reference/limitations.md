@@ -14,9 +14,9 @@ has the long-term list, and each spec section ends with what's built so far.
 
 | Limitation | What to do meanwhile |
 | --- | --- |
-| **No published releases.** There are no prebuilt images, no OCI registry and no cosign signatures. | Build the image and its releases from the flake, and sign releases with `anastroctl release sign <dir>`. `anastroctl upgrade` takes the release's `--url` and `--version`. |
-| **No public HTTPS endpoint.** Cloudflare Tunnel isn't built: the image runs no `cloudflared`, and `apid` listens on loopback only. | Use `anastroctl ui` for the web UI, or put your own ingress in front of `apid`. `anastroctl login` and `anastroctl recover` need an HTTPS API. |
-| **The first admin can't be set on installed hardware.** `apid` makes the device named in `/var/lib/anastro-bootstrap/admin` the first admin, but only root on the node can write that file, and the image has no shell or SSH. `anastroctl bootstrap` doesn't create a first admin yet. | The dev clusters and VM tests write the file for you. On an installed cluster, the node API works with `anastroctl --as-operator`; the cluster API's user features need a first admin. |
+| **No published releases.** There are no prebuilt images, no OCI registry and no cosign signatures. | Build the image and its releases from the flake, and sign releases with `anastroctl cluster release sign <dir>`. `anastroctl cluster upgrade` takes the release's `--url` and `--version`. |
+| **No public HTTPS endpoint.** Cloudflare Tunnel isn't built: the image runs no `cloudflared`, and `apid` listens on loopback only. | Use `anastroctl ui` for the web UI, or put your own ingress in front of `apid`. `anastroctl login` and `anastroctl cluster recover` need an HTTPS API. |
+| **The first admin can't be set on installed hardware.** `apid` makes the device named in `/var/lib/anastro-bootstrap/admin` the first admin, but only root on the node can write that file, and the image has no shell or SSH. `anastroctl cluster bootstrap` doesn't create a first admin yet. | The dev clusters and VM tests write the file for you. On an installed cluster, the node API works with `anastroctl --as-operator`; the cluster API's user features need a first admin. |
 | **Nodes need a TPM.** `/var` is sealed by the TPM, with no recovery key. | A node whose TPM won't unseal (new TPM, firmware or dbx update) is reinstalled and rejoins. |
 | **Some config keys do nothing yet.** `[cloudflare]`, `[network.wireguard]`, `[upgrade]`, `[secrets] unseal`, `node.storage.postgres_disk`, `node.worker.warm_pools` and a few others are accepted and ignored. | [Configuration](/reference/configuration/) marks each one "Not used yet". |
 | **Control planes are 1, 3 or 5 full nodes.** There's no witness (etcd-only) role, and even counts are rejected. | |
@@ -51,7 +51,7 @@ has the long-term list, and each spec section ends with what's built so far.
 
 - **Invite links aren't emailed.** The inviter is shown the link to send.
 - **No self-service recovery codes.** A user who loses every passkey and device needs a recovery
-  link from an org owner or cluster admin (`anastroctl users recover <user>`).
+  link from an org owner or cluster admin (`anastroctl org member recover <user>`).
 - **No SCIM provisioning.** Use invites, or OIDC auto-provisioning.
 - **No MCP OAuth.** Remote MCP clients can't sign in to Anastro yet.
 - **No audit view in the web UI**, and audit events aren't exported over OTLP. Read them with

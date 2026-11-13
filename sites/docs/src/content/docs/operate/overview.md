@@ -75,7 +75,7 @@ Every node runs the same OS image. Its config decides which services start.
 | `hostagent` | Nodes with the `worker` role | Runs machines as Cloud Hypervisor microVMs |
 | `dwfsd` | Nodes with the `worker` role and the filesystem on | Mounts machines' workspaces |
 
-`anastroctl services` lists what a node runs and each service's state. A worker-only node runs only
+`anastroctl node services` lists what a node runs and each service's state. A worker-only node runs only
 `machined`, `hostagent` and `dwfsd`: no Postgres, no API, no relay, and it holds none of the
 cluster's secrets.
 

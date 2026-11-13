@@ -90,7 +90,7 @@ fn check(
     }
     if signed.endpoints.get(&name) != Some(&peer.to_string()) {
         return Err(forbidden(format!(
-            "that config isn't pinned to the endpoint asking ({peer}): apply one with `anastroctl apply -n {name}`"
+            "that config isn't pinned to the endpoint asking ({peer}): apply one with `anastroctl cluster apply -n {name}`"
         )));
     }
     Ok((name, cfg))

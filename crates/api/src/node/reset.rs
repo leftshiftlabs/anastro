@@ -1,6 +1,6 @@
 //! Reset (§9.4): the node forgets its cluster (its config, secrets, etcd and
 //! Postgres data, what `apid` kept) and reboots into maintenance mode, ready
-//! for `anastroctl apply --maintenance`. It keeps its key, so it comes back
+//! for `anastroctl cluster apply --maintenance`. It keeps its key, so it comes back
 //! as the same endpoint; a full reset forgets that too, and has the next
 //! boot make `/var` again, with a new key sealed to the TPM, as on a new
 //! machine. In HA mode the node then rejoins like a replaced one: a new etcd

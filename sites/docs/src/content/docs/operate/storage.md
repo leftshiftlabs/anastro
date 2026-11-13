@@ -82,14 +82,14 @@ only to the Postgres primary's archiving.
 ## Test a store
 
 ```sh
-anastroctl storage test backups
-anastroctl storage test workspaces -n cp2
+anastroctl cluster storage test backups
+anastroctl cluster storage test workspaces -n cp2
 ```
 
 From a node, with its credentials: put, get, range-get, list and delete a probe object, and check
 the store's clock is within 5 minutes of the node's. For the workspaces store it also mints hosts'
 credentials and a presigned upload, and proves neither can delete, overwrite, or read outside its
-org's prefix. Run it after setting the secrets and `anastroctl unseal`.
+org's prefix. Run it after setting the secrets and `anastroctl cluster unseal`.
 
 ## Workspace garbage collection
 
@@ -108,9 +108,9 @@ backups on, `backup.policy.pitr_window` must be no longer than `delete_after`, s
 points at deleted data.
 
 ```sh
-anastroctl fs status        # the last pass, and whether GC waits for a reindex
-anastroctl fs gc            # the last pass in full
-anastroctl fs gc --now      # run a pass now and wait for it
+anastroctl cluster fs status        # the last pass, and whether GC waits for a reindex
+anastroctl cluster fs gc            # the last pass in full
+anastroctl cluster fs gc --now      # run a pass now and wait for it
 ```
 
 ## Move to another store
@@ -118,9 +118,9 @@ anastroctl fs gc --now      # run a pass now and wait for it
 To move a single-node cluster's workspaces from a `local` store to R2, or between buckets:
 
 ```sh
-anastroctl storage migrate workspaces --to workspaces-r2
-anastroctl apply
-anastroctl storage migrate workspaces --to workspaces-r2
+anastroctl cluster storage migrate workspaces --to workspaces-r2
+anastroctl cluster apply
+anastroctl cluster storage migrate workspaces --to workspaces-r2
 ```
 
 Define `[storage.workspaces-r2]` first, and `unseal` its secrets. `migrate` copies every object on a

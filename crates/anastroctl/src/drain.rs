@@ -1,4 +1,4 @@
-//! Draining a node of its machines (§9.6): `anastroctl hosts drain`, and the
+//! Draining a node of its machines (§9.6): `anastroctl cluster host drain`, and the
 //! drain `apply --reboot`, `upgrade` and `reset` put before each node they
 //! reboot, with the uncordon once it's back.
 
@@ -265,7 +265,7 @@ impl Rollout {
             };
             e.context(format!(
                 "{node}: the drain didn't finish, so it isn't rebooted and the rollout stops here; \
-                 it stays cordoned until `anastroctl hosts uncordon {node}`{hint}"
+                 it stays cordoned until `anastroctl cluster host uncordon {node}`{hint}"
             ))
         })?;
         println!("{node}: drained");
@@ -299,7 +299,7 @@ impl Rollout {
             if Instant::now() >= deadline {
                 bail!(
                     "{node}: back, but its host agent didn't register again within {}; \
-                     it stays cordoned until `anastroctl hosts uncordon {node}`",
+                     it stays cordoned until `anastroctl cluster host uncordon {node}`",
                     humantime::format_duration(self.host_back)
                 );
             }
@@ -345,7 +345,7 @@ impl Rollout {
         back(&out).await.map_err(|e| {
             if drained == Drained::Yes {
                 e.context(format!(
-                    "{node} stays cordoned until `anastroctl hosts uncordon {node}`"
+                    "{node} stays cordoned until `anastroctl cluster host uncordon {node}`"
                 ))
             } else {
                 e
@@ -367,7 +367,7 @@ impl Rollout {
         if let Err(e) = rebalance(api, true, Some(settings.timeout), self.poll).await {
             eprintln!(
                 "warning: {e:#}; the rollout is done, and the rebalance carries on \
-                 (`anastroctl hosts rebalance` follows it)"
+                 (`anastroctl cluster host rebalance` follows it)"
             );
         }
         Ok(())

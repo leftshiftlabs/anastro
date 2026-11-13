@@ -76,7 +76,7 @@ impl std::fmt::Debug for Gc {
 impl Gc {
     /// Whether a pass is due at `now`: the schedule fired since the last
     /// one (or there never was one), a reindex is waiting (§13.14), or an
-    /// operator asked for one (`anastroctl fs gc --now`).
+    /// operator asked for one (`anastroctl cluster fs gc --now`).
     pub async fn due(&self, db: &Db, now: OffsetDateTime) -> anyhow::Result<bool> {
         let mut conn = db.read().await?;
         let state = dwfs_control::restore::state(&mut conn).await?;

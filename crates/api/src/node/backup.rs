@@ -329,7 +329,7 @@ pub(super) async fn base_backup(state: &NodeState) -> Result<BaseBackup, ApiErro
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!(
-                "the store holds base backups of another database (system identifier {theirs}; this one is {ours}): restore from them with `anastroctl backup restore`, or point backup.store elsewhere"
+                "the store holds base backups of another database (system identifier {theirs}; this one is {ours}): restore from them with `anastroctl cluster backup restore`, or point backup.store elsewhere"
             ),
         ));
     }

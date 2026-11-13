@@ -531,7 +531,7 @@ export interface paths {
         /**
          * A recovery link for a cluster admin (the first, by default) who lost
          *     every passkey and device, asked for by whoever holds the operator
-         *     bundle (`anastroctl recover --secrets secrets.age`, §18.3): the request
+         *     bundle (`anastroctl cluster recover --secrets secrets.age`, §18.3): the request
          *     is signed with its `auth/recovery_key`, which no node holds, recently,
          *     and once.
          */
@@ -798,7 +798,7 @@ export interface paths {
         put?: never;
         /**
          * Re-wrap every data key the previous KEK wrapped with this node's KEK
-         *     (§8.3), once `anastroctl unseal` has given the node both. Safe to run
+         *     (§8.3), once `anastroctl cluster unseal` has given the node both. Safe to run
          *     on every node at once; done when `remaining` is 0.
          */
         post: operations["rekey_cluster_secrets"];
@@ -3911,7 +3911,7 @@ export interface components {
             return_to?: string | null;
         };
         /**
-         * @description `anastroctl secrets connect-1password`: the token comes in once and is
+         * @description `anastroctl org 1password connect`: the token comes in once and is
          *     never shown again.
          */
         ConnectOnePassword: {
@@ -4333,7 +4333,7 @@ export interface components {
         FsStatus: {
             /**
              * Format: date-time
-             * @description A pass asked for (`anastroctl fs gc --now`) that hasn't started yet:
+             * @description A pass asked for (`anastroctl cluster fs gc --now`) that hasn't started yet:
              *     the latest request, cleared by a pass that starts after it.
              */
             gc_requested_at?: string | null;
@@ -4475,7 +4475,7 @@ export interface components {
             allocated: components["schemas"]["MachineResources"];
             /** @description The node also runs the control plane. */
             converged: boolean;
-            /** @description `anastroctl hosts cordon`: no new machine lands on it. */
+            /** @description `anastroctl cluster host cordon`: no new machine lands on it. */
             cordoned: boolean;
             endpoint_id: string;
             free?: components["schemas"]["MachineResources"] | null;
@@ -5128,7 +5128,7 @@ export interface components {
         };
         /**
          * @description A recovery link for a cluster admin, asked for with the operator
-         *     bundle's recovery key (`anastroctl recover`, §18.3).
+         *     bundle's recovery key (`anastroctl cluster recover`, §18.3).
          */
         OperatorRecovery: {
             /**
@@ -5269,7 +5269,7 @@ export interface components {
          * @enum {string}
          */
         ProjectRole: "owner" | "editor" | "viewer";
-        /** @description `anastroctl secrets list`: names, sources, last resolved; never values. */
+        /** @description `anastroctl project secret list`: names, sources, last resolved; never values. */
         ProjectSecrets: {
             bindings: components["schemas"]["SecretBinding"][];
             needed: components["schemas"]["SecretNeed"][];
@@ -5482,7 +5482,7 @@ export interface components {
             /** @description What to call it, e.g. `MacBook Touch ID`. Default: `passkey`. */
             name?: string | null;
         };
-        /** @description `anastroctl fs reindex --since <T>`. */
+        /** @description `anastroctl cluster fs reindex --since <T>`. */
         Reindex: {
             /** Format: date-time */
             since: string;

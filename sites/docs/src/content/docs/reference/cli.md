@@ -8,7 +8,7 @@ sidebar:
 
 This page is generated from `anastroctl --help`. To regenerate it after changing the CLI, run `cargo build -p anastroctl`, then `pnpm gen:cli` in `sites/docs` (set `ANASTROCTL` to use another binary).
 
-Anastro operator CLI.
+Work in an Anastro cluster, and run one.
 
 ```sh
 anastroctl [OPTIONS] <COMMAND>
@@ -20,539 +20,30 @@ These work with every command. Each command's own options are listed under it.
 
 | Option | Description |
 | --- | --- |
-| `-C, --dir <DIR>` | Config repo containing anastro.toml and nodes/. Default: `.`. Env: `ANASTRO_CONFIG_DIR`. |
-| `--anastroconfig <ANASTROCONFIG>` | Client file listing clusters and their nodes. Env: `ANASTROCONFIG`. |
-| `--context <CONTEXT>` | Context in the client file (default: its `current`). Env: `ANASTRO_CONTEXT`. |
-| `--operator-key <OPERATOR_KEY>` | Key that signs configs (default: operator.key next to the client file). Env: `ANASTRO_OPERATOR_KEY`. |
-| `--identity <IDENTITY>` | age identity that decrypts secrets.age (default: age.key next to the client file). Env: `ANASTRO_AGE_IDENTITY`. |
-| `--as-operator` | Reach nodes with the operator key instead of this device's key. Nodes admit their config's operator keys as admins on the node API, so this works before anyone has logged in, or with the cluster's database down. |
-| `--org <ORG>` | The org to act in (default: the context's `org`, else your personal org), by name or ID. Env: `ANASTRO_ORG`. |
 | `-h, --help` | Print help. |
 | `-V, --version` | Print version. |
+| `--anastroconfig <ANASTROCONFIG>` | Client file listing clusters and their nodes. Env: `ANASTROCONFIG`. |
+| `--context <CONTEXT>` | Context in the client file (default: its `current`). Env: `ANASTRO_CONTEXT`. |
+| `--org <ORG>` | The org to act in (default: the context's `org`, else your personal org), by name or ID. Env: `ANASTRO_ORG`. |
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| [`validate`](#anastroctl-validate) | Validate anastro.toml and every node file. |
-| [`config`](#anastroctl-config) | Config operations. |
-| [`apply`](#anastroctl-apply) | Sign each node's config from the repo and apply it, one node at a time. |
-| [`maintenance`](#anastroctl-maintenance) | What a node in maintenance mode reports: disks and interfaces, for its node file. |
-| [`secret`](#anastroctl-secret) | The secrets bundle, secrets.age in the config repo, and the cluster secret store (`secret store`). |
-| [`unseal`](#anastroctl-unseal) | Send nodes the secrets their configs need, from secrets.age. A sealed node starts its services once it has them all. |
-| [`bootstrap`](#anastroctl-bootstrap) | Bring the cluster up from the config repo: send every node the secrets its config needs and apply it the config (a sealed node takes the config first, so it starts with it), and wait until every node is healthy. With --restore-from, then replace the new cluster's database with one restored from the store's backups, and take a base backup. |
-| [`operator-key`](#anastroctl-operator-key) | The key that signs configs. |
-| [`health`](#anastroctl-health) | Health of each node, over iroh. |
-| [`status`](#anastroctl-status) | Each node as its machined sees it (node API, so with apid or Postgres down too): its services, and in HA mode its etcd member and Postgres replication. What an upgrade waits for. |
-| [`fs`](#anastroctl-fs) | The workspace filesystem: GC and restores, diffs and reads of snapshots. |
-| [`api`](#anastroctl-api) | Raw cluster API calls over iroh. |
-| [`device`](#anastroctl-device) | This device's identity. |
 | [`login`](#anastroctl-login) | Ask the cluster to approve this device, and wait until a signed-in device does. |
 | [`whoami`](#anastroctl-whoami) | Who the cluster thinks this device is. |
-| [`devices`](#anastroctl-devices) | Your devices. |
-| [`sessions`](#anastroctl-sessions) | Your signed-in browsers: sign one in by its code, list, sign out. |
-| [`ui`](#anastroctl-ui) | The web UI in your browser, signed in as you: the cluster API on loopback, forwarded over iroh as this device. Serves only the browser that opens the link it prints. |
-| [`passkeys`](#anastroctl-passkeys) | Your passkeys: list, rename, remove. Add them in the web UI. |
-| [`users`](#anastroctl-users) | Invite people to the current org, and recover users. |
-| [`identities`](#anastroctl-identities) | The OIDC identities that sign you in. |
-| [`tokens`](#anastroctl-tokens) | API tokens for scripts and CI: yours, or a service account's. |
-| [`recover`](#anastroctl-recover) | Get a cluster admin (the first, by default) who lost every passkey and device a recovery link, with the operator bundle's recovery key. Works from any machine with the bundle and an identity for it. |
-| [`inference`](#anastroctl-inference) | Inference accounts, gateway tokens and the local gateway proxy. |
-| [`github`](#anastroctl-github) | The cluster's GitHub App, installations, and your linked account. |
-| [`git`](#anastroctl-git) | The org's git identity and branch policy. |
-| [`secrets`](#anastroctl-secrets) | Project secrets from 1Password: connections, bindings, approvals and agents' saves. Cluster secrets are `secret`. |
-| [`mcp`](#anastroctl-mcp) | The org's remote MCP servers, and your connection to each. |
-| [`nodes`](#anastroctl-nodes) | Registered control-plane nodes. |
-| [`org`](#anastroctl-org) | Orgs you belong to, and the current org's members. |
-| [`project`](#anastroctl-project) | Projects in the current org, and their members. |
-| [`service-accounts`](#anastroctl-service-accounts) | Service accounts and their short-lived tokens. |
-| [`version`](#anastroctl-version) | anastrod version on each node. |
-| [`services`](#anastroctl-services) | The services each node runs, and their state. |
-| [`restart`](#anastroctl-restart) | Restart a service on one node. |
-| [`logs`](#anastroctl-logs) | A service's journal on one node. |
-| [`upgrade`](#anastroctl-upgrade) | Move nodes to another OS image version, one at a time, the Postgres leader last. Each is drained of its machines first and uncordoned once it's back. A node that doesn't get healthy on it falls back to the version before, and the rollout stops. |
-| [`reset`](#anastroctl-reset) | Make a node forget its cluster (its config, secrets, etcd and Postgres data) and reboot into maintenance mode, keeping its key, for `apply -n <node> --maintenance <ticket>`. In HA mode it hands off the Postgres primary first, and rejoins like a replaced node. |
-| [`release`](#anastroctl-release) | OS image releases. |
-| [`postgres`](#anastroctl-postgres) | The database cluster. |
-| [`backup`](#anastroctl-backup) | Postgres backups. |
-| [`etcd`](#anastroctl-etcd) | The control plane's etcd cluster. |
-| [`storage`](#anastroctl-storage) | Object stores. |
-| [`machine`](#anastroctl-machine) | Machines: sandboxes with their own workspace. |
-| [`bash`](#anastroctl-bash) | Run a command in a machine, resuming it if it's stopped, and exit with its code. |
-| [`terminal`](#anastroctl-terminal) | A login shell in a running machine. Piped input is sent as it is, and the output printed until the shell exits. |
-| [`hosts`](#anastroctl-hosts) | Worker hosts. |
+| [`ui`](#anastroctl-ui) | Open the web UI in your browser, signed in as you. |
 | [`thread`](#anastroctl-thread) | Threads: conversations with an agent that works on machines. |
-
-## anastroctl validate
-
-Validate anastro.toml and every node file.
-
-```sh
-anastroctl validate [OPTIONS]
-```
-
-## anastroctl config
-
-Config operations.
-
-```sh
-anastroctl config [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`render`](#anastroctl-config-render) | Print the effective config for a node (anastro.toml ⊕ nodes/&lt;name&gt;.toml). |
-| [`sign`](#anastroctl-config-sign) | Sign a node's config, for an ANASTROCFG disk or later `apply`. |
-| [`get`](#anastroctl-config-get) | Print the config a node runs. |
-
-## anastroctl config render
-
-Print the effective config for a node (anastro.toml ⊕ nodes/&lt;name&gt;.toml).
-
-```sh
-anastroctl config render [OPTIONS] --node <NODE>
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` |  |
-
-## anastroctl config sign
-
-Sign a node's config, for an ANASTROCFG disk or later `apply`.
-
-```sh
-anastroctl config sign [OPTIONS] --node <NODE>
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` |  |
-| `-o, --output <OUTPUT>` | Write here instead of stdout. |
-| `--issued-at <ISSUED_AT>` | Seconds since the epoch (default: now). Nodes refuse configs issued before the one they run. |
-
-## anastroctl config get
-
-Print the config a node runs.
-
-```sh
-anastroctl config get [OPTIONS] --node <NODE>
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` |  |
-
-## anastroctl apply
-
-Sign each node's config from the repo and apply it, one node at a time.
-
-```sh
-anastroctl apply [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
-| `--dry-run` | Show what would change, and how, without applying. |
-| `--reboot` | Take changes that need a reboot: each node reboots into its config, one at a time, and the rollout waits for it to come back. A node with a host agent is drained first, its machines live-moved to other hosts, and uncordoned once it's back. |
-| `--allow-stop` | With --reboot: a machine that can't live-move off a node moves gracefully, and one with no room anywhere is stopped (it resumes on next use), rather than hold the rollout. |
-| `--maintenance <TICKET>` | Give one node in maintenance mode its first config, reaching it by the ticket it prints on its console. |
-
-## anastroctl maintenance
-
-What a node in maintenance mode reports: disks and interfaces, for its node file.
-
-```sh
-anastroctl maintenance [OPTIONS] <TICKET>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<TICKET>` | The ticket the node prints on its console. |
-
-## anastroctl secret
-
-The secrets bundle, secrets.age in the config repo, and the cluster secret store (`secret store`).
-
-```sh
-anastroctl secret [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`identity`](#anastroctl-secret-identity) | Print this age identity's recipient (creating the identity if needed), for [secrets] recipients. |
-| [`init`](#anastroctl-secret-init) | Generate the cluster's own Postgres passwords, DWFS keys, inference keys and recovery key the bundle lacks. |
-| [`set`](#anastroctl-secret-set) | Set a secret, from stdin or a prompt. |
-| [`ls`](#anastroctl-secret-ls) | Secret paths in the bundle. Never values. |
-| [`rm`](#anastroctl-secret-rm) | Remove a secret. |
-| [`rekey`](#anastroctl-secret-rekey) | Rotate the cluster KEK: a new one in the bundle, sent to every node, every data key re-wrapped with it, and the old one dropped. |
-| [`store`](#anastroctl-secret-store) | The cluster secret store in Postgres, through secretd. The commands above edit the bundle. |
-
-## anastroctl secret identity
-
-Print this age identity's recipient (creating the identity if needed), for [secrets] recipients.
-
-```sh
-anastroctl secret identity [OPTIONS]
-```
-
-## anastroctl secret init
-
-Generate the cluster's own Postgres passwords, DWFS keys, inference keys and recovery key the bundle lacks.
-
-```sh
-anastroctl secret init [OPTIONS]
-```
-
-## anastroctl secret set
-
-Set a secret, from stdin or a prompt.
-
-```sh
-anastroctl secret set [OPTIONS] <PATH>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PATH>` |  |
-
-## anastroctl secret ls
-
-Secret paths in the bundle. Never values.
-
-```sh
-anastroctl secret ls [OPTIONS]
-```
-
-## anastroctl secret rm
-
-Remove a secret.
-
-```sh
-anastroctl secret rm [OPTIONS] <PATH>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PATH>` |  |
-
-## anastroctl secret rekey
-
-Rotate the cluster KEK: a new one in the bundle, sent to every node, every data key re-wrapped with it, and the old one dropped.
-
-```sh
-anastroctl secret rekey [OPTIONS] --kek
-```
-
-| Option | Description |
-| --- | --- |
-| `--kek` | The KEK (the only key this rotates). |
-
-## anastroctl secret store
-
-The cluster secret store in Postgres, through secretd. The commands above edit the bundle.
-
-```sh
-anastroctl secret store [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`ls`](#anastroctl-secret-store-ls) | Paths, versions, consumers and when each was set and rotated. Never values. |
-| [`set`](#anastroctl-secret-store-set) | Set a secret from stdin or a prompt (no echo): a new one, or a new version of one. |
-| [`get`](#anastroctl-secret-store-get) | A secret's versions and consumers; with --reveal, its value (needs a recent passkey or OIDC sign-in from a browser; a device key is one). Every reveal is audited. |
-| [`rotate`](#anastroctl-secret-store-rotate) | A new version: 32 random bytes (hex) generated by secretd, which no one sees unless it's revealed; with --value, one from stdin or a prompt. |
-| [`rm`](#anastroctl-secret-store-rm) | Remove a secret, every version of it. |
-
-## anastroctl secret store ls
-
-Paths, versions, consumers and when each was set and rotated. Never values.
-
-```sh
-anastroctl secret store ls [OPTIONS]
-```
-
-## anastroctl secret store set
-
-Set a secret from stdin or a prompt (no echo): a new one, or a new version of one.
-
-```sh
-anastroctl secret store set [OPTIONS] <PATH>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PATH>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--consumer <CONSUMERS>` | A service that reads it (repeatable); replaces the ones it had. |
-
-## anastroctl secret store get
-
-A secret's versions and consumers; with --reveal, its value (needs a recent passkey or OIDC sign-in from a browser; a device key is one). Every reveal is audited.
-
-```sh
-anastroctl secret store get [OPTIONS] <PATH>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PATH>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--reveal` |  |
-
-## anastroctl secret store rotate
-
-A new version: 32 random bytes (hex) generated by secretd, which no one sees unless it's revealed; with --value, one from stdin or a prompt.
-
-```sh
-anastroctl secret store rotate [OPTIONS] <PATH>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PATH>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--value` |  |
-
-## anastroctl secret store rm
-
-Remove a secret, every version of it.
-
-```sh
-anastroctl secret store rm [OPTIONS] <PATH>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PATH>` |  |
-
-## anastroctl unseal
-
-Send nodes the secrets their configs need, from secrets.age. A sealed node starts its services once it has them all.
-
-```sh
-anastroctl unseal [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
-
-## anastroctl bootstrap
-
-Bring the cluster up from the config repo: send every node the secrets its config needs and apply it the config (a sealed node takes the config first, so it starts with it), and wait until every node is healthy. With --restore-from, then replace the new cluster's database with one restored from the store's backups, and take a base backup.
-
-```sh
-anastroctl bootstrap [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--restore-from <STORE>` | Restore from this store's backups: the repo's backup.store. |
-| `--target-time <TARGET_TIME>` | Recover to this moment (RFC 3339); default: the end of the archive. |
-| `-n, --node <NODE>` | The node that restores, and leads the restored cluster (default: the first in the context). |
-
-## anastroctl operator-key
-
-The key that signs configs.
-
-```sh
-anastroctl operator-key [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`id`](#anastroctl-operator-key-id) | Print the operator key's public half (creating the key if needed), for cluster.operator\_keys. |
-
-## anastroctl operator-key id
-
-Print the operator key's public half (creating the key if needed), for cluster.operator\_keys.
-
-```sh
-anastroctl operator-key id [OPTIONS]
-```
-
-## anastroctl health
-
-Health of each node, over iroh.
-
-```sh
-anastroctl health [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
-
-## anastroctl status
-
-Each node as its machined sees it (node API, so with apid or Postgres down too): its services, and in HA mode its etcd member and Postgres replication. What an upgrade waits for.
-
-```sh
-anastroctl status [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
-
-## anastroctl fs
-
-The workspace filesystem: GC and restores, diffs and reads of snapshots.
-
-```sh
-anastroctl fs [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`status`](#anastroctl-fs-status) | Whether GC waits for a reindex after a restore, and its last pass. |
-| [`reindex`](#anastroctl-fs-reindex) | Rebuild the location index from the pack indexes in the workspaces store, for objects written since &lt;T&gt; (after a restore to T). GC pauses and runs it first on its next pass. |
-| [`gc`](#anastroctl-fs-gc) | The last GC pass in full: what it tombstoned and deleted. With --now, the schedd leader runs a pass now, and this waits for it; it fails if the pass reports errors. |
-| [`diff`](#anastroctl-fs-diff) | What changed between two snapshots, computed on a worker host: a unified diff of the text files and a line for every other change. |
-| [`cat`](#anastroctl-fs-cat) | A file's contents at a snapshot, to stdout. |
-| [`ls`](#anastroctl-fs-ls) | A directory's entries at a snapshot. |
-
-## anastroctl fs status
-
-Whether GC waits for a reindex after a restore, and its last pass.
-
-```sh
-anastroctl fs status [OPTIONS]
-```
-
-## anastroctl fs reindex
-
-Rebuild the location index from the pack indexes in the workspaces store, for objects written since &lt;T&gt; (after a restore to T). GC pauses and runs it first on its next pass.
-
-```sh
-anastroctl fs reindex [OPTIONS] --since <SINCE>
-```
-
-| Option | Description |
-| --- | --- |
-| `--since <SINCE>` | RFC 3339. |
-
-## anastroctl fs gc
-
-The last GC pass in full: what it tombstoned and deleted. With --now, the schedd leader runs a pass now, and this waits for it; it fails if the pass reports errors.
-
-```sh
-anastroctl fs gc [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--now` | Run a pass now rather than on [filesystem.gc] schedule. |
-| `--no-wait` | Return once the pass is asked for. |
-| `--timeout <TIMEOUT>` | How long to wait for the pass. Default: `10m`. |
-
-## anastroctl fs diff
-
-What changed between two snapshots, computed on a worker host: a unified diff of the text files and a line for every other change.
-
-```sh
-anastroctl fs diff [OPTIONS] <FROM> [TO]
-```
-
-| Argument | Description |
-| --- | --- |
-| `<FROM>` |  |
-| `[TO]` | Default: the machine's head. |
-
-| Option | Description |
-| --- | --- |
-| `--machine <MACHINE>` | The machine whose snapshots they are (ID or name). Default: the one whose workspace holds &lt;FROM&gt;. |
-| `--name-status` | Only the paths, a letter each: A, D, M or R (renamed). |
-
-## anastroctl fs cat
-
-A file's contents at a snapshot, to stdout.
-
-```sh
-anastroctl fs cat [OPTIONS] <FS_ID> <PATH>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<FS_ID>` |  |
-| `<PATH>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--machine <MACHINE>` |  |
-
-## anastroctl fs ls
-
-A directory's entries at a snapshot.
-
-```sh
-anastroctl fs ls [OPTIONS] <FS_ID> [PATH]
-```
-
-| Argument | Description |
-| --- | --- |
-| `<FS_ID>` |  |
-| `[PATH]` | Default: `""`. |
-
-| Option | Description |
-| --- | --- |
-| `--machine <MACHINE>` |  |
-
-## anastroctl api
-
-Raw cluster API calls over iroh.
-
-```sh
-anastroctl api [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`get`](#anastroctl-api-get) | GET a path and print the response body. |
-
-## anastroctl api get
-
-GET a path and print the response body.
-
-```sh
-anastroctl api get [OPTIONS] <PATH>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PATH>` |  |
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` | Node to ask (default: the first in the context). |
-
-## anastroctl device
-
-This device's identity.
-
-```sh
-anastroctl device [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`id`](#anastroctl-device-id) | Print this device's endpoint ID (creating its key if needed), for enrollment. |
-
-## anastroctl device id
-
-Print this device's endpoint ID (creating its key if needed), for enrollment.
-
-```sh
-anastroctl device id [OPTIONS]
-```
+| [`machine`](#anastroctl-machine) | Machines: sandboxes with their own workspace. |
+| [`project`](#anastroctl-project) | Projects in the current org: members, repositories, secrets, notes. |
+| [`org`](#anastroctl-org) | Orgs you belong to, and the current one: members, invites, service accounts. |
+| [`account`](#anastroctl-account) | Your devices, signed-in browsers, passkeys, identities and API tokens. |
+| [`inference`](#anastroctl-inference) | Inference accounts, gateway tokens and the local gateway proxy. |
+| [`github`](#anastroctl-github) | The cluster's GitHub App, its installations, and your linked account. |
+| [`mcp`](#anastroctl-mcp) | The org's remote MCP servers, and your connection to each. |
+| [`cluster`](#anastroctl-cluster) | Run a cluster from its config repo: configs, secrets, upgrades, the database, hosts. |
+| [`node`](#anastroctl-node) | Nodes: their status, services and logs, and resetting one. |
+| [`api`](#anastroctl-api) | Raw cluster API calls over iroh. |
 
 ## anastroctl login
 
@@ -574,121 +65,11 @@ Who the cluster thinks this device is.
 anastroctl whoami [OPTIONS]
 ```
 
-## anastroctl devices
-
-Your devices.
-
-```sh
-anastroctl devices [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-devices-list) | List your devices. |
-| [`approve`](#anastroctl-devices-approve) | Approve a device waiting in `anastroctl login`, as one of yours. |
-| [`revoke`](#anastroctl-devices-revoke) | Revoke one of your devices, by name or endpoint ID prefix. |
-| [`connect-phone`](#anastroctl-devices-connect-phone) | Show a QR code that signs a phone's Anastro app in as you: once, within ten minutes. Waits for the phone to connect. |
-
-## anastroctl devices list
-
-List your devices.
-
-```sh
-anastroctl devices list [OPTIONS]
-```
-
-## anastroctl devices approve
-
-Approve a device waiting in `anastroctl login`, as one of yours.
-
-```sh
-anastroctl devices approve [OPTIONS] <CODE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<CODE>` | The code `anastroctl login` printed, e.g. KQ7-4MZ. |
-
-| Option | Description |
-| --- | --- |
-| `--expires-in-days <EXPIRES_IN_DAYS>` | The device stops working after this many days. |
-
-## anastroctl devices revoke
-
-Revoke one of your devices, by name or endpoint ID prefix.
-
-```sh
-anastroctl devices revoke [OPTIONS] <DEVICE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<DEVICE>` |  |
-
-## anastroctl devices connect-phone
-
-Show a QR code that signs a phone's Anastro app in as you: once, within ten minutes. Waits for the phone to connect.
-
-```sh
-anastroctl devices connect-phone [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--name <NAME>` | What to call it among your devices. Default: `"Anastro app"`. |
-| `--link` | Print the code's anastro://enroll link instead, and don't wait. |
-
-## anastroctl sessions
-
-Your signed-in browsers: sign one in by its code, list, sign out.
-
-Alias: `session`.
-
-```sh
-anastroctl sessions [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`approve`](#anastroctl-sessions-approve) | Sign in the browser showing this code, as you. |
-| [`list`](#anastroctl-sessions-list) | List your signed-in browsers. |
-| [`revoke`](#anastroctl-sessions-revoke) | Sign a browser out, by its session ID. |
-
-## anastroctl sessions approve
-
-Sign in the browser showing this code, as you.
-
-```sh
-anastroctl sessions approve [OPTIONS] <CODE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<CODE>` | The code the web UI shows, e.g. KQ7-4MZ. |
-
-## anastroctl sessions list
-
-List your signed-in browsers.
-
-```sh
-anastroctl sessions list [OPTIONS]
-```
-
-## anastroctl sessions revoke
-
-Sign a browser out, by its session ID.
-
-```sh
-anastroctl sessions revoke [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
 ## anastroctl ui
 
-The web UI in your browser, signed in as you: the cluster API on loopback, forwarded over iroh as this device. Serves only the browser that opens the link it prints.
+Open the web UI in your browser, signed in as you.
+
+Serves the cluster API on loopback, forwarded over iroh as this device, only to the browser that opens the link it prints.
 
 ```sh
 anastroctl ui [OPTIONS]
@@ -699,2165 +80,9 @@ anastroctl ui [OPTIONS]
 | `--listen <LISTEN>` | Where to serve it (loopback). Default: 127.0.0.1:7480, or the next port up that's free. |
 | `--no-open` | Print the link instead of opening a browser. |
 
-## anastroctl passkeys
-
-Your passkeys: list, rename, remove. Add them in the web UI.
-
-Alias: `passkey`.
-
-```sh
-anastroctl passkeys [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-passkeys-list) | List your passkeys. |
-| [`rename`](#anastroctl-passkeys-rename) | Rename one, by its ID. |
-| [`remove`](#anastroctl-passkeys-remove) | Remove one, by its ID. |
-
-## anastroctl passkeys list
-
-List your passkeys.
-
-```sh
-anastroctl passkeys list [OPTIONS]
-```
-
-## anastroctl passkeys rename
-
-Rename one, by its ID.
-
-```sh
-anastroctl passkeys rename [OPTIONS] <ID> <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-| `<NAME>` |  |
-
-## anastroctl passkeys remove
-
-Remove one, by its ID.
-
-```sh
-anastroctl passkeys remove [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl users
-
-Invite people to the current org, and recover users.
-
-Alias: `user`.
-
-```sh
-anastroctl users [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`invite`](#anastroctl-users-invite) | Invite someone by email to the current org: prints the link to send them. |
-| [`invites`](#anastroctl-users-invites) | The current org's pending invites. |
-| [`uninvite`](#anastroctl-users-uninvite) | Withdraw a pending invite, by its ID. |
-| [`recover`](#anastroctl-users-recover) | A recovery link for a user who lost every passkey and device. |
-
-## anastroctl users invite
-
-Invite someone by email to the current org: prints the link to send them.
-
-```sh
-anastroctl users invite [OPTIONS] <EMAIL>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<EMAIL>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--role <ROLE>` | Their org role: owner (if you are one), admin, member or viewer. |
-| `--project <PROJECT>` | A project of the org to add them to. |
-| `--project-role <PROJECT_ROLE>` | Their role there: owner, editor or viewer. |
-
-## anastroctl users invites
-
-The current org's pending invites.
-
-```sh
-anastroctl users invites [OPTIONS]
-```
-
-## anastroctl users uninvite
-
-Withdraw a pending invite, by its ID.
-
-```sh
-anastroctl users uninvite [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl users recover
-
-A recovery link for a user who lost every passkey and device.
-
-```sh
-anastroctl users recover [OPTIONS] <USER>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<USER>` |  |
-
-## anastroctl identities
-
-The OIDC identities that sign you in.
-
-Alias: `identity`.
-
-```sh
-anastroctl identities [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-identities-list) | List your linked OIDC identities. |
-| [`unlink`](#anastroctl-identities-unlink) | Unlink one, by its ID. |
-
-## anastroctl identities list
-
-List your linked OIDC identities.
-
-```sh
-anastroctl identities list [OPTIONS]
-```
-
-## anastroctl identities unlink
-
-Unlink one, by its ID.
-
-```sh
-anastroctl identities unlink [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl tokens
-
-API tokens for scripts and CI: yours, or a service account's.
-
-Alias: `token`.
-
-```sh
-anastroctl tokens [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`create`](#anastroctl-tokens-create) | Make a token; prints it, once. |
-| [`list`](#anastroctl-tokens-list) | List live tokens. |
-| [`revoke`](#anastroctl-tokens-revoke) | Revoke one, by its ID. |
-
-## anastroctl tokens create
-
-Make a token; prints it, once.
-
-```sh
-anastroctl tokens create [OPTIONS] --ttl <TTL>
-```
-
-| Option | Description |
-| --- | --- |
-| `--name <NAME>` | What it's for. |
-| `--project <PROJECTS>` | Only this project of the current org (repeat for more). |
-| `--scope <SCOPES>` | Only this operation, by ID, or `read` for every GET (repeat for more). |
-| `--ttl <TTL>` | How long it lasts (`30d`, `12h`), at most [auth] api\_token\_max\_ttl. |
-| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
-| `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
-
-## anastroctl tokens list
-
-List live tokens.
-
-```sh
-anastroctl tokens list [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
-| `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
-
-## anastroctl tokens revoke
-
-Revoke one, by its ID.
-
-```sh
-anastroctl tokens revoke [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
-| `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
-
-## anastroctl recover
-
-Get a cluster admin (the first, by default) who lost every passkey and device a recovery link, with the operator bundle's recovery key. Works from any machine with the bundle and an identity for it.
-
-```sh
-anastroctl recover [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--secrets <SECRETS>` | The bundle (default: the config repo's secrets.age). |
-| `--user <USER>` | The admin, by name or ID. |
-
-## anastroctl inference
-
-Inference accounts, gateway tokens and the local gateway proxy.
-
-```sh
-anastroctl inference [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-inference-list) | Your orgs' accounts: status, plan, limits, last refresh. |
-| [`add`](#anastroctl-inference-add) | Link an account to an org. `codex` prints a link and a one-time code and waits until it's entered; `openai` and `anthropic` read an API key from stdin or a prompt. |
-| [`import`](#anastroctl-inference-import) | Move a Codex CLI login (~/.codex/auth.json) into an org. Refresh tokens rotate, so the local Codex CLI must log in again afterwards. |
-| [`reauth`](#anastroctl-inference-reauth) | New credentials for an account, keeping its ID and the threads using it: a new device code, or a new API key from stdin or a prompt. |
-| [`test`](#anastroctl-inference-test) | A tiny streamed request through the account. |
-| [`default`](#anastroctl-inference-default) | Make an account its org's default for new threads. |
-| [`set`](#anastroctl-inference-set) | Rename an account, or set its daily token budget (0 removes it). |
-| [`remove`](#anastroctl-inference-remove) | Delete an account's credentials. |
-| [`token`](#anastroctl-inference-token) | A personal gateway token for your own Pi sessions. |
-| [`tokens`](#anastroctl-inference-tokens) | Your personal tokens that haven't expired. |
-| [`revoke-token`](#anastroctl-inference-revoke-token) | Revoke a personal token. |
-| [`usage`](#anastroctl-inference-usage) | Your usage, per day, account, thread and model. |
-| [`proxy`](#anastroctl-inference-proxy) | Serve the gateway on 127.0.0.1, forwarding over iroh as this device: point Pi's OpenAI provider at http://&lt;listen&gt;/v1/inference (Anthropic: http://&lt;listen&gt;/v1/inference/anthropic), with any API key. |
-
-## anastroctl inference list
-
-Your orgs' accounts: status, plan, limits, last refresh.
-
-```sh
-anastroctl inference list [OPTIONS]
-```
-
-## anastroctl inference add
-
-Link an account to an org. `codex` prints a link and a one-time code and waits until it's entered; `openai` and `anthropic` read an API key from stdin or a prompt.
-
-```sh
-anastroctl inference add [OPTIONS] <KIND>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<KIND>` | Possible values: - codex:     A ChatGPT plan, through the Codex backend (codex-oauth) - openai:    An OpenAI API key (openai-api-key) - anthropic: An Anthropic API key (anthropic-api-key). |
-
-| Option | Description |
-| --- | --- |
-| `--label <LABEL>` |  |
-| `--base-url <BASE_URL>` | Another OpenAI- or Anthropic-compatible API (https). |
-| `--budget <BUDGET>` | Tokens per UTC day. |
-
-## anastroctl inference import
-
-Move a Codex CLI login (~/.codex/auth.json) into an org. Refresh tokens rotate, so the local Codex CLI must log in again afterwards.
-
-```sh
-anastroctl inference import [OPTIONS] <KIND> [PATH]
-```
-
-| Argument | Description |
-| --- | --- |
-| `<KIND>` | One of `codex`. |
-| `[PATH]` | The Codex CLI's auth.json (default: ~/.codex/auth.json). |
-
-| Option | Description |
-| --- | --- |
-| `--label <LABEL>` |  |
-| `--clear-local` | Delete the local file once imported, so the two can't clash. |
-
-## anastroctl inference reauth
-
-New credentials for an account, keeping its ID and the threads using it: a new device code, or a new API key from stdin or a prompt.
-
-```sh
-anastroctl inference reauth [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl inference test
-
-A tiny streamed request through the account.
-
-```sh
-anastroctl inference test [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--model <MODEL>` |  |
-
-## anastroctl inference default
-
-Make an account its org's default for new threads.
-
-```sh
-anastroctl inference default [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl inference set
-
-Rename an account, or set its daily token budget (0 removes it).
-
-```sh
-anastroctl inference set [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--label <LABEL>` |  |
-| `--budget <BUDGET>` |  |
-
-## anastroctl inference remove
-
-Delete an account's credentials.
-
-```sh
-anastroctl inference remove [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl inference token
-
-A personal gateway token for your own Pi sessions.
-
-```sh
-anastroctl inference token [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--ttl <TTL>` | How long it lasts, e.g. 12h (at most inference.token\_ttl.personal\_max). |
-| `--account <ACCOUNTS>` | Accounts it may use, in order (default: any in the org). |
-| `--model <MODELS>` | Models it may call (default: any). |
-
-## anastroctl inference tokens
-
-Your personal tokens that haven't expired.
-
-```sh
-anastroctl inference tokens [OPTIONS]
-```
-
-## anastroctl inference revoke-token
-
-Revoke a personal token.
-
-```sh
-anastroctl inference revoke-token [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl inference usage
-
-Your usage, per day, account, thread and model.
-
-```sh
-anastroctl inference usage [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--since <SINCE>` | RFC 3339 (default: 30 days ago). |
-| `--all` | Everyone's in the org (owners and admins). |
-
-## anastroctl inference proxy
-
-Serve the gateway on 127.0.0.1, forwarding over iroh as this device: point Pi's OpenAI provider at http://&lt;listen&gt;/v1/inference (Anthropic: http://&lt;listen&gt;/v1/inference/anthropic), with any API key.
-
-```sh
-anastroctl inference proxy [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--listen <LISTEN>` | Default: `127.0.0.1:4141`. |
-
-## anastroctl github
-
-The cluster's GitHub App, installations, and your linked account.
-
-```sh
-anastroctl github [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`app`](#anastroctl-github-app) | The cluster's GitHub App (cluster admins). |
-| [`installations`](#anastroctl-github-installations) | The org's installations; with --all, every installation of the app. |
-| [`install`](#anastroctl-github-install) | Install the app on a GitHub account for this org: prints the link, and GitHub links the installation when it's done. |
-| [`link`](#anastroctl-github-link) | Link an installation to the org by its ID (cluster admins). |
-| [`unlink`](#anastroctl-github-unlink) | Unlink an installation: the org's projects lose its repositories. |
-| [`user`](#anastroctl-github-user) | Your linked GitHub account. |
-
-## anastroctl github app
-
-The cluster's GitHub App (cluster admins).
-
-```sh
-anastroctl github app [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`create`](#anastroctl-github-app-create) | Register the app with GitHub's manifest flow: opens a page on this machine that posts the manifest to GitHub, and finishes when GitHub sends the browser back. |
-| [`import`](#anastroctl-github-app-import) | Register an app made by hand. |
-| [`status`](#anastroctl-github-app-status) | The app, its bot, and whether webhooks are on. |
-
-## anastroctl github app create
-
-Register the app with GitHub's manifest flow: opens a page on this machine that posts the manifest to GitHub, and finishes when GitHub sends the browser back.
-
-```sh
-anastroctl github app create [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--github-org <GITHUB_ORG>` | Register it under this GitHub organization (default: your account). |
-| `--name <NAME>` |  |
-| `--administration` | Ask for administration: write, for branch rulesets. |
-
-## anastroctl github app import
-
-Register an app made by hand.
-
-```sh
-anastroctl github app import [OPTIONS] --app-id <APP_ID> --private-key <PRIVATE_KEY>
-```
-
-| Option | Description |
-| --- | --- |
-| `--app-id <APP_ID>` |  |
-| `--private-key <PRIVATE_KEY>` | Its private key (PEM). |
-| `--client-id <CLIENT_ID>` |  |
-| `--client-secret <CLIENT_SECRET>` | Files holding the client and webhook secrets. |
-| `--webhook-secret <WEBHOOK_SECRET>` |  |
-
-## anastroctl github app status
-
-The app, its bot, and whether webhooks are on.
-
-```sh
-anastroctl github app status [OPTIONS]
-```
-
-## anastroctl github installations
-
-The org's installations; with --all, every installation of the app.
-
-```sh
-anastroctl github installations [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--all` |  |
-
-## anastroctl github install
-
-Install the app on a GitHub account for this org: prints the link, and GitHub links the installation when it's done.
-
-```sh
-anastroctl github install [OPTIONS]
-```
-
-## anastroctl github link
-
-Link an installation to the org by its ID (cluster admins).
-
-```sh
-anastroctl github link [OPTIONS] <INSTALLATION>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<INSTALLATION>` |  |
-
-## anastroctl github unlink
-
-Unlink an installation: the org's projects lose its repositories.
-
-```sh
-anastroctl github unlink [OPTIONS] <INSTALLATION>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<INSTALLATION>` |  |
-
-## anastroctl github user
-
-Your linked GitHub account.
-
-```sh
-anastroctl github user [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`link`](#anastroctl-github-user-link) | Link your GitHub account through the app, in a browser on this machine. |
-| [`status`](#anastroctl-github-user-status) | The linked account, and the email commits use. |
-| [`email`](#anastroctl-github-user-email) | The emails commits can use, the current one marked; with an address, use it (one of your verified GitHub emails). |
-| [`unlink`](#anastroctl-github-user-unlink) |  |
-
-## anastroctl github user link
-
-Link your GitHub account through the app, in a browser on this machine.
-
-```sh
-anastroctl github user link [OPTIONS]
-```
-
-## anastroctl github user status
-
-The linked account, and the email commits use.
-
-```sh
-anastroctl github user status [OPTIONS]
-```
-
-## anastroctl github user email
-
-The emails commits can use, the current one marked; with an address, use it (one of your verified GitHub emails).
-
-```sh
-anastroctl github user email [OPTIONS] [ADDRESS]
-```
-
-| Argument | Description |
-| --- | --- |
-| `[ADDRESS]` |  |
-
-| Option | Description |
-| --- | --- |
-| `--noreply` | Go back to the account's no-reply address. |
-
-## anastroctl github user unlink
-
-```sh
-anastroctl github user unlink [OPTIONS]
-```
-
-## anastroctl git
-
-The org's git identity and branch policy.
-
-```sh
-anastroctl git [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`settings`](#anastroctl-git-settings) | The org's git identity and branch policy; with flags, change them. |
-
-## anastroctl git settings
-
-The org's git identity and branch policy; with flags, change them.
-
-```sh
-anastroctl git settings [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--author <AUTHOR>` | One of `bot`, `user`, `fixed`. |
-| `--author-name <AUTHOR_NAME>` |  |
-| `--author-email <AUTHOR_EMAIL>` |  |
-| `--committer <COMMITTER>` | One of `bot`, `author`. |
-| `--branch-prefix <BRANCH_PREFIX>` |  |
-| `--trailer <TRAILERS>` | Replaces the trailers: `Co-authored-by: {user.name} <{user.github_email}>`. |
-| `--no-trailers` |  |
-
-## anastroctl secrets
-
-Project secrets from 1Password: connections, bindings, approvals and agents' saves. Cluster secrets are `secret`.
-
-```sh
-anastroctl secrets [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`connect-1password`](#anastroctl-secrets-connect-1password) | Connect a 1Password service account, its token on stdin (or a prompt): `op service-account create … \| anastroctl secrets connect-1password`. |
-| [`connections`](#anastroctl-secrets-connections) | The org's connections and your personal ones. |
-| [`connection`](#anastroctl-secrets-connection) | Change a connection's vaults or write vault. |
-| [`disconnect`](#anastroctl-secrets-disconnect) | Disconnect: its bindings go, and machines lose those secrets. |
-| [`items`](#anastroctl-secrets-items) | Items in a connection's vault, by name. |
-| [`fields`](#anastroctl-secrets-fields) | An item's fields and their references. |
-| [`bind`](#anastroctl-secrets-bind) | Bind a name to `op://vault/item/field` in a project. |
-| [`unbind`](#anastroctl-secrets-unbind) | Remove a binding. |
-| [`list`](#anastroctl-secrets-list) | Names, sources and when they were last resolved; never values. |
-| [`approvals`](#anastroctl-secrets-approvals) | Machines waiting for a binding's approval. |
-| [`approve`](#anastroctl-secrets-approve) | Approve (or --deny) a machine's use of a binding. |
-| [`saves`](#anastroctl-secrets-saves) | What agents saved, and what waits for approval. |
-| [`approve-save`](#anastroctl-secrets-approve-save) | Approve (or --reject) a pending save. |
-| [`settings`](#anastroctl-secrets-settings) | Whether agents may save secrets, and whether a save needs approval. |
-
-## anastroctl secrets connect-1password
-
-Connect a 1Password service account, its token on stdin (or a prompt): `op service-account create … | anastroctl secrets connect-1password`.
-
-```sh
-anastroctl secrets connect-1password [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--personal` | Only for your own threads and machines. |
-| `--vault <VAULTS>` | The vaults the org may use (default: all the token sees). |
-| `--write-vault <WRITE_VAULT>` | Where agents save secrets. |
-| `--label <LABEL>` |  |
-
-## anastroctl secrets connections
-
-The org's connections and your personal ones.
-
-```sh
-anastroctl secrets connections [OPTIONS]
-```
-
-## anastroctl secrets connection
-
-Change a connection's vaults or write vault.
-
-```sh
-anastroctl secrets connection [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--vault <VAULTS>` |  |
-| `--write-vault <WRITE_VAULT>` | Empty for none. |
-
-## anastroctl secrets disconnect
-
-Disconnect: its bindings go, and machines lose those secrets.
-
-```sh
-anastroctl secrets disconnect [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl secrets items
-
-Items in a connection's vault, by name.
-
-```sh
-anastroctl secrets items [OPTIONS] <CONNECTION> <VAULT>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<CONNECTION>` |  |
-| `<VAULT>` |  |
-
-## anastroctl secrets fields
-
-An item's fields and their references.
-
-```sh
-anastroctl secrets fields [OPTIONS] <CONNECTION> <VAULT> <ITEM>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<CONNECTION>` |  |
-| `<VAULT>` |  |
-| `<ITEM>` |  |
-
-## anastroctl secrets bind
-
-Bind a name to `op://vault/item/field` in a project.
-
-```sh
-anastroctl secrets bind [OPTIONS] <PROJECT> <NAME> <REFERENCE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-| `<NAME>` |  |
-| `<REFERENCE>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--approval <APPROVAL>` | One of `none`, `first-use`, `every-use`. Default: `none`. |
-| `--connection <CONNECTION>` |  |
-
-## anastroctl secrets unbind
-
-Remove a binding.
-
-```sh
-anastroctl secrets unbind [OPTIONS] <PROJECT> <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-| `<NAME>` |  |
-
-## anastroctl secrets list
-
-Names, sources and when they were last resolved; never values.
-
-```sh
-anastroctl secrets list [OPTIONS] <PROJECT>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-## anastroctl secrets approvals
-
-Machines waiting for a binding's approval.
-
-```sh
-anastroctl secrets approvals [OPTIONS] <PROJECT>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-## anastroctl secrets approve
-
-Approve (or --deny) a machine's use of a binding.
-
-```sh
-anastroctl secrets approve [OPTIONS] <PROJECT> <APPROVAL>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-| `<APPROVAL>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--deny` |  |
-
-## anastroctl secrets saves
-
-What agents saved, and what waits for approval.
-
-```sh
-anastroctl secrets saves [OPTIONS] <PROJECT>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-## anastroctl secrets approve-save
-
-Approve (or --reject) a pending save.
-
-```sh
-anastroctl secrets approve-save [OPTIONS] <PROJECT> <SAVE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-| `<SAVE>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--reject` |  |
-| `--name <NAME>` | Save it under another name. |
-| `--vault <VAULT>` | Save it to another enabled vault of its connection. |
-
-## anastroctl secrets settings
-
-Whether agents may save secrets, and whether a save needs approval.
-
-```sh
-anastroctl secrets settings [OPTIONS] <PROJECT>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--allow-save <ALLOW_SAVE>` | One of `true`, `false`. |
-| `--save-approval <SAVE_APPROVAL>` | One of `always`, `none`. |
-
-## anastroctl mcp
-
-The org's remote MCP servers, and your connection to each.
-
-```sh
-anastroctl mcp [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-mcp-list) | The org's servers, and your status on each. |
-| [`add`](#anastroctl-mcp-add) | Add a server (org owners and admins). It's checked first: it must answer, with the header if one is given, or describe its OAuth. |
-| [`connect`](#anastroctl-mcp-connect) | Connect your account: prints the authorization URL to open. The authorization server sends the browser back to the cluster's UI. |
-| [`tools`](#anastroctl-mcp-tools) | The server's tools, as you see them. |
-| [`disconnect`](#anastroctl-mcp-disconnect) | Delete your connection to the server. |
-| [`remove`](#anastroctl-mcp-remove) | Remove the server, and everyone's connection to it (org owners and admins). |
-
-## anastroctl mcp list
-
-The org's servers, and your status on each.
-
-```sh
-anastroctl mcp list [OPTIONS]
-```
-
-## anastroctl mcp add
-
-Add a server (org owners and admins). It's checked first: it must answer, with the header if one is given, or describe its OAuth.
-
-```sh
-anastroctl mcp add [OPTIONS] <NAME> <URL>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` | 1–32 lowercase letters, digits and dashes; its tools are mcp\_\_&lt;name&gt;\_\_&lt;tool&gt;. |
-| `<URL>` | Its Streamable HTTP endpoint (https://…). |
-
-| Option | Description |
-| --- | --- |
-| `--header <HEADER>` | A header everyone in the org shares, `Name: value`; `Name: -` reads the value from stdin. |
-| `--client-id <CLIENT_ID>` | An OAuth client registered by hand, when the server's authorization server doesn't register clients itself. |
-| `--client-secret-file <CLIENT_SECRET_FILE>` | A file holding that client's secret. |
-| `--project <PROJECTS>` | Only these projects may use it (repeat); default: all. |
-
-## anastroctl mcp connect
-
-Connect your account: prints the authorization URL to open. The authorization server sends the browser back to the cluster's UI.
-
-```sh
-anastroctl mcp connect [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--no-open` | Don't try to open a browser. |
-
-## anastroctl mcp tools
-
-The server's tools, as you see them.
-
-```sh
-anastroctl mcp tools [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-## anastroctl mcp disconnect
-
-Delete your connection to the server.
-
-```sh
-anastroctl mcp disconnect [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-## anastroctl mcp remove
-
-Remove the server, and everyone's connection to it (org owners and admins).
-
-```sh
-anastroctl mcp remove [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-## anastroctl nodes
-
-Registered control-plane nodes.
-
-```sh
-anastroctl nodes [OPTIONS]
-```
-
-## anastroctl org
-
-Orgs you belong to, and the current org's members.
-
-Alias: `orgs`.
-
-```sh
-anastroctl org [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-org-list) | The orgs you belong to, and your role in each. |
-| [`create`](#anastroctl-org-create) | Create a shared org, which you own. |
-| [`rename`](#anastroctl-org-rename) | Rename the org. |
-| [`delete`](#anastroctl-org-delete) | Delete the org, with its projects. |
-| [`members`](#anastroctl-org-members) | The org's members. |
-| [`leave`](#anastroctl-org-leave) | Leave the org. |
-| [`audit`](#anastroctl-org-audit) | The org's audit log, newest first. |
-
-## anastroctl org list
-
-The orgs you belong to, and your role in each.
-
-```sh
-anastroctl org list [OPTIONS]
-```
-
-## anastroctl org create
-
-Create a shared org, which you own.
-
-```sh
-anastroctl org create [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-## anastroctl org rename
-
-Rename the org.
-
-```sh
-anastroctl org rename [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-## anastroctl org delete
-
-Delete the org, with its projects.
-
-```sh
-anastroctl org delete [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--yes` | Yes, delete it. |
-
-## anastroctl org members
-
-The org's members.
-
-```sh
-anastroctl org members [OPTIONS] [COMMAND]
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-org-members-list) | List them (the default). |
-| [`add`](#anastroctl-org-members-add) | Add a user, by name or ID. |
-| [`set-role`](#anastroctl-org-members-set-role) | Change a member's role. |
-| [`remove`](#anastroctl-org-members-remove) | Remove a member. |
-
-## anastroctl org members list
-
-List them (the default).
-
-```sh
-anastroctl org members list [OPTIONS]
-```
-
-## anastroctl org members add
-
-Add a user, by name or ID.
-
-```sh
-anastroctl org members add [OPTIONS] --role <ROLE> <USER>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<USER>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--role <ROLE>` | One of `owner`, `admin`, `member`, `viewer`. |
-
-## anastroctl org members set-role
-
-Change a member's role.
-
-```sh
-anastroctl org members set-role [OPTIONS] <USER> <ROLE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<USER>` |  |
-| `<ROLE>` | One of `owner`, `admin`, `member`, `viewer`. |
-
-## anastroctl org members remove
-
-Remove a member.
-
-```sh
-anastroctl org members remove [OPTIONS] <USER>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<USER>` |  |
-
-## anastroctl org leave
-
-Leave the org.
-
-```sh
-anastroctl org leave [OPTIONS]
-```
-
-## anastroctl org audit
-
-The org's audit log, newest first.
-
-```sh
-anastroctl org audit [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--user <USER>` | Only what this user did (`user:<id>`, or a user name). |
-| `--project <PROJECT>` | Only this project's records. |
-| `--action <ACTION>` | An operation ID (`create_project`) or event type (`org.member.added`). |
-| `--since <SINCE>` | From this moment on (RFC 3339). |
-| `--limit <LIMIT>` | Default: `50`. |
-
-## anastroctl project
-
-Projects in the current org, and their members.
-
-Alias: `projects`.
-
-```sh
-anastroctl project [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-project-list) | Projects you can see in the org. |
-| [`create`](#anastroctl-project-create) | Create a project, which you own. |
-| [`rename`](#anastroctl-project-rename) | Rename a project. |
-| [`delete`](#anastroctl-project-delete) | Delete a project. |
-| [`members`](#anastroctl-project-members) | A project's members. |
-| [`inference`](#anastroctl-project-inference) | Whether agents inside the project's machines may use the inference gateway with a machine token; set it with `--machine-tokens`. |
-| [`notes`](#anastroctl-project-notes) | A project's shared notes: show them, add to them live, or let its agents read them. |
-| [`repos`](#anastroctl-project-repos) | The GitHub repositories a project uses. |
-
-## anastroctl project list
-
-Projects you can see in the org.
-
-```sh
-anastroctl project list [OPTIONS]
-```
-
-## anastroctl project create
-
-Create a project, which you own.
-
-```sh
-anastroctl project create [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-## anastroctl project rename
-
-Rename a project.
-
-```sh
-anastroctl project rename [OPTIONS] <PROJECT> <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-| `<NAME>` |  |
-
-## anastroctl project delete
-
-Delete a project.
-
-```sh
-anastroctl project delete [OPTIONS] <PROJECT>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--yes` | Yes, delete it. |
-
-## anastroctl project members
-
-A project's members.
-
-```sh
-anastroctl project members [OPTIONS] <PROJECT> [COMMAND]
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-project-members-list) | List them (the default). |
-| [`add`](#anastroctl-project-members-add) | Add a user, by name or ID. |
-| [`set-role`](#anastroctl-project-members-set-role) | Change a member's role. |
-| [`remove`](#anastroctl-project-members-remove) | Remove a member. |
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-## anastroctl project members list
-
-List them (the default).
-
-```sh
-anastroctl project members <PROJECT> list [OPTIONS]
-```
-
-## anastroctl project members add
-
-Add a user, by name or ID.
-
-```sh
-anastroctl project members <PROJECT> add [OPTIONS] --role <ROLE> <USER>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<USER>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--role <ROLE>` | One of `owner`, `editor`, `viewer`. |
-
-## anastroctl project members set-role
-
-Change a member's role.
-
-```sh
-anastroctl project members <PROJECT> set-role [OPTIONS] <USER> <ROLE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<USER>` |  |
-| `<ROLE>` | One of `owner`, `editor`, `viewer`. |
-
-## anastroctl project members remove
-
-Remove a member.
-
-```sh
-anastroctl project members <PROJECT> remove [OPTIONS] <USER>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<USER>` |  |
-
-## anastroctl project inference
-
-Whether agents inside the project's machines may use the inference gateway with a machine token; set it with `--machine-tokens`.
-
-```sh
-anastroctl project inference [OPTIONS] <PROJECT>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--machine-tokens <MACHINE_TOKENS>` | Owners only; the cluster's `inference.policy.allow_machine_tokens` must allow them too. One of `true`, `false`. |
-
-## anastroctl project notes
-
-A project's shared notes: show them, add to them live, or let its agents read them.
-
-```sh
-anastroctl project notes [OPTIONS] <PROJECT> [COMMAND]
-```
-
-| Command | Description |
-| --- | --- |
-| [`show`](#anastroctl-project-notes-show) | Print them, as Markdown (the default). |
-| [`append`](#anastroctl-project-notes-append) | Add a paragraph at the end, live: whoever has them open sees it. |
-| [`agents`](#anastroctl-project-notes-agents) | Let the project's agents read them, or not. |
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-## anastroctl project notes show
-
-Print them, as Markdown (the default).
-
-```sh
-anastroctl project notes <PROJECT> show [OPTIONS]
-```
-
-## anastroctl project notes append
-
-Add a paragraph at the end, live: whoever has them open sees it.
-
-```sh
-anastroctl project notes <PROJECT> append [OPTIONS] <TEXT>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<TEXT>` |  |
-
-## anastroctl project notes agents
-
-Let the project's agents read them, or not.
-
-```sh
-anastroctl project notes <PROJECT> agents [OPTIONS] <TO>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<TO>` | One of `on`, `off`. |
-
-## anastroctl project repos
-
-The GitHub repositories a project uses.
-
-```sh
-anastroctl project repos [OPTIONS] <PROJECT> [COMMAND]
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-project-repos-list) | The project's repositories (the default). |
-| [`add`](#anastroctl-project-repos-add) | Add `owner/repo` from the org's installations. |
-| [`remove`](#anastroctl-project-repos-remove) | Remove a repository; credentials minted for it are revoked. |
-
-| Argument | Description |
-| --- | --- |
-| `<PROJECT>` |  |
-
-## anastroctl project repos list
-
-The project's repositories (the default).
-
-```sh
-anastroctl project repos <PROJECT> list [OPTIONS]
-```
-
-## anastroctl project repos add
-
-Add `owner/repo` from the org's installations.
-
-```sh
-anastroctl project repos <PROJECT> add [OPTIONS] <REPO>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<REPO>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--write` | Read-write; otherwise read-only. |
-
-## anastroctl project repos remove
-
-Remove a repository; credentials minted for it are revoked.
-
-```sh
-anastroctl project repos <PROJECT> remove [OPTIONS] <REPO>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<REPO>` |  |
-
-## anastroctl service-accounts
-
-Service accounts and their short-lived tokens.
-
-Alias: `service-account`.
-
-```sh
-anastroctl service-accounts [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-service-accounts-list) | The org's service accounts, or a project's. |
-| [`create`](#anastroctl-service-accounts-create) | Create a service account in the org, or in one of its projects. |
-| [`token`](#anastroctl-service-accounts-token) | Print a short-lived token for it, for `Authorization: Bearer`. |
-| [`revoke-tokens`](#anastroctl-service-accounts-revoke-tokens) | Make every token it was issued so far stop working. |
-| [`delete`](#anastroctl-service-accounts-delete) | Delete it, and its tokens with it. |
-
-## anastroctl service-accounts list
-
-The org's service accounts, or a project's.
-
-```sh
-anastroctl service-accounts list [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--project <PROJECT>` |  |
-
-## anastroctl service-accounts create
-
-Create a service account in the org, or in one of its projects.
-
-```sh
-anastroctl service-accounts create [OPTIONS] --role <ROLE> <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--project <PROJECT>` | Belong to this project rather than the whole org. |
-| `--role <ROLE>` | An org role (owner, admin, member, viewer), or with --project a project role (owner, editor, viewer). |
-
-## anastroctl service-accounts token
-
-Print a short-lived token for it, for `Authorization: Bearer`.
-
-```sh
-anastroctl service-accounts token [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--project <PROJECT>` |  |
-| `--ttl <TTL>` | How long it lasts: 90s, 30m, 1h,... up to 24h. Default: `1h`. |
-
-## anastroctl service-accounts revoke-tokens
-
-Make every token it was issued so far stop working.
-
-```sh
-anastroctl service-accounts revoke-tokens [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--project <PROJECT>` |  |
-
-## anastroctl service-accounts delete
-
-Delete it, and its tokens with it.
-
-```sh
-anastroctl service-accounts delete [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--project <PROJECT>` |  |
-
-## anastroctl version
-
-anastrod version on each node.
-
-```sh
-anastroctl version [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
-
-## anastroctl services
-
-The services each node runs, and their state.
-
-```sh
-anastroctl services [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
-
-## anastroctl restart
-
-Restart a service on one node.
-
-```sh
-anastroctl restart [OPTIONS] --node <NODE> <SERVICE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<SERVICE>` | A service from `anastroctl services`: apid, postgres, etcd, relay. |
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` |  |
-
-## anastroctl logs
-
-A service's journal on one node.
-
-```sh
-anastroctl logs [OPTIONS] --node <NODE> <SERVICE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<SERVICE>` |  |
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` |  |
-| `-f, --follow` | Keep printing new entries. |
-| `--lines <LINES>` | How many past entries to print first. Default: `100`. |
-
-## anastroctl upgrade
-
-Move nodes to another OS image version, one at a time, the Postgres leader last. Each is drained of its machines first and uncordoned once it's back. A node that doesn't get healthy on it falls back to the version before, and the rollout stops.
-
-```sh
-anastroctl upgrade [OPTIONS] --url <URL> --version <VERSION>
-```
-
-| Option | Description |
-| --- | --- |
-| `--url <URL>` | Where the release is: a directory with anastro\_&lt;version&gt;.efi, anastro\_&lt;version&gt;.store.raw, SHA256SUMS and SHA256SUMS.sig (`anastroctl release sign`). |
-| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
-| `--allow-stop` | A machine that can't live-move off a node moves gracefully, and one with no room anywhere is stopped (it resumes on next use), rather than hold the rollout. |
-
-## anastroctl reset
-
-Make a node forget its cluster (its config, secrets, etcd and Postgres data) and reboot into maintenance mode, keeping its key, for `apply -n <node> --maintenance <ticket>`. In HA mode it hands off the Postgres primary first, and rejoins like a replaced node.
-
-```sh
-anastroctl reset [OPTIONS] --node <NODE>
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` |  |
-| `--full` | Also forget its key and make /var again, with a new key sealed to the TPM: it comes back as a new machine would, as a new endpoint. |
-| `--force` | Reset it even if the other etcd members wouldn't keep quorum without it, or its Postgres primary can't be handed off. |
-| `--allow-stop` | Its machines are live-moved off it first; one that can't moves gracefully, and one with no room anywhere is stopped. |
-| `--yes` | Yes, erase it. |
-
-## anastroctl release
-
-OS image releases.
-
-```sh
-anastroctl release [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`sign`](#anastroctl-release-sign) | Sign a release directory's SHA256SUMS with the operator key, into SHA256SUMS.sig. Nodes upgrade only to releases signed by one of their cluster.operator\_keys. |
-
-## anastroctl release sign
-
-Sign a release directory's SHA256SUMS with the operator key, into SHA256SUMS.sig. Nodes upgrade only to releases signed by one of their cluster.operator\_keys.
-
-```sh
-anastroctl release sign [OPTIONS] <DIR>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<DIR>` |  |
-
-## anastroctl postgres
-
-The database cluster.
-
-```sh
-anastroctl postgres [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`status`](#anastroctl-postgres-status) | Members, roles and replication lag. |
-| [`switchover`](#anastroctl-postgres-switchover) | Move the primary to another member without losing writes. |
-| [`upgrade`](#anastroctl-postgres-upgrade) | Move to a new Postgres major online, blue/green: on every node of a Patroni cluster. |
-
-## anastroctl postgres status
-
-Members, roles and replication lag.
-
-```sh
-anastroctl postgres status [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` | Node to ask (default: the first that answers). |
-
-## anastroctl postgres switchover
-
-Move the primary to another member without losing writes.
-
-```sh
-anastroctl postgres switchover [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--to <TO>` | The member to promote (default: Patroni picks a sync standby). |
-| `-n, --node <NODE>` | Node to ask (default: the first that answers). |
-
-## anastroctl postgres upgrade
-
-Move to a new Postgres major online, blue/green: on every node of a Patroni cluster.
-
-```sh
-anastroctl postgres upgrade [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`plan`](#anastroctl-postgres-upgrade-plan) | What would stop an upgrade to this major. |
-| [`start`](#anastroctl-postgres-upgrade-start) | Build the new major beside the running one and replicate into it. |
-| [`status`](#anastroctl-postgres-upgrade-status) | How far the new major has got. |
-| [`cutover`](#anastroctl-postgres-upgrade-cutover) | Move writes to the new major. |
-| [`rollback`](#anastroctl-postgres-upgrade-rollback) | Move writes back to the old major, losing nothing written since. |
-| [`finish`](#anastroctl-postgres-upgrade-finish) | Drop the old major. |
-| [`abort`](#anastroctl-postgres-upgrade-abort) | Before cutover: drop the new major. |
-
-## anastroctl postgres upgrade plan
-
-What would stop an upgrade to this major.
-
-```sh
-anastroctl postgres upgrade plan [OPTIONS] --to <TO>
-```
-
-| Option | Description |
-| --- | --- |
-| `--to <TO>` |  |
-
-## anastroctl postgres upgrade start
-
-Build the new major beside the running one and replicate into it.
-
-```sh
-anastroctl postgres upgrade start [OPTIONS] --to <TO>
-```
-
-| Option | Description |
-| --- | --- |
-| `--to <TO>` |  |
-
-## anastroctl postgres upgrade status
-
-How far the new major has got.
-
-```sh
-anastroctl postgres upgrade status [OPTIONS]
-```
-
-## anastroctl postgres upgrade cutover
-
-Move writes to the new major.
-
-```sh
-anastroctl postgres upgrade cutover [OPTIONS]
-```
-
-## anastroctl postgres upgrade rollback
-
-Move writes back to the old major, losing nothing written since.
-
-```sh
-anastroctl postgres upgrade rollback [OPTIONS]
-```
-
-## anastroctl postgres upgrade finish
-
-Drop the old major.
-
-```sh
-anastroctl postgres upgrade finish [OPTIONS]
-```
-
-## anastroctl postgres upgrade abort
-
-Before cutover: drop the new major.
-
-```sh
-anastroctl postgres upgrade abort [OPTIONS]
-```
-
-## anastroctl backup
-
-Postgres backups.
-
-```sh
-anastroctl backup [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`status`](#anastroctl-backup-status) | Base backups in the store, and WAL archiving on the primary. |
-| [`now`](#anastroctl-backup-now) | Take a base backup now, on the Postgres primary. |
-| [`verify`](#anastroctl-backup-verify) | Restore the newest base backup into a scratch instance on a node and check it against the live database; fails if a check does. |
-| [`restore`](#anastroctl-backup-restore) | Replace the cluster's database with one restored from the backups store, on this node. In a Patroni cluster every node is held while it restores, then copies the restored database from it. |
-
-## anastroctl backup status
-
-Base backups in the store, and WAL archiving on the primary.
-
-```sh
-anastroctl backup status [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` | Node to ask (default: the first that answers). |
-
-## anastroctl backup now
-
-Take a base backup now, on the Postgres primary.
-
-```sh
-anastroctl backup now [OPTIONS]
-```
-
-## anastroctl backup verify
-
-Restore the newest base backup into a scratch instance on a node and check it against the live database; fails if a check does.
-
-```sh
-anastroctl backup verify [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` | Node to verify on (default: a replica, else the primary). |
-
-## anastroctl backup restore
-
-Replace the cluster's database with one restored from the backups store, on this node. In a Patroni cluster every node is held while it restores, then copies the restored database from it.
-
-```sh
-anastroctl backup restore [OPTIONS] --node <NODE>
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` |  |
-| `--target-time <TARGET_TIME>` | Recover to this moment (RFC 3339); default: the end of the archive. |
-
-## anastroctl etcd
-
-The control plane's etcd cluster.
-
-```sh
-anastroctl etcd [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`members`](#anastroctl-etcd-members) | The cluster's members. |
-| [`remove-member`](#anastroctl-etcd-remove-member) | Remove a node's member, for a node that won't come back, so it no longer counts towards quorum. A node that does come back with its data gone joins as a new member on its own. |
-
-## anastroctl etcd members
-
-The cluster's members.
-
-```sh
-anastroctl etcd members [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` | Node to ask (default: the first that answers). |
-
-## anastroctl etcd remove-member
-
-Remove a node's member, for a node that won't come back, so it no longer counts towards quorum. A node that does come back with its data gone joins as a new member on its own.
-
-```sh
-anastroctl etcd remove-member [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-## anastroctl storage
-
-Object stores.
-
-```sh
-anastroctl storage [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`test`](#anastroctl-storage-test) | Put, get, range-get, list and delete a probe object from a node, and check the store's clock. For the workspaces store, also mint runners' credentials and a presigned PUT, and prove neither can delete, overwrite or leave its org's prefix. |
-| [`migrate`](#anastroctl-storage-migrate) | Copy every object to another store, verified by BLAKE3, then point the config's features at it and keep the old one read-only. |
-
-## anastroctl storage test
-
-Put, get, range-get, list and delete a probe object from a node, and check the store's clock. For the workspaces store, also mint runners' credentials and a presigned PUT, and prove neither can delete, overwrite or leave its org's prefix.
-
-```sh
-anastroctl storage test [OPTIONS] <STORE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<STORE>` |  |
-
-| Option | Description |
-| --- | --- |
-| `-n, --node <NODE>` | Node to test from (default: the first that answers). |
-
-## anastroctl storage migrate
-
-Copy every object to another store, verified by BLAKE3, then point the config's features at it and keep the old one read-only.
-
-```sh
-anastroctl storage migrate [OPTIONS] --to <TO> <STORE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<STORE>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--to <TO>` |  |
-| `-n, --node <NODE>` | Node to copy on: for a `local` store, the one that holds it. |
-
-## anastroctl machine
-
-Machines: sandboxes with their own workspace.
-
-Alias: `machines`.
-
-```sh
-anastroctl machine [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`create`](#anastroctl-machine-create) | Create a machine in a project; it starts once it's placed on a host. |
-| [`list`](#anastroctl-machine-list) | Machines in the projects you can see. |
-| [`get`](#anastroctl-machine-get) | One machine, by ID or name. |
-| [`spin-down`](#anastroctl-machine-spin-down) | Stop it and release its compute; it resumes on next use. |
-| [`resume`](#anastroctl-machine-resume) | Start a stopped or failed machine again. |
-| [`destroy`](#anastroctl-machine-destroy) | Destroy it and its disk. |
-| [`attach`](#anastroctl-machine-attach) | Hand it to a thread. |
-| [`detach`](#anastroctl-machine-detach) | Let go of it; it keeps running until it's spun down. |
-| [`checkpoint`](#anastroctl-machine-checkpoint) | Snapshot its workspace now. |
-| [`history`](#anastroctl-machine-history) | Its snapshots, newest first. |
-| [`restore`](#anastroctl-machine-restore) | Remount an earlier snapshot, on a new branch (the current one is kept). |
-| [`move`](#anastroctl-machine-move) | Move it to another host: live, so it keeps running, its memory, disk and workspace carried over in one short pause. A move that fails leaves it running here and is tried once more. |
-| [`signal`](#anastroctl-machine-signal) | Send a signal to the commands running in it. |
-
-## anastroctl machine create
-
-Create a machine in a project; it starts once it's placed on a host.
-
-```sh
-anastroctl machine create [OPTIONS] --project <PROJECT>
-```
-
-| Option | Description |
-| --- | --- |
-| `--project <PROJECT>` | The project, by name (in the current org) or ID. |
-| `--nix <NIX>` | Boot this Nix flake output (default: the base image). |
-| `--name <NAME>` |  |
-| `--cpus <CPUS>` |  |
-| `--memory <MEMORY>` | e.g. 4GiB. |
-| `--disk <DISK>` | e.g. 20GiB. |
-| `--thread <THREAD>` | Attach it to this thread. |
-| `--toleration <TOLERATIONS>` | A host taint it may land on, e.g. controlplane:trusted-only. |
-| `--env <ENV>` | `KEY=VALUE` in every process's environment. |
-| `--from <FROM>` | Start from this snapshot (an `fs_id`) instead of an empty workspace. |
-
-## anastroctl machine list
-
-Machines in the projects you can see.
-
-```sh
-anastroctl machine list [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--project <PROJECT>` | The project, by name (in the current org) or ID. |
-| `--state <STATE>` | pending, running, stopped, failed, …. |
-| `--attached` |  |
-| `--unattached` |  |
-
-## anastroctl machine get
-
-One machine, by ID or name.
-
-```sh
-anastroctl machine get [OPTIONS] <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-
-## anastroctl machine spin-down
-
-Stop it and release its compute; it resumes on next use.
-
-```sh
-anastroctl machine spin-down [OPTIONS] <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-
-## anastroctl machine resume
-
-Start a stopped or failed machine again.
-
-```sh
-anastroctl machine resume [OPTIONS] <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-
-## anastroctl machine destroy
-
-Destroy it and its disk.
-
-```sh
-anastroctl machine destroy [OPTIONS] <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-
-## anastroctl machine attach
-
-Hand it to a thread.
-
-```sh
-anastroctl machine attach [OPTIONS] --thread <THREAD> <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--thread <THREAD>` |  |
-| `--force` | Take it from the thread that holds it (project owners). |
-
-## anastroctl machine detach
-
-Let go of it; it keeps running until it's spun down.
-
-```sh
-anastroctl machine detach [OPTIONS] <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-
-## anastroctl machine checkpoint
-
-Snapshot its workspace now.
-
-```sh
-anastroctl machine checkpoint [OPTIONS] <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-
-## anastroctl machine history
-
-Its snapshots, newest first.
-
-```sh
-anastroctl machine history [OPTIONS] <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--limit <LIMIT>` | Default: `50`. |
-
-## anastroctl machine restore
-
-Remount an earlier snapshot, on a new branch (the current one is kept).
-
-```sh
-anastroctl machine restore [OPTIONS] <MACHINE> <FS_ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-| `<FS_ID>` |  |
-
-## anastroctl machine move
-
-Move it to another host: live, so it keeps running, its memory, disk and workspace carried over in one short pause. A move that fails leaves it running here and is tried once more.
-
-```sh
-anastroctl machine move [OPTIONS] <MACHINE> [HOST]
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-| `[HOST]` | The host, by node name (default: any other with room). |
-
-| Option | Description |
-| --- | --- |
-| `--graceful` | Checkpoint it, hand its workspace over and boot it there instead: its processes restart and its own disk stays behind. |
-| `--allow-stop` | If live moves fail, move it gracefully. |
-| `--no-wait` | Return once it's asked for, rather than once it runs there. |
-| `--timeout <TIMEOUT>` | How long to wait for it to run on the new host, in seconds. Default: `600`. |
-
-## anastroctl machine signal
-
-Send a signal to the commands running in it.
-
-```sh
-anastroctl machine signal [OPTIONS] <MACHINE> [SIGNAL]
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` |  |
-| `[SIGNAL]` | Number, e.g. 2 (SIGINT) or 9 (SIGKILL). Default: `2`. |
-
-## anastroctl bash
-
-Run a command in a machine, resuming it if it's stopped, and exit with its code.
-
-```sh
-anastroctl bash [OPTIONS] <MACHINE> <CMD>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` | The machine's ID or name. |
-| `<CMD>` | Run as `bash -lc <cmd>`. |
-
-| Option | Description |
-| --- | --- |
-| `--no-commit` | Don't checkpoint the machine's workspace after it. A committing call prints the head before and after (`fs_before`, `fs_after`) on stderr. |
-| `--idempotency-key <IDEMPOTENCY_KEY>` | Retrying with the same key returns the first run's result and never runs the command again. |
-
-## anastroctl terminal
-
-A login shell in a running machine. Piped input is sent as it is, and the output printed until the shell exits.
-
-```sh
-anastroctl terminal [OPTIONS] <MACHINE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<MACHINE>` | The machine's ID or name. |
-
-## anastroctl hosts
-
-Worker hosts.
-
-```sh
-anastroctl hosts [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-hosts-list) | Hosts, their state and what their machines take. |
-| [`cordon`](#anastroctl-hosts-cordon) | No new machine lands on it (taint draining:NoSchedule). |
-| [`uncordon`](#anastroctl-hosts-uncordon) | Let machines land on it again. |
-| [`drain`](#anastroctl-hosts-drain) | Cordon it and move its machines to other hosts: each keeps running until another host has room for it, then live-moves there, `[machines.drain] parallel` at a time. One that can't live-move holds the drain; nothing is stopped without --allow-stop. |
-| [`rebalance`](#anastroctl-hosts-rebalance) | Even out the hosts: live-move machines, `[machines.drain] parallel` at a time per host, until no host's load is more than one machine's share above the mean. |
-
-## anastroctl hosts list
-
-Hosts, their state and what their machines take.
-
-```sh
-anastroctl hosts list [OPTIONS]
-```
-
-## anastroctl hosts cordon
-
-No new machine lands on it (taint draining:NoSchedule).
-
-```sh
-anastroctl hosts cordon [OPTIONS] <HOST>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<HOST>` |  |
-
-## anastroctl hosts uncordon
-
-Let machines land on it again.
-
-```sh
-anastroctl hosts uncordon [OPTIONS] <HOST>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<HOST>` |  |
-
-## anastroctl hosts drain
-
-Cordon it and move its machines to other hosts: each keeps running until another host has room for it, then live-moves there, `[machines.drain] parallel` at a time. One that can't live-move holds the drain; nothing is stopped without --allow-stop.
-
-```sh
-anastroctl hosts drain [OPTIONS] <HOST>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<HOST>` |  |
-
-| Option | Description |
-| --- | --- |
-| `--graceful` | Move them gracefully (checkpointed, booted there) instead. |
-| `--allow-stop` | A machine that can't live-move moves gracefully, and one with no room anywhere is stopped (it resumes on next use). |
-| `--no-wait` | Return once the moves are asked for, rather than once they're done. |
-| `--timeout <TIMEOUT>` | How long to wait for the host to run no machines, in seconds. Default: `1800`. |
-
-## anastroctl hosts rebalance
-
-Even out the hosts: live-move machines, `[machines.drain] parallel` at a time per host, until no host's load is more than one machine's share above the mean.
-
-```sh
-anastroctl hosts rebalance [OPTIONS]
-```
-
-| Option | Description |
-| --- | --- |
-| `--no-wait` | Return once it's asked for, rather than once it's done. |
-| `--timeout <TIMEOUT>` | How long to wait for it to finish, in seconds. Default: `1800`. |
-
 ## anastroctl thread
 
 Threads: conversations with an agent that works on machines.
-
-Alias: `threads`.
 
 ```sh
 anastroctl thread [OPTIONS] <COMMAND>
@@ -2867,37 +92,30 @@ anastroctl thread [OPTIONS] <COMMAND>
 | --- | --- |
 | [`create`](#anastroctl-thread-create) | Start a thread in a project, on a message if given. |
 | [`list`](#anastroctl-thread-list) | A project's threads, newest first. |
-| [`show`](#anastroctl-thread-show) | A thread: its state, its machines and its log, oldest first. |
-| [`rename`](#anastroctl-thread-rename) | Give it a new title. |
-| [`access`](#anastroctl-thread-access) | Switch it between supervised and full access: its next tool call goes by the new mode. |
-| [`send`](#anastroctl-thread-send) | Send a message: it starts work if the thread is idle, and runs after the current work otherwise. |
+| [`get`](#anastroctl-thread-get) | A thread: its state, its machines and its log, oldest first. |
+| [`set`](#anastroctl-thread-set) | Change its title or access, or your own view of it: pinned, settled, snoozed. |
+| [`send`](#anastroctl-thread-send) | Send a message. |
 | [`steer`](#anastroctl-thread-steer) | Steer the running work. |
-| [`wait`](#anastroctl-thread-wait) | Wait until the thread is idle (or `--status`); fails if its run failed, or on the timeout. |
+| [`wait`](#anastroctl-thread-wait) | Wait until the thread is idle (or `--status`). |
 | [`rollback`](#anastroctl-thread-rollback) | Roll the thread and its machines back to an entry. |
-| [`fork`](#anastroctl-thread-fork) | A new thread from this one's log up to an entry, with copies of its machines as they were there. |
-| [`side`](#anastroctl-thread-side) | Ask a side question (T3 Code's `/side`): a side chat forked from the thread's latest stable point, listed under it, while it keeps working. |
+| [`fork`](#anastroctl-thread-fork) | A new thread from this one's log up to an entry. |
+| [`side`](#anastroctl-thread-side) | Ask a side question while it keeps working. |
 | [`side-chats`](#anastroctl-thread-side-chats) | The thread's side chats, newest first. |
 | [`clear`](#anastroctl-thread-clear) | Start a new context with the next message; the log stays. |
 | [`approve`](#anastroctl-thread-approve) | Decide on a pending approval. |
 | [`abort`](#anastroctl-thread-abort) | Stop the current work and withdraw what was queued. |
 | [`retry`](#anastroctl-thread-retry) | Continue a run that ended without an answer. |
 | [`archive`](#anastroctl-thread-archive) | Archive it: its work stops and its tokens are revoked. |
-| [`delete`](#anastroctl-thread-delete) | Delete it for good: its work stops, its machines are detached (and keep running) and its log goes. Threads forked from it stay. |
+| [`delete`](#anastroctl-thread-delete) | Delete it for good. |
 | [`takeover`](#anastroctl-thread-takeover) | Take it over: from now on it acts as you. |
 | [`unarchive`](#anastroctl-thread-unarchive) | Take it out of the archive. |
-| [`pin`](#anastroctl-thread-pin) | Pin it to the top of your list (yours alone, as the rest down to `wake`). |
-| [`unpin`](#anastroctl-thread-unpin) |  |
-| [`settle`](#anastroctl-thread-settle) | Settle it: out of your way until its next activity. |
-| [`unsettle`](#anastroctl-thread-unsettle) |  |
-| [`snooze`](#anastroctl-thread-snooze) | Snooze it for a while, e.g. `3h` or `2days`. |
-| [`wake`](#anastroctl-thread-wake) | End its snooze now. |
 
 ## anastroctl thread create
 
 Start a thread in a project, on a message if given.
 
 ```sh
-anastroctl thread create [OPTIONS] --project <PROJECT> [MESSAGE]
+anastroctl thread create [OPTIONS] [MESSAGE]
 ```
 
 | Argument | Description |
@@ -2906,7 +124,7 @@ anastroctl thread create [OPTIONS] --project <PROJECT> [MESSAGE]
 
 | Option | Description |
 | --- | --- |
-| `--project <PROJECT>` | The project, by name (in the current org) or ID. |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
 | `--title <TITLE>` | Default: `""`. |
 | `--model <MODEL>` | The model to ask the inference gateway for. |
 | `--access <ACCESS>` | Default: `[threads] default_access`. One of `supervised`, `full`. |
@@ -2916,20 +134,20 @@ anastroctl thread create [OPTIONS] --project <PROJECT> [MESSAGE]
 A project's threads, newest first.
 
 ```sh
-anastroctl thread list [OPTIONS] --project <PROJECT>
+anastroctl thread list [OPTIONS]
 ```
 
 | Option | Description |
 | --- | --- |
-| `--project <PROJECT>` | The project, by name (in the current org) or ID. |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
 | `--archived` |  |
 
-## anastroctl thread show
+## anastroctl thread get
 
 A thread: its state, its machines and its log, oldest first.
 
 ```sh
-anastroctl thread show [OPTIONS] <THREAD>
+anastroctl thread get [OPTIONS] <THREAD>
 ```
 
 | Argument | Description |
@@ -2941,35 +159,32 @@ anastroctl thread show [OPTIONS] <THREAD>
 | `--branch <BRANCH>` | A side branch a rollback left (`branches`), instead of the current one. |
 | `--all` | Also the system prompt entries. |
 
-## anastroctl thread rename
+## anastroctl thread set
 
-Give it a new title.
+Change its title or access, or your own view of it: pinned, settled, snoozed.
 
 ```sh
-anastroctl thread rename [OPTIONS] <THREAD> <TITLE>
+anastroctl thread set [OPTIONS] <--title <TITLE>|--access <ACCESS>|--pinned [<BOOL>]|--settled [<BOOL>]|--snooze <FOR>|--wake> <THREAD>
 ```
 
 | Argument | Description |
 | --- | --- |
 | `<THREAD>` |  |
-| `<TITLE>` |  |
 
-## anastroctl thread access
-
-Switch it between supervised and full access: its next tool call goes by the new mode.
-
-```sh
-anastroctl thread access [OPTIONS] <THREAD> <ACCESS>
-```
-
-| Argument | Description |
+| Option | Description |
 | --- | --- |
-| `<THREAD>` |  |
-| `<ACCESS>` | One of `supervised`, `full`. |
+| `--title <TITLE>` | A new title. |
+| `--access <ACCESS>` | Supervised or full access: its next tool call goes by the new mode. One of `supervised`, `full`. |
+| `--pinned [<BOOL>]` | Pin it to the top of your list, or not (yours alone, as the rest). One of `true`, `false`. |
+| `--settled [<BOOL>]` | Settle it: out of your way until its next activity. One of `true`, `false`. |
+| `--snooze <FOR>` | Snooze it for a while, e.g. `3h` or `2days`. |
+| `--wake` | End its snooze now. |
 
 ## anastroctl thread send
 
-Send a message: it starts work if the thread is idle, and runs after the current work otherwise.
+Send a message.
+
+It starts work if the thread is idle, and runs after the current work otherwise.
 
 ```sh
 anastroctl thread send [OPTIONS] <THREAD> <MESSAGE>
@@ -2999,7 +214,9 @@ anastroctl thread steer [OPTIONS] <THREAD> <MESSAGE>
 
 ## anastroctl thread wait
 
-Wait until the thread is idle (or `--status`); fails if its run failed, or on the timeout.
+Wait until the thread is idle (or `--status`).
+
+Fails if its run failed, or on the timeout.
 
 ```sh
 anastroctl thread wait [OPTIONS] <THREAD>
@@ -3033,7 +250,9 @@ anastroctl thread rollback [OPTIONS] <THREAD> <ENTRY>
 
 ## anastroctl thread fork
 
-A new thread from this one's log up to an entry, with copies of its machines as they were there.
+A new thread from this one's log up to an entry.
+
+It gets copies of this one's machines as they were there.
 
 ```sh
 anastroctl thread fork [OPTIONS] <THREAD> <ENTRY>
@@ -3050,7 +269,9 @@ anastroctl thread fork [OPTIONS] <THREAD> <ENTRY>
 
 ## anastroctl thread side
 
-Ask a side question (T3 Code's `/side`): a side chat forked from the thread's latest stable point, listed under it, while it keeps working.
+Ask a side question while it keeps working.
+
+A side chat (T3 Code's `/side`) forked from the thread's latest stable point, listed under it.
 
 ```sh
 anastroctl thread side [OPTIONS] <THREAD> <QUESTION>
@@ -3145,7 +366,9 @@ anastroctl thread archive [OPTIONS] <THREAD>
 
 ## anastroctl thread delete
 
-Delete it for good: its work stops, its machines are detached (and keep running) and its log goes. Threads forked from it stay.
+Delete it for good.
+
+Its work stops, its machines are detached (and keep running) and its log goes. Threads forked from it stay.
 
 ```sh
 anastroctl thread delete [OPTIONS] <THREAD>
@@ -3157,7 +380,7 @@ anastroctl thread delete [OPTIONS] <THREAD>
 
 | Option | Description |
 | --- | --- |
-| `--destroy-machines` | Destroy the machines attached to it instead of detaching them. |
+| `--delete-machines` | Delete the machines attached to it instead of detaching them. |
 
 ## anastroctl thread takeover
 
@@ -3183,71 +406,2911 @@ anastroctl thread unarchive [OPTIONS] <THREAD>
 | --- | --- |
 | `<THREAD>` |  |
 
-## anastroctl thread pin
+## anastroctl machine
 
-Pin it to the top of your list (yours alone, as the rest down to `wake`).
+Machines: sandboxes with their own workspace.
 
 ```sh
-anastroctl thread pin [OPTIONS] <THREAD>
+anastroctl machine [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`create`](#anastroctl-machine-create) | Create a machine in a project; it starts once it's placed on a host. |
+| [`list`](#anastroctl-machine-list) | Machines in the projects you can see. |
+| [`get`](#anastroctl-machine-get) | One machine, by ID or name. |
+| [`spin-down`](#anastroctl-machine-spin-down) | Stop it and release its compute; it resumes on next use. |
+| [`resume`](#anastroctl-machine-resume) | Start a stopped or failed machine again. |
+| [`delete`](#anastroctl-machine-delete) | Delete it and its disk. |
+| [`exec`](#anastroctl-machine-exec) | Run a command in a machine, and exit with its code. |
+| [`shell`](#anastroctl-machine-shell) | A login shell in a running machine. |
+| [`attach`](#anastroctl-machine-attach) | Hand it to a thread. |
+| [`detach`](#anastroctl-machine-detach) | Let go of it; it keeps running until it's spun down. |
+| [`checkpoint`](#anastroctl-machine-checkpoint) | Snapshot its workspace now. |
+| [`history`](#anastroctl-machine-history) | Its snapshots, newest first. |
+| [`restore`](#anastroctl-machine-restore) | Remount an earlier snapshot, on a new branch (the current one is kept). |
+| [`diff`](#anastroctl-machine-diff) | What changed between two snapshots. |
+| [`cat`](#anastroctl-machine-cat) | A file's contents at a snapshot, to stdout. |
+| [`ls`](#anastroctl-machine-ls) | A directory's entries at a snapshot. |
+| [`move`](#anastroctl-machine-move) | Move it to another host, live. |
+| [`signal`](#anastroctl-machine-signal) | Send a signal to the commands running in it. |
+
+## anastroctl machine create
+
+Create a machine in a project; it starts once it's placed on a host.
+
+```sh
+anastroctl machine create [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--nix <NIX>` | Boot this Nix flake output (default: the base image). |
+| `--name <NAME>` |  |
+| `--cpus <CPUS>` |  |
+| `--memory <MEMORY>` | e.g. 4GiB. |
+| `--disk <DISK>` | e.g. 20GiB. |
+| `--thread <THREAD>` | Attach it to this thread. |
+| `--toleration <TOLERATIONS>` | A host taint it may land on, e.g. controlplane:trusted-only. |
+| `--env <ENV>` | `KEY=VALUE` in every process's environment. |
+| `--from <FROM>` | Start from this snapshot (an `fs_id`) instead of an empty workspace. |
+
+## anastroctl machine list
+
+Machines in the projects you can see.
+
+```sh
+anastroctl machine list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name (in the current org) or ID. Env: `ANASTRO_PROJECT`. |
+| `--state <STATE>` | pending, running, stopped, failed, …. |
+| `--attached` |  |
+| `--unattached` |  |
+
+## anastroctl machine get
+
+One machine, by ID or name.
+
+```sh
+anastroctl machine get [OPTIONS] <MACHINE>
 ```
 
 | Argument | Description |
 | --- | --- |
-| `<THREAD>` |  |
+| `<MACHINE>` |  |
 
-## anastroctl thread unpin
+## anastroctl machine spin-down
+
+Stop it and release its compute; it resumes on next use.
 
 ```sh
-anastroctl thread unpin [OPTIONS] <THREAD>
+anastroctl machine spin-down [OPTIONS] <MACHINE>
 ```
 
 | Argument | Description |
 | --- | --- |
-| `<THREAD>` |  |
+| `<MACHINE>` |  |
 
-## anastroctl thread settle
+## anastroctl machine resume
 
-Settle it: out of your way until its next activity.
+Start a stopped or failed machine again.
 
 ```sh
-anastroctl thread settle [OPTIONS] <THREAD>
+anastroctl machine resume [OPTIONS] <MACHINE>
 ```
 
 | Argument | Description |
 | --- | --- |
-| `<THREAD>` |  |
+| `<MACHINE>` |  |
 
-## anastroctl thread unsettle
+## anastroctl machine delete
+
+Delete it and its disk.
 
 ```sh
-anastroctl thread unsettle [OPTIONS] <THREAD>
+anastroctl machine delete [OPTIONS] <MACHINE>
 ```
 
 | Argument | Description |
 | --- | --- |
-| `<THREAD>` |  |
+| `<MACHINE>` |  |
 
-## anastroctl thread snooze
+## anastroctl machine exec
 
-Snooze it for a while, e.g. `3h` or `2days`.
+Run a command in a machine, and exit with its code.
+
+A stopped machine is resumed first.
 
 ```sh
-anastroctl thread snooze [OPTIONS] <THREAD> <FOR>
+anastroctl machine exec [OPTIONS] <MACHINE> <CMD>
 ```
 
 | Argument | Description |
 | --- | --- |
-| `<THREAD>` |  |
-| `<FOR>` |  |
+| `<MACHINE>` | The machine's ID or name. |
+| `<CMD>` | Run as `bash -lc <cmd>`. |
 
-## anastroctl thread wake
+| Option | Description |
+| --- | --- |
+| `--no-commit` | Don't checkpoint the machine's workspace after it. A committing call prints the head before and after (`fs_before`, `fs_after`) on stderr. |
+| `--idempotency-key <IDEMPOTENCY_KEY>` | Retrying with the same key returns the first run's result and never runs the command again. |
 
-End its snooze now.
+## anastroctl machine shell
+
+A login shell in a running machine.
+
+Piped input is sent as it is, and the output printed until the shell exits.
 
 ```sh
-anastroctl thread wake [OPTIONS] <THREAD>
+anastroctl machine shell [OPTIONS] <MACHINE>
 ```
 
 | Argument | Description |
 | --- | --- |
-| `<THREAD>` |  |
+| `<MACHINE>` | The machine's ID or name. |
+
+## anastroctl machine attach
+
+Hand it to a thread.
+
+```sh
+anastroctl machine attach [OPTIONS] --thread <THREAD> <MACHINE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--thread <THREAD>` |  |
+| `--force` | Take it from the thread that holds it (project owners). |
+
+## anastroctl machine detach
+
+Let go of it; it keeps running until it's spun down.
+
+```sh
+anastroctl machine detach [OPTIONS] <MACHINE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+
+## anastroctl machine checkpoint
+
+Snapshot its workspace now.
+
+```sh
+anastroctl machine checkpoint [OPTIONS] <MACHINE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+
+## anastroctl machine history
+
+Its snapshots, newest first.
+
+```sh
+anastroctl machine history [OPTIONS] <MACHINE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--limit <LIMIT>` | Default: `50`. |
+
+## anastroctl machine restore
+
+Remount an earlier snapshot, on a new branch (the current one is kept).
+
+```sh
+anastroctl machine restore [OPTIONS] <MACHINE> <FS_ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+| `<FS_ID>` |  |
+
+## anastroctl machine diff
+
+What changed between two snapshots.
+
+Computed on a worker host: a unified diff of the text files and a line for every other change.
+
+```sh
+anastroctl machine diff [OPTIONS] <FROM> [TO]
+```
+
+| Argument | Description |
+| --- | --- |
+| `<FROM>` |  |
+| `[TO]` | Default: the machine's head. |
+
+| Option | Description |
+| --- | --- |
+| `--machine <MACHINE>` | The machine whose snapshots they are (ID or name). Default: the one whose workspace holds &lt;FROM&gt;. |
+| `--name-status` | Only the paths, a letter each: A, D, M or R (renamed). |
+
+## anastroctl machine cat
+
+A file's contents at a snapshot, to stdout.
+
+```sh
+anastroctl machine cat [OPTIONS] <FS_ID> <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<FS_ID>` |  |
+| `<PATH>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--machine <MACHINE>` |  |
+
+## anastroctl machine ls
+
+A directory's entries at a snapshot.
+
+```sh
+anastroctl machine ls [OPTIONS] <FS_ID> [PATH]
+```
+
+| Argument | Description |
+| --- | --- |
+| `<FS_ID>` |  |
+| `[PATH]` | Default: `""`. |
+
+| Option | Description |
+| --- | --- |
+| `--machine <MACHINE>` |  |
+
+## anastroctl machine move
+
+Move it to another host, live.
+
+It keeps running, its memory, disk and workspace carried over in one short pause. A move that fails leaves it running here and is tried once more.
+
+```sh
+anastroctl machine move [OPTIONS] <MACHINE> [HOST]
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+| `[HOST]` | The host, by node name (default: any other with room). |
+
+| Option | Description |
+| --- | --- |
+| `--graceful` | Checkpoint it, hand its workspace over and boot it there instead: its processes restart and its own disk stays behind. |
+| `--allow-stop` | If live moves fail, move it gracefully. |
+| `--no-wait` | Return once it's asked for, rather than once it runs there. |
+| `--timeout <TIMEOUT>` | How long to wait for it to run on the new host, in seconds. Default: `600`. |
+
+## anastroctl machine signal
+
+Send a signal to the commands running in it.
+
+```sh
+anastroctl machine signal [OPTIONS] <MACHINE> [SIGNAL]
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+| `[SIGNAL]` | Number, e.g. 2 (SIGINT) or 9 (SIGKILL). Default: `2`. |
+
+## anastroctl project
+
+Projects in the current org: members, repositories, secrets, notes.
+
+```sh
+anastroctl project [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-project-list) | Projects you can see in the org. |
+| [`create`](#anastroctl-project-create) | Create a project, which you own. |
+| [`rename`](#anastroctl-project-rename) | Rename a project. |
+| [`delete`](#anastroctl-project-delete) | Delete a project. |
+| [`set`](#anastroctl-project-set) | A project's settings; with flags, change them. |
+| [`member`](#anastroctl-project-member) | A project's members. |
+| [`repo`](#anastroctl-project-repo) | The GitHub repositories a project uses. |
+| [`secret`](#anastroctl-project-secret) | A project's secrets from 1Password: bindings, approvals and agents' saves. |
+| [`notes`](#anastroctl-project-notes) | A project's shared notes. |
+
+## anastroctl project list
+
+Projects you can see in the org.
+
+```sh
+anastroctl project list [OPTIONS]
+```
+
+## anastroctl project create
+
+Create a project, which you own.
+
+```sh
+anastroctl project create [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+## anastroctl project rename
+
+Rename a project.
+
+```sh
+anastroctl project rename [OPTIONS] <PROJECT> <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PROJECT>` |  |
+| `<NAME>` |  |
+
+## anastroctl project delete
+
+Delete a project.
+
+```sh
+anastroctl project delete [OPTIONS] <PROJECT>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PROJECT>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--yes` | Yes, delete it. |
+
+## anastroctl project set
+
+A project's settings; with flags, change them.
+
+Whether agents inside its machines may use the inference gateway with a machine token, whether they may save secrets, and whether a save needs approval.
+
+```sh
+anastroctl project set [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--machine-tokens <MACHINE_TOKENS>` | Machine tokens for the inference gateway. Owners only; the cluster's `inference.policy.allow_machine_tokens` must allow them too. One of `true`, `false`. |
+| `--allow-save <ALLOW_SAVE>` | Whether agents may save secrets. One of `true`, `false`. |
+| `--save-approval <SAVE_APPROVAL>` | Whether a save waits for someone's approval. One of `always`, `none`. |
+
+## anastroctl project member
+
+A project's members.
+
+```sh
+anastroctl project member [OPTIONS] [COMMAND]
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-project-member-list) | List them (the default). |
+| [`add`](#anastroctl-project-member-add) | Add a user, by name or ID. |
+| [`set-role`](#anastroctl-project-member-set-role) | Change a member's role. |
+| [`remove`](#anastroctl-project-member-remove) | Remove a member. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project member list
+
+List them (the default).
+
+```sh
+anastroctl project member list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project member add
+
+Add a user, by name or ID.
+
+```sh
+anastroctl project member add [OPTIONS] --role <ROLE> <USER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--role <ROLE>` | One of `owner`, `editor`, `viewer`. |
+
+## anastroctl project member set-role
+
+Change a member's role.
+
+```sh
+anastroctl project member set-role [OPTIONS] <USER> <ROLE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+| `<ROLE>` | One of `owner`, `editor`, `viewer`. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project member remove
+
+Remove a member.
+
+```sh
+anastroctl project member remove [OPTIONS] <USER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project repo
+
+The GitHub repositories a project uses.
+
+```sh
+anastroctl project repo [OPTIONS] [COMMAND]
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-project-repo-list) | The project's repositories (the default). |
+| [`add`](#anastroctl-project-repo-add) | Add `owner/repo` from the org's installations. |
+| [`remove`](#anastroctl-project-repo-remove) | Remove a repository; credentials minted for it are revoked. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project repo list
+
+The project's repositories (the default).
+
+```sh
+anastroctl project repo list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project repo add
+
+Add `owner/repo` from the org's installations.
+
+```sh
+anastroctl project repo add [OPTIONS] <REPO>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<REPO>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--write` | Read-write; otherwise read-only. |
+
+## anastroctl project repo remove
+
+Remove a repository; credentials minted for it are revoked.
+
+```sh
+anastroctl project repo remove [OPTIONS] <REPO>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<REPO>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project secret
+
+A project's secrets from 1Password: bindings, approvals and agents' saves.
+
+```sh
+anastroctl project secret [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-project-secret-list) | Names, sources and when they were last resolved; never values. |
+| [`bind`](#anastroctl-project-secret-bind) | Bind a name to `op://vault/item/field` in the project. |
+| [`unbind`](#anastroctl-project-secret-unbind) | Remove a binding. |
+| [`approvals`](#anastroctl-project-secret-approvals) | Machines waiting for a binding's approval. |
+| [`approve`](#anastroctl-project-secret-approve) | Approve (or --deny) a machine's use of a binding. |
+| [`saves`](#anastroctl-project-secret-saves) | What agents saved, and what waits for approval. |
+| [`approve-save`](#anastroctl-project-secret-approve-save) | Approve (or --reject) a pending save. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project secret list
+
+Names, sources and when they were last resolved; never values.
+
+```sh
+anastroctl project secret list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project secret bind
+
+Bind a name to `op://vault/item/field` in the project.
+
+```sh
+anastroctl project secret bind [OPTIONS] <NAME> <REFERENCE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+| `<REFERENCE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--approval <APPROVAL>` | One of `none`, `first-use`, `every-use`. Default: `none`. |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--connection <CONNECTION>` |  |
+
+## anastroctl project secret unbind
+
+Remove a binding.
+
+```sh
+anastroctl project secret unbind [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project secret approvals
+
+Machines waiting for a binding's approval.
+
+```sh
+anastroctl project secret approvals [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project secret approve
+
+Approve (or --deny) a machine's use of a binding.
+
+```sh
+anastroctl project secret approve [OPTIONS] <APPROVAL>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<APPROVAL>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--deny` |  |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project secret saves
+
+What agents saved, and what waits for approval.
+
+```sh
+anastroctl project secret saves [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project secret approve-save
+
+Approve (or --reject) a pending save.
+
+```sh
+anastroctl project secret approve-save [OPTIONS] <SAVE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<SAVE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--reject` |  |
+| `--name <NAME>` | Save it under another name. |
+| `--vault <VAULT>` | Save it to another enabled vault of its connection. |
+
+## anastroctl project notes
+
+A project's shared notes.
+
+Print them, add to them live, or let its agents read them.
+
+```sh
+anastroctl project notes [OPTIONS] [COMMAND]
+```
+
+| Command | Description |
+| --- | --- |
+| [`get`](#anastroctl-project-notes-get) | Print them, as Markdown (the default). |
+| [`append`](#anastroctl-project-notes-append) | Add a paragraph at the end, live: whoever has them open sees it. |
+| [`agents`](#anastroctl-project-notes-agents) | Let the project's agents read them, or not. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project notes get
+
+Print them, as Markdown (the default).
+
+```sh
+anastroctl project notes get [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project notes append
+
+Add a paragraph at the end, live: whoever has them open sees it.
+
+```sh
+anastroctl project notes append [OPTIONS] <TEXT>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TEXT>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project notes agents
+
+Let the project's agents read them, or not.
+
+```sh
+anastroctl project notes agents [OPTIONS] <TO>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TO>` | One of `on`, `off`. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl org
+
+Orgs you belong to, and the current one: members, invites, service accounts.
+
+```sh
+anastroctl org [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-org-list) | The orgs you belong to, and your role in each. |
+| [`create`](#anastroctl-org-create) | Create a shared org, which you own. |
+| [`rename`](#anastroctl-org-rename) | Rename the org. |
+| [`delete`](#anastroctl-org-delete) | Delete the org, with its projects. |
+| [`leave`](#anastroctl-org-leave) | Leave the org. |
+| [`member`](#anastroctl-org-member) | The org's members, and recovery links for them. |
+| [`invite`](#anastroctl-org-invite) | Invites to the org: make one, list them, withdraw one. |
+| [`service-account`](#anastroctl-org-service-account) | Service accounts and their short-lived tokens. |
+| [`git`](#anastroctl-org-git) | The org's git identity and branch policy; with flags, change them. |
+| [`1password`](#anastroctl-org-1password) | The org's 1Password connections, and your personal ones. |
+| [`audit`](#anastroctl-org-audit) | The org's audit log, newest first. |
+
+## anastroctl org list
+
+The orgs you belong to, and your role in each.
+
+```sh
+anastroctl org list [OPTIONS]
+```
+
+## anastroctl org create
+
+Create a shared org, which you own.
+
+```sh
+anastroctl org create [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+## anastroctl org rename
+
+Rename the org.
+
+```sh
+anastroctl org rename [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+## anastroctl org delete
+
+Delete the org, with its projects.
+
+```sh
+anastroctl org delete [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--yes` | Yes, delete it. |
+
+## anastroctl org leave
+
+Leave the org.
+
+```sh
+anastroctl org leave [OPTIONS]
+```
+
+## anastroctl org member
+
+The org's members, and recovery links for them.
+
+```sh
+anastroctl org member [OPTIONS] [COMMAND]
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-org-member-list) | List them (the default). |
+| [`add`](#anastroctl-org-member-add) | Add a user, by name or ID. |
+| [`set-role`](#anastroctl-org-member-set-role) | Change a member's role. |
+| [`remove`](#anastroctl-org-member-remove) | Remove a member. |
+| [`recover`](#anastroctl-org-member-recover) | A recovery link for a user who lost every passkey and device. |
+
+## anastroctl org member list
+
+List them (the default).
+
+```sh
+anastroctl org member list [OPTIONS]
+```
+
+## anastroctl org member add
+
+Add a user, by name or ID.
+
+```sh
+anastroctl org member add [OPTIONS] --role <ROLE> <USER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--role <ROLE>` | One of `owner`, `admin`, `member`, `viewer`. |
+
+## anastroctl org member set-role
+
+Change a member's role.
+
+```sh
+anastroctl org member set-role [OPTIONS] <USER> <ROLE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+| `<ROLE>` | One of `owner`, `admin`, `member`, `viewer`. |
+
+## anastroctl org member remove
+
+Remove a member.
+
+```sh
+anastroctl org member remove [OPTIONS] <USER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+
+## anastroctl org member recover
+
+A recovery link for a user who lost every passkey and device.
+
+```sh
+anastroctl org member recover [OPTIONS] <USER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<USER>` |  |
+
+## anastroctl org invite
+
+Invites to the org: make one, list them, withdraw one.
+
+```sh
+anastroctl org invite [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`create`](#anastroctl-org-invite-create) | Invite someone by email: prints the link to send them. |
+| [`list`](#anastroctl-org-invite-list) | The org's pending invites. |
+| [`delete`](#anastroctl-org-invite-delete) | Withdraw a pending invite, by its ID. |
+
+## anastroctl org invite create
+
+Invite someone by email: prints the link to send them.
+
+```sh
+anastroctl org invite create [OPTIONS] <EMAIL>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<EMAIL>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--role <ROLE>` | Their org role: owner (if you are one), admin, member or viewer. |
+| `-p, --project <PROJECT>` | A project of the org to add them to. |
+| `--project-role <PROJECT_ROLE>` | Their role there: owner, editor or viewer. |
+
+## anastroctl org invite list
+
+The org's pending invites.
+
+```sh
+anastroctl org invite list [OPTIONS]
+```
+
+## anastroctl org invite delete
+
+Withdraw a pending invite, by its ID.
+
+```sh
+anastroctl org invite delete [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl org service-account
+
+Service accounts and their short-lived tokens.
+
+```sh
+anastroctl org service-account [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-org-service-account-list) | The org's service accounts, or a project's. |
+| [`create`](#anastroctl-org-service-account-create) | Create a service account in the org, or in one of its projects. |
+| [`token`](#anastroctl-org-service-account-token) | Print a short-lived token for it, for `Authorization: Bearer`. |
+| [`revoke-tokens`](#anastroctl-org-service-account-revoke-tokens) | Make every token it was issued so far stop working. |
+| [`delete`](#anastroctl-org-service-account-delete) | Delete it, and its tokens with it. |
+
+## anastroctl org service-account list
+
+The org's service accounts, or a project's.
+
+```sh
+anastroctl org service-account list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` |  |
+
+## anastroctl org service-account create
+
+Create a service account in the org, or in one of its projects.
+
+```sh
+anastroctl org service-account create [OPTIONS] --role <ROLE> <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | Belong to this project rather than the whole org. |
+| `--role <ROLE>` | An org role (owner, admin, member, viewer), or with --project a project role (owner, editor, viewer). |
+
+## anastroctl org service-account token
+
+Print a short-lived token for it, for `Authorization: Bearer`.
+
+```sh
+anastroctl org service-account token [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` |  |
+| `--ttl <TTL>` | How long it lasts: 90s, 30m, 1h,... up to 24h. Default: `1h`. |
+
+## anastroctl org service-account revoke-tokens
+
+Make every token it was issued so far stop working.
+
+```sh
+anastroctl org service-account revoke-tokens [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` |  |
+
+## anastroctl org service-account delete
+
+Delete it, and its tokens with it.
+
+```sh
+anastroctl org service-account delete [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` |  |
+
+## anastroctl org git
+
+The org's git identity and branch policy; with flags, change them.
+
+```sh
+anastroctl org git [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--author <AUTHOR>` | One of `bot`, `user`, `fixed`. |
+| `--author-name <AUTHOR_NAME>` |  |
+| `--author-email <AUTHOR_EMAIL>` |  |
+| `--committer <COMMITTER>` | One of `bot`, `author`. |
+| `--branch-prefix <BRANCH_PREFIX>` |  |
+| `--trailer <TRAILERS>` | Replaces the trailers: `Co-authored-by: {user.name} <{user.github_email}>`. |
+| `--no-trailers` |  |
+
+## anastroctl org 1password
+
+The org's 1Password connections, and your personal ones.
+
+```sh
+anastroctl org 1password [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`connect`](#anastroctl-org-1password-connect) | Connect a 1Password service account, its token on stdin (or a prompt). |
+| [`list`](#anastroctl-org-1password-list) | The org's connections and your personal ones. |
+| [`set`](#anastroctl-org-1password-set) | Change a connection's vaults or write vault. |
+| [`delete`](#anastroctl-org-1password-delete) | Delete a connection: its bindings go, and machines lose those secrets. |
+| [`items`](#anastroctl-org-1password-items) | Items in a connection's vault, by name. |
+| [`fields`](#anastroctl-org-1password-fields) | An item's fields and their references. |
+
+## anastroctl org 1password connect
+
+Connect a 1Password service account, its token on stdin (or a prompt).
+
+`op service-account create … | anastroctl org 1password connect`.
+
+```sh
+anastroctl org 1password connect [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--personal` | Only for your own threads and machines. |
+| `--vault <VAULTS>` | The vaults the org may use (default: all the token sees). |
+| `--write-vault <WRITE_VAULT>` | Where agents save secrets. |
+| `--label <LABEL>` |  |
+
+## anastroctl org 1password list
+
+The org's connections and your personal ones.
+
+```sh
+anastroctl org 1password list [OPTIONS]
+```
+
+## anastroctl org 1password set
+
+Change a connection's vaults or write vault.
+
+```sh
+anastroctl org 1password set [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--vault <VAULTS>` |  |
+| `--write-vault <WRITE_VAULT>` | Empty for none. |
+
+## anastroctl org 1password delete
+
+Delete a connection: its bindings go, and machines lose those secrets.
+
+```sh
+anastroctl org 1password delete [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl org 1password items
+
+Items in a connection's vault, by name.
+
+```sh
+anastroctl org 1password items [OPTIONS] <CONNECTION> <VAULT>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<CONNECTION>` |  |
+| `<VAULT>` |  |
+
+## anastroctl org 1password fields
+
+An item's fields and their references.
+
+```sh
+anastroctl org 1password fields [OPTIONS] <CONNECTION> <VAULT> <ITEM>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<CONNECTION>` |  |
+| `<VAULT>` |  |
+| `<ITEM>` |  |
+
+## anastroctl org audit
+
+The org's audit log, newest first.
+
+```sh
+anastroctl org audit [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--user <USER>` | Only what this user did (`user:<id>`, or a user name). |
+| `-p, --project <PROJECT>` | Only this project's records. |
+| `--action <ACTION>` | An operation ID (`create_project`) or event type (`org.member.added`). |
+| `--since <SINCE>` | From this moment on (RFC 3339). |
+| `--limit <LIMIT>` | Default: `50`. |
+
+## anastroctl account
+
+Your devices, signed-in browsers, passkeys, identities and API tokens.
+
+```sh
+anastroctl account [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`device`](#anastroctl-account-device) | Your devices, and this one's identity. |
+| [`session`](#anastroctl-account-session) | Your signed-in browsers: sign one in by its code, list, sign out. |
+| [`passkey`](#anastroctl-account-passkey) | Your passkeys: list, rename, delete. Add them in the web UI. |
+| [`identity`](#anastroctl-account-identity) | The OIDC identities that sign you in. |
+| [`token`](#anastroctl-account-token) | API tokens for scripts and CI: yours, or a service account's. |
+
+## anastroctl account device
+
+Your devices, and this one's identity.
+
+```sh
+anastroctl account device [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`id`](#anastroctl-account-device-id) | Print this device's endpoint ID (creating its key if needed), for enrollment. |
+| [`list`](#anastroctl-account-device-list) | List your devices. |
+| [`approve`](#anastroctl-account-device-approve) | Approve a device waiting in `anastroctl login`, as one of yours. |
+| [`revoke`](#anastroctl-account-device-revoke) | Revoke one of your devices, by name or endpoint ID prefix. |
+| [`connect-phone`](#anastroctl-account-device-connect-phone) | Show a QR code that signs a phone's Anastro app in as you. |
+
+## anastroctl account device id
+
+Print this device's endpoint ID (creating its key if needed), for enrollment.
+
+```sh
+anastroctl account device id [OPTIONS]
+```
+
+## anastroctl account device list
+
+List your devices.
+
+```sh
+anastroctl account device list [OPTIONS]
+```
+
+## anastroctl account device approve
+
+Approve a device waiting in `anastroctl login`, as one of yours.
+
+```sh
+anastroctl account device approve [OPTIONS] <CODE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<CODE>` | The code `anastroctl login` printed, e.g. KQ7-4MZ. |
+
+| Option | Description |
+| --- | --- |
+| `--expires-in-days <EXPIRES_IN_DAYS>` | The device stops working after this many days. |
+
+## anastroctl account device revoke
+
+Revoke one of your devices, by name or endpoint ID prefix.
+
+```sh
+anastroctl account device revoke [OPTIONS] <DEVICE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<DEVICE>` |  |
+
+## anastroctl account device connect-phone
+
+Show a QR code that signs a phone's Anastro app in as you.
+
+It works once, within ten minutes. Waits for the phone to connect.
+
+```sh
+anastroctl account device connect-phone [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--name <NAME>` | What to call it among your devices. Default: `"Anastro app"`. |
+| `--link` | Print the code's anastro://enroll link instead, and don't wait. |
+
+## anastroctl account session
+
+Your signed-in browsers: sign one in by its code, list, sign out.
+
+```sh
+anastroctl account session [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`approve`](#anastroctl-account-session-approve) | Sign in the browser showing this code, as you. |
+| [`list`](#anastroctl-account-session-list) | List your signed-in browsers. |
+| [`revoke`](#anastroctl-account-session-revoke) | Sign a browser out, by its session ID. |
+
+## anastroctl account session approve
+
+Sign in the browser showing this code, as you.
+
+```sh
+anastroctl account session approve [OPTIONS] <CODE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<CODE>` | The code the web UI shows, e.g. KQ7-4MZ. |
+
+## anastroctl account session list
+
+List your signed-in browsers.
+
+```sh
+anastroctl account session list [OPTIONS]
+```
+
+## anastroctl account session revoke
+
+Sign a browser out, by its session ID.
+
+```sh
+anastroctl account session revoke [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl account passkey
+
+Your passkeys: list, rename, delete. Add them in the web UI.
+
+```sh
+anastroctl account passkey [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-account-passkey-list) | List your passkeys. |
+| [`rename`](#anastroctl-account-passkey-rename) | Rename one, by its ID. |
+| [`delete`](#anastroctl-account-passkey-delete) | Delete one, by its ID. |
+
+## anastroctl account passkey list
+
+List your passkeys.
+
+```sh
+anastroctl account passkey list [OPTIONS]
+```
+
+## anastroctl account passkey rename
+
+Rename one, by its ID.
+
+```sh
+anastroctl account passkey rename [OPTIONS] <ID> <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+| `<NAME>` |  |
+
+## anastroctl account passkey delete
+
+Delete one, by its ID.
+
+```sh
+anastroctl account passkey delete [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl account identity
+
+The OIDC identities that sign you in.
+
+```sh
+anastroctl account identity [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-account-identity-list) | List your linked OIDC identities. |
+| [`unlink`](#anastroctl-account-identity-unlink) | Unlink one, by its ID. |
+
+## anastroctl account identity list
+
+List your linked OIDC identities.
+
+```sh
+anastroctl account identity list [OPTIONS]
+```
+
+## anastroctl account identity unlink
+
+Unlink one, by its ID.
+
+```sh
+anastroctl account identity unlink [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl account token
+
+API tokens for scripts and CI: yours, or a service account's.
+
+```sh
+anastroctl account token [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`create`](#anastroctl-account-token-create) | Make a token; prints it, once. |
+| [`list`](#anastroctl-account-token-list) | List live tokens. |
+| [`revoke`](#anastroctl-account-token-revoke) | Revoke one, by its ID. |
+
+## anastroctl account token create
+
+Make a token; prints it, once.
+
+```sh
+anastroctl account token create [OPTIONS] --ttl <TTL>
+```
+
+| Option | Description |
+| --- | --- |
+| `--name <NAME>` | What it's for. |
+| `-p, --project <PROJECTS>` | Only this project of the current org (repeat for more). |
+| `--scope <SCOPES>` | Only this operation, by ID, or `read` for every GET (repeat for more). |
+| `--ttl <TTL>` | How long it lasts (`30d`, `12h`), at most [auth] api\_token\_max\_ttl. |
+| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
+| `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
+
+## anastroctl account token list
+
+List live tokens.
+
+```sh
+anastroctl account token list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
+| `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
+
+## anastroctl account token revoke
+
+Revoke one, by its ID.
+
+```sh
+anastroctl account token revoke [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
+| `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
+
+## anastroctl inference
+
+Inference accounts, gateway tokens and the local gateway proxy.
+
+```sh
+anastroctl inference [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`account`](#anastroctl-inference-account) | Inference accounts linked to your orgs: link, test, budget, remove. |
+| [`token`](#anastroctl-inference-token) | Personal gateway tokens for your own Pi sessions. |
+| [`usage`](#anastroctl-inference-usage) | Your usage, per day, account, thread and model. |
+| [`proxy`](#anastroctl-inference-proxy) | Serve the gateway on 127.0.0.1, forwarding over iroh as this device. |
+
+## anastroctl inference account
+
+Inference accounts linked to your orgs: link, test, budget, remove.
+
+```sh
+anastroctl inference account [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-inference-account-list) | Your orgs' accounts: status, plan, limits, last refresh. |
+| [`add`](#anastroctl-inference-account-add) | Link an account to an org. |
+| [`import`](#anastroctl-inference-account-import) | Move a Codex CLI login (~/.codex/auth.json) into an org. |
+| [`reauth`](#anastroctl-inference-account-reauth) | New credentials for an account, keeping its ID and the threads using it. |
+| [`test`](#anastroctl-inference-account-test) | A tiny streamed request through the account. |
+| [`default`](#anastroctl-inference-account-default) | Make an account its org's default for new threads. |
+| [`set`](#anastroctl-inference-account-set) | Rename an account, or set its daily token budget (0 removes it). |
+| [`delete`](#anastroctl-inference-account-delete) | Delete an account's credentials. |
+
+## anastroctl inference account list
+
+Your orgs' accounts: status, plan, limits, last refresh.
+
+```sh
+anastroctl inference account list [OPTIONS]
+```
+
+## anastroctl inference account add
+
+Link an account to an org.
+
+`codex` prints a link and a one-time code and waits until it's entered; `openai` and `anthropic` read an API key from stdin or a prompt.
+
+```sh
+anastroctl inference account add [OPTIONS] <KIND>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<KIND>` | Possible values: - codex:     A ChatGPT plan, through the Codex backend (codex-oauth) - openai:    An OpenAI API key (openai-api-key) - anthropic: An Anthropic API key (anthropic-api-key). |
+
+| Option | Description |
+| --- | --- |
+| `--label <LABEL>` |  |
+| `--base-url <BASE_URL>` | Another OpenAI- or Anthropic-compatible API (https). |
+| `--budget <BUDGET>` | Tokens per UTC day. |
+
+## anastroctl inference account import
+
+Move a Codex CLI login (~/.codex/auth.json) into an org.
+
+Refresh tokens rotate, so the local Codex CLI must log in again afterwards.
+
+```sh
+anastroctl inference account import [OPTIONS] <KIND> [PATH]
+```
+
+| Argument | Description |
+| --- | --- |
+| `<KIND>` | One of `codex`. |
+| `[PATH]` | The Codex CLI's auth.json (default: ~/.codex/auth.json). |
+
+| Option | Description |
+| --- | --- |
+| `--label <LABEL>` |  |
+| `--clear-local` | Delete the local file once imported, so the two can't clash. |
+
+## anastroctl inference account reauth
+
+New credentials for an account, keeping its ID and the threads using it.
+
+A new device code, or a new API key from stdin or a prompt.
+
+```sh
+anastroctl inference account reauth [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl inference account test
+
+A tiny streamed request through the account.
+
+```sh
+anastroctl inference account test [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--model <MODEL>` |  |
+
+## anastroctl inference account default
+
+Make an account its org's default for new threads.
+
+```sh
+anastroctl inference account default [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl inference account set
+
+Rename an account, or set its daily token budget (0 removes it).
+
+```sh
+anastroctl inference account set [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--label <LABEL>` |  |
+| `--budget <BUDGET>` |  |
+
+## anastroctl inference account delete
+
+Delete an account's credentials.
+
+```sh
+anastroctl inference account delete [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl inference token
+
+Personal gateway tokens for your own Pi sessions.
+
+```sh
+anastroctl inference token [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`create`](#anastroctl-inference-token-create) | Make a personal gateway token for your own Pi sessions; prints it, once. |
+| [`list`](#anastroctl-inference-token-list) | Your personal tokens that haven't expired. |
+| [`revoke`](#anastroctl-inference-token-revoke) | Revoke a personal token. |
+
+## anastroctl inference token create
+
+Make a personal gateway token for your own Pi sessions; prints it, once.
+
+```sh
+anastroctl inference token create [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--ttl <TTL>` | How long it lasts, e.g. 12h (at most inference.token\_ttl.personal\_max). |
+| `--account <ACCOUNTS>` | Accounts it may use, in order (default: any in the org). |
+| `--model <MODELS>` | Models it may call (default: any). |
+
+## anastroctl inference token list
+
+Your personal tokens that haven't expired.
+
+```sh
+anastroctl inference token list [OPTIONS]
+```
+
+## anastroctl inference token revoke
+
+Revoke a personal token.
+
+```sh
+anastroctl inference token revoke [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl inference usage
+
+Your usage, per day, account, thread and model.
+
+```sh
+anastroctl inference usage [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--since <SINCE>` | RFC 3339 (default: 30 days ago). |
+| `--all` | Everyone's in the org (owners and admins). |
+
+## anastroctl inference proxy
+
+Serve the gateway on 127.0.0.1, forwarding over iroh as this device.
+
+Point Pi's OpenAI provider at http://&lt;listen&gt;/v1/inference (Anthropic: http://&lt;listen&gt;/v1/inference/anthropic), with any API key.
+
+```sh
+anastroctl inference proxy [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--listen <LISTEN>` | Default: `127.0.0.1:4141`. |
+
+## anastroctl github
+
+The cluster's GitHub App, its installations, and your linked account.
+
+```sh
+anastroctl github [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`app`](#anastroctl-github-app) | The cluster's GitHub App (cluster admins). |
+| [`installation`](#anastroctl-github-installation) | The app's installations on GitHub accounts, linked to the org. |
+| [`account`](#anastroctl-github-account) | Your linked GitHub account, and the email your commits use. |
+
+## anastroctl github app
+
+The cluster's GitHub App (cluster admins).
+
+```sh
+anastroctl github app [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`create`](#anastroctl-github-app-create) | Register the app with GitHub's manifest flow. |
+| [`import`](#anastroctl-github-app-import) | Register an app made by hand. |
+| [`status`](#anastroctl-github-app-status) | The app, its bot, and whether webhooks are on. |
+
+## anastroctl github app create
+
+Register the app with GitHub's manifest flow.
+
+Opens a page on this machine that posts the manifest to GitHub, and finishes when GitHub sends the browser back.
+
+```sh
+anastroctl github app create [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--github-org <GITHUB_ORG>` | Register it under this GitHub organization (default: your account). |
+| `--name <NAME>` |  |
+| `--administration` | Ask for administration: write, for branch rulesets. |
+
+## anastroctl github app import
+
+Register an app made by hand.
+
+```sh
+anastroctl github app import [OPTIONS] --app-id <APP_ID> --private-key <PRIVATE_KEY>
+```
+
+| Option | Description |
+| --- | --- |
+| `--app-id <APP_ID>` |  |
+| `--private-key <PRIVATE_KEY>` | Its private key (PEM). |
+| `--client-id <CLIENT_ID>` |  |
+| `--client-secret <CLIENT_SECRET>` | Files holding the client and webhook secrets. |
+| `--webhook-secret <WEBHOOK_SECRET>` |  |
+
+## anastroctl github app status
+
+The app, its bot, and whether webhooks are on.
+
+```sh
+anastroctl github app status [OPTIONS]
+```
+
+## anastroctl github installation
+
+The app's installations on GitHub accounts, linked to the org.
+
+```sh
+anastroctl github installation [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-github-installation-list) | The org's installations; with --all, every installation of the app. |
+| [`add`](#anastroctl-github-installation-add) | Install the app on a GitHub account for this org. |
+| [`link`](#anastroctl-github-installation-link) | Link an installation to the org by its ID (cluster admins). |
+| [`unlink`](#anastroctl-github-installation-unlink) | Unlink an installation: the org's projects lose its repositories. |
+
+## anastroctl github installation list
+
+The org's installations; with --all, every installation of the app.
+
+```sh
+anastroctl github installation list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--all` |  |
+
+## anastroctl github installation add
+
+Install the app on a GitHub account for this org.
+
+Prints the link, and GitHub links the installation when it's done.
+
+```sh
+anastroctl github installation add [OPTIONS]
+```
+
+## anastroctl github installation link
+
+Link an installation to the org by its ID (cluster admins).
+
+```sh
+anastroctl github installation link [OPTIONS] <INSTALLATION>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<INSTALLATION>` |  |
+
+## anastroctl github installation unlink
+
+Unlink an installation: the org's projects lose its repositories.
+
+```sh
+anastroctl github installation unlink [OPTIONS] <INSTALLATION>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<INSTALLATION>` |  |
+
+## anastroctl github account
+
+Your linked GitHub account, and the email your commits use.
+
+```sh
+anastroctl github account [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`link`](#anastroctl-github-account-link) | Link your GitHub account through the app, in a browser on this machine. |
+| [`status`](#anastroctl-github-account-status) | The linked account, and the email commits use. |
+| [`email`](#anastroctl-github-account-email) | The emails commits can use, the current one marked. |
+| [`unlink`](#anastroctl-github-account-unlink) | Unlink your GitHub account. |
+
+## anastroctl github account link
+
+Link your GitHub account through the app, in a browser on this machine.
+
+```sh
+anastroctl github account link [OPTIONS]
+```
+
+## anastroctl github account status
+
+The linked account, and the email commits use.
+
+```sh
+anastroctl github account status [OPTIONS]
+```
+
+## anastroctl github account email
+
+The emails commits can use, the current one marked.
+
+With an address, use it (one of your verified GitHub emails).
+
+```sh
+anastroctl github account email [OPTIONS] [ADDRESS]
+```
+
+| Argument | Description |
+| --- | --- |
+| `[ADDRESS]` |  |
+
+| Option | Description |
+| --- | --- |
+| `--noreply` | Go back to the account's no-reply address. |
+
+## anastroctl github account unlink
+
+Unlink your GitHub account.
+
+```sh
+anastroctl github account unlink [OPTIONS]
+```
+
+## anastroctl mcp
+
+The org's remote MCP servers, and your connection to each.
+
+```sh
+anastroctl mcp [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-mcp-list) | The org's servers, and your status on each. |
+| [`add`](#anastroctl-mcp-add) | Add a server (org owners and admins). |
+| [`connect`](#anastroctl-mcp-connect) | Connect your account: prints the authorization URL to open. |
+| [`tools`](#anastroctl-mcp-tools) | The server's tools, as you see them. |
+| [`disconnect`](#anastroctl-mcp-disconnect) | Delete your connection to the server. |
+| [`delete`](#anastroctl-mcp-delete) | Delete the server, and everyone's connection to it (org owners and admins). |
+
+## anastroctl mcp list
+
+The org's servers, and your status on each.
+
+```sh
+anastroctl mcp list [OPTIONS]
+```
+
+## anastroctl mcp add
+
+Add a server (org owners and admins).
+
+It's checked first: it must answer, with the header if one is given, or describe its OAuth.
+
+```sh
+anastroctl mcp add [OPTIONS] <NAME> <URL>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` | 1–32 lowercase letters, digits and dashes; its tools are mcp\_\_&lt;name&gt;\_\_&lt;tool&gt;. |
+| `<URL>` | Its Streamable HTTP endpoint (https://…). |
+
+| Option | Description |
+| --- | --- |
+| `--header <HEADER>` | A header everyone in the org shares, `Name: value`; `Name: -` reads the value from stdin. |
+| `--client-id <CLIENT_ID>` | An OAuth client registered by hand, when the server's authorization server doesn't register clients itself. |
+| `--client-secret-file <CLIENT_SECRET_FILE>` | A file holding that client's secret. |
+| `-p, --project <PROJECTS>` | Only these projects may use it (repeat); default: all. |
+
+## anastroctl mcp connect
+
+Connect your account: prints the authorization URL to open.
+
+The authorization server sends the browser back to the cluster's UI.
+
+```sh
+anastroctl mcp connect [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--no-open` | Don't try to open a browser. |
+
+## anastroctl mcp tools
+
+The server's tools, as you see them.
+
+```sh
+anastroctl mcp tools [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+## anastroctl mcp disconnect
+
+Delete your connection to the server.
+
+```sh
+anastroctl mcp disconnect [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+## anastroctl mcp delete
+
+Delete the server, and everyone's connection to it (org owners and admins).
+
+```sh
+anastroctl mcp delete [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+## anastroctl cluster
+
+Run a cluster from its config repo: configs, secrets, upgrades, the database, hosts.
+
+```sh
+anastroctl cluster [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`validate`](#anastroctl-cluster-validate) | Validate anastro.toml and every node file. |
+| [`config`](#anastroctl-cluster-config) | A node's config: as the repo renders it, signed, or as the node runs it. |
+| [`apply`](#anastroctl-cluster-apply) | Sign each node's config from the repo and apply it, one node at a time. |
+| [`bootstrap`](#anastroctl-cluster-bootstrap) | Bring the cluster up from the config repo. |
+| [`unseal`](#anastroctl-cluster-unseal) | Send nodes the secrets their configs need, from secrets.age. |
+| [`upgrade`](#anastroctl-cluster-upgrade) | Move nodes to another OS image version, one at a time. |
+| [`release`](#anastroctl-cluster-release) | OS image releases. |
+| [`recover`](#anastroctl-cluster-recover) | A recovery link for a cluster admin who lost every passkey and device. |
+| [`key`](#anastroctl-cluster-key) | This machine's keys: the one that signs configs, and the one that opens the bundle. |
+| [`bundle`](#anastroctl-cluster-bundle) | The secrets bundle: secrets.age in the config repo. |
+| [`secret`](#anastroctl-cluster-secret) | The cluster secret store in Postgres, through secretd. |
+| [`postgres`](#anastroctl-cluster-postgres) | The database cluster: members, switchover, major upgrades. |
+| [`backup`](#anastroctl-cluster-backup) | Postgres backups. |
+| [`etcd`](#anastroctl-cluster-etcd) | The control plane's etcd cluster. |
+| [`storage`](#anastroctl-cluster-storage) | Object stores. |
+| [`host`](#anastroctl-cluster-host) | Worker hosts: cordon, drain, rebalance. |
+| [`fs`](#anastroctl-cluster-fs) | The workspace filesystem: GC, and reindexing after a restore. |
+
+Operator options, accepted before or after the subcommand:
+
+| Option | Description |
+| --- | --- |
+| `-C, --dir <DIR>` | Config repo containing anastro.toml and nodes/. Default: `.`. Env: `ANASTRO_CONFIG_DIR`. |
+| `--operator-key <OPERATOR_KEY>` | Key that signs configs (default: operator.key next to the client file). Env: `ANASTRO_OPERATOR_KEY`. |
+| `--identity <IDENTITY>` | age identity that decrypts secrets.age (default: age.key next to the client file). Env: `ANASTRO_AGE_IDENTITY`. |
+| `--as-operator` | Reach nodes with the operator key instead of this device's key. Nodes admit their config's operator keys as admins on the node API, so this works before anyone has logged in, or with the cluster's database down. |
+
+## anastroctl cluster validate
+
+Validate anastro.toml and every node file.
+
+```sh
+anastroctl cluster validate [OPTIONS]
+```
+
+## anastroctl cluster config
+
+A node's config: as the repo renders it, signed, or as the node runs it.
+
+```sh
+anastroctl cluster config [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`render`](#anastroctl-cluster-config-render) | Print the effective config for a node (anastro.toml ⊕ nodes/&lt;name&gt;.toml). |
+| [`sign`](#anastroctl-cluster-config-sign) | Sign a node's config, for an ANASTROCFG disk  or later `apply`. |
+| [`get`](#anastroctl-cluster-config-get) | Print the config a node runs. |
+
+## anastroctl cluster config render
+
+Print the effective config for a node (anastro.toml ⊕ nodes/&lt;name&gt;.toml).
+
+```sh
+anastroctl cluster config render [OPTIONS] --node <NODE>
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` |  |
+
+## anastroctl cluster config sign
+
+Sign a node's config, for an ANASTROCFG disk or later `apply`.
+
+```sh
+anastroctl cluster config sign [OPTIONS] --node <NODE>
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` |  |
+| `-o, --output <OUTPUT>` | Write here instead of stdout. |
+| `--issued-at <ISSUED_AT>` | Seconds since the epoch (default: now). Nodes refuse configs issued before the one they run. |
+
+## anastroctl cluster config get
+
+Print the config a node runs.
+
+```sh
+anastroctl cluster config get [OPTIONS] --node <NODE>
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` |  |
+
+## anastroctl cluster apply
+
+Sign each node's config from the repo and apply it, one node at a time.
+
+```sh
+anastroctl cluster apply [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
+| `--dry-run` | Show what would change, and how, without applying. |
+| `--reboot` | Take changes that need a reboot: each node reboots into its config, one at a time, and the rollout waits for it to come back. A node with a host agent is drained first, its machines live-moved to other hosts, and uncordoned once it's back. |
+| `--allow-stop` | With --reboot: a machine that can't live-move off a node moves gracefully, and one with no room anywhere is stopped (it resumes on next use), rather than hold the rollout. |
+| `--maintenance <TICKET>` | Give one node in maintenance mode its first config, reaching it by the ticket it prints on its console. |
+
+## anastroctl cluster bootstrap
+
+Bring the cluster up from the config repo.
+
+Sends every node the secrets its config needs and applies it the config (a sealed node takes the config first, so it starts with it), and waits until every node is healthy. With --restore-from, then replaces the new cluster's database with one restored from the store's backups, and takes a base backup.
+
+```sh
+anastroctl cluster bootstrap [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--restore-from <STORE>` | Restore from this store's backups: the repo's backup.store. |
+| `--target-time <TARGET_TIME>` | Recover to this moment (RFC 3339); default: the end of the archive. |
+| `-n, --node <NODE>` | The node that restores, and leads the restored cluster (default: the first in the context). |
+
+## anastroctl cluster unseal
+
+Send nodes the secrets their configs need, from secrets.age.
+
+A sealed node starts its services once it has them all.
+
+```sh
+anastroctl cluster unseal [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
+
+## anastroctl cluster upgrade
+
+Move nodes to another OS image version, one at a time.
+
+The Postgres leader goes last. Each node is drained of its machines first and uncordoned once it's back. A node that doesn't get healthy on it falls back to the version before, and the rollout stops.
+
+```sh
+anastroctl cluster upgrade [OPTIONS] --url <URL> --version <VERSION>
+```
+
+| Option | Description |
+| --- | --- |
+| `--url <URL>` | Where the release is: a directory with anastro\_&lt;version&gt;.efi, anastro\_&lt;version&gt;.store.raw, SHA256SUMS and SHA256SUMS.sig (`anastroctl cluster release sign`). |
+| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
+| `--allow-stop` | A machine that can't live-move off a node moves gracefully, and one with no room anywhere is stopped (it resumes on next use), rather than hold the rollout. |
+
+## anastroctl cluster release
+
+OS image releases.
+
+```sh
+anastroctl cluster release [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`sign`](#anastroctl-cluster-release-sign) | Sign a release directory's SHA256SUMS with the operator key. |
+
+## anastroctl cluster release sign
+
+Sign a release directory's SHA256SUMS with the operator key.
+
+Into SHA256SUMS.sig. Nodes upgrade only to releases signed by one of their cluster.operator\_keys.
+
+```sh
+anastroctl cluster release sign [OPTIONS] <RELEASE_DIR>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<RELEASE_DIR>` |  |
+
+## anastroctl cluster recover
+
+A recovery link for a cluster admin who lost every passkey and device.
+
+For the first admin, by default. It's signed with the operator bundle's recovery key, so it works from any machine with the bundle and an identity for it.
+
+```sh
+anastroctl cluster recover [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--secrets <SECRETS>` | The bundle (default: the config repo's secrets.age). |
+| `--user <USER>` | The admin, by name or ID. |
+
+## anastroctl cluster key
+
+This machine's keys: the one that signs configs, and the one that opens the bundle.
+
+```sh
+anastroctl cluster key [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`operator`](#anastroctl-cluster-key-operator) | Print the operator key's public half, for cluster.operator\_keys. |
+| [`age`](#anastroctl-cluster-key-age) | Print this age identity's recipient, for [secrets] recipients. |
+
+## anastroctl cluster key operator
+
+Print the operator key's public half, for cluster.operator\_keys.
+
+The key is created if there isn't one.
+
+```sh
+anastroctl cluster key operator [OPTIONS]
+```
+
+## anastroctl cluster key age
+
+Print this age identity's recipient, for [secrets] recipients.
+
+The identity is created if there isn't one.
+
+```sh
+anastroctl cluster key age [OPTIONS]
+```
+
+## anastroctl cluster bundle
+
+The secrets bundle: secrets.age in the config repo.
+
+```sh
+anastroctl cluster bundle [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`init`](#anastroctl-cluster-bundle-init) | Generate the cluster's own secrets the bundle lacks. |
+| [`set`](#anastroctl-cluster-bundle-set) | Set a secret, from stdin or a prompt. |
+| [`list`](#anastroctl-cluster-bundle-list) | Secret paths in the bundle. Never values. |
+| [`delete`](#anastroctl-cluster-bundle-delete) | Remove a secret. |
+| [`rekey`](#anastroctl-cluster-bundle-rekey) | Rotate the cluster KEK. |
+
+## anastroctl cluster bundle init
+
+Generate the cluster's own secrets the bundle lacks.
+
+Postgres passwords, DWFS keys, inference keys and the recovery key.
+
+```sh
+anastroctl cluster bundle init [OPTIONS]
+```
+
+## anastroctl cluster bundle set
+
+Set a secret, from stdin or a prompt.
+
+```sh
+anastroctl cluster bundle set [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+## anastroctl cluster bundle list
+
+Secret paths in the bundle. Never values.
+
+```sh
+anastroctl cluster bundle list [OPTIONS]
+```
+
+## anastroctl cluster bundle delete
+
+Remove a secret.
+
+```sh
+anastroctl cluster bundle delete [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+## anastroctl cluster bundle rekey
+
+Rotate the cluster KEK.
+
+A new one in the bundle, sent to every node, every data key re-wrapped with it, and the old one dropped.
+
+```sh
+anastroctl cluster bundle rekey [OPTIONS] --kek
+```
+
+| Option | Description |
+| --- | --- |
+| `--kek` | The KEK (the only key this rotates). |
+
+## anastroctl cluster secret
+
+The cluster secret store in Postgres, through secretd.
+
+```sh
+anastroctl cluster secret [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-cluster-secret-list) | Paths, versions, consumers and when each was set and rotated. Never values. |
+| [`set`](#anastroctl-cluster-secret-set) | Set a secret from stdin or a prompt (no echo): a new one, or a new version of one. |
+| [`get`](#anastroctl-cluster-secret-get) | A secret's versions and consumers; with --reveal, its value. |
+| [`rotate`](#anastroctl-cluster-secret-rotate) | A new version of a secret. |
+| [`delete`](#anastroctl-cluster-secret-delete) | Remove a secret, every version of it. |
+
+## anastroctl cluster secret list
+
+Paths, versions, consumers and when each was set and rotated. Never values.
+
+```sh
+anastroctl cluster secret list [OPTIONS]
+```
+
+## anastroctl cluster secret set
+
+Set a secret from stdin or a prompt (no echo): a new one, or a new version of one.
+
+```sh
+anastroctl cluster secret set [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--consumer <CONSUMERS>` | A service that reads it (repeatable); replaces the ones it had. |
+
+## anastroctl cluster secret get
+
+A secret's versions and consumers; with --reveal, its value.
+
+A reveal needs a recent passkey or OIDC sign-in from a browser (a device key is one). Every reveal is audited.
+
+```sh
+anastroctl cluster secret get [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--reveal` |  |
+
+## anastroctl cluster secret rotate
+
+A new version of a secret.
+
+32 random bytes (hex) generated by secretd, which no one sees unless it's revealed; with --value, one from stdin or a prompt.
+
+```sh
+anastroctl cluster secret rotate [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--value` |  |
+
+## anastroctl cluster secret delete
+
+Remove a secret, every version of it.
+
+```sh
+anastroctl cluster secret delete [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+## anastroctl cluster postgres
+
+The database cluster: members, switchover, major upgrades.
+
+```sh
+anastroctl cluster postgres [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`status`](#anastroctl-cluster-postgres-status) | Members, roles and replication lag. |
+| [`switchover`](#anastroctl-cluster-postgres-switchover) | Move the primary to another member without losing writes. |
+| [`upgrade`](#anastroctl-cluster-postgres-upgrade) | Move to a new Postgres major online, blue/green. |
+
+## anastroctl cluster postgres status
+
+Members, roles and replication lag.
+
+```sh
+anastroctl cluster postgres status [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` | Node to ask (default: the first that answers). |
+
+## anastroctl cluster postgres switchover
+
+Move the primary to another member without losing writes.
+
+```sh
+anastroctl cluster postgres switchover [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--to <TO>` | The member to promote (default: Patroni picks a sync standby). |
+| `-n, --node <NODE>` | Node to ask (default: the first that answers). |
+
+## anastroctl cluster postgres upgrade
+
+Move to a new Postgres major online, blue/green.
+
+On every node of a Patroni cluster.
+
+```sh
+anastroctl cluster postgres upgrade [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`plan`](#anastroctl-cluster-postgres-upgrade-plan) | What would stop an upgrade to this major. |
+| [`start`](#anastroctl-cluster-postgres-upgrade-start) | Build the new major beside the running one and replicate into it. |
+| [`status`](#anastroctl-cluster-postgres-upgrade-status) | How far the new major has got. |
+| [`cutover`](#anastroctl-cluster-postgres-upgrade-cutover) | Move writes to the new major. |
+| [`rollback`](#anastroctl-cluster-postgres-upgrade-rollback) | Move writes back to the old major, losing nothing written since. |
+| [`finish`](#anastroctl-cluster-postgres-upgrade-finish) | Drop the old major. |
+| [`abort`](#anastroctl-cluster-postgres-upgrade-abort) | Before cutover: drop the new major. |
+
+## anastroctl cluster postgres upgrade plan
+
+What would stop an upgrade to this major.
+
+```sh
+anastroctl cluster postgres upgrade plan [OPTIONS] --to <TO>
+```
+
+| Option | Description |
+| --- | --- |
+| `--to <TO>` |  |
+
+## anastroctl cluster postgres upgrade start
+
+Build the new major beside the running one and replicate into it.
+
+```sh
+anastroctl cluster postgres upgrade start [OPTIONS] --to <TO>
+```
+
+| Option | Description |
+| --- | --- |
+| `--to <TO>` |  |
+
+## anastroctl cluster postgres upgrade status
+
+How far the new major has got.
+
+```sh
+anastroctl cluster postgres upgrade status [OPTIONS]
+```
+
+## anastroctl cluster postgres upgrade cutover
+
+Move writes to the new major.
+
+```sh
+anastroctl cluster postgres upgrade cutover [OPTIONS]
+```
+
+## anastroctl cluster postgres upgrade rollback
+
+Move writes back to the old major, losing nothing written since.
+
+```sh
+anastroctl cluster postgres upgrade rollback [OPTIONS]
+```
+
+## anastroctl cluster postgres upgrade finish
+
+Drop the old major.
+
+```sh
+anastroctl cluster postgres upgrade finish [OPTIONS]
+```
+
+## anastroctl cluster postgres upgrade abort
+
+Before cutover: drop the new major.
+
+```sh
+anastroctl cluster postgres upgrade abort [OPTIONS]
+```
+
+## anastroctl cluster backup
+
+Postgres backups.
+
+```sh
+anastroctl cluster backup [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`status`](#anastroctl-cluster-backup-status) | Base backups in the store, and WAL archiving on the primary. |
+| [`now`](#anastroctl-cluster-backup-now) | Take a base backup now, on the Postgres primary. |
+| [`verify`](#anastroctl-cluster-backup-verify) | Restore the newest base backup into a scratch instance and check it. |
+| [`restore`](#anastroctl-cluster-backup-restore) | Replace the cluster's database with one restored from the backups store. |
+
+## anastroctl cluster backup status
+
+Base backups in the store, and WAL archiving on the primary.
+
+```sh
+anastroctl cluster backup status [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` | Node to ask (default: the first that answers). |
+
+## anastroctl cluster backup now
+
+Take a base backup now, on the Postgres primary.
+
+```sh
+anastroctl cluster backup now [OPTIONS]
+```
+
+## anastroctl cluster backup verify
+
+Restore the newest base backup into a scratch instance and check it.
+
+It's checked against the live database; fails if a check does.
+
+```sh
+anastroctl cluster backup verify [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` | Node to verify on (default: a replica, else the primary). |
+
+## anastroctl cluster backup restore
+
+Replace the cluster's database with one restored from the backups store.
+
+On this node. In a Patroni cluster every node is held while it restores, then copies the restored database from it.
+
+```sh
+anastroctl cluster backup restore [OPTIONS] --node <NODE>
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` |  |
+| `--target-time <TARGET_TIME>` | Recover to this moment (RFC 3339); default: the end of the archive. |
+
+## anastroctl cluster etcd
+
+The control plane's etcd cluster.
+
+```sh
+anastroctl cluster etcd [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`members`](#anastroctl-cluster-etcd-members) | The cluster's members. |
+| [`remove-member`](#anastroctl-cluster-etcd-remove-member) | Remove a node's member, for a node that won't come back. |
+
+## anastroctl cluster etcd members
+
+The cluster's members.
+
+```sh
+anastroctl cluster etcd members [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` | Node to ask (default: the first that answers). |
+
+## anastroctl cluster etcd remove-member
+
+Remove a node's member, for a node that won't come back.
+
+It no longer counts towards quorum. A node that does come back with its data gone joins as a new member on its own.
+
+```sh
+anastroctl cluster etcd remove-member [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+## anastroctl cluster storage
+
+Object stores.
+
+```sh
+anastroctl cluster storage [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`test`](#anastroctl-cluster-storage-test) | Check a store from a node: put, get, list and delete a probe object. |
+| [`migrate`](#anastroctl-cluster-storage-migrate) | Copy every object to another store, verified by BLAKE3. |
+
+## anastroctl cluster storage test
+
+Check a store from a node: put, get, list and delete a probe object.
+
+Also range-gets it and checks the store's clock. For the workspaces store, also mints runners' credentials and a presigned PUT, and proves neither can delete, overwrite or leave its org's prefix.
+
+```sh
+anastroctl cluster storage test [OPTIONS] <STORE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<STORE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` | Node to test from (default: the first that answers). |
+
+## anastroctl cluster storage migrate
+
+Copy every object to another store, verified by BLAKE3.
+
+Then points the config's features at it and keeps the old one read-only.
+
+```sh
+anastroctl cluster storage migrate [OPTIONS] --to <TO> <STORE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<STORE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--to <TO>` |  |
+| `-n, --node <NODE>` | Node to copy on: for a `local` store, the one that holds it. |
+
+## anastroctl cluster host
+
+Worker hosts: cordon, drain, rebalance.
+
+```sh
+anastroctl cluster host [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-cluster-host-list) | Hosts, their state and what their machines take. |
+| [`cordon`](#anastroctl-cluster-host-cordon) | No new machine lands on it (taint draining:NoSchedule). |
+| [`uncordon`](#anastroctl-cluster-host-uncordon) | Let machines land on it again. |
+| [`drain`](#anastroctl-cluster-host-drain) | Cordon it and move its machines to other hosts. |
+| [`rebalance`](#anastroctl-cluster-host-rebalance) | Even out the hosts. |
+
+## anastroctl cluster host list
+
+Hosts, their state and what their machines take.
+
+```sh
+anastroctl cluster host list [OPTIONS]
+```
+
+## anastroctl cluster host cordon
+
+No new machine lands on it (taint draining:NoSchedule).
+
+```sh
+anastroctl cluster host cordon [OPTIONS] <HOST>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<HOST>` |  |
+
+## anastroctl cluster host uncordon
+
+Let machines land on it again.
+
+```sh
+anastroctl cluster host uncordon [OPTIONS] <HOST>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<HOST>` |  |
+
+## anastroctl cluster host drain
+
+Cordon it and move its machines to other hosts.
+
+Each keeps running until another host has room for it, then live-moves there, `[machines.drain] parallel` at a time. One that can't live-move holds the drain; nothing is stopped without --allow-stop.
+
+```sh
+anastroctl cluster host drain [OPTIONS] <HOST>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<HOST>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--graceful` | Move them gracefully (checkpointed, booted there) instead. |
+| `--allow-stop` | A machine that can't live-move moves gracefully, and one with no room anywhere is stopped (it resumes on next use). |
+| `--no-wait` | Return once the moves are asked for, rather than once they're done. |
+| `--timeout <TIMEOUT>` | How long to wait for the host to run no machines, in seconds. Default: `1800`. |
+
+## anastroctl cluster host rebalance
+
+Even out the hosts.
+
+Live-moves machines, `[machines.drain] parallel` at a time per host, until no host's load is more than one machine's share above the mean.
+
+```sh
+anastroctl cluster host rebalance [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--no-wait` | Return once it's asked for, rather than once it's done. |
+| `--timeout <TIMEOUT>` | How long to wait for it to finish, in seconds. Default: `1800`. |
+
+## anastroctl cluster fs
+
+The workspace filesystem: GC, and reindexing after a restore.
+
+```sh
+anastroctl cluster fs [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`status`](#anastroctl-cluster-fs-status) | Whether GC waits for a reindex after a restore, and its last pass. |
+| [`reindex`](#anastroctl-cluster-fs-reindex) | Rebuild the location index from the pack indexes in the workspaces store. |
+| [`gc`](#anastroctl-cluster-fs-gc) | The last GC pass in full: what it tombstoned and deleted. |
+
+## anastroctl cluster fs status
+
+Whether GC waits for a reindex after a restore, and its last pass.
+
+```sh
+anastroctl cluster fs status [OPTIONS]
+```
+
+## anastroctl cluster fs reindex
+
+Rebuild the location index from the pack indexes in the workspaces store.
+
+For objects written since &lt;T&gt; (after a restore to T). GC pauses and runs it first on its next pass.
+
+```sh
+anastroctl cluster fs reindex [OPTIONS] --since <SINCE>
+```
+
+| Option | Description |
+| --- | --- |
+| `--since <SINCE>` | RFC 3339. |
+
+## anastroctl cluster fs gc
+
+The last GC pass in full: what it tombstoned and deleted.
+
+With --now, the schedd leader runs a pass now, and this waits for it; it fails if the pass reports errors.
+
+```sh
+anastroctl cluster fs gc [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--now` | Run a pass now rather than on [filesystem.gc] schedule. |
+| `--no-wait` | Return once the pass is asked for. |
+| `--timeout <TIMEOUT>` | How long to wait for the pass. Default: `10m`. |
+
+## anastroctl node
+
+Nodes: their status, services and logs, and resetting one.
+
+```sh
+anastroctl node [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-node-list) | Registered control-plane nodes. |
+| [`status`](#anastroctl-node-status) | Each node's health, version and alerts. |
+| [`services`](#anastroctl-node-services) | The services each node runs, and their state. |
+| [`logs`](#anastroctl-node-logs) | A service's journal on one node. |
+| [`restart`](#anastroctl-node-restart) | Restart a service on one node. |
+| [`reset`](#anastroctl-node-reset) | Make a node forget its cluster and reboot into maintenance mode. |
+| [`inspect`](#anastroctl-node-inspect) | What a node in maintenance mode reports: disks and interfaces, for its node file. |
+
+Operator options, accepted before or after the subcommand:
+
+| Option | Description |
+| --- | --- |
+| `-C, --dir <DIR>` | Config repo containing anastro.toml and nodes/. Default: `.`. Env: `ANASTRO_CONFIG_DIR`. |
+| `--operator-key <OPERATOR_KEY>` | Key that signs configs (default: operator.key next to the client file). Env: `ANASTRO_OPERATOR_KEY`. |
+| `--identity <IDENTITY>` | age identity that decrypts secrets.age (default: age.key next to the client file). Env: `ANASTRO_AGE_IDENTITY`. |
+| `--as-operator` | Reach nodes with the operator key instead of this device's key. Nodes admit their config's operator keys as admins on the node API, so this works before anyone has logged in, or with the cluster's database down. |
+
+## anastroctl node list
+
+Registered control-plane nodes.
+
+```sh
+anastroctl node list [OPTIONS]
+```
+
+## anastroctl node status
+
+Each node's health, version and alerts.
+
+As its machined sees it (the node API, so with apid or Postgres down too): its services, and in HA mode its etcd member and Postgres replication, which is what an upgrade waits for. The API column is what its apid answers.
+
+```sh
+anastroctl node status [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
+
+## anastroctl node services
+
+The services each node runs, and their state.
+
+```sh
+anastroctl node services [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODES>` | Only these nodes (default: all in the context). |
+
+## anastroctl node logs
+
+A service's journal on one node.
+
+```sh
+anastroctl node logs [OPTIONS] --node <NODE> <SERVICE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<SERVICE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` |  |
+| `-f, --follow` | Keep printing new entries. |
+| `--lines <LINES>` | How many past entries to print first. Default: `100`. |
+
+## anastroctl node restart
+
+Restart a service on one node.
+
+```sh
+anastroctl node restart [OPTIONS] --node <NODE> <SERVICE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<SERVICE>` | A service from `anastroctl node services`: apid, postgres, etcd, relay. |
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` |  |
+
+## anastroctl node reset
+
+Make a node forget its cluster and reboot into maintenance mode.
+
+It forgets its config, secrets, etcd and Postgres data and keeps its key, for `cluster apply -n <node> --maintenance <ticket>`. In HA mode it hands off the Postgres primary first, and rejoins like a replaced node.
+
+```sh
+anastroctl node reset [OPTIONS] --node <NODE>
+```
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` |  |
+| `--full` | Also forget its key and make /var again, with a new key sealed to the TPM: it comes back as a new machine would, as a new endpoint. |
+| `--force` | Reset it even if the other etcd members wouldn't keep quorum without it, or its Postgres primary can't be handed off. |
+| `--allow-stop` | Its machines are live-moved off it first; one that can't moves gracefully, and one with no room anywhere is stopped. |
+| `--yes` | Yes, erase it. |
+
+## anastroctl node inspect
+
+What a node in maintenance mode reports: disks and interfaces, for its node file.
+
+```sh
+anastroctl node inspect [OPTIONS] <TICKET>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TICKET>` | The ticket the node prints on its console. |
+
+## anastroctl api
+
+Raw cluster API calls over iroh.
+
+```sh
+anastroctl api [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`get`](#anastroctl-api-get) | GET a path and print the response body. |
+
+## anastroctl api get
+
+GET a path and print the response body.
+
+```sh
+anastroctl api get [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-n, --node <NODE>` | Node to ask (default: the first in the context). |

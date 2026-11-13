@@ -1,7 +1,7 @@
 //! Named object stores (§12): a `[storage.<name>]` as an `object_store`
 //! client, the object layout, runners' lease-scoped credentials and
 //! per-pack presigned PUTs (§12.3), and the store checks and migration
-//! `anastroctl storage` runs on a node (§12.4).
+//! `anastroctl cluster storage` runs on a node (§12.4).
 //!
 //! Root credentials come from the node's secrets and stay on the control
 //! plane: `schedd` collects garbage with them, `apid` mints and presigns with

@@ -41,9 +41,9 @@ through it; in short:
 nix build .#nixosConfigurations.node-x86_64.config.system.build.iso   # the installer
 cargo install --path crates/anastroctl                                # the CLI
 cp -r examples/single-node ~/my-cluster                               # a config repo
-anastroctl maintenance <ticket>                                       # what the booted node has
-anastroctl apply -n node1 --maintenance <ticket>                      # install it
-anastroctl bootstrap                                                  # start the cluster
+anastroctl node inspect <ticket>                                       # what the booted node has
+anastroctl cluster apply -n node1 --maintenance <ticket>                      # install it
+anastroctl cluster bootstrap                                                  # start the cluster
 anastroctl ui                                                         # open the web UI
 ```
 

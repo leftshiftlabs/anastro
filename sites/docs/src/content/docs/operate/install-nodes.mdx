@@ -27,7 +27,7 @@ DHCP until the node has a config. From your workstation, on a network that reach
 over UDP 7444:
 
 ```sh
-anastroctl maintenance <ticket>
+anastroctl node inspect <ticket>
 ```
 
 It prints the node's endpoint ID, version, memory, whether it has `/dev/kvm` (needed for the
@@ -44,7 +44,7 @@ new machines on a network you control until they're installed.
 The usual way, over the network:
 
 ```sh
-anastroctl apply -n cp1 --maintenance <ticket>
+anastroctl cluster apply -n cp1 --maintenance <ticket>
 ```
 
 The first config vouches for itself: it must list the operator key that signs it in
@@ -59,14 +59,14 @@ For a node you can't reach yet, sign its config into a file and attach it on a d
 `ANASTROCFG`:
 
 ```sh
-anastroctl config sign -n cp1 -o config.json
+anastroctl cluster config sign -n cp1 -o config.json
 mkfs.vfat -n ANASTROCFG /dev/sdX        # a USB stick, or a small virtual disk
 # copy config.json to the root of that filesystem
 ```
 
 A node in maintenance mode takes `config.json` from that disk and installs as above. A config
 signed this way isn't pinned to the node's key, so its peers won't send it secrets: finish with
-`anastroctl unseal -n cp1` once it's reachable, then a normal `anastroctl apply`. After a
+`anastroctl cluster unseal -n cp1` once it's reachable, then a normal `anastroctl cluster apply`. After a
 [reset](/operate/recovery/#reset-a-node) that kept its key, a node ignores `ANASTROCFG` disks.
 
 ## What the install does
@@ -95,23 +95,23 @@ comes back from its peers and backups. On a single node, that means a [restore](
 
 1. **Write the config repo** with three control-plane node files, each with a static address on
    `network.private.cidr` (see [the config repo](/operate/config-repo/)). Put your
-   `anastroctl operator-key id` in `cluster.operator_keys` and your `anastroctl secret identity` in
+   `anastroctl cluster key operator` in `cluster.operator_keys` and your `anastroctl cluster key age` in
    `[secrets] recipients`.
 
 2. **Make the secrets bundle:**
 
    ```sh
-   anastroctl secret init
-   anastroctl secret set storage/backups/access_key_id       # one per secret your config references
-   anastroctl validate
+   anastroctl cluster bundle init
+   anastroctl cluster bundle set storage/backups/access_key_id       # one per secret your config references
+   anastroctl cluster validate
    ```
 
 3. **Boot all three nodes** from the [installer](/operate/build-images/). For each, read its
    ticket from the console and run:
 
    ```sh
-   anastroctl maintenance <ticket>                # fill in install_disk and the interface's mac
-   anastroctl apply -n cp1 --maintenance <ticket>
+   anastroctl node inspect <ticket>                # fill in install_disk and the interface's mac
+   anastroctl cluster apply -n cp1 --maintenance <ticket>
    ```
 
    Add each printed entry to your client file. Each node installs, reboots, and waits, sealed.
@@ -119,7 +119,7 @@ comes back from its peers and backups. On a single node, that means a [restore](
 4. **Bring the cluster up:**
 
    ```sh
-   anastroctl bootstrap
+   anastroctl cluster bootstrap
    ```
 
    `bootstrap` sends every node the secrets its config needs, applies each node its config pinned
@@ -129,8 +129,8 @@ comes back from its peers and backups. On a single node, that means a [restore](
 5. **Check it:**
 
    ```sh
-   anastroctl status --as-operator
-   anastroctl postgres status --as-operator
+   anastroctl node status --as-operator
+   anastroctl cluster postgres status --as-operator
    ```
 
 </Steps>
@@ -145,7 +145,7 @@ A 5-node cluster is the same with five node files. To add worker-only nodes, see
 Postgres, etcd, upgrades), and on the cluster API for listing, cordoning and draining hosts.
 
 :::caution[Current gap]
-The first web and CLI admin is the device whose endpoint ID (`anastroctl device id`) is in
+The first web and CLI admin is the device whose endpoint ID (`anastroctl account device id`) is in
 `/var/lib/anastro-bootstrap/admin` on a control-plane node. The image has no shell or SSH, so on
 installed hardware there's no supported way to write that file yet. Signing in a second device
 (`anastroctl login`) also needs an `https://` API endpoint, which you'd have to put in front of the

@@ -26,7 +26,7 @@ pub enum TokenKind {
     Thread,
     /// An agent inside a machine (opt-in).
     Machine,
-    /// `anastroctl inference token`: a user's own Pi sessions.
+    /// `anastroctl inference token create`: a user's own Pi sessions.
     Personal,
 }
 

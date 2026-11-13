@@ -16,7 +16,7 @@ test("sign in, make a project, a thread and a machine", async ({ page }) => {
   expect(code).toMatch(/^[0-9A-Z]{3}-[0-9A-Z]{3}$/);
   const pending = sql(`select name from auth.web_logins where code = '${code.replace("-", "")}'`);
   expect(pending).toMatch(/ on /);
-  // What `anastroctl sessions approve` does, from the first admin's device.
+  // What `anastroctl account session approve` does, from the first admin's device.
   sql(
     `update auth.web_logins set approved_by = (select id from auth.users where name = 'admin'), ` +
       `approved_via = 'e2e', approved_at = now() where code = '${code.replace("-", "")}'`,

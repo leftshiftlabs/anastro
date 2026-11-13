@@ -33,7 +33,7 @@ fn secretd(state: &AppState) -> Result<&Client, ApiError> {
     state.secrets.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "the cluster secret store isn't on this node: it needs [secrets] store and secrets/kek (`anastroctl secret init`, then `anastroctl unseal`)",
+            "the cluster secret store isn't on this node: it needs [secrets] store and secrets/kek (`anastroctl cluster bundle init`, then `anastroctl cluster unseal`)",
         )
     })
 }
@@ -166,7 +166,7 @@ async fn reveal_cluster_secret(
 }
 
 /// Re-wrap every data key the previous KEK wrapped with this node's KEK
-/// (§8.3), once `anastroctl unseal` has given the node both. Safe to run
+/// (§8.3), once `anastroctl cluster unseal` has given the node both. Safe to run
 /// on every node at once; done when `remaining` is 0.
 #[utoipa::path(
     post,

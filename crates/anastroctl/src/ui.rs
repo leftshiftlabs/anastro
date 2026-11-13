@@ -222,11 +222,7 @@ impl Proxy {
     /// Answer `GET /.anastroctl/nodes` with the context's nodes, as a phone's
     /// code carries them (`crate::phone`).
     pub fn with_nodes(mut self, context: &crate::remote::Context) -> Self {
-        let nodes: Vec<_> = context
-            .nodes
-            .iter()
-            .map(crate::phone::Node::from)
-            .collect();
+        let nodes: Vec<_> = context.nodes.iter().map(crate::phone::Node::from).collect();
         self.nodes = Some(serde_json::to_string(&nodes).expect("serializable"));
         self
     }
@@ -625,6 +621,7 @@ mod tests {
             }],
             https_api: None,
             org: None,
+            project: None,
         };
         let proxy = Arc::new(
             Proxy::new(addr, connect, None)

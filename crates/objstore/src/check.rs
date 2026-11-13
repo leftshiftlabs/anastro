@@ -1,4 +1,4 @@
-//! `anastroctl storage test` and `storage migrate` (§12.4), run on a node
+//! `anastroctl cluster storage test` and `storage migrate` (§12.4), run on a node
 //! with the store's root credentials.
 
 use std::sync::Arc;

@@ -1,4 +1,4 @@
-//! `anastroctl fs`: the workspace filesystem's GC and restore state (§13.12,
+//! `anastroctl cluster fs`: the workspace filesystem's GC and restore state (§13.12,
 //! §13.14), and snapshots compared and read (§13.11).
 
 use std::time::Duration;
@@ -17,17 +17,19 @@ use crate::remote::Session;
 pub enum FsCmd {
     /// Whether GC waits for a reindex after a restore, and its last pass.
     Status,
-    /// Rebuild the location index from the pack indexes in the workspaces
-    /// store, for objects written since <T> (after a restore to T). GC pauses
-    /// and runs it first on its next pass.
+    /// Rebuild the location index from the pack indexes in the workspaces store.
+    ///
+    /// For objects written since <T> (after a restore to T). GC pauses and
+    /// runs it first on its next pass.
     Reindex {
         /// RFC 3339.
         #[arg(long, value_parser = crate::rfc3339)]
         since: OffsetDateTime,
     },
-    /// The last GC pass in full: what it tombstoned and deleted. With --now,
-    /// the schedd leader runs a pass now, and this waits for it; it fails if
-    /// the pass reports errors.
+    /// The last GC pass in full: what it tombstoned and deleted.
+    ///
+    /// With --now, the schedd leader runs a pass now, and this waits for it;
+    /// it fails if the pass reports errors.
     Gc {
         /// Run a pass now rather than on [filesystem.gc] schedule.
         #[arg(long)]
@@ -39,9 +41,14 @@ pub enum FsCmd {
         #[arg(long, value_parser = humantime::parse_duration, default_value = "10m")]
         timeout: Duration,
     },
-    /// What changed between two snapshots (§13.11), computed on a worker
-    /// host: a unified diff of the text files and a line for every other
-    /// change.
+}
+
+#[derive(Subcommand)]
+pub enum SnapshotCmd {
+    /// What changed between two snapshots (§13.11).
+    ///
+    /// Computed on a worker host: a unified diff of the text files and a
+    /// line for every other change.
     Diff {
         from: String,
         /// Default: the machine's head.
@@ -118,9 +125,9 @@ async fn entry(
         .await
 }
 
-async fn browse(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
+pub async fn browse(session: &Session, cmd: SnapshotCmd) -> anyhow::Result<()> {
     match cmd {
-        FsCmd::Diff {
+        SnapshotCmd::Diff {
             from,
             to,
             machine,
@@ -157,7 +164,7 @@ async fn browse(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
             }
             eprintln!("{} -> {}: {} changes", d.from, d.to, d.changes.len());
         }
-        FsCmd::Cat {
+        SnapshotCmd::Cat {
             fs_id,
             path,
             machine,
@@ -178,7 +185,7 @@ async fn browse(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
                 );
             }
         }
-        FsCmd::Ls {
+        SnapshotCmd::Ls {
             fs_id,
             path,
             machine,
@@ -195,9 +202,6 @@ async fn browse(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
             if e.truncated {
                 eprintln!("(more entries than listed)");
             }
-        }
-        FsCmd::Status | FsCmd::Reindex { .. } | FsCmd::Gc { .. } => {
-            unreachable!("not a browse command")
         }
     }
     Ok(())
@@ -297,7 +301,6 @@ pub async fn run(session: &Session, cmd: FsCmd) -> anyhow::Result<()> {
             no_wait,
             timeout,
         } => return gc(session, now, no_wait, timeout).await,
-        cmd => return browse(session, cmd).await,
     };
     print(&st);
     Ok(())

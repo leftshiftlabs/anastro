@@ -23,22 +23,22 @@ recipients = ["age1…", "age1…"]        # one per person who may decrypt it
 ```
 
 ```sh
-anastroctl secret identity            # your recipient (makes ~/.config/anastro/age.key)
-anastroctl secret init                # generate the cluster's own secrets the bundle lacks
-anastroctl secret set backup/encryption_key   # prompts without echo, or reads stdin
-openssl rand -hex 32 | anastroctl secret set backup/encryption_key
-anastroctl secret ls                  # paths only, never values
-anastroctl secret rm old/thing
+anastroctl cluster key age            # your recipient (makes ~/.config/anastro/age.key)
+anastroctl cluster bundle init                # generate the cluster's own secrets the bundle lacks
+anastroctl cluster bundle set backup/encryption_key   # prompts without echo, or reads stdin
+openssl rand -hex 32 | anastroctl cluster bundle set backup/encryption_key
+anastroctl cluster bundle list                  # paths only, never values
+anastroctl cluster bundle delete old/thing
 ```
 
 Config files refer to a secret by path: `"secret:storage/backups/access_key_id"`. Paths are
 lowercase letters, digits, `_` and `-`, separated by `/`.
 
-`secret init` generates, once each: the Postgres passwords (`postgres/*`), the workspace keys
+`cluster bundle init` generates, once each: the Postgres passwords (`postgres/*`), the workspace keys
 (`dwfs/root_key`, `dwfs/lease_signing_key`), the inference keys, the integration keys, the admin
 recovery key (`auth/recovery_key`) and the secret store's key (`secrets/kek`).
 
-The bundle is re-encrypted to the current recipients whenever `secret set`, `rm` or `init` changes
+The bundle is re-encrypted to the current recipients whenever `cluster bundle set`, `delete` or `init` changes
 it. Adding a recipient therefore takes effect on the next change.
 
 :::danger[Keep the bundle]
@@ -50,8 +50,8 @@ recipient, and the identities somewhere other than the cluster.
 ## Send secrets to nodes
 
 ```sh
-anastroctl unseal                     # every node in the context
-anastroctl unseal -n cp2
+anastroctl cluster unseal                     # every node in the context
+anastroctl cluster unseal -n cp2
 ```
 
 `unseal` sends each node the secrets its config (from the repo) references, plus the Postgres
@@ -65,8 +65,8 @@ on every boot. A service that uses a secret gets it as a systemd credential, and
 **To change a secret**, set it in the bundle, then send it:
 
 ```sh
-anastroctl secret set storage/backups/secret_access_key
-anastroctl unseal
+anastroctl cluster bundle set storage/backups/secret_access_key
+anastroctl cluster unseal
 ```
 
 **To add a secret a new config needs**, `unseal` before `apply`: `apply` refuses a config that
@@ -75,7 +75,7 @@ references a secret the node doesn't have.
 ## Sealed nodes
 
 A node whose config needs a secret it doesn't hold is **sealed**: it serves its node API but starts
-none of its services, and `anastroctl status` reports `secrets` failing. It starts them once it has
+none of its services, and `anastroctl node status` reports `secrets` failing. It starts them once it has
 everything.
 
 A sealed control-plane node also asks its peers. Every 5 seconds it shows each peer its signed
@@ -84,13 +84,13 @@ it's for another node in the same `control_plane`, and it's pinned to the endpoi
 replaced node in a 3-node cluster unseals itself once you `apply` it a config.
 
 A config is pinned when `apply` or `bootstrap` signs it with the endpoints in your client file.
-One signed with `anastroctl config sign` (for an `ANASTROCFG` disk) isn't, and its node waits for
-`anastroctl unseal`. A single node has no peers: after a reinstall, run `unseal` or `bootstrap`.
+One signed with `anastroctl cluster config sign` (for an `ANASTROCFG` disk) isn't, and its node waits for
+`anastroctl cluster unseal`. A single node has no peers: after a reinstall, run `unseal` or `bootstrap`.
 
 ## Rotate the secret store's key
 
 ```sh
-anastroctl secret rekey --kek
+anastroctl cluster bundle rekey --kek
 ```
 
 This writes a new `secrets/kek` into the bundle, sends it to every control-plane node, waits until
@@ -103,11 +103,11 @@ Besides the bundle, control-plane nodes run a secret store in Postgres, encrypte
 `secrets/kek` and served by `secretd`. It needs a signed-in cluster admin.
 
 ```sh
-anastroctl secret store ls
-anastroctl secret store set <path>              # stdin or a prompt
-anastroctl secret store get <path> --reveal     # needs a recent sign-in; audited
-anastroctl secret store rotate <path>           # 32 random bytes nobody sees
-anastroctl secret store rm <path>
+anastroctl cluster secret list
+anastroctl cluster secret set <path>              # stdin or a prompt
+anastroctl cluster secret get <path> --reveal     # needs a recent sign-in; audited
+anastroctl cluster secret rotate <path>           # 32 random bytes nobody sees
+anastroctl cluster secret delete <path>
 ```
 
 Every write, read and reveal is an audit event.

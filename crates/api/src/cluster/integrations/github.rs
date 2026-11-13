@@ -463,7 +463,7 @@ async fn link_github_installation(
     if !vouched {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "link an installation with the state its install started with (`anastroctl github install`), or as a cluster admin",
+            "link an installation with the state its install started with (`anastroctl github installation add`), or as a cluster admin",
         ));
     }
     Ok(Json(link(i, db, req.installation_id, org.id, me).await?))

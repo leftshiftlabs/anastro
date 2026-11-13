@@ -4,7 +4,7 @@
 //! and goes on archiving there, so every history stays restorable.
 //!
 //! In single mode one node does it all. A Patroni cluster is restored in three
-//! steps, which `anastroctl backup restore` runs: every node is **held**
+//! steps, which `anastroctl cluster backup restore` runs: every node is **held**
 //! (Patroni and `apid` stopped, the database set aside, a marker on /var that
 //! keeps them stopped across reboots); one node **restores**, wiping the
 //! cluster from etcd and bootstrapping a new one from the backup with Patroni's
@@ -310,7 +310,7 @@ async fn restore_ha(
 ) -> Result<u32, ApiError> {
     if !layout.restore_hold.exists() {
         return Err(conflict(
-            "hold every node first: `anastroctl backup restore` holds them all",
+            "hold every node first: `anastroctl cluster backup restore` holds them all",
         ));
     }
     if b.pgdata.exists() {

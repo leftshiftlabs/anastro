@@ -9,6 +9,46 @@ sidebar:
 threads and machines, and open the UI as yourself. This page covers setting it up. Every command
 and option is listed in the [CLI reference](/reference/cli/).
 
+## Find a command
+
+Start with the thing you're working on:
+
+- `thread`, `machine`, `project` and `org` cover daily work.
+- `account` manages your devices, browser sessions, passkeys, identities and API tokens.
+- `inference`, `github` and `mcp` manage integrations.
+- `cluster` manages the config repo, secrets bundle, database, backups and worker hosts.
+- `node` shows node health, versions, services and logs.
+
+Use `anastroctl <command> --help` to see its subcommands. For example,
+`anastroctl account device --help` lists device actions. Operator options such as `-C` and
+`--operator-key` appear in `cluster` and `node` help.
+
+Commands use singular nouns and explicit verbs, such as `account device list` and
+`inference token create`. Project commands take `--project <name-or-id>`; set
+`ANASTRO_PROJECT` or the client context's `project` to avoid repeating it.
+
+### Updating existing scripts
+
+The old top-level account and operator commands have moved. Update scripts to use these paths:
+
+| Previous command | Current command |
+| --- | --- |
+| `devices`, `sessions`, `passkeys`, `identities`, `tokens` | `account device`, `account session`, `account passkey`, `account identity`, `account token` |
+| `apply`, `bootstrap`, `unseal`, `upgrade`, `backup`, `postgres`, `storage` | The same command under `cluster` |
+| `secret identity`, `operator-key id` | `cluster key age`, `cluster key operator` |
+| `secret init`, `secret set`, `secret ls`, `secret rm` | `cluster bundle init`, `cluster bundle set`, `cluster bundle list`, `cluster bundle delete` |
+| `secret store` | `cluster secret` |
+| `health`, `status`, `version` | `node status` |
+| `bash`, `terminal`, `fs diff`, `fs cat`, `fs ls` | `machine exec`, `machine shell`, `machine diff`, `machine cat`, `machine ls` |
+| `machine destroy` | `machine delete` |
+| `inference add`, `inference token`, `inference tokens` | `inference account add`, `inference token create`, `inference token list` |
+| `project members <project> list` | `project member list --project <project>` |
+| `secrets bind <project>` | `project secret bind --project <project>` |
+| `thread rename`, `thread pin`, `thread snooze` | `thread set --title`, `thread set --pinned`, `thread set --snooze` |
+
+`node status` includes health, version, API health and git revision in one table. Scripts that read
+its output should select the named columns. Thread deletion now uses `--delete-machines`.
+
 ## Install it
 
 Build it from a clone of the repository, with a stable Rust toolchain:
@@ -41,6 +81,7 @@ nodes = [
 ]
 https_api = "https://anastro.example.com"   # needed to sign in a new device
 org       = "acme"                          # optional: the org commands act in
+project   = "api"                           # optional: the default project
 ```
 
 | Key | Meaning |
@@ -49,6 +90,7 @@ org       = "acme"                          # optional: the org commands act in
 | `nodes` | Each node's `name`, its `node_id` (the key iroh checks), its `relay`, and optional direct `addrs` |
 | `https_api` | The cluster's HTTPS address. `anastroctl login` goes through it, since a device that isn't signed in yet can't reach nodes; it must be `https://` (plain `http://` only to localhost) |
 | `org` | The org commands act in when `--org` doesn't say |
+| `project` | The project scoped commands use when neither `--project` nor `ANASTRO_PROJECT` says |
 
 Everything else goes to the nodes directly over [iroh](https://iroh.computer), so it works from
 anywhere the nodes' relays are reachable. Your device's key is created next to the client file, as
@@ -65,7 +107,7 @@ anastroctl login --name "work laptop"
 
 It prints a code and waits. Approve it from somewhere you're already signed in:
 
-- on another device: `anastroctl devices approve <code>`
+- on another device: `anastroctl account device approve <code>`
 - in the web UI: **Settings → Devices & sessions → Approve a device or browser**
 
 The approval shows the new device's name and a short ID, which `login` prints too: check they match
@@ -73,8 +115,8 @@ before you approve. Codes expire after 10 minutes. Once approved, the device is 
 
 ```sh
 anastroctl whoami          # who the cluster thinks this device is
-anastroctl devices list
-anastroctl devices revoke <device>   # by name or ID prefix
+anastroctl account device list
+anastroctl account device revoke <device>   # by name or ID prefix
 ```
 
 Your first device comes from your operator or an invite ([Teams](/using/teams/)).
@@ -89,9 +131,9 @@ opens the UI at `http://localhost:7480`, signed in as this device. See [The web 
 To sign in a browser elsewhere by its code instead, and to see your signed-in browsers:
 
 ```sh
-anastroctl sessions approve <code>
-anastroctl sessions list
-anastroctl sessions revoke <id>
+anastroctl account session approve <code>
+anastroctl account session list
+anastroctl account session revoke <id>
 ```
 
 ## Pick an org
@@ -107,7 +149,7 @@ anastroctl org list                    # your orgs and your role; marks the curr
 anastroctl --org acme project list     # projects and their IDs
 ```
 
-Thread and machine commands take a project's ID (`--project <project-id>`), from `project list`.
+Thread and machine commands accept a project's name or ID with `--project`, from `project list`.
 
 ## Tokens for scripts and CI
 
@@ -115,9 +157,9 @@ Thread and machine commands take a project's ID (`--project <project-id>`), from
 make an **API token** and send it to the cluster's HTTPS API as `Authorization: Bearer <token>`:
 
 ```sh
-anastroctl tokens create --name ci --ttl 30d --project api --scope read
-anastroctl tokens list
-anastroctl tokens revoke <id>
+anastroctl account token create --name ci --ttl 30d --project api --scope read
+anastroctl account token list
+anastroctl account token revoke <id>
 ```
 
 | Option | Effect |

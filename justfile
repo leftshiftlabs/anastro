@@ -204,7 +204,7 @@ s3-test: db-up
 cluster *args:
     nix/dev/cluster.sh {{args}}
 
-# anastroctl against the local VM cluster (or $ANASTROCONFIG): `just ctl health`.
+# anastroctl against the local VM cluster (or $ANASTROCONFIG): `just ctl node status`.
 # Its config repo is the cluster's, nix/clusters/<name>, unless -C or $ANASTRO_CONFIG_DIR says otherwise.
 ctl *args:
     #!/usr/bin/env bash

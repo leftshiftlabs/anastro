@@ -58,7 +58,7 @@ Write commit messages as one short sentence in the imperative, saying what the c
 no prefix or tag:
 
 ```
-Rotate the cluster KEK: anastroctl secret rekey --kek
+Rotate the cluster KEK: anastroctl cluster bundle rekey --kek
 Show the right panel toggle in page headers while the panel is closed
 Fix the notes lane step's use of an unset exit code
 ```

@@ -218,8 +218,8 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
             {login.code}
           </div>
           <div className="flex items-center gap-2">
-            <CodeBox className="flex-1">anastroctl sessions approve {login.code}</CodeBox>
-            <CopyButton text={`anastroctl sessions approve ${login.code}`} />
+            <CodeBox className="flex-1">anastroctl account session approve {login.code}</CodeBox>
+            <CopyButton text={`anastroctl account session approve ${login.code}`} />
           </div>
           <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
             <Spinner size="sm" /> Waiting for approval… The code expires at {new Date(login.expires_at).toLocaleTimeString()}.

@@ -8,21 +8,19 @@ sidebar:
 Every node checks itself every 30 seconds and reports what's failing and which alerts are raised.
 This page covers reading that with `anastroctl`, service logs, the built-in alerts, and exporting
 metrics to your own monitoring. Until a device is signed in, add `--as-operator` to the commands
-that use a node's API (all of them here but `nodes` and `fs status`).
+that use a node's API, such as `node status`, `node services` and `node logs`.
 
 ## Check the cluster
 
 ```sh
-anastroctl status            # each node: ok, or what's failing, and its alerts
-anastroctl health            # each node's API and database
-anastroctl version           # anastrod's version on each node
-anastroctl services          # each node's services and their state
+anastroctl node status            # health, version, API health, git revision and alerts
+anastroctl node services          # each node's services and their state
 ```
 
-Each takes `-n <node>`, repeatable, to ask only some nodes. `status` and `health` exit non-zero if
+Each takes `-n <node>`, repeatable, to ask only some nodes. `node status` exits non-zero if
 a node isn't healthy.
 
-`status` uses each node's own API, so it answers with `apid` or Postgres down. A node lists as
+`node status` uses each node's own API, so it answers with `apid` or Postgres down. A node lists as
 failing any service that isn't active, and:
 
 | Check | Failing when |
@@ -36,29 +34,30 @@ failing any service that isn't active, and:
 This is what an [upgrade](/operate/upgrades/) waits for. Alerts are reported beside it but don't
 make a node unhealthy.
 
-`health` asks each node's `apid` whether it's up and reaches the database.
+The API column asks each node's `apid` whether it's up and reaches the database. A dash means
+the API could not be reached, including when using an operator key that only the node API admits.
 
 More detail:
 
 ```sh
-anastroctl postgres status       # members, roles and replication lag
-anastroctl backup status         # base backups and WAL archiving
-anastroctl etcd members
-anastroctl hosts list            # hosts and what their machines take
-anastroctl fs status             # workspace GC
-anastroctl nodes                 # control-plane nodes registered with the cluster
+anastroctl cluster postgres status       # members, roles and replication lag
+anastroctl cluster backup status         # base backups and WAL archiving
+anastroctl cluster etcd members
+anastroctl cluster host list            # hosts and what their machines take
+anastroctl cluster fs status             # workspace GC
+anastroctl node list                 # control-plane nodes registered with the cluster
 ```
 
 ## Logs and restarts
 
 ```sh
-anastroctl logs -n cp1 apid                 # the last 100 entries
-anastroctl logs -n cp1 postgres -f          # and follow
-anastroctl logs -n cp1 schedd --lines 1000
-anastroctl restart -n cp1 apid
+anastroctl node logs -n cp1 apid                 # the last 100 entries
+anastroctl node logs -n cp1 postgres -f          # and follow
+anastroctl node logs -n cp1 schedd --lines 1000
+anastroctl node restart -n cp1 apid
 ```
 
-Service names are the ones `anastroctl services` lists: `apid`, `schedd`, `postgres`, `etcd`,
+Service names are the ones `anastroctl node services` lists: `apid`, `schedd`, `postgres`, `etcd`,
 `relay`, `agents`, `secretd`, `keyd`, `opd`, `hostagent`, `dwfsd`, and `postgres-other` during a
 Postgres major upgrade. In a 3- or 5-node cluster, `postgres` is Patroni.
 
@@ -77,7 +76,7 @@ Postgres major upgrade. In a 3- or 5-node cluster, `postgres` is Patroni.
 | `SecretStoreUnavailable` | `secretd` isn't running on a node with the secret store's key |
 
 Cluster-wide alerts come from the Postgres primary, which also records each raise and clear as an
-event. `anastroctl status` shows them under each node.
+event. `anastroctl node status` shows them under each node.
 
 ## Export metrics over OTLP
 
@@ -88,9 +87,9 @@ otlp_headers  = { authorization = "secret:observability/otlp_token" }
 ```
 
 ```sh
-printf 'Bearer %s' "$TOKEN" | anastroctl secret set observability/otlp_token
-anastroctl unseal
-anastroctl apply
+printf 'Bearer %s' "$TOKEN" | anastroctl cluster bundle set observability/otlp_token
+anastroctl cluster unseal
+anastroctl cluster apply
 ```
 
 Each node then pushes metrics after every round of checks to `<otlp_endpoint>/v1/metrics`, as OTLP
@@ -103,7 +102,7 @@ include:
 
 | Metric | Meaning |
 |---|---|
-| `anastro.node.healthy`, `anastro.node.failing{check}` | What `status` reports |
+| `anastro.node.healthy`, `anastro.node.failing{check}` | What `node status` reports |
 | `anastro.node.sealed` | 1 while the node lacks a secret |
 | `anastro.alert.active{alert}` | 1 while the alert is raised |
 | `anastro.postgres.primary`, `anastro.postgres.replica_lag_bytes` | Which node takes writes, and how far replicas are behind |

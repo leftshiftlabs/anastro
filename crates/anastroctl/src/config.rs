@@ -21,7 +21,7 @@ use crate::remote::{NodeRef, Session, problem};
 pub fn operator_key(path: &Path) -> anyhow::Result<SecretKey> {
     if !path.exists() {
         bail!(
-            "no operator key at {}; create one with `anastroctl operator-key id` and add it to cluster.operator_keys",
+            "no operator key at {}; create one with `anastroctl cluster key operator` and add it to cluster.operator_keys",
             path.display()
         );
     }

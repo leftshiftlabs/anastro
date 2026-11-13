@@ -1,5 +1,5 @@
 //! `anastro://enroll#<payload>`: the QR code a signed-in browser (Settings →
-//! Devices) or `anastroctl devices connect-phone` shows to connect a phone
+//! Devices) or `anastroctl account device connect-phone` shows to connect a phone
 //! (§15.7). The payload (`anastroctl_lib::phone`) is a pairing key enrolled
 //! for ten minutes and only to replace itself, and the nodes to reach, each
 //! by its relay and direct addresses. The app keeps the nodes as

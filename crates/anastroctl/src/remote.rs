@@ -32,6 +32,8 @@ pub struct Context {
     /// The org commands act in when `--org` doesn't say (§18.8); without
     /// either, your personal org.
     pub org: Option<String>,
+    /// Default project for scoped CLI commands, by name or ID.
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,6 +138,7 @@ impl Session {
                 nodes: Vec::new(),
                 https_api: None,
                 org: None,
+                project: None,
             },
             Path::new(""),
             As::Operator(Box::new(key)),
@@ -179,6 +182,22 @@ impl Session {
         body: Option<&serde_json::Value>,
     ) -> anyhow::Result<T> {
         self.call_on(NODE_ALPN, node, method, path, body).await
+    }
+
+    /// GET a node API response, keeping non-2xx bodies such as degraded health.
+    pub async fn get_node(
+        &self,
+        node: &NodeRef,
+        path: &str,
+    ) -> anyhow::Result<hyper::Response<hyper::body::Bytes>> {
+        let client = self
+            .client(node, NODE_ALPN)
+            .await
+            .map_err(|e| enrollment_hint(e, &node.name, self.as_operator))?;
+        client
+            .get(path)
+            .await
+            .map_err(|e| enrollment_hint(e, &node.name, self.as_operator))
     }
 
     async fn call_on<T: DeserializeOwned>(

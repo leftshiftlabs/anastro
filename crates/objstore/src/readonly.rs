@@ -10,7 +10,7 @@ use object_store::{
 };
 
 /// A store that refuses every write: runners' view of the workspaces store
-/// (§12.3), and a store `anastroctl storage migrate` copied from.
+/// (§12.3), and a store `anastroctl cluster storage migrate` copied from.
 #[derive(Debug)]
 pub struct ReadOnly(Arc<dyn ObjectStore>);
 

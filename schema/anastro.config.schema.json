@@ -268,7 +268,7 @@
           }
         },
         "operator_keys": {
-          "description": "Public keys (hex, as `anastroctl operator-key id` prints them) whose\nsignatures nodes accept on new configs (§4.4). Checked against the config a\nnode runs, so a config can rotate them.",
+          "description": "Public keys (hex, as `anastroctl cluster key operator` prints them) whose\nsignatures nodes accept on new configs (§4.4). Checked against the config a\nnode runs, so a config can rotate them.",
           "type": "array",
           "items": {
             "type": "string"
@@ -612,7 +612,7 @@
           ]
         },
         "read_only": {
-          "description": "Nothing writes to it: what `anastroctl storage migrate` leaves of the\nstore it copied from. No feature may use it.",
+          "description": "Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the\nstore it copied from. No feature may use it.",
           "type": "boolean"
         }
       },
@@ -1489,7 +1489,7 @@
           "default": []
         },
         "store": {
-          "description": "The cluster secret store (§8.2): each control-plane node with the KEK\n(`secrets/kek`) runs `secretd`, and `anastroctl secret store` reaches it.",
+          "description": "The cluster secret store (§8.2): each control-plane node with the KEK\n(`secrets/kek`) runs `secretd`, and `anastroctl cluster secret` reaches it.",
           "type": "boolean",
           "default": true
         }

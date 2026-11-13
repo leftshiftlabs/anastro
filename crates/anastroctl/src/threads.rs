@@ -21,9 +21,8 @@ use crate::remote::Session;
 pub enum ThreadCmd {
     /// Start a thread in a project, on a message if given.
     Create {
-        /// The project, by name (in the current org) or ID.
-        #[arg(long)]
-        project: String,
+        #[command(flatten)]
+        project: crate::orgs::ProjectScope,
         #[arg(long, default_value = "")]
         title: String,
         /// The model to ask the inference gateway for.
@@ -35,15 +34,16 @@ pub enum ThreadCmd {
         message: Option<String>,
     },
     /// A project's threads, newest first.
+    #[command(alias = "ls")]
     List {
-        /// The project, by name (in the current org) or ID.
-        #[arg(long)]
-        project: String,
+        #[command(flatten)]
+        project: crate::orgs::ProjectScope,
         #[arg(long)]
         archived: bool,
     },
     /// A thread: its state, its machines and its log, oldest first.
-    Show {
+    #[command(alias = "show")]
+    Get {
         thread: Uuid,
         /// A side branch a rollback left (`branches`), instead of the current one.
         #[arg(long)]
@@ -52,24 +52,37 @@ pub enum ThreadCmd {
         #[arg(long)]
         all: bool,
     },
-    /// Give it a new title.
-    Rename {
+    /// Change its title or access, or your own view of it: pinned, settled, snoozed.
+    #[command(group(clap::ArgGroup::new("changes")
+        .required(true)
+        .multiple(true)
+        .args(["title", "access", "pinned", "settled", "snooze", "wake"])))]
+    Set {
         thread: Uuid,
-        title: String,
+        /// A new title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Supervised or full access: its next tool call goes by the new mode.
+        #[arg(long, value_enum)]
+        access: Option<Access>,
+        /// Pin it to the top of your list, or not (yours alone, as the rest).
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+        pinned: Option<bool>,
+        /// Settle it: out of your way until its next activity.
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+        settled: Option<bool>,
+        /// Snooze it for a while, e.g. `3h` or `2days`.
+        #[arg(long, value_parser = humantime::parse_duration, value_name = "FOR", conflicts_with = "wake")]
+        snooze: Option<Duration>,
+        /// End its snooze now.
+        #[arg(long)]
+        wake: bool,
     },
-    /// Switch it between supervised and full access: its next tool call
-    /// goes by the new mode.
-    Access {
-        thread: Uuid,
-        #[arg(value_enum)]
-        access: Access,
-    },
-    /// Send a message: it starts work if the thread is idle, and runs after
-    /// the current work otherwise.
-    Send {
-        thread: Uuid,
-        message: String,
-    },
+    /// Send a message.
+    ///
+    /// It starts work if the thread is idle, and runs after the current work
+    /// otherwise.
+    Send { thread: Uuid, message: String },
     /// Steer the running work (§14.6).
     Steer {
         thread: Uuid,
@@ -77,8 +90,9 @@ pub enum ThreadCmd {
         #[arg(long, value_enum, default_value = "next-round")]
         mode: Mode,
     },
-    /// Wait until the thread is idle (or `--status`); fails if its run
-    /// failed, or on the timeout.
+    /// Wait until the thread is idle (or `--status`).
+    ///
+    /// Fails if its run failed, or on the timeout.
     Wait {
         thread: Uuid,
         #[arg(long, value_enum, default_value = "idle")]
@@ -95,24 +109,22 @@ pub enum ThreadCmd {
         #[arg(long)]
         branch: Option<i64>,
     },
-    /// A new thread from this one's log up to an entry, with copies of its
-    /// machines as they were there.
+    /// A new thread from this one's log up to an entry.
+    ///
+    /// It gets copies of this one's machines as they were there.
     Fork {
         thread: Uuid,
         entry: i64,
         #[arg(long)]
         title: Option<String>,
     },
-    /// Ask a side question (T3 Code's `/side`): a side chat forked from the
-    /// thread's latest stable point, listed under it, while it keeps working.
-    Side {
-        thread: Uuid,
-        question: String,
-    },
+    /// Ask a side question while it keeps working.
+    ///
+    /// A side chat (T3 Code's `/side`) forked from the thread's latest stable
+    /// point, listed under it.
+    Side { thread: Uuid, question: String },
     /// The thread's side chats, newest first.
-    SideChats {
-        thread: Uuid,
-    },
+    SideChats { thread: Uuid },
     /// Start a new context with the next message; the log stays.
     Clear {
         thread: Uuid,
@@ -131,57 +143,26 @@ pub enum ThreadCmd {
         remember: bool,
     },
     /// Stop the current work and withdraw what was queued.
-    Abort {
-        thread: Uuid,
-    },
+    Abort { thread: Uuid },
     /// Continue a run that ended without an answer.
-    Retry {
-        thread: Uuid,
-    },
+    Retry { thread: Uuid },
     /// Archive it: its work stops and its tokens are revoked.
-    Archive {
-        thread: Uuid,
-    },
-    /// Delete it for good: its work stops, its machines are detached (and
-    /// keep running) and its log goes. Threads forked from it stay.
+    Archive { thread: Uuid },
+    /// Delete it for good.
+    ///
+    /// Its work stops, its machines are detached (and keep running) and its
+    /// log goes. Threads forked from it stay.
+    #[command(alias = "rm")]
     Delete {
         thread: Uuid,
-        /// Destroy the machines attached to it instead of detaching them.
+        /// Delete the machines attached to it instead of detaching them.
         #[arg(long)]
-        destroy_machines: bool,
+        delete_machines: bool,
     },
     /// Take it over: from now on it acts as you.
-    Takeover {
-        thread: Uuid,
-    },
+    Takeover { thread: Uuid },
     /// Take it out of the archive.
-    Unarchive {
-        thread: Uuid,
-    },
-    /// Pin it to the top of your list (yours alone, as the rest down to `wake`).
-    Pin {
-        thread: Uuid,
-    },
-    Unpin {
-        thread: Uuid,
-    },
-    /// Settle it: out of your way until its next activity.
-    Settle {
-        thread: Uuid,
-    },
-    Unsettle {
-        thread: Uuid,
-    },
-    /// Snooze it for a while, e.g. `3h` or `2days`.
-    Snooze {
-        thread: Uuid,
-        #[arg(value_parser = humantime::parse_duration)]
-        r#for: Duration,
-    },
-    /// End its snooze now.
-    Wake {
-        thread: Uuid,
-    },
+    Unarchive { thread: Uuid },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -386,7 +367,7 @@ pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow
             access,
             message,
         } => {
-            let project = crate::orgs::project_id(session, org, &project).await?;
+            let project = crate::orgs::project_id(session, org, project.name(session)?).await?;
             let body = json!({
                 "project": project,
                 "title": title,
@@ -403,7 +384,7 @@ pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow
             println!("{} ({})", t.thread.id, status(t.thread.status));
         }
         ThreadCmd::List { project, archived } => {
-            let project = crate::orgs::project_id(session, org, &project).await?;
+            let project = crate::orgs::project_id(session, org, project.name(session)?).await?;
             let list: Vec<Thread> = session
                 .call(
                     None,
@@ -423,7 +404,7 @@ pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow
                 );
             }
         }
-        ThreadCmd::Show {
+        ThreadCmd::Get {
             thread,
             branch,
             all,
@@ -515,36 +496,65 @@ pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow
                 }
             }
         }
-        ThreadCmd::Rename { thread, title } => {
-            let d: ThreadDetail = session
-                .call(
-                    None,
-                    Method::PATCH,
-                    &format!("/v1/threads/{thread}"),
-                    Some(&json!({ "title": title })),
-                )
-                .await?;
-            println!("{}", d.thread.title);
-        }
-        ThreadCmd::Access { thread, access } => {
-            let access = match access {
-                Access::Full => ThreadAccess::Full,
-                Access::Supervised => ThreadAccess::Supervised,
-            };
-            let d: ThreadDetail = session
-                .call(
-                    None,
-                    Method::PATCH,
-                    &format!("/v1/threads/{thread}"),
-                    Some(&json!({ "access": access })),
-                )
-                .await?;
-            println!(
-                "{}",
-                serde_json::to_value(d.thread.access)?
-                    .as_str()
-                    .unwrap_or("")
-            );
+        ThreadCmd::Set {
+            thread,
+            title,
+            access,
+            pinned,
+            settled,
+            snooze,
+            wake,
+        } => {
+            let mut patch = serde_json::Map::new();
+            if let Some(title) = title {
+                patch.insert("title".into(), json!(title));
+            }
+            if let Some(access) = access {
+                let access = match access {
+                    Access::Full => ThreadAccess::Full,
+                    Access::Supervised => ThreadAccess::Supervised,
+                };
+                patch.insert("access".into(), json!(access));
+            }
+            let mut state = serde_json::Map::new();
+            if let Some(pinned) = pinned {
+                state.insert("pinned".into(), json!(pinned));
+            }
+            if let Some(settled) = settled {
+                state.insert("settled".into(), json!(settled));
+            }
+            if let Some(d) = snooze {
+                let until = time::OffsetDateTime::now_utc() + d;
+                state.insert("snoozed_until".into(), json!(until.format(&Rfc3339)?));
+            }
+            if wake {
+                state.insert("snoozed_until".into(), Value::Null);
+            }
+            if patch.is_empty() && state.is_empty() {
+                anyhow::bail!(
+                    "nothing to set: pass --title, --access, --pinned, --settled, --snooze or --wake"
+                );
+            }
+            if !patch.is_empty() {
+                let d: ThreadDetail = session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("/v1/threads/{thread}"),
+                        Some(&Value::Object(patch)),
+                    )
+                    .await?;
+                println!(
+                    "{} ({})",
+                    d.thread.title,
+                    serde_json::to_value(d.thread.access)?
+                        .as_str()
+                        .unwrap_or("")
+                );
+            }
+            if !state.is_empty() {
+                mark(session, thread, Value::Object(state)).await?;
+            }
         }
         ThreadCmd::Send { thread, message } => {
             let s: Submitted = session
@@ -736,7 +746,7 @@ pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow
         ThreadCmd::Archive { thread } => stop(session, thread, "archive").await?,
         ThreadCmd::Delete {
             thread,
-            destroy_machines,
+            delete_machines: destroy_machines,
         } => {
             let d: DeletedThread = session
                 .call(
@@ -780,24 +790,6 @@ pub async fn run(session: &Session, org: Option<&str>, cmd: ThreadCmd) -> anyhow
             println!("acting as {}", t.acting_as);
         }
         ThreadCmd::Unarchive { thread } => stop(session, thread, "unarchive").await?,
-        ThreadCmd::Pin { thread } => mark(session, thread, json!({ "pinned": true })).await?,
-        ThreadCmd::Unpin { thread } => mark(session, thread, json!({ "pinned": false })).await?,
-        ThreadCmd::Settle { thread } => mark(session, thread, json!({ "settled": true })).await?,
-        ThreadCmd::Unsettle { thread } => {
-            mark(session, thread, json!({ "settled": false })).await?
-        }
-        ThreadCmd::Snooze { thread, r#for } => {
-            let until = time::OffsetDateTime::now_utc() + r#for;
-            mark(
-                session,
-                thread,
-                json!({ "snoozed_until": until.format(&Rfc3339)? }),
-            )
-            .await?
-        }
-        ThreadCmd::Wake { thread } => {
-            mark(session, thread, json!({ "snoozed_until": null })).await?
-        }
     }
     Ok(ExitCode::SUCCESS)
 }

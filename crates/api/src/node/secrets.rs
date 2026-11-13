@@ -1,5 +1,5 @@
 //! Secrets on a node (§8). The operator sends a node the secrets its config
-//! needs (`anastroctl unseal`); the node keeps each one sealed with
+//! needs (`anastroctl cluster unseal`); the node keeps each one sealed with
 //! `systemd-creds` (to the TPM when there is one) and unseals them itself on
 //! every boot. Until it has all of them it is sealed: nothing that needs one
 //! starts.
@@ -72,7 +72,7 @@ impl Secrets {
                 tracing::error!(
                     file = %file.display(),
                     error = %String::from_utf8_lossy(&out.stderr).trim(),
-                    "can't unseal a secret; send it again with `anastroctl unseal`"
+                    "can't unseal a secret; send it again with `anastroctl cluster unseal`"
                 );
                 continue;
             }

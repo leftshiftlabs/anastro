@@ -66,7 +66,7 @@ export function PullRequestsUnavailable({ error, retry }: { error: unknown; retr
       : status === 409
         ? [
             "This cluster has no GitHub App yet",
-            "A cluster admin registers it (Settings → Integrations → GitHub, or anastroctl github app create), and an org admin installs it on the org's repositories (anastroctl github install).",
+            "A cluster admin registers it (Settings → Integrations → GitHub, or anastroctl github app create), and an org admin installs it on the org's repositories (anastroctl github installation add).",
           ]
         : ["Pull requests unavailable", null];
   return (

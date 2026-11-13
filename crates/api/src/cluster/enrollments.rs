@@ -283,7 +283,7 @@ const RECOVERY_SKEW: i64 = 300;
 
 /// A recovery link for a cluster admin (the first, by default) who lost
 /// every passkey and device, asked for by whoever holds the operator
-/// bundle (`anastroctl recover --secrets secrets.age`, §18.3): the request
+/// bundle (`anastroctl cluster recover --secrets secrets.age`, §18.3): the request
 /// is signed with its `auth/recovery_key`, which no node holds, recently,
 /// and once.
 #[utoipa::path(
@@ -310,7 +310,7 @@ async fn operator_recovery(
     let key = state.auth.recovery_key.ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "this cluster has no auth/recovery_public_key: run `anastroctl secret init`, then `anastroctl unseal`",
+            "this cluster has no auth/recovery_public_key: run `anastroctl cluster bundle init`, then `anastroctl cluster unseal`",
         )
     })?;
     let b64 = |s: &str| data_encoding::BASE64URL_NOPAD.decode(s.as_bytes()).ok();

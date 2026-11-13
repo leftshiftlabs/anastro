@@ -52,12 +52,12 @@ with subtest("maintenance mode, the store from the ISO's files through dm-verity
     )
     assert named == sorted(node1.succeed(STORE_PARTS).split()), named
     assert all(d.startswith("loop") for d in named), named
-    info = node1.succeed(f"{ctl} maintenance {ticket}")
+    info = node1.succeed(f"{ctl} node inspect {ticket}")
     print(info)
     assert node_id in info and "vda" in info and "installer:" in info, info
 
 with subtest("installing from the ISO"):
-    out = node1.succeed(f"{ctl} -C /etc/anastro-repo apply -n node1 --maintenance {ticket}")
+    out = node1.succeed(f"{ctl} -C /etc/anastro-repo cluster apply -n node1 --maintenance {ticket}")
     print(out)
     assert "node1: adopted its config; installed to /dev/vda, rebooting into it" in out, out
 

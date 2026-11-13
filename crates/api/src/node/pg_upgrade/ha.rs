@@ -809,7 +809,7 @@ pub(super) async fn switch(
     let _applying = state.config.applying.lock().await;
     let Some(u) = read(h.layout).upgrade else {
         return Err(conflict(
-            "no major upgrade under way: `anastroctl postgres upgrade start`",
+            "no major upgrade under way: `anastroctl cluster postgres upgrade start`",
         ));
     };
     let (want, from, to) = match dir {
@@ -843,7 +843,7 @@ pub(super) async fn switch(
         }
         if tables == 0 || ready < tables {
             return Err(conflict(format!(
-                "green has copied {ready} of {tables} tables: wait for `anastroctl postgres upgrade status`"
+                "green has copied {ready} of {tables} tables: wait for `anastroctl cluster postgres upgrade status`"
             )));
         }
         // Green is HA before it takes writes.
@@ -961,7 +961,7 @@ async fn step(
 ) -> Result<PgUpgradeStepResult, ApiError> {
     if !on(state) {
         return Err(conflict(
-            "single mode cuts over in one request: `anastroctl postgres upgrade cutover`",
+            "single mode cuts over in one request: `anastroctl cluster postgres upgrade cutover`",
         ));
     }
     let h = setup(state)?;

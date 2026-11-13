@@ -90,7 +90,7 @@ pub async fn recovery(db: &Db, user: Uuid, by: Uuid) -> Result<Issued, sqlx::Err
 }
 
 /// A recovery link `id` for `user`, issued by a user, or `via` something
-/// else (`operator_bundle` for `anastroctl recover`). None if `id` was
+/// else (`operator_bundle` for `anastroctl cluster recover`). None if `id` was
 /// issued before: one request, one link.
 pub async fn recovery_link(
     db: &Db,

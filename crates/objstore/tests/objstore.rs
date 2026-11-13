@@ -366,7 +366,7 @@ fn percent_decode(s: &str) -> String {
 
 /// A real S3-compatible store, when `ANASTRO_TEST_S3` names one as
 /// `<endpoint> <bucket> <access key> <secret key>` (`just s3-test` starts
-/// RustFS in Docker for it): every check `anastroctl storage test` runs,
+/// RustFS in Docker for it): every check `anastroctl cluster storage test` runs,
 /// with runners' credentials from its STS.
 #[tokio::test]
 async fn a_real_s3_store_passes_its_checks() {

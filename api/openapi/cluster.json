@@ -1348,7 +1348,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "A recovery link for a cluster admin (the first, by default) who lost\nevery passkey and device, asked for by whoever holds the operator\nbundle (`anastroctl recover --secrets secrets.age`, §18.3): the request\nis signed with its `auth/recovery_key`, which no node holds, recently,\nand once.",
+        "summary": "A recovery link for a cluster admin (the first, by default) who lost\nevery passkey and device, asked for by whoever holds the operator\nbundle (`anastroctl cluster recover --secrets secrets.age`, §18.3): the request\nis signed with its `auth/recovery_key`, which no node holds, recently,\nand once.",
         "operationId": "operator_recovery",
         "requestBody": {
           "content": {
@@ -2053,7 +2053,7 @@
         "tags": [
           "cluster-secrets"
         ],
-        "summary": "Re-wrap every data key the previous KEK wrapped with this node's KEK\n(§8.3), once `anastroctl unseal` has given the node both. Safe to run\non every node at once; done when `remaining` is 0.",
+        "summary": "Re-wrap every data key the previous KEK wrapped with this node's KEK\n(§8.3), once `anastroctl cluster unseal` has given the node both. Safe to run\non every node at once; done when `remaining` is 0.",
         "operationId": "rekey_cluster_secrets",
         "responses": {
           "200": {
@@ -13702,7 +13702,7 @@
       },
       "ConnectOnePassword": {
         "type": "object",
-        "description": "`anastroctl secrets connect-1password`: the token comes in once and is\nnever shown again.",
+        "description": "`anastroctl org 1password connect`: the token comes in once and is\nnever shown again.",
         "required": [
           "token"
         ],
@@ -14877,7 +14877,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "A pass asked for (`anastroctl fs gc --now`) that hasn't started yet:\nthe latest request, cleared by a pass that starts after it."
+            "description": "A pass asked for (`anastroctl cluster fs gc --now`) that hasn't started yet:\nthe latest request, cleared by a pass that starts after it."
           },
           "last_gc": {
             "type": [
@@ -15274,7 +15274,7 @@
           },
           "cordoned": {
             "type": "boolean",
-            "description": "`anastroctl hosts cordon`: no new machine lands on it."
+            "description": "`anastroctl cluster host cordon`: no new machine lands on it."
           },
           "endpoint_id": {
             "type": "string"
@@ -17033,7 +17033,7 @@
       },
       "OperatorRecovery": {
         "type": "object",
-        "description": "A recovery link for a cluster admin, asked for with the operator\nbundle's recovery key (`anastroctl recover`, §18.3).",
+        "description": "A recovery link for a cluster admin, asked for with the operator\nbundle's recovery key (`anastroctl cluster recover`, §18.3).",
         "required": [
           "claims",
           "signature"
@@ -17365,7 +17365,7 @@
       },
       "ProjectSecrets": {
         "type": "object",
-        "description": "`anastroctl secrets list`: names, sources, last resolved; never values.",
+        "description": "`anastroctl project secret list`: names, sources, last resolved; never values.",
         "required": [
           "bindings",
           "needed",
@@ -18103,7 +18103,7 @@
       },
       "Reindex": {
         "type": "object",
-        "description": "`anastroctl fs reindex --since <T>`.",
+        "description": "`anastroctl cluster fs reindex --since <T>`.",
         "required": [
           "since"
         ],

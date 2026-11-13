@@ -219,7 +219,7 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         {
             err(
                 path,
-                "the store is read_only (left by `anastroctl storage migrate`)".into(),
+                "the store is read_only (left by `anastroctl cluster storage migrate`)".into(),
             );
         }
     }

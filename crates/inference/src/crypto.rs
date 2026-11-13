@@ -45,7 +45,7 @@ impl Kek {
     }
 
     /// The secret's text: 32 bytes in base64 (padded or not, standard or URL
-    /// alphabet) or hex, as `anastroctl secret init` writes it.
+    /// alphabet) or hex, as `anastroctl cluster bundle init` writes it.
     pub fn parse(text: &str) -> Result<Self, CryptoError> {
         parse_key(text).map(Self)
     }

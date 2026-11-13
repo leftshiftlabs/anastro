@@ -30,7 +30,7 @@ pub struct AuthFile {
     pub api_token_max_secs: u64,
     #[serde(default)]
     pub cloudflare_access: Option<access::AccessConfig>,
-    /// `auth/recovery_public_key`: what `anastroctl recover` signs with (§18.3).
+    /// `auth/recovery_public_key`: what `anastroctl cluster recover` signs with (§18.3).
     #[serde(default)]
     pub recovery_key: Option<String>,
 }

@@ -17,6 +17,7 @@ use crate::remote::Session;
 #[derive(Subcommand)]
 pub enum OrgCmd {
     /// The orgs you belong to, and your role in each.
+    #[command(alias = "ls")]
     List,
     /// Create a shared org, which you own.
     Create { name: String },
@@ -28,20 +29,92 @@ pub enum OrgCmd {
         #[arg(long)]
         yes: bool,
     },
-    /// The org's members.
-    Members {
-        #[command(subcommand)]
-        cmd: Option<MembersCmd<OrgRoleArg>>,
-    },
     /// Leave the org.
     Leave,
+    /// The org's members, and recovery links for them.
+    #[command(alias = "members")]
+    Member {
+        #[command(subcommand)]
+        cmd: Option<OrgMemberCmd>,
+    },
+    /// Invites to the org: make one, list them, withdraw one.
+    #[command(alias = "invites")]
+    Invite {
+        #[command(subcommand)]
+        cmd: InviteCmd,
+    },
+    /// Service accounts and their short-lived tokens (§18.4).
+    #[command(name = "service-account", alias = "service-accounts")]
+    ServiceAccount {
+        #[command(subcommand)]
+        cmd: ServiceAccountCmd,
+    },
+    /// The org's git identity and branch policy (§19.2); with flags, change them.
+    Git(crate::integrations::GitArgs),
+    /// The org's 1Password connections, and your personal ones (§19.4).
+    #[command(name = "1password", alias = "op")]
+    OnePassword {
+        #[command(subcommand)]
+        cmd: crate::integrations::OnePasswordCmd,
+    },
     /// The org's audit log, newest first (§18.7).
     Audit(AuditArgs),
 }
 
 #[derive(Subcommand)]
+pub enum OrgMemberCmd {
+    #[command(flatten)]
+    Member(MembersCmd<OrgRoleArg>),
+    /// A recovery link for a user who lost every passkey and device (§18.3).
+    Recover { user: String },
+}
+
+#[derive(Subcommand)]
+pub enum InviteCmd {
+    /// Invite someone by email: prints the link to send them.
+    Create {
+        email: String,
+        /// Their org role: owner (if you are one), admin, member or viewer.
+        #[arg(long)]
+        role: Option<String>,
+        /// A project of the org to add them to.
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        /// Their role there: owner, editor or viewer.
+        #[arg(long)]
+        project_role: Option<String>,
+    },
+    /// The org's pending invites.
+    #[command(alias = "ls")]
+    List,
+    /// Withdraw a pending invite, by its ID.
+    #[command(alias = "rm")]
+    Delete { id: String },
+}
+
+/// The project a command acts in.
+#[derive(Args)]
+pub struct ProjectScope {
+    /// The project, by name or ID (default: the context's project).
+    #[arg(short = 'p', long, global = true, env = "ANASTRO_PROJECT")]
+    project: Option<String>,
+}
+
+impl ProjectScope {
+    pub fn name<'a>(&'a self, session: &'a Session) -> anyhow::Result<&'a str> {
+        self.project
+            .as_deref()
+            .or(session.context().project.as_deref())
+            .context(
+                "which project? Pass --project, set ANASTRO_PROJECT, or set the context's project",
+            )
+    }
+}
+
+#[derive(Subcommand)]
 pub enum ProjectCmd {
     /// Projects you can see in the org.
+    #[command(alias = "ls")]
     List,
     /// Create a project, which you own.
     Create { name: String },
@@ -54,39 +127,67 @@ pub enum ProjectCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// A project's settings; with flags, change them.
+    ///
+    /// Whether agents inside its machines may use the inference gateway with
+    /// a machine token (§17.4), whether they may save secrets, and whether a
+    /// save needs approval (§19.7).
+    #[command(alias = "settings")]
+    Set {
+        #[command(flatten)]
+        project: ProjectScope,
+        /// Machine tokens for the inference gateway. Owners only; the
+        /// cluster's `inference.policy.allow_machine_tokens` must allow them
+        /// too.
+        #[arg(long, action = clap::ArgAction::Set)]
+        machine_tokens: Option<bool>,
+        /// Whether agents may save secrets.
+        #[arg(long, action = clap::ArgAction::Set)]
+        allow_save: Option<bool>,
+        /// Whether a save waits for someone's approval.
+        #[arg(long, value_parser = ["always", "none"])]
+        save_approval: Option<String>,
+    },
     /// A project's members.
-    Members {
-        project: String,
+    #[command(alias = "members")]
+    Member {
+        #[command(flatten)]
+        project: ProjectScope,
         #[command(subcommand)]
         cmd: Option<MembersCmd<ProjectRoleArg>>,
     },
-    /// Whether agents inside the project's machines may use the inference
-    /// gateway with a machine token (§17.4); set it with `--machine-tokens`.
-    Inference {
-        project: String,
-        /// Owners only; the cluster's `inference.policy.allow_machine_tokens`
-        /// must allow them too.
-        #[arg(long, action = clap::ArgAction::Set)]
-        machine_tokens: Option<bool>,
-    },
-    /// A project's shared notes (§15.3): show them, add to them live, or
-    /// let its agents read them.
-    Notes {
-        project: String,
-        #[command(subcommand)]
-        cmd: Option<crate::notes::NotesCmd>,
-    },
     /// The GitHub repositories a project uses (§19.1).
-    Repos {
-        project: String,
+    #[command(alias = "repos")]
+    Repo {
+        #[command(flatten)]
+        project: ProjectScope,
         #[command(subcommand)]
         cmd: Option<crate::integrations::ReposCmd>,
+    },
+    /// A project's secrets from 1Password: bindings, approvals and agents'
+    /// saves (§19.5–§19.7).
+    #[command(alias = "secrets")]
+    Secret {
+        #[command(flatten)]
+        project: ProjectScope,
+        #[command(subcommand)]
+        cmd: crate::integrations::SecretsCmd,
+    },
+    /// A project's shared notes (§15.3).
+    ///
+    /// Print them, add to them live, or let its agents read them.
+    Notes {
+        #[command(flatten)]
+        project: ProjectScope,
+        #[command(subcommand)]
+        cmd: Option<crate::notes::NotesCmd>,
     },
 }
 
 #[derive(Subcommand)]
 pub enum MembersCmd<R: ValueEnum + Clone + Send + Sync + 'static> {
     /// List them (the default).
+    #[command(alias = "ls")]
     List,
     /// Add a user, by name or ID.
     Add {
@@ -101,6 +202,7 @@ pub enum MembersCmd<R: ValueEnum + Clone + Send + Sync + 'static> {
         role: R,
     },
     /// Remove a member.
+    #[command(alias = "rm")]
     Remove { user: String },
 }
 
@@ -150,7 +252,7 @@ pub struct AuditArgs {
     #[arg(long)]
     user: Option<String>,
     /// Only this project's records.
-    #[arg(long)]
+    #[arg(short = 'p', long)]
     project: Option<String>,
     /// An operation ID (`create_project`) or event type (`org.member.added`).
     #[arg(long)]
@@ -165,15 +267,16 @@ pub struct AuditArgs {
 #[derive(Subcommand)]
 pub enum ServiceAccountCmd {
     /// The org's service accounts, or a project's.
+    #[command(alias = "ls")]
     List {
-        #[arg(long)]
+        #[arg(short = 'p', long)]
         project: Option<String>,
     },
     /// Create a service account in the org, or in one of its projects.
     Create {
         name: String,
         /// Belong to this project rather than the whole org.
-        #[arg(long)]
+        #[arg(short = 'p', long)]
         project: Option<String>,
         /// An org role (owner, admin, member, viewer), or with --project a
         /// project role (owner, editor, viewer).
@@ -183,7 +286,7 @@ pub enum ServiceAccountCmd {
     /// Print a short-lived token for it, for `Authorization: Bearer`.
     Token {
         name: String,
-        #[arg(long)]
+        #[arg(short = 'p', long)]
         project: Option<String>,
         /// How long it lasts: 90s, 30m, 1h, ... up to 24h.
         #[arg(long, default_value = "1h")]
@@ -192,13 +295,13 @@ pub enum ServiceAccountCmd {
     /// Make every token it was issued so far stop working.
     RevokeTokens {
         name: String,
-        #[arg(long)]
+        #[arg(short = 'p', long)]
         project: Option<String>,
     },
     /// Delete it, and its tokens with it.
     Delete {
         name: String,
-        #[arg(long)]
+        #[arg(short = 'p', long)]
         project: Option<String>,
     },
 }
@@ -336,10 +439,42 @@ pub async fn org_cmd(session: &Session, flag: Option<&str>, cmd: OrgCmd) -> anyh
                 .await?;
             println!("deleted {}", org.name);
         }
-        OrgCmd::Members { cmd } => {
+        OrgCmd::Member {
+            cmd: Some(OrgMemberCmd::Recover { user }),
+        } => crate::auth::recover(session, &user).await?,
+        OrgCmd::Member { cmd } => {
             let org = org(session, flag).await?;
             let base = format!("/v1/orgs/{}/members", org.id);
+            let cmd = cmd.map(|c| match c {
+                OrgMemberCmd::Member(c) => c,
+                OrgMemberCmd::Recover { .. } => unreachable!(),
+            });
             members(session, &base, cmd).await?;
+        }
+        OrgCmd::Invite { cmd } => match cmd {
+            InviteCmd::Create {
+                email,
+                role,
+                project,
+                project_role,
+            } => {
+                crate::auth::invite(
+                    session,
+                    flag,
+                    &email,
+                    role.as_deref(),
+                    project.as_deref(),
+                    project_role.as_deref(),
+                )
+                .await?
+            }
+            InviteCmd::List => crate::auth::list_invites(session, flag).await?,
+            InviteCmd::Delete { id } => crate::auth::revoke_invite(session, flag, &id).await?,
+        },
+        OrgCmd::ServiceAccount { cmd } => service_account_cmd(session, flag, cmd).await?,
+        OrgCmd::Git(args) => crate::integrations::git(session, flag, args).await?,
+        OrgCmd::OnePassword { cmd } => {
+            crate::integrations::one_password(session, flag, cmd).await?
         }
         OrgCmd::Leave => {
             let org = org(session, flag).await?;
@@ -423,15 +558,23 @@ pub async fn project_cmd(
     flag: Option<&str>,
     cmd: ProjectCmd,
 ) -> anyhow::Result<()> {
-    if let ProjectCmd::Repos { project, cmd } = cmd {
-        return crate::integrations::repos(session, flag, &project, cmd).await;
-    }
-    if let ProjectCmd::Notes { project, cmd } = cmd {
-        return crate::notes::notes(session, flag, &project, cmd).await;
+    match cmd {
+        ProjectCmd::Repo { project, cmd } => {
+            return crate::integrations::repos(session, flag, project.name(session)?, cmd).await;
+        }
+        ProjectCmd::Notes { project, cmd } => {
+            return crate::notes::notes(session, flag, project.name(session)?, cmd).await;
+        }
+        ProjectCmd::Secret { project, cmd } => {
+            return crate::integrations::secrets(session, flag, project.name(session)?, cmd).await;
+        }
+        _ => {}
     }
     let org = org(session, flag).await?;
     match cmd {
-        ProjectCmd::Repos { .. } | ProjectCmd::Notes { .. } => unreachable!(),
+        ProjectCmd::Repo { .. } | ProjectCmd::Notes { .. } | ProjectCmd::Secret { .. } => {
+            unreachable!()
+        }
         ProjectCmd::List => {
             let projects: Vec<Project> = session
                 .call(
@@ -489,15 +632,17 @@ pub async fn project_cmd(
                 .await?;
             println!("deleted {}", p.name);
         }
-        ProjectCmd::Members { project: p, cmd } => {
-            let p = project(session, &org, &p).await?;
+        ProjectCmd::Member { project: p, cmd } => {
+            let p = project(session, &org, p.name(session)?).await?;
             members(session, &format!("/v1/projects/{}/members", p.id), cmd).await?;
         }
-        ProjectCmd::Inference {
+        ProjectCmd::Set {
             project: p,
             machine_tokens,
+            allow_save,
+            save_approval,
         } => {
-            let p = project(session, &org, &p).await?;
+            let p = project(session, &org, p.name(session)?).await?;
             let path = format!("/v1/projects/{}/inference", p.id);
             let got: ProjectInference = match machine_tokens {
                 Some(on) => {
@@ -519,6 +664,7 @@ pub async fn project_cmd(
                     "the cluster doesn't allow them (inference.policy.allow_machine_tokens), so its machines get none"
                 );
             }
+            crate::integrations::secret_settings(session, &p, allow_save, save_approval).await?;
         }
     }
     Ok(())
@@ -565,7 +711,7 @@ async fn members<R: ValueEnum + Clone + Send + Sync + Role + 'static>(
     Ok(())
 }
 
-pub async fn service_account_cmd(
+async fn service_account_cmd(
     session: &Session,
     flag: Option<&str>,
     cmd: ServiceAccountCmd,
@@ -613,7 +759,7 @@ pub async fn service_account_cmd(
                 )
                 .await?;
             println!(
-                "created service account {} ({}); get it a token with `anastroctl service-accounts token {}{}`",
+                "created service account {} ({}); get it a token with `anastroctl org service-account token {}{}`",
                 s.name,
                 s.id,
                 s.name,
@@ -695,6 +841,38 @@ pub(crate) fn seg(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn project_scope_uses_the_context_unless_explicit() {
+        let path =
+            std::env::temp_dir().join(format!("anastroctl-project-{}.toml", uuid::Uuid::now_v7()));
+        std::fs::write(
+            &path,
+            "current = 'test'\n[contexts.test]\nproject = 'api'\n",
+        )
+        .unwrap();
+        let session = Session::open(
+            &path,
+            None,
+            crate::remote::As::Operator(Box::new(anastro_iroh_transport::SecretKey::generate())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ProjectScope { project: None }.name(&session).unwrap(),
+            "api"
+        );
+        assert_eq!(
+            ProjectScope {
+                project: Some("other".into())
+            }
+            .name(&session)
+            .unwrap(),
+            "other"
+        );
+        session.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn ttls() {

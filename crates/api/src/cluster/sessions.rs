@@ -1,6 +1,6 @@
 //! Web sign-in and sessions (§18.2, §18.3): until passkeys and OIDC exist, a
 //! browser signs in by showing a code that one of the user's devices approves
-//! (`anastroctl sessions approve <code>`), the device login turned around.
+//! (`anastroctl account session approve <code>`), the device login turned around.
 
 use anastro_api_types::Problem;
 use anastro_api_types::sessions::{

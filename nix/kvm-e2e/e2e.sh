@@ -152,7 +152,7 @@ seed() {
   echo "$store" >"$share/store"
   for node in "${nodes[@]}"; do
     host_ctl -C "$share/repo" --operator-key "$state/operator.key" \
-      config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
+      cluster config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
   done
   cp "$state/operator.key" "$share/operator.key"
   cp "$root/nix/dev/age.key" "$share/age.key"
@@ -182,7 +182,7 @@ unseal() {
   local out
   for _ in $(seq 1 30); do
     out=$(docker exec "$c" anastroctl --anastroconfig /var/lib/operator/client.toml \
-      -C /anastro-e2e/repo unseal 2>&1) && {
+      -C /anastro-e2e/repo cluster unseal 2>&1) && {
       log "$out"
       return
     }

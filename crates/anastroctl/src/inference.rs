@@ -20,14 +20,54 @@ use crate::remote::{self, Session};
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
+    /// Inference accounts linked to your orgs: link, test, budget, remove.
+    #[command(alias = "accounts")]
+    Account {
+        #[command(subcommand)]
+        cmd: AccountCmd,
+    },
+    /// Personal gateway tokens for your own Pi sessions.
+    #[command(alias = "tokens")]
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
+    /// Your usage, per day, account, thread and model.
+    Usage {
+        #[arg(long)]
+        org: Option<String>,
+        /// RFC 3339 (default: 30 days ago).
+        #[arg(long)]
+        since: Option<String>,
+        /// Everyone's in the org (owners and admins).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Serve the gateway on 127.0.0.1, forwarding over iroh as this device.
+    ///
+    /// Point Pi's OpenAI provider at http://<listen>/v1/inference (Anthropic:
+    /// http://<listen>/v1/inference/anthropic), with any API key.
+    Proxy {
+        #[arg(long, default_value = "127.0.0.1:4141")]
+        listen: SocketAddr,
+        #[arg(long)]
+        org: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum AccountCmd {
     /// Your orgs' accounts: status, plan, limits, last refresh.
+    #[command(alias = "ls")]
     List {
         #[arg(long)]
         org: Option<String>,
     },
-    /// Link an account to an org. `codex` prints a link and a one-time code
-    /// and waits until it's entered; `openai` and `anthropic` read an API key
-    /// from stdin or a prompt.
+    /// Link an account to an org.
+    ///
+    /// `codex` prints a link and a one-time code and waits until it's
+    /// entered; `openai` and `anthropic` read an API key from stdin or a
+    /// prompt.
     Add {
         #[arg(value_enum)]
         kind: Kind,
@@ -43,8 +83,10 @@ pub enum Cmd {
         #[arg(long)]
         budget: Option<i64>,
     },
-    /// Move a Codex CLI login (~/.codex/auth.json) into an org. Refresh
-    /// tokens rotate, so the local Codex CLI must log in again afterwards.
+    /// Move a Codex CLI login (~/.codex/auth.json) into an org.
+    ///
+    /// Refresh tokens rotate, so the local Codex CLI must log in again
+    /// afterwards.
     Import {
         #[arg(value_enum)]
         kind: ImportKind,
@@ -58,8 +100,9 @@ pub enum Cmd {
         #[arg(long)]
         clear_local: bool,
     },
-    /// New credentials for an account, keeping its ID and the threads using
-    /// it: a new device code, or a new API key from stdin or a prompt.
+    /// New credentials for an account, keeping its ID and the threads using it.
+    ///
+    /// A new device code, or a new API key from stdin or a prompt.
     Reauth { id: String },
     /// A tiny streamed request through the account.
     Test {
@@ -78,9 +121,14 @@ pub enum Cmd {
         budget: Option<i64>,
     },
     /// Delete an account's credentials.
-    Remove { id: String },
-    /// A personal gateway token for your own Pi sessions.
-    Token {
+    #[command(alias = "rm")]
+    Delete { id: String },
+}
+
+#[derive(clap::Subcommand)]
+pub enum TokenCmd {
+    /// Make a personal gateway token for your own Pi sessions; prints it, once.
+    Create {
         #[arg(long)]
         org: Option<String>,
         /// How long it lasts, e.g. 12h (at most inference.token_ttl.personal_max).
@@ -94,29 +142,10 @@ pub enum Cmd {
         models: Vec<String>,
     },
     /// Your personal tokens that haven't expired.
-    Tokens,
+    #[command(alias = "ls")]
+    List,
     /// Revoke a personal token.
-    RevokeToken { id: String },
-    /// Your usage, per day, account, thread and model.
-    Usage {
-        #[arg(long)]
-        org: Option<String>,
-        /// RFC 3339 (default: 30 days ago).
-        #[arg(long)]
-        since: Option<String>,
-        /// Everyone's in the org (owners and admins).
-        #[arg(long)]
-        all: bool,
-    },
-    /// Serve the gateway on 127.0.0.1, forwarding over iroh as this device:
-    /// point Pi's OpenAI provider at http://<listen>/v1/inference (Anthropic:
-    /// http://<listen>/v1/inference/anthropic), with any API key.
-    Proxy {
-        #[arg(long, default_value = "127.0.0.1:4141")]
-        listen: SocketAddr,
-        #[arg(long)]
-        org: Option<String>,
-    },
+    Revoke { id: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -146,8 +175,17 @@ impl Kind {
 
 pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
     match cmd {
-        Cmd::List { org } => list(session, org).await,
-        Cmd::Add {
+        Cmd::Account { cmd } => account(session, cmd).await,
+        Cmd::Token { cmd } => token(session, cmd).await,
+        Cmd::Usage { org, since, all } => usage(session, org, since, all).await,
+        Cmd::Proxy { .. } => unreachable!("proxy runs from main"),
+    }
+}
+
+async fn account(session: &Session, cmd: AccountCmd) -> anyhow::Result<()> {
+    match cmd {
+        AccountCmd::List { org } => list(session, org).await,
+        AccountCmd::Add {
             kind,
             org,
             label,
@@ -165,7 +203,7 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
                 .await?;
             finish(session, out).await
         }
-        Cmd::Import {
+        AccountCmd::Import {
             kind: ImportKind::Codex,
             path,
             org,
@@ -201,7 +239,7 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Cmd::Reauth { id } => {
+        AccountCmd::Reauth { id } => {
             let account: InferenceAccount = session
                 .call(
                     None,
@@ -225,7 +263,7 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
                 .await?;
             finish(session, out).await
         }
-        Cmd::Test { id, model } => {
+        AccountCmd::Test { id, model } => {
             let r: TestResult = session
                 .call(
                     None,
@@ -240,7 +278,7 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Cmd::Default { id } => {
+        AccountCmd::Default { id } => {
             let a: InferenceAccount = session
                 .call(
                     None,
@@ -252,7 +290,7 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
             println!("{} is the default for new threads", a.label);
             Ok(())
         }
-        Cmd::Set { id, label, budget } => {
+        AccountCmd::Set { id, label, budget } => {
             let a: InferenceAccount = session
                 .call(
                     None,
@@ -264,7 +302,7 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
             print_accounts(&[a]);
             Ok(())
         }
-        Cmd::Remove { id } => {
+        AccountCmd::Delete { id } => {
             let () = session
                 .call(
                     None,
@@ -276,7 +314,12 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
             println!("removed {id}");
             Ok(())
         }
-        Cmd::Token {
+    }
+}
+
+async fn token(session: &Session, cmd: TokenCmd) -> anyhow::Result<()> {
+    match cmd {
+        TokenCmd::Create {
             org,
             ttl,
             accounts,
@@ -295,7 +338,7 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
             println!("{}", t.token);
             Ok(())
         }
-        Cmd::Tokens => {
+        TokenCmd::List => {
             let tokens: Vec<GatewayToken> = session
                 .call(None, Method::GET, "/v1/inference/tokens", None)
                 .await?;
@@ -314,7 +357,7 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Cmd::RevokeToken { id } => {
+        TokenCmd::Revoke { id } => {
             let () = session
                 .call(
                     None,
@@ -326,8 +369,6 @@ pub async fn run(session: &Session, cmd: Cmd) -> anyhow::Result<()> {
             println!("revoked {id}");
             Ok(())
         }
-        Cmd::Usage { org, since, all } => usage(session, org, since, all).await,
-        Cmd::Proxy { .. } => unreachable!("proxy runs from main"),
     }
 }
 
@@ -338,7 +379,7 @@ async fn list(session: &Session, org: Option<String>) -> anyhow::Result<()> {
     };
     let accounts: Vec<InferenceAccount> = session.call(None, Method::GET, &path, None).await?;
     if accounts.is_empty() {
-        println!("no inference accounts; link one with `anastroctl inference add`");
+        println!("no inference accounts; link one with `anastroctl inference account add`");
     }
     print_accounts(&accounts);
     Ok(())

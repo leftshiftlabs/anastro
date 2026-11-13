@@ -1304,7 +1304,7 @@
         "tags": [
           "storage"
         ],
-        "summary": "Copy every object of a store to another (§12.4), each read back and\ncompared by BLAKE3. Objects already there are left. Safe to run again;\n`anastroctl storage migrate` then points the config at the new store.",
+        "summary": "Copy every object of a store to another (§12.4), each read back and\ncompared by BLAKE3. Objects already there are left. Safe to run again;\n`anastroctl cluster storage migrate` then points the config at the new store.",
         "operationId": "migrate_store",
         "parameters": [
           {
@@ -1694,7 +1694,7 @@
         "properties": {
           "endpoint_id": {
             "type": "string",
-            "description": "Its endpoint ID (`anastroctl device id`)."
+            "description": "Its endpoint ID (`anastroctl account device id`)."
           }
         }
       },
@@ -2649,7 +2649,7 @@
         "properties": {
           "url": {
             "type": "string",
-            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw`, `SHA256SUMS` and `SHA256SUMS.sig`\n(`anastroctl release sign`)."
+            "description": "Where the release is: a directory holding `anastro_<version>.efi`,\n`anastro_<version>.store.raw`, `SHA256SUMS` and `SHA256SUMS.sig`\n(`anastroctl cluster release sign`)."
           },
           "version": {
             "type": "string"

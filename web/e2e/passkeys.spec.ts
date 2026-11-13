@@ -23,7 +23,7 @@ test("register a passkey, confirm it's you with it, sign in with it, and invite 
     },
   });
 
-  // Signed in by a device's code (what `anastroctl sessions approve` does).
+  // Signed in by a device's code (what `anastroctl account session approve` does).
   await page.goto(`${UI}/`);
   await expect(page).toHaveURL(/\/sign-in$/);
   await expect(page.getByRole("button", { name: /Sign in with a passkey/ })).toBeVisible();

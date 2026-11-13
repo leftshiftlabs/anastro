@@ -257,7 +257,7 @@ pub fn manifest(
     } else {
         m["hook_attributes"] = json!({ "url": "https://example.invalid/", "active": false });
     }
-    // `anastroctl github user link` listens on a loopback port: GitHub takes
+    // `anastroctl github account link` listens on a loopback port: GitHub takes
     // any port for a loopback callback.
     let mut callbacks = vec![json!("http://127.0.0.1/callback")];
     if let Some(ui) = ui_url {

@@ -35,21 +35,21 @@ or account and its repositories, and GitHub sends them back with the installatio
 org. Or from a terminal:
 
 ```sh
-anastroctl github install
+anastroctl github installation add
 ```
 
 It prints the app's install link. On GitHub, pick the organization or account and the repositories;
 GitHub then sends you back and the installation is linked to your org.
 
 ```sh
-anastroctl github installations         # the org's installations
-anastroctl github unlink <installation> # the org's projects lose its repositories
+anastroctl github installation list         # the org's installations
+anastroctl github installation unlink <installation> # the org's projects lose its repositories
 ```
 
 GitHub sends you back to the cluster's public address, or to the web UI when the app was created
 from it. When it can't (no public address, and the app was made with `anastroctl`), a cluster admin
 links the installation: **Settings → GitHub** lists installations no org has, each with a
-**Link to** button, or `anastroctl github link <installation>`.
+**Link to** button, or `anastroctl github installation link <installation>`.
 
 ## Give a project its repositories
 
@@ -57,10 +57,10 @@ A project owner picks repositories from the org's installations, read-only or re
 **Repositories** in **Settings → GitHub**, or:
 
 ```sh
-anastroctl project repos api add acme/api --write
-anastroctl project repos api add acme/docs
-anastroctl project repos api                  # list them
-anastroctl project repos api remove acme/docs # revokes the tokens minted for it
+anastroctl project repo --project api add acme/api --write
+anastroctl project repo --project api add acme/docs
+anastroctl project repo --project api                  # list them
+anastroctl project repo --project api remove acme/docs # revokes the tokens minted for it
 ```
 
 ## Use git in a machine
@@ -94,12 +94,12 @@ The `gh` CLI in machines.
 Linking is optional but recommended. **Link GitHub account** in **Settings → Account**, or:
 
 ```sh
-anastroctl github user link      # opens GitHub in a browser on this computer
-anastroctl github user status    # the linked account and the email commits use
-anastroctl github user email     # the emails commits can use, the current one marked
-anastroctl github user email you@example.com   # use one of your verified GitHub emails
-anastroctl github user email --noreply         # back to the no-reply address
-anastroctl github user unlink
+anastroctl github account link      # opens GitHub in a browser on this computer
+anastroctl github account status    # the linked account and the email commits use
+anastroctl github account email     # the emails commits can use, the current one marked
+anastroctl github account email you@example.com   # use one of your verified GitHub emails
+anastroctl github account email --noreply         # back to the no-reply address
+anastroctl github account unlink
 ```
 
 With your account linked, commits from your threads' machines carry your GitHub name and its
@@ -114,9 +114,9 @@ The org's git settings decide who commits appear to come from. Org owners and ad
 under **Commit identity and branches** in **Settings → GitHub**, or:
 
 ```sh
-anastroctl git settings          # show them
-anastroctl git settings --author user --committer bot --branch-prefix anastro/
-anastroctl git settings --trailer 'Co-authored-by: {user.name} <{user.github_email}>'
+anastroctl org git          # show them
+anastroctl org git --author user --committer bot --branch-prefix anastro/
+anastroctl org git --trailer 'Co-authored-by: {user.name} <{user.github_email}>'
 ```
 
 | Setting | Default | Options |

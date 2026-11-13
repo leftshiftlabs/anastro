@@ -11,11 +11,11 @@ This page is generated from the config's JSON Schema, `schema/anastro.config.sch
 A cluster's config repo holds one `anastro.toml` for the whole cluster and one `nodes/<name>.toml` per node. Each node runs the two merged, the node file winning on conflicts. To check the repo and see what a node gets:
 
 ```sh
-anastroctl validate
-anastroctl config render -n <node>
+anastroctl cluster validate
+anastroctl cluster config render -n <node>
 ```
 
-Keys that hold credentials take a secret reference, `"secret:<path>"`, never the value: values go in the encrypted secrets bundle, `secrets.age`, with `anastroctl secret set <path>`. Keys with neither a default nor "required" are optional. Unknown keys are rejected.
+Keys that hold credentials take a secret reference, `"secret:<path>"`, never the value: values go in the encrypted secrets bundle, `secrets.age`, with `anastroctl cluster bundle set <path>`. Keys with neither a default nor "required" are optional. Unknown keys are rejected.
 
 ## anastro.toml
 
@@ -28,7 +28,7 @@ The cluster file. Only `[cluster]` is required.
 | `name` | string | required |  |
 | `id` | string | required |  |
 | `control_plane` | array of string | required |  |
-| `operator_keys` | array of string | `[]` | Public keys (hex, as `anastroctl operator-key id` prints them) whose signatures nodes accept on new configs. Checked against the config a node runs, so a config can rotate them. |
+| `operator_keys` | array of string | `[]` | Public keys (hex, as `anastroctl cluster key operator` prints them) whose signatures nodes accept on new configs. Checked against the config a node runs, so a config can rotate them. |
 
 ## [api]
 
@@ -115,7 +115,7 @@ A named object store, referenced by `backup.store`, `filesystem.store` and `pidu
 | `path` | string |  | Directory for `provider = "local"`. |
 | `access_key_id` | secret reference |  |  |
 | `secret_access_key` | secret reference |  |  |
-| `read_only` | boolean |  | Nothing writes to it: what `anastroctl storage migrate` leaves of the store it copied from. No feature may use it. |
+| `read_only` | boolean |  | Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the store it copied from. No feature may use it. |
 
 ## [storage.&lt;name&gt;.temp_credentials]
 
@@ -371,7 +371,7 @@ Browsers behind Cloudflare Access sign in with its assertion.
 | --- | --- | --- | --- |
 | `unseal` | array of string | `[]` | Each one of `"tpm2"`, `"quorum"`, `"manual"`. Not used yet. |
 | `recipients` | array of string | `[]` |  |
-| `store` | boolean | `true` | The cluster secret store: each control-plane node with the KEK (`secrets/kek`) runs `secretd`, and `anastroctl secret store` reaches it. |
+| `store` | boolean | `true` | The cluster secret store: each control-plane node with the KEK (`secrets/kek`) runs `secretd`, and `anastroctl cluster secret` reaches it. |
 
 ## [observability]
 

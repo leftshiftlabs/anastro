@@ -93,7 +93,7 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_CONFIG_STATE")]
     config_state: PathBuf,
 
-    /// A first config (`anastroctl config sign`), when the node has none. Without
+    /// A first config (`anastroctl cluster config sign`), when the node has none. Without
     /// it, `machined` looks for an `ANASTROCFG` disk holding `config.json`.
     #[arg(long, env = "ANASTRO_CONFIG_SEED")]
     config_seed: Option<PathBuf>,
@@ -166,7 +166,7 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_INSTALL", conflicts_with = "node_name")]
     install: Option<PathBuf>,
 
-    /// What `anastroctl reset` erases besides `machined`'s own directory and
+    /// What `anastroctl node reset` erases besides `machined`'s own directory and
     /// the secrets: files, and directories whose contents go (§9.4).
     #[arg(long, env = "ANASTRO_RESET_ERASE", value_delimiter = ',')]
     reset_erase: Vec<PathBuf>,
@@ -294,7 +294,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         if !missing.is_empty() {
             tracing::warn!(
                 missing = missing.join(", "),
-                "sealed: waiting for `anastroctl unseal`"
+                "sealed: waiting for `anastroctl cluster unseal`"
             );
             let mut state = node_state(&args, Some(cfg), None, None, store.clone())?;
             state.secrets = Some(secrets.clone());
@@ -655,7 +655,7 @@ async fn announce(endpoint: &iroh::Endpoint) {
     );
     tracing::warn!(
         ticket,
-        "maintenance mode: no config yet; apply one with `anastroctl apply -n <node> --maintenance <ticket>`, or attach an ANASTROCFG disk"
+        "maintenance mode: no config yet; apply one with `anastroctl cluster apply -n <node> --maintenance <ticket>`, or attach an ANASTROCFG disk"
     );
     let qr = qrcode::QrCode::new(&ticket)
         .map(|qr| {
@@ -665,7 +665,7 @@ async fn announce(endpoint: &iroh::Endpoint) {
         })
         .unwrap_or_default();
     let banner = format!(
-        "\n{qr}\nAnastro maintenance mode: this node has no config. From a machine with the\nconfig repo and an operator key:\n\n  anastroctl apply -n <node> --maintenance {ticket}\n\n"
+        "\n{qr}\nAnastro maintenance mode: this node has no config. From a machine with the\nconfig repo and an operator key:\n\n  anastroctl cluster apply -n <node> --maintenance {ticket}\n\n"
     );
     if let Err(e) = std::fs::OpenOptions::new()
         .write(true)

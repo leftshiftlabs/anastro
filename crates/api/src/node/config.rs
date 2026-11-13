@@ -511,7 +511,7 @@ fn lacking(state: &NodeState, cfg: &Config) -> Option<String> {
     let missing = state.secrets.as_ref()?.missing(cfg);
     (!missing.is_empty()).then(|| {
         format!(
-            "needs secrets this node doesn't have: {}; send them with `anastroctl unseal`",
+            "needs secrets this node doesn't have: {}; send them with `anastroctl cluster unseal`",
             missing.join(", ")
         )
     })
@@ -599,7 +599,7 @@ async fn take_effect(
             }
         }
         if before != after {
-            // For the services it runs now (`anastroctl services`).
+            // For the services it runs now (`anastroctl node services`).
             super::pg_upgrade::restart_machined();
         }
     }
@@ -703,7 +703,7 @@ async fn synchronous(pg: &Postgres, new: &Config) -> Result<String, ApiError> {
 
 /// A restart-mode setting: replicas restart in place; the leader hands off
 /// first, so the cluster keeps a primary throughout (§4.5). Across nodes,
-/// `anastroctl apply` goes one node at a time, leader last.
+/// `anastroctl cluster apply` goes one node at a time, leader last.
 async fn max_connections(
     state: &NodeState,
     value: u32,

@@ -26,7 +26,8 @@ use crate::remote::{self, Session};
 #[derive(Subcommand)]
 pub enum NotesCmd {
     /// Print them, as Markdown (the default).
-    Show,
+    #[command(alias = "show")]
+    Get,
     /// Add a paragraph at the end, live: whoever has them open sees it.
     Append { text: String },
     /// Let the project's agents read them, or not.
@@ -51,8 +52,8 @@ pub async fn notes(
     let o = org(session, flag).await?;
     let p = project(session, &o, project_name).await?;
     let path = format!("/v1/projects/{}/notes", p.id);
-    match cmd.unwrap_or(NotesCmd::Show) {
-        NotesCmd::Show => {
+    match cmd.unwrap_or(NotesCmd::Get) {
+        NotesCmd::Get => {
             let n: ProjectNotes = session.call(None, Method::GET, &path, None).await?;
             print!("{}", n.text);
             eprintln!(

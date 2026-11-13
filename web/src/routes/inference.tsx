@@ -166,7 +166,7 @@ function Disabled({ message }: { message: string }) {
           <CodeBox className="whitespace-pre">{"[inference]\nenabled = true"}</CodeBox>
           <p>
             Every control-plane node then needs the <code className="text-foreground">inference/kek</code> and{" "}
-            <code className="text-foreground">tokens/signing_key</code> secrets: <code className="text-foreground">anastroctl secret init</code>{" "}
+            <code className="text-foreground">tokens/signing_key</code> secrets: <code className="text-foreground">anastroctl cluster bundle init</code>{" "}
             generates both. Apply the config, and this page lists the org's accounts.
           </p>
         </div>

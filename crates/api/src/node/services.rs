@@ -1472,7 +1472,7 @@ async fn load_firewall(script: &str, layout: &Layout) -> anyhow::Result<()> {
 /// something dropped it (restarting `nftables.service` does), and start units
 /// systemd gave up on. A unit someone stopped stays stopped, and a running unit
 /// isn't restarted for a file put back: it reads it on its next start. But a
-/// running unit whose credentials changed (`anastroctl unseal` sent a new
+/// running unit whose credentials changed (`anastroctl cluster unseal` sent a new
 /// value) restarts to take them (§8.6).
 pub fn spawn_converge(state: super::NodeState) {
     let Some(layout) = state.layout.clone() else {

@@ -1,4 +1,4 @@
-//! `anastroctl terminal`: a login shell in a machine (§15.3), over the
+//! `anastroctl machine shell`: a login shell in a machine (§15.3), over the
 //! WebSocket `apid` bridges to the machine's host agent.
 //!
 //! On a TTY it runs raw and follows the window's size. Otherwise stdin goes

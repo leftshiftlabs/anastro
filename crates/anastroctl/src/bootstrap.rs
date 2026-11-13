@@ -91,7 +91,7 @@ pub async fn run(
     }
     if status.other_database == Some(false) {
         bail!(
-            "the cluster's database is the one whose backups are in store {}: there's nothing to restore it from; `anastroctl backup restore` takes it back to a moment",
+            "the cluster's database is the one whose backups are in store {}: there's nothing to restore it from; `anastroctl cluster backup restore` takes it back to a moment",
             r.store
         );
     }

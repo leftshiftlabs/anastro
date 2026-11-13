@@ -16,31 +16,31 @@ In a 3- or 5-node cluster, a node with new hardware, or a new disk, rejoins unde
 1. If the old node won't come back, remove its etcd member so it stops counting towards quorum:
 
    ```sh
-   anastroctl etcd remove-member cp2 --as-operator
+   anastroctl cluster etcd remove-member cp2 --as-operator
    ```
 
 2. Boot the new hardware from the installer, and read its ticket from the console.
 3. Update `nodes/cp2.toml` with its disk IDs and MAC address:
 
    ```sh
-   anastroctl maintenance <ticket>
+   anastroctl node inspect <ticket>
    ```
 
 4. Give it its config:
 
    ```sh
-   anastroctl apply -n cp2 --maintenance <ticket>
+   anastroctl cluster apply -n cp2 --maintenance <ticket>
    ```
 
 5. Replace cp2's entry in your client file with the one `apply` printed (it has a new endpoint ID),
    then apply every node, so each one's config names the new endpoint:
 
    ```sh
-   anastroctl apply
+   anastroctl cluster apply
    ```
 
 The new node gets its secrets from its peers, replaces its own etcd member if it's still listed,
-and copies the database from the Postgres leader. Watch it with `anastroctl status --as-operator`.
+and copies the database from the Postgres leader. Watch it with `anastroctl node status --as-operator`.
 
 A single node can't be replaced this way: install it again and [restore](#lose-every-node).
 
@@ -49,8 +49,8 @@ A single node can't be replaced this way: install it again and [restore](#lose-e
 `reset` makes a node forget its cluster and reboot into maintenance mode:
 
 ```sh
-anastroctl reset -n cp2              # say what it would erase
-anastroctl reset -n cp2 --yes        # erase it
+anastroctl node reset -n cp2              # say what it would erase
+anastroctl node reset -n cp2 --yes        # erase it
 ```
 
 It drains the node's machines first. It erases the node's config and secrets, its etcd, Patroni and
@@ -58,8 +58,8 @@ Postgres data, what `apid` keeps, and `local` stores' objects. It keeps the node
 comes back as the same endpoint and prints its ticket. Bring it back with:
 
 ```sh
-anastroctl apply -n cp2 --maintenance <ticket>
-anastroctl hosts uncordon cp2 --as-operator     # if it's a host
+anastroctl cluster apply -n cp2 --maintenance <ticket>
+anastroctl cluster host uncordon cp2 --as-operator     # if it's a host
 ```
 
 In a 3- or 5-node cluster it rejoins like a replaced node. Until a config arrives over the network,
@@ -75,8 +75,8 @@ it ignores any `ANASTROCFG` disk still attached.
 ## etcd members
 
 ```sh
-anastroctl etcd members --as-operator
-anastroctl etcd remove-member <name> --as-operator
+anastroctl cluster etcd members --as-operator
+anastroctl cluster etcd remove-member <name> --as-operator
 ```
 
 `remove-member` refuses while that member's etcd still answers. A node that comes back with its etcd
@@ -93,8 +93,8 @@ it, your operator key, and access to the backups bucket.
 3. Bring the cluster up and restore into it:
 
    ```sh
-   anastroctl bootstrap --restore-from backups
-   anastroctl bootstrap --restore-from backups --target-time 2026-11-02T13:55:00Z -n cp1
+   anastroctl cluster bootstrap --restore-from backups
+   anastroctl cluster bootstrap --restore-from backups --target-time 2026-11-02T13:55:00Z -n cp1
    ```
 
 `bootstrap` first brings up an empty cluster, checks the store holds another database's base
@@ -112,13 +112,13 @@ A cluster admin who lost every passkey and device can get a recovery link with t
 key, from any machine with `secrets.age` and an identity for it:
 
 ```sh
-anastroctl recover                    # the first admin
-anastroctl recover --user <admin>
+anastroctl cluster recover                    # the first admin
+anastroctl cluster recover --user <admin>
 ```
 
 It goes through the client file's `https_api`, which must reach `apid` over HTTPS (see
 [networking](/operate/networking/#the-web-ui)). Other users are recovered by an admin with
-`anastroctl users recover <user>`.
+`anastroctl org member recover <user>`.
 
 ## When things fail
 

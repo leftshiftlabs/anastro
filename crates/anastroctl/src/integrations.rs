@@ -27,30 +27,44 @@ pub enum GithubCmd {
         #[command(subcommand)]
         cmd: AppCmd,
     },
-    /// The org's installations; with --all, every installation of the app.
-    Installations {
-        #[arg(long)]
-        all: bool,
+    /// The app's installations on GitHub accounts, linked to the org.
+    #[command(alias = "installations")]
+    Installation {
+        #[command(subcommand)]
+        cmd: InstallationCmd,
     },
-    /// Install the app on a GitHub account for this org: prints the link, and
-    /// GitHub links the installation when it's done.
-    Install,
-    /// Link an installation to the org by its ID (cluster admins).
-    Link { installation: i64 },
-    /// Unlink an installation: the org's projects lose its repositories.
-    Unlink { installation: i64 },
-    /// Your linked GitHub account.
-    User {
+    /// Your linked GitHub account, and the email your commits use.
+    #[command(alias = "user")]
+    Account {
         #[command(subcommand)]
         cmd: UserCmd,
     },
 }
 
 #[derive(Subcommand)]
+pub enum InstallationCmd {
+    /// The org's installations; with --all, every installation of the app.
+    #[command(alias = "ls")]
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Install the app on a GitHub account for this org.
+    ///
+    /// Prints the link, and GitHub links the installation when it's done.
+    Add,
+    /// Link an installation to the org by its ID (cluster admins).
+    Link { installation: i64 },
+    /// Unlink an installation: the org's projects lose its repositories.
+    Unlink { installation: i64 },
+}
+
+#[derive(Subcommand)]
 pub enum AppCmd {
-    /// Register the app with GitHub's manifest flow: opens a page on this
-    /// machine that posts the manifest to GitHub, and finishes when GitHub
-    /// sends the browser back.
+    /// Register the app with GitHub's manifest flow.
+    ///
+    /// Opens a page on this machine that posts the manifest to GitHub, and
+    /// finishes when GitHub sends the browser back.
     Create {
         /// Register it under this GitHub organization (default: your account).
         #[arg(long)]
@@ -86,20 +100,23 @@ pub enum UserCmd {
     Link,
     /// The linked account, and the email commits use.
     Status,
-    /// The emails commits can use, the current one marked; with an address,
-    /// use it (one of your verified GitHub emails).
+    /// The emails commits can use, the current one marked.
+    ///
+    /// With an address, use it (one of your verified GitHub emails).
     Email {
         address: Option<String>,
         /// Go back to the account's no-reply address.
         #[arg(long, conflicts_with = "address")]
         noreply: bool,
     },
+    /// Unlink your GitHub account.
     Unlink,
 }
 
 #[derive(Subcommand)]
 pub enum ReposCmd {
     /// The project's repositories (the default).
+    #[command(alias = "ls")]
     List,
     /// Add `owner/repo` from the org's installations.
     Add {
@@ -109,6 +126,7 @@ pub enum ReposCmd {
         write: bool,
     },
     /// Remove a repository; credentials minted for it are revoked.
+    #[command(alias = "rm")]
     Remove { repo: String },
 }
 
@@ -125,26 +143,23 @@ pub enum Committer {
     Author,
 }
 
-#[derive(Subcommand)]
-pub enum GitCmd {
-    /// The org's git identity and branch policy; with flags, change them.
-    Settings {
-        #[arg(long, value_enum)]
-        author: Option<Author>,
-        #[arg(long)]
-        author_name: Option<String>,
-        #[arg(long)]
-        author_email: Option<String>,
-        #[arg(long, value_enum)]
-        committer: Option<Committer>,
-        #[arg(long)]
-        branch_prefix: Option<String>,
-        /// Replaces the trailers: `Co-authored-by: {user.name} <{user.github_email}>`.
-        #[arg(long = "trailer")]
-        trailers: Vec<String>,
-        #[arg(long)]
-        no_trailers: bool,
-    },
+#[derive(clap::Args)]
+pub struct GitArgs {
+    #[arg(long, value_enum)]
+    pub author: Option<Author>,
+    #[arg(long)]
+    pub author_name: Option<String>,
+    #[arg(long)]
+    pub author_email: Option<String>,
+    #[arg(long, value_enum)]
+    pub committer: Option<Committer>,
+    #[arg(long)]
+    pub branch_prefix: Option<String>,
+    /// Replaces the trailers: `Co-authored-by: {user.name} <{user.github_email}>`.
+    #[arg(long = "trailer")]
+    pub trailers: Vec<String>,
+    #[arg(long)]
+    pub no_trailers: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -155,11 +170,11 @@ pub enum ApprovalArg {
 }
 
 #[derive(Subcommand)]
-pub enum SecretsCmd {
-    /// Connect a 1Password service account, its token on stdin (or a prompt):
-    /// `op service-account create … | anastroctl secrets connect-1password`.
-    #[command(name = "connect-1password")]
-    Connect1Password {
+pub enum OnePasswordCmd {
+    /// Connect a 1Password service account, its token on stdin (or a prompt).
+    ///
+    /// `op service-account create … | anastroctl org 1password connect`.
+    Connect {
         /// Only for your own threads and machines.
         #[arg(long)]
         personal: bool,
@@ -173,9 +188,10 @@ pub enum SecretsCmd {
         label: Option<String>,
     },
     /// The org's connections and your personal ones.
-    Connections,
+    #[command(alias = "ls")]
+    List,
     /// Change a connection's vaults or write vault.
-    Connection {
+    Set {
         id: String,
         #[arg(long = "vault")]
         vaults: Vec<String>,
@@ -183,8 +199,9 @@ pub enum SecretsCmd {
         #[arg(long)]
         write_vault: Option<String>,
     },
-    /// Disconnect: its bindings go, and machines lose those secrets.
-    Disconnect { id: String },
+    /// Delete a connection: its bindings go, and machines lose those secrets.
+    #[command(alias = "rm")]
+    Delete { id: String },
     /// Items in a connection's vault, by name.
     Items { connection: String, vault: String },
     /// An item's fields and their references.
@@ -193,9 +210,15 @@ pub enum SecretsCmd {
         vault: String,
         item: String,
     },
-    /// Bind a name to `op://vault/item/field` in a project.
+}
+
+#[derive(Subcommand)]
+pub enum SecretsCmd {
+    /// Names, sources and when they were last resolved; never values.
+    #[command(alias = "ls")]
+    List,
+    /// Bind a name to `op://vault/item/field` in the project.
     Bind {
-        project: String,
         name: String,
         reference: String,
         #[arg(long, value_enum, default_value = "none")]
@@ -204,23 +227,19 @@ pub enum SecretsCmd {
         connection: Option<String>,
     },
     /// Remove a binding.
-    Unbind { project: String, name: String },
-    /// Names, sources and when they were last resolved; never values.
-    List { project: String },
+    Unbind { name: String },
     /// Machines waiting for a binding's approval.
-    Approvals { project: String },
+    Approvals,
     /// Approve (or --deny) a machine's use of a binding.
     Approve {
-        project: String,
         approval: String,
         #[arg(long)]
         deny: bool,
     },
     /// What agents saved, and what waits for approval.
-    Saves { project: String },
+    Saves,
     /// Approve (or --reject) a pending save.
     ApproveSave {
-        project: String,
         save: String,
         #[arg(long)]
         reject: bool,
@@ -230,14 +249,6 @@ pub enum SecretsCmd {
         /// Save it to another enabled vault of its connection.
         #[arg(long)]
         vault: Option<String>,
-    },
-    /// Whether agents may save secrets, and whether a save needs approval.
-    Settings {
-        project: String,
-        #[arg(long, action = clap::ArgAction::Set)]
-        allow_save: Option<bool>,
-        #[arg(long, value_parser = ["always", "none"])]
-        save_approval: Option<String>,
     },
 }
 
@@ -446,7 +457,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 )
                 .await?;
             print_app(&a);
-            println!("next: install it for an org with `anastroctl github install`");
+            println!("next: install it for an org with `anastroctl github installation add`");
         }
         GithubCmd::App {
             cmd:
@@ -480,7 +491,9 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 .await?;
             print_app(&a);
         }
-        GithubCmd::Installations { all } => {
+        GithubCmd::Installation {
+            cmd: InstallationCmd::List { all },
+        } => {
             let list: Vec<GithubInstallation> = if all {
                 session
                     .call(
@@ -503,7 +516,9 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
             };
             print_installations(&list);
         }
-        GithubCmd::Install => {
+        GithubCmd::Installation {
+            cmd: InstallationCmd::Add,
+        } => {
             let o = org(session, flag).await?;
             let i: InstallUrl = session
                 .call(
@@ -519,7 +534,9 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
             );
             open_browser(&i.url);
         }
-        GithubCmd::Link { installation } => {
+        GithubCmd::Installation {
+            cmd: InstallationCmd::Link { installation },
+        } => {
             let o = org(session, flag).await?;
             let i: GithubInstallation = session
                 .call(
@@ -531,7 +548,9 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 .await?;
             print_installations(&[i]);
         }
-        GithubCmd::Unlink { installation } => {
+        GithubCmd::Installation {
+            cmd: InstallationCmd::Unlink { installation },
+        } => {
             let o = org(session, flag).await?;
             session
                 .call::<Value>(
@@ -543,7 +562,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 .await?;
             println!("unlinked {installation} from {}", o.name);
         }
-        GithubCmd::User {
+        GithubCmd::Account {
             cmd: UserCmd::Status,
         } => {
             let u: GithubUserLink = session
@@ -551,7 +570,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 .await?;
             println!("{} ({}), commits as {}", u.login, u.github_id, u.email);
         }
-        GithubCmd::User {
+        GithubCmd::Account {
             cmd: UserCmd::Email { address, noreply },
         } => {
             if address.is_none() && !noreply {
@@ -593,7 +612,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 println!("commits as {}", u.email);
             }
         }
-        GithubCmd::User {
+        GithubCmd::Account {
             cmd: UserCmd::Unlink,
         } => {
             session
@@ -601,7 +620,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 .await?;
             println!("unlinked");
         }
-        GithubCmd::User { cmd: UserCmd::Link } => {
+        GithubCmd::Account { cmd: UserCmd::Link } => {
             let (listener, port) = local_listener().await?;
             let task = serve_redirect(listener, "waiting for GitHub…".into());
             let a: AuthorizeUrl = session
@@ -683,8 +702,8 @@ pub async fn repos(
     Ok(())
 }
 
-pub async fn git(session: &Session, flag: Option<&str>, cmd: GitCmd) -> anyhow::Result<()> {
-    let GitCmd::Settings {
+pub async fn git(session: &Session, flag: Option<&str>, cmd: GitArgs) -> anyhow::Result<()> {
+    let GitArgs {
         author,
         author_name,
         author_email,
@@ -785,12 +804,15 @@ fn print_connection(c: &OpConnection) {
     );
 }
 
-pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> anyhow::Result<()> {
+pub async fn one_password(
+    session: &Session,
+    flag: Option<&str>,
+    cmd: OnePasswordCmd,
+) -> anyhow::Result<()> {
     let o = org(session, flag).await?;
     let conns = format!("/v1/orgs/{}/secrets/connections", o.id);
-    let project_path = |p: uuid::Uuid, rest: &str| format!("/v1/projects/{p}/{rest}");
     match cmd {
-        SecretsCmd::Connect1Password {
+        OnePasswordCmd::Connect {
             personal,
             vaults,
             write_vault,
@@ -813,13 +835,13 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 .await?;
             print_connection(&c);
         }
-        SecretsCmd::Connections => {
+        OnePasswordCmd::List => {
             let all: Vec<OpConnection> = session.call(None, Method::GET, &conns, None).await?;
             for c in &all {
                 print_connection(c);
             }
         }
-        SecretsCmd::Connection {
+        OnePasswordCmd::Set {
             id,
             vaults,
             write_vault,
@@ -838,7 +860,7 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 .await?;
             print_connection(&c);
         }
-        SecretsCmd::Disconnect { id } => {
+        OnePasswordCmd::Delete { id } => {
             let c = connection(session, o.id, &id).await?;
             session
                 .call::<Value>(None, Method::DELETE, &format!("{conns}/{}", c.id), None)
@@ -848,7 +870,7 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 c.label
             );
         }
-        SecretsCmd::Items {
+        OnePasswordCmd::Items {
             connection: key,
             vault,
         } => {
@@ -865,7 +887,7 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 println!("{:<28} {:<16} {}", i.id, i.category, i.title);
             }
         }
-        SecretsCmd::Fields {
+        OnePasswordCmd::Fields {
             connection: key,
             vault,
             item,
@@ -888,14 +910,26 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 println!("{}", field.reference);
             }
         }
+    }
+    Ok(())
+}
+
+pub async fn secrets(
+    session: &Session,
+    flag: Option<&str>,
+    project_name: &str,
+    cmd: SecretsCmd,
+) -> anyhow::Result<()> {
+    let o = org(session, flag).await?;
+    let p = project(session, &o, project_name).await?;
+    let project_path = |p: uuid::Uuid, rest: &str| format!("/v1/projects/{p}/{rest}");
+    match cmd {
         SecretsCmd::Bind {
-            project: p,
             name,
             reference,
             approval,
             connection: key,
         } => {
-            let p = project(session, &o, &p).await?;
             let connection = match key {
                 Some(k) => Some(connection(session, o.id, &k).await?.id),
                 None => None,
@@ -923,8 +957,7 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 b.approval.as_str()
             );
         }
-        SecretsCmd::Unbind { project: p, name } => {
-            let p = project(session, &o, &p).await?;
+        SecretsCmd::Unbind { name } => {
             session
                 .call::<Value>(
                     None,
@@ -935,8 +968,7 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 .await?;
             println!("unbound {name}");
         }
-        SecretsCmd::List { project: p } => {
-            let p = project(session, &o, &p).await?;
+        SecretsCmd::List => {
             let s: ProjectSecrets = session
                 .call(None, Method::GET, &project_path(p.id, "secrets"), None)
                 .await?;
@@ -976,8 +1008,7 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 }
             );
         }
-        SecretsCmd::Approvals { project: p } => {
-            let p = project(session, &o, &p).await?;
+        SecretsCmd::Approvals => {
             let list: Vec<SecretApproval> = session
                 .call(
                     None,
@@ -996,12 +1027,7 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 );
             }
         }
-        SecretsCmd::Approve {
-            project: p,
-            approval,
-            deny,
-        } => {
-            let p = project(session, &o, &p).await?;
+        SecretsCmd::Approve { approval, deny } => {
             let a: SecretApproval = session
                 .call(
                     None,
@@ -1012,8 +1038,7 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 .await?;
             println!("{} for machine {}: {:?}", a.name, a.machine, a.status);
         }
-        SecretsCmd::Saves { project: p } => {
-            let p = project(session, &o, &p).await?;
+        SecretsCmd::Saves => {
             let list: Vec<SecretSave> = session
                 .call(None, Method::GET, &project_path(p.id, "secret-saves"), None)
                 .await?;
@@ -1035,13 +1060,11 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
             }
         }
         SecretsCmd::ApproveSave {
-            project: p,
             save,
             reject,
             name,
             vault,
         } => {
-            let p = project(session, &o, &p).await?;
             let s: SecretSave = session
                 .call(
                     None,
@@ -1052,33 +1075,51 @@ pub async fn secrets(session: &Session, flag: Option<&str>, cmd: SecretsCmd) -> 
                 .await?;
             println!("{}: {:?}", s.name, s.status);
         }
-        SecretsCmd::Settings {
-            project: p,
-            allow_save,
-            save_approval,
-        } => {
-            let p = project(session, &o, &p).await?;
-            let current: ProjectSecrets = session
-                .call(None, Method::GET, &project_path(p.id, "secrets"), None)
-                .await?;
-            let mut s: SecretSettings = current.settings;
-            if let Some(a) = allow_save {
-                s.allow_save = a;
-            }
-            if let Some(a) = save_approval {
-                s.save_approval = serde_json::from_value(json!(a))?;
-            }
-            let s: SecretSettings = session
-                .call(
-                    None,
-                    Method::PUT,
-                    &project_path(p.id, "secret-settings"),
-                    Some(&serde_json::to_value(&s)?),
-                )
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&s)?);
-        }
     }
+    Ok(())
+}
+
+/// Whether a project's agents may save secrets, and whether a save needs
+/// approval (§19.7): printed, after any change asked for.
+pub async fn secret_settings(
+    session: &Session,
+    p: &anastro_api_types::orgs::Project,
+    allow_save: Option<bool>,
+    save_approval: Option<String>,
+) -> anyhow::Result<()> {
+    let current: ProjectSecrets = session
+        .call(
+            None,
+            Method::GET,
+            &format!("/v1/projects/{}/secrets", p.id),
+            None,
+        )
+        .await?;
+    let mut s: SecretSettings = current.settings;
+    if allow_save.is_some() || save_approval.is_some() {
+        if let Some(a) = allow_save {
+            s.allow_save = a;
+        }
+        if let Some(a) = save_approval {
+            s.save_approval = serde_json::from_value(json!(a))?;
+        }
+        s = session
+            .call(
+                None,
+                Method::PUT,
+                &format!("/v1/projects/{}/secret-settings", p.id),
+                Some(&serde_json::to_value(&s)?),
+            )
+            .await?;
+    }
+    println!(
+        "agents saving secrets in {}: {}, approval {}",
+        p.name,
+        if s.allow_save { "on" } else { "off" },
+        serde_json::to_value(s.save_approval)?
+            .as_str()
+            .unwrap_or_default()
+    );
     Ok(())
 }
 

@@ -16,7 +16,7 @@ test("signs in with a code a device approves", async () => {
   });
   const { router } = renderApp("/");
   expect(await screen.findByTestId("login-code")).toHaveTextContent("KQ7-4MZ");
-  expect(screen.getByText("anastroctl sessions approve KQ7-4MZ")).toBeInTheDocument();
+  expect(screen.getByText("anastroctl account session approve KQ7-4MZ")).toBeInTheDocument();
   expect(router.state.location.pathname).toBe("/sign-in");
 
   await act(() => vi.advanceTimersByTimeAsync(2_100));

@@ -1,4 +1,4 @@
-//! `anastroctl storage` (§12.4): checks a store from a node, and moves every
+//! `anastroctl cluster storage` (§12.4): checks a store from a node, and moves every
 //! object of one store to another and the config onto it.
 
 use anastro_api_types::storage::{StoreMigrate, StoreMigrateRequest, StoreTest};
@@ -67,7 +67,7 @@ pub async fn migrate(
     }
     println!("storage.{from}.read_only = true");
     println!(
-        "next: `anastroctl apply`, then run this again to copy anything written to storage.{from} before the nodes took it"
+        "next: `anastroctl cluster apply`, then run this again to copy anything written to storage.{from} before the nodes took it"
     );
     Ok(())
 }

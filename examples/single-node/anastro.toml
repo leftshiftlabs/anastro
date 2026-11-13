@@ -4,7 +4,7 @@
 name          = "test"
 id            = "c_test"   # any stable ID; it can't change once the cluster exists
 control_plane = ["node1"]
-# Who may sign configs: `anastroctl operator-key id`.
+# Who may sign configs: `anastroctl cluster key operator`.
 operator_keys = ["3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"]
 
 [network.private]
@@ -20,7 +20,7 @@ enabled = false          # recommended once you have an S3 or R2 bucket
 enabled = false          # optional; anastroctl and `anastroctl ui` reach the node over iroh
 
 [storage.workspaces]
-provider = "local"       # packs on this node's disk; move to R2 later with `anastroctl storage migrate`
+provider = "local"       # packs on this node's disk; move to R2 later with `anastroctl cluster storage migrate`
 path     = "/var/lib/anastro-objects/workspaces"
 
 [filesystem]
@@ -34,8 +34,8 @@ provider = "builtin"
 enabled = true           # threads: the agent runtime
 
 [inference]
-enabled = true           # model accounts, linked later from the UI or `anastroctl inference add`
+enabled = true           # model accounts, linked later from the UI or `anastroctl inference account add`
 
 [secrets]
-# Who can decrypt secrets.age: `anastroctl secret identity`, then `anastroctl secret init`.
+# Who can decrypt secrets.age: `anastroctl cluster key age`, then `anastroctl cluster bundle init`.
 recipients = []

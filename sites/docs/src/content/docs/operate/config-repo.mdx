@@ -36,13 +36,13 @@ a literal value there is refused. `secrets.age` is encrypted and safe to commit.
 
 | File | Made by | Used for |
 |---|---|---|
-| `operator.key` | `anastroctl operator-key id` | Signing configs and releases; admin access to every node's API |
-| `age.key` | `anastroctl secret identity` | Decrypting `secrets.age` |
-| `device.key` | `anastroctl device id` | This device, once the cluster has users |
+| `operator.key` | `anastroctl cluster key operator` | Signing configs and releases; admin access to every node's API |
+| `age.key` | `anastroctl cluster key age` | Decrypting `secrets.age` |
+| `device.key` | `anastroctl account device id` | This device, once the cluster has users |
 
 ```sh
-anastroctl operator-key id     # prints the public key for cluster.operator_keys
-anastroctl secret identity     # prints the age recipient for [secrets] recipients
+anastroctl cluster key operator     # prints the public key for cluster.operator_keys
+anastroctl cluster key age     # prints the age recipient for [secrets] recipients
 ```
 
 ## anastro.toml
@@ -54,7 +54,7 @@ The sections an operator sets most often:
 name          = "prod"
 id            = "c_prod"                   # any stable ID; it can't change later
 control_plane = ["cp1", "cp2", "cp3"]       # 1, 3 or 5 node names
-operator_keys = ["3b6a27bc…"]              # anastroctl operator-key id
+operator_keys = ["3b6a27bc…"]              # anastroctl cluster key operator
 
 [network.private]
 cidr = "10.10.0.0/24"                      # where Postgres, etcd and the relays listen
@@ -67,7 +67,7 @@ max_connections = 200
 run_relay = true                           # each control-plane node runs a relay
 
 [secrets]
-recipients = ["age1…"]                     # anastroctl secret identity
+recipients = ["age1…"]                     # anastroctl cluster key age
 ```
 
 Other sections, each on its own page:
@@ -89,7 +89,7 @@ Some keys are accepted but do nothing yet: `[network.wireguard]`, `[cloudflare]`
 ## Node files
 
 Each `nodes/<name>.toml` describes one machine. Get its disk IDs and MAC addresses from
-`anastroctl maintenance <ticket>` while it's in maintenance mode (see
+`anastroctl node inspect <ticket>` while it's in maintenance mode (see
 [install nodes](/operate/install-nodes/)).
 
 ```toml
@@ -121,9 +121,9 @@ Interfaces without a config use DHCP. For the `[node.worker]` section, see [host
 ## Check and preview
 
 ```sh
-anastroctl validate                  # schema and cross-field rules, for every file
-anastroctl config render -n cp1      # the merged config cp1 would run
-anastroctl config get -n cp1         # the config cp1 runs now
+anastroctl cluster validate                  # schema and cross-field rules, for every file
+anastroctl cluster config render -n cp1      # the merged config cp1 would run
+anastroctl cluster config get -n cp1         # the config cp1 runs now
 ```
 
 `validate` checks types, odd control-plane counts, store references, separate buckets, relay URLs
@@ -131,13 +131,13 @@ and the like. It doesn't check that referenced secrets exist; `apply` does.
 
 ## Apply
 
-`anastroctl apply` signs each node's config with your operator key and sends it, one node at a time,
+`anastroctl cluster apply` signs each node's config with your operator key and sends it, one node at a time,
 the Postgres leader last. Without `-n`, it applies every node in the client file's context.
 
 ```sh
-anastroctl apply --dry-run           # what would change on each node, and how
-anastroctl apply                     # apply changes that need no reboot
-anastroctl apply -n cp2 --reboot     # also take changes that need a reboot
+anastroctl cluster apply --dry-run           # what would change on each node, and how
+anastroctl cluster apply                     # apply changes that need no reboot
+anastroctl cluster apply -n cp2 --reboot     # also take changes that need a reboot
 ```
 
 It first checks every node's config, signature included; if any node would refuse its config,
@@ -155,7 +155,7 @@ and is uncordoned once it's back, before the next one (see [hosts](/operate/host
 `--allow-stop` to let machines that can't move be stopped rather than hold the rollout.
 
 A config that references a secret the node doesn't have is refused, naming it: run
-`anastroctl unseal` first (see [secrets](/operate/secrets/)).
+`anastroctl cluster unseal` first (see [secrets](/operate/secrets/)).
 
 **Signing.** Nodes accept a config only if one of the `cluster.operator_keys` in the config they
 already run signed it, and refuse one issued before the one they run. To rotate the operator key,
@@ -164,7 +164,7 @@ add the new key, apply with the old one, then remove the old key and apply with 
 ## The client file
 
 `anastroctl` finds nodes through `~/.config/anastro/config.toml` (or `--anastroconfig`,
-`ANASTROCONFIG`). You write it by hand: `anastroctl apply -n <node> --maintenance <ticket>` prints
+`ANASTROCONFIG`). You write it by hand: `anastroctl cluster apply -n <node> --maintenance <ticket>` prints
 each node's entry when it installs.
 
 ```toml

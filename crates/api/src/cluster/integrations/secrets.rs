@@ -1222,7 +1222,7 @@ pub(super) async fn machine_secrets(
                     name: d.name.clone(),
                     reason: WithheldReason::Unbound,
                     detail: format!(
-                        "this project needs {}: bind it with `anastroctl secrets bind {} {} op://…`",
+                        "this project needs {}: bind it with `anastroctl project secret bind --project {} {} op://…`",
                         d.name, m.project_name, d.name
                     ),
                 });

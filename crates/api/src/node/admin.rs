@@ -1,7 +1,7 @@
 //! The cluster's first admin (§18.3): while it has no users, `apid` makes the
 //! device named in its bootstrap-admin file one. An installed node has no
 //! shell to write that file from, so the operator names the device here
-//! (`anastroctl bootstrap` names its own); `apid` ignores the file once any
+//! (`anastroctl cluster bootstrap` names its own); `apid` ignores the file once any
 //! user exists.
 
 use std::path::Path;

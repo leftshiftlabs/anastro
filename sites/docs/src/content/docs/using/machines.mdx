@@ -75,7 +75,7 @@ anastroctl machine get <machine>      # by ID or name: workspace, branch, latest
 ## Run a command
 
 ```sh
-anastroctl bash <machine> "pnpm test"
+anastroctl machine exec <machine> "pnpm test"
 ```
 
 The command runs as `bash -lc` in `/workspace`. A stopped machine is resumed first. Output streams
@@ -103,7 +103,7 @@ when you hide the drawer, and end when you leave the thread or the machine stops
 From the CLI, on a running machine:
 
 ```sh
-anastroctl terminal <machine>
+anastroctl machine shell <machine>
 ```
 
 Terminals get the same environment variables and secrets as commands. Changes you make in a
@@ -144,10 +144,10 @@ recorded in the thread's log.
 Read snapshots without a machine running:
 
 ```sh
-anastroctl fs diff <from-fs_id> [<to-fs_id>]     # to defaults to the machine's latest
-anastroctl fs diff <from-fs_id> --name-status    # paths only: A, D, M or R
-anastroctl fs ls <fs_id> src/
-anastroctl fs cat <fs_id> src/auth.ts
+anastroctl machine diff <from-fs_id> [<to-fs_id>]     # to defaults to the machine's latest
+anastroctl machine diff <from-fs_id> --name-status    # paths only: A, D, M or R
+anastroctl machine ls <fs_id> src/
+anastroctl machine cat <fs_id> src/auth.ts
 ```
 
 A machine keeps its last 50 snapshots and everything from the last 30 days, plus any snapshot a
@@ -196,7 +196,7 @@ Creating, renaming or deleting files from the Files tab.
 anastroctl machine spin-down <machine>   # snapshot and stop; resumes on next use
 anastroctl machine resume <machine>
 anastroctl machine move <machine> [<host>]
-anastroctl machine destroy <machine>     # its disk goes; its files stay only in kept snapshots
+anastroctl machine delete <machine>     # its disk goes; its files stay only in kept snapshots
 ```
 
 A move keeps the machine running and carries its memory, disk and workspace to the other host in one

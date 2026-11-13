@@ -65,8 +65,8 @@ and `secrets.age`, the encrypted secrets bundle. Start from the single-node exam
    decrypts the secrets bundle. Both are kept in `~/.config/anastro/`.
 
    ```sh
-   anastroctl operator-key id     # prints the key's public half
-   anastroctl secret identity     # prints your age recipient
+   anastroctl cluster key operator     # prints the key's public half
+   anastroctl cluster key age     # prints your age recipient
    ```
 
 3. In `anastro.toml`, set `cluster.operator_keys` to the operator key, `[secrets] recipients`
@@ -76,8 +76,8 @@ and `secrets.age`, the encrypted secrets bundle. Start from the single-node exam
    into `secrets.age`, and check the repository:
 
    ```sh
-   anastroctl secret init
-   anastroctl validate
+   anastroctl cluster bundle init
+   anastroctl cluster validate
    ```
 
 </Steps>
@@ -95,7 +95,7 @@ identity is the only way to open `secrets.age`.
 2. Ask the node what it has. This lists its disks and network interfaces:
 
    ```sh
-   anastroctl maintenance <ticket>
+   anastroctl node inspect <ticket>
    ```
 
 3. In `nodes/node1.toml`, set `install_disk` to the disk to install to, by its
@@ -116,7 +116,7 @@ identity is the only way to open `secrets.age`.
    installer once it has.
 
    ```sh
-   anastroctl apply -n node1 --maintenance <ticket>
+   anastroctl cluster apply -n node1 --maintenance <ticket>
    ```
 
 </Steps>
@@ -143,13 +143,13 @@ network you control until they're installed.
 2. Send the node its secrets and wait until everything is running:
 
    ```sh
-   anastroctl bootstrap
+   anastroctl cluster bootstrap
    ```
 
 3. Check on it. `--as-operator` connects with your operator key, which every node trusts:
 
    ```sh
-   anastroctl --as-operator status
+   anastroctl --as-operator node status
    ```
 
 </Steps>
@@ -181,7 +181,7 @@ Once your device is an admin:
    Anthropic API keys are read from a prompt:
 
    ```sh
-   anastroctl inference add codex
+   anastroctl inference account add codex
    ```
 
 3. Create a project and start a thread, from the UI or the CLI:

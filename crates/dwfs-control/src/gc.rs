@@ -89,7 +89,7 @@ impl GcOptions {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GcReport {
     /// When the pass began, by the database's clock: it serves requests
-    /// (`anastroctl fs gc --now`) made before then.
+    /// (`anastroctl cluster fs gc --now`) made before then.
     #[serde(with = "time::serde::rfc3339::option")]
     pub started_at: Option<OffsetDateTime>,
     /// Why nothing ran.

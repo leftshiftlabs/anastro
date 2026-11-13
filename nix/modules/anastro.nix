@@ -1,6 +1,6 @@
 # Anastro control-plane node (§2.1, §3). The same on every node of every
 # cluster: it carries no cluster config. machined takes the node's config from
-# an ANASTROCFG disk (§4.4) or `anastroctl apply`, renders every service's
+# an ANASTROCFG disk (§4.4) or `anastroctl cluster apply`, renders every service's
 # settings from it under /run/anastro, and starts what the node needs. The
 # other services here stay dormant until it does: Postgres alone in single mode,
 # or Patroni + etcd in HA mode (§6.1), then apid and the relay.
@@ -229,9 +229,9 @@ in
       type = types.str;
       default = "/var/lib/anastro-bootstrap/admin";
       description = ''
-        Holds one endpoint ID (`anastroctl device id`). While the cluster has no
+        Holds one endpoint ID (`anastroctl account device id`). While the cluster has no
         users, that device becomes the first cluster admin (§18.3). `machined`
-        writes it for `anastroctl bootstrap` (or root does); `apid` only reads
+        writes it for `anastroctl cluster bootstrap` (or root does); `apid` only reads
         it, and ignores it once any user exists.
       '';
     };
@@ -242,7 +242,7 @@ in
       description = ''
         Where machined unseals the node's secrets, one file per path
         (`secret:a/b` is `a/b`), for it alone to read. They arrive with
-        `anastroctl unseal` and are kept sealed with systemd-creds under
+        `anastroctl cluster unseal` and are kept sealed with systemd-creds under
         ${nodeStateDir}/secrets (§8).
       '';
     };
@@ -447,9 +447,9 @@ in
         ANASTRO_POST_BOOTSTRAP = "${postBootstrap}";
         ANASTRO_WALG = lib.getExe walg;
         ANASTRO_SYSUPDATE = "${config.systemd.package}/lib/systemd/systemd-sysupdate";
-        # `anastroctl bootstrap` names the first admin through machined (§18.3).
+        # `anastroctl cluster bootstrap` names the first admin through machined (§18.3).
         ANASTRO_BOOTSTRAP_ADMIN_FILE = cfg.bootstrapAdminFile;
-        # What `anastroctl reset` erases besides machined's own directory
+        # What `anastroctl node reset` erases besides machined's own directory
         # (all but the node's key) and the secrets (§9.4): what apid keeps,
         # `local` stores, and the services' data.
         ANASTRO_RESET_ERASE = lib.concatStringsSep "," (

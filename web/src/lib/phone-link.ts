@@ -26,7 +26,7 @@ export function base64url(bytes: Uint8Array): string {
 /**
  * The link the QR code carries, which the app takes as its pairing key and
  * client file: everything it needs to connect, in the fragment. The format
- * is `crates/anastroctl/src/phone.rs`, which `anastroctl devices
+ * is `crates/anastroctl/src/phone.rs`, which `anastroctl account device
  * connect-phone` also makes.
  */
 export function enrollLink(seed: Uint8Array, context: string, nodes: ClientNode[]): string {

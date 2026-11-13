@@ -24,8 +24,8 @@ Postgres major upgrades.
 3. Roll it out:
 
    ```sh
-   anastroctl upgrade --url http://10.10.0.5:8000 --version 2
-   anastroctl upgrade --url http://10.10.0.5:8000 --version 2 -n cp3   # one node
+   anastroctl cluster upgrade --url http://10.10.0.5:8000 --version 2
+   anastroctl cluster upgrade --url http://10.10.0.5:8000 --version 2 -n cp3   # one node
    ```
 
 `upgrade` goes one node at a time, the Postgres leader last, and skips nodes that already run the
@@ -47,7 +47,7 @@ can't move be stopped (it resumes on next use) rather than hold the rollout.
 A new version boots with three tries. `machined` marks the boot good only once the node is healthy:
 every service up and, in a 3- or 5-node cluster, its etcd member sees a leader and its Postgres
 replicates without falling far behind (`etcd-member` and `postgres-replication` in
-`anastroctl status`). With `[node.boot] secure_boot = true`, it must also have booted with Secure
+`anastroctl node status`). With `[node.boot] secure_boot = true`, it must also have booted with Secure
 Boot on. A node that isn't healthy within 5 minutes reboots; after three tries, systemd-boot boots
 the version before.
 
@@ -72,19 +72,19 @@ beside the old one, replicates into it, and moves writes over in a short cutover
 and requests during the cutover wait rather than fail.
 
 ```sh
-anastroctl postgres upgrade plan --to 18     # what would stop it
-anastroctl postgres upgrade start --to 18    # build the new major and replicate into it
-anastroctl postgres upgrade status           # tables copied, lag, row-count mismatches
-anastroctl postgres upgrade cutover          # move writes to the new major
+anastroctl cluster postgres upgrade plan --to 18     # what would stop it
+anastroctl cluster postgres upgrade start --to 18    # build the new major and replicate into it
+anastroctl cluster postgres upgrade status           # tables copied, lag, row-count mismatches
+anastroctl cluster postgres upgrade cutover          # move writes to the new major
 ```
 
 After the cutover the old major follows the new one, so you can go back without losing anything
 written since:
 
 ```sh
-anastroctl postgres upgrade rollback         # within postgres.upgrade.rollback_window
-anastroctl postgres upgrade finish           # drop the old major now
-anastroctl postgres upgrade abort            # before cutover: drop the new major
+anastroctl cluster postgres upgrade rollback         # within postgres.upgrade.rollback_window
+anastroctl cluster postgres upgrade finish           # drop the old major now
+anastroctl cluster postgres upgrade abort            # before cutover: drop the new major
 ```
 
 Each node finishes on its own once `rollback_window` (default `24h`) has passed since the cutover.

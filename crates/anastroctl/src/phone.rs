@@ -3,7 +3,7 @@
 //! and sign in. That's a pairing key, good for ten minutes and only to swap
 //! in the phone's own, the name of the cluster, and its nodes, each by its
 //! key, its relay and the addresses it may answer on directly. The web UI
-//! (`web/src/lib/phone-link.ts`) and `anastroctl devices connect-phone` make
+//! (`web/src/lib/phone-link.ts`) and `anastroctl account device connect-phone` make
 //! it; the app reads it.
 
 use anastro_iroh_transport::SecretKey;

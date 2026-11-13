@@ -140,9 +140,9 @@ seed() {
   chmod 600 "$state/operator.key"
   mkdir -p "$share/seeds"
   for node in "${nodes[@]}"; do
-    ctl -C "$repo" --operator-key "$state/operator.key" config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
+    ctl -C "$repo" --operator-key "$state/operator.key" cluster config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
   done
-  ctl --anastroconfig "$client" device id >"$share/bootstrap-admin"
+  ctl --anastroconfig "$client" account device id >"$share/bootstrap-admin"
 }
 
 exists() { docker container inspect "$(container "$1")" >/dev/null 2>&1; }
@@ -221,7 +221,7 @@ unseal() {
   ' sh "$(IFS=,; echo "${ids[*]}")"
   for _ in $(seq 1 60); do
     out=$(docker exec "$(container cp1)" anastroctl --anastroconfig /var/lib/operator/client.toml \
-      -C /anastro-e2e/repo unseal 2>&1) && {
+      -C /anastro-e2e/repo cluster unseal 2>&1) && {
       log "$out"
       return
     }
@@ -236,7 +236,7 @@ cmd_up() {
   local arch system node _
   arch=$(docker_arch)
   mkdir -p "$state"
-  ctl -C "$repo" validate >/dev/null
+  ctl -C "$repo" cluster validate >/dev/null
   build_bin "$arch"
   log "building the node (kvmE2e.cluster)"
   system=$(nix build --no-link --print-out-paths "$root#legacyPackages.$arch-linux.kvmE2e.cluster")
@@ -345,7 +345,7 @@ dev)
     running "$node" && break
   done
   running "$node" || die "no running node; run 'just kvm-cluster up'"
-  log "web/src on http://localhost:7482/, the API from $node; sign in with 'just kvm-cluster ctl sessions approve <code>'"
+  log "web/src on http://localhost:7482/, the API from $node; sign in with 'just kvm-cluster ctl account session approve <code>'"
   cd "$root/web" && ANASTRO_API=http://127.0.0.1:$((8450 + $(num "$node"))) exec pnpm dev --port 7482 --strictPort
   ;;
 *) usage ;;

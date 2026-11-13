@@ -48,16 +48,16 @@ Any org member can create a project and becomes its owner: **New project** in th
 
 ```sh
 anastroctl project create api
-anastroctl project members api add alice --role editor
-anastroctl project members api set-role alice viewer
-anastroctl project members api remove alice
+anastroctl project member --project api add alice --role editor
+anastroctl project member --project api set-role alice viewer
+anastroctl project member --project api remove alice
 ```
 
 A project's members must be members of its org. Removing someone from the org removes them from its
 projects.
 
 :::note[Not yet]
-Managing project members in the web UI. Use `anastroctl project members`.
+Managing project members in the web UI. Use `anastroctl project member list --project <project>`.
 :::
 
 ## Invite people
@@ -65,9 +65,9 @@ Managing project members in the web UI. Use `anastroctl project members`.
 Org owners and admins invite by email, from **Settings → Members → Invites** or the CLI:
 
 ```sh
-anastroctl users invite alice@example.com --role member --project api --project-role editor
-anastroctl users invites           # pending ones
-anastroctl users uninvite <id>
+anastroctl org invite create alice@example.com --role member --project api --project-role editor
+anastroctl org invite list           # pending ones
+anastroctl org invite delete <id>
 ```
 
 An invite is a single-use link, valid for 7 days. Anastro doesn't send email: copy the link and
@@ -75,7 +75,7 @@ send it yourself. Whoever opens it registers a passkey, or signs in with one of 
 identity providers, and joins the org (and the project, if you named one, as an `editor` by
 default). Only owners can invite owners.
 
-To add someone who already has an account, use `anastroctl org members add <user> --role member`.
+To add someone who already has an account, use `anastroctl org member add <user> --role member`.
 If your operator set up an identity provider with automatic sign-up, people from its allowed
 domains can also join without an invite.
 
@@ -83,10 +83,10 @@ domains can also join without an invite.
 
 | Credential | Add | Manage |
 |---|---|---|
-| Passkeys | **Settings → Account → Passkeys → Add a passkey** | `anastroctl passkeys list`, `rename <id> <name>`, `remove <id>` |
-| Identity provider accounts | **Settings → Account → Sign-in identities → Link** *provider* | `anastroctl identities list`, `unlink <id>` |
-| Devices running `anastroctl` | `anastroctl login` ([The CLI](/using/cli/#sign-in-this-device)) | `anastroctl devices list`, `revoke <device>` |
-| Browser sessions | Signing in | **Settings → Devices & sessions**, `anastroctl sessions list`, `revoke <id>` |
+| Passkeys | **Settings → Account → Passkeys → Add a passkey** | `anastroctl account passkey list`, `rename <id> <name>`, `delete <id>` |
+| Identity provider accounts | **Settings → Account → Sign-in identities → Link** *provider* | `anastroctl account identity list`, `unlink <id>` |
+| Devices running `anastroctl` | `anastroctl login` ([The CLI](/using/cli/#sign-in-this-device)) | `anastroctl account device list`, `revoke <device>` |
+| Browser sessions | Signing in | **Settings → Devices & sessions**, `anastroctl account session list`, `revoke <id>` |
 
 Removing a passkey, unlinking an identity, approving a device and sending invites are sensitive:
 they ask you to confirm with a passkey or your identity provider if you haven't in the last few
@@ -98,7 +98,7 @@ If you've lost every passkey and device, ask an owner of a shared org you're in,
 to issue a recovery link:
 
 ```sh
-anastroctl users recover <user>
+anastroctl org member recover <user>
 ```
 
 The link is single-use and valid for 24 hours. Open it and register a new passkey; your other
@@ -111,11 +111,11 @@ A service account is a non-human member for automation, such as CI. It belongs t
 org role, or to one project with a project role:
 
 ```sh
-anastroctl service-accounts create ci --project api --role editor
-anastroctl service-accounts token ci --project api --ttl 1h       # up to 24h, printed once
-anastroctl tokens create --service-account ci --sa-project api --ttl 30d --name github-actions
-anastroctl service-accounts revoke-tokens ci --project api
-anastroctl service-accounts delete ci --project api
+anastroctl org service-account create ci --project api --role editor
+anastroctl org service-account token ci --project api --ttl 1h       # up to 24h, printed once
+anastroctl account token create --service-account ci --sa-project api --ttl 30d --name github-actions
+anastroctl org service-account revoke-tokens ci --project api
+anastroctl org service-account delete ci --project api
 ```
 
 Whoever manages it issues its tokens; a service account can't mint its own. Send either kind as

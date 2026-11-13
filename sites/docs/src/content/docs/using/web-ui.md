@@ -42,7 +42,7 @@ The sign-in page offers whichever methods your cluster has turned on:
 To approve a code from a device where you're already signed in, run:
 
 ```sh
-anastroctl sessions approve <code>
+anastroctl account session approve <code>
 ```
 
 or, in another signed-in browser, open **Settings → Devices & sessions → Approve a device or browser**

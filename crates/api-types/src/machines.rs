@@ -599,7 +599,7 @@ pub struct Host {
     pub node: String,
     pub endpoint_id: String,
     pub state: HostState,
-    /// `anastroctl hosts cordon`: no new machine lands on it.
+    /// `anastroctl cluster host cordon`: no new machine lands on it.
     pub cordoned: bool,
     /// What the scheduler sees: the node's, plus `draining:NoSchedule` while
     /// cordoned and `controlplane:trusted-only` on a converged node (§2.3).

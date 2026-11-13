@@ -94,7 +94,7 @@ network the host routes to other than by its default route.
 API over iroh to a port on `localhost`. It needs a device the cluster knows (see
 [the first admin](/operate/install-nodes/#the-first-admin)).
 
-`anastroctl login` (a second device) and `anastroctl recover` go through the client file's
+`anastroctl login` (a second device) and `anastroctl cluster recover` go through the client file's
 `https_api` instead, which must be an `https://` URL that reaches `apid`. The image provides none:
 `apid` listens only on `127.0.0.1` on each node, so these need an HTTPS ingress you set up
 yourself.

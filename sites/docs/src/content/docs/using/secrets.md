@@ -23,10 +23,10 @@ org can connect a personal one, for their own threads and machines. From a termi
 
 ```sh
 op service-account create "Anastro acme" --vault "Anastro acme:read_items,write_items" \
-  | anastroctl secrets connect-1password --vault "Anastro acme" --write-vault "Anastro acme"
+  | anastroctl org 1password connect --vault "Anastro acme" --write-vault "Anastro acme"
 ```
 
-Piping the token keeps it off your screen; without a pipe, `connect-1password` prompts for it.
+Piping the token keeps it off your screen; without a pipe, `org 1password connect` prompts for it.
 `write_items` and `--write-vault` are only needed if agents may [save secrets](#agents-saving-secrets).
 
 | Option | Effect |
@@ -36,9 +36,9 @@ Piping the token keeps it off your screen; without a pipe, `connect-1password` p
 | `--personal` | A connection only for your own threads and machines, instead of the org's |
 
 ```sh
-anastroctl secrets connections
-anastroctl secrets connection <id> --vault "Anastro acme" --write-vault "Anastro acme"
-anastroctl secrets disconnect <id>     # its bindings go, and machines lose those secrets
+anastroctl org 1password list
+anastroctl org 1password set <id> --vault "Anastro acme" --write-vault "Anastro acme"
+anastroctl org 1password delete <id>     # its bindings go, and machines lose those secrets
 ```
 
 :::note[Not yet]
@@ -68,14 +68,14 @@ item and one of its fields, by name; values are never shown. From a terminal, br
 references to find it:
 
 ```sh
-anastroctl secrets items <connection> "Anastro acme"
-anastroctl secrets fields <connection> "Anastro acme" "Stripe test"
-anastroctl secrets bind api STRIPE_KEY "op://Anastro acme/Stripe test/credential" --approval first-use
-anastroctl secrets list api       # bindings, when each was last read, and names still unbound
-anastroctl secrets unbind api STRIPE_KEY
+anastroctl org 1password items <connection> "Anastro acme"
+anastroctl org 1password fields <connection> "Anastro acme" "Stripe test"
+anastroctl project secret bind --project api STRIPE_KEY "op://Anastro acme/Stripe test/credential" --approval first-use
+anastroctl project secret list --project api       # bindings, when each was last read, and names still unbound
+anastroctl project secret unbind --project api STRIPE_KEY
 ```
 
-`secrets list` and **Settings → Secrets** also show names a machine asked for that nothing is bound
+`project secret list` and **Settings → Secrets** also show names a machine asked for that nothing is bound
 to ("this project needs …"). A machine also gets every binding in its project that its
 `.dwfs.toml` doesn't declare, as an environment variable of that name.
 
@@ -91,9 +91,9 @@ Machines waiting for approval show in **Settings → Secrets**, with **Approve**
 the CLI:
 
 ```sh
-anastroctl secrets approvals api
-anastroctl secrets approve api <approval>
-anastroctl secrets approve api <approval> --deny
+anastroctl project secret approvals --project api
+anastroctl project secret approve --project api <approval>
+anastroctl project secret approve --project api <approval> --deny
 ```
 
 Only people with the editor role can approve; an agent never can.
@@ -145,11 +145,11 @@ show with the command that made them and **Save to 1Password**, **Change** (to s
 name or into another vault) or **Reject**. Or:
 
 ```sh
-anastroctl secrets settings api --allow-save true --save-approval always
-anastroctl secrets saves api                       # name, kind, host, vault, command; never the value
-anastroctl secrets approve-save api <save>
-anastroctl secrets approve-save api <save> --name STRIPE_KEY_RO --vault "Anastro acme"
-anastroctl secrets approve-save api <save> --reject
+anastroctl project set --project api --allow-save true --save-approval always
+anastroctl project secret saves --project api                       # name, kind, host, vault, command; never the value
+anastroctl project secret approve-save --project api <save>
+anastroctl project secret approve-save --project api <save> --name STRIPE_KEY_RO --vault "Anastro acme"
+anastroctl project secret approve-save --project api <save> --reject
 ```
 
 Rolling a thread back doesn't delete what it saved.

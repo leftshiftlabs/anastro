@@ -1,7 +1,7 @@
 # The KVM end-to-end lane's GC checks (§13.12), sourced by test.sh once its
 # machines are gone, with its helpers and $project: a machine commits a base,
 # a pinned snapshot and one more; another is made --from the base; the first
-# is destroyed. GC passes asked for with `anastroctl fs gc --now` (the lane's
+# is destroyed. GC passes asked for with `anastroctl cluster fs gc --now` (the lane's
 # grace and delete_after are 20s) tombstone, then delete, the packs and the
 # snapshot only the destroyed machine's retired branch had; and on a runner
 # with nothing cached, the fork's head and history and the pinned snapshot
@@ -15,17 +15,17 @@ portable() {
 running() {
   wait_for 180 "$1 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get $1 | grep -q '^state  *running'"
 }
-gc_now() { ctl fs gc --now --timeout 3m; }
+gc_now() { ctl cluster fs gc --now --timeout 3m; }
 sum() { echo "sha256sum /workspace/$1 | cut -d' ' -f1"; }
 
 step "GC: a machine commits a base, a pinned snapshot, then one more"
 ctl --org e2e machine create --project "$project" --name g1 --cpus 1 --memory 512MiB --disk 2GiB >/dev/null
 running g1
-run ctl bash g1 "head -c 2097152 /dev/urandom > /workspace/shared && echo base > /workspace/base && $(sum shared)"
+run ctl machine exec g1 "head -c 2097152 /dev/urandom > /workspace/shared && echo base > /workspace/base && $(sum shared)"
 expect 0 "$code" "writing the base"
 shared_sum=$out
 base=$(fs_of fs_after "$err")
-run ctl bash g1 "head -c 2097152 /dev/urandom > /workspace/pinned && $(sum pinned)"
+run ctl machine exec g1 "head -c 2097152 /dev/urandom > /workspace/pinned && $(sum pinned)"
 expect 0 "$code" "writing the pinned file"
 pinned_sum=$out
 pinned=$(fs_of fs_after "$err")
@@ -38,7 +38,7 @@ org=$(psql "select org_id from dwfs.workspaces where id = '$g1_ws'")
 psql "insert into dwfs.pins (snapshot_id, owner, note) values ('$pinned', 'user:e2e', 'test-gc.sh')" >/dev/null
 portable g1 "$pinned"
 before=$(store_keys "o/$org/packs/" | sort)
-run ctl bash g1 "head -c 2097152 /dev/urandom > /workspace/gone"
+run ctl machine exec g1 "head -c 2097152 /dev/urandom > /workspace/gone"
 expect 0 "$code" "writing the last file"
 gone=$(fs_of fs_after "$err")
 portable g1 "$gone"
@@ -51,18 +51,18 @@ store_keys "o/$org/snap/" | grep -qx "o/$org/snap/$gone" || fail "no snapshot ob
 step "GC: a machine made --from the base, with history of its own"
 ctl --org e2e machine create --project "$project" --name g2 --cpus 1 --memory 512MiB --disk 2GiB --from "$base" >/dev/null
 running g2
-run ctl bash g2 "cat /workspace/base && $(sum shared) && ls /workspace"
+run ctl machine exec g2 "cat /workspace/base && $(sum shared) && ls /workspace"
 expect 0 "$code" "reading the fork"
 expect "$(printf 'base\n%s\nbase\nshared' "$shared_sum")" "$out" "the fork's files"
-run ctl bash g2 'echo v1 > /workspace/version'
+run ctl machine exec g2 'echo v1 > /workspace/version'
 g2_v1=$(fs_of fs_after "$err")
-run ctl bash g2 'echo v2 > /workspace/version'
+run ctl machine exec g2 'echo v2 > /workspace/version'
 g2_v2=$(fs_of fs_after "$err")
 [ -n "$g2_v1" ] && [ -n "$g2_v2" ] || fail "g2's commits: $g2_v1, $g2_v2"
 portable g2 "$g2_v2"
 
 step "GC: the first machine is destroyed, and its branch retired"
-ctl machine destroy g1
+ctl machine delete g1
 wait_for 120 "g1 gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get g1 2>&1 | grep -q 'no machine named'"
 wait_for 60 "g1's branch retired" sh -c "[ \"\$(docker exec $c runuser -u postgres -- psql -d anastro -tAc \"select retired_at is not null from dwfs.branches where id = '$g1_branch'\")\" = t ]"
 wait_for 120 "g1's leases released" sh -c "[ \"\$(docker exec $c runuser -u postgres -- psql -d anastro -tAc \"select count(*) from dwfs.leases where workspace_id = '$g1_ws' and released_at is null\")\" = 0 ]"
@@ -109,27 +109,27 @@ wait_for 60 "dwfsd" active anastro-dwfsd.service
 step "the fork's head, after spin-down and resume"
 ctl machine resume g2
 running g2
-run ctl bash g2 "cat /workspace/base /workspace/version && $(sum shared)"
+run ctl machine exec g2 "cat /workspace/base /workspace/version && $(sum shared)"
 expect 0 "$code" "reading g2"
 expect "$(printf 'base\nv2\n%s' "$shared_sum")" "$out" "g2's files"
 
 step "its history: an earlier snapshot restores"
 ctl machine restore g2 "$g2_v1"
-wait_for 180 "g2 remounted at $g2_v1" sh -c "docker exec $c anastroctl --anastroconfig $client bash g2 --no-commit 'cat /workspace/version' 2>/dev/null | grep -qx v1"
-run ctl bash g2 --no-commit "$(sum shared)"
+wait_for 180 "g2 remounted at $g2_v1" sh -c "docker exec $c anastroctl --anastroconfig $client machine exec g2 --no-commit 'cat /workspace/version' 2>/dev/null | grep -qx v1"
+run ctl machine exec g2 --no-commit "$(sum shared)"
 expect "$shared_sum" "$out" "the shared file at $g2_v1"
 
 step "the pinned snapshot of the destroyed machine: a machine made --from it"
 ctl --org e2e machine create --project "$project" --name g3 --cpus 1 --memory 512MiB --disk 2GiB --from "$pinned" >/dev/null
 running g3
-run ctl bash g3 "$(sum shared) && $(sum pinned) && ls /workspace"
+run ctl machine exec g3 "$(sum shared) && $(sum pinned) && ls /workspace"
 expect 0 "$code" "reading g3"
 expect "$(printf '%s\n%s\nbase\npinned\nshared' "$shared_sum" "$pinned_sum")" "$out" "g3's files"
 
 step "GC: the machines go"
 psql "delete from dwfs.pins where snapshot_id = '$pinned'" >/dev/null
 for m in g2 g3; do
-  ctl machine destroy "$m"
+  ctl machine delete "$m"
 done
 for m in g2 g3; do
   wait_for 120 "$m gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get $m 2>&1 | grep -q 'no machine named'"

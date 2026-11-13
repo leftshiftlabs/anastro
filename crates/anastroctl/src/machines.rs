@@ -1,5 +1,5 @@
 //! Machines and hosts (§14.8, §9.6): `anastroctl machine …`, `anastroctl
-//! bash`, `anastroctl hosts …`, over the cluster API.
+//! machine exec`, `anastroctl cluster host …`, over the cluster API.
 
 use std::process::ExitCode;
 
@@ -21,9 +21,8 @@ use crate::remote::{self, Session};
 pub enum MachineCmd {
     /// Create a machine in a project; it starts once it's placed on a host.
     Create {
-        /// The project, by name (in the current org) or ID.
-        #[arg(long)]
-        project: String,
+        #[command(flatten)]
+        project: crate::orgs::ProjectScope,
         /// Boot this Nix flake output (default: the base image).
         #[arg(long)]
         nix: Option<String>,
@@ -53,7 +52,7 @@ pub enum MachineCmd {
     /// Machines in the projects you can see.
     List {
         /// The project, by name (in the current org) or ID.
-        #[arg(long)]
+        #[arg(short = 'p', long, env = "ANASTRO_PROJECT")]
         project: Option<String>,
         /// pending, running, stopped, failed, …
         #[arg(long)]
@@ -69,8 +68,35 @@ pub enum MachineCmd {
     SpinDown { machine: String },
     /// Start a stopped or failed machine again.
     Resume { machine: String },
-    /// Destroy it and its disk.
-    Destroy { machine: String },
+    /// Delete it and its disk.
+    #[command(alias = "rm")]
+    Delete { machine: String },
+    /// Run a command in a machine, and exit with its code.
+    ///
+    /// A stopped machine is resumed first.
+    Exec {
+        /// The machine's ID or name.
+        machine: String,
+        /// Run as `bash -lc <cmd>`.
+        cmd: String,
+        /// Don't checkpoint the machine's workspace after it. A committing
+        /// call prints the head before and after (`fs_before`, `fs_after`)
+        /// on stderr.
+        #[arg(long)]
+        no_commit: bool,
+        /// Retrying with the same key returns the first run's result and
+        /// never runs the command again.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// A login shell in a running machine (§15.3).
+    ///
+    /// Piped input is sent as it is, and the output printed until the shell
+    /// exits.
+    Shell {
+        /// The machine's ID or name.
+        machine: String,
+    },
     /// Hand it to a thread.
     Attach {
         machine: String,
@@ -92,9 +118,13 @@ pub enum MachineCmd {
     },
     /// Remount an earlier snapshot, on a new branch (the current one is kept).
     Restore { machine: String, fs_id: String },
-    /// Move it to another host (§9.6, §13.7): live, so it keeps running, its
-    /// memory, disk and workspace carried over in one short pause. A move
-    /// that fails leaves it running here and is tried once more.
+    #[command(flatten)]
+    Fs(crate::fs::SnapshotCmd),
+    /// Move it to another host, live (§9.6, §13.7).
+    ///
+    /// It keeps running, its memory, disk and workspace carried over in one
+    /// short pause. A move that fails leaves it running here and is tried
+    /// once more.
     Move {
         machine: String,
         /// The host, by node name (default: any other with room).
@@ -125,15 +155,18 @@ pub enum MachineCmd {
 #[derive(Subcommand)]
 pub enum HostsCmd {
     /// Hosts, their state and what their machines take.
+    #[command(alias = "ls")]
     List,
     /// No new machine lands on it (taint draining:NoSchedule).
     Cordon { host: String },
     /// Let machines land on it again.
     Uncordon { host: String },
-    /// Cordon it and move its machines to other hosts (§9.6): each keeps
-    /// running until another host has room for it, then live-moves there,
-    /// `[machines.drain] parallel` at a time. One that can't live-move holds
-    /// the drain; nothing is stopped without --allow-stop.
+    /// Cordon it and move its machines to other hosts (§9.6).
+    ///
+    /// Each keeps running until another host has room for it, then
+    /// live-moves there, `[machines.drain] parallel` at a time. One that
+    /// can't live-move holds the drain; nothing is stopped without
+    /// --allow-stop.
     Drain {
         host: String,
         /// Move them gracefully (checkpointed, booted there) instead.
@@ -150,9 +183,10 @@ pub enum HostsCmd {
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
-    /// Even out the hosts (§9.6): live-move machines, `[machines.drain]
-    /// parallel` at a time per host, until no host's load is more than one
-    /// machine's share above the mean.
+    /// Even out the hosts (§9.6).
+    ///
+    /// Live-moves machines, `[machines.drain] parallel` at a time per host,
+    /// until no host's load is more than one machine's share above the mean.
     Rebalance {
         /// Return once it's asked for, rather than once it's done.
         #[arg(long)]
@@ -322,7 +356,7 @@ pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> a
             from,
         } => {
             let req = CreateMachine {
-                project: crate::orgs::project_id(session, org, &project).await?,
+                project: crate::orgs::project_id(session, org, project.name(session)?).await?,
                 name,
                 environment: nix.map(|flake| Environment::Nix { flake }),
                 cpus,
@@ -350,8 +384,8 @@ pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> a
             unattached,
         } => {
             let mut query = Vec::new();
-            if let Some(p) = project {
-                let p = crate::orgs::project_id(session, org, &p).await?;
+            if let Some(p) = project.as_deref().or(session.context().project.as_deref()) {
+                let p = crate::orgs::project_id(session, org, p).await?;
                 query.push(format!("project={p}"));
             }
             if let Some(s) = wanted {
@@ -399,7 +433,10 @@ pub async fn machine(session: &Session, org: Option<&str>, cmd: MachineCmd) -> a
             let m = lifecycle(&machine, "resume").await?;
             println!("{}: resuming ({})", m.name, state(m.state));
         }
-        MachineCmd::Destroy { machine } => {
+        MachineCmd::Exec { .. } | MachineCmd::Shell { .. } | MachineCmd::Fs(_) => {
+            unreachable!("run from main")
+        }
+        MachineCmd::Delete { machine } => {
             let m = lifecycle(&machine, "destroy").await?;
             println!("{}: {}", m.name, state(m.state));
         }
@@ -584,7 +621,7 @@ fn ago(d: time::Duration) -> String {
     }
 }
 
-/// `anastroctl bash`: run a command, streaming its output, and exit with its
+/// `anastroctl machine exec`: run a command, streaming its output, and exit with its
 /// code.
 pub async fn bash(
     session: &Session,

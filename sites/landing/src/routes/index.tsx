@@ -51,12 +51,12 @@ const steps: { title: string; text: string; command: string }[] = [
   {
     title: "Describe the cluster",
     text: "Write anastro.toml and a small file per node, and keep them in git. Secrets live in an encrypted bundle beside them.",
-    command: "anastroctl validate",
+    command: "anastroctl cluster validate",
   },
   {
     title: "Hand each node its config",
     text: "Boot the node and point anastroctl at the ticket on its screen. It installs itself, encrypts its disk to its TPM and starts what its config asks for.",
-    command: "anastroctl apply -n node1 --maintenance <ticket>",
+    command: "anastroctl cluster apply -n node1 --maintenance <ticket>",
   },
 ];
 

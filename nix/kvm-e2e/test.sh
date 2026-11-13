@@ -65,7 +65,7 @@ fstype() { on findmnt -n -o FSTYPE --mountpoint "$1" || true; }
 fstype2() { on2 findmnt -n -o FSTYPE --mountpoint "$1" || true; }
 sql() { on runuser -u postgres -- psql -d anastro -tAc "$1"; }
 vm_units2() { on2 systemctl list-units --plain --no-legend 'anastro-vm-*' | awk '{ print $1 }'; }
-host_field() { ctl hosts list | awk -v n="$1" -v f="$2" '$1 == n { print $f }'; }
+host_field() { ctl cluster host list | awk -v n="$1" -v f="$2" '$1 == n { print $f }'; }
 # Unreleased leases on a workspace, from the catalog.
 leases() {
   on runuser -u postgres -- psql -d anastro -tAc \
@@ -98,7 +98,7 @@ step "the operator enrolls as the first admin (§18.3)"
 node_id=$(on cat /var/lib/anastro-node/iroh.id)
 on mkdir -p /var/lib/operator /var/lib/anastro-bootstrap
 on sh -c "printf 'current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"$node_id\", addrs = [\"127.0.0.1:7444\"] }]\n' > $client"
-device=$(ctl device id)
+device=$(ctl account device id)
 on sh -c "echo $device > /var/lib/anastro-bootstrap/admin"
 wait_for 60 "cluster:admin" sh -c "docker exec $c anastroctl --anastroconfig $client whoami | grep -q cluster:admin"
 
@@ -110,15 +110,15 @@ on sh -c "anastroctl --anastroconfig $laptop login --name laptop > /tmp/login.ou
 waiter=$!
 wait_for 30 "a login code" on grep -q 'devices approve' /tmp/login.out
 login_code=$(on awk '/devices approve/ { print $NF }' /tmp/login.out)
-ctl devices approve "$login_code"
+ctl account device approve "$login_code"
 wait "$waiter"
 expect 0 "$(on cat /tmp/login.code)" "anastroctl login"
 contains "admin (cluster:admin)" "$(on anastroctl --anastroconfig "$laptop" whoami)" "the laptop's user"
-contains laptop "$(ctl devices list)" "devices list"
+contains laptop "$(ctl account device list)" "devices list"
 
 step "the host agent registers its host, untainted on a one-node cluster (§2.3)"
-wait_for 120 "node1 ready" sh -c "docker exec $c anastroctl --anastroconfig $client hosts list | grep -E '^node1 +ready'"
-hosts=$(ctl hosts list)
+wait_for 120 "node1 ready" sh -c "docker exec $c anastroctl --anastroconfig $client cluster host list | grep -E '^node1 +ready'"
+hosts=$(ctl cluster host list)
 echo "$hosts"
 contains "node1" "$hosts" "hosts list"
 taints=$(awk '$1 == "node1" { print $NF }' <<<"$hosts")
@@ -147,63 +147,63 @@ m1=$(machine_field m1 id)
 ws1=$(machine_field m1 workspace)
 [ -n "$ws1" ] || fail "m1 has no workspace: $(ctl machine get m1)"
 contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace on the host"
-run ctl bash m1 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts; pwd'
+run ctl machine exec m1 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts; pwd'
 expect 0 "$code" "reading the guest's mounts"
 expect "$(printf 'virtiofs\n/workspace')" "$out" "/workspace in the guest, and bash's directory"
 
 step "bash: output, streams and exit codes"
-run ctl bash m1 'echo out; echo err >&2; exit 3'
+run ctl machine exec m1 'echo out; echo err >&2; exit 3'
 expect 3 "$code" "exit code"
 expect out "$out" "stdout"
 contains err "$err" "stderr"
-run ctl bash m1 'true'
+run ctl machine exec m1 'true'
 expect 0 "$code" "true"
-run ctl bash m1 'false'
+run ctl machine exec m1 'false'
 expect 1 "$code" "false"
-run ctl bash m1 'no-such-command'
+run ctl machine exec m1 'no-such-command'
 expect 127 "$code" "a missing command"
 contains "not found" "$err" "a missing command's stderr"
 
 step "bash: it's a microVM, with the machine's environment"
-run ctl bash m1 'uname -m; nproc; echo "$GREETING"'
+run ctl machine exec m1 'uname -m; nproc; echo "$GREETING"'
 expect 0 "$code" "uname"
 expect "$(printf '%s\n%s\n%s' "$(on uname -m)" 1 hello-e2e)" "$out" "arch, CPUs, env"
-run ctl bash m1 'cat /proc/sys/kernel/hostname'
+run ctl machine exec m1 'cat /proc/sys/kernel/hostname'
 contains m1 "$out" "hostname"
 
 step "bash: a retry with the same idempotency key doesn't run it again"
-run ctl bash m1 --idempotency-key once 'echo x >> /root/runs; wc -l < /root/runs'
+run ctl machine exec m1 --idempotency-key once 'echo x >> /root/runs; wc -l < /root/runs'
 expect 0 "$code" "first run"
 expect 1 "$out" "first run's count"
-run ctl bash m1 --idempotency-key once 'echo x >> /root/runs; wc -l < /root/runs'
+run ctl machine exec m1 --idempotency-key once 'echo x >> /root/runs; wc -l < /root/runs'
 expect 1 "$out" "the replayed result"
 contains "recorded result" "$err" "the replay notice"
-run ctl bash m1 'wc -l < /root/runs'
+run ctl machine exec m1 'wc -l < /root/runs'
 expect 1 "$out" "runs after the retry"
 
 step "terminal: a login shell over the WebSocket, from the laptop"
 # (Not the machine's env yet: the guest protocol's Terminal has none, §2.3.)
-run sh -c "printf 'echo term-\$((6*7))\nexit\n' | docker exec -i $c anastroctl --anastroconfig $laptop terminal m1"
+run sh -c "printf 'echo term-\$((6*7))\nexit\n' | docker exec -i $c anastroctl --anastroconfig $laptop machine shell m1"
 expect 0 "$code" "terminal"
 contains "term-42" "$out" "terminal output"
 contains "root@m1" "$out" "the terminal's prompt"
 
 step "signal: SIGINT stops a running command"
-on sh -c "anastroctl --anastroconfig $client bash m1 'sleep 120' > /tmp/sleep.out 2>&1; echo \$? > /tmp/sleep.code" &
+on sh -c "anastroctl --anastroconfig $client machine exec m1 'sleep 120' > /tmp/sleep.out 2>&1; echo \$? > /tmp/sleep.code" &
 waiter=$!
-wait_for 30 "sleep running" sh -c "docker exec $c anastroctl --anastroconfig $client bash m1 'pgrep -x sleep'"
+wait_for 30 "sleep running" sh -c "docker exec $c anastroctl --anastroconfig $client machine exec m1 'pgrep -x sleep'"
 ctl machine signal m1 2
 wait "$waiter"
 expect 130 "$(on cat /tmp/sleep.code)" "the interrupted call's exit code"
 contains "signal 2" "$(on cat /tmp/sleep.out)" "the interrupted call's report"
 
 step "network: out through NAT, but not to the node's private network (§2.3)"
-run ctl bash m1 'timeout 5 bash -c "</dev/tcp/172.31.213.10/7443"'
+run ctl machine exec m1 'timeout 5 bash -c "</dev/tcp/172.31.213.10/7443"'
 [ "$code" -ne 0 ] || fail "the machine reached apid on the node's private address"
-run ctl bash m1 'timeout 5 bash -c "</dev/tcp/10.213.0.1/7443"'
+run ctl machine exec m1 'timeout 5 bash -c "</dev/tcp/10.213.0.1/7443"'
 [ "$code" -ne 0 ] || fail "the machine reached the host on its bridge"
 if [ "${ANASTRO_E2E_OFFLINE:-0}" != 1 ]; then
-  run ctl bash m1 'timeout 10 bash -c "</dev/tcp/1.1.1.1/53"'
+  run ctl machine exec m1 'timeout 10 bash -c "</dev/tcp/1.1.1.1/53"'
   expect 0 "$code" "egress to 1.1.1.1:53 (ANASTRO_E2E_OFFLINE=1 skips it)"
 fi
 
@@ -217,7 +217,7 @@ on sh -c 'ip netns add lan && ip link add anlan0 type veth peer name lan0 netns 
 run on timeout 5 bash -c '</dev/tcp/198.51.100.2/9'
 expect 1 "$code" "the node to the LAN's device (refused: it's there)"
 wait_for 30 "the machines' firewall to take the new route" sh -c "docker exec $c nft list table inet anastro-machines | grep -q '198.51.100.0/24'"
-run ctl bash m1 'timeout 5 bash -c "</dev/tcp/198.51.100.2/9"'
+run ctl machine exec m1 'timeout 5 bash -c "</dev/tcp/198.51.100.2/9"'
 expect 124 "$code" "a machine to the LAN's device (dropped, not refused)"
 on ip netns del lan
 
@@ -226,18 +226,18 @@ unit=$(vm_units)
 pid=$(on systemctl show -p MainPID --value "$unit")
 on systemctl restart anastro-hostagent.service
 wait_for 60 "the host agent" active anastro-hostagent.service
-wait_for 60 "bash after the restart" ctl bash m1 true
+wait_for 60 "bash after the restart" ctl machine exec m1 true
 expect "$pid" "$(on systemctl show -p MainPID --value "$unit")" "Cloud Hypervisor's PID"
 expect running "$(machine_state m1)" "m1 after the restart"
 
 step "a restarted dwfsd seals the workspace first, and the machine comes back on a new mount"
-run ctl bash m1 --no-commit 'echo sealed > /workspace/at-restart'
+run ctl machine exec m1 --no-commit 'echo sealed > /workspace/at-restart'
 expect 0 "$code" "writing before the restart"
 started=$(date +%s)
 on systemctl restart anastro-dwfsd.service
 took=$(($(date +%s) - started))
 [ "$took" -lt 30 ] || fail "dwfsd took ${took}s to restart"
-wait_for 180 "m1 on a new mount" sh -c "docker exec $c anastroctl --anastroconfig $client bash m1 --no-commit 'cat /workspace/at-restart' 2>/dev/null | grep -qx sealed"
+wait_for 180 "m1 on a new mount" sh -c "docker exec $c anastroctl --anastroconfig $client machine exec m1 --no-commit 'cat /workspace/at-restart' 2>/dev/null | grep -qx sealed"
 contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace after the restart"
 
 step "a rollout reboots the only node: its machine is saved and restored where it was, its processes, own disk and workspace with it (§9.6)"
@@ -247,10 +247,10 @@ repo=/var/lib/operator/repo
 on sh -c "rm -rf $repo && cp -R /anastro-e2e/repo $repo"
 on sed -i 's|^gateway   = "172.31.213.1"$|&\ndns       = ["172.31.213.1"]|' "$repo/nodes/node1.toml"
 on grep -q '^dns ' "$repo/nodes/node1.toml" || fail "couldn't add DNS to node1's config"
-run ctl bash m1 --no-commit 'echo own-disk > /root/disk-reboot; set -m; bash -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/reboot-log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
+run ctl machine exec m1 --no-commit 'echo own-disk > /root/disk-reboot; set -m; bash -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/reboot-log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
 expect 0 "$code" "starting the counter: $err"
-wait_for 20 "the counter" ctl bash m1 --no-commit 'test -s /root/counter'
-run ctl bash m1 --no-commit 'cat /proc/sys/kernel/random/boot_id; cat /root/counter'
+wait_for 20 "the counter" ctl machine exec m1 --no-commit 'test -s /root/counter'
+run ctl machine exec m1 --no-commit 'cat /proc/sys/kernel/random/boot_id; cat /root/counter'
 guest_boot=$(sed -n 1p <<<"$out") count0=$(sed -n 2p <<<"$out")
 node1_boot=$(on cat /proc/sys/kernel/random/boot_id)
 # The operator works from node2, not in the cluster yet: node1 takes what
@@ -258,7 +258,7 @@ node1_boot=$(on cat /proc/sys/kernel/random/boot_id)
 on tar -C /var/lib/operator -cf - repo | on2 sh -c 'mkdir -p /var/lib/operator && tar -C /var/lib/operator -xf -'
 only=/var/lib/operator/only/client.toml
 on2 sh -c "mkdir -p /var/lib/operator/only && printf 'current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"$node_id\", addrs = [\"172.31.213.10:7444\"] }]\n' > $only"
-run on2 anastroctl --anastroconfig "$only" --operator-key /anastro-e2e/operator.key -C "$repo" apply -n node1 --reboot
+run on2 anastroctl --anastroconfig "$only" --operator-key /anastro-e2e/operator.key -C "$repo" cluster apply -n node1 --reboot
 echo "$out"
 expect 0 "$code" "apply -n node1 --reboot: $err"
 for line in "saved across the reboot" "back up"; do
@@ -266,7 +266,7 @@ for line in "saved across the reboot" "back up"; do
 done
 [ "$(on cat /proc/sys/kernel/random/boot_id)" != "$node1_boot" ] || fail "node1 didn't reboot"
 wait_for 180 "m1 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m1 | grep -q '^state  *running'"
-run ctl bash m1 --no-commit 'cat /proc/sys/kernel/random/boot_id; kill -0 "$(cat /root/counter.pid)" && echo alive; cat /root/counter; cat /root/disk-reboot; tail -n1 /workspace/reboot-log'
+run ctl machine exec m1 --no-commit 'cat /proc/sys/kernel/random/boot_id; kill -0 "$(cat /root/counter.pid)" && echo alive; cat /root/counter; cat /root/disk-reboot; tail -n1 /workspace/reboot-log'
 expect 0 "$code" "probing m1 after the reboot: $err"
 expect "$guest_boot" "$(sed -n 1p <<<"$out")" "m1's boot ID after the reboot (restored, not booted)"
 expect alive "$(sed -n 2p <<<"$out")" "the counter's process after the reboot"
@@ -275,14 +275,14 @@ count=$(sed -n 3p <<<"$out")
 expect own-disk "$(sed -n 4p <<<"$out")" "m1's own disk after the reboot"
 [ "$(sed -n 5p <<<"$out")" -ge "$count" ] || fail "its open file on the workspace stopped at $(sed -n 5p <<<"$out")"
 sleep 1
-run ctl bash m1 --no-commit 'cat /root/counter; kill "$(cat /root/counter.pid)"'
+run ctl machine exec m1 --no-commit 'cat /root/counter; kill "$(cat /root/counter.pid)"'
 [ "$(sed -n 1p <<<"$out")" -gt "$count" ] || fail "the counter stopped after the restore"
 contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m1")" "m1's workspace after the reboot"
 on test ! -e "/var/lib/anastro-vms/machines/$m1/saved" || fail "m1's saved VM is still there"
 
 step "spin-down: the VM goes, the disk stays, the workspace is checkpointed and unmounted"
 # No commit: spin-down's own checkpoint must take what the guest wrote.
-run ctl bash m1 --no-commit 'echo kept > /root/marker && mkdir -p /workspace/src && echo ws-kept > /workspace/src/marker'
+run ctl machine exec m1 --no-commit 'echo kept > /root/marker && mkdir -p /workspace/src && echo ws-kept > /workspace/src/marker'
 expect 0 "$code" "writing the markers"
 ctl machine spin-down m1
 wait_for 120 "m1 stopped" sh -c "[ \"\$(docker exec $c anastroctl --anastroconfig $client machine get m1 | awk '\$1 == \"state\" { print \$2 }')\" = stopped ]"
@@ -293,34 +293,34 @@ wait_for 60 "m1's workspace unmounted" sh -c "! docker exec $c findmnt --mountpo
 step "resume: it boots again with its disk and its workspace"
 ctl machine resume m1
 wait_for 180 "m1 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m1 | grep -q '^state  *running'"
-run ctl bash m1 'cat /root/marker /workspace/src/marker'
+run ctl machine exec m1 'cat /root/marker /workspace/src/marker'
 expect "$(printf 'kept\nws-kept')" "$out" "the markers after resume"
 
 step "bash resumes a stopped machine itself (§15.4)"
 ctl machine spin-down m1
 wait_for 120 "m1 stopped" sh -c "[ \"\$(docker exec $c anastroctl --anastroconfig $client machine get m1 | awk '\$1 == \"state\" { print \$2 }')\" = stopped ]"
-run ctl bash m1 'cat /root/marker'
+run ctl machine exec m1 'cat /root/marker'
 expect 0 "$code" "bash on a stopped machine"
 expect kept "$out" "the marker"
 expect running "$(machine_state m1)" "m1 after bash"
 
 step "hosts list counts the machine"
-hosts=$(ctl hosts list)
+hosts=$(ctl cluster host list)
 echo "$hosts"
 expect 1 "$(awk '$1 == "node1" { print $3 }' <<<"$hosts")" "node1's machines"
 
 step "a committing bash checkpoints: fs_before and fs_after (§14.5)"
-run ctl bash m1 'echo one > /workspace/version'
+run ctl machine exec m1 'echo one > /workspace/version'
 expect 0 "$code" "writing version one"
 one=$(fs_of fs_after "$err")
 [ -n "$one" ] || fail "no fs_after in: $err"
 [ -n "$(fs_of fs_before "$err")" ] || fail "no fs_before in: $err"
-run ctl bash m1 'echo two > /workspace/version'
+run ctl machine exec m1 'echo two > /workspace/version'
 expect "$one" "$(fs_of fs_before "$err")" "the second call's fs_before"
 two=$(fs_of fs_after "$err")
 [ -n "$two" ] && [ "$two" != "$one" ] || fail "the second call's fs_after: $err"
 expect "$two" "$(machine_field m1 head)" "m1's head"
-run ctl bash m1 --no-commit 'true'
+run ctl machine exec m1 --no-commit 'true'
 [ -z "$(fs_of fs_after "$err")" ] || fail "a call without commit checkpointed: $err"
 
 step "dwfsd uploaded them to the $store_kind workspaces store, where schedd's GC may delete them (§13.12)"
@@ -347,9 +347,9 @@ contains "$one" "$history" "history"
 step "restore: an earlier snapshot's files come back, on a new branch"
 branch=$(machine_field m1 branch)
 ctl machine restore m1 "$one"
-wait_for 180 "m1 remounted at $one" sh -c "docker exec $c anastroctl --anastroconfig $client bash m1 --no-commit 'cat /workspace/version' 2>/dev/null | grep -qx one"
+wait_for 180 "m1 remounted at $one" sh -c "docker exec $c anastroctl --anastroconfig $client machine exec m1 --no-commit 'cat /workspace/version' 2>/dev/null | grep -qx one"
 [ "$(machine_field m1 branch)" != "$branch" ] || fail "m1's branch didn't change"
-run ctl bash m1 'cat /workspace/version /workspace/src/marker'
+run ctl machine exec m1 'cat /workspace/version /workspace/src/marker'
 expect "$(printf 'one\nws-kept')" "$out" "the restored workspace"
 contains "$two" "$(ctl machine history m1)" "history after the restore (the old branch's snapshots)"
 
@@ -358,9 +358,9 @@ ctl --org e2e machine create --project "$project" --name m2 --cpus 1 --memory 51
 wait_for 180 "m2 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m2 | grep -q '^state  *running'"
 ws2=$(machine_field m2 workspace)
 [ -n "$ws2" ] && [ "$ws2" != "$ws1" ] || fail "m2's workspace: $ws2"
-run ctl bash m2 'cat /workspace/version /workspace/src/marker; echo m2 > /workspace/version'
+run ctl machine exec m2 'cat /workspace/version /workspace/src/marker; echo m2 > /workspace/version'
 expect "$(printf 'two\nws-kept')" "$out" "m2's workspace"
-run ctl bash m1 'cat /workspace/version'
+run ctl machine exec m1 'cat /workspace/version'
 expect one "$out" "m1's workspace after m2 wrote"
 
 # Diffs and reads of snapshots, .dwfs.toml's layers, hooks and services.
@@ -369,8 +369,8 @@ expect one "$out" "m1's workspace after m2 wrote"
 
 step "destroy: the machines, their VMs, disks, mounts and leases go"
 m2=$(machine_field m2 id)
-ctl machine destroy m1
-ctl machine destroy m2
+ctl machine delete m1
+ctl machine delete m2
 for m in m1 m2; do
   wait_for 120 "$m gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get $m 2>&1 | grep -q 'no machine named'"
 done
@@ -383,9 +383,9 @@ expect "[]" "$(on curl -sf --unix-socket /run/anastro-dwfsd/dwfsd.sock http://dw
 for ws in "$ws1" "$ws2"; do
   wait_for 120 "$ws's leases released" sh -c "[ \"\$(docker exec $c runuser -u postgres -- psql -d anastro -tAc \"select count(*) from dwfs.leases where workspace_id = '$ws' and released_at is null\")\" = 0 ]"
 done
-run ctl bash "$m1" 'true'
+run ctl machine exec "$m1" 'true'
 [ "$code" -ne 0 ] || fail "bash ran on a destroyed machine"
-expect 0 "$(ctl hosts list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
+expect 0 "$(ctl cluster host list | awk '$1 == "node1" { print $3 }')" "node1's machines after destroy"
 
 # Before node2 joins: GC's checks want node1's runner, and only it, and the
 # threads' machines land on node1, beside apid and the sidecar they restart.
@@ -408,12 +408,12 @@ node2_id=$(on2 cat /var/lib/anastro-node/iroh.id)
 both=/var/lib/operator/both/client.toml
 on mkdir -p /var/lib/operator/both
 on sh -c "printf 'current = \"e2e\"\n[contexts.e2e]\nnodes = [{ name = \"node1\", node_id = \"$node_id\", addrs = [\"127.0.0.1:7444\"] }, { name = \"node2\", node_id = \"$node2_id\", addrs = [\"172.31.213.11:7444\"] }]\n' > $both"
-run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C "$repo" apply
+run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C "$repo" cluster apply
 echo "$out"
 expect 0 "$code" "apply to both nodes: $err"
 contains "node2" "$out" "apply's report"
-wait_for 120 "node2 ready" sh -c "docker exec $c anastroctl --anastroconfig $client hosts list | grep -E '^node2 +ready'"
-hosts=$(ctl hosts list)
+wait_for 120 "node2 ready" sh -c "docker exec $c anastroctl --anastroconfig $client cluster host list | grep -E '^node2 +ready'"
+hosts=$(ctl cluster host list)
 echo "$hosts"
 expect "-" "$(awk '$1 == "node2" { print $NF }' <<<"$hosts")" "node2's taints"
 expect "controlplane:trusted-only" "$(awk '$1 == "node1" { print $NF }' <<<"$hosts")" "node1's taints, now that the cluster has a worker"
@@ -426,7 +426,7 @@ wait_for 180 "m3 running" sh -c "docker exec $c anastroctl --anastroconfig $clie
 expect node2 "$(machine_field m3 host)" "m3's host"
 expect 1 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2"
 expect 0 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1"
-run ctl bash m3 'echo "$GREETING"; cat /proc/sys/kernel/hostname'
+run ctl machine exec m3 'echo "$GREETING"; cat /proc/sys/kernel/hostname'
 expect 0 "$code" "bash on node2"
 expect "$(printf 'hello-node2\nm3')" "$out" "m3's env and hostname"
 
@@ -437,11 +437,11 @@ contains fuse "$(fstype2 "/var/lib/anastro-vms/workspaces/$m3")" "m3's workspace
 [ -z "$(fstype "/var/lib/anastro-vms/workspaces/$m3")" ] || fail "m3's workspace is mounted on node1"
 expect "$host2" "$(sql "select runner from dwfs.grants where workspace_id = '$ws3' and mode = 'rw'")" "the workspace's grant"
 expect "$host2" "$(sql "select runner from dwfs.leases where workspace_id = '$ws3' and released_at is null")" "the workspace's lease"
-run ctl bash m3 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts'
+run ctl machine exec m3 'awk '\''$2 == "/workspace" { print $3 }'\'' /proc/mounts'
 expect virtiofs "$out" "/workspace in m3"
 
 step "a committing call on node2 checkpoints, and the snapshot becomes Portable in the $store_kind store"
-run ctl bash m3 'mkdir -p /workspace/src && echo from-node2 > /workspace/src/where'
+run ctl machine exec m3 'mkdir -p /workspace/src && echo from-node2 > /workspace/src/where'
 expect 0 "$code" "writing on node2"
 three=$(fs_of fs_after "$err")
 [ -n "$three" ] || fail "no fs_after in: $err"
@@ -456,7 +456,7 @@ expect 1 "$code" "moving m3 to a host it doesn't tolerate"
 contains "taint" "$err$out" "why it can't go"
 expect running "$(machine_state m3)" "m3 while its move waits"
 expect node2 "$(machine_field m3 host)" "m3's host while its move waits"
-ctl machine destroy m3
+ctl machine delete m3
 wait_for 120 "m3 gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m3 2>&1 | grep -q 'no machine named'"
 
 step "graceful move: m4 checkpoints on node2, hands its workspace over, and boots on node1 with what it wrote (§13.7)"
@@ -465,9 +465,9 @@ wait_for 180 "m4 running" sh -c "docker exec $c anastroctl --anastroconfig $clie
 expect node2 "$(machine_field m4 host)" "m4's host: dedicated workers first"
 m4=$(machine_field m4 id)
 ws4=$(machine_field m4 workspace)
-run ctl bash m4 'mkdir -p /workspace/src && echo committed-on-node2 > /workspace/src/a'
+run ctl machine exec m4 'mkdir -p /workspace/src && echo committed-on-node2 > /workspace/src/a'
 expect 0 "$code" "a committed write on node2"
-run ctl bash m4 --no-commit 'echo uncommitted-on-node2 > /workspace/src/b && echo on-the-disk > /root/disk'
+run ctl machine exec m4 --no-commit 'echo uncommitted-on-node2 > /workspace/src/b && echo on-the-disk > /root/disk'
 expect 0 "$code" "an uncommitted write on node2"
 epoch=$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")
 run ctl machine move m4 node1 --graceful
@@ -475,7 +475,7 @@ echo "$out"
 expect 0 "$code" "machine move m4 node1 --graceful: $err"
 contains "running on node1" "$out" "machine move's report"
 expect node1 "$(machine_field m4 host)" "m4's host after the move"
-run ctl bash m4 'cat /workspace/src/a /workspace/src/b; cat /proc/sys/kernel/hostname'
+run ctl machine exec m4 'cat /workspace/src/a /workspace/src/b; cat /proc/sys/kernel/hostname'
 expect 0 "$code" "bash on node1 after the move"
 expect "$(printf 'committed-on-node2\nuncommitted-on-node2\nm4')" "$out" "m4's workspace after the move"
 contains fuse "$(fstype "/var/lib/anastro-vms/workspaces/$m4")" "m4's workspace on node1"
@@ -484,7 +484,7 @@ expect "$host1" "$(sql "select runner from dwfs.leases where workspace_id = '$ws
 [ "$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")" -gt "$epoch" ] || fail "the lease's epoch didn't move on"
 expect "$host1" "$(sql "select runner from dwfs.grants where workspace_id = '$ws4' and mode = 'rw'")" "the grant, node1's now"
 # Its own disk stayed behind with node2, which drops it.
-run ctl bash m4 'cat /root/disk'
+run ctl machine exec m4 'cat /root/disk'
 [ "$code" -ne 0 ] || fail "m4's disk came along: $out"
 wait_for 60 "node2 dropping m4" sh -c "! docker exec $c2 test -e /var/lib/anastro-vms/machines/$m4"
 expect 0 "$(vm_units2 | wc -l | tr -d ' ')" "Cloud Hypervisor units on node2 after the move"
@@ -495,13 +495,13 @@ expect 1 "$(vm_units | wc -l | tr -d ' ')" "Cloud Hypervisor units on node1 afte
 # call's) counts into a file on the machine's own disk, and appends to a file
 # it holds open on the workspace, five times a second.
 step "live move: m4 runs on from node1 to node2, its processes, open files, own disk and address with it (§9.6)"
-run ctl bash m4 --no-commit 'echo own-disk > /root/disk-live; set -m; bash -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/src/log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
+run ctl machine exec m4 --no-commit 'echo own-disk > /root/disk-live; set -m; bash -c '\''echo $$ > /root/counter.pid; exec 3>>/workspace/src/log; i=0; while :; do i=$((i+1)); echo $i > /root/counter; echo $i >&3; sleep 0.2; done'\'' </dev/null >/dev/null 2>&1 &'
 expect 0 "$code" "starting the counter: $err"
-wait_for 20 "the counter" ctl bash m4 --no-commit 'test -s /root/counter && test -s /root/counter.pid'
+wait_for 20 "the counter" ctl machine exec m4 --no-commit 'test -s /root/counter && test -s /root/counter.pid'
 # `probe <machine>`: its boot ID, whether the counter's process lives, its
 # count, what it last appended on the workspace, and its uptime.
 probe() {
-  run ctl bash "$1" --no-commit 'cat /proc/sys/kernel/random/boot_id; kill -0 "$(cat /root/counter.pid)" && echo alive; cat /root/counter; tail -n1 /workspace/src/log; cut -d" " -f1 /proc/uptime'
+  run ctl machine exec "$1" --no-commit 'cat /proc/sys/kernel/random/boot_id; kill -0 "$(cat /root/counter.pid)" && echo alive; cat /root/counter; tail -n1 /workspace/src/log; cut -d" " -f1 /proc/uptime'
   expect 0 "$code" "probing $1: $err"
   boot=$(sed -n 1p <<<"$out") alive=$(sed -n 2p <<<"$out") count=$(sed -n 3p <<<"$out")
   appended=$(sed -n 4p <<<"$out") uptime=$(sed -n 5p <<<"$out")
@@ -513,7 +513,7 @@ probe m4
 boot0=$boot count0=$count uptime0=$uptime
 expect alive "$alive" "the counter before the live move"
 addr=$(machine_field m4 ip)
-mac=$(ctl bash m4 --no-commit 'cat /sys/class/net/eth0/address')
+mac=$(ctl machine exec m4 --no-commit 'cat /sys/class/net/eth0/address')
 epoch=$(sql "select max(epoch) from dwfs.leases where workspace_id = '$ws4'")
 # `live_move <machine> <node>`: move it live, and check the pause.
 max_pause=1000
@@ -530,7 +530,7 @@ live_move() {
 # A bash call streaming through the move: the guest agent keeps its command,
 # and apid takes its output up again from node2, none lost or sent twice,
 # the command run once.
-on sh -c "anastroctl --anastroconfig $client bash m4 --no-commit 'echo ran >> /root/moving-runs; for i in \$(seq 1 150); do echo line\$i; sleep 0.2; done' >/tmp/moving.out 2>/tmp/moving.err; echo \$? >/tmp/moving.code" &
+on sh -c "anastroctl --anastroconfig $client machine exec m4 --no-commit 'echo ran >> /root/moving-runs; for i in \$(seq 1 150); do echo line\$i; sleep 0.2; done' >/tmp/moving.out 2>/tmp/moving.err; echo \$? >/tmp/moving.code" &
 moving=$!
 wait_for 30 "the streaming call's output" on grep -qx line3 /tmp/moving.out
 live_move m4 node2
@@ -539,7 +539,7 @@ wait "$moving"
 expect 0 "$(on cat /tmp/moving.code)" "the call streaming through the live move ($(on cat /tmp/moving.err))"
 expect "$(seq 1 150 | sed 's/^/line/')" "$(on cat /tmp/moving.out)" "its output, from both hosts"
 expect node2 "$(sql "select h.node from machines.bash_runs r join machines.hosts h on h.id = r.host_id where r.command like 'echo ran >> /root/moving-runs%'")" "where it ended"
-expect ran "$(ctl bash m4 --no-commit 'cat /root/moving-runs')" "how many times it ran"
+expect ran "$(ctl machine exec m4 --no-commit 'cat /root/moving-runs')" "how many times it ran"
 expect node2 "$(machine_field m4 host)" "m4's host after the live move"
 expect "$addr" "$(machine_field m4 ip)" "m4's address after the live move"
 expect true "$(sql "select last_move->>'live' from machines.machines where id = '$m4'")" "m4's last move"
@@ -552,11 +552,11 @@ count1=$count
 sleep 1
 probe m4
 [ "$count" -gt "$count1" ] || fail "the counter stopped after the live move: $count1, then $count"
-expect "$mac" "$(ctl bash m4 --no-commit 'cat /sys/class/net/eth0/address')" "m4's MAC after the live move"
-run ctl bash m4 --no-commit 'cat /root/disk-live /workspace/src/a /workspace/src/b'
+expect "$mac" "$(ctl machine exec m4 --no-commit 'cat /sys/class/net/eth0/address')" "m4's MAC after the live move"
+run ctl machine exec m4 --no-commit 'cat /root/disk-live /workspace/src/a /workspace/src/b'
 expect "$(printf 'own-disk\ncommitted-on-node2\nuncommitted-on-node2')" "$out" "m4's own disk and workspace after the live move"
 if [ "${ANASTRO_E2E_OFFLINE:-0}" != 1 ]; then
-  run ctl bash m4 --no-commit 'timeout 10 bash -c "</dev/tcp/1.1.1.1/53"'
+  run ctl machine exec m4 --no-commit 'timeout 10 bash -c "</dev/tcp/1.1.1.1/53"'
   expect 0 "$code" "egress from node2 after the live move"
 fi
 contains fuse "$(fstype2 "/var/lib/anastro-vms/workspaces/$m4")" "m4's workspace on node2"
@@ -573,7 +573,7 @@ step "live move back: m4 runs on from node2 to node1, a terminal open through it
 # guest keeps its shell, and apid attaches to it again on node1: its output
 # none lost or sent twice, the same shell after.
 on sh -c 'rm -f /tmp/term.*; mkfifo /tmp/term.in; sleep 600 </dev/null 1<>/tmp/term.in 2>/dev/null & echo $! >/tmp/term.hold'
-on sh -c "anastroctl --anastroconfig $client terminal m4 </tmp/term.in >/tmp/term.out 2>/tmp/term.err; echo \$? >/tmp/term.code" &
+on sh -c "anastroctl --anastroconfig $client machine shell m4 </tmp/term.in >/tmp/term.out 2>/tmp/term.err; echo \$? >/tmp/term.code" &
 term=$!
 keys() { printf '%s\n' "$1" | on sh -c 'cat >/tmp/term.in'; }
 # Its output's lines, without the shell's escapes (bracketed paste) or the
@@ -602,15 +602,15 @@ expect alive "$alive" "the counter's process after the second live move"
 wait_for 60 "node2 dropping m4" sh -c "! docker exec $c2 test -e /var/lib/anastro-vms/machines/$m4"
 
 step "drain: node1's machines live-move to node2, and it takes none until it's uncordoned (§9.6)"
-run ctl bash m4 --no-commit 'echo before-drain > /workspace/src/c'
+run ctl machine exec m4 --no-commit 'echo before-drain > /workspace/src/c'
 expect 0 "$code" "writing before the drain"
-run ctl hosts drain node1
+run ctl cluster host drain node1
 echo "$out"
 expect 0 "$code" "hosts drain node1: $err"
 contains "node1: drained" "$out" "the drain's report"
 expect node2 "$(machine_field m4 host)" "m4's host after the drain"
 wait_for 180 "m4 running on node2" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m4 | grep -q '^state  *running'"
-run ctl bash m4 'cat /workspace/src/a /workspace/src/b /workspace/src/c'
+run ctl machine exec m4 'cat /workspace/src/a /workspace/src/b /workspace/src/c'
 expect "$(printf 'committed-on-node2\nuncommitted-on-node2\nbefore-drain')" "$out" "m4's workspace after the drain"
 expect true "$(sql "select last_move->>'live' from machines.machines where id = '$m4'")" "the drain's move"
 echo "kvm-e2e: m4 paused $(sql "select last_move->>'pause_ms' from machines.machines where id = '$m4'") ms in the drain" >&2
@@ -622,7 +622,7 @@ contains cordoned "$(host_field node1 2)" "node1 after the drain"
 ctl --org e2e machine create --project "$project" --name m5 --cpus 1 --memory 512MiB --disk 2GiB --toleration controlplane:trusted-only
 wait_for 180 "m5 running" sh -c "docker exec $c anastroctl --anastroconfig $client machine get m5 | grep -q '^state  *running'"
 expect node2 "$(machine_field m5 host)" "a new machine's host while node1 is cordoned"
-ctl hosts uncordon node1
+ctl cluster host uncordon node1
 expect 2 "$(host_field node2 3)" "node2's machines"
 expect 0 "$(host_field node1 3)" "node1's machines"
 
@@ -631,7 +631,7 @@ step "a rollout reboots node2 drained: its machines live-move to node1, it comes
 on sed -i 's|^gateway   = "172.31.213.1"$|&\ndns       = ["172.31.213.1"]|' "$repo/nodes/node2.toml"
 on grep -q '^dns ' "$repo/nodes/node2.toml" || fail "couldn't add DNS to node2's config"
 node2_boot=$(on2 cat /proc/sys/kernel/random/boot_id)
-run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C "$repo" apply -n node2 --reboot
+run on anastroctl --anastroconfig "$both" --operator-key /var/lib/operator/operator.key -C "$repo" cluster apply -n node2 --reboot
 echo "$out"
 expect 0 "$code" "apply -n node2 --reboot: $err"
 for line in "node2: draining" "node2: drained" "back up" "node2: uncordoned" "rebalance: done, 2 machines moved"; do
@@ -647,12 +647,12 @@ done
 probe m4
 expect "$boot0" "$boot" "m4's boot ID after the rollout (no reboot)"
 expect alive "$alive" "the counter's process after the rollout"
-run ctl bash m4 'cat /workspace/src/a /workspace/src/b /workspace/src/c'
+run ctl machine exec m4 'cat /workspace/src/a /workspace/src/b /workspace/src/c'
 expect "$(printf 'committed-on-node2\nuncommitted-on-node2\nbefore-drain')" "$out" "m4's workspace after the rollout"
 
 step "the machines are destroyed, their leases released"
 for m in m4 m5; do
-  ctl machine destroy "$m"
+  ctl machine delete "$m"
   wait_for 120 "$m gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get $m 2>&1 | grep -q 'no machine named'"
 done
 wait_for 60 "no Cloud Hypervisor units on node1" sh -c "[ -z \"\$(docker exec $c systemctl list-units --plain --no-legend 'anastro-vm-*')\" ]"

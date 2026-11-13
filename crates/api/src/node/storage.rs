@@ -1,4 +1,4 @@
-//! `anastroctl storage test` and `storage migrate` (§12.4), run on a node:
+//! `anastroctl cluster storage test` and `storage migrate` (§12.4), run on a node:
 //! the one with the store's root credentials, and for a `local` store, its
 //! directory.
 
@@ -78,7 +78,7 @@ async fn test_store(
 
 /// Copy every object of a store to another (§12.4), each read back and
 /// compared by BLAKE3. Objects already there are left. Safe to run again;
-/// `anastroctl storage migrate` then points the config at the new store.
+/// `anastroctl cluster storage migrate` then points the config at the new store.
 #[utoipa::path(
     post,
     path = "/v1/storage/{store}/migrate",

@@ -15,9 +15,12 @@ use crate::remote::Session;
 #[derive(Subcommand)]
 pub enum Cmd {
     /// The org's servers, and your status on each.
+    #[command(alias = "ls")]
     List,
-    /// Add a server (org owners and admins). It's checked first: it must
-    /// answer, with the header if one is given, or describe its OAuth.
+    /// Add a server (org owners and admins).
+    ///
+    /// It's checked first: it must answer, with the header if one is given,
+    /// or describe its OAuth.
     Add {
         /// 1–32 lowercase letters, digits and dashes; its tools are
         /// mcp__<name>__<tool>.
@@ -36,11 +39,12 @@ pub enum Cmd {
         #[arg(long)]
         client_secret_file: Option<std::path::PathBuf>,
         /// Only these projects may use it (repeat); default: all.
-        #[arg(long = "project")]
+        #[arg(short = 'p', long = "project")]
         projects: Vec<String>,
     },
-    /// Connect your account: prints the authorization URL to open. The
-    /// authorization server sends the browser back to the cluster's UI.
+    /// Connect your account: prints the authorization URL to open.
+    ///
+    /// The authorization server sends the browser back to the cluster's UI.
     Connect {
         name: String,
         /// Don't try to open a browser.
@@ -51,8 +55,9 @@ pub enum Cmd {
     Tools { name: String },
     /// Delete your connection to the server.
     Disconnect { name: String },
-    /// Remove the server, and everyone's connection to it (org owners and admins).
-    Remove { name: String },
+    /// Delete the server, and everyone's connection to it (org owners and admins).
+    #[command(alias = "rm")]
+    Delete { name: String },
 }
 
 async fn server(session: &Session, flag: Option<&str>, name: &str) -> anyhow::Result<McpServer> {
@@ -201,7 +206,7 @@ pub async fn run(session: &Session, flag: Option<&str>, cmd: Cmd) -> anyhow::Res
                 .await?;
             println!("disconnected from {}", s.name);
         }
-        Cmd::Remove { name } => {
+        Cmd::Delete { name } => {
             let s = server(session, flag, &name).await?;
             session
                 .call::<Value>(

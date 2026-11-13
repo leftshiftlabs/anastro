@@ -29,7 +29,7 @@ You need an `aarch64-linux` builder on macOS (nix-darwin's `nix.linux-builder`),
 ```sh
 just cluster up ha       # or `up single`; `ha` is the default
 just cluster status      # each node, its ports and apid's health
-just ctl health          # anastroctl over iroh to every node
+just ctl node status          # anastroctl over iroh to every node
 ```
 
 | Command | Does |
@@ -50,11 +50,11 @@ example:
 
 ```sh
 just ctl whoami                 # this computer's device is the first admin
-just ctl services               # also: version, restart, logs -f, postgres status|switchover
-just ctl apply --dry-run        # edit the repo, then sign and apply it node by node
-just ctl backup status          # backup now|verify|restore -n <node> [--target-time …]
-just ctl devices list           # approve another device: `anastroctl login` there,
-                                # `just ctl devices approve <code>` here
+just ctl node services               # also: version, restart, logs -f, postgres status|switchover
+just ctl cluster apply --dry-run        # edit the repo, then sign and apply it node by node
+just ctl cluster backup status          # backup now|verify|restore -n <node> [--target-time …]
+just ctl account device list           # approve another device: `anastroctl login` there,
+                                # `just ctl account device approve <code>` here
 ```
 
 ### Ports and addresses
@@ -79,8 +79,8 @@ path.
   built the UI. Only changes under `nix/` rebuild the VM images.
 - Signs each node's first config with the dev operator key into `.data/dev/seeds/<node>.json`;
   `machined` adopts it on first boot (`ANASTRO_CONFIG_SEED`). Later changes go through
-  `just ctl apply`.
-- Makes this computer's device key (`anastroctl device id`) the first cluster admin, through the
+  `just ctl cluster apply`.
+- Makes this computer's device key (`anastroctl account device id`) the first cluster admin, through the
   bootstrap-admin file.
 - Writes the client file, `.data/cluster/anastroconfig.toml`, from each node's endpoint ID, and
   the dev operator key to `.data/cluster/operator.key`, which `nix/clusters/*` trust.
@@ -91,7 +91,7 @@ After a config change that references new secrets, add them and unseal before ap
 
 ```sh
 cargo run -p anastroctl -- --identity nix/dev/age.key -C nix/clusters/<name> secret set <path>
-just ctl unseal --identity nix/dev/age.key -C nix/clusters/<name>
+just ctl cluster unseal --identity nix/dev/age.key -C nix/clusters/<name>
 ```
 
 State lives in `.data/cluster` (the VMs, consoles, client file, keys) and `.data/dev` (binaries,
@@ -112,8 +112,8 @@ just kvm-cluster ui      # the web UI, signed in as this computer's device (the 
 | `just kvm-cluster up` | Build the binaries, the UI and the node system, boot the three containers, unseal them, wait for `apid` |
 | `just kvm-cluster status` | Each node and `apid`'s health |
 | `just kvm-cluster ui` | `anastroctl ui` against the cluster, on http://localhost:7480 |
-| `just kvm-cluster dev` | Vite on http://localhost:7482 against a node's `apid`: `web/src` hot-reloads. Sign in with `just kvm-cluster ctl sessions approve <code>` |
-| `just kvm-cluster ctl <args>` | `anastroctl` against the cluster (`ctl hosts list` shows the three workers) |
+| `just kvm-cluster dev` | Vite on http://localhost:7482 against a node's `apid`: `web/src` hot-reloads. Sign in with `just kvm-cluster ctl account session approve <code>` |
+| `just kvm-cluster ctl <args>` | `anastroctl` against the cluster (`ctl cluster host list` shows the three workers) |
 | `just kvm-cluster deploy` | Rebuild `anastrod`, `anastroctl`, `web/dist` and the sidecar's sources, and restart every service using them; machines keep running |
 | `just kvm-cluster shell <node> [cmd]` | A root shell on a node, or a command (`just kvm-cluster shell cp1 patronictl list`) |
 | `just kvm-cluster crash <node>` | Kill a node's container |
@@ -127,7 +127,7 @@ relay it runs. Node *n*'s relay is on `127.0.0.1:335n` and its `apid` HTTP on `1
 State is in `.data/kvm-cluster` (client file, operator key, the shared binaries) and Docker
 volumes: `anastro-kvm-nix` for the system's store, and a `/var/lib` volume per node. `up` after a
 change under `nix/` boots each node anew on the new system and keeps its state. A node's config
-changes reach a running cluster with `just kvm-cluster ctl apply`; `up` only seeds first configs.
+changes reach a running cluster with `just kvm-cluster ctl cluster apply`; `up` only seeds first configs.
 
 Each node fits one machine of the default size (4 GiB of memory, a 20 GiB disk). The nodes share
 Colima's kernel, so Patroni's watchdog is off there, unlike on real nodes.

@@ -889,7 +889,7 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
     let mut st = read(layout);
     let Some(mut u) = st.upgrade.clone() else {
         return Err(conflict(
-            "no major upgrade under way: `anastroctl postgres upgrade start`",
+            "no major upgrade under way: `anastroctl cluster postgres upgrade start`",
         ));
     };
     let (want, from, to) = match dir {
@@ -909,7 +909,7 @@ async fn switch(state: &NodeState, dir: Direction) -> Result<PgUpgradeCutover, A
         let s = status(b, layout).await?;
         if s.tables == 0 || s.tables_ready < s.tables {
             return Err(conflict(format!(
-                "green has copied {} of {} tables: wait for `anastroctl postgres upgrade status`",
+                "green has copied {} of {} tables: wait for `anastroctl cluster postgres upgrade status`",
                 s.tables_ready, s.tables
             )));
         }

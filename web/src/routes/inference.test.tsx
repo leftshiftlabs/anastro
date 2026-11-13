@@ -67,7 +67,7 @@ test("without inference on the cluster, it says what to set, not an error", asyn
   const box = await screen.findByTestId("inference-disabled");
   expect(box).toHaveTextContent("inference isn't enabled on this cluster");
   expect(box).toHaveTextContent("[inference] enabled = true");
-  expect(box).toHaveTextContent("anastroctl secret init");
+  expect(box).toHaveTextContent("anastroctl cluster bundle init");
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByRole("button", { name: /Add account/ })).toBeNull();
 });

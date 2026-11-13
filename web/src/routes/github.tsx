@@ -123,7 +123,7 @@ function Disabled({ message }: { message: string }) {
           <p>
             Turn it on in <code className="text-foreground">anastro.toml</code>, with the{" "}
             <code className="text-foreground">integrations/kek</code> secret that{" "}
-            <code className="text-foreground">anastroctl secret init</code> generates:
+            <code className="text-foreground">anastroctl cluster bundle init</code> generates:
           </p>
           <CodeBox>{"[integrations.github]\nenabled = true"}</CodeBox>
         </div>

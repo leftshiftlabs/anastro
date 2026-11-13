@@ -110,7 +110,7 @@ function Disabled({ message }: { message: string }) {
         <div className="mt-3 space-y-3 text-xs text-muted-foreground">
           <p>
             MCP credentials are sealed with the <code className="text-foreground">integrations/kek</code> secret, which{" "}
-            <code className="text-foreground">anastroctl secret init</code> generates.
+            <code className="text-foreground">anastroctl cluster bundle init</code> generates.
           </p>
         </div>
       </SettingsRow>

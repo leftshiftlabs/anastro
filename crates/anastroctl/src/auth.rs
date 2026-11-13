@@ -52,7 +52,7 @@ pub async fn login(
     let login: DeviceLogin = checked(resp).await?.json().await?;
 
     println!(
-        "To approve this device, run on a device that's already signed in:\n\n    anastroctl devices approve {}\n\n\
+        "To approve this device, run on a device that's already signed in:\n\n    anastroctl account device approve {}\n\n\
          It will show up as {name:?} ({}). Waiting for approval (expires {})...",
         login.code,
         id.fmt_short(),
@@ -368,7 +368,7 @@ pub async fn approve(
         )
         .await?;
     println!(
-        "approved {:?} ({}). If that isn't the device you expected, revoke it: anastroctl devices revoke {}",
+        "approved {:?} ({}). If that isn't the device you expected, revoke it: anastroctl account device revoke {}",
         device.name,
         short(&device.endpoint_id),
         short(&device.endpoint_id)
@@ -396,7 +396,9 @@ pub async fn connect_phone(
         .iter()
         .any(|n| n.relay.is_some() || !n.addrs.is_empty())
     {
-        bail!("neither this context nor the cluster names a relay or address for a phone to reach a node by");
+        bail!(
+            "neither this context nor the cluster names a relay or address for a phone to reach a node by"
+        );
     }
     let link = phone::Payload::new(&key, context, nodes).link();
     if link_only {
@@ -431,7 +433,10 @@ pub async fn connect_phone(
             }
             return Ok(());
         }
-        if code.expires_at.is_some_and(|e| e <= OffsetDateTime::now_utc()) {
+        if code
+            .expires_at
+            .is_some_and(|e| e <= OffsetDateTime::now_utc())
+        {
             bail!("the code expired unused; run this again for a new one");
         }
     }
@@ -548,7 +553,7 @@ pub async fn approve_session(session: &Session, code: &str) -> anyhow::Result<()
         )
         .await?;
     println!(
-        "signed in {:?}. If that isn't the browser you expected: anastroctl sessions list, then revoke it",
+        "signed in {:?}. If that isn't the browser you expected: anastroctl account session list, then revoke it",
         approved.name
     );
     Ok(())

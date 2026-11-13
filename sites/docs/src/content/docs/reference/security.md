@@ -54,8 +54,8 @@ Nodes take configs and OS releases only when signed by an **operator key** (Ed25
 
 - A config is signed for one node, with the time it was issued, and pinned to that node's
   endpoint ID: every other node refuses it, and a node refuses one older than the config it runs.
-- Rotating operator keys is an ordinary `anastroctl apply`, signed by an old key.
-- `anastroctl release sign <dir>` signs a release's `SHA256SUMS`. A node checks the signature and
+- Rotating operator keys is an ordinary `anastroctl cluster apply`, signed by an old key.
+- `anastroctl cluster release sign <dir>` signs a release's `SHA256SUMS`. A node checks the signature and
   every file's hash before writing the release to its inactive slot.
 - Operator keys are also admins of the node API (`anastroctl --as-operator`), without the
   database. On the cluster API they may only list and drain nodes and hosts.
@@ -92,7 +92,7 @@ yourself.
 | Where | What |
 | --- | --- |
 | `secrets.age` | The operator bundle in the config repo: every secret nodes need before Postgres exists, encrypted with age to `[secrets] recipients`. Safe to commit. |
-| On each node | Only the secrets its own config needs, sent by `anastroctl unseal` (or by a peer, below), sealed with `systemd-creds` (bound to the TPM) under `/var` and unsealed at boot into a root-only tmpfs. |
+| On each node | Only the secrets its own config needs, sent by `anastroctl cluster unseal` (or by a peer, below), sealed with `systemd-creds` (bound to the TPM) under `/var` and unsealed at boot into a root-only tmpfs. |
 | Services | Each gets its own secrets as systemd credentials, in a directory only it can read. |
 | Cluster secret store | Rows in Postgres, each value under its own data key, each data key wrapped by the cluster KEK (XChaCha20-Poly1305). Postgres and its backups hold only ciphertext. |
 
@@ -100,7 +100,7 @@ yourself.
   nothing else.
 - A sealed control-plane node can get its secrets from a peer: the peer sends them only for a
   config one of its own operator keys signed, for a node in the same cluster, pinned to the
-  endpoint asking. A node with a new disk rejoins with `anastroctl apply` alone.
+  endpoint asking. A node with a new disk rejoins with `anastroctl cluster apply` alone.
 - `secretd` holds the KEK in locked memory, with no core dumps and no network but the database.
   No data key leaves it. Revealing a value needs `cluster:admin` and a recent strong sign-in, and
   every read and reveal is an audit event.

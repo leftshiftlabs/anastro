@@ -283,7 +283,7 @@ pub fn models_request(
 }
 
 /// The smallest streamed request that proves an account works
-/// (`anastroctl inference test`).
+/// (`anastroctl inference account test`).
 pub fn test_request(kind: AccountKind, model: &str) -> (Dialect, Value) {
     match kind {
         AccountKind::AnthropicApiKey => (

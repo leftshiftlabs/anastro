@@ -215,7 +215,7 @@ pub struct NodeVersion {
 pub struct UpgradeRequest {
     /// Where the release is: a directory holding `anastro_<version>.efi`,
     /// `anastro_<version>.store.raw`, `SHA256SUMS` and `SHA256SUMS.sig`
-    /// (`anastroctl release sign`).
+    /// (`anastroctl cluster release sign`).
     pub url: String,
     pub version: String,
 }
@@ -269,7 +269,7 @@ pub struct ResetResult {
 /// The device that becomes the cluster's first admin (§18.3).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BootstrapAdmin {
-    /// Its endpoint ID (`anastroctl device id`).
+    /// Its endpoint ID (`anastroctl account device id`).
     pub endpoint_id: String,
 }
 

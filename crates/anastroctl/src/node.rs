@@ -1,8 +1,8 @@
 //! Node operations over `anastro/node/1` (§5.4).
 
 use anastro_api_types::{
-    BackupStatus, BackupVerification, BaseBackup, EtcdMember, LogEntry, NodeVersion,
-    PgUpgradeCutover, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, PgUpgradeStep,
+    BackupStatus, BackupVerification, BaseBackup, EtcdMember, HealthStatus, LogEntry, NodeHealth,
+    NodeVersion, PgUpgradeCutover, PgUpgradePlan, PgUpgradeRequest, PgUpgradeStatus, PgUpgradeStep,
     PgUpgradeStepRequest, PgUpgradeStepResult, PostgresMode, PostgresStatus, ResetRequest,
     ResetResult, RestoreRelease, RestoreRequest, RestoreResult, RestoreStep, ServiceInfo,
     Switchover, SwitchoverResult,
@@ -15,20 +15,74 @@ use time::format_description::well_known::Rfc3339;
 use crate::drain;
 use crate::remote::Session;
 
-pub async fn version(session: &Session, nodes: &[String]) -> anyhow::Result<bool> {
-    let mut ok = true;
-    println!("{:<8} {:<10} GIT", "NODE", "VERSION");
-    for node in session.nodes(nodes)? {
-        match session
-            .call_node::<NodeVersion>(Some(&node.name), Method::GET, "/v1/version", None)
+fn decode_health(response: &hyper::Response<hyper::body::Bytes>) -> anyhow::Result<NodeHealth> {
+    serde_json::from_slice(response.body()).map_err(|_| {
+        anyhow::anyhow!(
+            "{}",
+            crate::remote::problem(response.status().as_u16(), response.body())
+        )
+    })
+}
+
+/// Each node as its machined sees it, the version it runs, and what its apid
+/// answers. False if a node is degraded or can't be reached.
+pub async fn status(session: &Session, nodes: &[String]) -> anyhow::Result<bool> {
+    let nodes = session.nodes(nodes)?;
+    let checks = nodes.iter().map(|node| async {
+        let name = Some(node.name.as_str());
+        // Degraded health returns 503 with a useful NodeHealth body. Decode it
+        // too, so the failing services and alerts remain visible.
+        let response = session.get_node(node, "/v1/health").await?;
+        let health = decode_health(&response)?;
+        let healthy = response.status().is_success()
+            && health.status == HealthStatus::Ok
+            && health.failing.is_empty();
+        let version = session
+            .call_node::<NodeVersion>(name, Method::GET, "/v1/version", None)
             .await
-        {
-            Ok(v) => println!(
-                "{:<8} {:<10} {}",
-                node.name,
-                v.version,
-                v.git_sha.unwrap_or_else(|| "-".into())
-            ),
+            .map(|v| (v.version, v.git_sha.unwrap_or_else(|| "-".into())))
+            .unwrap_or_else(|_| ("-".into(), "-".into()));
+        // apid isn't reached with a key it doesn't know, or when it's down:
+        // machined's view says which.
+        let api = match session.client(node, anastro_iroh_transport::API_ALPN).await {
+            Ok(client) => client
+                .get("/healthz")
+                .await
+                .ok()
+                .map(|r| r.status().is_success()),
+            Err(_) => None,
+        };
+        anyhow::Ok((health, healthy, version, api))
+    });
+    let results = futures::future::join_all(checks).await;
+    let mut ok = true;
+    println!(
+        "{:<8} {:<9} {:<10} {:<9} GIT",
+        "NODE", "STATE", "VERSION", "API"
+    );
+    for (node, result) in nodes.iter().zip(results) {
+        match result {
+            Ok((h, healthy, (version, git), api)) => {
+                ok &= healthy && api != Some(false);
+                let api = match api {
+                    Some(true) => "ok",
+                    Some(false) => "degraded",
+                    None => "-",
+                };
+                let state = if healthy { "ok" } else { "degraded" };
+                if healthy {
+                    println!("{:<8} {state:<9} {version:<10} {api:<9} {git}", node.name);
+                } else {
+                    println!(
+                        "{:<8} {state:<9} {version:<10} {api:<9} {git} failing: {}",
+                        node.name,
+                        h.failing.join(", ")
+                    );
+                }
+                for a in &h.alerts {
+                    println!("  alert {}: {}", a.name, a.detail);
+                }
+            }
             Err(e) => {
                 ok = false;
                 println!("{:<8} error: {e:#}", node.name);
@@ -168,7 +222,7 @@ pub async fn switchover(
     match r.to {
         Some(to) => println!("switched over from {} to {to}", r.from),
         None => bail!(
-            "Patroni accepted the switchover from {}, but no new leader is reported yet; check `anastroctl postgres status`",
+            "Patroni accepted the switchover from {}, but no new leader is reported yet; check `anastroctl cluster postgres status`",
             r.from
         ),
     }
@@ -416,7 +470,7 @@ async fn pg_upgrade_ha(session: &Session, cmd: PgUpgrade) -> anyhow::Result<()> 
                     .await
                     .map_err(|e| {
                         e.context(format!(
-                            "{n}: joining green; `anastroctl postgres upgrade abort` drops it"
+                            "{n}: joining green; `anastroctl cluster postgres upgrade abort` drops it"
                         ))
                     })?;
                 println!("{n}: joined green, copying from {first}");
@@ -434,7 +488,7 @@ async fn pg_upgrade_ha(session: &Session, cmd: PgUpgrade) -> anyhow::Result<()> 
             // Before anything pauses.
             if forward && (s.tables == 0 || s.tables_ready < s.tables) {
                 bail!(
-                    "green has copied {} of {} tables: wait for `anastroctl postgres upgrade status`",
+                    "green has copied {} of {} tables: wait for `anastroctl cluster postgres upgrade status`",
                     s.tables_ready,
                     s.tables
                 );
@@ -489,7 +543,7 @@ async fn pg_upgrade_ha(session: &Session, cmd: PgUpgrade) -> anyhow::Result<()> 
             }
             if !failed.is_empty() {
                 bail!(
-                    "{}; `anastroctl postgres upgrade status` shows where it is",
+                    "{}; `anastroctl cluster postgres upgrade status` shows where it is",
                     failed.join("; ")
                 );
             }
@@ -722,12 +776,12 @@ pub async fn reset(
         None => "as a new endpoint".into(),
     };
     println!(
-        "{}: comes back in maintenance mode {id}; bring it back with `anastroctl apply -n {} --maintenance <ticket>`, the ticket on its console",
+        "{}: comes back in maintenance mode {id}; bring it back with `anastroctl cluster apply -n {} --maintenance <ticket>`, the ticket on its console",
         r.node, r.node
     );
     if drained == drain::Drained::Yes {
         println!(
-            "{}: stays cordoned while it's away; `anastroctl hosts uncordon {}` once it's back",
+            "{}: stays cordoned while it's away; `anastroctl cluster host uncordon {}` once it's back",
             r.node, r.node
         );
     }
@@ -741,6 +795,37 @@ fn mib(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degraded_health_keeps_its_checks_and_alerts() {
+        let response = hyper::Response::builder()
+            .status(503)
+            .body(hyper::body::Bytes::from_static(
+                br#"{
+                "node":"cp1", "status":"degraded", "failing":["etcd-member"],
+                "alerts":[{"name":"EtcdQuorumAtRisk","detail":"one peer down"}]
+            }"#,
+            ))
+            .unwrap();
+        let health = decode_health(&response).unwrap();
+        assert_eq!(health.status, HealthStatus::Degraded);
+        assert_eq!(health.failing, ["etcd-member"]);
+        assert_eq!(health.alerts[0].name, "EtcdQuorumAtRisk");
+    }
+
+    #[test]
+    fn health_errors_keep_the_api_problem_detail() {
+        let response = hyper::Response::builder()
+            .status(403)
+            .body(hyper::body::Bytes::from_static(
+                br#"{"detail":"not allowed"}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            decode_health(&response).unwrap_err().to_string(),
+            "403: not allowed"
+        );
+    }
 
     #[test]
     fn reads_log_events() {

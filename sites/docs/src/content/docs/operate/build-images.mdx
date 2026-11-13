@@ -67,7 +67,7 @@ nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anast
 
 | Option | Default | Meaning |
 |---|---|---|
-| `version` | `"1"` | The image's version: in the UKI's name and the partition labels, and what `anastroctl upgrade --version` names |
+| `version` | `"1"` | The image's version: in the UKI's name and the partition labels, and what `anastroctl cluster upgrade --version` names |
 | `epoch` | `1` | Raise it for a release that older ones must never replace, such as a security fix |
 | `secureBoot.keys` | none | A keys directory, below |
 | `secureBoot.enroll` | `"if-safe"` | When systemd-boot enrolls the keys: `off`, `manual`, `if-safe` or `force` |
@@ -115,14 +115,14 @@ Without keys, the data partition is sealed to the TPM's Secure Boot state alone 
 
 ## Releases
 
-A release is what [`anastroctl upgrade`](/operate/upgrades/) installs on running nodes. Build it with
+A release is what [`anastroctl cluster upgrade`](/operate/upgrades/) installs on running nodes. Build it with
 a later `version` than the nodes run, then sign it with the operator key that's in
 `cluster.operator_keys`:
 
 ```sh
 nix build --impure -f node-image.nix --argstr version 2 --arg keys /secure/anastro-keys release
 cp -rL result release-2 && chmod -R u+w release-2
-anastroctl release sign release-2
+anastroctl cluster release sign release-2
 ```
 
 `release sign` writes `SHA256SUMS.sig` beside `SHA256SUMS`. Nodes take only a release whose

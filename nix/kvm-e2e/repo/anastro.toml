@@ -58,7 +58,7 @@ store   = "workspaces"
 provider = "builtin"
 
 # Short enough for test-gc.sh to see packs collected (§13.12) when it runs a
-# pass with `anastroctl fs gc --now`; on schedule, only once a week.
+# pass with `anastroctl cluster fs gc --now`; on schedule, only once a week.
 [filesystem.gc]
 schedule         = "weekly sun 04:30"
 grace            = "20s"

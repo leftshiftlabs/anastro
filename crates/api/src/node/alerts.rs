@@ -111,7 +111,7 @@ async fn check(
             alert(
                 "KeyProviderUnavailable",
                 format!(
-                    "keyd doesn't run: the node lacks {} (`anastroctl secret init`, then `anastroctl unseal`)",
+                    "keyd doesn't run: the node lacks {} (`anastroctl cluster bundle init`, then `anastroctl cluster unseal`)",
                     missing.join(", ")
                 ),
             );
@@ -255,7 +255,7 @@ fn stalled(a: &WalArchiver, now: OffsetDateTime) -> Option<String> {
 fn missed(list: &[BaseBackup], schedule: &Schedule, now: OffsetDateTime) -> Option<String> {
     let Some(newest) = list.iter().filter_map(|b| b.finished).max() else {
         return Some(
-            "the store holds no base backup: run `anastroctl backup now`, or point-in-time restore covers nothing"
+            "the store holds no base backup: run `anastroctl cluster backup now`, or point-in-time restore covers nothing"
                 .into(),
         );
     };

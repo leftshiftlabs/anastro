@@ -29,7 +29,7 @@ pub type Bundle = BTreeMap<String, String>;
 pub fn identity(path: &Path) -> anyhow::Result<age::x25519::Identity> {
     let text = std::fs::read_to_string(path).with_context(|| {
         format!(
-            "reading {}; create an identity with `anastroctl secret identity` and list its recipient in [secrets] recipients",
+            "reading {}; create an identity with `anastroctl cluster key age` and list its recipient in [secrets] recipients",
             path.display()
         )
     })?;
@@ -98,7 +98,7 @@ pub fn save(repo: &Repo, bundle: &Bundle) -> anyhow::Result<()> {
         .collect::<anyhow::Result<_>>()?;
     if recipients.is_empty() {
         bail!(
-            "anastro.toml lists no [secrets] recipients; add yours (`anastroctl secret identity`)"
+            "anastro.toml lists no [secrets] recipients; add yours (`anastroctl cluster key age`)"
         );
     }
     let encryptor =
@@ -199,13 +199,13 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
         .collect();
     if !missing.is_empty() {
         bail!(
-            "{node}: {BUNDLE} has no {} (set with `anastroctl secret set`{})",
+            "{node}: {BUNDLE} has no {} (set with `anastroctl cluster bundle set`{})",
             missing.join(", "),
             if missing.iter().any(|m| POSTGRES_HA.contains(m)
                 || INFERENCE.contains(m)
                 || *m == DWFS_LEASE_SIGNING_KEY)
             {
-                ", or `anastroctl secret init` for postgres/*, inference/kek, tokens/signing_key and dwfs/lease_signing_key"
+                ", or `anastroctl cluster bundle init` for postgres/*, inference/kek, tokens/signing_key and dwfs/lease_signing_key"
             } else {
                 ""
             }

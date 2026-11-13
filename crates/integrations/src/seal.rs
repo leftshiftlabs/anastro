@@ -74,7 +74,7 @@ impl Kek {
     }
 
     /// The secret's text: 32 bytes in base64 (any alphabet, padded or not) or
-    /// hex, as `anastroctl secret init` writes it.
+    /// hex, as `anastroctl cluster bundle init` writes it.
     pub fn parse(text: &str, purpose: &str) -> Result<Self, SealError> {
         let text = text.trim();
         let encodings = [

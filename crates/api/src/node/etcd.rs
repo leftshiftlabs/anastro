@@ -1,7 +1,7 @@
 //! The control plane's etcd membership (§9.4). A node whose etcd data is gone
 //! (a new disk, or new hardware under its name) joins the running cluster as a
 //! new member, in place of the one it was. A node that won't come back has its
-//! member removed with `anastroctl etcd remove-member`, so it no longer counts
+//! member removed with `anastroctl cluster etcd remove-member`, so it no longer counts
 //! towards quorum.
 
 use std::time::Duration;

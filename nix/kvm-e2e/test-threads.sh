@@ -45,7 +45,7 @@ run() { out=$("$@"); }
 active() { on systemctl is-active --quiet "$1"; }
 
 # The thread's log, `<entry> <kind> <text>` a line.
-log() { ctl thread show "$1" | sed -n '/^entries:$/,$p' | sed 1d; }
+log() { ctl thread get "$1" | sed -n '/^entries:$/,$p' | sed 1d; }
 # The model's answers so far on the thread's branch: it ends every script
 # with `done…` or a `say`.
 answers() { log "$1" | awk '$2 == "assistant" { n++ } END { print n + 0 }'; }
@@ -69,15 +69,15 @@ entry_of() { log "$1" | awk -v p="$2" '$2 == "result" && index($0, p) { print $1
 fs_after_of() { log "$1" | awk -v p="$2" '$2 == "result" && index($0, p)' | sed -n 's/.*fs_after \([0-9a-f]*\)\].*/\1/p' | head -1; }
 machine_field() { ctl machine get "$1" | awk -v f="$2" '$1 == f { print $2 }'; }
 # A command of the thread's is running in the machine: they sleep.
-sleeping() { ctl bash "$1" --no-commit 'pgrep -x sleep'; }
+sleeping() { ctl machine exec "$1" --no-commit 'pgrep -x sleep'; }
 
 step "the agents sidecar runs beside apid, and the fake model beside it (§14.9)"
 wait_for 120 "anastro-agents" active anastro-agents.service
 wait_for 60 "the fake model" active anastro-e2e-model.service
 
 step "the fake model is the org's inference account, at a plain-http base URL (§17.1)"
-on sh -c "echo e2e-model-key | anastroctl --anastroconfig $client --org e2e inference add openai --label e2e-model --base-url http://127.0.0.1:7480/v1"
-contains e2e-model "$(ctl --org e2e inference list)" "inference list"
+on sh -c "echo e2e-model-key | anastroctl --anastroconfig $client --org e2e inference account add openai --label e2e-model --base-url http://127.0.0.1:7480/v1"
+contains e2e-model "$(ctl --org e2e inference account list)" "inference list"
 
 step "a thread makes a machine and runs committing bash calls in it (§14.3, §14.5)"
 make=$(jq -cn '{name: "tm", cpus: 1, memory_mib: 512, disk_gib: 2}')
@@ -88,7 +88,7 @@ out=$(ctl thread create --project "$project" --title e2e "$script")
 echo "$out"
 thread=$(awk '{ print $1 }' <<<"$out")
 answered "$thread" 0 300
-ctl thread show "$thread"
+ctl thread get "$thread"
 show=$(log "$thread")
 contains "call       machine_create" "$show" "the log's machine_create call"
 contains "result     machine_create: created tm" "$show" "machine_create's result"
@@ -109,7 +109,7 @@ links=$(sql "select snapshot_id from threads.checkpoint_links where thread_id = 
 expect "$(printf '%s\n%s' "$one" "$two")" "$links" "the thread's links"
 
 step "a person's committing command in the thread's machine is an entry in its log, linked to its snapshot (§14.5)"
-ctl bash tm 'echo by-hand > /workspace/h' >/dev/null
+ctl machine exec tm 'echo by-hand > /workspace/h' >/dev/null
 told() { log "$thread" | grep -F activity | grep -qF 'ran `echo by-hand > /workspace/h` in machine `tm` (exit code 0), changing its files.'; }
 wait_for 30 "the activity entry" told
 hand=$(machine_field tm head)
@@ -128,12 +128,12 @@ e1=$(entry_of "$thread" "bash: one")
 out=$(ctl thread rollback "$thread" "$e1")
 echo "$out"
 contains "restored" "$out" "tm's outcome"
-wait_for 180 "tm remounted at $one" sh -c "docker exec $c anastroctl --anastroconfig $client bash tm --no-commit 'cat /workspace/v' 2>/dev/null | grep -qx one"
+wait_for 180 "tm remounted at $one" sh -c "docker exec $c anastroctl --anastroconfig $client machine exec tm --no-commit 'cat /workspace/v' 2>/dev/null | grep -qx one"
 expect "$one" "$(machine_field tm head)" "tm's head after the rollback"
 show=$(log "$thread")
 contains "result     bash: one" "$show" "the log up to the entry"
 lacks "bash: two" "$show" "the log after the rollback"
-contains "left at entry $e1" "$(ctl thread show "$thread")" "the side branch"
+contains "left at entry $e1" "$(ctl thread get "$thread")" "the side branch"
 
 step "steering, next_round: the message joins after the running call (§14.6)"
 n=$(answers "$thread")
@@ -155,7 +155,7 @@ ctl thread steer "$thread" --mode interrupt "bash $(bash_call tm 'echo steered >
 answered "$thread" "$n"
 show=$(log "$thread")
 contains 'result     bash: started\nsteered' "$show" "the steered call's result"
-run ctl bash tm --no-commit 'cat /workspace/log'
+run ctl machine exec tm --no-commit 'cat /workspace/log'
 expect "$(printf 'started\nsteered')" "$out" "the log file"
 expect "interrupted|t" "$(sql "select status, fs_after is not null from machines.bash_runs where machine_id = '$tm' and command like '%sleep 120%'")" "the interrupted call's record"
 
@@ -169,7 +169,7 @@ answered "$thread" "$n" 240
 show=$(log "$thread")
 contains "assistant  done: x" "$show" "the answer after the restart"
 expect 1 "$(sql "select count(*) from machines.bash_runs where machine_id = '$tm' and command like '%sleep 30%'")" "runs of the interrupted command"
-run ctl bash tm --no-commit 'cat /workspace/runs'
+run ctl machine exec tm --no-commit 'cat /workspace/runs'
 expect x "$out" "what the command wrote"
 
 apid_restart() {
@@ -186,7 +186,7 @@ bash $(bash_call tm "cat /workspace/$file")" >/dev/null
   answered "$thread" "$n" 240
   contains "done: y" "$(log "$thread" | awk '$2 == "assistant"' | tail -1)" "the answer after apid's $how"
   expect 1 "$(sql "select count(*) from machines.bash_runs where machine_id = '$tm' and command like '%$file; sleep 20%'")" "runs of the command"
-  run ctl bash tm --no-commit "cat /workspace/$file"
+  run ctl machine exec tm --no-commit "cat /workspace/$file"
   expect y "$out" "what the command wrote"
 }
 
@@ -212,9 +212,9 @@ expect "$one" "$(machine_field "$copy" head)" "the copy's head"
 ask "$fork" "bash $(bash_call "$cname" 'cat /workspace/v; echo fork > /workspace/v')" 300
 contains "result     bash: one" "$(log "$fork")" "the fork's bash on its copy"
 expect running "$(machine_field "$copy" state)" "the copy once used"
-run ctl bash tm --no-commit 'cat /workspace/v'
+run ctl machine exec tm --no-commit 'cat /workspace/v'
 expect one "$out" "tm after the fork wrote its copy"
-contains "forked from  $thread at entry $e1" "$(ctl thread show "$fork")" "the fork's origin"
+contains "forked from  $thread at entry $e1" "$(ctl thread get "$fork")" "the fork's origin"
 
 step "sub-agents: the thread's agent starts one with a copy of its machine, and waits for its answer (§14.16)"
 head=$(machine_field tm head)
@@ -225,40 +225,40 @@ sub=$(sql "select id from threads.threads where spawned_by = '$thread'")
 [ -n "$sub" ] || fail "no sub-agent of $thread"
 expect "$head" "$(sql "select b.head from machines.machines m join dwfs.branches b on b.id = m.branch_id where m.thread_id = '$sub' and m.destroyed_at is null")" "its copy of tm, at tm's head"
 expect "$thread" "$(machine_field tm thread)" "tm, still the thread's"
-wait_for 180 "the sub-agent's answer" sh -c "docker exec $c anastroctl --anastroconfig $client thread show $sub | grep -q 'assistant  ported-by-the-sub-agent'"
+wait_for 180 "the sub-agent's answer" sh -c "docker exec $c anastroctl --anastroconfig $client thread get $sub | grep -q 'assistant  ported-by-the-sub-agent'"
 n=$(answers "$thread")
 ctl thread send "$thread" "agent_wait $(jq -cn --arg id "$sub" '{ids: [$id]}')" >/dev/null
 answered "$thread" "$n"
 contains "e2e sub-agent ($sub)" "$(log "$thread")" "agent_wait's report"
 contains "ported-by-the-sub-agent" "$(log "$thread")" "the sub-agent's answer, in the parent"
 subcopy=$(sql "select id from machines.machines where thread_id = '$sub' and destroyed_at is null")
-ctl machine destroy "$subcopy" >/dev/null
+ctl machine delete "$subcopy" >/dev/null
 
 step "agents in a machine reach the gateway once the project lets them, with a token that works only from inside it (§17.4)"
-status_of() { ctl bash tm --no-commit "curl -s -o /dev/null -w '%{http_code}' $* http://127.0.0.1:7446/v1/inference/models"; }
-run ctl bash tm --no-commit 'echo "[${OPENAI_API_KEY:-none}]"'
+status_of() { ctl machine exec tm --no-commit "curl -s -o /dev/null -w '%{http_code}' $* http://127.0.0.1:7446/v1/inference/models"; }
+run ctl machine exec tm --no-commit 'echo "[${OPENAI_API_KEY:-none}]"'
 expect "[none]" "$out" "OPENAI_API_KEY before the project lets its machines have one"
 run status_of
 expect 401 "$out" "the gateway from inside the machine, without a token"
-run ctl bash tm --no-commit "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7446/v1/projects"
+run ctl machine exec tm --no-commit "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7446/v1/projects"
 expect 404 "$out" "the rest of apid's API from inside the machine"
-ctl --org e2e project inference "$project" --machine-tokens true
-models() { ctl bash tm --no-commit 'curl -sf "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"' | grep -qF '"id":"e2e"'; }
+ctl --org e2e project set --project "$project" --machine-tokens true
+models() { ctl machine exec tm --no-commit 'curl -sf "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"' | grep -qF '"id":"e2e"'; }
 wait_for 120 "the machine's token" models
-run ctl bash tm --no-commit 'echo "$OPENAI_BASE_URL $ANTHROPIC_BASE_URL $OPENAI_API_KEY $ANTHROPIC_API_KEY"'
+run ctl machine exec tm --no-commit 'echo "$OPENAI_BASE_URL $ANTHROPIC_BASE_URL $OPENAI_API_KEY $ANTHROPIC_API_KEY"'
 expect "http://127.0.0.1:7446/v1/inference http://127.0.0.1:7446/v1/inference/anthropic [secret:machine-token] [secret:machine-token]" "$out" "the machine's environment, its token scrubbed from output"
-run ctl bash tm --no-commit 'curl -sf "$OPENAI_BASE_URL/chat/completions" -H "Authorization: Bearer $OPENAI_API_KEY" -H "content-type: application/json" -d "{\"model\":\"e2e\",\"messages\":[{\"role\":\"user\",\"content\":\"say from-the-machine\"}]}"'
+run ctl machine exec tm --no-commit 'curl -sf "$OPENAI_BASE_URL/chat/completions" -H "Authorization: Bearer $OPENAI_API_KEY" -H "content-type: application/json" -d "{\"model\":\"e2e\",\"messages\":[{\"role\":\"user\",\"content\":\"say from-the-machine\"}]}"'
 contains from-the-machine "$out" "a model call from inside the machine"
 expect "machine:$tm" "$(sql "select distinct principal from inference.usage where machine_id = '$tm'")" "the call's usage, as the machine"
 # In base32, which output scrubbing doesn't know: outside the machine it's no use.
-token=$(ctl bash tm --no-commit 'printf %s "$OPENAI_API_KEY" | base32 -w0' | on base32 -d)
+token=$(ctl machine exec tm --no-commit 'printf %s "$OPENAI_API_KEY" | base32 -w0' | on base32 -d)
 expect 401 "$(on curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" http://127.0.0.1:7443/v1/inference/models)" "the machine's token on apid's own listener"
-ctl --org e2e project inference "$project" --machine-tokens false
+ctl --org e2e project set --project "$project" --machine-tokens false
 run status_of -H "'Authorization: Bearer $token'"
 expect 403 "$out" "the machine's token once the project turns them off"
 
 step "project notes, live: two editors at once, read back as Markdown, kept across apid's restart (§15.3)"
-notes() { ctl --org e2e project notes "$project" "$@"; }
+notes() { ctl --org e2e project notes --project "$project" "$@"; }
 notes append "first from the lane" >/dev/null &
 first=$!
 notes append "second from the lane" >/dev/null
@@ -287,7 +287,7 @@ contains "second from the lane" "$(log "$thread" | grep 'result.*project_notes' 
 
 step "the threads' machines go"
 for m in tm "$copy"; do
-  ctl machine destroy "$m" >/dev/null
+  ctl machine delete "$m" >/dev/null
 done
 for m in tm "$copy"; do
   wait_for 120 "$m gone" sh -c "docker exec $c anastroctl --anastroconfig $client machine get $m 2>&1 | grep -qE 'no machine named|destroyed'"

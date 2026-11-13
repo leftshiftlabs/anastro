@@ -27,8 +27,8 @@ usage: just cluster <command>
   start <node>     boot a stopped node again
 
 Ports on 127.0.0.1, node n (1-based, name order): ssh 2220+n, apid 8440+n, iroh 7450+n/udp.
-`just ctl health` talks to the nodes over iroh via .data/cluster/anastroconfig.toml.
-`just ctl apply` signs nix/clusters/<name>'s configs with the dev operator key.
+`just ctl node status` talks to the nodes over iroh via .data/cluster/anastroconfig.toml.
+`just ctl cluster apply` signs nix/clusters/<name>'s configs with the dev operator key.
 EOF
 }
 
@@ -103,7 +103,7 @@ node_id() { ssh "${ssh_opts[@]}" -p $((2220 + $(index "$1"))) root@127.0.0.1 cat
 # /anastro-dev/bootstrap-admin while the cluster has no users.
 write_bootstrap_admin() {
   mkdir -p "$dev"
-  (cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" device id) >"$dev/bootstrap-admin"
+  (cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" account device id) >"$dev/bootstrap-admin"
 }
 
 # The dev operator key, trusted by nix/clusters/* (cluster.operator_keys): publicly
@@ -115,14 +115,14 @@ write_operator_key() {
 
 # Each node's first config, signed with the dev operator key. machined adopts it
 # on first boot (ANASTRO_CONFIG_SEED, nix/cluster.nix); later changes go through
-# `just ctl apply`.
+# `just ctl cluster apply`.
 write_seeds() {
   local cfg=$1 f n
   mkdir -p "$dev/seeds"
   for f in "$cfg"/nodes/*.toml; do
     n=$(basename "$f" .toml)
     (cd "$root" && cargo run -q -p anastroctl -- -C "$cfg" --operator-key "$state/operator.key" \
-      config sign -n "$n" -o "$dev/seeds/$n.json")
+      cluster config sign -n "$n" -o "$dev/seeds/$n.json")
   done
 }
 
@@ -158,7 +158,7 @@ unseal() {
   write_anastroconfig
   for _ in $(seq 1 60); do
     (cd "$root" && cargo run -q -p anastroctl -- --anastroconfig "$state/anastroconfig.toml" \
-      --identity "$root/nix/dev/age.key" -C "$cfg" unseal) && return 0
+      --identity "$root/nix/dev/age.key" -C "$cfg" cluster unseal) && return 0
     sleep 2
   done
   die "couldn't unseal the nodes"
@@ -174,7 +174,7 @@ cmd_up() {
     die "state for cluster '$(cat "$state/name")' exists; run 'just cluster destroy' first"
   fi
   mkdir -p "$state"
-  (cd "$root" && cargo run -q -p anastroctl -- -C "$cfg" validate)
+  (cd "$root" && cargo run -q -p anastroctl -- -C "$cfg" cluster validate)
   build_bin
   write_bootstrap_admin
   write_operator_key
@@ -197,7 +197,7 @@ cmd_up() {
     done
   done
   cmd_status
-  echo "over iroh: just ctl health"
+  echo "over iroh: just ctl node status"
 }
 
 cmd_status() {

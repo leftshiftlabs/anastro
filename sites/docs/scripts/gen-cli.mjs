@@ -116,7 +116,8 @@ function table(header, entries) {
 const slug = (path) => ["anastroctl", ...path].join("-").toLowerCase();
 
 const root = parse(help([]));
-const globals = new Set((root.sections.Options || []).map((e) => longFlag(e.name)));
+const globalOptions = [...(root.sections.Options || []), ...(root.sections["Global options"] || [])];
+const globals = new Set(globalOptions.map((e) => longFlag(e.name)));
 const body = [];
 
 function walk(path, alias) {
@@ -135,6 +136,10 @@ function walk(path, alias) {
     if (args.length) body.push(table("Argument", args), "");
     const opts = (h.sections.Options || []).filter((e) => !globals.has(longFlag(e.name)));
     if (opts.length) body.push(table("Option", opts), "");
+    if (path.length === 1 && h.sections["Operator options"]?.length) {
+      body.push("Operator options, accepted before or after the subcommand:", "",
+        table("Option", h.sections["Operator options"]), "");
+    }
     for (const p of h.extra) body.push(prose(stripSpec(p)), "");
   }
   for (const e of subs) walk([...path, e.name], meta(e.text).alias);
@@ -169,7 +174,7 @@ const page = [
   "",
   "These work with every command. Each command's own options are listed under it.",
   "",
-  table("Option", root.sections.Options || []),
+  table("Option", globalOptions),
   "",
   "## Commands",
   "",

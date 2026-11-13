@@ -35,7 +35,7 @@ some projects; by default every project in the org can use it.
 
 ```sh
 anastroctl mcp list               # the org's servers, and your status on each
-anastroctl mcp remove linear      # and everyone's connection to it
+anastroctl mcp delete linear      # and everyone's connection to it
 ```
 
 ## Connect your account

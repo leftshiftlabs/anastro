@@ -125,7 +125,7 @@ pub struct Cluster {
     pub name: String,
     pub id: String,
     pub control_plane: Vec<String>,
-    /// Public keys (hex, as `anastroctl operator-key id` prints them) whose
+    /// Public keys (hex, as `anastroctl cluster key operator` prints them) whose
     /// signatures nodes accept on new configs (§4.4). Checked against the config a
     /// node runs, so a config can rotate them.
     #[serde(default)]
@@ -330,7 +330,7 @@ pub struct Store {
     pub secret_access_key: Option<SecretRef>,
     /// How runners' read-only credentials are minted (§12.3).
     pub temp_credentials: Option<TempCredentials>,
-    /// Nothing writes to it: what `anastroctl storage migrate` leaves of the
+    /// Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the
     /// store it copied from. No feature may use it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
@@ -959,7 +959,7 @@ pub struct Secrets {
     #[serde(default)]
     pub recipients: Vec<String>,
     /// The cluster secret store (§8.2): each control-plane node with the KEK
-    /// (`secrets/kek`) runs `secretd`, and `anastroctl secret store` reaches it.
+    /// (`secrets/kek`) runs `secretd`, and `anastroctl cluster secret` reaches it.
     #[serde(default = "yes")]
     pub store: bool,
 }

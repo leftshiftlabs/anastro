@@ -54,7 +54,7 @@ machines they should run.
 sidecar calls back into the cluster API for the thread's tools, and its model calls go through the
 inference gateway.
 
-**Config.** `anastroctl apply` signs each node's config and sends it to the node API. `machined`
+**Config.** `anastroctl cluster apply` signs each node's config and sends it to the node API. `machined`
 checks the signature, keeps the config on `/var`, renders the services' settings, and restarts
 only what reads a changed field. Every 10 seconds it checks the node against the config again.
 
@@ -62,8 +62,8 @@ only what reads a changed field. Every 10 seconds it checks the node against the
 
 The image carries no cluster config. A node without one is in **maintenance mode**: it prints a
 ticket on its console and takes a first config signed by an operator key that config lists,
-over the network (`anastroctl apply -n <node> --maintenance <ticket>`) or from a read-only disk
-labeled `ANASTROCFG` (`anastroctl config sign`). Booted from the installer, it first installs the
+over the network (`anastroctl cluster apply -n <node> --maintenance <ticket>`) or from a read-only disk
+labeled `ANASTROCFG` (`anastroctl cluster config sign`). Booted from the installer, it first installs the
 image to the config's `node.install_disk` and reboots into it, keeping its key.
 
 The flake builds the image per architecture as
@@ -71,7 +71,7 @@ The flake builds the image per architecture as
 [Build images](/operate/build-images/).
 
 A node whose config needs secrets it doesn't hold starts **sealed**, serving only the node API,
-until `anastroctl unseal` (or a peer) sends them. Later configs go through `anastroctl apply`,
+until `anastroctl cluster unseal` (or a peer) sends them. Later configs go through `anastroctl cluster apply`,
 signed by a key in the running config's `cluster.operator_keys`. Those keys are also admins of
 the node API whatever state Postgres is in (`anastroctl --as-operator`), which is how you reach a
 node before anyone has logged in. The node keeps its config in

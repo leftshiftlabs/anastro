@@ -374,7 +374,7 @@ async fn reveal_or_read(
     }))
 }
 
-/// An operator reading a value (`anastroctl secret store get --reveal`).
+/// An operator reading a value (`anastroctl cluster secret get --reveal`).
 async fn reveal(
     State(s): State<Arc<Secretd>>,
     By(by): By,

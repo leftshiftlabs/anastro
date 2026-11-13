@@ -239,7 +239,7 @@ impl Default for GitSettings {
     }
 }
 
-/// `anastroctl secrets connect-1password`: the token comes in once and is
+/// `anastroctl org 1password connect`: the token comes in once and is
 /// never shown again.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ConnectOnePassword {
@@ -421,7 +421,7 @@ impl Default for SecretSettings {
     }
 }
 
-/// `anastroctl secrets list`: names, sources, last resolved; never values.
+/// `anastroctl project secret list`: names, sources, last resolved; never values.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ProjectSecrets {
     pub bindings: Vec<SecretBinding>,

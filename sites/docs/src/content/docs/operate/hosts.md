@@ -39,18 +39,18 @@ host agent restarts, and its machines keep running.
 
 1. Write `nodes/w1.toml` as above. Set `[node.iroh] relay_url` to one of the control-plane nodes'
    relays, so the worker can reach the control plane when it can't connect directly.
-2. Boot it from the installer and run `anastroctl apply -n w1 --maintenance <ticket>`.
+2. Boot it from the installer and run `anastroctl cluster apply -n w1 --maintenance <ticket>`.
 3. Add its printed entry to your client file, then apply every node:
 
    ```sh
-   anastroctl apply
+   anastroctl cluster apply
    ```
 
    Each control-plane node's config names the workers' endpoints, which is how they accept the
-   worker. The worker's host agent then registers, and `anastroctl hosts list` shows it.
+   worker. The worker's host agent then registers, and `anastroctl cluster host list` shows it.
 
 A worker-only node runs no Postgres or API and admits only your operator key: reach its node API
-with `--as-operator`, for example `anastroctl status -n w1 --as-operator`.
+with `--as-operator`, for example `anastroctl node status -n w1 --as-operator`.
 
 ## Where machines go
 
@@ -62,11 +62,11 @@ a machine lands on one only if it's created with `--toleration controlplane:trus
 ## Cordon, drain and rebalance
 
 ```sh
-anastroctl hosts list                  # hosts, their state, and what their machines take
-anastroctl hosts cordon w1             # no new machine lands on w1
-anastroctl hosts uncordon w1
-anastroctl hosts drain w1              # cordon, then move every machine off, live
-anastroctl hosts rebalance             # even out hosts with live moves
+anastroctl cluster host list                  # hosts, their state, and what their machines take
+anastroctl cluster host cordon w1             # no new machine lands on w1
+anastroctl cluster host uncordon w1
+anastroctl cluster host drain w1              # cordon, then move every machine off, live
+anastroctl cluster host rebalance             # even out hosts with live moves
 ```
 
 A **drain** keeps each machine running on the host until another host has room for it, then
@@ -80,7 +80,7 @@ stopped unless you allow it.
 | `--no-wait` | Return once the moves are asked for |
 | `--timeout <seconds>` | How long to wait (default 1800) |
 
-`anastroctl apply --reboot`, `upgrade` and `reset` drain each node the same way before it reboots,
+`anastroctl cluster apply --reboot`, `upgrade` and `reset` drain each node the same way before it reboots,
 and uncordon it once it's back. Their drains follow `[machines.drain]`:
 
 ```toml

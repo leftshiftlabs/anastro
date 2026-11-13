@@ -6,7 +6,7 @@ test("make an API token in Settings, call the API with it, and revoke it", async
   page.on("pageerror", (e) => errors.push(e.message));
   await welcomed(page.context());
 
-  // Signed in by a device's code (what `anastroctl sessions approve` does).
+  // Signed in by a device's code (what `anastroctl account session approve` does).
   await page.goto("/");
   await expect(page).toHaveURL(/\/sign-in$/);
   const code = (await page.getByTestId("login-code").textContent())!.trim().replace("-", "");

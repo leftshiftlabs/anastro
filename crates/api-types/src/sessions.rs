@@ -306,7 +306,7 @@ pub struct StartOidcEnrollment {
 }
 
 /// A recovery link for a cluster admin, asked for with the operator
-/// bundle's recovery key (`anastroctl recover`, §18.3).
+/// bundle's recovery key (`anastroctl cluster recover`, §18.3).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct OperatorRecovery {
     /// JSON, base64url: `{"user": <name or ID, or null for the first admin>,
