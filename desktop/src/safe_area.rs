@@ -1,5 +1,5 @@
-//! Keep every cluster UI version inside the phone's safe area. The web view
-//! then reports zero CSS insets, since its viewport is already unobscured.
+//! Let page backgrounds and overlays fill the screen. The UI keeps controls
+//! clear of the camera and home indicator with CSS safe-area insets.
 
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
@@ -13,26 +13,31 @@ pub fn install(window: &tauri::WebviewWindow) -> tauri::Result<()> {
         if parent.is_null() {
             return;
         }
-        let guide: *mut AnyObject = msg_send![parent, safeAreaLayoutGuide];
+        // Constraining the whole web view to safeAreaLayoutGuide leaves native
+        // bands that sheets and backdrops cannot paint or animate into.
         let _: () = msg_send![webview, setTranslatesAutoresizingMaskIntoConstraints: false];
         let top: *mut AnyObject = msg_send![webview, topAnchor];
-        let safe_top: *mut AnyObject = msg_send![guide, topAnchor];
+        let full_top: *mut AnyObject = msg_send![parent, topAnchor];
         let bottom: *mut AnyObject = msg_send![webview, bottomAnchor];
-        let safe_bottom: *mut AnyObject = msg_send![guide, bottomAnchor];
+        let full_bottom: *mut AnyObject = msg_send![parent, bottomAnchor];
         let left: *mut AnyObject = msg_send![webview, leadingAnchor];
-        let safe_left: *mut AnyObject = msg_send![guide, leadingAnchor];
+        let full_left: *mut AnyObject = msg_send![parent, leadingAnchor];
         let right: *mut AnyObject = msg_send![webview, trailingAnchor];
-        let safe_right: *mut AnyObject = msg_send![guide, trailingAnchor];
-        for (anchor, safe_anchor) in [
-            (top, safe_top),
-            (bottom, safe_bottom),
-            (left, safe_left),
-            (right, safe_right),
+        let full_right: *mut AnyObject = msg_send![parent, trailingAnchor];
+        for (anchor, full_anchor) in [
+            (top, full_top),
+            (bottom, full_bottom),
+            (left, full_left),
+            (right, full_right),
         ] {
             let constraint: *mut AnyObject =
-                msg_send![anchor, constraintEqualToAnchor: safe_anchor];
+                msg_send![anchor, constraintEqualToAnchor: full_anchor];
             let _: () = msg_send![constraint, setActive: true];
         }
+        // The page already applies env(safe-area-inset-*). UIKit must not add
+        // another scroll inset or shorten the viewport behind fixed overlays.
+        let scroll_view: *mut AnyObject = msg_send![webview, scrollView];
+        let _: () = msg_send![scroll_view, setContentInsetAdjustmentBehavior: 2isize];
     })
 }
 

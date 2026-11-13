@@ -194,7 +194,7 @@ function NavDrawer() {
   const setOpen = useNavDrawer((s) => s.setOpen);
   return (
     <Sheet open={open} onOpenChange={setOpen}>
-      <SheetPopup side="left" aria-label="Navigation" className="w-[min(92vw,22rem)] bg-sidebar pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      <SheetPopup side="left" aria-label="Navigation" className="w-[min(92vw,22rem)] bg-sidebar">
         <Sidebar drawer />
       </SheetPopup>
     </Sheet>
@@ -211,7 +211,7 @@ function RightPanelSheet({ open }: { open: boolean }) {
         aria-label="Inspector"
         {...workspaceArea("panel", 2)}
         data-preview-panel-mode="sheet"
-        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-md:w-full max-md:min-w-0 max-md:max-w-none max-md:pt-[env(safe-area-inset-top)] max-md:pb-[env(safe-area-inset-bottom)]"
+        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-md:w-full max-md:min-w-0 max-md:max-w-none"
       >
         <Inspector sheet />
       </SheetPopup>

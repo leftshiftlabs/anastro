@@ -1,4 +1,5 @@
-// The native safe area must match the page, including older cluster UIs.
+// Match the native backing view during page loads. Once loaded, the full-screen
+// web view paints sheets and backdrops through the safe area itself.
 (() => {
   if (window !== window.top) return;
   const canvas = document.createElement("canvas");
