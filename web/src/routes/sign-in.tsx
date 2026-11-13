@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { CircleAlert, KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { api, call, errorMessage } from "@/api/client";
+import { AccountChangedError, api, call, callWithSensitiveStateLease, errorMessage, waitWithSensitiveStateLease } from "@/api/client";
 import { methodsQuery } from "@/api/queries";
 import type { WebLogin } from "@/api/types";
 import { CodeBox, CopyButton } from "@/components/page";
@@ -10,9 +10,10 @@ import { Or, StandaloneHeader, StandalonePage } from "@/components/standalone";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { sensitiveStateLease } from "@/lib/account-generation";
+import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { providerLabel, signInWithPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
-import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { sameOriginPath } from "@/lib/same-origin-path";
 import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
@@ -149,13 +150,17 @@ export function SignInFinish() {
 
 /** A code this page shows, for a signed-in device to approve. */
 function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
-  const [login, setLogin] = useState<WebLogin>();
+  const [pending, setPending] = useState<{ login: WebLogin; lease: number }>();
   const [expired, setExpired] = useState(false);
   const start = useMutation({
-    mutationFn: () => call(api.POST("/v1/auth/web-logins", { body: { name: browserName() } })),
-    onSuccess: (l) => {
+    mutationFn: async () => {
+      const lease = sensitiveStateLease();
+      const login = await callWithSensitiveStateLease(lease, () => api.POST("/v1/auth/web-logins", { body: { name: browserName() } }));
+      return { login, lease };
+    },
+    onSuccess: (value) => {
       setExpired(false);
-      setLogin(l);
+      setPending(value);
     },
   });
   const { mutate } = start;
@@ -170,14 +175,20 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
   const done = useRef(onSignedIn);
   done.current = onSignedIn;
   useEffect(() => {
-    if (!login) return;
+    if (!pending) return;
+    const { login, lease } = pending;
     let stopped = false;
     const poll = async () => {
       while (!stopped) {
-        await new Promise((r) => setTimeout(r, POLL_MS));
-        if (stopped) return;
         try {
-          const { status } = await call(api.POST("/v1/auth/web-logins/complete", { body: { secret: login.secret } }));
+          await waitWithSensitiveStateLease(
+            lease,
+            new Promise((resolve) => setTimeout(resolve, POLL_MS)),
+          );
+          if (stopped) return;
+          const { status } = await callWithSensitiveStateLease(lease, () =>
+            api.POST("/v1/auth/web-logins/complete", { body: { secret: login.secret } }),
+          );
           if (status === "signed_in") {
             done.current();
             return;
@@ -186,7 +197,8 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
             setExpired(true);
             return;
           }
-        } catch {
+        } catch (error) {
+          if (error instanceof AccountChangedError) return;
           // apid restarting: keep polling until the code expires.
         }
       }
@@ -195,7 +207,9 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
     return () => {
       stopped = true;
     };
-  }, [login]);
+  }, [pending]);
+
+  const login = pending?.login;
 
   return (
     <div className="space-y-3">

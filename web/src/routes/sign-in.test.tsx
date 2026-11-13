@@ -1,9 +1,10 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { fakeApi, me, problem, renderApp, signedIn } from "@/test/fake-api";
+import { invalidateSensitiveStateLeases } from "@/lib/account-generation";
 import { accountStorageKey, activateAccountStorage } from "@/lib/account-storage";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
+import { fakeApi, me, problem, renderApp, signedIn } from "@/test/fake-api";
 import { browserName } from "./sign-in";
 
 afterEach(() => vi.useRealTimers());
@@ -46,6 +47,23 @@ test("offers a new code when one expires", async () => {
   await act(() => vi.advanceTimersByTimeAsync(2_100));
   fireEvent.click(await screen.findByRole("button", { name: "Get a new code" }));
   await waitFor(() => expect(api.find("POST", "/v1/auth/web-logins")).toHaveLength(2));
+});
+
+test("stops polling a web login after sensitive state changes", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "POST /v1/auth/web-logins": { secret: "stale-secret", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/web-logins/complete": { status: "pending" },
+  });
+  renderApp("/sign-in");
+  await screen.findByTestId("login-code");
+
+  invalidateSensitiveStateLeases();
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+
+  expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(0);
 });
 
 test("a session that ends sends you back to sign in", async () => {

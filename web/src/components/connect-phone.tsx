@@ -1,7 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Smartphone } from "lucide-react";
 import { useState } from "react";
-import { api, call, errorMessage, isStepUp } from "@/api/client";
+import { api, callWithSensitiveStateLease, errorMessage, isStepUp, waitWithSensitiveStateLease } from "@/api/client";
+import { sensitiveStateLease } from "@/lib/account-generation";
 import { enrollLink, newDeviceKey, qrPath, reachableNodes } from "@/lib/phone-link";
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPopup, DialogTitle } from "./ui/dialog";
@@ -23,15 +24,18 @@ export function ConnectPhone() {
   const [state, setState] = useState<State>({ step: "making" });
 
   const start = async () => {
+    const lease = sensitiveStateLease();
     setState({ step: "making" });
     setOpen(true);
     try {
       if (!crypto.subtle) throw new Error("this browser can't make keys here (it needs HTTPS or localhost)");
-      const { seed, endpointId } = await newDeviceKey();
+      const { seed, endpointId } = await waitWithSensitiveStateLease(lease, newDeviceKey());
       const name = "Anastro app";
-      const enrolled = await call(api.POST("/v1/auth/devices", { body: { endpoint_id: endpointId, name, pairing: true } }));
+      const enrolled = await callWithSensitiveStateLease(lease, () =>
+        api.POST("/v1/auth/devices", { body: { endpoint_id: endpointId, name, pairing: true } }),
+      );
       void qc.invalidateQueries({ queryKey: ["devices"] });
-      const nodes = await reachableNodes(enrolled.nodes);
+      const nodes = await waitWithSensitiveStateLease(lease, reachableNodes(enrolled.nodes));
       if (!nodes.some((n) => n.relay)) throw new Error("the cluster's nodes name no relay for a phone to reach them by");
       setState({ step: "ready", link: enrollLink(seed, "cluster", nodes) });
     } catch (e) {

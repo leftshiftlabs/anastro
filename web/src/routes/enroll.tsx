@@ -2,13 +2,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { CircleAlert, KeyRound } from "lucide-react";
 import { useState } from "react";
-import { api, call, errorMessage } from "@/api/client";
+import { api, call, callWithSensitiveStateLease, errorMessage, waitWithSensitiveStateLease } from "@/api/client";
 import { methodsQuery } from "@/api/queries";
 import { Field } from "@/components/settings-layout";
 import { Or, StandaloneHeader, StandalonePage } from "@/components/standalone";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { sensitiveStateLease } from "@/lib/account-generation";
 import { providerLabel } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { cancelled, createPasskey, passkeysSupported } from "@/lib/webauthn";
@@ -51,10 +52,13 @@ export function Enroll({ error }: { error?: string }) {
   const wantedName = () => (info.data?.kind === "invite" && userName.trim() ? userName.trim() : undefined);
   const enroll = useMutation({
     mutationFn: async () => {
+      const lease = sensitiveStateLease();
       const user_name = wantedName();
-      const { challenge, options } = await call(api.POST("/v1/auth/enrollments/passkeys", { body: { token, user_name } }));
-      const credential = await createPasskey(options as Record<string, unknown>);
-      return call(
+      const { challenge, options } = await callWithSensitiveStateLease(lease, () =>
+        api.POST("/v1/auth/enrollments/passkeys", { body: { token, user_name } }),
+      );
+      const credential = await waitWithSensitiveStateLease(lease, createPasskey(options as Record<string, unknown>));
+      return callWithSensitiveStateLease(lease, () =>
         api.POST("/v1/auth/enrollments/passkeys/complete", {
           body: { token, challenge, credential: credential as never, name: keyName, user_name, browser: browserName() },
         }),

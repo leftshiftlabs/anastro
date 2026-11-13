@@ -34,11 +34,25 @@ export class AccountChangedError extends Error {
 
 type Result<T> = { data?: T; error?: unknown; response: Response };
 
-/** The data of a call, or an `ApiError` with the problem's detail. */
-export async function call<T>(promise: Promise<Result<T>>): Promise<T> {
-  const lease = sensitiveStateLease();
-  const { data, error, response } = await promise;
+/** Reject work whose authenticated account changed after it began. */
+export function assertSensitiveStateLease(lease: number) {
   if (!sensitiveStateLeaseIsCurrent(lease)) throw new AccountChangedError();
+}
+
+/** Await non-API work without letting rejection bypass the account check. */
+export async function waitWithSensitiveStateLease<T>(lease: number, promise: Promise<T>): Promise<T> {
+  try {
+    const value = await promise;
+    assertSensitiveStateLease(lease);
+    return value;
+  } catch (error) {
+    assertSensitiveStateLease(lease);
+    throw error;
+  }
+}
+
+async function result<T>(promise: Promise<Result<T>>, lease: number): Promise<T> {
+  const { data, error, response } = await waitWithSensitiveStateLease(lease, promise);
   if (response.ok) return data as T;
   const problem = (error ?? {}) as { type?: string; title?: string; detail?: string };
   throw new ApiError(
@@ -46,6 +60,20 @@ export async function call<T>(promise: Promise<Result<T>>): Promise<T> {
     response.status,
     problem.type,
   );
+}
+
+/** The data of a call, or an `ApiError` with the problem's detail. */
+export function call<T>(promise: Promise<Result<T>>): Promise<T> {
+  return result(promise, sensitiveStateLease());
+}
+
+/**
+ * Make an API call as part of work bound to an earlier account generation.
+ * The callback keeps a stale request from reaching the server at all.
+ */
+export function callWithSensitiveStateLease<T>(lease: number, request: () => Promise<Result<T>>): Promise<T> {
+  assertSensitiveStateLease(lease);
+  return result(request(), lease);
 }
 
 export function errorMessage(e: unknown): string {
