@@ -31,7 +31,7 @@ pub async fn acquire(
     let row: Option<(Uuid, String, String)> = sqlx::query_as(
         "select r.id,r.runner,m.state from dwfs.workstation_mounts r \
          join machines.machines m on m.id=r.machine_id and m.branch_id=r.branch_id \
-         where r.branch_id=$1 and r.expires_at>now()",
+         where r.branch_id=$1 and (r.expires_at>now() or (r.closed_at is null and exists(select from dwfs.leases where workstation_mount_id=r.id)))",
     )
     .bind(branch)
     .fetch_optional(&mut *conn)

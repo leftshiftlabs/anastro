@@ -433,7 +433,14 @@ impl anastro_dwfsd::runner::Attached for WorkstationAttached {
     }
 }
 
-fn lock_state(state: &Path, branch: uuid::Uuid) -> anyhow::Result<std::fs::File> {
+struct StateLock(std::fs::File);
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // Explicit unlock also releases fork-inherited descriptors before exec.
+        let _ = self.0.unlock();
+    }
+}
+fn lock_state(state: &Path, branch: uuid::Uuid) -> anyhow::Result<StateLock> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -443,7 +450,7 @@ fn lock_state(state: &Path, branch: uuid::Uuid) -> anyhow::Result<std::fs::File>
     file.try_lock().map_err(|e| {
         anyhow::anyhow!("this branch is already mounted by another local process: {e}")
     })?;
-    Ok(file)
+    Ok(StateLock(file))
 }
 
 #[cfg(test)]

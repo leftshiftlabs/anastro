@@ -4402,6 +4402,27 @@ async fn workstation_takeover_fences_hosts_and_revoked_users(pool: PgPool) {
             .0,
         StatusCode::CONFLICT
     );
+    assert!(
+        catalog::acquire_lease(
+            &mut conn,
+            &host_runner,
+            &Target::Branch(branch),
+            LeaseMode::Rw,
+            LeaseTiming::default()
+        )
+        .await
+        .is_err(),
+        "expiry cannot bypass the interrupted workstation writer"
+    );
+    let stale = sqlx::query("update machines.machines set desired_state='running' where id=$1")
+        .bind(id.parse::<Uuid>().unwrap())
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        stale.as_database_error().unwrap().code().as_deref(),
+        Some("55000")
+    );
     // The same device can recover after expiry, but another host cannot resume it.
     let (status, ready) = c.call(Method::PUT, &path, Some(c.alice), Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{ready}");
@@ -4489,4 +4510,3 @@ async fn workstation_reservations_require_editor_and_current_device(pool: PgPool
         StatusCode::NO_CONTENT
     );
 }
-

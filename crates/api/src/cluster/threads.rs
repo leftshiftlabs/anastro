@@ -1405,8 +1405,8 @@ async fn delete_thread(
     Ok(Json(deleted))
 }
 
-/// Delete one thread: the sidecar first, so nothing of it runs on its
-/// machines once they're let go; then its machines; then its row.
+/// Stop work before touching machines. Keep the sidecar log until machine
+/// transitions succeed, so a reserved workstation cannot cause a partial deletion.
 async fn remove(
     state: &AppState,
     principal: &Principal,
@@ -1417,11 +1417,10 @@ async fn remove(
 ) -> Result<(), ApiError> {
     let db = db(state)?;
     let actor = principal.subject();
-    sidecar(state)?
-        .client
-        .delete_thread(&t.id)
-        .await
-        .map_err(from_agents)?;
+    match sidecar(state)?.client.abort(&t.id).await {
+        Ok(_) | Err(agents::Error::Status { status: 404, .. }) => {}
+        Err(e) => return Err(from_agents(e)),
+    }
     let attached = db_machines::list(
         db,
         &db_machines::Filter {
@@ -1447,6 +1446,11 @@ async fn remove(
             out.detached.push(m.id);
         }
     }
+    sidecar(state)?
+        .client
+        .delete_thread(&t.id)
+        .await
+        .map_err(from_agents)?;
     db_threads::delete(db, t.id, user).await?;
     Ok(())
 }

@@ -471,10 +471,10 @@ async fn takeover_mount(
     let db = database(&state)?;
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let row: Option<(Option<Uuid>, Option<Uuid>, Uuid, String, String)> = sqlx::query_as(
-        "select m.workspace_id,m.branch_id,p.org_id,m.state,m.desired_state from machines.machines m join auth.projects p on p.id=m.project_id where m.id=$1 for update of m"
+    let row: Option<(Option<Uuid>, Option<Uuid>, Uuid, String)> = sqlx::query_as(
+        "select m.workspace_id,m.branch_id,p.org_id,m.desired_state from machines.machines m join auth.projects p on p.id=m.project_id where m.id=$1 for update of m"
     ).bind(id).fetch_optional(&mut *tx).await?;
-    let (workspace, branch, org, _, desired) =
+    let (workspace, branch, org, desired) =
         row.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such machine"))?;
     if desired == "destroyed" {
         return Err(ApiError::new(
@@ -505,11 +505,11 @@ async fn takeover_mount(
         .map(|r| r.0)
         .unwrap_or_else(Uuid::new_v4);
     // The first request asks the host to stop. Refreshes leave its state alone.
-    if desired != "stopped" {
-        match db::request_in(&mut tx, id, db::Request::SpinDown, &p.subject()).await? {
-            db::Transition::Conflict(why) => return Err(ApiError::new(StatusCode::CONFLICT, why)),
-            _ => {}
-        }
+    if desired != "stopped"
+        && let db::Transition::Conflict(why) =
+            db::request_in(&mut tx, id, db::Request::SpinDown, &p.subject()).await?
+    {
+        return Err(ApiError::new(StatusCode::CONFLICT, why));
     }
     sqlx::query("insert into dwfs.workstation_mounts(machine_id,id,branch_id,user_id,runner,expires_at) values($1,$2,$3,$4,$5,now()+interval '90 seconds') on conflict(machine_id) do update set id=excluded.id,branch_id=excluded.branch_id,user_id=excluded.user_id,runner=excluded.runner,expires_at=excluded.expires_at,closed_at=null")
         .bind(id).bind(reservation).bind(branch).bind(user).bind(peer.to_string()).execute(&mut *tx).await?;

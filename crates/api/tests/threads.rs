@@ -2815,3 +2815,71 @@ async fn a_queued_model_is_reported_only_after_its_turn_starts(pool: PgPool) {
         Some("queued-model")
     );
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn workstation_conflict_preserves_the_thread_log_for_retry(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, user) = person(&pool, "alice").await;
+    let project = project(&pool, &[(user, "editor")]).await;
+    let (_, thread) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice.clone(),
+            Some(json!({"project":project,"title":"Recovery"})),
+        )
+        .await;
+    let thread: Uuid = thread["thread"]["id"].as_str().unwrap().parse().unwrap();
+    let (_, machine) = api
+        .call(
+            Method::POST,
+            "/v1/machines",
+            alice.clone(),
+            Some(json!({"project":project,"thread":thread,"name":"workstation"})),
+        )
+        .await;
+    let machine: Uuid = machine["id"].as_str().unwrap().parse().unwrap();
+    let org: Uuid = sqlx::query_scalar("select org_id from auth.projects where id=$1")
+        .bind(project)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let workspace = dwfs_control::catalog::create_workspace(&mut conn, org, "reserved")
+        .await
+        .unwrap();
+    sqlx::query("update machines.machines set workspace_id=$2,branch_id=$3,desired_state='stopped',state='stopped' where id=$1")
+        .bind(machine).bind(workspace.workspace).bind(workspace.branch).execute(&mut *conn).await.unwrap();
+    sqlx::query("insert into dwfs.workstation_mounts(machine_id,id,branch_id,user_id,runner,expires_at) values($1,$2,$3,$4,'workstation',now()+interval '90 seconds')")
+        .bind(machine).bind(Uuid::new_v4()).bind(workspace.branch).bind(user).execute(&mut *conn).await.unwrap();
+    let path = format!("/v1/threads/{thread}?destroy_machines=true");
+    let (status, problem) = api.call(Method::DELETE, &path, alice.clone(), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert!(
+        api.calls("delete").is_empty(),
+        "a refused destroy must preserve the sidecar log"
+    );
+    assert_eq!(api.calls("abort"), [json!(thread)]);
+    assert_eq!(
+        api.call(
+            Method::GET,
+            &format!("/v1/threads/{thread}"),
+            alice.clone(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    sqlx::query(
+        "update dwfs.workstation_mounts set expires_at=now(),closed_at=now() where machine_id=$1",
+    )
+    .bind(machine)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let (status, deleted) = api.call(Method::DELETE, &path, alice, None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["destroyed"], json!([machine]));
+    assert_eq!(api.calls("delete"), [json!(thread)]);
+}
