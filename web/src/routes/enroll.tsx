@@ -10,6 +10,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { sensitiveStateLease } from "@/lib/account-generation";
+import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { providerLabel } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
 import { cancelled, createPasskey, passkeysSupported } from "@/lib/webauthn";
@@ -65,6 +66,7 @@ export function Enroll({ error }: { error?: string }) {
       );
     },
     onSuccess: () => {
+      clearSensitiveAccountState();
       forget();
       window.history.replaceState(window.history.state, "", window.location.pathname);
       qc.removeQueries();

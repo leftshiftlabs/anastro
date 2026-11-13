@@ -40,7 +40,12 @@ import { SignIn, SignInFinish } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
 import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
-import { activateAccountStorage, clearSensitiveAccountState, registerAccountInvalidationHandler } from "./lib/account-storage";
+import {
+  activateAccountStorage,
+  clearSensitiveAccountState,
+  clearSensitiveAccountStateForSignIn,
+  registerAccountInvalidationHandler,
+} from "./lib/account-storage";
 
 type Context = { queryClient: QueryClient };
 
@@ -60,7 +65,7 @@ const signInRoute = createRoute({
   beforeLoad: async ({ context }) => {
     const me = await context.queryClient.ensureQueryData(whoamiQuery).catch(() => undefined);
     if (me?.kind === "user") throw redirect({ to: "/" });
-    clearSensitiveAccountState();
+    clearSensitiveAccountStateForSignIn();
   },
 });
 

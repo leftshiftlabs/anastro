@@ -3,7 +3,7 @@ import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { AccountChangedError, call } from "./api/client";
-import { accountStorageKey } from "./lib/account-storage";
+import { ACCOUNT_CHANGE_SIGNAL_KEY, accountStorageKey } from "./lib/account-storage";
 import { createApp } from "./router";
 import { api as project, fakeApi, me, renderApp, signedIn } from "./test/fake-api";
 
@@ -73,11 +73,11 @@ test("cross-tab account replacement removes the private cache and route", async 
   const settledMutation = pendingMutation.catch((error: unknown) => error);
 
   const key = accountStorageKey(window.location.origin, me.id);
-  const oldValue = JSON.stringify({ version: 1, savedAt: Date.now(), touched: {}, drafts: {}, files: {}, stash: [] });
-  localStorage.setItem(key, oldValue);
-  localStorage.removeItem(key);
+  expect(localStorage.getItem(key)).toBeNull();
+  const signal = JSON.stringify({ version: 1, source: "other-tab", sequence: 1 });
+  localStorage.setItem(ACCOUNT_CHANGE_SIGNAL_KEY, signal);
   await act(async () => {
-    window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue: null, storageArea: localStorage }));
+    window.dispatchEvent(new StorageEvent("storage", { key: ACCOUNT_CHANGE_SIGNAL_KEY, newValue: signal, storageArea: localStorage }));
     await Promise.resolve();
   });
 

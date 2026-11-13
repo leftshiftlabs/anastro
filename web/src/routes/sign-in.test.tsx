@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { invalidateSensitiveStateLeases } from "@/lib/account-generation";
-import { accountStorageKey, activateAccountStorage } from "@/lib/account-storage";
+import { ACCOUNT_CHANGE_SIGNAL_KEY, accountStorageKey, activateAccountStorage } from "@/lib/account-storage";
 import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { fakeApi, me, problem, renderApp, signedIn } from "@/test/fake-api";
@@ -28,8 +28,10 @@ test("signs in with a code a device approves", async () => {
   expect(router.state.location.pathname).toBe("/sign-in");
 
   approved = true;
+  const before = localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY);
   await act(() => vi.advanceTimersByTimeAsync(2_100));
   await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+  expect(localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY)).not.toBe(before);
   expect(await screen.findByRole("button", { name: /Sign out/ })).toBeInTheDocument();
   expect(api.find("POST", "/v1/auth/web-logins")).toHaveLength(1);
 });
@@ -95,6 +97,20 @@ test("signing out clears the active account draft", async () => {
   fireEvent.click(signOut);
   await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
   expect(useUi.getState().drafts).toEqual({});
+});
+
+test("signing out signals other tabs without a persisted draft", async () => {
+  fakeApi({ ...signedIn, "POST /v1/auth/sign-out": {} });
+  const { router } = renderApp("/");
+  const signOut = await screen.findByRole("button", { name: "Sign out" });
+  const key = accountStorageKey(window.location.origin, me.id);
+  expect(localStorage.getItem(key)).toBeNull();
+  const before = localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY);
+
+  fireEvent.click(signOut);
+
+  await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
+  expect(localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY)).not.toBe(before);
 });
 
 test("an OIDC sign-in is finished from the UI, then goes where it was headed", async () => {

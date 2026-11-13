@@ -31,6 +31,7 @@ export function SignIn({ error, returnTo }: { error?: string; returnTo?: string 
   const m = useQuery(methodsQuery).data;
   const signedIn = () => {
     // Everything cached so far was read signed out.
+    clearSensitiveAccountState();
     qc.removeQueries();
     if (returnTo) window.location.assign(sameOriginPath(returnTo));
     else void navigate({ to: "/" });
@@ -106,6 +107,7 @@ export function SignInFinish() {
     mutationFn: () => call(api.POST("/v1/auth/oidc/finish")),
     onSuccess: ({ return_to }) => {
       // Everything cached so far was read as someone else, or nobody.
+      clearSensitiveAccountState();
       qc.removeQueries();
       // An invite accepted with OIDC is used up.
       try {

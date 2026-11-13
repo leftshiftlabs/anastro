@@ -1,5 +1,6 @@
 import { expect, test, vi } from "vitest";
 import {
+  ACCOUNT_CHANGE_SIGNAL_KEY,
   accountStorageKey,
   activateAccountStorage,
   clearSensitiveAccountState,
@@ -71,6 +72,25 @@ test("logout removes text, attachments and unsaved file edits before login", () 
   expect(useUi.getState().drafts).toEqual({});
 });
 
+test("logout signals another tab when the account has no persisted drafts", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  expect(localStorage.getItem(accountStorageKey(CLUSTER_A, USER_A))).toBeNull();
+
+  clearSensitiveAccountState();
+
+  expect(localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY)).not.toBeNull();
+});
+
+test("repeated account invalidations always write a new signal", () => {
+  clearSensitiveAccountState();
+  const first = localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY);
+  clearSensitiveAccountState();
+  const second = localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY);
+
+  expect(first).not.toBeNull();
+  expect(second).not.toBe(first);
+});
+
 test("a crash or reload restores drafts only for the same identity", () => {
   activateAccountStorage(CLUSTER_A, USER_A);
   draft("recover me");
@@ -98,6 +118,32 @@ test("storage events sync valid same-account drafts and reject invalid account r
   window.dispatchEvent(new StorageEvent("storage", { key, newValue: "not json", storageArea: localStorage }));
   expect(useUi.getState().drafts).toEqual({});
   expect(localStorage.getItem(key)).toBeNull();
+  expect(invalidated).toHaveBeenCalledTimes(1);
+  dispose();
+});
+
+test("an account-change signal preserves drafts while invalidating memory and the app", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  draft("keep for Alice");
+  const key = accountStorageKey(CLUSTER_A, USER_A);
+  const persisted = localStorage.getItem(key);
+  const invalidated = vi.fn();
+  const dispose = registerAccountInvalidationHandler(invalidated);
+
+  window.dispatchEvent(
+    new StorageEvent("storage", {
+      key: ACCOUNT_CHANGE_SIGNAL_KEY,
+      newValue: JSON.stringify({ version: 1, source: "other-tab", sequence: 1 }),
+      storageArea: localStorage,
+    }),
+  );
+
+  expect(useUi.getState().drafts).toEqual({});
+  expect(useDrafts.getState().files).toEqual({});
+  expect(localStorage.getItem(key)).toBe(persisted);
+  expect(invalidated).toHaveBeenCalledTimes(1);
+
+  window.dispatchEvent(new StorageEvent("storage", { key, oldValue: persisted, newValue: null, storageArea: localStorage }));
   expect(invalidated).toHaveBeenCalledTimes(1);
   dispose();
 });

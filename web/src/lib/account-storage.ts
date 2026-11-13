@@ -13,6 +13,8 @@ export const MAX_PERSISTED_DRAFTS = 100;
 export const PERSISTED_TEXT_CHARS = 1_000_000;
 
 const PREFIX = "anastro.account-drafts.v1";
+/** Cross-tab account changes must not depend on an account having a draft. */
+export const ACCOUNT_CHANGE_SIGNAL_KEY = "anastro.account-change.v1";
 const LEGACY_LOCAL_KEYS = ["anastro.drafts"];
 const LEGACY_DATABASES = ["anastro.drafts", "anastro.attachments", "anastro.uploads"];
 
@@ -33,6 +35,14 @@ let accountInvalidationHandler: (() => void) | undefined;
 let previousDrafts = useUi.getState().drafts;
 let previousFiles = useDrafts.getState().files;
 let previousStash = useDrafts.getState().stash;
+let accountChangeSequence = 0;
+const accountChangeSource = (() => {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
+})();
 
 const storage = () => {
   try {
@@ -44,6 +54,21 @@ const storage = () => {
 
 /** The exact localStorage key for one cluster and authenticated user UUID. */
 export const accountStorageKey = (cluster: string, user: string) => `${PREFIX}:${encodeURIComponent(cluster)}:${encodeURIComponent(user)}`;
+
+/**
+ * Storage events do not fire when setItem writes the current value. Include a
+ * per-tab source and sequence so every account change reaches the other tabs.
+ */
+function signalAccountChange() {
+  try {
+    storage()?.setItem(
+      ACCOUNT_CHANGE_SIGNAL_KEY,
+      JSON.stringify({ version: 1, source: accountChangeSource, sequence: ++accountChangeSequence }),
+    );
+  } catch {
+    // The local invalidation still applies when storage is unavailable.
+  }
+}
 
 /**
  * Install the one app-level handler for this browser tab. A later createApp
@@ -220,7 +245,10 @@ export function activateAccountStorage(cluster: string, user: string) {
   const key = accountStorageKey(cluster, user);
   if (active?.key === key) return;
   invalidateSensitiveStateLeases();
-  if (active) storage()?.removeItem(active.key);
+  if (active) {
+    signalAccountChange();
+    storage()?.removeItem(active.key);
+  }
   replaceMemory();
   active = { cluster, user, key };
   const record = readRecord(key);
@@ -234,13 +262,27 @@ export function activateAccountStorage(cluster: string, user: string) {
  * Drop all sensitive in-memory state and, by default, the active account's
  * persisted draft. Used for logout, invalid sessions and identity changes.
  */
-export function clearSensitiveAccountState(deletePersisted = true) {
+function resetSensitiveAccountState(deletePersisted: boolean, notifyOtherTabs: boolean) {
   invalidateSensitiveStateLeases();
+  if (notifyOtherTabs) signalAccountChange();
   if (deletePersisted && active) storage()?.removeItem(active.key);
   active = undefined;
   touched = {};
   replaceMemory();
   void clearLegacyBrowserContainers();
+}
+
+export function clearSensitiveAccountState(deletePersisted = true) {
+  resetSensitiveAccountState(deletePersisted, true);
+}
+
+/**
+ * Cleanup on the sign-in route. A receiving tab has already reset `active`,
+ * so it must not echo the signal. A locally discovered session loss still
+ * has an active account and must notify the other tabs.
+ */
+export function clearSensitiveAccountStateForSignIn() {
+  resetSensitiveAccountState(true, active !== undefined);
 }
 
 /** Delete records written before account scoping existed. */
@@ -290,16 +332,22 @@ if (typeof window !== "undefined") {
   void clearLegacyBrowserContainers();
   window.addEventListener("storage", (event) => {
     const local = storage();
-    if (!active || (event.storageArea && local && event.storageArea !== local)) return;
+    if (event.storageArea && local && event.storageArea !== local) return;
+    if (event.key === ACCOUNT_CHANGE_SIGNAL_KEY) {
+      resetSensitiveAccountState(false, false);
+      accountInvalidationHandler?.();
+      return;
+    }
+    if (!active) return;
     if (event.key !== null && event.key !== active.key) return;
     if (event.key === null || event.newValue === null) {
-      clearSensitiveAccountState(false);
+      resetSensitiveAccountState(false, false);
       accountInvalidationHandler?.();
       return;
     }
     const record = parseRecord(event.newValue);
     if (!record) {
-      clearSensitiveAccountState();
+      resetSensitiveAccountState(true, false);
       accountInvalidationHandler?.();
       return;
     }
