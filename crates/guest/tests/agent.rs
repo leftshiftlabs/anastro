@@ -90,7 +90,8 @@ async fn exec_output_env_and_exit() {
             r.cwd = Some("/tmp".into());
         })
         .await;
-    assert_eq!(r.stdout, "out\n/tmp\n");
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    assert_eq!(r.stdout, format!("out\n{}\n", cwd.display()));
     assert_eq!(r.stderr, "secret value\n");
     assert_eq!((r.code, r.signal), (Some(7), None));
 }

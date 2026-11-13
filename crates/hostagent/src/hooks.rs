@@ -716,7 +716,8 @@ env  = "X"
     async fn supervisor_restarts_successful_and_failed_services_and_stops() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("runs");
-        let run = format!("echo run >> {}; exit 1", quote(file.to_str().unwrap()));
+        let quoted = quote(file.to_str().unwrap());
+        let run = format!("echo run >> {quoted}; [ $(wc -l < {quoted}) -ne 1 ]");
         let mut child = tokio::process::Command::new("bash")
             .args(["-c", &service_supervisor(&run)])
             .spawn()

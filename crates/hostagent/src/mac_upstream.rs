@@ -371,5 +371,33 @@ mod tests {
             "/dwfs/1/v1/workspaces/other/retain-sets/test",
             &Value::Null
         ));
+        let object = json!({"token":"secret-token", "org":ws.org, "kind":"pack", "id":"pack"});
+        let peer = "/dwfs-peer/1/authorized-ticket/v1/object";
+        assert!(!scope.allows(&ws, &Method::POST, peer, &object));
+        assert!(scope.accept(
+            &ws,
+            "/dwfs/1/v1/peers",
+            &Value::Null,
+            &json!([{"ticket":"authorized-ticket"}])
+        ));
+        assert!(scope.allows(&ws, &Method::POST, peer, &object));
+        assert!(!scope.allows(
+            &ws,
+            &Method::POST,
+            peer,
+            &json!({"token":"other-token", "org":ws.org})
+        ));
+        assert!(!scope.allows(
+            &ws,
+            &Method::POST,
+            peer,
+            &json!({"token":"secret-token", "org":Uuid::new_v4()})
+        ));
+        assert!(scope.allows(
+            &ws,
+            &Method::POST,
+            "/dwfs/1/v1/leases/authorize-peer",
+            &json!({"org":ws.org})
+        ));
     }
 }

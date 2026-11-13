@@ -4057,14 +4057,38 @@ async fn a_snapshot_pin_protects_a_thread_created_machine_from_archive_expiry(po
     let snapshot = "ab".repeat(32);
     sqlx::query("insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, branch_id, epoch, state, format_version, manifest_key) select $1, w.org_id, w.lineage_id, w.id, m.branch_id, 1, 'portable', '1', 'test' from machines.machines m join dwfs.workspaces w on w.id = m.workspace_id where m.id = $2")
         .bind(&snapshot).bind(id).execute(&c.pool).await.unwrap();
-    sqlx::query("insert into dwfs.pins (snapshot_id, owner) values ($1, 'user')")
-        .bind(&snapshot)
+    // A new fork still has its source workspace's snapshot as its head.
+    // Pinning that head protects the fork before its first own checkpoint.
+    let fork = c.create(json!({"thread":t, "from":snapshot})).await;
+    let fork_id: Uuid = fork["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("update machines.machines set creator_kind='thread', creator_id=$2 where id=$1")
+        .bind(fork_id)
+        .bind(t)
         .execute(&c.pool)
         .await
         .unwrap();
     anastro_db::threads::archive(&c.db, t, c.alice_id)
         .await
         .unwrap();
+    let mut pin = c.pool.begin().await.unwrap();
+    sqlx::query("insert into dwfs.pins (snapshot_id, owner) values ($1, 'user')")
+        .bind(&snapshot)
+        .execute(&mut *pin)
+        .await
+        .unwrap();
+    // The pin is still uncommitted. Its trigger must lock both the source
+    // machine and the fork so expiry cannot race ahead of it.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .is_empty()
+    );
+    pin.commit().await.unwrap();
     assert!(
         anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
             .await
@@ -4080,7 +4104,7 @@ async fn a_snapshot_pin_protects_a_thread_created_machine_from_archive_expiry(po
         anastro_db::machines::destroy_archived(&c.db, Duration::ZERO)
             .await
             .unwrap(),
-        vec![id]
+        vec![id, fork_id]
     );
 }
 

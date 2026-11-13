@@ -590,7 +590,7 @@ async fn watch_foreground(session: Arc<Session>, leader: Pid) {
     let mut tick = tokio::time::interval(FOREGROUND_POLL);
     loop {
         tick.tick().await;
-        let now = foreground(leader);
+        let now = foreground(leader).await;
         if now != shown {
             let seq = crate::term::process_sequence(now.as_deref());
             session.push(STDOUT, seq.into_bytes()).await;
@@ -601,12 +601,42 @@ async fn watch_foreground(session: Arc<Session>, leader: Pid) {
 
 /// The name of the foreground process group's leader on the shell's
 /// terminal, unless that's the shell.
-fn foreground(leader: Pid) -> Option<String> {
+#[cfg(target_os = "linux")]
+async fn foreground(leader: Pid) -> Option<String> {
     let shell = leader.as_raw_nonzero().get();
     let stat = std::fs::read_to_string(format!("/proc/{shell}/stat")).ok()?;
     let group = crate::term::foreground_group(&stat).filter(|&g| g != shell)?;
     let comm = std::fs::read_to_string(format!("/proc/{group}/comm")).ok()?;
     Some(comm.trim_end().to_owned())
+}
+
+#[cfg(target_os = "macos")]
+async fn foreground(leader: Pid) -> Option<String> {
+    let shell = leader.as_raw_nonzero().get();
+    // macOS has no /proc. Ask ps for the shell's terminal foreground group,
+    // then its leader's executable. Both calls stay off the async worker.
+    let out = tokio::process::Command::new("/bin/ps")
+        .args(["-p", &shell.to_string(), "-o", "tpgid="])
+        .output()
+        .await
+        .ok()?;
+    let group: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    if !out.status.success() || group <= 0 || group == shell {
+        return None;
+    }
+    let out = tokio::process::Command::new("/bin/ps")
+        .args(["-p", &group.to_string(), "-o", "comm="])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let comm = String::from_utf8_lossy(&out.stdout);
+    Path::new(comm.trim())
+        .file_name()?
+        .to_str()
+        .map(str::to_owned)
 }
 
 /// The checkpoint barrier's guest half (§13.7, §13.15): dirty pages in the
