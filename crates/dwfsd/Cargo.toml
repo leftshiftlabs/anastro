@@ -23,6 +23,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 object_store = { version = "0.14", default-features = false, features = ["fs", "aws-base", "ring", "reqwest"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 regex = "1"
+rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 similar = "3"

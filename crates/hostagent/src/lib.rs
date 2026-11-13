@@ -500,9 +500,11 @@ mod runtime {
                 iroh::PEER_ALPN,
                 Handler::Router(crate::mac_peer::router(manager.clone())),
             ));
-        }
-        else {
-            handlers.push((iroh::PEER_ALPN, Handler::Forward(args.dwfsd_socket.with_extension("peer.sock"))));
+        } else {
+            handlers.push((
+                iroh::PEER_ALPN,
+                Handler::Forward(args.dwfsd_socket.with_extension("peer.sock")),
+            ));
         }
         let router = iroh::serve(endpoint.clone(), handlers, Some(enrolled));
         manager.set_dialer(Arc::new(migrate::Iroh(endpoint.clone())));

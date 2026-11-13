@@ -67,12 +67,25 @@ read only. `dwfs-frontends/src/nfs.rs:387` supplies the loopback mount;
 The expected socket is `dwfsd.peer.sock`, with authenticated peer identity
 forwarded before HTTP. The Mac VM forwards that socket through its host.
 
-**A software integration gate remains:** both main and that storage revision's
-`dwfsd/src/lib.rs` still reject macOS. The NFS frontend must be connected to
-the runner's `Frontend`/`Attached` interface and its API/peer listeners before
-the provisioned Mac guest can run DWFS. The lifecycle series does not claim
-that a fake runner verifies this missing entry point. The parent must combine
-and validate that storage integration before enabling Mac workers.
+The software entry-point gate is completed by the storage integration.
+`anastrod dwfsd` selects FUSE on Linux and loopback NFS on macOS, with the
+same control API, forwarded peer socket, checkpoint ordering, lease fences
+and upload recovery. The Mac provisioner's existing UID/GID and socket
+arguments are accepted. A state-directory lock excludes a second daemon;
+private mount intents permit stale NFS recovery only for this runner's mounts.
+Unowned exports and failed unmounts fail closed. A registry write failure
+after a successful detach cannot prevent the final seal.
+
+The per-VM proxy also scopes transfer-reader leases and provider reports,
+and the physical host routes handoffs by org and branch before the catalog
+checks the signed source lease and scheduled target. Native daemon-startup
+checks use temporary private sockets without mounting a kernel filesystem.
+Fake recovery checks cover unknown mounts, failed detach retries, retained
+intents and preservation of local files. These close the software gate;
+they do not verify kernel NFS or a real Tart boot.
+
+The matching machine invocation was inspected read only at `59473dd5`,
+`nix/macos/guest.nix` and `crates/hostagent/src/vm.rs::start_tart`.
 
 Physical Tart boot and Softnet enforcement, kernel NFS/FSEvents behavior,
 and physical GPU/USB devices were not available for verification. Contract,

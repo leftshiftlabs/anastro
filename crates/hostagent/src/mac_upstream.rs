@@ -60,6 +60,9 @@ impl Scope {
             ["", "dwfs", "1", "v1", "leases", "authorize-peer"] => {
                 method == Method::POST && body["org"] == ws.org.to_string()
             }
+            // The control plane validates the source token and scheduled
+            // destination. Do not return its lease until accept scopes it.
+            ["", "dwfs", "1", "v1", "leases", "transfer"] => method == Method::POST,
             ["", "dwfs", "1", "v1", "leases", id] => method == Method::DELETE && lease(Some(id)),
             ["", "dwfs-peer", "1", provider, "v1", action] => {
                 method == Method::POST
@@ -92,6 +95,11 @@ impl Scope {
                     && self.snapshots.contains(*snapshot)
                     && lease(body["lease"].as_str())
             }
+            ["", "dwfs", "1", "v1", "snapshots", snapshot, "providers"] => {
+                method == Method::POST
+                    && self.snapshots.contains(*snapshot)
+                    && lease(body["lease"].as_str())
+            }
             ["", "dwfs-key", "1", "v1", "unwrap"] => {
                 method == Method::POST
                     && body["token"].as_str().is_some_and(|token| {
@@ -109,7 +117,10 @@ impl Scope {
         request: &Value,
         response: &Value,
     ) -> bool {
-        if path == "/dwfs/1/v1/leases" || path.ends_with("/renew") {
+        if path == "/dwfs/1/v1/leases"
+            || path.ends_with("/renew")
+            || path == "/dwfs/1/v1/leases/transfer"
+        {
             let rw = response["mode"] == "rw";
             let same_lineage = response["lineage"]
                 .as_str()
@@ -118,13 +129,15 @@ impl Scope {
                 || !(if rw {
                     response["workspace"] == ws.workspace.to_string()
                         && response["branch"] == ws.branch.to_string()
+                } else if path.ends_with("/transfer") {
+                    response["workspace"] == ws.workspace.to_string()
                 } else {
                     same_lineage
                 })
             {
                 return false;
             }
-            if rw {
+            if rw || path.ends_with("/transfer") {
                 self.lineage = response["lineage"].as_str().map(str::to_owned);
             }
             let (Some(id), Some(token)) = (response["id"].as_str(), response["token"].as_str())
@@ -135,7 +148,10 @@ impl Scope {
             if let Some(head) = response["snapshot"].as_str() {
                 self.snapshots.insert(head.into());
             }
-        } else if path.starts_with("/dwfs/1/v1/snapshots/") && !path.ends_with("/portable") {
+        } else if path.starts_with("/dwfs/1/v1/snapshots/")
+            && !path.ends_with("/portable")
+            && !path.ends_with("/providers")
+        {
             if response["org"] != ws.org.to_string()
                 || !(response["workspace"] == ws.workspace.to_string()
                     || response["lineage"]
@@ -296,6 +312,47 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Response {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn transfer_readers_and_provider_reports_stay_in_this_vms_workspace() {
+        let ws = WorkspaceSpec {
+            org: Uuid::new_v4(),
+            workspace: Uuid::new_v4(),
+            branch: Uuid::new_v4(),
+        };
+        let mut scope = Scope::default();
+        let path = "/dwfs/1/v1/leases/transfer";
+        assert!(scope.allows(&ws, &Method::POST, path, &Value::Null));
+        let mut reader = json!({"id":"reader", "token":"reader-token", "org":ws.org, "workspace":Uuid::new_v4(), "mode":"ro", "lineage":"lineage", "snapshot":"head"});
+        assert!(!scope.accept(&ws, path, &Value::Null, &reader));
+        assert!(scope.leases.is_empty());
+        reader["workspace"] = json!(ws.workspace);
+        assert!(scope.accept(&ws, path, &Value::Null, &reader));
+        assert!(scope.allows(
+            &ws,
+            &Method::POST,
+            "/dwfs/1/v1/snapshots/head/providers",
+            &json!({"lease":"reader"})
+        ));
+        assert!(!scope.allows(
+            &ws,
+            &Method::POST,
+            "/dwfs/1/v1/snapshots/other/providers",
+            &json!({"lease":"reader"})
+        ));
+        assert!(!scope.allows(
+            &ws,
+            &Method::POST,
+            "/dwfs/1/v1/snapshots/head/providers",
+            &json!({"lease":"another-vm"})
+        ));
+        assert!(scope.accept(
+            &ws,
+            "/dwfs/1/v1/snapshots/head/providers",
+            &json!({"lease":"reader"}),
+            &Value::Null
+        ));
+        assert!(scope.accept(&ws, "/dwfs/1/v1/leases/reader/renew", &Value::Null, &reader));
+    }
     #[test]
     fn vm_cannot_use_another_machines_grants_leases_or_keys() {
         let ws = WorkspaceSpec {

@@ -40,7 +40,7 @@ enum Role {
     Relay(relay::Args),
     /// Worker host agent: runs machines as Cloud Hypervisor microVMs (§2.3).
     Hostagent(Box<anastro_hostagent::Args>),
-    /// DWFS runner: mounts machines' workspaces with FUSE (§13.2).
+    /// DWFS runner: mounts workspaces with Linux FUSE or macOS NFS (§13.2).
     Dwfsd(Box<anastro_dwfsd::Args>),
 }
 

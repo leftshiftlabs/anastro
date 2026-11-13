@@ -196,6 +196,12 @@ async fn fetch(
 struct Handoff {
     token: String,
     snapshot: String,
+    // Routing hints for a physical Mac with one runner per VM. Authorization
+    // still comes from the source token and the catalog's scheduled target.
+    #[serde(default)]
+    org: Uuid,
+    #[serde(default)]
+    branch: Uuid,
 }
 impl PeerClient {
     pub async fn stage(
@@ -222,6 +228,10 @@ impl PeerClient {
                 Some(serde_json::to_vec(&Handoff {
                     token: lease.token.clone(),
                     snapshot: snapshot.into(),
+                    org: lease.org,
+                    branch: lease
+                        .branch
+                        .ok_or_else(|| anyhow::anyhow!("handoff needs a branch lease"))?,
                 })?),
             )
             .await?;
