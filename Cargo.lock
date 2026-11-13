@@ -204,6 +204,7 @@ dependencies = [
  "p256 0.13.2",
  "reqwest",
  "rsa 0.9.10",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

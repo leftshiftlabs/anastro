@@ -24,6 +24,7 @@ data-encoding = "2"
 futures = "0.3"
 http-body-util = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
+rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
 sha2 = "0.10"
 sqlx.workspace = true
