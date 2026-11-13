@@ -8,7 +8,7 @@ import { bytes, duration, ago, short } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { ConfirmDialog } from "./confirm";
-import { MachineDot, machineState, resuming } from "./state";
+import { MachineDot, machineStartState, machineState, resuming } from "./state";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "./ui/menu";
@@ -117,7 +117,7 @@ export function ResumingBanner({ machines }: { machines: Machine[] }) {
   return (
     <div className="border-b bg-amber-500/10 px-4 py-1 text-xs text-amber-300" role="status">
       {waking
-        .map((m) => `${m.generation > 1 ? "resuming" : "starting"} ${m.name}${m.node ? ` on ${m.node}` : ""}…`)
+        .map((m) => `${machineStartState(m)} ${m.name}${m.node ? ` on ${m.node}` : ""}…`)
         .join(" · ")}
     </div>
   );

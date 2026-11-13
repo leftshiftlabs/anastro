@@ -337,8 +337,14 @@ test("Edit from here rolls back to before your message and puts it back in the c
   ]);
 });
 
-test("says which machine is resuming, and where", async () => {
-  setup("idle", [machine({ state: "starting", generation: 3, node: "cp2" })]);
+test.each([1, 2])("says which new machine is starting at generation %i, and where", async (generation) => {
+  setup("idle", [machine({ state: generation === 1 ? "pending" : "starting", generation, node: "cp2", running_since: null })]);
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByRole("status")).toHaveTextContent("starting auth-repro on cp2…");
+});
+
+test.each([3, 4])("says which machine is resuming at generation %i, and where", async (generation) => {
+  setup("idle", [machine({ state: generation === 3 ? "pending" : "starting", generation, node: "cp2", running_since: null })]);
   renderApp("/projects/p1/threads/t1");
   expect(await screen.findByRole("status")).toHaveTextContent("resuming auth-repro on cp2…");
 });

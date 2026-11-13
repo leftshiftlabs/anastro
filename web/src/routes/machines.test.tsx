@@ -119,6 +119,16 @@ test("a new machine with the defaults sends only its project and name", async ()
   expect(await within(dialog).findByText("Running on cp1.")).toBeInTheDocument();
 });
 
+test("a newly assigned machine says starting while its first boot is in progress", async () => {
+  const starting = machine({ id: "m4", name: "fresh", thread: null, state: "starting", generation: 2, running_since: null });
+  setup({ "POST /v1/machines": starting, "GET /v1/machines/:id": starting });
+  renderApp("/machines?project=p1");
+  await openNew();
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: /Create machine/ }));
+  expect(await within(dialog).findByText("starting on cp1…")).toBeInTheDocument();
+});
+
 test("a new machine with its resources, a Nix environment, variables, a snapshot and a toleration", async () => {
   const api = setup();
   renderApp("/machines?project=p1");

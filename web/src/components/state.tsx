@@ -38,9 +38,14 @@ export function resuming(m: Machine): boolean {
   return m.desired_state === "running" && (m.state === "pending" || m.state === "starting");
 }
 
+export function machineStartState(m: Machine): "starting" | "resuming" {
+  // Creation uses generation 1; assigning the first host advances it to 2.
+  return m.generation > 2 ? "resuming" : "starting";
+}
+
 /** `running on cp1`, `resuming on cp2…`, `stopped`. */
 export function machineState(m: Machine): string {
-  if (resuming(m)) return `${m.generation > 1 ? "resuming" : "starting"}${m.node ? ` on ${m.node}` : ""}…`;
+  if (resuming(m)) return `${machineStartState(m)}${m.node ? ` on ${m.node}` : ""}…`;
   if (m.state === "running" && m.desired_state === "stopped") return "spinning down…";
   if (m.state === "running") return m.node ? `running on ${m.node}` : "running";
   return m.state;
