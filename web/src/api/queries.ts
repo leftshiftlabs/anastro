@@ -291,6 +291,12 @@ export const githubUserQuery = queryOptions({
   retry: false,
 });
 
+export const githubUserEmailsQuery = queryOptions({
+  queryKey: ["github", "user", "emails"],
+  queryFn: () => call(api.GET("/v1/integrations/github/user/emails")),
+  retry: false,
+});
+
 export const orgInstallationsQuery = (org: string) =>
   queryOptions({
     queryKey: ["github", "installations", org],

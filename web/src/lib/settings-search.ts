@@ -94,7 +94,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "mcp", title: "MCP servers", to: "/settings/mcp", terms: ["tools", "integrations"] },
   { id: "github-app", title: "GitHub App", to: "/settings/github", terms: ["git", "installations", "install", "clone", "push"] },
   { id: "github-repos", title: "Repositories", to: "/settings/github", terms: ["github", "git", "repos", "read-write", "project"] },
-  { id: "github-account", title: "Your GitHub account", to: "/settings/github", terms: ["link", "commits", "author"] },
+  { id: "github-account", title: "GitHub account", to: "/settings", terms: ["link", "commits", "author", "email", "github"] },
   { id: "onepassword", title: "1Password connections", to: "/settings/secrets", terms: ["connect", "service account", "token", "vault", "write vault"] },
   { id: "secret-saves", title: "Agents save secrets", to: "/settings/secrets", terms: ["save", "approval", "1password"] },
   { id: "git-author", title: "Commit author", to: "/settings/github", terms: ["git", "committer", "identity", "email", "bot"] },

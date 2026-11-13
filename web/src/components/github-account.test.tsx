@@ -1,0 +1,99 @@
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { beforeEach, expect, test, vi } from "vitest";
+import type { GithubApp, GithubUserLink } from "@/api/types";
+import { choose, fakeApi, problem, renderApp, signedIn } from "@/test/fake-api";
+
+beforeEach(() => sessionStorage.clear());
+
+const app: GithubApp = {
+  app_id: 4242,
+  slug: "anastro-acme",
+  name: "Anastro acme",
+  owner: "acme",
+  html_url: "https://github.com/apps/anastro-acme",
+  bot: "anastro-acme[bot]",
+  user_authorization: true,
+  webhooks: true,
+  created_at: "2026-01-01T00:00:00Z",
+};
+
+const noreply = "1+frank@users.noreply.github.com";
+const link: GithubUserLink = { login: "frank", github_id: 1, email: noreply, noreply_email: noreply, linked_at: "2026-01-03T00:00:00Z" };
+
+const account = {
+  ...signedIn,
+  "GET /v1/auth/methods": { passkeys: true, oidc: [] },
+  "GET /v1/auth/passkeys": [],
+  "GET /v1/auth/identities": [],
+  "GET /v1/integrations/github/app": app,
+};
+
+test("links your account from Settings → Account, and GitHub comes back there", async () => {
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign, origin: window.location.origin });
+  const fake = fakeApi({
+    ...account,
+    "GET /v1/integrations/github/user": () => problem(404, "no GitHub account linked"),
+    "POST /v1/integrations/github/user/authorize": { url: "https://github.com/login/oauth/authorize?x", state: "us" },
+  });
+  renderApp("/settings");
+  expect(await screen.findByText(/commit as anastro-acme\[bot\]/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Link GitHub account" }));
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("https://github.com/login/oauth/authorize?x"));
+  expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: `${window.location.origin}/settings` });
+  vi.unstubAllGlobals();
+});
+
+test("finishes a link GitHub sends back to Settings → Account", async () => {
+  sessionStorage.setItem("anastro.github.pending", JSON.stringify({ kind: "user", state: "us" }));
+  const fake = fakeApi({
+    ...account,
+    "GET /v1/integrations/github/user": link,
+    "GET /v1/integrations/github/user/emails": [{ email: noreply, noreply: true, primary: false }],
+    "POST /v1/integrations/github/user": link,
+  });
+  const { router } = renderApp("/settings?code=u5er&state=us");
+  expect(await screen.findByTestId("github-link-outcome")).toHaveTextContent("Linked GitHub account frank.");
+  expect(fake.find("POST", "/v1/integrations/github/user")[0]!.body).toEqual({ code: "u5er", state: "us" });
+  await waitFor(() => expect(router.state.location.search).toEqual({}));
+});
+
+test("a link this browser didn't start isn't finished", async () => {
+  const fake = fakeApi({ ...account, "GET /v1/integrations/github/user": () => problem(404, "no GitHub account linked") });
+  renderApp("/settings?code=0ther&state=other");
+  expect(await screen.findByTestId("github-link-outcome")).toHaveTextContent("didn't start that link");
+  expect(fake.find("POST", "/v1/integrations/github/user")).toHaveLength(0);
+});
+
+test("picks the email your commits use", async () => {
+  const fake = fakeApi({
+    ...account,
+    "GET /v1/integrations/github/user": link,
+    "GET /v1/integrations/github/user/emails": [
+      { email: noreply, noreply: true, primary: false },
+      { email: "frank@example.com", noreply: false, primary: true },
+    ],
+    "PATCH /v1/integrations/github/user": { ...link, email: "frank@example.com" },
+  });
+  renderApp("/settings");
+  expect(await screen.findByTestId("github-user")).toHaveTextContent("frank");
+  await choose("Commit email", "frank@example.com (primary)");
+  await waitFor(() => expect(fake.find("PATCH", "/v1/integrations/github/user")[0]?.body).toEqual({ commit_email: "frank@example.com" }));
+});
+
+test("says why when GitHub won't list your emails", async () => {
+  fakeApi({
+    ...account,
+    "GET /v1/integrations/github/user": link,
+    "GET /v1/integrations/github/user/emails": () => problem(409, 'the app needs the "Email addresses: read" account permission'),
+  });
+  renderApp("/settings");
+  expect(await screen.findByText(/Email addresses: read/)).toBeInTheDocument();
+});
+
+test("nothing to link when the cluster has GitHub off", async () => {
+  fakeApi({ ...account, "GET /v1/integrations/github/app": () => problem(503, "GitHub is off") });
+  renderApp("/settings");
+  expect(await screen.findByRole("region", { name: "Passkeys" })).toBeInTheDocument();
+  await waitFor(() => expect(screen.queryByRole("region", { name: "GitHub account" })).toBeNull());
+});

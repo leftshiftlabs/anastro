@@ -76,9 +76,11 @@ test("register a passkey, confirm it's you with it, sign in with it, and invite 
 
   // Fresh from a passkey, invite someone to a shared org; they accept in
   // another browser with a passkey of their own.
-  expect((await page.request.post(`${UI}/v1/orgs`, { data: { name: "acme" } })).ok()).toBe(true);
-  await page.reload();
-  await nav.getByRole("combobox", { name: "Org" }).selectOption({ label: "acme" });
+  await nav.getByRole("button", { name: /^Org: / }).click();
+  await page.getByRole("menuitem", { name: "New org" }).click();
+  await page.getByRole("dialog").getByRole("textbox", { name: "Org name" }).fill("acme");
+  await page.getByRole("dialog").getByRole("button", { name: "Create org" }).click();
+  await expect(nav.getByRole("button", { name: "Org: acme" })).toBeVisible();
   await nav.getByRole("link", { name: "Settings" }).click();
   await page.getByRole("link", { name: "Members" }).click();
   await page.getByRole("button", { name: "Invite", exact: true }).click();

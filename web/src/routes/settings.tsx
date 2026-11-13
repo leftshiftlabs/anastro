@@ -42,6 +42,7 @@ import {
 import type { Passkey, Project, Thread } from "@/api/types";
 import { Confirm } from "@/components/confirm";
 import { DeleteThreadDialog } from "@/components/delete-thread";
+import { GithubAccount } from "@/components/github-account";
 import { notify } from "@/components/notices";
 import { Choice, CodeBox, CopyButton, PageBody, PageHeader } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
@@ -158,12 +159,13 @@ export function SettingsPage({ title, children }: { title: string; children: Rea
   );
 }
 
-/** Settings → Account (§18.2): passkeys and sign-in identities. */
+/** Settings → Account (§18.2, §19.1): passkeys, sign-in identities and your GitHub account. */
 export function AccountSettings() {
   return (
     <SettingsPage title="Account">
       <Passkeys />
       <Identities />
+      <GithubAccount />
     </SettingsPage>
   );
 }

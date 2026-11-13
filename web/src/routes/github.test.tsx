@@ -38,7 +38,7 @@ const configured = {
   "GET /v1/orgs/:org/git": git,
 };
 
-test("shows the app, the org's installations, each project's repositories and your account", async () => {
+test("shows the app, the org's installations and each project's repositories", async () => {
   fakeApi(configured);
   renderApp("/settings/github");
   expect(await screen.findByTestId("github-app")).toHaveTextContent("Anastro acme");
@@ -48,7 +48,8 @@ test("shows the app, the org's installations, each project's repositories and yo
   const repos = await screen.findByRole("list", { name: `${ios.name} repositories` });
   expect(repos).toHaveTextContent("acme/ios");
   expect(repos).toHaveTextContent("Read-write");
-  expect(await screen.findByRole("button", { name: "Link GitHub account" })).toBeInTheDocument();
+  // Your own account is on Settings → Account.
+  expect(screen.queryByRole("button", { name: "Link GitHub account" })).toBeNull();
 });
 
 test("a cluster admin creates the app through GitHub's manifest flow", async () => {
@@ -99,22 +100,12 @@ test("GitHub coming back from the manifest flow registers the app", async () => 
   await waitFor(() => expect(router.state.location.search).toEqual({}));
 });
 
-test("an install links to the org it began in, and an account link finishes", async () => {
+test("an install links to the org it began in", async () => {
   sessionStorage.setItem("anastro.github.pending", JSON.stringify({ kind: "install", state: "is", org: "o2" }));
   const fake = fakeApi({ ...configured, "POST /v1/orgs/:org/github/installations": installation() });
-  const view = renderApp("/settings/github?installation_id=7&setup_action=install&state=is");
+  renderApp("/settings/github?installation_id=7&setup_action=install&state=is");
   expect(await screen.findByTestId("github-outcome")).toHaveTextContent("Installed on acme and linked to the org.");
   expect(fake.find("POST", "/v1/orgs/o2/github/installations")[0]!.body).toEqual({ installation_id: 7, state: "is" });
-  view.unmount();
-
-  sessionStorage.setItem("anastro.github.pending", JSON.stringify({ kind: "user", state: "us" }));
-  const linked = fakeApi({
-    ...configured,
-    "POST /v1/integrations/github/user": { login: "frank", github_id: 1, email: "1+frank@users.noreply.github.com", linked_at: "2026-01-03T00:00:00Z" },
-  });
-  renderApp("/settings/github?code=u5er&state=us");
-  expect(await screen.findByTestId("github-outcome")).toHaveTextContent("Linked GitHub account frank.");
-  expect(linked.find("POST", "/v1/integrations/github/app/conversions")).toHaveLength(0);
 });
 
 test("a project owner adds and removes repositories", async () => {

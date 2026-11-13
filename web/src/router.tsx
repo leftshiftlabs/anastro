@@ -131,7 +131,16 @@ const machinesRoute = createRoute({
 const fleetRoute = createRoute({ getParentRoute: () => appRoute, path: "/fleet", component: Fleet });
 const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: SettingsLayout });
 const settingsPages = [
-  createRoute({ getParentRoute: () => settingsRoute, path: "/", component: AccountSettings }),
+  createRoute({
+    getParentRoute: () => settingsRoute,
+    path: "/",
+    // GitHub comes back here from linking your account.
+    validateSearch: (s: Record<string, unknown>): { code?: string; state?: string } => ({
+      ...(typeof s.code === "string" && { code: s.code }),
+      ...(typeof s.state === "string" && { state: s.state }),
+    }),
+    component: AccountSettings,
+  }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/devices", component: DeviceSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/tokens", component: TokenSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/interface", component: InterfaceSettings }),

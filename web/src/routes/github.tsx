@@ -1,16 +1,15 @@
 // Settings → GitHub (§19.1): the cluster's GitHub App, the org's
-// installations of it, which repositories each project's machines may clone
-// and push, and your own linked account. GitHub sends the browser back here
-// from the app's manifest flow, an install and an account link.
+// installations of it, and which repositories each project's machines may
+// clone and push. Your own linked account is on Settings → Account. GitHub
+// sends the browser back here from the app's manifest flow and an install.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import { CircleAlert, CircleCheck, ExternalLink, FolderGit2, GitBranch, GitCommitHorizontal, Plus, Power, Trash2, UserRound } from "lucide-react";
+import { CircleAlert, CircleCheck, ExternalLink, FolderGit2, GitBranch, GitCommitHorizontal, Plus, Power, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
 import {
   allInstallationsQuery,
   githubAppQuery,
-  githubUserQuery,
   orgInstallationsQuery,
   gitSettingsQuery,
   projectReposQuery,
@@ -30,6 +29,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ago } from "@/lib/format";
+import { leaveFor, type Outcome, remember, takePending } from "@/lib/github-return";
 import { useCurrent } from "@/lib/org";
 import { report, SettingsPage } from "./settings";
 
@@ -37,32 +37,11 @@ import { report, SettingsPage } from "./settings";
 export type GithubSearch = { code?: string; state?: string; installation_id?: string; setup_action?: string };
 
 const PAGE = "/settings/github";
-const PENDING = "anastro.github.pending";
-
-/** The flow this browser left for GitHub, to tell a returning `code` apart and to know an install's org. */
-type Pending = { kind: "app" | "user" | "install"; state: string; org?: string };
-
-function leaveFor(url: string, pending: Pending) {
-  sessionStorage.setItem(PENDING, JSON.stringify(pending));
-  window.location.assign(url);
-}
-
-function takePending(): Pending | undefined {
-  const raw = sessionStorage.getItem(PENDING);
-  sessionStorage.removeItem(PENDING);
-  try {
-    return raw ? (JSON.parse(raw) as Pending) : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 const manages = (org: Org) => org.role === "owner" || org.role === "admin";
 
 /** Each return is one-time: StrictMode's second effect mustn't spend its state again. */
 const handled = new Set<string>();
-
-type Outcome = { ok: boolean; message: string };
 
 export function GithubSettings() {
   const search = useSearch({ strict: false }) as GithubSearch;
@@ -89,7 +68,6 @@ export function GithubSettings() {
             <>
               <Installations org={org} app={app.data} clusterAdmin={clusterAdmin} />
               <Repositories org={org} />
-              <Account app={app.data} />
             </>
           )}
         </>
@@ -113,10 +91,6 @@ function useReturn(search: GithubSearch, org: Org | undefined): Outcome | undefi
     const pending = takePending();
     const finish = async (): Promise<string> => {
       if (code && state) {
-        if (pending?.kind === "user" && pending.state === state) {
-          const link = await call(api.POST("/v1/integrations/github/user", { body: { code, state } }));
-          return `Linked GitHub account ${link.login}.`;
-        }
         const made = await call(api.POST("/v1/integrations/github/app/conversions", { body: { code, state } }));
         return `Registered the GitHub App ${made.name}. Install it on the accounts whose repositories your projects use.`;
       }
@@ -258,7 +232,7 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose(): void }) {
         }),
       ),
     onSuccess: (m) => {
-      sessionStorage.setItem(PENDING, JSON.stringify({ kind: "app", state: m.state } satisfies Pending));
+      remember({ kind: "app", state: m.state });
       const form = document.createElement("form");
       form.method = "post";
       form.action = m.post_url;
@@ -636,62 +610,6 @@ function ProjectRepos({ project }: { project: Project }) {
         {add.isError && <ErrorOrStepUp error={add.error} retry={() => add.mutate()} />}
       </div>
     </SettingsRow>
-  );
-}
-
-function Account({ app }: { app: GithubApp }) {
-  const qc = useQueryClient();
-  const user = useQuery(githubUserQuery);
-  const linked = user.data;
-  const start = useMutation({
-    mutationFn: () =>
-      call(api.POST("/v1/integrations/github/user/authorize", { body: { redirect_uri: `${window.location.origin}${PAGE}` } })),
-    onSuccess: (r) => leaveFor(r.url, { kind: "user", state: r.state }),
-    onError: report("Linking your GitHub account"),
-  });
-  const unlink = useMutation({
-    mutationFn: () => call(api.DELETE("/v1/integrations/github/user")),
-    onSuccess: () => void qc.resetQueries({ queryKey: githubUserQuery.queryKey }),
-    onError: report("Unlinking your GitHub account"),
-  });
-  return (
-    <SettingsSection
-      title="Your GitHub account"
-      icon={<UserRound className="size-4 text-muted-foreground" />}
-      description="Optional. Threads you start commit as you, and what you do on pull requests from here is done on GitHub as you."
-    >
-      {user.isPending ? (
-        <SettingsLoading rows={1} />
-      ) : linked ? (
-        <SettingsRow
-          data-testid="github-user"
-          title={<span className="font-mono">{linked.login}</span>}
-          description={`Commits as ${linked.email} · linked ${ago(linked.linked_at)}`}
-          control={
-            <Button size="xs" variant="ghost" disabled={unlink.isPending} onClick={() => unlink.mutate()}>
-              Unlink
-            </Button>
-          }
-        />
-      ) : (
-        <SettingsRow
-          title="Not linked"
-          description={
-            app.user_authorization
-              ? `Without it, threads you start commit as ${app.bot}.`
-              : `${app.name} has no client secret, so accounts can't be linked: a cluster admin adds it.`
-          }
-          control={
-            app.user_authorization && (
-              <Button size="xs" disabled={start.isPending} onClick={() => start.mutate()}>
-                {start.isPending && <Spinner />}
-                Link GitHub account
-              </Button>
-            )
-          }
-        />
-      )}
-    </SettingsSection>
   );
 }
 
