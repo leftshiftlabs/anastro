@@ -38,7 +38,7 @@ const SIGN_IN: &str = "/.anastroctl/sign-in";
 pub type Connect =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<Client>> + Send>> + Send + Sync>;
 
-type Body = Either<Incoming, Either<Full<Bytes>, Empty<Bytes>>>;
+pub type Body = Either<Incoming, Either<Full<Bytes>, Empty<Bytes>>>;
 
 pub async fn ui(
     client_file: &Path,
@@ -55,34 +55,9 @@ pub async fn ui(
         bail!("the UI listens on loopback only");
     }
     let session = Arc::new(Session::open(client_file, context, As::Device).await?);
-    let connect: Connect = {
-        let session = session.clone();
-        Arc::new(move || {
-            let session = session.clone();
-            Box::pin(async move {
-                let mut last = None;
-                for node in session.nodes(&[])? {
-                    match session.client(&node, API_ALPN).await {
-                        Ok(c) => return Ok(c),
-                        Err(e) => last = Some(e.context(node.name)),
-                    }
-                }
-                Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
-            })
-        })
-    };
+    let connect = connector(session);
     let client = connect().await?;
-    let resp = client.get("/v1/auth/whoami").await?;
-    if !resp.status().is_success() {
-        bail!(
-            "{}",
-            crate::remote::problem(resp.status().as_u16(), resp.body())
-        );
-    }
-    let me: WhoAmI = serde_json::from_slice(resp.body()).context("decoding whoami")?;
-    let WhoAmI::User { name, .. } = me else {
-        bail!("this device isn't signed in as a user; run `anastroctl login`");
-    };
+    let name = user(&client).await?;
 
     let mut listeners = if fixed {
         bind(listen).await
@@ -112,12 +87,45 @@ pub async fn ui(
     Ok(())
 }
 
+/// Dials the first of the session's nodes that answers.
+pub fn connector(session: Arc<Session>) -> Connect {
+    Arc::new(move || {
+        let session = session.clone();
+        Box::pin(async move {
+            let mut last = None;
+            for node in session.nodes(&[])? {
+                match session.client(&node, API_ALPN).await {
+                    Ok(c) => return Ok(c),
+                    Err(e) => last = Some(e.context(node.name)),
+                }
+            }
+            Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
+        })
+    })
+}
+
+/// The name of the user this device is signed in as.
+pub async fn user(client: &Client) -> anyhow::Result<String> {
+    let resp = client.get("/v1/auth/whoami").await?;
+    if !resp.status().is_success() {
+        bail!(
+            "{}",
+            crate::remote::problem(resp.status().as_u16(), resp.body())
+        );
+    }
+    let me: WhoAmI = serde_json::from_slice(resp.body()).context("decoding whoami")?;
+    let WhoAmI::User { name, .. } = me else {
+        bail!("this device isn't signed in as a user; run `anastroctl login`");
+    };
+    Ok(name)
+}
+
 /// The UI's port when `--listen` doesn't name one.
 const DEFAULT_PORT: u16 = 7480;
 
 /// `listen`, or the next port up that's free, as Vite does: another `ui`, or
 /// the dev cluster's UI, may hold the usual one.
-async fn bind_from(listen: SocketAddr) -> std::io::Result<Vec<TcpListener>> {
+pub async fn bind_from(listen: SocketAddr) -> std::io::Result<Vec<TcpListener>> {
     let mut port = listen.port();
     loop {
         match bind(SocketAddr::new(listen.ip(), port)).await {
@@ -134,7 +142,7 @@ async fn bind_from(listen: SocketAddr) -> std::io::Result<Vec<TcpListener>> {
 
 /// `listen`, and the same port on the other loopback address (which
 /// `localhost` also names), if this host has it.
-async fn bind(listen: SocketAddr) -> std::io::Result<Vec<TcpListener>> {
+pub async fn bind(listen: SocketAddr) -> std::io::Result<Vec<TcpListener>> {
     let first = TcpListener::bind(listen).await?;
     let port = first.local_addr()?.port();
     let other: IpAddr = if listen.is_ipv4() {
@@ -210,6 +218,13 @@ impl Proxy {
     pub fn link(&self) -> String {
         let code = self.code.lock().unwrap().clone().unwrap_or_default();
         format!("http://{}{SIGN_IN}?code={code}", self.hosts[0])
+    }
+
+    /// A new single-use sign-in link, in place of any unused one: for the
+    /// desktop app to sign its window in again after it signs out.
+    pub fn relink(&self) -> anyhow::Result<String> {
+        *self.code.lock().unwrap() = Some(random()?);
+        Ok(self.link())
     }
 
     /// Why a request isn't from this origin, if it isn't.
@@ -393,7 +408,8 @@ impl Proxy {
     }
 }
 
-fn page(status: StatusCode, text: &str) -> Response<Body> {
+/// A plain page saying `text`.
+pub fn page(status: StatusCode, text: &str) -> Response<Body> {
     let html = format!(
         "<!doctype html><meta charset=utf-8><title>anastroctl ui</title><p>{}</p>\n",
         text.replace('&', "&amp;").replace('<', "&lt;")

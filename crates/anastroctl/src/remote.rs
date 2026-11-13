@@ -60,6 +60,15 @@ pub fn load_context(path: &Path, context: Option<&str>) -> anyhow::Result<Contex
         .with_context(|| format!("{}: no context {name:?}", path.display()))
 }
 
+/// The client file's contexts by name, and its `current` one.
+pub fn contexts(path: &Path) -> anyhow::Result<(Vec<String>, Option<String>)> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let file: ClientFile =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok((file.contexts.into_keys().collect(), file.current))
+}
+
 /// Nodes close connections from keys they don't know with "not enrolled" (§11.4).
 fn enrollment_hint(e: anyhow::Error, node: &str, as_operator: bool) -> anyhow::Error {
     if !format!("{e:#}").contains("not enrolled") {

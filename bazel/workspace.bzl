@@ -60,8 +60,8 @@ CRATES = {
         "edition": "2024",
         "examples": {},
         "features": [],
-        "lib": None,
-        "lib_root": None,
+        "lib": "anastroctl_lib",
+        "lib_root": "src/lib.rs",
         "name": "anastroctl",
         "tests": {},
         "version": "0.1.0"

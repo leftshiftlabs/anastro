@@ -12,18 +12,17 @@ mod mcp;
 mod node;
 mod notes;
 mod orgs;
-mod remote;
 mod secret_store;
 mod secrets;
 mod storage;
 mod terminal;
 mod threads;
-mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anastro_config::Repo;
+use anastroctl_lib::{remote, ui};
 use clap::{Parser, Subcommand};
 use remote::{As, Session};
 

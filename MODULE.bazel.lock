@@ -574,7 +574,7 @@
           "FILE:@@//Cargo.toml a239918976db62f8bc6051d0f888e8964fb39d7499bb416f35554e92842c711d",
           "FILE:@@//crates/agent-proto/Cargo.toml 81c07c80e7bd52eb9f3d908194f6b45d73cc705d5ffba7d07cc3084b5d9ea71c",
           "FILE:@@//crates/agents-client/Cargo.toml 28de137c47063dcc60d1df3416e10c865fa0908d149acf0a696698804b504705",
-          "FILE:@@//crates/anastroctl/Cargo.toml 8f7cb13769f449e127ca8f48b0ff701fc098182eddcfc334a9d1a626b7a5d5d4",
+          "FILE:@@//crates/anastroctl/Cargo.toml 897120bd4dbc43d4a7d1fd2b70419d83522fb33853a3a682dc09f8a5f5d66935",
           "FILE:@@//crates/api-types/Cargo.toml f5c0ec62d5cb264eb2de9c0ac62524c014bbc211b8d29d25a5ac1858722d6001",
           "FILE:@@//crates/config/Cargo.toml 14f5300596584be85d1799708f5babc5bbd39fc9a2af002a996c6cdf25a867de",
           "FILE:@@//crates/iroh-transport/Cargo.toml f7faa459376aa88b4ac7e52f66b3aa58d2e62e90a811bdee965fadcc3bfa7344",
