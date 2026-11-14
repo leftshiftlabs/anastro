@@ -48,6 +48,9 @@ const MODES: &[(&str, Mode)] = &[
     ("postgres.extensions", Mode::Restart),
     ("postgres.settings", Mode::Restart),
     ("storage", Mode::Live),
+    // machined plans Garage and its gateway, and forwards to the storage
+    // nodes, from the running config on every pass (§12.5).
+    ("storage_nodes", Mode::Live),
     ("backup", Mode::Live),
     // Immutable once workspaces exist (§4.5); none can yet.
     ("filesystem", Mode::Live),
@@ -64,7 +67,25 @@ const MODES: &[(&str, Mode)] = &[
     ("node.name", Mode::Immutable),
     ("node.install_disk", Mode::Immutable),
     ("node.worker", Mode::Live),
+    ("node.storage", Mode::Live),
 ];
+
+/// A change to `node.roles`: live when it only adds or removes `storage`,
+/// whose services machined starts and stops as it plans (§12.5).
+fn roles_mode(old: Option<&String>, new: Option<&String>) -> Mode {
+    let roles = |v: Option<&String>| -> Option<std::collections::BTreeSet<String>> {
+        let v: toml::Value = toml::from_str(&format!("v = {}", v?)).ok()?;
+        v.get("v")?
+            .as_array()?
+            .iter()
+            .map(|r| r.as_str().map(str::to_owned))
+            .collect()
+    };
+    match (roles(old), roles(new)) {
+        (Some(a), Some(b)) if a.symmetric_difference(&b).all(|r| r == "storage") => Mode::Live,
+        _ => mode("node.roles"),
+    }
+}
 
 pub fn mode(path: &str) -> Mode {
     MODES
@@ -98,7 +119,11 @@ pub fn diff(old: &Config, new: &Config) -> Vec<Change> {
         .filter(|p| old.get(*p) != new.get(*p))
         .map(|p| Change {
             path: p.clone(),
-            mode: mode(p),
+            mode: if p == "node.roles" {
+                roles_mode(old.get(p), new.get(p))
+            } else {
+                mode(p)
+            },
             old: old.get(p).cloned(),
             new: new.get(p).cloned(),
         })
@@ -208,6 +233,34 @@ mod tests {
         assert_eq!(mode("cluster.idx"), Mode::Reboot);
         assert_eq!(mode("node.network.interfaces"), Mode::Reboot);
         assert_eq!(mode("node.worker.max_cpu"), Mode::Live);
+        assert_eq!(mode("node.storage.zone"), Mode::Live);
+        assert_eq!(mode("storage_nodes.cp1.address"), Mode::Live);
+    }
+
+    #[test]
+    fn taking_or_dropping_the_storage_role_is_live() {
+        let s = |v: &str| Some(v.to_owned());
+        assert_eq!(
+            roles_mode(
+                s(r#"["controlplane"]"#).as_ref(),
+                s(r#"["controlplane", "storage"]"#).as_ref()
+            ),
+            Mode::Live
+        );
+        assert_eq!(
+            roles_mode(
+                s(r#"["worker", "storage"]"#).as_ref(),
+                s(r#"["worker"]"#).as_ref()
+            ),
+            Mode::Live
+        );
+        assert_eq!(
+            roles_mode(
+                s(r#"["controlplane"]"#).as_ref(),
+                s(r#"["controlplane", "worker"]"#).as_ref()
+            ),
+            Mode::Reboot
+        );
     }
 
     #[test]
