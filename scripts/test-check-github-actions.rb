@@ -1047,7 +1047,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_reads_opened_file_descriptor_when_path_becomes_a_symlink
+  def test_rejects_symlink_swap_after_read_when_opened_inode_is_unchanged
     Dir.mktmpdir("workflow-security-file-read-race") do |root|
       victim = File.join(root, ".github/workflows/victim.yml")
       safe = File.join(root, "safe.yml")
@@ -1059,6 +1059,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
         File.rename(victim, File.join(root, "original.yml"))
         File.symlink(safe, victim)
+        keep_open_descriptor_fingerprint_stable(event)
         true
       end
 
@@ -1068,7 +1069,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_reads_opened_file_descriptor_when_path_becomes_another_file
+  def test_rejects_file_swap_after_read_when_opened_inode_is_unchanged
     Dir.mktmpdir("workflow-security-file-swap") do |root|
       victim = File.join(root, ".github/workflows/victim.yml")
       safe = File.join(root, "safe.yml")
@@ -1080,6 +1081,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
         File.rename(victim, File.join(root, "original.yml"))
         File.rename(safe, victim)
+        keep_open_descriptor_fingerprint_stable(event)
         true
       end
 
@@ -1450,6 +1452,14 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     [errors, triggered]
   ensure
     trace&.disable
+  end
+
+  # Linux filesystems need not update an opened inode's fingerprint when its
+  # directory entry is renamed. Model that behavior on every test platform.
+  def keep_open_descriptor_fingerprint_stable(event)
+    io = event.binding.local_variable_get(:io)
+    opened = event.binding.local_variable_get(:opened)
+    io.define_singleton_method(:stat) { opened }
   end
 
   def write_yaml(root, relative_path, contents)

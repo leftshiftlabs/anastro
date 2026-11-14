@@ -1014,9 +1014,13 @@ class WorkflowSecurityChecker
 
   def read_yaml_file(path, io, opened)
     source = io.read(MAX_SOURCE_BYTES + 1)
-    unless fingerprint(io.stat) == fingerprint(opened)
+    opened_after_read = io.stat
+    current = path.lstat
+    # Some filesystems leave the opened inode metadata unchanged when its path
+    # is renamed. Check both the descriptor and its path after the read.
+    unless same_object?(opened, opened_after_read) && same_object?(opened, current)
       label = path.relative_path_from(@root).to_s
-      report_symlink(label) if path.lstat.symlink?
+      report_symlink(label) if current.symlink?
       add_error("#{label} changed while it was read")
       return
     end
