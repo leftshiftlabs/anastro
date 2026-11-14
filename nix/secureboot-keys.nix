@@ -45,6 +45,9 @@ writeShellApplication {
     sign-efi-sig-list -g "$owner" -k "$dir/private/KEK.key" -c "$dir/public/KEK.crt" \
       db "$dir/db.esl" "$dir/public/db.auth"
     rm "$dir"/*.esl
+    # Enrollment needs these certificates while creating the authenticated
+    # updates, but the image only consumes the updates and db certificate.
+    rm "$dir/public/PK.crt" "$dir/public/KEK.crt"
     # RSA: the TPM checks the PCR policy's signature with it.
     openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
       -out "$dir/private/tpm2-pcr-private-key.pem" 2>/dev/null

@@ -238,8 +238,8 @@ ctl *args:
     fi
     exec cargo run -q -p anastroctl -- {{args}}
 
-# Check that image evaluation rejects private key inputs and keeps the private
-# fixture out of the unsigned image and signer derivation closures.
+# Check that image evaluation rejects unsafe public-key directories and keeps
+# the caller directory and private fixture out of sanitizer closures.
 secureboot-eval:
     nix/tests/secureboot-eval.sh
 

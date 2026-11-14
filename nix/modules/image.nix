@@ -48,28 +48,7 @@ let
   legacyKeys = cfg.secureBoot.keys;
   suppliedPublicKeys = cfg.secureBoot.publicKeys;
   production = !cfg.development;
-  requiredPublicFiles = [
-    "PK.auth"
-    "KEK.auth"
-    "db.auth"
-    "db.crt"
-    "tpm2-pcr-public-key.pem"
-  ];
-  privateKeyNames = [
-    "PK.key"
-    "KEK.key"
-    "db.key"
-    "tpm2-pcr-private-key.pem"
-  ];
-  publicFilesPresent =
-    suppliedPublicKeys == null
-    || lib.all (name: builtins.pathExists (suppliedPublicKeys + "/${name}")) requiredPublicFiles;
-  publicDirectorySafe =
-    suppliedPublicKeys == null
-    || lib.all (name: !(builtins.pathExists (suppliedPublicKeys + "/${name}"))) privateKeyNames;
   legacyKeysMessage = "anastro.image.secureBoot.keys is unsafe and has been removed; rotate keys previously passed through it, set secureBoot.publicKeys to the new public directory, and use system.build.secureBootSign with the private directory at runtime";
-  missingPublicFilesMessage = "anastro.image.secureBoot.publicKeys must contain PK.auth, KEK.auth, db.auth, db.crt and tpm2-pcr-public-key.pem";
-  unsafePublicDirectoryMessage = "anastro.image.secureBoot.publicKeys contains private keys or the old combined key layout; rotate exposed keys and pass only the public directory";
   # Assertions protect normal NixOS evaluation. These throws also protect
   # callers that evaluate system.build.image or another output directly.
   publicKeys =
@@ -77,12 +56,13 @@ let
       throw legacyKeysMessage
     else if production && suppliedPublicKeys == null then
       throw "production images require anastro.image.secureBoot.publicKeys; set anastro.image.development = true only for a local development or test image"
-    else if !publicDirectorySafe then
-      throw unsafePublicDirectoryMessage
-    else if !publicFilesPresent then
-      throw missingPublicFilesMessage
+    else if suppliedPublicKeys != null then
+      import ../secureboot-public.nix {
+        inherit lib pkgs;
+        source = suppliedPublicKeys;
+      }
     else
-      suppliedPublicKeys;
+      null;
   secureBootEnabled = publicKeys != null;
 
   # /var's TPM policy: PCR 7, and PCR 11 as any UKI measures it whose PCR 11
@@ -350,7 +330,9 @@ in
     };
 
     secureBoot.publicKeys = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      # raw keeps strings from being coerced to mutable filesystem paths. The
+      # sanitizer accepts only a literal Nix path and snapshots each file.
+      type = lib.types.raw;
       default = null;
       description = ''
         A directory containing only PK.auth, KEK.auth, db.auth, db.crt and
@@ -382,14 +364,6 @@ in
       {
         assertion = legacyKeys == null;
         message = legacyKeysMessage;
-      }
-      {
-        assertion = publicFilesPresent;
-        message = missingPublicFilesMessage;
-      }
-      {
-        assertion = publicDirectorySafe;
-        message = unsafePublicDirectoryMessage;
       }
       {
         assertion = !production || suppliedPublicKeys != null;
