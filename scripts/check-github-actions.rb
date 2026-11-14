@@ -1478,6 +1478,11 @@ class WorkflowSecurityChecker
   REMOTE_ACTION = /\A([^\/@\s]+)\/([^\/@\s]+)((?:\/[^\/@\s]+)*)@([^@\s]+)\z/
   ACTION_PATH_SEGMENT = /\A[A-Za-z0-9_.-]+\z/
   WINDOWS_RESERVED_PATH_SEGMENT = /\A(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\z)/i
+  # actions/runner@8cfa1049f86781d141056082d73802d56cd2b433
+  # ActionManifestManager.Load switches directly on these string values. The
+  # root properties are exact lowercase names; only selected nested metadata
+  # fields use OrdinalIgnoreCase.
+  ACTION_MANIFEST_ROOT_PROPERTIES = %w[name description inputs outputs runs].freeze
   ActionInputPolicy = Struct.new(:literal_values, :expression_values, keyword_init: true)
   ActionPolicy = Struct.new(:sha, :annotation, :step_keys, :inputs, keyword_init: true)
   LocalActionPolicy = Struct.new(:step_keys, :inputs, :job_environments, keyword_init: true)
@@ -2497,11 +2502,10 @@ class WorkflowSecurityChecker
   end
 
   def check_action_metadata(parsed, local_action_path = nil)
-    check_local_action_inputs(parsed)
+    root_properties = action_manifest_root_properties(parsed)
+    check_local_action_inputs(parsed, root_properties)
 
-    runs_pairs = mapping_pairs(parsed.root).select do |key, _value|
-      key.is_a?(Psych::Nodes::Scalar) && key.value.casecmp?("runs")
-    end
+    runs_pairs = root_properties.fetch("runs")
     return if runs_pairs.empty?
 
     unless runs_pairs.one? && runs_pairs.first.first.value == "runs" &&
@@ -2513,7 +2517,7 @@ class WorkflowSecurityChecker
       next unless runs.is_a?(Psych::Nodes::Mapping)
 
       using_pairs = mapping_pairs(runs).select do |key, _value|
-        key.is_a?(Psych::Nodes::Scalar) && key.value.casecmp?("using")
+        key.is_a?(Psych::Nodes::Scalar) && ascii_case_equal?(key.value, "using")
       end
       unless using_pairs.one? && using_pairs.first.first.value == "using" &&
              using_pairs.first.last.is_a?(Psych::Nodes::Scalar)
@@ -2523,7 +2527,7 @@ class WorkflowSecurityChecker
       using_pairs.each do |_using_key, using|
         next unless using.is_a?(Psych::Nodes::Scalar)
 
-        add_node_error(parsed, using, "local Docker actions are not allowed") if using.value.casecmp?("docker")
+        add_node_error(parsed, using, "local Docker actions are not allowed") if ascii_case_equal?(using.value, "docker")
       end
     end
 
@@ -2577,7 +2581,8 @@ class WorkflowSecurityChecker
     mapping_pairs(runs).each do |key, value|
       next unless key.is_a?(Psych::Nodes::Scalar)
 
-      identity = key.value.downcase
+      identity = ascii_downcase(key.value)
+      next unless identity
       next unless executable_fields.include?(identity)
 
       if key.value != identity
@@ -3020,7 +3025,7 @@ class WorkflowSecurityChecker
     )
   end
 
-  def check_local_action_inputs(parsed)
+  def check_local_action_inputs(parsed, root_properties)
     action = referenced_local_action_for_manifest(parsed.label)
     return unless action
 
@@ -3028,9 +3033,7 @@ class WorkflowSecurityChecker
     policy = @local_action_policies[action]
     return unless policy
 
-    input_sections = mapping_pairs(parsed.root).select do |key, _value|
-      key.is_a?(Psych::Nodes::Scalar) && key.value.casecmp?("inputs")
-    end
+    input_sections = root_properties.fetch("inputs")
     if input_sections.empty?
       unless policy.inputs.empty?
         add_node_error(parsed, parsed.root, "local action #{identity} policy permits inputs absent from its manifest")
@@ -3088,8 +3091,18 @@ class WorkflowSecurityChecker
         next unless metadata_key.is_a?(Psych::Nodes::Scalar)
 
         # ActionManifestManager compares input metadata names without regard
-        # to ASCII case. Reject collisions instead of choosing one value.
-        field = metadata_key.value.tr("A-Z", "a-z")
+        # to ASCII case. Keep that behavior without Unicode case folding, and
+        # reject non-ASCII spellings rather than interpreting confusables.
+        field = ascii_downcase(metadata_key.value)
+        unless field
+          add_node_error(
+            parsed,
+            metadata_key,
+            "local action #{identity} manifest input #{policy_name.inspect} metadata key " \
+            "#{metadata_key.value.inspect} must be ASCII"
+          )
+          next
+        end
         if metadata_fields.key?(field)
           add_node_error(
             parsed,
@@ -3158,7 +3171,52 @@ class WorkflowSecurityChecker
   def canonical_local_action_input_name(name)
     return unless name.is_a?(String) && /\A[A-Za-z_][A-Za-z0-9_-]*\z/.match?(name)
 
-    name.tr("A-Z", "a-z")
+    ascii_downcase(name)
+  end
+
+  def action_manifest_root_properties(parsed)
+    properties = ACTION_MANIFEST_ROOT_PROPERTIES.to_h { |name| [name, []] }
+
+    mapping_pairs(parsed.root).each do |key, value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+
+      unless yaml_string_scalar?(key)
+        add_node_error(parsed, key, "action manifest root property names must be string scalars")
+        next
+      end
+
+      name = key.value
+      canonical_name = ascii_downcase(name)
+      unless canonical_name
+        add_node_error(parsed, key, "action manifest root property name #{name.inspect} must be ASCII")
+        next
+      end
+
+      if ACTION_MANIFEST_ROOT_PROPERTIES.include?(canonical_name) && name != canonical_name
+        add_node_error(
+          parsed,
+          key,
+          "action manifest root property #{name.inspect} is ignored by the runner; use exact lowercase #{canonical_name.inspect}"
+        )
+        next
+      end
+
+      properties.fetch(name) << [key, value] if properties.key?(name)
+    end
+
+    properties
+  end
+
+  def ascii_case_equal?(left, right)
+    left_folded = ascii_downcase(left)
+    right_folded = ascii_downcase(right)
+    left_folded && right_folded && left_folded == right_folded
+  end
+
+  def ascii_downcase(value)
+    return unless value.is_a?(String) && value.ascii_only?
+
+    value.tr("A-Z", "a-z")
   end
 
   def record_local_action_invocation(parsed, uses, path, input_names)

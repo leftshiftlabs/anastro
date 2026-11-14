@@ -3203,7 +3203,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_repository_check_accepts_case_insensitive_unique_input_names_and_literal_defaults
+  def test_repository_check_accepts_canonical_local_action_input_names_and_literal_defaults
     workflow = workflow_with_secure_local_action([
       ["MODE", "safe"],
       ["Optional", '""'],
@@ -3213,7 +3213,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       write_yaml(root, "actions/secure/action.yml", <<~YAML)
         name: canonical fixture
         description: fixture
-        Inputs:
+        inputs:
           MODE:
             Description: mode
             Default: safe
@@ -3234,6 +3234,168 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         root,
         local_action_policies: TEST_LOCAL_ACTION_POLICIES
       ).check
+    end
+  end
+
+  def test_repository_check_rejects_runner_incompatible_action_root_properties
+    root_keys = [
+      "Inputs",
+      "input\u017f",
+      "inpu\u212As",
+      "\u0130nputs",
+      "\u0131nputs",
+      "i\u0307nputs",
+      "\uFF49\uFF4E\uFF50\uFF55\uFF54\uFF53"
+    ]
+
+    root_keys.each do |root_key|
+      with_git_repository(workflow: workflow_with_local_action) do |root|
+        write_yaml(root, "actions/fixture/action.yml", <<~YAML)
+          name: confusable fixture
+          description: fixture
+          #{root_key}:
+            mode:
+              default: safe
+          runs:
+            using: node20
+            main: index.js
+        YAML
+        write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
+        git_commit(root)
+
+        errors = RepositoryWorkflowSecurityChecker.new(
+          root,
+          local_action_policies: { "actions/fixture" => LOCAL_NO_INPUTS }
+        ).check
+        assert_error errors, "action manifest root property"
+      end
+    end
+  end
+
+  def test_repository_check_rejects_exact_long_s_omitted_input_reproduction
+    policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
+    with_git_repository(workflow: workflow_with_local_action("actions/secure")) do |root|
+      write_yaml(root, "actions/secure/action.yml", <<~YAML)
+        name: long s reproduction
+        description: fixture
+        inputſ:
+          mode:
+            default: safe
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/secure/index.js", "console.log('fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: { "actions/secure" => policy }
+      ).check
+
+      assert_error errors, "action manifest root property name \"inputſ\" must be ASCII"
+      assert_error errors, "policy permits inputs absent from its manifest"
+    end
+  end
+
+  def test_repository_check_applies_exact_root_policy_to_nested_local_actions
+    child_policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
+    with_git_repository(workflow: workflow_with_local_action("actions/parent")) do |root|
+      write_yaml(root, "actions/parent/action.yml", composite_action("actions/child"))
+      write_yaml(root, "actions/child/action.yml", <<~YAML)
+        name: nested long s
+        description: fixture
+        inputſ:
+          mode:
+            default: safe
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/child/index.js", "console.log('fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: {
+          "actions/parent" => LOCAL_NO_INPUTS,
+          "actions/child" => child_policy
+        }
+      ).check
+
+      assert_error errors, "actions/child/action.yml:3 action manifest root property name \"inputſ\" must be ASCII"
+      assert_error errors, "local action $/actions/child policy permits inputs absent from its manifest"
+    end
+  end
+
+  def test_repository_check_rejects_ambiguous_input_roots_and_yaml_forms
+    policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
+    manifests = {
+      'duplicate mapping key "inputs"' => <<~YAML,
+        name: duplicate root
+        inputs: { mode: { default: safe } }
+        inputs: { mode: { default: safe } }
+        runs: { using: node20, main: index.js }
+      YAML
+      "must be ASCII" => <<~YAML,
+        name: folded roots
+        inputs: { mode: { default: safe } }
+        inputſ: { mode: { default: unsafe } }
+        runs: { using: node20, main: index.js }
+      YAML
+      "YAML aliases are not supported" => <<~YAML,
+        name: alias root
+        inputs: &inputs { mode: { default: safe } }
+        copy: *inputs
+        runs: { using: node20, main: index.js }
+      YAML
+      "YAML merge keys are not supported" => <<~YAML,
+        name: merged root
+        base: &base { inputs: { mode: { default: safe } } }
+        <<: *base
+        runs: { using: node20, main: index.js }
+      YAML
+      "explicit YAML tags are not supported" => <<~YAML,
+        name: tagged root
+        inputs: !<tag:example.invalid,2026:inputs> { mode: { default: safe } }
+        runs: { using: node20, main: index.js }
+      YAML
+      "mapping keys must be scalars" => <<~YAML
+        name: object root
+        ? [inputs]
+        : { mode: { default: safe } }
+        runs: { using: node20, main: index.js }
+      YAML
+    }
+
+    manifests.each do |expected, manifest|
+      with_git_repository(workflow: workflow_with_local_action("actions/secure")) do |root|
+        write_yaml(root, "actions/secure/action.yml", manifest)
+        write_yaml(root, "actions/secure/index.js", "console.log('fixture')\n")
+        git_commit(root)
+
+        errors = RepositoryWorkflowSecurityChecker.new(
+          root,
+          local_action_policies: { "actions/secure" => policy }
+        ).check
+        assert_error errors, expected
+      end
+    end
+  end
+
+  def test_repository_check_rejects_invalid_utf8_action_manifest_root
+    with_git_repository(workflow: workflow_with_local_action) do |root|
+      path = File.join(root, "actions/fixture/action.yml")
+      FileUtils.mkdir_p(File.dirname(path))
+      File.binwrite(path, "name: invalid UTF-8\ninput\xFFs: {}\nruns: { using: node20, main: index.js }\n".b)
+      write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: { "actions/fixture" => LOCAL_NO_INPUTS }
+      ).check
+      assert errors.any? { |error| error.include?("not valid YAML") || error.include?("parsed unambiguously") }, errors.join("\n")
     end
   end
 
@@ -3313,7 +3475,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       ["must be a string scalar", "default: null\n"],
       ["case-insensitive duplicate metadata key \"Default\"", "default: safe\nDefault: safe\n"],
       ["case-insensitive duplicate metadata key \"REQUIRED\"", "required: true\nREQUIRED: false\ndefault: safe\n"],
-      ["case-insensitive duplicate metadata key \"DESCRIPTION\"", "description: first\nDESCRIPTION: second\ndefault: safe\n"]
+      ["case-insensitive duplicate metadata key \"DESCRIPTION\"", "description: first\nDESCRIPTION: second\ndefault: safe\n"],
+      ["metadata key \"defaulſ\" must be ASCII", "defaulſ: safe\n"]
     ]
 
     cases.each do |expected, metadata|

@@ -248,7 +248,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
-  def test_object_only_checker_accepts_unique_case_variants_and_resolved_empty_inputs
+  def test_object_only_checker_accepts_canonical_input_names_and_resolved_empty_inputs
     with_candidate do |fixture|
       fixture.write(".github/workflows/ci.yml", secure_local_workflow([
         ["MODE", "safe"],
@@ -258,7 +258,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       fixture.write("actions/secure/action.yml", <<~YAML)
         name: canonical fixture
         description: fixture
-        Inputs:
+        inputs:
           MODE:
             Description: mode
             Default: safe
@@ -275,6 +275,173 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       fixture.write("actions/secure/index.js", "console.log('canonical fixture')\n")
 
       assert_empty fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+    end
+  end
+
+  def test_object_only_checker_rejects_unicode_and_casefolded_input_sections
+    root_keys = [
+      "Inputs",
+      "input\u017f",
+      "inpu\u212As",
+      "\u0130nputs",
+      "\u0131nputs",
+      "i\u0307nputs",
+      "\uFF49\uFF4E\uFF50\uFF55\uFF54\uFF53"
+    ]
+
+    root_keys.each do |root_key|
+      with_candidate do |fixture|
+        fixture.write(".github/workflows/ci.yml", secure_local_workflow([["mode", "safe"]]))
+        fixture.write("actions/secure/action.yml", <<~YAML)
+          name: confusable fixture
+          description: fixture
+          #{root_key}:
+            mode:
+              default: safe
+          runs:
+            using: node20
+            main: index.js
+        YAML
+        fixture.write("actions/secure/index.js", "console.log('fixture')\n")
+
+        errors = fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+        assert_error errors, "action manifest root property"
+      end
+    end
+  end
+
+  def test_object_only_checker_rejects_exact_long_s_omitted_input_reproduction
+    policy = WorkflowSecurityChecker::LocalActionPolicy.new(
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "mode" => WorkflowSecurityChecker::ActionInputPolicy.new(
+          literal_values: ["safe"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze,
+      job_environments: [].freeze
+    ).freeze
+
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", local_action_workflow("actions/secure"))
+      fixture.write("actions/secure/action.yml", <<~YAML)
+        name: long s reproduction
+        description: fixture
+        inputſ:
+          mode:
+            default: safe
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      fixture.write("actions/secure/index.js", "console.log('fixture')\n")
+
+      errors = fixture.check_after_commit(local_action_policies: { "actions/secure" => policy })
+      assert_error errors, "action manifest root property name \"inputſ\" must be ASCII"
+      assert_error errors, "policy permits inputs absent from its manifest"
+    end
+  end
+
+  def test_object_only_checker_applies_exact_root_policy_to_nested_local_actions
+    child_policy = WorkflowSecurityChecker::LocalActionPolicy.new(
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "mode" => WorkflowSecurityChecker::ActionInputPolicy.new(
+          literal_values: ["safe"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze,
+      job_environments: [].freeze
+    ).freeze
+
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", local_action_workflow("actions/parent"))
+      fixture.write("actions/parent/action.yml", composite_action_manifest("actions/child"))
+      fixture.write("actions/child/action.yml", <<~YAML)
+        name: nested long s
+        description: fixture
+        inputſ:
+          mode:
+            default: safe
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      fixture.write("actions/child/index.js", "console.log('fixture')\n")
+
+      errors = fixture.check_after_commit(
+        local_action_policies: {
+          "actions/parent" => OBJECT_NO_INPUTS,
+          "actions/child" => child_policy
+        }
+      )
+      assert_error errors, "actions/child/action.yml:3 action manifest root property name \"inputſ\" must be ASCII"
+      assert_error errors, "local action $/actions/child policy permits inputs absent from its manifest"
+    end
+  end
+
+  def test_object_only_checker_rejects_ambiguous_input_roots_and_yaml_forms
+    manifests = {
+      'duplicate mapping key "inputs"' => <<~YAML,
+        name: duplicate root
+        inputs: { mode: { default: safe } }
+        inputs: { mode: { default: safe } }
+        runs: { using: node20, main: index.js }
+      YAML
+      "must be ASCII" => <<~YAML,
+        name: folded roots
+        inputs: { mode: { default: safe } }
+        inputſ: { mode: { default: unsafe } }
+        runs: { using: node20, main: index.js }
+      YAML
+      "YAML aliases are not supported" => <<~YAML,
+        name: alias root
+        inputs: &inputs { mode: { default: safe } }
+        copy: *inputs
+        runs: { using: node20, main: index.js }
+      YAML
+      "YAML merge keys are not supported" => <<~YAML,
+        name: merged root
+        base: &base { inputs: { mode: { default: safe } } }
+        <<: *base
+        runs: { using: node20, main: index.js }
+      YAML
+      "explicit YAML tags are not supported" => <<~YAML,
+        name: tagged root
+        inputs: !<tag:example.invalid,2026:inputs> { mode: { default: safe } }
+        runs: { using: node20, main: index.js }
+      YAML
+      "mapping keys must be scalars" => <<~YAML
+        name: object root
+        ? [inputs]
+        : { mode: { default: safe } }
+        runs: { using: node20, main: index.js }
+      YAML
+    }
+
+    manifests.each do |expected, manifest|
+      with_candidate do |fixture|
+        fixture.write(".github/workflows/ci.yml", secure_local_workflow([["mode", "safe"]]))
+        fixture.write("actions/secure/action.yml", manifest)
+        fixture.write("actions/secure/index.js", "console.log('fixture')\n")
+
+        errors = fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+        assert_error errors, expected
+      end
+    end
+  end
+
+  def test_object_only_checker_rejects_invalid_utf8_action_manifest_root
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", local_action_workflow("actions/secure"))
+      fixture.write_binary(
+        "actions/secure/action.yml",
+        "name: invalid UTF-8\ninput\xFFs: {}\nruns: { using: node20, main: index.js }\n".b
+      )
+      fixture.write("actions/secure/index.js", "console.log('fixture')\n")
+
+      errors = fixture.check_after_commit(local_action_policies: { "actions/secure" => OBJECT_NO_INPUTS })
+      assert errors.any? { |error| error.include?("not valid YAML") || error.include?("parsed unambiguously") }, errors.join("\n")
     end
   end
 
@@ -1001,6 +1168,12 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       absolute = File.join(root, path)
       FileUtils.mkdir_p(File.dirname(absolute))
       File.write(absolute, contents)
+    end
+
+    def write_binary(path, contents)
+      absolute = File.join(root, path)
+      FileUtils.mkdir_p(File.dirname(absolute))
+      File.binwrite(absolute, contents)
     end
 
     def write_sized(path, size)
