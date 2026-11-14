@@ -380,6 +380,25 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
+  def test_object_only_checker_rejects_local_composite_action_cycles
+    policies = {
+      "actions/a" => OBJECT_NO_INPUTS,
+      "actions/b" => OBJECT_NO_INPUTS
+    }
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", local_action_workflow("actions/a"))
+      fixture.write("actions/a/action.yml", composite_action_manifest("actions/b"))
+      fixture.write("actions/b/action.yml", composite_action_manifest("actions/a"))
+
+      errors = fixture.check_after_commit(local_action_policies: policies)
+
+      assert_includes(
+        errors,
+        "local composite action dependency cycle detected: $/actions/a -> $/actions/b -> $/actions/a"
+      )
+    end
+  end
+
   def test_object_only_checker_rejects_ambiguous_input_roots_and_yaml_forms
     manifests = {
       'duplicate mapping key "inputs"' => <<~YAML,

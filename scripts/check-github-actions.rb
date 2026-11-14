@@ -1590,7 +1590,8 @@ class WorkflowSecurityChecker
   ].freeze
   CONTAINER_ENVIRONMENT_PREFIXES = %w[DOCKER_ CONTAINER_ CONTAINERS_ PODMAN_].freeze
 
-  attr_reader :errors, :local_action_references, :local_node_executables, :scanned_sources, :budget
+  attr_reader :errors, :local_action_dependencies, :local_action_references,
+              :local_node_executables, :scanned_sources, :budget
 
   SourceFile = Struct.new(
     :path, :label, :source, :workflow, :candidate_size, :budgeted, :local_action_path,
@@ -1609,6 +1610,7 @@ class WorkflowSecurityChecker
     @local_action_policies = local_action_policies
     @budget = budget
     @errors = []
+    @local_action_dependencies = []
     @local_action_references = []
     @local_action_invocations = []
     @local_action_input_manifests = {}
@@ -1662,6 +1664,7 @@ class WorkflowSecurityChecker
   private
 
   ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
+  LocalActionDependency = Struct.new(:path, :label, :line, keyword_init: true)
   LocalActionReference = Struct.new(:path, :label, :line, keyword_init: true)
   LocalActionInvocation = Struct.new(:path, :label, :line, :input_names, :resolved, keyword_init: true)
   LocalNodeExecutable = Struct.new(:action_path, :relative_path, :field, :label, :line, keyword_init: true)
@@ -2554,8 +2557,23 @@ class WorkflowSecurityChecker
     steps = mapping_value(runs, "steps")
     return unless steps.is_a?(Psych::Nodes::Sequence)
 
+    # check_common records every local-looking uses key so hidden references
+    # fail closed. Keep the execution graph narrower: only uses entries in a
+    # valid composite runs.steps sequence can create action dependencies.
     steps.children.each_with_index do |step, index|
       next unless step.is_a?(Psych::Nodes::Mapping)
+
+      uses = mapping_value(step, "uses")
+      if uses.is_a?(Psych::Nodes::Scalar) && uses.value.start_with?("$/")
+        path = self_repository_action_path(uses.value)
+        if path
+          @local_action_dependencies << LocalActionDependency.new(
+            path: path,
+            label: parsed.label,
+            line: uses.start_line + 1
+          )
+        end
+      end
 
       location = "composite action step #{index + 1}"
       read_environment(parsed, mapping_value(step, "env"), location)
@@ -4084,6 +4102,7 @@ class RepositoryWorkflowSecurityChecker
 
   def validate_committed_local_actions(checker)
     checked_paths = {}
+    action_edges = Hash.new { |edges, path| edges[path] = [] }
     reference_index = 0
     depth = 0
 
@@ -4143,6 +4162,7 @@ class RepositoryWorkflowSecurityChecker
           source, size = read_blob(manifest_entry[2], manifest_path)
           next unless source
 
+          dependency_start = checker.local_action_dependencies.length
           checker.check_sources(
             [WorkflowSecurityChecker::SourceFile.new(
               path: @root.join(manifest_path),
@@ -4155,6 +4175,9 @@ class RepositoryWorkflowSecurityChecker
             )],
             require_workflow: false
           )
+          action_edges[action.path].concat(
+            checker.local_action_dependencies[dependency_start..].to_a.map(&:path)
+          )
           source = nil
           validate_committed_node_executables(
             checker.local_node_executables.select { |executable| executable.action_path == action.path },
@@ -4165,8 +4188,50 @@ class RepositoryWorkflowSecurityChecker
         end
       end
     end
+    reject_local_action_cycles(action_edges)
   rescue BatchGitObjectReader::Error => error
     add_error("could not inspect local actions in the workflow commit: #{error.message}")
+  end
+
+  def reject_local_action_cycles(edges)
+    state = {}
+    stack = []
+    visit = lambda do |path|
+      @budget.check!
+      state[path] = :active
+      stack << path
+      edges.fetch(path, []).uniq.sort_by(&:b).each do |dependency|
+        @budget.check!
+        if state[dependency] == :active
+          cycle_start = stack.index(dependency)
+          return stack[cycle_start..] + [dependency]
+        end
+        next if state[dependency] == :complete
+
+        cycle = visit.call(dependency)
+        return cycle if cycle
+      end
+      stack.pop
+      state[path] = :complete
+      nil
+    end
+
+    cycle = nil
+    edges.keys.sort_by(&:b).each do |path|
+      next if state[path]
+
+      cycle = visit.call(path)
+      break if cycle
+    end
+    return unless cycle
+
+    members = cycle[0...-1]
+    canonical = members.each_index.map { |index| members.rotate(index) }.min_by do |rotation|
+      rotation.join("\0").b
+    end
+    canonical << canonical.first
+    labels = canonical.map { |path| path.empty? ? "$/" : "$/#{path}" }
+    add_error("local composite action dependency cycle detected: #{labels.join(' -> ')}")
   end
 
   def validate_committed_node_executables(executables, action_entries, prefix, action_label)

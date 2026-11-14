@@ -3650,7 +3650,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_repository_check_resolves_late_omissions_in_cyclic_nested_actions
+  def test_repository_check_reports_cycles_without_skipping_nested_input_defaults
     input_policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
     policies = {
       "actions/a" => input_policy,
@@ -3687,6 +3687,10 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         root,
         local_action_policies: policies
       ).check
+      assert_error(
+        errors,
+        "local composite action dependency cycle detected: $/actions/a -> $/actions/b -> $/actions/a"
+      )
       assert_error errors, 'actions/b/action.yml:6 local action $/actions/a omitted input "mode" resolves to unapproved value ""'
     end
   end
@@ -4161,19 +4165,117 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_repository_check_bounds_cyclic_composite_actions_without_rechecking_them
+  def test_repository_check_rejects_indirect_composite_action_cycles
     with_git_repository(workflow: workflow_with_local_action("actions/a")) do |root|
       write_yaml(root, "actions/a/action.yml", composite_action("actions/b"))
-      write_yaml(root, "actions/b/action.yml", composite_action("actions/a"))
+      write_yaml(root, "actions/b/action.yml", composite_action("actions/c"))
+      write_yaml(root, "actions/c/action.yml", composite_action("actions/a"))
       git_commit(root)
       budget = WorkflowResourceBudget.new
 
-      assert_empty RepositoryWorkflowSecurityChecker.new(
+      errors = RepositoryWorkflowSecurityChecker.new(
         root,
         local_action_policies: TEST_LOCAL_ACTION_POLICIES,
         budget: budget
       ).check
-      assert_equal 2, budget.count(:recursive_manifests)
+      assert_includes(
+        errors,
+        "local composite action dependency cycle detected: $/actions/a -> $/actions/b -> $/actions/c -> $/actions/a"
+      )
+      assert_equal 3, budget.count(:recursive_manifests)
+    end
+  end
+
+  def test_repository_check_rejects_direct_composite_action_cycles
+    with_git_repository(workflow: workflow_with_local_action("actions/a")) do |root|
+      write_yaml(root, "actions/a/action.yml", composite_action("actions/a"))
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+
+      assert_includes(
+        errors,
+        "local composite action dependency cycle detected: $/actions/a -> $/actions/a"
+      )
+    end
+  end
+
+  def test_repository_check_accepts_shared_composite_dependencies
+    paths = %w[actions/root actions/left actions/right actions/shared]
+    policies = paths.to_h { |path| [path, LOCAL_NO_INPUTS] }
+    with_git_repository(workflow: workflow_with_local_action("actions/root")) do |root|
+      write_yaml(root, "actions/root/action.yml", <<~YAML)
+        name: root
+        runs:
+          using: composite
+          steps:
+            - uses: $/actions/left
+            - uses: $/actions/right
+      YAML
+      write_yaml(root, "actions/left/action.yml", composite_action("actions/shared"))
+      write_yaml(root, "actions/right/action.yml", composite_action("actions/shared"))
+      write_yaml(root, "actions/shared/action.yml", composite_action)
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: policies
+      ).check
+
+      assert_empty errors
+    end
+  end
+
+  def test_repository_check_rejects_path_case_and_symlink_cycle_aliases
+    policies = %w[actions/a actions/A actions/alias].to_h { |path| [path, LOCAL_NO_INPUTS] }
+    with_git_repository(workflow: workflow_with_local_action("actions/a")) do |root|
+      write_yaml(root, "actions/a/action.yml", <<~YAML)
+        name: alias attempts
+        runs:
+          using: composite
+          steps:
+            - uses: $/actions/../actions/a
+            - uses: $/actions/A
+            - uses: $/actions/alias
+      YAML
+      File.symlink("a", File.join(root, "actions/alias"))
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: policies
+      ).check
+
+      assert_error errors, "self-repository action reference is not strictly normalized"
+      assert_error errors, "local action $/actions/A does not exist in the workflow commit"
+      assert_error errors, "local action $/actions/alias is not a directory in the workflow commit"
+      refute errors.any? { |error| error.include?(root) }, errors.join("\n")
+    end
+  end
+
+  def test_repository_check_accepts_maximum_recursive_composite_depth
+    limit = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:recursive_depth)
+    paths = Array.new(limit) { |index| "actions/depth#{index.to_s.rjust(2, '0')}" }
+    policies = paths.to_h { |path| [path, LOCAL_NO_INPUTS] }
+    with_git_repository(workflow: workflow_with_local_action(paths.first)) do |root|
+      paths.each_cons(2) do |path, dependency|
+        write_yaml(root, "#{path}/action.yml", composite_action(dependency))
+      end
+      write_yaml(root, "#{paths.last}/action.yml", composite_action)
+      git_commit(root)
+      budget = WorkflowResourceBudget.new
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: policies,
+        budget: budget
+      ).check
+
+      assert_empty errors
+      assert_equal limit, budget.count(:recursive_manifests)
     end
   end
 
