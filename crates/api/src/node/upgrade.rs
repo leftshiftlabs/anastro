@@ -2081,6 +2081,11 @@ async fn download(
                 "fetching {name}: invalid redirect Location: {error}"
             ))
         })?;
+        if next.fragment().is_some() {
+            return Err(bad_gateway(format!(
+                "fetching {name}: release redirect contains a fragment"
+            )));
+        }
         if !next.username().is_empty() || next.password().is_some() {
             return Err(bad_gateway(format!(
                 "fetching {name}: release redirect contains credentials"
@@ -2184,8 +2189,10 @@ fn release_url(url: &str) -> Result<reqwest::Url, ApiError> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(bad_gateway("release URL must not contain credentials"));
     }
+    if url.fragment().is_some() {
+        return Err(bad_gateway("release URL must not contain a fragment"));
+    }
     url.set_query(None);
-    url.set_fragment(None);
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
         url.set_path(&path);
@@ -3958,9 +3965,47 @@ mod download_tests {
     }
 
     #[test]
+    fn initial_release_url_with_a_fragment_is_rejected() {
+        for url in [
+            "https://updates.example/releases#part",
+            "https://updates.example/releases#",
+        ] {
+            let message = release_url(url).unwrap_err().detail.unwrap();
+            assert!(message.contains("release URL must not contain a fragment"));
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_fragments_are_rejected_before_origin_and_hop_checks() {
+        for location in [
+            "http://example.invalid/final#absolute",
+            "/final#relative",
+            "#fragment-only",
+        ] {
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            let (base, server) = raw_server(vec![(Duration::ZERO, redirect)], 1).await;
+            let temp = tempfile::tempdir().unwrap();
+            let release = test_release(&temp);
+            let mut limits = limits();
+            limits.max_redirects = 0;
+
+            let message = error(test_download(&base, &release, &limits, 1024).await);
+
+            assert!(
+                message.contains("release redirect contains a fragment"),
+                "{location:?}: {message}"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
     fn redirect_origin_normalization_matches_effective_origin() {
         let base = reqwest::Url::parse("http://example.com/releases/").unwrap();
-        let same = reqwest::Url::parse("http://example.com:80/next#part").unwrap();
+        let same = reqwest::Url::parse("http://example.com:80/next").unwrap();
         let credentials = reqwest::Url::parse("http://user:pass@example.com:80/next").unwrap();
         let other_scheme = reqwest::Url::parse("https://example.com/next").unwrap();
         let other_port = reqwest::Url::parse("http://example.com:81/next").unwrap();
