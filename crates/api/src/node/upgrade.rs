@@ -6,10 +6,11 @@
 //! it's healthy (the image's `anastro-healthy` unit); otherwise systemd-boot
 //! falls back on its own.
 
+use std::collections::VecDeque;
 use std::io::{self, Read as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, Version, header};
 use futures::{StreamExt as _, stream};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt};
 use tokio::process::Command;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -40,6 +41,105 @@ use crate::ApiError;
 const CURRENT_RELEASE_SECURITY: &str = "/etc/anastro/production-image";
 const RELEASE_FLOOR_FILE: &str = "release-floor.json";
 const MAX_RELEASE_STATE_BYTES: usize = 4096;
+const SYSUPDATE_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+struct UpgradeDeadline(tokio::time::Instant);
+
+impl UpgradeDeadline {
+    fn after(duration: Duration) -> Self {
+        Self(tokio::time::Instant::now() + duration)
+    }
+
+    fn expired(self) -> bool {
+        tokio::time::Instant::now() >= self.0
+    }
+}
+
+struct CancelUpgradeOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelUpgradeOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StagingPhase {
+    Copy,
+    Hash,
+    Other,
+}
+
+struct StagingControl {
+    deadline: UpgradeDeadline,
+    cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    hook: Option<Arc<StagingTestHook>>,
+}
+
+impl StagingControl {
+    fn checkpoint(&self, _phase: StagingPhase) -> anyhow::Result<()> {
+        self.check()?;
+        #[cfg(test)]
+        if let Some(hook) = &self.hook {
+            hook.checkpoint(_phase);
+        }
+        self.check()
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.cancelled.load(Ordering::Acquire),
+            "upgrade was cancelled while staging"
+        );
+        anyhow::ensure!(
+            !self.deadline.expired(),
+            "upgrade exceeded its total time limit while staging"
+        );
+        Ok(())
+    }
+
+    fn force_copy(&self) -> bool {
+        #[cfg(test)]
+        {
+            return self.hook.as_ref().is_some_and(|hook| hook.force_copy);
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+struct StagingTestHook {
+    force_copy: bool,
+    copy_delay: Duration,
+    hash_delay: Duration,
+    copy_started: AtomicBool,
+    hash_started: AtomicBool,
+}
+
+#[cfg(test)]
+impl StagingTestHook {
+    fn checkpoint(&self, phase: StagingPhase) {
+        let delay = match phase {
+            StagingPhase::Copy => {
+                self.copy_started.store(true, Ordering::Release);
+                self.copy_delay
+            }
+            StagingPhase::Hash => {
+                self.hash_started.store(true, Ordering::Release);
+                self.hash_delay
+            }
+            StagingPhase::Other => return,
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+    }
+}
 
 pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::new().routes(routes!(upgrade))
@@ -130,9 +230,14 @@ async fn upgrade(
         architecture,
     };
     let limits = DownloadLimits::from(&config.upgrade.download);
+    let deadline = UpgradeDeadline::after(limits.total_timeout);
     let release = ReleaseDirectory::create(&layout.downloads, &version).map_err(internal)?;
     tracing::info!(from = ?from, to = req.version, url = req.url, "upgrading");
-    let verified = match fetch(&req.url, &version, &release, &limits, &trust, &admission).await {
+    let verified = match fetch(
+        &req.url, &version, &release, &limits, &trust, &admission, deadline,
+    )
+    .await
+    {
         Ok(verified) => verified,
         Err(error) => {
             if let Err(cleanup_error) = release.cleanup() {
@@ -141,8 +246,16 @@ async fn upgrade(
             return Err(error);
         }
     };
-    let (written, cleaned) =
-        write(layout, release, verified, &limits, &disk, version.as_str()).await;
+    let (written, cleaned) = write(
+        layout,
+        release,
+        verified,
+        &limits,
+        &disk,
+        version.as_str(),
+        deadline,
+    )
+    .await;
     if let Err(error) = &cleaned {
         tracing::error!(error = %error, version = req.version, "cleaning up an upgrade release");
     }
@@ -811,9 +924,11 @@ impl StagedRelease {
         release: &ReleaseDirectory,
         verified: &VerifiedRelease,
         limits: &DownloadLimits,
+        control: &StagingControl,
     ) -> anyhow::Result<Self> {
         use rustix::fs::{FlockOperation, Mode, OFlags};
 
+        control.checkpoint(StagingPhase::Other)?;
         anyhow::ensure!(
             verified.artifacts.len() == 3,
             "verified release has the wrong artifact count"
@@ -868,12 +983,12 @@ impl StagedRelease {
             live: true,
         };
         for artifact in &verified.artifacts {
-            staged.copy_artifact(release, artifact, limits.min_free_bytes)?;
+            staged.copy_artifact(release, artifact, limits.min_free_bytes, control)?;
         }
         sync_directory(&staged.directory)?;
         rustix::fs::fchmod(&staged.directory, Mode::from(0o500))?;
         sync_directory(&staged.directory)?;
-        staged.verify(verified)?;
+        staged.verify(verified, control)?;
         rustix::fs::renameat(
             &staged.root,
             staged.name.as_str(),
@@ -887,6 +1002,7 @@ impl StagedRelease {
         same_directory_entry(&staged.root, &staged.name, &staged.directory)?;
         rustix::fs::fchmod(&staged.root, Mode::from(0o500))?;
         sync_directory(&staged.root)?;
+        staged.verify(verified, control)?;
         Ok(staged)
     }
 
@@ -895,6 +1011,7 @@ impl StagedRelease {
         release: &ReleaseDirectory,
         artifact: &VerifiedArtifact,
         min_free_bytes: u64,
+        control: &StagingControl,
     ) -> anyhow::Result<()> {
         use rustix::fs::{Mode, OFlags};
 
@@ -922,23 +1039,24 @@ impl StagedRelease {
         )
         .with_context(|| format!("creating staged artifact {}", artifact.name))?;
 
-        let reflinked = reflink(&destination, &source)?;
+        control.checkpoint(StagingPhase::Other)?;
+        let reflinked = !control.force_copy() && reflink(&destination, &source)?;
         if !reflinked {
             let source_stat = rustix::fs::fstat(&source)?;
             let source_size = u64::try_from(source_stat.st_size)
                 .context("verified artifact has a negative size")?;
             reserve_staging_space(&self.root, source_size, min_free_bytes, &artifact.name)?;
-            copy_sparse(&source, &destination, source_size)?;
+            copy_sparse(&source, &destination, source_size, control)?;
         }
         let destination_file = std::fs::File::from(destination);
         destination_file.sync_all()?;
         rustix::fs::fchmod(&destination_file, Mode::from(0o400))?;
         destination_file.sync_all()?;
-        verify_staged_artifact(destination_file.as_fd(), artifact)?;
+        verify_staged_artifact(destination_file.as_fd(), artifact, control)?;
         Ok(())
     }
 
-    fn verify(&self, verified: &VerifiedRelease) -> anyhow::Result<()> {
+    fn verify(&self, verified: &VerifiedRelease, control: &StagingControl) -> anyhow::Result<()> {
         use rustix::fs::{Mode, OFlags};
 
         verify_private_directory_mode(&self.root, &[0o500, 0o700], "sysupdate staging root")?;
@@ -956,7 +1074,7 @@ impl StagedRelease {
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )?;
-            verify_staged_artifact(file.as_fd(), artifact)?;
+            verify_staged_artifact(file.as_fd(), artifact, control)?;
         }
         Ok(())
     }
@@ -1105,6 +1223,7 @@ fn verify_release_artifact(file: &OwnedFd, artifact: &VerifiedArtifact) -> anyho
 fn verify_staged_artifact(
     file: std::os::fd::BorrowedFd<'_>,
     artifact: &VerifiedArtifact,
+    control: &StagingControl,
 ) -> anyhow::Result<()> {
     use rustix::fs::FileType;
     use std::io::{Read as _, Seek as _};
@@ -1142,6 +1261,7 @@ fn verify_staged_artifact(
     let mut bytes = 0_u64;
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
+        control.checkpoint(StagingPhase::Hash)?;
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -1218,7 +1338,12 @@ fn reserve_staging_space(
     Ok(())
 }
 
-fn copy_sparse(source: &OwnedFd, destination: &OwnedFd, size: u64) -> anyhow::Result<()> {
+fn copy_sparse(
+    source: &OwnedFd,
+    destination: &OwnedFd,
+    size: u64,
+    control: &StagingControl,
+) -> anyhow::Result<()> {
     use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 
     let mut source = std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(source, 0)?);
@@ -1226,6 +1351,7 @@ fn copy_sparse(source: &OwnedFd, destination: &OwnedFd, size: u64) -> anyhow::Re
     let mut buffer = vec![0_u8; 1024 * 1024];
     let mut copied = 0_u64;
     loop {
+        control.checkpoint(StagingPhase::Copy)?;
         let read = source.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -1875,6 +2001,7 @@ async fn fetch(
     limits: &DownloadLimits,
     trust: &ReleaseTrust<'_>,
     admission: &AdmissionFloor,
+    deadline: UpgradeDeadline,
 ) -> Result<VerifiedRelease, ApiError> {
     remove_stale_partials(&release.directory).map_err(internal)?;
     let base = release_url(url)?;
@@ -1882,9 +2009,9 @@ async fn fetch(
     let context = DownloadContext::new(Arc::new(FilesystemFreeSpace));
     let checks = ReleaseChecks { trust, admission };
     let operation = fetch_bounded(&http, &base, version, release, limits, context, &checks);
-    tokio::time::timeout(limits.total_timeout, operation)
+    tokio::time::timeout_at(deadline.0, operation)
         .await
-        .map_err(|_| bad_gateway("release download exceeded its total time limit"))?
+        .map_err(|_| bad_gateway("upgrade exceeded its total time limit while downloading"))?
 }
 
 async fn fetch_bounded(
@@ -2344,6 +2471,7 @@ async fn write(
     limits: &DownloadLimits,
     disk: &Path,
     version: &str,
+    deadline: UpgradeDeadline,
 ) -> (Result<(), ApiError>, anyhow::Result<()>) {
     let sysupdate = layout.sysupdate.clone();
     let definitions = layout.run_dir.join("sysupdate.d");
@@ -2351,26 +2479,58 @@ async fn write(
     let disk = disk.to_owned();
     let version = version.to_owned();
     let limits = *limits;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelUpgradeOnDrop(Arc::clone(&cancelled));
     let (mut sender, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let written = match StagedRelease::create(&downloads, &release, &verified, &limits) {
+        let release = Arc::new(release);
+        let verified = Arc::new(verified);
+        let staging_release = Arc::clone(&release);
+        let staging_verified = Arc::clone(&verified);
+        let staging_cancelled = Arc::clone(&cancelled);
+        let staging = tokio::task::spawn_blocking(move || {
+            let control = StagingControl {
+                deadline,
+                cancelled: staging_cancelled,
+                #[cfg(test)]
+                hook: None,
+            };
+            StagedRelease::create(
+                &downloads,
+                &staging_release,
+                &staging_verified,
+                &limits,
+                &control,
+            )
+        })
+        .await;
+        let staged = match staging {
+            Ok(result) => result,
+            Err(error) => Err(anyhow::anyhow!("staging worker failed: {error}")),
+        };
+        let written = match staged {
             Ok(staged) => {
                 let result = run_sysupdate(
                     &sysupdate,
                     &definitions,
                     &staged,
-                    &verified,
                     &disk,
                     &version,
                     &mut sender,
+                    deadline,
                 )
                 .await;
                 let cleanup = staged.cleanup();
                 result.and_then(|()| cleanup.map_err(internal))
             }
+            Err(_) if deadline.expired() => Err(bad_gateway(
+                "upgrade exceeded its total time limit while staging",
+            )),
             Err(error) => Err(internal(format!("staging the verified release: {error:#}"))),
         };
-        let cleaned = release.cleanup();
+        let cleaned = Arc::try_unwrap(release)
+            .map_err(|_| anyhow::anyhow!("staging worker kept the release directory open"))
+            .and_then(ReleaseDirectory::cleanup);
         let _ = sender.send((written, cleaned));
     });
     receiver.await.unwrap_or_else(|_| {
@@ -2385,21 +2545,25 @@ async fn run_sysupdate(
     sysupdate: &Path,
     definitions: &Path,
     release: &StagedRelease,
-    verified: &VerifiedRelease,
     disk: &Path,
     version: &str,
     completion: &mut tokio::sync::oneshot::Sender<(Result<(), ApiError>, anyhow::Result<()>)>,
+    deadline: UpgradeDeadline,
 ) -> Result<(), ApiError> {
     use rustix::process::{Pid, Signal};
 
     verify_private_directory(&release.root, 0o500, "locked sysupdate staging root")
         .map_err(internal)?;
-    release.verify(verified).map_err(internal)?;
     write_transfers(definitions, &release.path, disk).map_err(internal)?;
     if completion.is_closed() {
         return Err(internal("systemd-sysupdate was cancelled before spawn"));
     }
-    let child = Command::new(sysupdate)
+    if deadline.expired() {
+        return Err(bad_gateway(
+            "upgrade exceeded its total time limit before systemd-sysupdate",
+        ));
+    }
+    let mut child = Command::new(sysupdate)
         .arg(format!("--definitions={}", definitions.display()))
         .args(["update", version])
         .stdin(std::process::Stdio::null())
@@ -2418,38 +2582,132 @@ async fn run_sysupdate(
         .id()
         .and_then(|pid| Pid::from_raw(pid as i32))
         .ok_or_else(|| internal("systemd-sysupdate has no process id"))?;
-    let output = child.wait_with_output();
-    tokio::pin!(output);
-    let out = tokio::select! {
-        out = &mut output => out.map_err(internal)?,
-        () = completion.closed() => {
-            let _ = rustix::process::kill_process_group(pid, Signal::TERM);
-            match tokio::time::timeout(Duration::from_secs(5), &mut output).await {
-                Ok(out) => { let _ = out; }
-                Err(_) => {
-                    let _ = rustix::process::kill_process_group(pid, Signal::KILL);
-                    let _ = output.await;
-                }
-            }
-            wait_for_process_group(pid).await.map_err(internal)?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| internal("systemd-sysupdate has no stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| internal("systemd-sysupdate has no stderr pipe"))?;
+    let stdout = tokio::spawn(read_output_tail(stdout));
+    let stderr = tokio::spawn(read_output_tail(stderr));
+    enum SysupdateWait {
+        Exited(io::Result<std::process::ExitStatus>),
+        Cancelled,
+        Deadline,
+    }
+    let outcome = tokio::select! {
+        status = child.wait() => SysupdateWait::Exited(status),
+        () = completion.closed() => SysupdateWait::Cancelled,
+        () = tokio::time::sleep_until(deadline.0) => SysupdateWait::Deadline,
+    };
+    let status = match outcome {
+        SysupdateWait::Exited(status) => status.map_err(internal)?,
+        SysupdateWait::Cancelled => {
+            terminate_and_reap(&mut child, pid)
+                .await
+                .map_err(internal)?;
+            finish_output_tail(stdout).await.map_err(internal)?;
+            finish_output_tail(stderr).await.map_err(internal)?;
             return Err(internal("systemd-sysupdate was cancelled"));
+        }
+        SysupdateWait::Deadline => {
+            terminate_and_reap(&mut child, pid)
+                .await
+                .map_err(internal)?;
+            finish_output_tail(stdout).await.map_err(internal)?;
+            finish_output_tail(stderr).await.map_err(internal)?;
+            return Err(bad_gateway(
+                "upgrade exceeded its total time limit in systemd-sysupdate",
+            ));
         }
     };
     if rustix::process::test_kill_process_group(pid).is_ok() {
         let _ = rustix::process::kill_process_group(pid, Signal::KILL);
         wait_for_process_group(pid).await.map_err(internal)?;
+        finish_output_tail(stdout).await.map_err(internal)?;
+        finish_output_tail(stderr).await.map_err(internal)?;
         return Err(internal("systemd-sysupdate left a helper running"));
     }
-    if !out.status.success() {
+    let _stdout = finish_output_tail(stdout).await.map_err(internal)?;
+    let stderr = finish_output_tail(stderr).await.map_err(internal)?;
+    if !status.success() {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!(
                 "systemd-sysupdate: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&stderr).trim()
             ),
         ));
     }
     Ok(())
+}
+
+async fn terminate_and_reap(
+    child: &mut tokio::process::Child,
+    pid: rustix::process::Pid,
+) -> anyhow::Result<()> {
+    use rustix::process::Signal;
+
+    let _ = rustix::process::kill_process_group(pid, Signal::TERM);
+    let graceful = async {
+        child
+            .wait()
+            .await
+            .context("waiting for systemd-sysupdate")?;
+        wait_for_process_group(pid).await
+    };
+    if tokio::time::timeout(Duration::from_secs(5), graceful)
+        .await
+        .is_ok_and(|result| result.is_ok())
+    {
+        return Ok(());
+    }
+
+    let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+    child
+        .wait()
+        .await
+        .context("reaping systemd-sysupdate after SIGKILL")?;
+    wait_for_process_group(pid).await
+}
+
+async fn read_output_tail(mut reader: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut tail = VecDeque::with_capacity(SYSUPDATE_OUTPUT_TAIL_BYTES);
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        let bytes = &buffer[..read];
+        if bytes.len() >= SYSUPDATE_OUTPUT_TAIL_BYTES {
+            tail.clear();
+            tail.extend(&bytes[bytes.len() - SYSUPDATE_OUTPUT_TAIL_BYTES..]);
+            continue;
+        }
+        let excess = tail
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(SYSUPDATE_OUTPUT_TAIL_BYTES);
+        tail.drain(..excess);
+        tail.extend(bytes);
+    }
+    Ok(tail.into())
+}
+
+async fn finish_output_tail(
+    mut task: tokio::task::JoinHandle<io::Result<Vec<u8>>>,
+) -> anyhow::Result<Vec<u8>> {
+    tokio::select! {
+        result = &mut task => result.context("joining a systemd-sysupdate output reader")?.map_err(Into::into),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {
+            task.abort();
+            let _ = task.await;
+            anyhow::bail!("systemd-sysupdate output pipe remained open after process cleanup")
+        }
+    }
 }
 
 async fn wait_for_process_group(pid: rustix::process::Pid) -> anyhow::Result<()> {
@@ -2732,6 +2990,62 @@ mod tests {
             max_headers: 16,
             max_header_bytes: 1024,
         }
+    }
+
+    fn staging_control() -> StagingControl {
+        StagingControl {
+            deadline: UpgradeDeadline::after(Duration::from_secs(30)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            hook: None,
+        }
+    }
+
+    fn upgrade_layout(root: &Path, sysupdate: &Path) -> Layout {
+        Layout {
+            run_dir: root.join("run"),
+            agents_token: "test-token".into(),
+            secrets_dir: root.join("secrets"),
+            postgres_bin: root.join("postgres/bin"),
+            postgres_majors: std::collections::BTreeMap::new(),
+            postgres_conf: root.join("postgresql.conf"),
+            postgres_state: root.join("postgres-state.json"),
+            post_bootstrap: root.join("post-bootstrap"),
+            walg: root.join("walg"),
+            sysupdate: sysupdate.to_owned(),
+            downloads: root.join("downloads"),
+            release_floor: root.join("release-floor.json"),
+            restore_hold: root.join("restore-hold"),
+            unit_dir: root.join("units"),
+            network_dir: root.join("network"),
+            apid_control: root.join("apid-control"),
+            meminfo: root.join("meminfo"),
+            dwfsd: false,
+            patroni_watchdog: false,
+        }
+    }
+
+    fn staging_hook(
+        force_copy: bool,
+        copy_delay: Duration,
+        hash_delay: Duration,
+    ) -> Arc<StagingTestHook> {
+        Arc::new(StagingTestHook {
+            force_copy,
+            copy_delay,
+            hash_delay,
+            copy_started: AtomicBool::new(false),
+            hash_started: AtomicBool::new(false),
+        })
+    }
+
+    async fn wait_for_staging_phase(started: &AtomicBool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !started.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("staging worker did not reach the injected slow phase");
     }
 
     fn security_at(epoch: u64, generation: u64, uki_sha256: &str) -> ReleaseSecurity {
@@ -3353,8 +3667,14 @@ mod tests {
         let release = ReleaseDirectory::create(&downloads, &version()).unwrap();
         write_artifacts(&release);
         let verified = verified_artifacts(&release);
-        let staged =
-            StagedRelease::create(&downloads, &release, &verified, &staging_limits()).unwrap();
+        let staged = StagedRelease::create(
+            &downloads,
+            &release,
+            &verified,
+            &staging_limits(),
+            &staging_control(),
+        )
+        .unwrap();
 
         std::fs::rename(&downloads, &moved).unwrap();
         let replacement = downloads.join(version().as_str());
@@ -3412,10 +3732,10 @@ mod tests {
             &sysupdate,
             &definitions,
             &staged,
-            &verified,
             Path::new("/dev/fake-disk"),
             version().as_str(),
             &mut completion,
+            UpgradeDeadline::after(Duration::from_secs(30)),
         )
         .await
         .unwrap();
@@ -3440,8 +3760,14 @@ mod tests {
         let release = ReleaseDirectory::create(&downloads, &version()).unwrap();
         write_artifacts(&release);
         let verified = verified_artifacts(&release);
-        let staged =
-            StagedRelease::create(&downloads, &release, &verified, &staging_limits()).unwrap();
+        let staged = StagedRelease::create(
+            &downloads,
+            &release,
+            &verified,
+            &staging_limits(),
+            &staging_control(),
+        )
+        .unwrap();
         let sysupdate = root.join("fake-sysupdate");
         std::fs::write(
             &sysupdate,
@@ -3464,10 +3790,10 @@ mod tests {
                 &sysupdate,
                 &definitions,
                 &staged,
-                &verified,
                 Path::new("/dev/fake-disk"),
                 release_version.as_str(),
                 &mut completion,
+                UpgradeDeadline::after(Duration::from_secs(30)),
             );
             tokio::pin!(operation);
             loop {
@@ -3488,6 +3814,191 @@ mod tests {
         staged.cleanup().unwrap();
         release.cleanup().unwrap();
         temp.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn upgrade_deadline_terminates_sysupdate_and_removes_staging() {
+        let temp = SecureTestDirectory::create().unwrap();
+        let root = temp.path().to_owned();
+        let sysupdate = root.join("fake-sysupdate");
+        let layout = upgrade_layout(&root, &sysupdate);
+        let release = ReleaseDirectory::create(&layout.downloads, &version()).unwrap();
+        let release_path = release.path();
+        write_artifacts(&release);
+        let verified = verified_artifacts(&release);
+        std::fs::write(
+            &sysupdate,
+            "#!/bin/sh\n\
+             set -eu\n\
+             definitions=${1#--definitions=}\n\
+             printf started > \"$definitions/started\"\n\
+             (sleep 1; printf escaped > \"$definitions/helper-escaped\") &\n\
+             wait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sysupdate, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (written, cleaned) = write(
+            &layout,
+            release,
+            verified,
+            &staging_limits(),
+            Path::new("/dev/fake-disk"),
+            version().as_str(),
+            UpgradeDeadline::after(Duration::from_millis(500)),
+        )
+        .await;
+
+        let error = written.unwrap_err();
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("total time limit in systemd-sysupdate")),
+            "{error:?}"
+        );
+        cleaned.unwrap();
+        assert!(layout.run_dir.join("sysupdate.d/started").exists());
+        assert!(!release_path.exists());
+        let staging_root = root.join(SYSUPDATE_STAGING_ROOT);
+        assert_eq!(std::fs::read_dir(staging_root).unwrap().count(), 0);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!layout.run_dir.join("sysupdate.d/helper-escaped").exists());
+        temp.cleanup().unwrap();
+    }
+
+    async fn cancellation_stops_slow_staging(hash_phase: bool) {
+        let temp = SecureTestDirectory::create().unwrap();
+        let root = temp.path().to_owned();
+        let downloads = root.join("downloads");
+        let release = Arc::new(ReleaseDirectory::create(&downloads, &version()).unwrap());
+        write_artifacts(&release);
+        let verified = verified_artifacts(&release);
+        let hook = if hash_phase {
+            staging_hook(true, Duration::ZERO, Duration::from_millis(200))
+        } else {
+            staging_hook(true, Duration::from_millis(200), Duration::ZERO)
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_on_drop = CancelUpgradeOnDrop(Arc::clone(&cancelled));
+        let worker_release = Arc::clone(&release);
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_hook = Arc::clone(&hook);
+        let worker = tokio::task::spawn_blocking(move || {
+            let control = StagingControl {
+                deadline: UpgradeDeadline::after(Duration::from_secs(30)),
+                cancelled: worker_cancelled,
+                hook: Some(worker_hook),
+            };
+            StagedRelease::create(
+                &downloads,
+                &worker_release,
+                &verified,
+                &staging_limits(),
+                &control,
+            )
+        });
+
+        let started = if hash_phase {
+            &hook.hash_started
+        } else {
+            &hook.copy_started
+        };
+        wait_for_staging_phase(started).await;
+        drop(cancel_on_drop);
+        let error = match worker.await.unwrap() {
+            Ok(_) => panic!("staging completed after cancellation"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        let staging_root = root.join(SYSUPDATE_STAGING_ROOT);
+        assert_eq!(std::fs::read_dir(staging_root).unwrap().count(), 0);
+        let release = match Arc::try_unwrap(release) {
+            Ok(release) => release,
+            Err(_) => panic!("staging worker kept the release directory open"),
+        };
+        release.cleanup().unwrap();
+        temp.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_slow_copy_removes_partial_stage() {
+        cancellation_stops_slow_staging(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_slow_hash_removes_partial_stage() {
+        cancellation_stops_slow_staging(true).await;
+    }
+
+    #[tokio::test]
+    async fn sysupdate_output_is_kept_as_fixed_size_tails() {
+        let temp = SecureTestDirectory::create().unwrap();
+        let root = temp.path().to_owned();
+        let downloads = root.join("downloads");
+        let release = ReleaseDirectory::create(&downloads, &version()).unwrap();
+        write_artifacts(&release);
+        let verified = verified_artifacts(&release);
+        let staged = StagedRelease::create(
+            &downloads,
+            &release,
+            &verified,
+            &staging_limits(),
+            &staging_control(),
+        )
+        .unwrap();
+        let sysupdate = root.join("fake-sysupdate");
+        std::fs::write(
+            &sysupdate,
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf stderr-start >&2\n\
+             i=0\n\
+             while [ \"$i\" -lt 9000 ]; do\n\
+               printf 'stdout-%08d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' \"$i\"\n\
+               printf 'stderr-%08d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' \"$i\" >&2\n\
+               i=$((i + 1))\n\
+             done\n\
+             printf stderr-tail-marker >&2\n\
+             exit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sysupdate, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let definitions = root.join("run/sysupdate.d");
+        let (mut completion, receiver) = tokio::sync::oneshot::channel();
+
+        let error = run_sysupdate(
+            &sysupdate,
+            &definitions,
+            &staged,
+            Path::new("/dev/fake-disk"),
+            version().as_str(),
+            &mut completion,
+            UpgradeDeadline::after(Duration::from_secs(30)),
+        )
+        .await
+        .unwrap_err();
+        let detail = error.detail.unwrap();
+        assert!(detail.ends_with("stderr-tail-marker"), "{detail}");
+        assert!(!detail.contains("stderr-start"), "{detail}");
+        assert!(detail.len() <= SYSUPDATE_OUTPUT_TAIL_BYTES + 32);
+        drop(receiver);
+        staged.cleanup().unwrap();
+        release.cleanup().unwrap();
+        temp.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn output_tail_reader_discards_the_prefix() {
+        let (mut writer, reader) = tokio::io::duplex(SYSUPDATE_OUTPUT_TAIL_BYTES * 4);
+        let mut input = vec![b'a'; SYSUPDATE_OUTPUT_TAIL_BYTES * 3];
+        input.extend(std::iter::repeat_n(b'z', SYSUPDATE_OUTPUT_TAIL_BYTES));
+        let writing = tokio::spawn(async move {
+            writer.write_all(&input).await.unwrap();
+        });
+        let tail = read_output_tail(reader).await.unwrap();
+        writing.await.unwrap();
+        assert_eq!(tail, vec![b'z'; SYSUPDATE_OUTPUT_TAIL_BYTES]);
     }
 }
 
@@ -4278,6 +4789,7 @@ mod download_tests {
             &limits,
             &trust,
             &admission,
+            UpgradeDeadline::after(limits.total_timeout),
         )
         .await
         .unwrap_err();
@@ -4286,7 +4798,7 @@ mod download_tests {
             error
                 .detail
                 .unwrap()
-                .contains("release download exceeded its total time limit")
+                .contains("upgrade exceeded its total time limit while downloading")
         );
         assert!(partials(&release).is_empty());
         server.abort();
@@ -4676,7 +5188,12 @@ mod download_tests {
         let root = temp.path().to_owned();
         let downloads = root.join("downloads");
         let moved = root.join("verified-downloads");
-        let staged = StagedRelease::create(&downloads, &release, &verified, &limits)
+        let control = StagingControl {
+            deadline: UpgradeDeadline::after(Duration::from_secs(30)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            hook: None,
+        };
+        let staged = StagedRelease::create(&downloads, &release, &verified, &limits, &control)
             .expect("M8 must stage the admitted descriptors and hashes");
 
         std::fs::rename(&downloads, &moved).unwrap();
@@ -4711,10 +5228,10 @@ mod download_tests {
             &sysupdate,
             &definitions,
             &staged,
-            &verified,
             Path::new("/dev/fake-disk"),
             "7",
             &mut completion,
+            UpgradeDeadline::after(Duration::from_secs(30)),
         )
         .await
         .unwrap();
