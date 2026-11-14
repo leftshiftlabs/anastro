@@ -19,6 +19,17 @@ import { Spinner } from "./ui/spinner";
 
 const PAGE = "/settings";
 
+/**
+ * Where GitHub sends the browser back. A local proxy (`anastroctl ui`, the
+ * desktop app) has a new origin each run, but GitHub takes the app's
+ * `http://127.0.0.1/callback` on any port, and the proxy relays it to PAGE.
+ */
+function returnTo(): string {
+  const { hostname, port, origin } = window.location;
+  const local = hostname === "localhost" || hostname.endsWith(".localhost");
+  return local && port ? `http://127.0.0.1:${port}/callback` : `${origin}${PAGE}`;
+}
+
 /** Each return is one-time: StrictMode's second effect mustn't spend its state again. */
 const handled = new Set<string>();
 
@@ -55,7 +66,7 @@ export function GithubAccount() {
   const outcome = useLinkReturn();
   const start = useMutation({
     mutationFn: () =>
-      call(api.POST("/v1/integrations/github/user/authorize", { body: { redirect_uri: `${window.location.origin}${PAGE}` } })),
+      call(api.POST("/v1/integrations/github/user/authorize", { body: { redirect_uri: returnTo() } })),
     onSuccess: (r) => leaveFor(r.url, { kind: "user", state: r.state }),
     onError: report("Linking your GitHub account"),
   });

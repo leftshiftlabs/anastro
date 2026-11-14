@@ -54,6 +54,9 @@ const PROXY_HOST_ENTROPY_BYTES: usize = 16;
 const NODES: &str = "/.anastroctl/nodes";
 const OIDC_CALLBACK: &str = "/v1/auth/oidc/callback";
 const MCP_CALLBACK: &str = "/v1/mcp/oauth/callback";
+/// The GitHub App's registered `http://127.0.0.1/callback`: GitHub takes it
+/// on any port, so a GitHub account link from this UI comes back here.
+const LOOPBACK_CALLBACK: &str = "/callback";
 const CALLBACK_TTL: Duration = Duration::from_secs(10 * 60);
 const CALLBACK_RESPONSE_LIMIT: usize = 64 * 1024;
 
@@ -620,13 +623,47 @@ impl Proxy {
     }
 
     pub async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
+        if let Some(response) = self.loopback_return(&req) {
+            return harden(response);
+        }
         harden(self.handle_inner(req).await)
+    }
+
+    /// GitHub's return to [`LOOPBACK_CALLBACK`] on this proxy's port at a
+    /// loopback IP, which isn't this proxy's origin: send it on to the
+    /// account settings there, where the page checks the state it started.
+    fn loopback_return<B>(&self, req: &Request<B>) -> Option<Response<Body>> {
+        let (_, port) = self.host.rsplit_once(':')?;
+        let host = Self::header(req.headers(), "host")?;
+        let (ip, given) = host.rsplit_once(':')?;
+        if req.method() != Method::GET
+            || req.uri().path() != LOOPBACK_CALLBACK
+            || given != port
+            || !matches!(ip, "127.0.0.1" | "[::1]")
+        {
+            return None;
+        }
+        let to = match req.uri().query() {
+            Some(query) => format!("{}/settings?{query}", self.origin),
+            None => format!("{}/settings", self.origin),
+        };
+        Some(
+            Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, HeaderValue::from_str(&to).ok()?)
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::REFERRER_POLICY, "no-referrer")
+                .body(Either::Right(Either::Right(Empty::new())))
+                .expect("valid response"),
+        )
     }
 
     /// Apply the proxy's browser boundary to a UI response served by the
     /// desktop process rather than forwarded from the cluster.
     pub fn handle_static<B>(&self, req: &Request<B>, response: Response<Body>) -> Response<Body> {
-        let response = if self.sent_from_elsewhere(req) {
+        let response = if let Some(response) = self.loopback_return(req) {
+            response
+        } else if self.sent_from_elsewhere(req) {
             again_from_here(req.uri())
         } else if let Err(why) = self.browser_request(req) {
             page(StatusCode::FORBIDDEN, why)
@@ -1710,6 +1747,60 @@ mod tests {
                 .0,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn github_loopback_callback_goes_on_to_account_settings_here() {
+        let s = stack().await;
+        let port = s.addr.port();
+        let query = "code=c0de&iss=https%3A%2F%2Fgithub.com%2Flogin%2Foauth&state=st";
+        for ip in ["127.0.0.1", "[::1]"] {
+            let host = format!("{ip}:{port}");
+            let req = s.raw_request(&format!("/callback?{query}"), &[("host", &host)]);
+            let response = s.send(req).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{host}");
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("{}/settings?{query}", s.origin()).as_str()
+            );
+        }
+
+        // Desktop pages come through the same relay.
+        let req = s
+            .raw_request(
+                "/callback?code=c0de",
+                &[("host", &format!("127.0.0.1:{port}"))],
+            )
+            .body(())
+            .unwrap();
+        let page = Response::new(Either::Right(Either::Right(Empty::new())));
+        assert_eq!(
+            s.proxy.handle_static(&req, page).status(),
+            StatusCode::SEE_OTHER
+        );
+
+        // Only that path, by GET, on this port at a loopback IP.
+        let other_port = format!("127.0.0.1:{}", port.wrapping_add(1));
+        let localhost = format!("localhost:{port}");
+        let loopback = format!("127.0.0.1:{port}");
+        for (path, host) in [
+            ("/callback?code=c0de", other_port.as_str()),
+            ("/callback?code=c0de", localhost.as_str()),
+            ("/callback?code=c0de", "evil.example"),
+            ("/callback/x?code=c0de", loopback.as_str()),
+            ("/settings?code=c0de", loopback.as_str()),
+        ] {
+            let req = s.raw_request(path, &[("host", host)]);
+            assert_eq!(
+                s.send(req).await.status(),
+                StatusCode::FORBIDDEN,
+                "{path} {host}"
+            );
+        }
+        let req = s
+            .raw_request("/callback?code=c0de", &[("host", &loopback)])
+            .method(Method::POST);
+        assert_eq!(s.send(req).await.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

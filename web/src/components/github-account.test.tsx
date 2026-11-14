@@ -30,7 +30,7 @@ const account = {
 
 test("links your account from Settings → Account, and GitHub comes back there", async () => {
   const assign = vi.fn();
-  vi.stubGlobal("location", { ...window.location, assign, origin: window.location.origin });
+  vi.stubGlobal("location", { ...window.location, assign, hostname: "anastro.example.com", port: "", origin: "https://anastro.example.com" });
   const fake = fakeApi({
     ...account,
     "GET /v1/integrations/github/user": () => problem(404, "no GitHub account linked"),
@@ -40,7 +40,22 @@ test("links your account from Settings → Account, and GitHub comes back there"
   expect(await screen.findByText(/commit as anastro-acme\[bot\]/)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Link GitHub account" }));
   await waitFor(() => expect(assign).toHaveBeenCalledWith("https://github.com/login/oauth/authorize?x"));
-  expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: `${window.location.origin}/settings` });
+  expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: "https://anastro.example.com/settings" });
+  vi.unstubAllGlobals();
+});
+
+test("links through the GitHub App's loopback callback from a local proxy", async () => {
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign, hostname: "0123abcd.anastro.localhost", port: "61091" });
+  const fake = fakeApi({
+    ...account,
+    "GET /v1/integrations/github/user": () => problem(404, "no GitHub account linked"),
+    "POST /v1/integrations/github/user/authorize": { url: "https://github.com/login/oauth/authorize?x", state: "us" },
+  });
+  renderApp("/settings");
+  fireEvent.click(await screen.findByRole("button", { name: "Link GitHub account" }));
+  await waitFor(() => expect(assign).toHaveBeenCalled());
+  expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: "http://127.0.0.1:61091/callback" });
   vi.unstubAllGlobals();
 });
 
