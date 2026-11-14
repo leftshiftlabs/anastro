@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lru::LruCache;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use uuid::Uuid;
 
 use crate::crypto::{VolumeKeys, open_block};
@@ -1539,6 +1539,8 @@ pub struct Volume {
     reads: Mutex<HashMap<Ino, u64>>,
     owner: Owner,
     prefetch: Vec<Ino>,
+    #[cfg(test)]
+    before_mutation_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Volume {
@@ -1686,6 +1688,8 @@ impl Volume {
             reads: Mutex::new(HashMap::new()),
             owner: o.owner,
             prefetch,
+            #[cfg(test)]
+            before_mutation_lock: Mutex::new(None),
         })
     }
 
@@ -1792,6 +1796,33 @@ impl Volume {
             return Err(Errno::ReadOnly.into());
         }
         self.state.read().journal_status()
+    }
+
+    /// Takes the mutation lock and checks the journal fence before exposing
+    /// mutable state. Journal failures are recorded while this same lock is
+    /// held, so this is the linearization point for every journaled mutation.
+    fn mutation_state(&self) -> Result<RwLockWriteGuard<'_, State>> {
+        #[cfg(test)]
+        let hook = self.before_mutation_lock.lock().take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+
+        let state = self.state.write();
+        state.journal_status()?;
+        Ok(state)
+    }
+
+    #[cfg(test)]
+    fn before_next_mutation_lock(&self, hook: impl FnOnce() + Send + 'static) {
+        assert!(
+            self.before_mutation_lock
+                .lock()
+                .replace(Box::new(hook))
+                .is_none(),
+            "a mutation lock hook is already installed"
+        );
     }
 
     fn attr(&self, st: &State, ino: Ino, i: &Inode) -> Attr {
@@ -1987,7 +2018,7 @@ impl Volume {
         let (first, last) = (off / BLOCK_SIZE, (end - 1) / BLOCK_SIZE);
         self.warm_edges(ino, &[first, last])?;
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let mut i = st.inode(c, ino)?;
         match i.kind {
             Kind::File => {}
@@ -2031,7 +2062,7 @@ impl Volume {
             self.warm_edges(ino, &[size / BLOCK_SIZE])?;
         }
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let mut i = st.inode(c, ino)?;
         let now = now_ns();
         if let Some(m) = s.mode {
@@ -2096,7 +2127,7 @@ impl Volume {
         self.check_rw()?;
         names::validate(name)?;
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let mut dir = st.inode(c, parent)?;
         if !dir.is_dir() {
             return Err(Errno::NotDir.into());
@@ -2164,7 +2195,7 @@ impl Volume {
         self.check_rw()?;
         names::validate(name)?;
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let mut i = st.inode(c, ino)?;
         if i.is_dir() {
             return Err(Errno::Perm.into());
@@ -2215,7 +2246,7 @@ impl Volume {
     pub fn unlink(&self, parent: Ino, name: &[u8]) -> Result<()> {
         self.check_rw()?;
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         if !st.inode(c, parent)?.is_dir() {
             return Err(Errno::NotDir.into());
         }
@@ -2233,7 +2264,7 @@ impl Volume {
     pub fn rmdir(&self, parent: Ino, name: &[u8]) -> Result<()> {
         self.check_rw()?;
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let d = st.dirent(c, parent, name)?.ok_or(Errno::NoEnt)?;
         let i = st.inode(c, d.ino)?;
         if !i.is_dir() {
@@ -2262,7 +2293,7 @@ impl Volume {
             return self.rename_exchange(p1, n1, p2, n2);
         }
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let d = st.dirent(c, p1, n1)?.ok_or(Errno::NoEnt)?;
         let src = st.inode(c, d.ino)?;
         let old_layer = src.layer.clone();
@@ -2373,7 +2404,7 @@ impl Volume {
     /// commit boundary.
     fn rename_exchange(&self, p1: Ino, n1: &[u8], p2: Ino, n2: &[u8]) -> Result<()> {
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let mut dir1 = st.inode(c, p1)?;
         if !dir1.is_dir() {
             return Err(Errno::NotDir.into());
@@ -2623,7 +2654,7 @@ impl Volume {
             return Err(Errno::TooBig.into());
         }
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let mut i = st.inode(c, ino)?;
         let k = key::xattr(ino, name);
         let exists = st.get(c, &k)?.is_some();
@@ -2646,7 +2677,7 @@ impl Volume {
     pub fn removexattr(&self, ino: Ino, name: &[u8]) -> Result<()> {
         self.check_rw()?;
         let c = &self.c;
-        let mut st = self.state.write();
+        let mut st = self.mutation_state()?;
         let mut i = st.inode(c, ino)?;
         let k = key::xattr(ino, name);
         if st.get(c, &k)?.is_none() {
@@ -2669,8 +2700,7 @@ impl Volume {
 
     pub fn release(&self, ino: Ino) -> Result<()> {
         let c = &self.c;
-        let mut st = self.state.write();
-        st.journal_status()?;
+        let mut st = self.mutation_state()?;
         let Some(n) = st.open.get_mut(&ino) else {
             return Ok(());
         };
@@ -3253,6 +3283,53 @@ mod tests {
             assert_eq!(journaled_state(&replayed), live, "split at byte {split}");
             assert!(replayed.lookup(ROOT_INO, b"accepted").is_ok());
         }
+    }
+
+    #[test]
+    fn journal_failure_fences_a_mutation_waiting_at_the_commit_lock() {
+        let mount = TestMount::new();
+        let volume = Arc::new(mount.mount());
+        volume.sync().unwrap();
+        let control = fail_next_operation(&volume, 0);
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::sync_channel(0);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+        volume.before_next_mutation_lock(move || {
+            waiting_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+        });
+
+        let waiting_volume = Arc::clone(&volume);
+        let waiting = std::thread::spawn(move || {
+            waiting_volume.create(ROOT_INO, b"waiting", Kind::File, 0o600)
+        });
+        waiting_rx.recv().unwrap();
+
+        assert!(matches!(
+            volume.create(ROOT_INO, b"fence", Kind::File, 0o600),
+            Err(Error::Io(_))
+        ));
+        assert!(volume.lookup(ROOT_INO, b"fence").is_ok());
+        assert!(volume.state.read().journal_status().is_err());
+
+        resume_tx.send(()).unwrap();
+        assert!(matches!(waiting.join().unwrap(), Err(Error::Io(_))));
+        assert!(matches!(
+            volume.lookup(ROOT_INO, b"waiting"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+
+        assert!(matches!(
+            volume.create(ROOT_INO, b"after-fence", Kind::File, 0o600),
+            Err(Error::Io(_))
+        ));
+        assert!(matches!(
+            volume.lookup(ROOT_INO, b"after-fence"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+
+        control.recover();
+        volume.sync().unwrap();
     }
 
     #[test]
