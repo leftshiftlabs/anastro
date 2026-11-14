@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,8 @@ use parking_lot::Mutex;
 
 use crate::error::Result;
 use crate::model::Ino;
+
+const MUTATION_FENCE: &str = ".mutation-failed";
 
 pub(crate) struct DataFiles {
     dir: PathBuf,
@@ -69,6 +71,16 @@ pub(crate) enum RemovalOutcome {
 impl DataFiles {
     pub fn new(state_dir: &Path, dir: PathBuf) -> Result<Self> {
         crate::store::create_dir_all_durable(state_dir, &dir)?;
+        match fs::metadata(dir.join(MUTATION_FENCE)) {
+            Ok(_) => {
+                return Err(crate::error::Error::Other(format!(
+                    "the data directory {} has an unreconciled mutation fence",
+                    dir.display()
+                )));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let directory = File::open(&dir)?;
         Ok(Self {
             dir,
@@ -165,6 +177,43 @@ impl DataFiles {
         {
             self.mutate(ino, || set_len(&f, len))?;
         }
+        Ok(())
+    }
+
+    /// Restores bytes changed by a failed in-place write and proves the
+    /// restoration durable before the caller allows the old journal state to
+    /// remain usable. The inode stays in `unsynced`: a later global barrier
+    /// may safely repeat this file sync, and retaining the mark avoids racing
+    /// a concurrent mutation that records new dirtiness.
+    pub fn restore_and_sync(&self, ino: Ino, ranges: &[(u64, Vec<u8>)]) -> Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let _syncing = self.syncing.lock();
+        let f = self.file(ino, true)?.unwrap();
+        self.unsynced.lock().insert(ino);
+        for (off, bytes) in ranges {
+            restore_all_at(&f, bytes, *off)?;
+        }
+        self.unsynced.lock().insert(ino);
+        crate::store::sync_file_data(&f)?;
+        self.sync_pending_creations()?;
+        Ok(())
+    }
+
+    /// Permanently rejects this data directory after an in-place mutation
+    /// could not be reconciled. The marker is durable before this returns, so
+    /// restart cannot reinterpret uncertain bytes through an older journal.
+    pub fn fence(&self) -> Result<()> {
+        let path = self.dir.join(MUTATION_FENCE);
+        let mut marker = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        marker.write_all(b"unreconciled data mutation\n")?;
+        crate::store::sync_file(&marker)?;
+        crate::store::sync_directory(&self.directory)?;
         Ok(())
     }
 
@@ -379,6 +428,47 @@ fn write_all_at(file: &File, data: &[u8], off: u64) -> io::Result<()> {
     file.write_all_at(data, off)
 }
 
+#[cfg(not(test))]
+fn restore_all_at(file: &File, data: &[u8], off: u64) -> io::Result<()> {
+    file.write_all_at(data, off)
+}
+
+#[cfg(test)]
+thread_local! {
+    static RESTORE_WRITE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct RestoreWriteFault;
+
+#[cfg(test)]
+impl RestoreWriteFault {
+    pub(crate) fn next() -> Self {
+        RESTORE_WRITE_FAULT.with(|active| {
+            assert!(
+                !active.replace(true),
+                "a restore-write fault is already active on this thread"
+            );
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RestoreWriteFault {
+    fn drop(&mut self) {
+        RESTORE_WRITE_FAULT.with(|active| active.set(false));
+    }
+}
+
+#[cfg(test)]
+fn restore_all_at(file: &File, data: &[u8], off: u64) -> io::Result<()> {
+    if RESTORE_WRITE_FAULT.with(std::cell::Cell::take) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    file.write_all_at(data, off)
+}
+
 #[cfg(test)]
 thread_local! {
     static PARTIAL_WRITE_FAULT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -425,18 +515,33 @@ fn set_len(file: &File, len: u64) -> io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    static SET_LEN_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SET_LEN_FAULT: std::cell::Cell<Option<SetLenFaultPhase>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
-struct SetLenFault;
+#[derive(Clone, Copy)]
+enum SetLenFaultPhase {
+    Before,
+    After,
+}
+
+#[cfg(test)]
+pub(crate) struct SetLenFault;
 
 #[cfg(test)]
 impl SetLenFault {
-    fn after_mutation() -> Self {
+    pub(crate) fn before_mutation() -> Self {
+        Self::at(SetLenFaultPhase::Before)
+    }
+
+    pub(crate) fn after_mutation() -> Self {
+        Self::at(SetLenFaultPhase::After)
+    }
+
+    fn at(phase: SetLenFaultPhase) -> Self {
         SET_LEN_FAULT.with(|active| {
             assert!(
-                !active.replace(true),
+                active.replace(Some(phase)).is_none(),
                 "a set-len fault is already active on this thread"
             );
         });
@@ -447,14 +552,18 @@ impl SetLenFault {
 #[cfg(test)]
 impl Drop for SetLenFault {
     fn drop(&mut self) {
-        SET_LEN_FAULT.with(|active| active.set(false));
+        SET_LEN_FAULT.with(|active| active.set(None));
     }
 }
 
 #[cfg(test)]
 fn set_len(file: &File, len: u64) -> io::Result<()> {
+    let fault = SET_LEN_FAULT.with(std::cell::Cell::take);
+    if matches!(fault, Some(SetLenFaultPhase::Before)) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
     file.set_len(len)?;
-    if SET_LEN_FAULT.with(std::cell::Cell::take) {
+    if matches!(fault, Some(SetLenFaultPhase::After)) {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
     Ok(())

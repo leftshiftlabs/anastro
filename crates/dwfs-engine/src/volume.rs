@@ -1033,18 +1033,20 @@ impl State {
         self.read_file(c, ino, i)
     }
 
-    /// Makes block `idx` dirty: its current contents go into the data file,
-    /// except what the write `[cover.0, cover.1)` is about to replace.
-    fn make_dirty(
-        &mut self,
+    /// Prepares block `idx` in the data file, except for the bytes the write
+    /// `[cover.0, cover.1)` will replace. The caller marks the block dirty
+    /// only after every fallible data mutation for the logical operation has
+    /// succeeded. Until then, these bytes are unreferenced scratch data.
+    fn prepare_dirty(
+        &self,
         c: &Ctx,
         ino: Ino,
         i: &Inode,
         idx: u64,
         cover: (u64, u64),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.is_dirty(ino, idx) {
-            return Ok(());
+            return Ok(false);
         }
         let d = c.data()?;
         let bs = idx * BLOCK_SIZE;
@@ -1061,48 +1063,83 @@ impl State {
             let end = bs + content.len() as u64;
             d.zero(ino, end, bs + BLOCK_SIZE - end)?;
         }
-        self.mark_dirty(ino, idx);
-        Ok(())
+        Ok(true)
     }
 
-    /// Resizes a file. Bytes past the end of a file are always zero in
-    /// every representation, so growing needs no data changes.
+    /// Resizes a file. Fallible preparation happens before live metadata is
+    /// changed. Physical shrinking is only space reclamation: growth zeros
+    /// the retained dirty tail before exposing it, so a failed backing-file
+    /// shrink cannot make the logical truncate fail after destroying data.
     fn truncate(&mut self, c: &Ctx, ino: Ino, i: &mut Inode, new: u64) -> Result<()> {
         let old = i.size;
         if new < old {
             let nb = blocks_for(new);
+            let mut prepared_tail = None;
             if !new.is_multiple_of(BLOCK_SIZE) {
                 let idx = new / BLOCK_SIZE;
-                if matches!(self.src(c, ino, i, idx)?, Src::Ref(_)) {
-                    self.make_dirty(c, ino, i, idx, (0, 0))?;
+                if matches!(self.src(c, ino, i, idx)?, Src::Ref(_))
+                    && self.prepare_dirty(c, ino, i, idx, (0, 0))?
+                {
+                    prepared_tail = Some(idx);
                 }
+            }
+            let external_tail = if i.data == Data::External {
+                let after = nb.checked_sub(1).map(u64::to_be_bytes);
+                self.scan(
+                    c,
+                    &key::blocks(ino),
+                    after.as_ref().map(|a| &a[..]),
+                    usize::MAX,
+                )?
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect()
+            } else {
+                Vec::new()
+            };
+
+            if let Some(idx) = prepared_tail {
+                self.mark_dirty(ino, idx);
             }
             self.truncate_dirty(ino, nb);
             match &mut i.data {
                 Data::Inline(b) => b.truncate(new as usize),
                 Data::Blocks(l) => l.truncate(nb as usize),
                 Data::External => {
-                    let after = nb.checked_sub(1).map(u64::to_be_bytes);
-                    for (k, _) in self.scan(
-                        c,
-                        &key::blocks(ino),
-                        after.as_ref().map(|a| &a[..]),
-                        usize::MAX,
-                    )? {
-                        self.del(&k);
+                    for key in external_tail {
+                        self.del(&key);
                     }
                 }
             }
             if let Some(d) = &c.data {
-                d.shrink(ino, new)?;
+                // This does not decide truncate success. A failure before the
+                // syscall leaves harmless stale bytes; a failure after it is
+                // equivalent to successful space reclamation.
+                if let Err(error) = d.shrink(ino, new) {
+                    tracing::warn!(%error, ino, new, "data-file tail reclamation failed");
+                }
             }
-        } else if new > INLINE_MAX
-            && let Data::Inline(b) = &i.data
-        {
-            if !b.is_empty() {
-                self.make_dirty(c, ino, i, 0, (0, 0))?;
+        } else if new > old {
+            let mut prepared_inline = false;
+            if new > INLINE_MAX
+                && let Data::Inline(b) = &i.data
+            {
+                if !b.is_empty() {
+                    prepared_inline = self.prepare_dirty(c, ino, i, 0, (0, 0))?;
+                }
+            } else if !old.is_multiple_of(BLOCK_SIZE) {
+                let idx = old / BLOCK_SIZE;
+                if self.is_dirty(ino, idx) {
+                    let end = new.min((idx + 1) * BLOCK_SIZE);
+                    c.data()?.zero(ino, old, end - old)?;
+                }
             }
-            i.data = Data::Blocks(Vec::new());
+            if prepared_inline {
+                self.mark_dirty(ino, 0);
+            }
+            if new > INLINE_MAX && matches!(&i.data, Data::Inline(_)) {
+                i.data = Data::Blocks(Vec::new());
+            }
         }
         i.size = new;
         Ok(())
@@ -1971,6 +2008,10 @@ pub struct Volume {
     paused: AtomicBool,
     pub(crate) read_only: AtomicBool,
     pub(crate) journal_fenced: AtomicBool,
+    /// An in-place data write failed and its old bytes could not be restored
+    /// durably. No later boundary may publish metadata that references the
+    /// uncertain backing file.
+    pub(crate) data_fenced: AtomicBool,
     reads: Mutex<HashMap<Ino, u64>>,
     owner: Owner,
     prefetch: Vec<Ino>,
@@ -2149,6 +2190,7 @@ impl Volume {
             paused: AtomicBool::new(false),
             read_only: AtomicBool::new(false),
             journal_fenced: AtomicBool::new(false),
+            data_fenced: AtomicBool::new(false),
             reads: Mutex::new(HashMap::new()),
             owner: o.owner,
             prefetch,
@@ -2263,6 +2305,7 @@ impl Volume {
             if self.journal_fenced.load(Ordering::SeqCst) {
                 return Err(Error::Other("the volume journal is fenced".into()));
             }
+            self.check_data_fence()?;
         }
         self.paused.store(paused, Ordering::SeqCst);
         Ok(())
@@ -2282,6 +2325,7 @@ impl Volume {
             || self.paused.load(Ordering::SeqCst)
             || self.read_only.load(Ordering::SeqCst)
             || self.journal_fenced.load(Ordering::SeqCst)
+            || self.data_fenced.load(Ordering::SeqCst)
     }
 
     fn check_preflight_rw(&self) -> Result<()> {
@@ -2290,6 +2334,16 @@ impl Volume {
             || self.read_only.load(Ordering::SeqCst)
         {
             return Err(Errno::ReadOnly.into());
+        }
+        self.check_data_fence()?;
+        Ok(())
+    }
+
+    pub(crate) fn check_data_fence(&self) -> Result<()> {
+        if self.data_fenced.load(Ordering::SeqCst) {
+            return Err(Error::Other(
+                "the volume has an unreconciled data mutation".into(),
+            ));
         }
         Ok(())
     }
@@ -2316,6 +2370,7 @@ impl Volume {
         if self.journal_fenced.load(Ordering::SeqCst) {
             return Err(Error::Other("the volume journal is fenced".into()));
         }
+        self.check_data_fence()?;
         drop(state);
 
         #[cfg(test)]
@@ -2340,6 +2395,7 @@ impl Volume {
         if self.journal_fenced.load(Ordering::SeqCst) {
             return Err(Error::Other("the volume journal is fenced".into()));
         }
+        self.check_data_fence()?;
         Ok(state)
     }
 
@@ -2598,13 +2654,55 @@ impl Volume {
                 _ => return Err(Errno::Inval.into()),
             }
             let inline = matches!(&i.data, Data::Inline(_));
-            if inline && first > 0 && i.size > 0 {
-                st.make_dirty(c, ino, &i, 0, (0, 0))?;
+            let mut prepared = BTreeSet::new();
+            if inline && first > 0 && i.size > 0 && st.prepare_dirty(c, ino, &i, 0, (0, 0))? {
+                prepared.insert(0);
             }
             for idx in first..=last {
-                st.make_dirty(c, ino, &i, idx, (off, end))?;
+                if st.prepare_dirty(c, ino, &i, idx, (off, end))? {
+                    prepared.insert(idx);
+                }
             }
-            c.data()?.write(ino, off, data)?;
+
+            // Existing dirty blocks are authoritative in the old journal
+            // state. Save only the overwritten portions of those blocks so a
+            // short or failed host write can be reconciled before we return.
+            let d = c.data()?;
+            let mut undo = Vec::new();
+            for idx in first..=last {
+                if !st.is_dirty(ino, idx) {
+                    continue;
+                }
+                let bs = idx * BLOCK_SIZE;
+                let start = off.max(bs);
+                let stop = end.min(bs + BLOCK_SIZE);
+                let len = usize::try_from(stop - start).map_err(|_| Errno::TooBig)?;
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(len).map_err(|_| Errno::TooBig)?;
+                bytes.resize(len, 0);
+                d.read(ino, start, &mut bytes)?;
+                undo.try_reserve(1).map_err(|_| Errno::TooBig)?;
+                undo.push((start, bytes));
+            }
+            if let Err(write_error) = d.write(ino, off, data) {
+                if let Err(restore_error) = d.restore_and_sync(ino, &undo) {
+                    self.data_fenced.store(true, Ordering::SeqCst);
+                    let mut message = format!(
+                        "data write failed: {write_error}; restoring the old bytes failed: \
+                         {restore_error}"
+                    );
+                    if let Err(fence_error) = d.fence() {
+                        message.push_str(&format!(
+                            "; persisting the mutation fence also failed: {fence_error}"
+                        ));
+                    }
+                    return Err(Error::Other(message));
+                }
+                return Err(write_error);
+            }
+            for idx in prepared {
+                st.mark_dirty(ino, idx);
+            }
             if inline {
                 i.data = Data::Blocks(Vec::new());
             }
@@ -3355,6 +3453,7 @@ impl Volume {
             return Ok(());
         }
         let _admission = self.admission.write();
+        self.check_data_fence()?;
         // Mutators hold this lock while writing data and appending metadata.
         // Keep it through both durability boundaries so no journaled write can
         // appear after its data-file flush but before the journal flush.
@@ -3381,6 +3480,7 @@ impl Volume {
             return Ok(());
         }
         let _admission = self.admission.write();
+        self.check_data_fence()?;
         // See fsync(): state is the outer lock for data then journal order.
         let mut st = self.state.write();
         self.c.data()?.sync_all()?;
@@ -3542,6 +3642,8 @@ enum UnmountSyncStage {
 
 impl Volume {
     fn sync_for_unmount(&mut self) -> Result<(), (UnmountSyncStage, Error)> {
+        self.check_data_fence()
+            .map_err(|error| (UnmountSyncStage::Data, error))?;
         if let Some(data) = &self.c.data {
             data.sync_all()
                 .map_err(|error| (UnmountSyncStage::Data, error))?;
@@ -3592,7 +3694,7 @@ impl Drop for Volume {
 mod tests {
     use super::*;
     use crate::crypto::Key32;
-    use crate::data::{PartialWriteFault, RemoveFault};
+    use crate::data::{PartialWriteFault, RemoveFault, RestoreWriteFault, SetLenFault};
     use crate::store::{DurabilityFault, DurabilityOp};
 
     struct TestMount {
@@ -4550,7 +4652,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_data_write_failure_cannot_skip_the_data_barrier() {
+    fn partial_data_write_failure_restores_authoritative_dirty_bytes() {
         use DurabilityOp::FileSync;
 
         let mount = TestMount::new();
@@ -4569,18 +4671,199 @@ mod tests {
         drop(partial);
         assert_eq!(
             std::fs::read(mount.data_path(file.ino)).unwrap(),
-            b"chaginal"
+            b"original",
+            "the failed overwrite must restore bytes named by the old journal"
         );
 
-        // The first boundary is the data file and the second is the journal.
-        // If the failed write lost its dirty mark, this would cross the journal
-        // boundary and report success after only one operation.
-        let boundary = DurabilityFault::after(1);
-        assert!(matches!(volume.fsync(file.ino), Err(Error::Io(_))));
+        let boundary = DurabilityFault::after(usize::MAX);
+        volume.fsync(file.ino).unwrap();
         assert_eq!(boundary.operations(), vec![FileSync, FileSync]);
         drop(boundary);
 
+        std::mem::forget(volume);
+        let replayed = mount.mount();
+        mount.assert_replayed_file(&replayed, b"partial", b"original");
+    }
+
+    #[test]
+    fn failed_write_beyond_eof_is_absent_from_fsync_checkpoint_and_replay() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"beyond-eof", Kind::File, 0o640)
+            .unwrap();
+        volume.sync().unwrap();
+
+        let partial = PartialWriteFault::after(3);
+        assert!(matches!(
+            volume.write(file.ino, BLOCK_SIZE + 11, b"unfinished"),
+            Err(Error::Io(_))
+        ));
+        drop(partial);
+        assert_eq!(volume.getattr(file.ino).unwrap().size, 0);
+        assert!(
+            volume
+                .state
+                .read()
+                .dirty
+                .get(&file.ino)
+                .is_none_or(BTreeSet::is_empty)
+        );
+
         volume.fsync(file.ino).unwrap();
+        let base = volume.checkpoint().unwrap().snapshot_id;
+        drop(volume);
+
+        let replayed = mount.mount_with_base_and_compact_at(Some(base), DEFAULT_COMPACT_AT);
+        let attr = replayed.lookup(ROOT_INO, b"beyond-eof").unwrap();
+        assert_eq!(attr.size, 0);
+        assert!(replayed.read(attr.ino, 0, 32).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_write_beyond_eof_is_absent_when_drop_is_the_only_boundary() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"drop-beyond-eof", Kind::File, 0o600)
+            .unwrap();
+        volume.sync().unwrap();
+
+        let partial = PartialWriteFault::after(2);
+        assert!(matches!(
+            volume.write(file.ino, BLOCK_SIZE, b"partial"),
+            Err(Error::Io(_))
+        ));
+        drop(partial);
+        drop(volume);
+
+        let replayed = mount.mount();
+        let attr = replayed.lookup(ROOT_INO, b"drop-beyond-eof").unwrap();
+        assert_eq!(attr.size, 0);
+        assert!(!mount.data_path(attr.ino).exists());
+    }
+
+    #[test]
+    fn failed_backing_shrink_and_failed_grow_replay_only_completed_sizes() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"truncate-faults", Kind::File, 0o600)
+            .unwrap();
+        volume.write(file.ino, 0, b"abcdef").unwrap();
+        volume.sync().unwrap();
+
+        let post_shrink = SetLenFault::after_mutation();
+        let shrunk_after_mutation = volume
+            .setattr(
+                file.ino,
+                SetAttr {
+                    size: Some(5),
+                    ..SetAttr::default()
+                },
+            )
+            .unwrap();
+        drop(post_shrink);
+        assert_eq!(shrunk_after_mutation.size, 5);
+        assert_eq!(std::fs::read(mount.data_path(file.ino)).unwrap(), b"abcde");
+
+        let shrink = SetLenFault::before_mutation();
+        let shrunk = volume
+            .setattr(
+                file.ino,
+                SetAttr {
+                    size: Some(3),
+                    ..SetAttr::default()
+                },
+            )
+            .unwrap();
+        drop(shrink);
+        assert_eq!(shrunk.size, 3);
+        assert_eq!(std::fs::read(mount.data_path(file.ino)).unwrap(), b"abcde");
+
+        let grow = PartialWriteFault::after(1);
+        assert!(matches!(
+            volume.setattr(
+                file.ino,
+                SetAttr {
+                    size: Some(5),
+                    ..SetAttr::default()
+                }
+            ),
+            Err(Error::Io(_))
+        ));
+        drop(grow);
+        assert_eq!(volume.getattr(file.ino).unwrap().size, 3);
+        assert_eq!(volume.read(file.ino, 0, 8).unwrap(), b"abc");
+
+        volume.fsync(file.ino).unwrap();
+        let base = volume.checkpoint().unwrap().snapshot_id;
+        drop(volume);
+
+        let replayed = mount.mount_with_base_and_compact_at(Some(base), DEFAULT_COMPACT_AT);
+        let attr = replayed.lookup(ROOT_INO, b"truncate-faults").unwrap();
+        assert_eq!(attr.size, 3);
+        assert_eq!(replayed.read(attr.ino, 0, 8).unwrap(), b"abc");
+        let grown = replayed
+            .setattr(
+                attr.ino,
+                SetAttr {
+                    size: Some(5),
+                    ..SetAttr::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(grown.size, 5);
+        assert_eq!(replayed.read(attr.ino, 0, 8).unwrap(), b"abc\0\0");
+        replayed.fsync(attr.ino).unwrap();
+        drop(replayed);
+
+        let replayed_again = mount.mount_with_base_and_compact_at(Some(base), DEFAULT_COMPACT_AT);
+        let attr = replayed_again.lookup(ROOT_INO, b"truncate-faults").unwrap();
+        assert_eq!(attr.size, 5);
+        assert_eq!(replayed_again.read(attr.ino, 0, 8).unwrap(), b"abc\0\0");
+    }
+
+    #[test]
+    fn failed_write_recovery_fences_every_durability_boundary_and_drop() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"unrecoverable", Kind::File, 0o600)
+            .unwrap();
+        volume.write(file.ino, 0, b"original").unwrap();
+        volume.fsync(file.ino).unwrap();
+
+        let partial = PartialWriteFault::after(2);
+        let restore = RestoreWriteFault::next();
+        let error = volume.write(file.ino, 0, b"changed!").unwrap_err();
+        assert!(error.to_string().contains("restoring the old bytes failed"));
+        drop(restore);
+        drop(partial);
+        assert!(volume.is_read_only());
+        assert!(volume.fsync(file.ino).is_err());
+        assert!(volume.sync().is_err());
+        assert!(volume.checkpoint().is_err());
+        assert!(volume.write(file.ino, 0, b"another mutation").is_err());
+
+        let durability = DurabilityFault::after(usize::MAX);
+        drop(volume);
+        assert!(
+            durability.operations().is_empty(),
+            "Drop must not sync uncertain data or its journal"
+        );
+        drop(durability);
+
+        let restart_error = match mount.try_mount() {
+            Ok(_) => panic!("restart admitted uncertain backing data"),
+            Err(error) => error,
+        };
+        assert!(
+            restart_error
+                .to_string()
+                .contains("unreconciled mutation fence"),
+            "restart admitted uncertain backing data: {restart_error}"
+        );
     }
 
     #[test]

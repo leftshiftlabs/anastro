@@ -169,6 +169,7 @@ impl Volume {
         if self.read_only.load(Ordering::SeqCst) {
             return Err(Errno::ReadOnly.into());
         }
+        self.check_data_fence()?;
         let c = &self.c;
         let ck = c
             .keys
