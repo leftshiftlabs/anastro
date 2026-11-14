@@ -3,11 +3,11 @@
 //! comes back to the same tree. File data lives in per-inode data files; the
 //! journal records which of their blocks hold data.
 //!
-//! Frames are `u32 LE length, u32 LE crc32, postcard record`; replay stops at
-//! the first torn or corrupt frame. A `Sealed` record is a seal's commit
-//! point: the overlay before it is in that snapshot. Writes are buffered
-//! (NFS `UNSTABLE`); [`Journal::sync`] makes them durable (`fsync`,
-//! `F_FULLFSYNC` on macOS).
+//! Frames are `u32 LE length, u32 LE crc32, postcard record`. Replay truncates
+//! an incomplete final frame, but rejects a complete corrupt frame. A `Sealed`
+//! record is a seal's commit point: the overlay before it is in that snapshot.
+//! Writes are buffered (NFS `UNSTABLE`); [`Journal::sync`] makes them durable
+//! (`fsync`, `F_FULLFSYNC` on macOS).
 //!
 //! Version 2 uses `journal.v2`. Migration first writes that file and an
 //! archival `journal.v1`, then atomically replaces the old `journal` with a
@@ -225,7 +225,7 @@ impl Journal {
         Ok(journal)
     }
 
-    /// Reads every intact record and truncates a torn tail.
+    /// Reads every valid record and truncates only an incomplete final frame.
     pub fn open(path: &Path) -> Result<(Self, Vec<Rec>)> {
         Self::open_version(path, VERSION)
     }
@@ -235,30 +235,55 @@ impl Journal {
         File::open(path)?.read_to_end(&mut bytes)?;
         let mut recs = Vec::new();
         let mut at = 0usize;
-        while bytes.len() - at >= 8 {
+        while at < bytes.len() {
+            if bytes.len() - at < 8 {
+                break;
+            }
             let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
             let crc = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
-            let Some(payload) = bytes.get(at + 8..at + 8 + len) else {
+            if len == 0 {
+                return Err(Error::corrupt(format!(
+                    "journal frame at byte {at} has an invalid length"
+                )));
+            }
+            let payload_start = at + 8;
+            let Some(payload_end) = payload_start.checked_add(len) else {
+                return Err(Error::corrupt(format!(
+                    "journal frame at byte {at} has an invalid length"
+                )));
+            };
+            let Some(payload) = bytes.get(payload_start..payload_end) else {
                 break;
             };
             if crc32fast::hash(payload) != crc {
-                break;
+                return Err(Error::corrupt(format!(
+                    "journal frame at byte {at} has a checksum mismatch"
+                )));
             }
-            match postcard::from_bytes(payload) {
-                Ok(r) => recs.push(r),
-                Err(_) => break,
+            let rec: Rec = postcard::from_bytes(payload).map_err(|error| {
+                Error::corrupt(format!(
+                    "journal frame at byte {at} has an invalid payload: {error}"
+                ))
+            })?;
+            if let Rec::Header { version: found, .. } = &rec
+                && *found != version
+            {
+                return Err(Error::corrupt(format!(
+                    "journal frame at byte {at} has version {found}, expected {version}"
+                )));
             }
-            at += 8 + len;
-        }
-        if at < bytes.len() {
-            tracing::warn!(path = %path.display(), dropped = bytes.len() - at, "journal had a torn tail");
-            let f = OpenOptions::new().write(true).open(path)?;
-            f.set_len(at as u64)?;
-            crate::store::sync_file(&f)?;
+            recs.push(rec);
+            at = payload_end;
         }
         match recs.first() {
             Some(Rec::Header { version: found, .. }) if *found == version => {}
             _ => return Err(Error::corrupt("journal header")),
+        }
+        if at < bytes.len() {
+            tracing::warn!(path = %path.display(), dropped = bytes.len() - at, "journal had an incomplete final frame");
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(at as u64)?;
+            crate::store::sync_file(&f)?;
         }
         let file = OpenOptions::new().append(true).open(path)?;
         Ok((
@@ -1103,28 +1128,127 @@ mod tests {
         panic!("no batch encodes to exactly {target} bytes");
     }
 
+    fn encoded_frame(record: &Rec) -> Vec<u8> {
+        encoded_payload_frame(&postcard::to_stdvec(record).unwrap())
+    }
+
+    fn encoded_payload_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn assert_corrupt_open_preserves(path: &Path, expected: &[u8]) -> Error {
+        fs::write(path, expected).unwrap();
+        let error = Journal::open(path)
+            .err()
+            .expect("the complete corrupt journal must be rejected");
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
+        assert_eq!(
+            fs::read(path).unwrap(),
+            expected,
+            "failed open changed the corrupt journal"
+        );
+        error
+    }
+
     #[test]
-    fn replay_stops_at_a_torn_tail() {
+    fn complete_bad_crc_is_rejected_without_changing_the_journal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
-        let h = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
-        let mut j = Journal::create(&path, &h).unwrap();
-        for i in 0..10 {
-            j.append(&Rec::Dirty { ino: i, idx: i }).unwrap();
-        }
-        j.sync().unwrap();
-        drop(j);
-        let len = fs::metadata(&path).unwrap().len();
-        let f = OpenOptions::new().write(true).open(&path).unwrap();
-        f.set_len(len - 3).unwrap();
-        let (mut j, recs) = Journal::open(&path).unwrap();
-        assert_eq!(recs.len(), 10);
-        assert_eq!(recs[9], Rec::Dirty { ino: 8, idx: 8 });
-        j.append(&Rec::Epoch { epoch: 2 }).unwrap();
-        j.sync().unwrap();
-        drop(j);
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut bytes = encoded_frame(&header);
+        bytes.extend(encoded_frame(&Rec::Dirty { ino: 7, idx: 9 }));
+        let corrupt_at = bytes.len();
+        bytes.extend(encoded_frame(&Rec::Epoch { epoch: 2 }));
+        bytes[corrupt_at + 4] ^= 0x80;
+
+        let error = assert_corrupt_open_preserves(&path, &bytes);
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+    }
+
+    #[test]
+    fn complete_bad_payload_is_rejected_without_changing_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut bytes = encoded_frame(&header);
+        let invalid_payload = [u8::MAX];
+        assert!(postcard::from_bytes::<Rec>(&invalid_payload).is_err());
+        bytes.extend(encoded_payload_frame(&invalid_payload));
+
+        let error = assert_corrupt_open_preserves(&path, &bytes);
+        assert!(error.to_string().contains("invalid payload"), "{error}");
+    }
+
+    #[test]
+    fn corruption_before_a_valid_trailing_frame_cannot_commit_a_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let prior = Rec::Epoch { epoch: 2 };
+        let trailing = Rec::Epoch { epoch: 3 };
+        let mut bytes = encoded_frame(&header);
+        bytes.extend(encoded_frame(&prior));
+        bytes.extend(encoded_payload_frame(&[u8::MAX]));
+        bytes.extend(encoded_frame(&trailing));
+
+        assert_corrupt_open_preserves(&path, &bytes);
+        assert_corrupt_open_preserves(&path, &bytes);
+    }
+
+    #[test]
+    fn complete_invalid_length_and_version_are_not_treated_as_torn_tails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+
+        let mut invalid_length = encoded_frame(&header);
+        invalid_length.extend_from_slice(&0u32.to_le_bytes());
+        invalid_length.extend_from_slice(&crc32fast::hash(&[]).to_le_bytes());
+        let error = assert_corrupt_open_preserves(&path, &invalid_length);
+        assert!(error.to_string().contains("invalid length"), "{error}");
+
+        let wrong_version = Rec::Header {
+            version: VERSION + 1,
+            org: Uuid::nil(),
+            lineage: Uuid::nil(),
+            branch: Uuid::nil(),
+            base: None,
+            epoch: 1,
+        };
+        let mut invalid_version = encoded_frame(&wrong_version);
+        invalid_version.extend_from_slice(&[0xaa, 0xbb]);
+        let error = assert_corrupt_open_preserves(&path, &invalid_version);
+        assert!(error.to_string().contains("expected 2"), "{error}");
+    }
+
+    #[test]
+    fn an_incomplete_final_frame_is_safely_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let durable = Rec::Dirty { ino: 8, idx: 13 };
+        let replacement = Rec::Epoch { epoch: 2 };
+        let mut complete = encoded_frame(&header);
+        complete.extend(encoded_frame(&durable));
+        let mut torn = encoded_frame(&Rec::Epoch { epoch: 99 });
+        torn.truncate(torn.len() - 3);
+        let mut bytes = complete.clone();
+        bytes.extend(torn);
+        fs::write(&path, bytes).unwrap();
+
+        let (mut journal, recs) = Journal::open(&path).unwrap();
+        assert_eq!(recs, [header.clone(), durable.clone()]);
+        assert_eq!(fs::read(&path).unwrap(), complete);
+        journal.append(&replacement).unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+
         let (_, recs) = Journal::open(&path).unwrap();
-        assert_eq!(recs.last(), Some(&Rec::Epoch { epoch: 2 }));
+        assert_eq!(recs, [header, durable, replacement]);
     }
 
     #[test]
