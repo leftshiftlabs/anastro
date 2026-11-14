@@ -903,6 +903,12 @@ impl Journal {
         });
         control
     }
+
+    #[cfg(test)]
+    pub(crate) fn exhaust_bytes_on_next_append(&mut self) {
+        assert!(self.exhausted.is_none());
+        self.usage.bytes = MAX_JOURNAL_BYTES;
+    }
 }
 
 #[cfg(test)]
@@ -1518,6 +1524,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn admission_failure_before_a_torn_tail_preserves_the_whole_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.v2");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let invalid = Rec::Put {
+            local: false,
+            key: vec![key::INODE],
+            val: None,
+        };
+        let mut bytes = write_raw_records(&path, &[header, invalid]);
+        let mut torn = raw_record_frame(&Rec::Epoch { epoch: 2 });
+        torn.truncate(torn.len() - 1);
+        bytes.extend_from_slice(&torn);
+        fs::write(&path, &bytes).unwrap();
+
+        let error = Journal::open(&path)
+            .err()
+            .expect("invalid complete records must fail before tail repair");
+
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

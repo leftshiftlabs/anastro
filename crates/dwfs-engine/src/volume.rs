@@ -3066,7 +3066,7 @@ mod tests {
 
     #[test]
     fn fsync_retries_data_after_first_file_sync_failure() {
-        use DurabilityOp::FileSync;
+        use DurabilityOp::{DirectorySync, FileSync};
 
         let mount = TestMount::new();
         let volume = mount.mount();
@@ -3082,11 +3082,11 @@ mod tests {
         assert_eq!(fault.operations(), vec![FileSync]);
         drop(fault);
 
-        // A successful retry must cross both the restored data-file boundary
-        // and the journal boundary, in that order.
+        // A successful retry must restore the data-file boundary, commit its
+        // still-pending directory entry, then cross the journal boundary.
         let retry = DurabilityFault::after(usize::MAX);
         volume.fsync(file.ino).unwrap();
-        assert_eq!(retry.operations(), vec![FileSync, FileSync]);
+        assert_eq!(retry.operations(), vec![FileSync, DirectorySync, FileSync]);
         drop(retry);
 
         std::mem::forget(volume);
@@ -3096,7 +3096,7 @@ mod tests {
 
     #[test]
     fn sync_retries_failed_and_unprocessed_files_after_mid_batch_failure() {
-        use DurabilityOp::FileSync;
+        use DurabilityOp::{DirectorySync, FileSync};
 
         let mount = TestMount::new();
         let volume = mount.mount();
@@ -3123,8 +3123,8 @@ mod tests {
         volume.sync().unwrap();
         assert_eq!(
             retry.operations(),
-            vec![FileSync, FileSync, FileSync, FileSync],
-            "three pending data files must sync before the journal"
+            vec![FileSync, FileSync, FileSync, DirectorySync, FileSync],
+            "pending data files and their directory entries must sync before the journal"
         );
         drop(retry);
 
@@ -3368,6 +3368,44 @@ mod tests {
 
         control.recover();
         volume.sync().unwrap();
+    }
+
+    #[test]
+    fn journal_growth_failure_fences_mutations_and_pending_prefixes() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let durable_len = std::fs::metadata(mount.journal_path()).unwrap().len();
+
+        {
+            let state = volume.state.read();
+            let mut journal = state.journal.as_ref().unwrap().lock();
+            journal
+                .append_pending(&Rec::Epoch { epoch: state.epoch })
+                .unwrap();
+            journal.exhaust_bytes_on_next_append();
+        }
+
+        let error = volume
+            .create(ROOT_INO, b"at-limit", Kind::File, 0o600)
+            .unwrap_err();
+        assert!(error.to_string().contains("byte resource limit"), "{error}");
+        assert!(volume.lookup(ROOT_INO, b"at-limit").is_ok());
+
+        let error = volume
+            .create(ROOT_INO, b"after-limit", Kind::File, 0o600)
+            .unwrap_err();
+        assert!(error.to_string().contains("byte resource limit"), "{error}");
+        assert!(matches!(
+            volume.lookup(ROOT_INO, b"after-limit"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+        assert!(volume.sync().is_err());
+        assert_eq!(
+            std::fs::metadata(mount.journal_path()).unwrap().len(),
+            durable_len,
+            "the pending prefix became flushable after journal exhaustion"
+        );
     }
 
     #[test]
