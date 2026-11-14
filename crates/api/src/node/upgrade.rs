@@ -1946,6 +1946,129 @@ fn write_transfers(dir: &Path, release: &Path, disk: &Path) -> anyhow::Result<()
 }
 
 #[cfg(test)]
+struct SecureTestDirectory {
+    parent: OwnedFd,
+    directory: OwnedFd,
+    path: PathBuf,
+    name: String,
+    live: bool,
+}
+
+#[cfg(test)]
+impl SecureTestDirectory {
+    fn create() -> anyhow::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+
+        let parent_path = std::env::current_dir().context("finding the test working directory")?;
+        let parent = open_secure_directory(&parent_path)
+            .context("the test working directory must have secure ancestors")?;
+        for _ in 0..16 {
+            let name = format!(".anastro-secure-test-{}", uuid::Uuid::new_v4());
+            match rustix::fs::mkdirat(&parent, name.as_str(), Mode::from(0o700)) {
+                Ok(()) => {
+                    let directory = rustix::fs::openat(
+                        &parent,
+                        name.as_str(),
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?;
+                    refuse_mount(&parent, &name, &directory)?;
+                    same_directory_entry(&parent, &name, &directory)?;
+                    verify_private_directory(&directory, 0o700, "secure test ancestor")?;
+                    let path = parent_path.join(&name);
+                    open_secure_directory(&path)
+                        .context("validating every secure test ancestor")?;
+                    return Ok(Self {
+                        parent,
+                        directory,
+                        path,
+                        name,
+                        live: true,
+                    });
+                }
+                Err(error) if error == rustix::io::Errno::EXIST => continue,
+                Err(error) => return Err(error).context("creating a secure test ancestor"),
+            }
+        }
+        anyhow::bail!("could not allocate a secure test ancestor")
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn cleanup(mut self) -> anyhow::Result<()> {
+        let result = self.remove();
+        if result.is_ok() {
+            self.live = false;
+        }
+        result
+    }
+
+    fn remove(&mut self) -> anyhow::Result<()> {
+        use rustix::fs::AtFlags;
+
+        same_directory_entry(&self.parent, &self.name, &self.directory)?;
+        remove_secure_test_contents(&self.directory)?;
+        same_directory_entry(&self.parent, &self.name, &self.directory)?;
+        rustix::fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for SecureTestDirectory {
+    fn drop(&mut self) {
+        if self.live {
+            let _ = self.remove();
+        }
+    }
+}
+
+#[cfg(test)]
+fn remove_secure_test_contents(directory: &OwnedFd) -> anyhow::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
+    let stat = rustix::fs::fstat(directory)?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+        "secure test cleanup target is not a directory"
+    );
+    anyhow::ensure!(
+        owner_is_trusted(stat.st_uid),
+        "secure test cleanup target has an untrusted owner"
+    );
+    rustix::fs::fchmod(directory, Mode::from(0o700))?;
+    for entry in rustix::fs::Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let stat = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            let text = name
+                .to_str()
+                .context("secure test entry name is not UTF-8")?;
+            let child = rustix::fs::openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            refuse_mount(directory, text, &child)?;
+            same_directory_entry(directory, text, &child)?;
+            remove_secure_test_contents(&child)?;
+            same_directory_entry(directory, text, &child)?;
+            rustix::fs::unlinkat(directory, name, AtFlags::REMOVEDIR)?;
+        } else {
+            rustix::fs::unlinkat(directory, name, AtFlags::empty())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use std::io::Write as _;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -2247,8 +2370,8 @@ mod tests {
 
     #[tokio::test]
     async fn sysupdate_reads_the_pinned_directory_after_a_path_swap() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp_root(&temp);
+        let temp = SecureTestDirectory::create().unwrap();
+        let root = temp.path().to_owned();
         let downloads = root.join("downloads");
         let moved = root.join("moved-downloads");
         let release = ReleaseDirectory::create(&downloads, &version()).unwrap();
@@ -2322,23 +2445,21 @@ mod tests {
         .unwrap();
         drop(receiver);
         swapping.store(false, Ordering::Relaxed);
-        let parked = swapper.join().unwrap();
+        swapper.join().unwrap();
 
         assert_eq!(
             std::fs::read_to_string(definitions.join("observed")).unwrap(),
             "verified release"
         );
         staged.cleanup().unwrap();
-        std::fs::remove_dir_all(&downloads).unwrap();
-        std::fs::remove_dir_all(parked).unwrap();
-        std::fs::rename(&moved, &downloads).unwrap();
         release.cleanup().unwrap();
+        temp.cleanup().unwrap();
     }
 
     #[tokio::test]
     async fn cancelling_sysupdate_kills_and_waits_for_its_helper_group() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp_root(&temp);
+        let temp = SecureTestDirectory::create().unwrap();
+        let root = temp.path().to_owned();
         let downloads = root.join("downloads");
         let release = ReleaseDirectory::create(&downloads, &version()).unwrap();
         write_artifacts(&release);
@@ -2390,6 +2511,7 @@ mod tests {
         assert!(staged.path.exists());
         staged.cleanup().unwrap();
         release.cleanup().unwrap();
+        temp.cleanup().unwrap();
     }
 }
 
@@ -2929,9 +3051,28 @@ mod download_tests {
         JoinHandle<()>,
         tempfile::TempDir,
     ) {
-        let (base, server) = release_server(files).await;
         let temp = tempfile::tempdir().unwrap();
-        let release = test_release(&temp);
+        let root = temp.path().canonicalize().unwrap();
+        let (result, release, server) = fetch_test_release_in(&root, files, signer, limits).await;
+        (result, release, server, temp)
+    }
+
+    async fn fetch_test_release_in(
+        root: &Path,
+        files: HashMap<String, Vec<u8>>,
+        signer: String,
+        limits: &DownloadLimits,
+    ) -> (
+        Result<VerifiedRelease, ApiError>,
+        ReleaseDirectory,
+        JoinHandle<()>,
+    ) {
+        let (base, server) = release_server(files).await;
+        let release = ReleaseDirectory::create(
+            &root.join("downloads"),
+            &ReleaseVersion::parse("7").unwrap(),
+        )
+        .unwrap();
         let client = release_client(&base, limits).unwrap();
         let context = DownloadContext::new(Arc::new(FixedFree(1 << 20)));
         let operator_keys = [signer];
@@ -2953,7 +3094,36 @@ mod download_tests {
             &trust,
         )
         .await;
-        (result, release, server, temp)
+        (result, release, server)
+    }
+
+    #[test]
+    fn secure_test_ancestor_passes_validation_and_world_writable_ancestor_is_rejected() {
+        use rustix::fs::{AtFlags, Mode, OFlags};
+
+        let secure = SecureTestDirectory::create().unwrap();
+        open_secure_directory(secure.path()).expect("the secure fixture must pass validation");
+
+        let writable_name = "world-writable";
+        rustix::fs::mkdirat(&secure.directory, writable_name, Mode::from(0o700)).unwrap();
+        let writable = rustix::fs::openat(
+            &secure.directory,
+            writable_name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        rustix::fs::fchmod(&writable, Mode::from(0o777)).unwrap();
+
+        let error = open_secure_directory(&secure.path().join(writable_name)).unwrap_err();
+        assert!(
+            error.to_string().contains("group- or world-writable"),
+            "{error:#}"
+        );
+
+        rustix::fs::fchmod(&writable, Mode::from(0o700)).unwrap();
+        rustix::fs::unlinkat(&secure.directory, writable_name, AtFlags::REMOVEDIR).unwrap();
+        secure.cleanup().unwrap();
     }
 
     #[tokio::test]
@@ -3029,9 +3199,11 @@ mod download_tests {
     async fn verified_uki_bytes_are_pinned_before_sysupdate_reopens_paths() {
         let (files, signer) = signed_release(true, false, 0);
         let limits = release_limits();
-        let (result, release, server, temp) = fetch_test_release(files, signer, &limits).await;
+        let temp = SecureTestDirectory::create().unwrap();
+        let (result, release, server) =
+            fetch_test_release_in(temp.path(), files, signer, &limits).await;
         let verified = result.expect("the real signed UKI must pass M7 admission");
-        let root = temp.path().canonicalize().unwrap();
+        let root = temp.path().to_owned();
         let downloads = root.join("downloads");
         let moved = root.join("verified-downloads");
         let staged = StagedRelease::create(&downloads, &release, &verified, &limits)
@@ -3082,10 +3254,9 @@ mod download_tests {
         assert_eq!(Path::new(&observed), staged.path);
         assert!(!observed.starts_with(downloads.to_str().unwrap()));
         staged.cleanup().unwrap();
-        std::fs::remove_dir_all(&downloads).unwrap();
-        std::fs::rename(&moved, &downloads).unwrap();
         release.cleanup().unwrap();
         server.abort();
+        temp.cleanup().unwrap();
     }
 
     #[tokio::test]
