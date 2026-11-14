@@ -17,8 +17,8 @@ pub const REQUEST_PROTOCOL_VERSION: u8 = 1;
 pub const REQUEST_HEADER_LEN: usize = 12;
 const REQUEST_MAGIC: [u8; 4] = *b"ANRQ";
 
-/// Extra bound for signal frames sent after an exec request. Initial requests
-/// retain the protocol's existing [`MAX_FRAME`] limit for every operation.
+/// Bound for management and Close request bodies, and for signal frames sent
+/// after an exec request. Data-bearing requests retain [`MAX_FRAME`].
 pub const MAX_CONTROL_REQUEST: usize = 64 << 10;
 /// Session identifiers are opaque routing keys, not response payloads. Keep
 /// them small enough to store and echo in successful attachment frames.
@@ -106,7 +106,21 @@ impl GuestRequestKind {
     }
 
     pub fn max_body_len(self) -> usize {
-        MAX_FRAME
+        match self {
+            Self::Ping | Self::Signal | Self::Close | Self::Sync | Self::Shutdown => {
+                MAX_CONTROL_REQUEST
+            }
+            Self::WorkspaceRead
+            | Self::WorkspaceReadBounded
+            | Self::WorkspaceWrite
+            | Self::WorkspaceRemove
+            | Self::Exec
+            | Self::AttachExec
+            | Self::Terminal
+            | Self::AttachTerminal
+            | Self::WriteFile
+            | Self::Browser => MAX_FRAME,
+        }
     }
 }
 
@@ -595,11 +609,13 @@ mod tests {
 
     #[test]
     fn request_header_checks_every_boundary_and_discriminator() {
-        for len in [0, 1, MAX_CONTROL_REQUEST, MAX_FRAME] {
+        for len in [0, 1, MAX_CONTROL_REQUEST] {
             let header = GuestRequestHeader::new(GuestRequestKind::Ping, len).unwrap();
             assert_eq!(GuestRequestHeader::decode(header.encode()).unwrap(), header);
         }
-        assert!(GuestRequestHeader::new(GuestRequestKind::Ping, MAX_FRAME + 1).is_err());
+        assert!(GuestRequestHeader::new(GuestRequestKind::Ping, MAX_CONTROL_REQUEST + 1).is_err());
+        let data = GuestRequestHeader::new(GuestRequestKind::Exec, MAX_FRAME).unwrap();
+        assert_eq!(GuestRequestHeader::decode(data.encode()).unwrap(), data);
         assert!(GuestRequestHeader::new(GuestRequestKind::Exec, MAX_FRAME + 1).is_err());
 
         let valid = GuestRequestHeader::new(GuestRequestKind::WorkspaceWrite, 1)

@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_proto::guest::{
-    GuestEvent, GuestRequest, GuestRequestClass, GuestRequestKind, SESSION_ID_MAX,
-    WORKSPACE_READ_MAX, read_request_body, read_request_header,
+    GuestEvent, GuestRequest, GuestRequestClass, GuestRequestKind, MAX_CONTROL_REQUEST,
+    SESSION_ID_MAX, WORKSPACE_READ_MAX, read_request_body, read_request_header,
 };
 use agent_proto::{ExecEvent, ExecRequest};
 use anastro_agent_proto as agent_proto;
@@ -70,12 +70,21 @@ const PTY_INPUT_QUEUE: usize = 8;
 const WORKSPACE_FILESYSTEM_LIMIT: usize = 4;
 
 /// Accepted sockets are bounded before a task is spawned. Header/body reads
-/// have a tighter limit so idle connections cannot consume all runtime work.
+/// have tighter limits so idle connections cannot consume all runtime work.
+/// The pre-classification stage retains one fixed 12-byte header per task,
+/// never a peer-declared allocation. A peer can use at most half of the
+/// global connection budget, leaving room for a different management peer.
 const INGRESS_CONNECTION_LIMIT: usize = 64;
+const INGRESS_CONNECTIONS_PER_PEER: usize = 32;
 const INGRESS_REQUEST_LIMIT: usize = 16;
+const INGRESS_CLOSE_REQUEST_LIMIT: usize = 4;
+const INGRESS_MANAGEMENT_REQUEST_LIMIT: usize = 4;
 /// Charge twice the wire body for its receive buffer and deserialized values.
 const INGRESS_BYTE_LIMIT: usize = 64 << 20;
-const INGRESS_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const INGRESS_CLOSE_BYTE_LIMIT: usize = INGRESS_CLOSE_REQUEST_LIMIT * MAX_CONTROL_REQUEST * 2;
+const INGRESS_MANAGEMENT_BYTE_LIMIT: usize =
+    INGRESS_MANAGEMENT_REQUEST_LIMIT * MAX_CONTROL_REQUEST * 2;
+const INGRESS_HEADER_TIMEOUT: Duration = Duration::from_secs(1);
 const INGRESS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Operations have separate lifetime pools after bounded ingress. Interactive
@@ -244,21 +253,78 @@ impl OperationError {
 #[derive(Clone)]
 struct Ingress {
     connections: Arc<tokio::sync::Semaphore>,
+    connections_per_peer: usize,
+    peer_connections: Arc<Mutex<BTreeMap<IngressPeer, usize>>>,
     requests: Arc<tokio::sync::Semaphore>,
+    close_requests: Arc<tokio::sync::Semaphore>,
+    management_requests: Arc<tokio::sync::Semaphore>,
     bytes: Arc<tokio::sync::Semaphore>,
+    close_bytes: Arc<tokio::sync::Semaphore>,
+    management_bytes: Arc<tokio::sync::Semaphore>,
     header_timeout: Duration,
     body_timeout: Duration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum IngressPeer {
+    #[cfg(target_os = "linux")]
+    Vsock(u32),
+    Unix {
+        pid: Option<i32>,
+        uid: u32,
+    },
+    #[cfg(test)]
+    Test(u64),
+}
+
+struct IngressConnection {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    peer: IngressPeer,
+    peers: Arc<Mutex<BTreeMap<IngressPeer, usize>>>,
+}
+
+impl Drop for IngressConnection {
+    fn drop(&mut self) {
+        let mut peers = self.peers.lock().expect("guest ingress peer counts");
+        let count = peers
+            .get_mut(&self.peer)
+            .expect("admitted guest peer has a connection count");
+        *count -= 1;
+        if *count == 0 {
+            peers.remove(&self.peer);
+        }
+    }
+}
+
 impl Ingress {
+    #[cfg(test)]
     fn new(connections: usize, requests: usize, bytes: usize) -> Self {
+        Self::with_limits(connections, connections, requests, bytes)
+    }
+
+    fn with_limits(
+        connections: usize,
+        connections_per_peer: usize,
+        requests: usize,
+        bytes: usize,
+    ) -> Self {
         assert!(connections > 0);
+        assert!(connections_per_peer > 0);
+        assert!(connections_per_peer <= connections);
         assert!(requests > 0);
         assert!(bytes > 0);
         Self {
             connections: Arc::new(tokio::sync::Semaphore::new(connections)),
+            connections_per_peer,
+            peer_connections: Arc::new(Mutex::new(BTreeMap::new())),
             requests: Arc::new(tokio::sync::Semaphore::new(requests)),
+            close_requests: Arc::new(tokio::sync::Semaphore::new(INGRESS_CLOSE_REQUEST_LIMIT)),
+            management_requests: Arc::new(tokio::sync::Semaphore::new(
+                INGRESS_MANAGEMENT_REQUEST_LIMIT,
+            )),
             bytes: Arc::new(tokio::sync::Semaphore::new(bytes)),
+            close_bytes: Arc::new(tokio::sync::Semaphore::new(INGRESS_CLOSE_BYTE_LIMIT)),
+            management_bytes: Arc::new(tokio::sync::Semaphore::new(INGRESS_MANAGEMENT_BYTE_LIMIT)),
             header_timeout: INGRESS_HEADER_TIMEOUT,
             body_timeout: INGRESS_BODY_TIMEOUT,
         }
@@ -271,36 +337,71 @@ impl Ingress {
         self
     }
 
-    fn try_connection(&self) -> Result<tokio::sync::OwnedSemaphorePermit, IngressError> {
-        self.connections
+    fn try_connection(&self, peer: IngressPeer) -> Result<IngressConnection, IngressError> {
+        let global = self
+            .connections
             .clone()
             .try_acquire_owned()
-            .map_err(|_| IngressError::Connections)
+            .map_err(|_| IngressError::Connections)?;
+        let mut peers = self
+            .peer_connections
+            .lock()
+            .expect("guest ingress peer counts");
+        let count = peers.entry(peer).or_default();
+        if *count >= self.connections_per_peer {
+            return Err(IngressError::PeerConnections);
+        }
+        *count += 1;
+        drop(peers);
+        Ok(IngressConnection {
+            _global: global,
+            peer,
+            peers: self.peer_connections.clone(),
+        })
     }
 
-    fn try_request(&self) -> Result<tokio::sync::OwnedSemaphorePermit, IngressError> {
-        self.requests
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| IngressError::Requests)
+    fn try_request(
+        &self,
+        kind: GuestRequestKind,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, IngressError> {
+        let (pool, error) = match OperationClass::for_kind(kind) {
+            OperationClass::Interactive | OperationClass::Ordinary => {
+                (&self.requests, IngressError::Requests)
+            }
+            OperationClass::Close => (&self.close_requests, IngressError::CloseRequests),
+            OperationClass::Management => {
+                (&self.management_requests, IngressError::ManagementRequests)
+            }
+        };
+        pool.clone().try_acquire_owned().map_err(|_| error)
     }
 
-    fn try_body(&self, body_len: usize) -> Result<tokio::sync::OwnedSemaphorePermit, IngressError> {
+    fn try_body(
+        &self,
+        kind: GuestRequestKind,
+        body_len: usize,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, IngressError> {
         let charge = body_len
             .checked_mul(2)
-            .filter(|&charge| charge <= INGRESS_BYTE_LIMIT)
+            .and_then(|charge| u32::try_from(charge).ok())
             .ok_or(IngressError::Bytes)?;
-        self.bytes
+        let bytes = match OperationClass::for_kind(kind) {
+            OperationClass::Interactive | OperationClass::Ordinary => &self.bytes,
+            OperationClass::Close => &self.close_bytes,
+            OperationClass::Management => &self.management_bytes,
+        };
+        bytes
             .clone()
-            .try_acquire_many_owned(charge as u32)
+            .try_acquire_many_owned(charge)
             .map_err(|_| IngressError::Bytes)
     }
 }
 
 impl Default for Ingress {
     fn default() -> Self {
-        Self::new(
+        Self::with_limits(
             INGRESS_CONNECTION_LIMIT,
+            INGRESS_CONNECTIONS_PER_PEER,
             INGRESS_REQUEST_LIMIT,
             INGRESS_BYTE_LIMIT,
         )
@@ -310,7 +411,10 @@ impl Default for Ingress {
 #[derive(Debug)]
 enum IngressError {
     Connections,
+    PeerConnections,
     Requests,
+    CloseRequests,
+    ManagementRequests,
     Bytes,
 }
 
@@ -324,7 +428,10 @@ impl IngressError {
     fn message(&self) -> &'static str {
         match self {
             Self::Connections => "guest connection limit reached; retry later",
+            Self::PeerConnections => "guest peer connection limit reached; retry later",
             Self::Requests => "guest request limit reached; retry later",
+            Self::CloseRequests => "guest close request limit reached; retry later",
+            Self::ManagementRequests => "guest management request limit reached; retry later",
             Self::Bytes => "guest request byte limit reached; retry later",
         }
     }
@@ -591,7 +698,10 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                 if peer.cid() != VMADDR_CID_HOST {
                     continue;
                 }
-                let Ok(connection) = handler.ingress.try_connection() else {
+                let Ok(connection) = handler
+                    .ingress
+                    .try_connection(IngressPeer::Vsock(peer.cid()))
+                else {
                     continue;
                 };
                 let handler = handler.clone();
@@ -605,7 +715,10 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             let listener = tokio::net::UnixListener::bind(&path)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                let Ok(connection) = handler.ingress.try_connection() else {
+                let Ok(peer) = unix_ingress_peer(&stream) else {
+                    continue;
+                };
+                let Ok(connection) = handler.ingress.try_connection(peer) else {
                     continue;
                 };
                 let handler = handler.clone();
@@ -619,7 +732,10 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             let listener = tokio::net::UnixListener::bind(&socket)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                let Ok(connection) = handler.ingress.try_connection() else {
+                let Ok(peer) = unix_ingress_peer(&stream) else {
+                    continue;
+                };
+                let Ok(connection) = handler.ingress.try_connection(peer) else {
                     continue;
                 };
                 let handler = handler.clone();
@@ -631,13 +747,21 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     }
 }
 
+fn unix_ingress_peer(stream: &tokio::net::UnixStream) -> io::Result<IngressPeer> {
+    let credentials = stream.peer_cred()?;
+    Ok(IngressPeer::Unix {
+        pid: credentials.pid(),
+        uid: credentials.uid(),
+    })
+}
+
 pub fn log(msg: impl std::fmt::Display) {
     eprintln!("anastro-guest: {msg}");
 }
 
 async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
-    ingress_connection: tokio::sync::OwnedSemaphorePermit,
+    ingress_connection: IngressConnection,
     state: HandlerState,
 ) {
     let HandlerState {
@@ -654,26 +778,31 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     } = state;
     let (mut r, w) = tokio::io::split(stream);
     let mut w = ResponseWriter::new(w, responses);
-    let request_slot = match ingress.try_request() {
+    let header_deadline = Instant::now() + ingress.header_timeout;
+    let header = match tokio::time::timeout_at(header_deadline, read_request_header(&mut r)).await {
+        Ok(Ok(Some(header))) => header,
+        Ok(Ok(None)) => return,
+        Ok(Err(_)) => {
+            let _ = reply_error(&mut w, "bad request").await;
+            return;
+        }
+        Err(_) => {
+            let _ = reply_error(&mut w, "bad request: header timed out").await;
+            return;
+        }
+    };
+    // Classification happens before request admission. Partial headers hold
+    // only the bounded connection and peer reservations. Once the kind is
+    // known, ordinary traffic cannot consume Close or management ingress or
+    // response capacity.
+    w.configure(header.kind());
+    let request_slot = match ingress.try_request(header.kind()) {
         Ok(permit) => permit,
         Err(error) => {
             let _ = reply_error(&mut w, error.message()).await;
             return;
         }
     };
-    let header =
-        match tokio::time::timeout(ingress.header_timeout, read_request_header(&mut r)).await {
-            Ok(Ok(Some(header))) => header,
-            Ok(Ok(None)) => return,
-            Ok(Err(_)) => {
-                let _ = reply_error(&mut w, "bad request").await;
-                return;
-            }
-            Err(_) => {
-                let _ = reply_error(&mut w, "bad request: header timed out").await;
-                return;
-            }
-        };
     let mut filesystem_permit = if header.class() == GuestRequestClass::Filesystem {
         match workspace_filesystem.try_acquire() {
             Ok(permit) => Some(permit),
@@ -685,7 +814,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     } else {
         None
     };
-    let body_bytes = match ingress.try_body(header.body_len()) {
+    let body_bytes = match ingress.try_body(header.kind(), header.body_len()) {
         Ok(permit) => permit,
         Err(error) => {
             let _ = reply_error(&mut w, error.message()).await;
@@ -704,7 +833,6 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 return;
             }
         };
-    w.configure(header.kind());
     drop(request_slot);
     drop(ingress_connection);
     if !valid_request_identifiers(&req) {
@@ -1591,19 +1719,21 @@ mod tests {
     use anastro_agent_proto::WriteFile;
     use anastro_agent_proto::guest::{
         GuestEvent, GuestRequest, GuestRequestClass, GuestRequestHeader, GuestRequestKind,
-        MAX_FRAME, WORKSPACE_READ_CHUNK, WORKSPACE_READ_MAX, read_frame, read_request_body,
-        read_request_header, write_frame, write_request,
+        MAX_CONTROL_REQUEST, MAX_FRAME, WORKSPACE_READ_CHUNK, WORKSPACE_READ_MAX, read_frame,
+        read_request_body, read_request_header, write_frame, write_request,
     };
     use tokio::io::{AsyncWrite, AsyncWriteExt};
     use tokio::sync::{mpsc, oneshot, watch};
     use tokio::time::timeout;
 
     use super::{
-        HandlerState, INGRESS_BYTE_LIMIT, Ingress, IngressError, OperationClass, Operations,
-        PTY_INPUT_QUEUE, Pty, PtyCommand, TerminalWriter, WORKSPACE_FILESYSTEM_LIMIT,
-        WORKSPACE_READ_RESPONSE_BYTES, WORKSPACE_READ_RESPONSE_LIMIT, WorkspaceFilesystem,
-        WorkspaceFilesystemError, WorkspaceReadResponseError, WorkspaceReadResponses,
-        WorkspaceRoot, handle, read_workspace_bounded, run_pty_writer, sync_workspace,
+        HandlerState, INGRESS_BYTE_LIMIT, INGRESS_CLOSE_BYTE_LIMIT, INGRESS_CLOSE_REQUEST_LIMIT,
+        INGRESS_MANAGEMENT_BYTE_LIMIT, INGRESS_MANAGEMENT_REQUEST_LIMIT, Ingress, IngressError,
+        IngressPeer, OperationClass, Operations, PTY_INPUT_QUEUE, Pty, PtyCommand, TerminalWriter,
+        WORKSPACE_FILESYSTEM_LIMIT, WORKSPACE_READ_RESPONSE_BYTES, WORKSPACE_READ_RESPONSE_LIMIT,
+        WorkspaceFilesystem, WorkspaceFilesystemError, WorkspaceReadResponseError,
+        WorkspaceReadResponses, WorkspaceRoot, handle, read_workspace_bounded, run_pty_writer,
+        sync_workspace,
     };
     use crate::browser::Browser;
     use crate::containment::Containments;
@@ -1842,7 +1972,7 @@ mod tests {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
     {
         let connection = ingress
-            .try_connection()
+            .try_connection(IngressPeer::Test(0))
             .expect("test connection is admitted");
         let workspace = tempfile::tempdir().expect("test workspace");
         let workspace_root = WorkspaceRoot::open_fixture(workspace.path()).expect("pin workspace");
@@ -2550,43 +2680,92 @@ mod tests {
 
     #[test]
     fn connection_request_and_byte_budgets_fail_fast_at_each_boundary() {
-        let ingress = Ingress::new(2, 2, INGRESS_BYTE_LIMIT);
+        let ingress = Ingress::with_limits(2, 1, 2, INGRESS_BYTE_LIMIT);
 
-        let connection_a = ingress.try_connection().unwrap();
-        let connection_b = ingress.try_connection().unwrap();
+        let connection_a = ingress.try_connection(IngressPeer::Test(1)).unwrap();
         assert!(matches!(
-            ingress.try_connection(),
+            ingress.try_connection(IngressPeer::Test(1)),
+            Err(IngressError::PeerConnections)
+        ));
+        let connection_b = ingress.try_connection(IngressPeer::Test(2)).unwrap();
+        assert!(matches!(
+            ingress.try_connection(IngressPeer::Test(3)),
             Err(IngressError::Connections)
         ));
         drop(connection_a);
-        let connection_c = ingress.try_connection().unwrap();
+        let connection_c = ingress.try_connection(IngressPeer::Test(3)).unwrap();
 
-        let request_a = ingress.try_request().unwrap();
-        let request_b = ingress.try_request().unwrap();
-        assert!(matches!(ingress.try_request(), Err(IngressError::Requests)));
+        let request_a = ingress.try_request(GuestRequestKind::Exec).unwrap();
+        let request_b = ingress.try_request(GuestRequestKind::Exec).unwrap();
+        assert!(matches!(
+            ingress.try_request(GuestRequestKind::Exec),
+            Err(IngressError::Requests)
+        ));
         drop(request_a);
-        let request_c = ingress.try_request().unwrap();
+        let request_c = ingress.try_request(GuestRequestKind::Exec).unwrap();
 
-        let empty = ingress.try_body(0).unwrap();
+        let close = (0..INGRESS_CLOSE_REQUEST_LIMIT)
+            .map(|_| ingress.try_request(GuestRequestKind::Close).unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            ingress.try_request(GuestRequestKind::Close),
+            Err(IngressError::CloseRequests)
+        ));
+        let management = (0..INGRESS_MANAGEMENT_REQUEST_LIMIT)
+            .map(|_| ingress.try_request(GuestRequestKind::Ping).unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            ingress.try_request(GuestRequestKind::Ping),
+            Err(IngressError::ManagementRequests)
+        ));
+
+        let empty = ingress.try_body(GuestRequestKind::Exec, 0).unwrap();
         assert_eq!(ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
-        let first = ingress.try_body(MAX_FRAME).unwrap();
+        let first = ingress.try_body(GuestRequestKind::Exec, MAX_FRAME).unwrap();
         assert_eq!(
             ingress.bytes.available_permits(),
             INGRESS_BYTE_LIMIT - 2 * MAX_FRAME
         );
-        let second = ingress.try_body(MAX_FRAME).unwrap();
+        let second = ingress.try_body(GuestRequestKind::Exec, MAX_FRAME).unwrap();
         assert_eq!(ingress.bytes.available_permits(), 0);
-        assert!(matches!(ingress.try_body(1), Err(IngressError::Bytes)));
+        assert!(matches!(
+            ingress.try_body(GuestRequestKind::Exec, 1),
+            Err(IngressError::Bytes)
+        ));
+        let management_body = ingress
+            .try_body(GuestRequestKind::Ping, MAX_CONTROL_REQUEST)
+            .expect("ordinary bodies cannot consume management bytes");
+        let close_body = ingress
+            .try_body(GuestRequestKind::Close, MAX_CONTROL_REQUEST)
+            .expect("ordinary bodies cannot consume Close bytes");
         drop(first);
         assert_eq!(ingress.bytes.available_permits(), 2 * MAX_FRAME);
-        let one = ingress.try_body(1).unwrap();
+        let one = ingress.try_body(GuestRequestKind::Exec, 1).unwrap();
         assert_eq!(ingress.bytes.available_permits(), 2 * MAX_FRAME - 2);
 
         drop((connection_b, connection_c, request_b, request_c));
-        drop((empty, second, one));
+        drop((close, management));
+        drop((empty, second, one, management_body, close_body));
         assert_eq!(ingress.connections.available_permits(), 2);
+        assert!(ingress.peer_connections.lock().unwrap().is_empty());
         assert_eq!(ingress.requests.available_permits(), 2);
+        assert_eq!(
+            ingress.close_requests.available_permits(),
+            INGRESS_CLOSE_REQUEST_LIMIT
+        );
+        assert_eq!(
+            ingress.management_requests.available_permits(),
+            INGRESS_MANAGEMENT_REQUEST_LIMIT
+        );
         assert_eq!(ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
+        assert_eq!(
+            ingress.close_bytes.available_permits(),
+            INGRESS_CLOSE_BYTE_LIMIT
+        );
+        assert_eq!(
+            ingress.management_bytes.available_permits(),
+            INGRESS_MANAGEMENT_BYTE_LIMIT
+        );
     }
 
     #[test]
@@ -2786,6 +2965,42 @@ mod tests {
 
         let long_ingress = Ingress::new(4, 4, INGRESS_BYTE_LIMIT)
             .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+        let (mut cancel_header_client, cancel_header_server) = tokio::io::duplex(4096);
+        let cancel_header_task = tokio::spawn(test_handle(
+            cancel_header_server,
+            filesystem.clone(),
+            long_ingress.clone(),
+        ));
+        cancel_header_client.write_all(&header[..1]).await.unwrap();
+        timeout(Duration::from_secs(1), async {
+            while long_ingress.connections.available_permits() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(long_ingress.requests.available_permits(), 4);
+        assert_eq!(
+            long_ingress.close_requests.available_permits(),
+            INGRESS_CLOSE_REQUEST_LIMIT
+        );
+        assert_eq!(
+            long_ingress.management_requests.available_permits(),
+            INGRESS_MANAGEMENT_REQUEST_LIMIT
+        );
+        assert_eq!(
+            long_ingress.close_bytes.available_permits(),
+            INGRESS_CLOSE_BYTE_LIMIT
+        );
+        assert_eq!(
+            long_ingress.management_bytes.available_permits(),
+            INGRESS_MANAGEMENT_BYTE_LIMIT
+        );
+        cancel_header_task.abort();
+        assert!(cancel_header_task.await.unwrap_err().is_cancelled());
+        assert_eq!(long_ingress.connections.available_permits(), 4);
+        assert!(long_ingress.peer_connections.lock().unwrap().is_empty());
+
         let (mut cancel_client, cancel_server) = tokio::io::duplex(4096);
         let cancel_task = tokio::spawn(test_handle(
             cancel_server,
@@ -2804,8 +3019,26 @@ mod tests {
         cancel_task.abort();
         assert!(cancel_task.await.unwrap_err().is_cancelled());
         assert_eq!(filesystem.slots.available_permits(), 1);
+        assert_eq!(long_ingress.connections.available_permits(), 4);
+        assert!(long_ingress.peer_connections.lock().unwrap().is_empty());
         assert_eq!(long_ingress.requests.available_permits(), 4);
+        assert_eq!(
+            long_ingress.close_requests.available_permits(),
+            INGRESS_CLOSE_REQUEST_LIMIT
+        );
+        assert_eq!(
+            long_ingress.management_requests.available_permits(),
+            INGRESS_MANAGEMENT_REQUEST_LIMIT
+        );
         assert_eq!(long_ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
+        assert_eq!(
+            long_ingress.close_bytes.available_permits(),
+            INGRESS_CLOSE_BYTE_LIMIT
+        );
+        assert_eq!(
+            long_ingress.management_bytes.available_permits(),
+            INGRESS_MANAGEMENT_BYTE_LIMIT
+        );
 
         let (mut eof_client, eof_server) = tokio::io::duplex(4096);
         let eof_task = tokio::spawn(test_handle(
@@ -2818,8 +3051,18 @@ mod tests {
         drop(eof_client);
         eof_task.await.unwrap();
         assert_eq!(filesystem.slots.available_permits(), 1);
+        assert_eq!(long_ingress.connections.available_permits(), 4);
+        assert!(long_ingress.peer_connections.lock().unwrap().is_empty());
         assert_eq!(long_ingress.requests.available_permits(), 4);
         assert_eq!(long_ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
+        assert_eq!(
+            long_ingress.close_bytes.available_permits(),
+            INGRESS_CLOSE_BYTE_LIMIT
+        );
+        assert_eq!(
+            long_ingress.management_bytes.available_permits(),
+            INGRESS_MANAGEMENT_BYTE_LIMIT
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2830,8 +3073,9 @@ mod tests {
         let filesystem = WorkspaceFilesystem::new(1);
         let responses = WorkspaceReadResponses::with_limits(1, RESPONSE_BYTES);
         let ingress = Ingress::new(1, 1, INGRESS_BYTES);
-        let connection = ingress.try_connection().expect("connection is admitted");
-        let request_slot = ingress.try_request().expect("request is admitted");
+        let connection = ingress
+            .try_connection(IngressPeer::Test(0))
+            .expect("connection is admitted");
 
         let request = GuestRequest::WorkspaceReadBounded {
             path: "input".into(),
@@ -2847,13 +3091,16 @@ mod tests {
             .expect("valid request header")
             .expect("request header");
         assert_eq!(header.class(), GuestRequestClass::Filesystem);
+        let request_slot = ingress
+            .try_request(header.kind())
+            .expect("request is admitted after classification");
 
         let filesystem_permit = filesystem
             .try_acquire()
             .expect("filesystem request is admitted before its body");
         let body_len = header.body_len();
         let body_permit = ingress
-            .try_body(body_len)
+            .try_body(header.kind(), body_len)
             .expect("request body is charged before allocation");
         let parsed = read_request_body(&mut wire, header)
             .await

@@ -9,7 +9,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anastro_agent_proto::guest::{GuestEvent, GuestRequest, SESSION_ID_MAX, write_request};
+use anastro_agent_proto::guest::{
+    GuestEvent, GuestRequest, GuestRequestHeader, GuestRequestKind, MAX_FRAME, REQUEST_HEADER_LEN,
+    SESSION_ID_MAX, write_request,
+};
 use anastro_agent_proto::{ExecEvent, ExecRequest, WriteFile};
 #[cfg(target_os = "linux")]
 use anastro_guest::containment::SESSION_PROCESS_LIMIT;
@@ -127,6 +130,111 @@ async fn ping() {
 }
 
 #[tokio::test]
+async fn stalled_partial_headers_cannot_take_management_ingress() {
+    const STALLED: usize = 16;
+    const MANAGEMENT_BOUND: Duration = Duration::from_millis(750);
+
+    let mut a = Agent::start("ph-management").await;
+    let header = GuestRequestHeader::new(GuestRequestKind::WorkspaceWrite, MAX_FRAME)
+        .unwrap()
+        .encode();
+    let mut stalled = Vec::with_capacity(STALLED);
+    for _ in 0..STALLED {
+        let mut stream = UnixStream::connect(&a.socket).await.unwrap();
+        stream
+            .write_all(&header[..REQUEST_HEADER_LEN - 1])
+            .await
+            .unwrap();
+        stalled.push(stream);
+    }
+    sleep(Duration::from_millis(50)).await;
+
+    let started = Instant::now();
+    let ping_request = GuestRequest::Ping;
+    let close_request = GuestRequest::Close {
+        session: "not-running".into(),
+    };
+    let control_request = GuestRequest::Signal { signal: 18 };
+    let (mut ping, mut close, mut control) = tokio::join!(
+        a.request(&ping_request),
+        a.request(&close_request),
+        a.request(&control_request),
+    );
+    let (ping, close, control) = timeout(MANAGEMENT_BOUND, async {
+        tokio::join!(next(&mut ping), next(&mut close), next(&mut control))
+    })
+    .await
+    .expect("management requests do not wait for partial-header deadlines");
+    assert!(matches!(ping, GuestEvent::Ready { .. }));
+    assert!(matches!(
+        close,
+        GuestEvent::Error { message } if message == "session not found"
+    ));
+    assert!(matches!(control, GuestEvent::Done));
+    assert!(started.elapsed() < MANAGEMENT_BOUND);
+
+    for stream in &mut stalled {
+        assert!(matches!(
+            timeout(Duration::from_secs(2), anastro_agent_proto::guest::read_frame(stream))
+                .await
+                .expect("the absolute header deadline fires")
+                .expect("read timeout response"),
+            Some(GuestEvent::Error { message }) if message.contains("header timed out")
+        ));
+    }
+    drop(stalled);
+
+    let mut shutdown = a.request(&GuestRequest::Shutdown).await;
+    assert!(matches!(next(&mut shutdown).await, GuestEvent::Done));
+    let status = timeout(Duration::from_secs(5), a._child.wait())
+        .await
+        .expect("shutdown exits the guest")
+        .expect("wait for guest");
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn partial_header_disconnect_releases_the_full_peer_budget() {
+    const PEER_LIMIT: usize = 32;
+
+    let mut a = Agent::start("ph-disconnect").await;
+    let header = GuestRequestHeader::new(GuestRequestKind::WorkspaceWrite, MAX_FRAME)
+        .unwrap()
+        .encode();
+    for round in 0..2 {
+        let mut stalled = Vec::with_capacity(PEER_LIMIT);
+        for _ in 0..PEER_LIMIT {
+            let mut stream = UnixStream::connect(&a.socket).await.unwrap();
+            stream
+                .write_all(&header[..REQUEST_HEADER_LEN - 1])
+                .await
+                .unwrap();
+            stalled.push(stream);
+        }
+        sleep(Duration::from_millis(50)).await;
+        for stream in &stalled {
+            let mut byte = [0];
+            assert!(
+                matches!(stream.try_read(&mut byte), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "round {round}: every connection remains admitted"
+            );
+        }
+        drop(stalled);
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut ping = a.request(&GuestRequest::Ping).await;
+    assert!(matches!(next(&mut ping).await, GuestEvent::Ready { .. }));
+    let mut shutdown = a.request(&GuestRequest::Shutdown).await;
+    assert!(matches!(next(&mut shutdown).await, GuestEvent::Done));
+    let status = timeout(Duration::from_secs(5), a._child.wait())
+        .await
+        .expect("shutdown exits the guest")
+        .expect("wait for guest");
+    assert!(status.success());
+}
+
+#[tokio::test]
 async fn unread_close_flood_keeps_management_responsive_and_memory_bounded() {
     const CLIENTS: usize = 64;
     const RSS_GROWTH_LIMIT_KIB: u64 = 32 << 10;
@@ -206,7 +314,7 @@ async fn oversized_identifiers_and_paths_are_not_reflected_in_errors() {
     let secret = "SECRET_DO_NOT_REFLECT";
     let mut close = a
         .request(&GuestRequest::Close {
-            session: format!("{}{secret}", "x".repeat(512 << 10)),
+            session: format!("{}{secret}", "x".repeat(32 << 10)),
         })
         .await;
     let close = next(&mut close).await;
