@@ -433,6 +433,7 @@ mod tests {
         .unwrap();
         let repo = Repo::load(dir.path()).unwrap();
         let mut bundle = Bundle::new();
+        init(&mut bundle).unwrap();
         init_garage(&repo, &mut bundle).unwrap();
         rotate_garage(&repo, &mut bundle).unwrap();
         let storage = values(&repo, &bundle, "s").unwrap();
@@ -443,7 +444,12 @@ mod tests {
                 .contains_key("storage/w/garage_credential_generation")
         );
         let demoted = values(&repo, &bundle, "w").unwrap();
-        assert!(demoted.values.is_empty());
+        assert!(
+            demoted
+                .values
+                .keys()
+                .all(|path| !path.starts_with("storage/w/garage_"))
+        );
         assert_eq!(demoted.remove.len(), 8);
         assert!(
             demoted
