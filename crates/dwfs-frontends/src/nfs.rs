@@ -24,6 +24,7 @@ fn error(e: Error) -> nfsstat3 {
             Errno::Perm => nfsstat3::NFS3ERR_PERM,
             Errno::NameTooLong => nfsstat3::NFS3ERR_NAMETOOLONG,
             Errno::CrossDev => nfsstat3::NFS3ERR_XDEV,
+            Errno::TooManyLinks => nfsstat3::NFS3ERR_MLINK,
             Errno::NotSup => nfsstat3::NFS3ERR_NOTSUPP,
             Errno::FileTooBig => nfsstat3::NFS3ERR_FBIG,
             _ => nfsstat3::NFS3ERR_INVAL,

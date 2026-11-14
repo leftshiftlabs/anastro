@@ -737,6 +737,214 @@ fn rename_exchange_relayers_both_sides_and_refuses_cross_layer_hardlinks() {
 }
 
 #[test]
+fn rename_exchange_rejects_an_oversized_journal_batch_before_mutation() {
+    let env = Env::new();
+    let branch = Uuid::new_v4();
+    let state_name = "exchange-batch-limit";
+    let v = env.rw(state_name, branch, 1, None);
+    let config = v
+        .create(ROOT_INO, b".dwfs.toml", Kind::File, 0o644)
+        .unwrap();
+    v.write(
+        config.ino,
+        0,
+        b"format = 1\n[exclude]\nadd = [\"*.local\"]\n",
+    )
+    .unwrap();
+    let shared = v.create(ROOT_INO, b"shared", Kind::Dir, 0o755).unwrap();
+    let victim = v.create(shared.ino, b"victim", Kind::File, 0o644).unwrap();
+    let local = v
+        .create(ROOT_INO, b"private.local", Kind::Dir, 0o700)
+        .unwrap();
+    let xattr_value = vec![0x5a; 64 << 10];
+    let xattr_names: Vec<Vec<u8>> = (0..16)
+        .map(|i| format!("security.batch-limit-{i:02}").into_bytes())
+        .collect();
+    for name in &xattr_names {
+        v.setxattr(victim.ino, name, &xattr_value, XattrSet::Create)
+            .unwrap();
+    }
+    v.sync().unwrap();
+
+    let before = dump(&v);
+    let journal_path = env
+        .state(state_name)
+        .join("volumes")
+        .join(branch.to_string())
+        .join("journal");
+    let journal_len = std::fs::metadata(&journal_path).unwrap().len();
+    assert_eq!(
+        errno(v.rename(
+            ROOT_INO,
+            b"shared",
+            ROOT_INO,
+            b"private.local",
+            RenameFlags {
+                noreplace: false,
+                exchange: true,
+            },
+        )),
+        Errno::TooBig
+    );
+
+    assert_eq!(dump(&v), before);
+    assert_eq!(v.lookup(ROOT_INO, b"shared").unwrap().ino, shared.ino);
+    assert_eq!(v.lookup(ROOT_INO, b"private.local").unwrap().ino, local.ino);
+    assert_eq!(v.getattr(victim.ino).unwrap().layer, Layer::Shared);
+    for name in &xattr_names {
+        assert_eq!(v.getxattr(victim.ino, name).unwrap(), xattr_value);
+    }
+    v.sync().unwrap();
+    assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), journal_len);
+    drop(v);
+
+    let v = env.rw(state_name, branch, 1, None);
+    assert_eq!(std::fs::metadata(&journal_path).unwrap().len(), journal_len);
+    assert_eq!(dump(&v), before);
+    assert_eq!(v.lookup(ROOT_INO, b"shared").unwrap().ino, shared.ino);
+    assert_eq!(v.lookup(ROOT_INO, b"private.local").unwrap().ino, local.ino);
+    assert_eq!(v.getattr(victim.ino).unwrap().layer, Layer::Shared);
+    for name in &xattr_names {
+        assert_eq!(v.getxattr(victim.ino, name).unwrap(), xattr_value);
+    }
+}
+
+#[test]
+fn rename_exchange_rejects_over_budget_subtree_without_mutation() {
+    let env = Env::new();
+    let branch = Uuid::new_v4();
+    let v = env.rw("exchange-budget", branch, 1, None);
+    let broad = v.create(ROOT_INO, b"broad", Kind::Dir, 0o755).unwrap();
+    // The first plan consumes the full node allowance. The second exchange
+    // plan must share that budget rather than starting from zero.
+    for i in 0..4095 {
+        let name = format!("f{i:05}");
+        v.create(broad.ino, name.as_bytes(), Kind::File, 0o644)
+            .unwrap();
+    }
+    let other = v.create(ROOT_INO, b"other", Kind::File, 0o600).unwrap();
+    let before = dump(&v);
+    assert_eq!(
+        errno(v.rename(
+            ROOT_INO,
+            b"broad",
+            ROOT_INO,
+            b"other",
+            RenameFlags {
+                noreplace: false,
+                exchange: true
+            }
+        )),
+        Errno::TooBig
+    );
+    assert_eq!(dump(&v), before);
+    assert_eq!(v.lookup(ROOT_INO, b"other").unwrap().ino, other.ino);
+    v.sync().unwrap();
+    drop(v);
+    let reopened = env.rw("exchange-budget", branch, 2, None);
+    assert_eq!(dump(&reopened), before);
+}
+
+#[test]
+fn rename_exchange_rejects_deep_generated_paths_without_mutation() {
+    let env = Env::new();
+    let branch = Uuid::new_v4();
+    let v = env.rw("exchange-deep-budget", branch, 1, None);
+    let deep = v.create(ROOT_INO, b"deep", Kind::Dir, 0o755).unwrap();
+    let component = [b'd'; 63];
+    let mut parent = deep.ino;
+    for _ in 0..190 {
+        parent = v.create(parent, &component, Kind::Dir, 0o755).unwrap().ino;
+    }
+    let leaf = v.create(parent, b"leaf", Kind::File, 0o644).unwrap();
+    v.write(leaf.ino, 0, b"still here").unwrap();
+    let other = v.create(ROOT_INO, b"other", Kind::File, 0o600).unwrap();
+    let before = dump(&v);
+
+    assert_eq!(
+        errno(v.rename(
+            ROOT_INO,
+            b"deep",
+            ROOT_INO,
+            b"other",
+            RenameFlags {
+                noreplace: false,
+                exchange: true
+            }
+        )),
+        Errno::TooBig
+    );
+    assert_eq!(dump(&v), before);
+    assert_eq!(v.lookup(ROOT_INO, b"deep").unwrap().ino, deep.ino);
+    assert_eq!(v.lookup(ROOT_INO, b"other").unwrap().ino, other.ino);
+    assert_eq!(read_all(&v, leaf.ino), b"still here");
+
+    v.sync().unwrap();
+    drop(v);
+    let reopened = env.rw("exchange-deep-budget", branch, 2, None);
+    assert_eq!(dump(&reopened), before);
+    assert_eq!(read_all(&reopened, leaf.ino), b"still here");
+}
+
+#[test]
+fn rename_exchange_rejects_xattr_heavy_relayer_without_mutation() {
+    let env = Env::new();
+    let branch = Uuid::new_v4();
+    let v = env.rw("exchange-xattr-budget", branch, 1, None);
+    let config = v
+        .create(ROOT_INO, b".dwfs.toml", Kind::File, 0o644)
+        .unwrap();
+    v.write(
+        config.ino,
+        0,
+        b"format = 1\n[exclude]\nadd = [\"*.local\"]\n",
+    )
+    .unwrap();
+    let shared = v.create(ROOT_INO, b"shared", Kind::Dir, 0o755).unwrap();
+    let file = v.create(shared.ino, b"file", Kind::File, 0o644).unwrap();
+    let value = vec![0x5a; 65_536];
+    for i in 0..129 {
+        let name = format!("large-{i:03}");
+        v.setxattr(file.ino, name.as_bytes(), &value, XattrSet::Create)
+            .unwrap();
+    }
+    let local = v
+        .create(ROOT_INO, b"private.local", Kind::Dir, 0o700)
+        .unwrap();
+    assert_eq!(v.getattr(shared.ino).unwrap().layer, Layer::Shared);
+    assert_eq!(v.getattr(local.ino).unwrap().layer, Layer::Local);
+    let before = dump(&v);
+
+    assert_eq!(
+        errno(v.rename(
+            ROOT_INO,
+            b"shared",
+            ROOT_INO,
+            b"private.local",
+            RenameFlags {
+                noreplace: false,
+                exchange: true
+            }
+        )),
+        Errno::TooBig
+    );
+    assert_eq!(dump(&v), before);
+    assert_eq!(v.lookup(ROOT_INO, b"shared").unwrap().ino, shared.ino);
+    assert_eq!(v.lookup(ROOT_INO, b"private.local").unwrap().ino, local.ino);
+    assert_eq!(v.getattr(shared.ino).unwrap().layer, Layer::Shared);
+    assert_eq!(v.getattr(local.ino).unwrap().layer, Layer::Local);
+    assert_eq!(v.listxattr(file.ino).unwrap().len(), 129);
+    assert_eq!(v.getxattr(file.ino, b"large-128").unwrap(), value);
+
+    v.sync().unwrap();
+    drop(v);
+    let reopened = env.rw("exchange-xattr-budget", branch, 2, None);
+    assert_eq!(dump(&reopened), before);
+    assert_eq!(reopened.listxattr(file.ino).unwrap().len(), 129);
+    assert_eq!(reopened.getxattr(file.ino, b"large-128").unwrap(), value);
+}
+
+#[test]
 fn unlinked_open_files_stay_readable_and_are_never_sealed() {
     let env = Env::new();
     let v = env.rw("a", Uuid::new_v4(), 1, None);

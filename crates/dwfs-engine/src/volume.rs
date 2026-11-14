@@ -40,7 +40,7 @@ use crate::crypto::{VolumeKeys, open_block};
 use crate::data::DataFiles;
 use crate::error::{Errno, Error, Result};
 use crate::ids::{BlockId, EntryId, NodeId, SnapshotId};
-use crate::journal::{Journal, JournalPut, Rec};
+use crate::journal::{Journal, JournalPut, PutBatchSize, Rec};
 use crate::model::{
     BLOCK_SIZE, BlockRef, Data, Dirent, Entry, INLINE_MAX, Ino, Inode, Kind, Layer, NAME_MAX,
     ROOT_INO, XATTR_VALUE_MAX, key, now_ns,
@@ -59,6 +59,14 @@ const WORKSPACE_CONFIG_MAX: u64 = 1 << 20;
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
 const SYMLINK_MAX: usize = 4096;
 const READ_AHEAD_BLOCKS: u64 = 16;
+// These are work limits, not a journal-frame size limit. The journal must
+// enforce its own serialized-frame bound independently.
+const RELAYER_MAX_NODES: usize = 4096;
+const RELAYER_MAX_METADATA_BYTES: usize = 8 << 20;
+const RELAYER_MAX_PATH_BYTES: usize = 1 << 20;
+const RELAYER_MAX_BLOCK_REFS: usize = 8192;
+const RELAYER_MAX_MUTATIONS: usize = 32_768;
+const RELAYER_SCAN_PAGE: usize = 64;
 pub(crate) const NODE_AAD: &[u8] = b"anastro dwfs v1 node";
 /// The empty tree before a new lineage's first seal; never stored.
 pub(crate) const EMPTY_ROOT: ChildRef = ChildRef {
@@ -341,8 +349,129 @@ pub(crate) struct State {
     pub journal: Option<Mutex<Journal>>,
     /// Multi-key metadata changes collect their journal writes here and emit
     /// one checksummed frame at the commit point.
-    journal_batch: Option<Vec<JournalPut>>,
+    journal_batch: Option<ActiveJournalBatch>,
     rules: Option<((Ino, u64, i64), Arc<Rules>)>,
+}
+
+struct ActiveJournalBatch {
+    puts: Vec<JournalPut>,
+    expected_size: PutBatchSize,
+}
+
+#[derive(Clone, Copy)]
+struct BatchKeyState {
+    ephemeral: bool,
+    local: bool,
+}
+
+/// Models the overlay membership changes made by an exchange and measures the
+/// exact journal records they will emit, without changing the live maps.
+struct JournalBatchPreflight<'a> {
+    state: &'a State,
+    keys: HashMap<Vec<u8>, BatchKeyState>,
+    size: PutBatchSize,
+}
+
+impl<'a> JournalBatchPreflight<'a> {
+    fn new(state: &'a State) -> Self {
+        Self {
+            state,
+            keys: HashMap::new(),
+            size: PutBatchSize::new(),
+        }
+    }
+
+    fn key_state(&mut self, key: &[u8]) -> &mut BatchKeyState {
+        let initial = BatchKeyState {
+            ephemeral: self.state.eph.contains_key(key),
+            local: self.state.local.contains_key(key),
+        };
+        self.keys.entry(key.to_vec()).or_insert(initial)
+    }
+
+    fn del(&mut self, key: &[u8]) -> Result<()> {
+        let local = {
+            let state = self.key_state(key);
+            if state.ephemeral {
+                state.ephemeral = false;
+                return Ok(());
+            }
+            if state.local {
+                state.local = false;
+                true
+            } else {
+                false
+            }
+        };
+        self.size.push(local, key, None)
+    }
+
+    fn set(&mut self, key: Vec<u8>, entry: &Entry, layer: &Layer) -> Result<()> {
+        match map_of(layer) {
+            Map::Eph => {
+                let removed_local = {
+                    let state = self.key_state(&key);
+                    state.ephemeral = true;
+                    std::mem::take(&mut state.local)
+                };
+                if removed_local {
+                    self.size.push(true, &key, None)?;
+                }
+            }
+            Map::Local => {
+                let state = self.key_state(&key);
+                state.ephemeral = false;
+                state.local = true;
+                let value = entry.encode();
+                self.size.push(true, &key, Some(&value))?;
+            }
+            Map::Shared => {
+                let removed_local = {
+                    let state = self.key_state(&key);
+                    state.ephemeral = false;
+                    std::mem::take(&mut state.local)
+                };
+                if removed_local {
+                    self.size.push(true, &key, None)?;
+                }
+                let value = entry.encode();
+                self.size.push(false, &key, Some(&value))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn put_inode(&mut self, ino: Ino, inode: &Inode) -> Result<()> {
+        self.set(
+            key::inode(ino),
+            &Entry::Inode(Box::new(inode.clone())),
+            &inode.layer,
+        )
+    }
+
+    fn add_dirent(
+        &mut self,
+        dir: Ino,
+        dir_layer: &Layer,
+        name: &[u8],
+        dirent: Dirent,
+        child_layer: &Layer,
+    ) -> Result<()> {
+        let layer = dirent_layer(dir_layer, child_layer);
+        self.set(key::dirent(dir, name), &Entry::Dirent(dirent), &layer)?;
+        if let Some(normalized) = names::nfc(name) {
+            self.set(
+                key::norm(dir, &normalized),
+                &Entry::Norm(name.to_vec()),
+                &layer,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> PutBatchSize {
+        self.size
+    }
 }
 
 struct RelayerDirentPlan {
@@ -363,6 +492,47 @@ struct RelayerNodePlan {
 
 struct RelayerPlan {
     nodes: Vec<RelayerNodePlan>,
+}
+
+#[derive(Default)]
+struct RelayerBudget {
+    nodes: usize,
+    metadata_bytes: usize,
+    path_bytes: usize,
+    block_refs: usize,
+    mutations: usize,
+}
+
+impl RelayerBudget {
+    fn charge(slot: &mut usize, amount: usize, limit: usize) -> Result<()> {
+        *slot = slot
+            .checked_add(amount)
+            .filter(|n| *n <= limit)
+            .ok_or(Errno::TooBig)?;
+        Ok(())
+    }
+
+    fn node(&mut self, path_bytes: usize) -> Result<()> {
+        Self::charge(&mut self.nodes, 1, RELAYER_MAX_NODES)?;
+        Self::charge(&mut self.path_bytes, path_bytes, RELAYER_MAX_PATH_BYTES)
+    }
+
+    fn metadata(&mut self, bytes: usize) -> Result<()> {
+        Self::charge(&mut self.metadata_bytes, bytes, RELAYER_MAX_METADATA_BYTES)
+    }
+
+    fn block_refs(&mut self, count: usize) -> Result<()> {
+        Self::charge(&mut self.block_refs, count, RELAYER_MAX_BLOCK_REFS)
+    }
+
+    fn mutations(&mut self, count: usize) -> Result<()> {
+        Self::charge(&mut self.mutations, count, RELAYER_MAX_MUTATIONS)
+    }
+
+    fn reserve<T>(items: &mut Vec<T>, additional: usize) -> Result<()> {
+        items.try_reserve(additional).map_err(|_| Errno::TooBig)?;
+        Ok(())
+    }
 }
 
 impl RelayerPlan {
@@ -395,6 +565,33 @@ impl RelayerPlan {
             }
         }
     }
+
+    fn preflight(&self, batch: &mut JournalBatchPreflight<'_>) -> Result<()> {
+        for node in &self.nodes {
+            let layer_changed = node.old_layer != node.inode.layer;
+            if layer_changed {
+                for (key, entry) in &node.own_keys {
+                    batch.del(key)?;
+                    batch.set(key.clone(), entry, &node.inode.layer)?;
+                }
+                batch.del(&key::inode(node.ino))?;
+            }
+            if layer_changed || node.old_nlink != node.inode.nlink {
+                batch.put_inode(node.ino, &node.inode)?;
+            }
+            for entry in &node.dirents {
+                let key = key::dirent(entry.dir, &entry.name);
+                batch.del(&key)?;
+                batch.set(key, &Entry::Dirent(entry.dirent), &entry.layer)?;
+                if let Some(normalized) = names::nfc(&entry.name) {
+                    let key = key::norm(entry.dir, &normalized);
+                    batch.del(&key)?;
+                    batch.set(key, &Entry::Norm(entry.name.clone()), &entry.layer)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl State {
@@ -417,6 +614,27 @@ impl State {
         }
     }
 
+    fn init_root(&mut self) {
+        let now = now_ns();
+        self.put_inode(
+            ROOT_INO,
+            Inode {
+                kind: Kind::Dir,
+                mode: 0o755,
+                nlink: 2,
+                size: 0,
+                mtime: now,
+                ctime: now,
+                btime: now,
+                generation: self.epoch,
+                layer: Layer::Shared,
+                parent: ROOT_INO,
+                name: Vec::new(),
+                data: Data::Inline(Vec::new()),
+            },
+        );
+    }
+
     fn read_workspace_config_size(size: u64) -> Result<usize> {
         if size > WORKSPACE_CONFIG_MAX {
             return Err(Error::Other(format!(
@@ -433,27 +651,55 @@ impl State {
             let Rec::Put { local, key, val } = r else {
                 panic!("only metadata puts may be journaled in a batch");
             };
-            batch.push(JournalPut { local, key, val });
+            batch.puts.push(JournalPut { local, key, val });
             return;
         }
         if let Some(j) = &self.journal {
-            j.lock().append(&r);
+            // Keep collecting every record for this in-memory operation after
+            // an auto-flush failure. The operation boundary reports the
+            // journal's sticky error, and sync retries only its unwritten
+            // suffix.
+            let _ = j.lock().append(&r);
         }
     }
 
-    fn begin_journal_batch(&mut self) {
-        assert!(self.journal_batch.replace(Vec::new()).is_none());
+    fn journal_status(&self) -> Result<()> {
+        match &self.journal {
+            Some(journal) => journal.lock().status(),
+            None => Ok(()),
+        }
+    }
+
+    fn begin_journal_batch(&mut self, expected_size: PutBatchSize) -> Result<()> {
+        let mut puts = Vec::new();
+        RelayerBudget::reserve(&mut puts, expected_size.mutations())?;
+        let batch = ActiveJournalBatch {
+            puts,
+            expected_size,
+        };
+        assert!(self.journal_batch.replace(batch).is_none());
+        Ok(())
     }
 
     fn commit_journal_batch(&mut self) {
-        let puts = self
+        let batch = self
             .journal_batch
             .take()
             .expect("a journal batch must be active");
+        let puts = batch.puts;
+        let actual_size = puts.iter().try_fold(PutBatchSize::new(), |mut size, put| {
+            size.push(put.local, &put.key, put.val.as_deref())?;
+            Ok::<_, Error>(size)
+        });
+        assert_eq!(
+            actual_size.expect("a preflighted journal batch stays within its limits"),
+            batch.expected_size,
+            "journal batch preflight must match the committed mutations"
+        );
         if !puts.is_empty()
             && let Some(j) = &self.journal
         {
-            j.lock().append(&Rec::PutBatch { puts });
+            let _ = j.lock().append(&Rec::PutBatch { puts });
         }
     }
 
@@ -621,6 +867,10 @@ impl State {
         if limit == 0 {
             return Ok(out);
         }
+        // Relayer scans use fixed-size pages. Reserving that page up front
+        // makes their tuple storage fallible instead of relying on Vec's
+        // aborting growth path under memory pressure.
+        RelayerBudget::reserve(&mut out, limit.min(RELAYER_SCAN_PAGE))?;
         tree::range(c, &self.root, &start, |k, v| {
             if !k.starts_with(prefix) {
                 return Ok(false);
@@ -972,11 +1222,61 @@ impl State {
         Ok(())
     }
 
-    /// Moves an inode (and, for a directory, its subtree, re-evaluating the
-    /// rules below it) to another layer (§13.5).
-    fn relayer(&mut self, c: &Ctx, ino: Ino, target: Layer, path: Vec<u8>) -> Result<()> {
-        self.plan_relayer(c, ino, target, path)?.apply(self);
-        Ok(())
+    fn charge_relayer_inode(budget: &mut RelayerBudget, inode: &Inode) -> Result<()> {
+        budget.metadata(inode.name.len())?;
+        match &inode.data {
+            Data::Inline(data) => budget.metadata(data.len()),
+            Data::Blocks(blocks) => {
+                let bytes = blocks
+                    .len()
+                    .checked_mul(std::mem::size_of::<Option<BlockRef>>())
+                    .ok_or(Errno::TooBig)?;
+                budget.metadata(bytes)?;
+                budget.block_refs(blocks.iter().filter(|block| block.is_some()).count())
+            }
+            Data::External => Ok(()),
+        }
+    }
+
+    fn plan_own_keys(
+        &self,
+        c: &Ctx,
+        ino: Ino,
+        budget: &mut RelayerBudget,
+    ) -> Result<Vec<(Vec<u8>, Entry)>> {
+        let mut keys = Vec::new();
+        for prefix in [key::xattrs(ino), key::blocks(ino)] {
+            let mut after = None;
+            loop {
+                let page = self.scan(c, &prefix, after.as_deref(), RELAYER_SCAN_PAGE)?;
+                if page.is_empty() {
+                    break;
+                }
+                let more = page.len() == RELAYER_SCAN_PAGE;
+                for (key, entry) in page {
+                    after = Some(key::rest(&key).to_vec());
+                    budget.metadata(key.len())?;
+                    match &entry {
+                        Entry::Xattr(value) => budget.metadata(value.len())?,
+                        Entry::Block(_) => budget.block_refs(1)?,
+                        _ => return Err(Error::corrupt("inode metadata key has wrong record")),
+                    }
+                    if key[0] == key::XATTR && names::xattr_stripped_from_snapshots(key::rest(&key))
+                    {
+                        continue;
+                    }
+                    // A delete can emit one journal put and a set can emit
+                    // two when it removes a local shadow before writing shared.
+                    budget.mutations(3)?;
+                    RelayerBudget::reserve(&mut keys, 1)?;
+                    keys.push((key, entry));
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+        Ok(keys)
     }
 
     /// Preloads every record needed to relayer a subtree. Applying the plan
@@ -988,23 +1288,22 @@ impl State {
         ino: Ino,
         target: Layer,
         path: Vec<u8>,
+        budget: &mut RelayerBudget,
     ) -> Result<RelayerPlan> {
-        let mut stack = vec![(ino, target, path, true)];
+        budget.node(path.len())?;
+        let mut stack = Vec::new();
+        RelayerBudget::reserve(&mut stack, 1)?;
+        stack.push((ino, target, path, true));
         let mut nodes = Vec::new();
         while let Some((ino, target, path, top)) = stack.pop() {
             let mut inode = self.inode(c, ino)?;
+            Self::charge_relayer_inode(budget, &inode)?;
             let old_layer = inode.layer.clone();
             let old_nlink = inode.nlink;
             let keep =
                 inode.layer == Layer::Ephemeral || (!top && !inode.is_dir() && inode.nlink > 1);
             let own_keys = if !keep && inode.layer != target {
-                self.own_keys(c, ino)?
-                    .into_iter()
-                    .filter(|(key, _)| {
-                        key[0] != key::XATTR
-                            || !names::xattr_stripped_from_snapshots(key::rest(key))
-                    })
-                    .collect()
+                self.plan_own_keys(c, ino, budget)?
             } else {
                 Vec::new()
             };
@@ -1020,42 +1319,79 @@ impl State {
                     None
                 };
                 let mut subdirs = 0;
-                for (key, entry) in self.scan(c, &key::dirents(ino), None, usize::MAX)? {
-                    let Entry::Dirent(dirent) = entry else {
-                        continue;
-                    };
-                    let name = key::rest(&key).to_vec();
-                    let child = self.inode(c, dirent.ino)?;
-                    let mut child_path = path.clone();
-                    child_path.push(b'/');
-                    child_path.extend_from_slice(&name);
-                    let child_target = match (&rules, child.kind) {
-                        (_, Kind::Fifo | Kind::Socket) => Layer::Ephemeral,
-                        (Some(rules), kind) if !rules.is_local(&child_path, kind == Kind::Dir) => {
-                            Layer::Shared
-                        }
-                        _ => Layer::Local,
-                    };
-                    let child_layer = if child.layer == Layer::Ephemeral
-                        || (!child.is_dir() && child.nlink > 1)
-                    {
-                        child.layer.clone()
-                    } else {
-                        child_target.clone()
-                    };
-                    if child.is_dir() && counted(&inode.layer, &child_layer) {
-                        subdirs += 1;
+                let prefix = key::dirents(ino);
+                let mut after = None;
+                loop {
+                    let page = self.scan(c, &prefix, after.as_deref(), RELAYER_SCAN_PAGE)?;
+                    if page.is_empty() {
+                        break;
                     }
-                    dirents.push(RelayerDirentPlan {
-                        dir: ino,
-                        name,
-                        dirent,
-                        layer: dirent_layer(&inode.layer, &child_layer),
-                    });
-                    stack.push((dirent.ino, child_target, child_path, false));
+                    let more = page.len() == RELAYER_SCAN_PAGE;
+                    for (key, entry) in page {
+                        after = Some(key::rest(&key).to_vec());
+                        let Entry::Dirent(dirent) = entry else {
+                            return Err(Error::corrupt("dirent key has wrong record"));
+                        };
+                        let name = key::rest(&key).to_vec();
+                        budget.metadata(name.len())?;
+                        let child_path_len = path
+                            .len()
+                            .checked_add(1)
+                            .and_then(|n| n.checked_add(name.len()))
+                            .ok_or(Errno::TooBig)?;
+                        budget.node(child_path_len)?;
+                        let mut child_path = Vec::new();
+                        RelayerBudget::reserve(&mut child_path, child_path_len)?;
+                        child_path.extend_from_slice(&path);
+                        child_path.push(b'/');
+                        child_path.extend_from_slice(&name);
+
+                        let child = self.inode(c, dirent.ino)?;
+                        let child_target = match (&rules, child.kind) {
+                            (_, Kind::Fifo | Kind::Socket) => Layer::Ephemeral,
+                            (Some(rules), kind)
+                                if !rules.is_local(&child_path, kind == Kind::Dir) =>
+                            {
+                                Layer::Shared
+                            }
+                            _ => Layer::Local,
+                        };
+                        let child_layer = if child.layer == Layer::Ephemeral
+                            || (!child.is_dir() && child.nlink > 1)
+                        {
+                            child.layer.clone()
+                        } else {
+                            child_target.clone()
+                        };
+                        if child.is_dir() && counted(&inode.layer, &child_layer) {
+                            subdirs += 1;
+                        }
+                        budget.mutations(3)?;
+                        if names::nfc(&name).is_some() {
+                            budget.mutations(3)?;
+                        }
+                        RelayerBudget::reserve(&mut dirents, 1)?;
+                        dirents.push(RelayerDirentPlan {
+                            dir: ino,
+                            name,
+                            dirent,
+                            layer: dirent_layer(&inode.layer, &child_layer),
+                        });
+                        RelayerBudget::reserve(&mut stack, 1)?;
+                        stack.push((dirent.ino, child_target, child_path, false));
+                    }
+                    if !more {
+                        break;
+                    }
                 }
                 inode.nlink = 2 + subdirs;
             }
+            if old_layer != inode.layer {
+                budget.mutations(3)?;
+            } else if old_nlink != inode.nlink {
+                budget.mutations(2)?;
+            }
+            RelayerBudget::reserve(&mut nodes, 1)?;
             nodes.push(RelayerNodePlan {
                 ino,
                 old_layer,
@@ -1260,29 +1596,27 @@ impl Volume {
 
         let mut st = None;
         if let (Some(dir), Some(branch)) = (&vol_dir, branch) {
-            let jpath = dir.join("journal");
-            if jpath.exists() {
-                match Journal::open(&jpath) {
-                    Ok((j, recs)) => {
-                        let ok = matches!(&recs[0], Rec::Header { org, lineage, branch: b, .. }
-                            if *org == o.org && *lineage == o.lineage && *b == branch);
-                        let mut s = State::new(epoch);
-                        if ok {
-                            s.replay(&c, recs)?;
-                        }
-                        if ok && s.base == o.base {
-                            s.journal = Some(Mutex::new(j));
-                            if s.epoch != epoch {
-                                s.log(Rec::Epoch { epoch });
-                                s.epoch = epoch;
-                            }
-                            st = Some(s);
-                        } else {
-                            tracing::warn!(branch = %branch, "local state is for another head; starting from the snapshot");
-                        }
-                    }
-                    Err(e) => tracing::warn!(%e, "unreadable journal; starting from the snapshot"),
+            let header = Journal::header(o.org, o.lineage, branch, o.base, epoch);
+            let (j, recs) = Journal::open_volume(dir, &header)?;
+            let header_only = recs.len() == 1;
+            let ok = matches!(&recs[0], Rec::Header { org, lineage, branch: b, .. }
+                if *org == o.org && *lineage == o.lineage && *b == branch);
+            let mut s = State::new(epoch);
+            if ok {
+                s.replay(&c, recs)?;
+            }
+            if ok && s.base == o.base {
+                s.journal = Some(Mutex::new(j));
+                if s.epoch != epoch {
+                    s.log(Rec::Epoch { epoch });
+                    s.epoch = epoch;
                 }
+                if header_only && s.base.is_none() {
+                    s.init_root();
+                }
+                st = Some(s);
+            } else {
+                tracing::warn!(branch = %branch, "local state is for another head; starting from the snapshot");
             }
             let mut s = match st {
                 Some(s) => s,
@@ -1294,28 +1628,11 @@ impl Volume {
                     }
                     let mut s = fresh(&c, &mut prefetch)?;
                     s.journal = Some(Mutex::new(Journal::create(
-                        &jpath,
-                        &Journal::header(o.org, o.lineage, branch, o.base, epoch),
+                        &dir.join("journal.v2"),
+                        &header,
                     )?));
                     if o.base.is_none() {
-                        let now = now_ns();
-                        s.put_inode(
-                            ROOT_INO,
-                            Inode {
-                                kind: Kind::Dir,
-                                mode: 0o755,
-                                nlink: 2,
-                                size: 0,
-                                mtime: now,
-                                ctime: now,
-                                btime: now,
-                                generation: epoch,
-                                layer: Layer::Shared,
-                                parent: ROOT_INO,
-                                name: Vec::new(),
-                                data: Data::Inline(Vec::new()),
-                            },
-                        );
+                        s.init_root();
                     }
                     s
                 }
@@ -1361,14 +1678,10 @@ impl Volume {
     /// seal, or the snapshot it was mounted from), so `dwfsd` can tell
     /// whether to resume it after a restart.
     pub fn local_head(state_dir: &Path, branch: Uuid) -> Result<Option<SnapshotId>> {
-        let path = state_dir
-            .join("volumes")
-            .join(branch.to_string())
-            .join("journal");
-        if !path.exists() {
+        let dir = state_dir.join("volumes").join(branch.to_string());
+        let Some((_, recs)) = Journal::open_volume_read_only(&dir)? else {
             return Ok(None);
-        }
-        let (_, recs) = Journal::open(&path)?;
+        };
         let mut head = None;
         for r in recs {
             match r {
@@ -1463,7 +1776,7 @@ impl Volume {
         if self.is_read_only() {
             return Err(Errno::ReadOnly.into());
         }
-        Ok(())
+        self.state.read().journal_status()
     }
 
     fn attr(&self, st: &State, ino: Ino, i: &Inode) -> Attr {
@@ -1683,8 +1996,10 @@ impl Volume {
         i.ctime = now;
         st.put_inode(ino, i);
         st.touched(ino);
+        let journal_status = st.journal_status();
         drop(st);
         self.touched.lock().insert(ino);
+        journal_status?;
         Ok(data.len() as u32)
     }
 
@@ -1724,7 +2039,9 @@ impl Volume {
         }
         i.ctime = now;
         st.put_inode(ino, i.clone());
-        Ok(self.attr(&st, ino, &i))
+        let attr = self.attr(&st, ino, &i);
+        st.journal_status()?;
+        Ok(attr)
     }
 
     fn new_inode(
@@ -1792,7 +2109,9 @@ impl Volume {
         dir.ctime = i.mtime;
         st.put_inode(parent, dir);
         st.touched(ino);
-        Ok(self.attr(&st, ino, &i))
+        let attr = self.attr(&st, ino, &i);
+        st.journal_status()?;
+        Ok(attr)
     }
 
     /// Creates a file, directory, FIFO or socket. Device nodes are the
@@ -1863,7 +2182,9 @@ impl Volume {
         dir.mtime = now;
         dir.ctime = now;
         st.put_inode(parent, dir);
-        Ok(self.attr(&st, ino, &i))
+        let attr = self.attr(&st, ino, &i);
+        st.journal_status()?;
+        Ok(attr)
     }
 
     fn touch_dir(st: &mut State, c: &Ctx, dir: Ino, nlink: i32) -> Result<()> {
@@ -1890,7 +2211,8 @@ impl Volume {
         }
         st.remove_dirent(c, parent, name)?;
         st.drop_link(c, d.ino, i)?;
-        Self::touch_dir(&mut st, c, parent, 0)
+        Self::touch_dir(&mut st, c, parent, 0)?;
+        st.journal_status()
     }
 
     pub fn rmdir(&self, parent: Ino, name: &[u8]) -> Result<()> {
@@ -1908,7 +2230,8 @@ impl Volume {
         let dir = st.inode(c, parent)?;
         st.remove_dirent(c, parent, name)?;
         st.purge(c, d.ino)?;
-        Self::touch_dir(&mut st, c, parent, -(counted(&dir.layer, &i.layer) as i32))
+        Self::touch_dir(&mut st, c, parent, -(counted(&dir.layer, &i.layer) as i32))?;
+        st.journal_status()
     }
 
     /// Renaming between layers moves the inode (and a directory's subtree)
@@ -1978,6 +2301,13 @@ impl Volume {
         if target != src.layer && !src.is_dir() && src.nlink > 1 {
             return Err(Errno::CrossDev.into());
         }
+        let relayer_plan = if target != src.layer {
+            let path = Self::child_path(&st, c, p2, n2)?;
+            let mut budget = RelayerBudget::default();
+            Some(st.plan_relayer(c, d.ino, target, path, &mut budget)?)
+        } else {
+            None
+        };
         if let Some(e) = existing {
             let dst = st.inode(c, e.ino)?;
             st.remove_dirent(c, p2, n2)?;
@@ -1989,13 +2319,8 @@ impl Volume {
             }
         }
         st.remove_dirent(c, p1, n1)?;
-        if target != src.layer {
-            let mut path = st.path_of(c, p2)?;
-            if !path.is_empty() {
-                path.push(b'/');
-            }
-            path.extend_from_slice(n2);
-            st.relayer(c, d.ino, target, path)?;
+        if let Some(plan) = relayer_plan {
+            plan.apply(&mut st);
         }
         let mut src = st.inode(c, d.ino)?;
         if src.is_dir() {
@@ -2024,7 +2349,7 @@ impl Volume {
                 Self::touch_dir(&mut st, c, p2, 0)?;
             }
         }
-        Ok(())
+        st.journal_status()
     }
 
     /// Atomically swaps two existing directory entries. All lookups and
@@ -2078,10 +2403,34 @@ impl Volume {
             return Err(Errno::CrossDev.into());
         }
 
+        let before_left = i32::from(src.is_dir() && counted(&dir1.layer, &src.layer));
+        let after_left = i32::from(dst.is_dir() && counted(&dir1.layer, &dst_target));
+        let before_right = i32::from(dst.is_dir() && counted(&dir2.layer, &dst.layer));
+        let after_right = i32::from(src.is_dir() && counted(&dir2.layer, &src_target));
+        let left_delta = after_left - before_left;
+        let right_delta = after_right - before_right;
+        let (dir1_nlink, dir2_nlink) = if p1 == p2 {
+            (
+                Self::adjust_nlink(dir1.nlink, left_delta + right_delta)?,
+                None,
+            )
+        } else {
+            let dir1_nlink = Self::adjust_nlink(dir1.nlink, left_delta)?;
+            let dir2_nlink = Self::adjust_nlink(dir2.nlink, right_delta)?;
+            (dir1_nlink, Some(dir2_nlink))
+        };
+
         let src_path = Self::child_path(&st, c, p2, n2)?;
         let dst_path = Self::child_path(&st, c, p1, n1)?;
-        let src_plan = st.plan_relayer(c, left.ino, src_target, src_path)?;
-        let dst_plan = st.plan_relayer(c, right.ino, dst_target, dst_path)?;
+        let mut budget = RelayerBudget::default();
+        let normalized_names =
+            usize::from(names::nfc(n1).is_some()) + usize::from(names::nfc(n2).is_some());
+        let fixed_mutations = if p1 == p2 { 12usize } else { 14usize }
+            .checked_add(normalized_names.checked_mul(3).ok_or(Errno::TooBig)?)
+            .ok_or(Errno::TooBig)?;
+        budget.mutations(fixed_mutations)?;
+        let src_plan = st.plan_relayer(c, left.ino, src_target, src_path, &mut budget)?;
+        let dst_plan = st.plan_relayer(c, right.ino, dst_target, dst_path, &mut budget)?;
         let mut src_after = src_plan.top_inode().clone();
         let mut dst_after = dst_plan.top_inode().clone();
         let left_norm = Self::matching_norm_key(&st, c, p1, n1)?;
@@ -2099,26 +2448,56 @@ impl Volume {
         src_after.ctime = now;
         dst_after.ctime = now;
 
-        let before_left = i32::from(src.is_dir() && counted(&dir1.layer, &src.layer));
-        let after_left = i32::from(dst_after.is_dir() && counted(&dir1.layer, &dst_after.layer));
-        let before_right = i32::from(dst.is_dir() && counted(&dir2.layer, &dst.layer));
-        let after_right = i32::from(src_after.is_dir() && counted(&dir2.layer, &src_after.layer));
-        let left_delta = after_left - before_left;
-        let right_delta = after_right - before_right;
-        if p1 == p2 {
-            dir1.nlink = Self::adjust_nlink(dir1.nlink, left_delta + right_delta);
-            dir1.mtime = now;
-            dir1.ctime = now;
-        } else {
-            dir1.nlink = Self::adjust_nlink(dir1.nlink, left_delta);
-            dir1.mtime = now;
-            dir1.ctime = now;
-            dir2.nlink = Self::adjust_nlink(dir2.nlink, right_delta);
+        dir1.nlink = dir1_nlink;
+        dir1.mtime = now;
+        dir1.ctime = now;
+        if let Some(nlink) = dir2_nlink {
+            dir2.nlink = nlink;
             dir2.mtime = now;
             dir2.ctime = now;
         }
 
-        st.begin_journal_batch();
+        let batch_size = {
+            let mut batch = JournalBatchPreflight::new(&st);
+            batch.del(&key::dirent(p1, n1))?;
+            if let Some(key) = &left_norm {
+                batch.del(key)?;
+            }
+            batch.del(&key::dirent(p2, n2))?;
+            if let Some(key) = &right_norm {
+                batch.del(key)?;
+            }
+            src_plan.preflight(&mut batch)?;
+            dst_plan.preflight(&mut batch)?;
+            batch.put_inode(left.ino, &src_after)?;
+            batch.put_inode(right.ino, &dst_after)?;
+            batch.add_dirent(
+                p1,
+                &dir1.layer,
+                n1,
+                Dirent {
+                    ino: right.ino,
+                    kind: dst_after.kind,
+                },
+                &dst_after.layer,
+            )?;
+            batch.add_dirent(
+                p2,
+                &dir2.layer,
+                n2,
+                Dirent {
+                    ino: left.ino,
+                    kind: src_after.kind,
+                },
+                &src_after.layer,
+            )?;
+            batch.put_inode(p1, &dir1)?;
+            if p1 != p2 {
+                batch.put_inode(p2, &dir2)?;
+            }
+            batch.finish()
+        };
+        st.begin_journal_batch(batch_size)?;
         st.del(&key::dirent(p1, n1));
         if let Some(key) = left_norm {
             st.del(&key);
@@ -2156,7 +2535,7 @@ impl Volume {
             st.put_inode(p2, dir2);
         }
         st.commit_journal_batch();
-        Ok(())
+        st.journal_status()
     }
 
     fn parent_is_inside(st: &State, c: &Ctx, mut parent: Ino, dir: Ino) -> Result<bool> {
@@ -2189,8 +2568,14 @@ impl Volume {
         Ok(matches!(st.get(c, &key)?, Some(Entry::Norm(canon)) if canon == name).then_some(key))
     }
 
-    fn adjust_nlink(nlink: u32, delta: i32) -> u32 {
-        (i64::from(nlink) + i64::from(delta)).max(0) as u32
+    fn adjust_nlink(nlink: u32, delta: i32) -> Result<u32> {
+        nlink.checked_add_signed(delta).ok_or_else(|| {
+            if delta < 0 {
+                Error::corrupt("directory link count underflow")
+            } else {
+                Errno::TooManyLinks.into()
+            }
+        })
     }
 
     pub fn getxattr(&self, ino: Ino, name: &[u8]) -> Result<Vec<u8>> {
@@ -2240,7 +2625,7 @@ impl Volume {
         st.set(k, Entry::Xattr(value.to_vec()), &layer);
         i.ctime = now_ns();
         st.put_inode(ino, i);
-        Ok(())
+        st.journal_status()
     }
 
     pub fn removexattr(&self, ino: Ino, name: &[u8]) -> Result<()> {
@@ -2255,7 +2640,7 @@ impl Volume {
         st.del(&k);
         i.ctime = now_ns();
         st.put_inode(ino, i);
-        Ok(())
+        st.journal_status()
     }
 
     /// Counts an open file handle: an unlinked file stays readable until
@@ -2282,7 +2667,7 @@ impl Volume {
                 st.purge(c, ino)?;
             }
         }
-        Ok(())
+        st.journal_status()
     }
 
     /// `fsync` means locally durable (§13.6): the file's data, then the
@@ -2435,8 +2820,120 @@ impl Drop for Volume {
 }
 
 #[cfg(test)]
-mod config_read_tests {
+mod tests {
     use super::*;
+    use crate::crypto::Key32;
+
+    struct TestMount {
+        dir: tempfile::TempDir,
+        org: Uuid,
+        lineage: Uuid,
+        branch: Uuid,
+        lmk: Key32,
+        ock: Key32,
+    }
+
+    impl TestMount {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                org: Uuid::new_v4(),
+                lineage: Uuid::new_v4(),
+                branch: Uuid::new_v4(),
+                lmk: Key32::generate(),
+                ock: Key32::generate(),
+            }
+        }
+
+        fn mount(&self) -> Volume {
+            Volume::mount(VolumeOptions {
+                state_dir: self.dir.path().to_owned(),
+                org: self.org,
+                lineage: self.lineage,
+                mode: Mode::ReadWrite {
+                    branch: self.branch,
+                    epoch: 1,
+                },
+                base: None,
+                keys: VolumeKeys::new(&self.lmk, Some(&self.ock)),
+                remote: None,
+                locations: None,
+                pack_size: PackSize::default(),
+                cache: CacheLimits::default(),
+                owner: Owner::default(),
+                compact_journal_at: DEFAULT_COMPACT_AT,
+            })
+            .unwrap()
+        }
+
+        fn journal_path(&self) -> PathBuf {
+            self.dir
+                .path()
+                .join("volumes")
+                .join(self.branch.to_string())
+                .join("journal.v2")
+        }
+    }
+
+    struct ExchangeTree {
+        parent: Ino,
+        left: Ino,
+        right: Ino,
+    }
+
+    fn exchange_tree(volume: &Volume) -> ExchangeTree {
+        let left = volume
+            .create(ROOT_INO, b"left", Kind::Dir, 0o755)
+            .unwrap()
+            .ino;
+        volume.create(left, b"child", Kind::File, 0o644).unwrap();
+        let parent = volume
+            .create(ROOT_INO, b"parent", Kind::Dir, 0o755)
+            .unwrap()
+            .ino;
+        let right = volume
+            .create(parent, b"right", Kind::File, 0o600)
+            .unwrap()
+            .ino;
+        ExchangeTree {
+            parent,
+            left,
+            right,
+        }
+    }
+
+    fn set_nlinks(volume: &Volume, values: &[(Ino, u32)]) {
+        let mut state = volume.state.write();
+        for &(ino, nlink) in values {
+            let mut inode = state.inode(&volume.c, ino).unwrap();
+            inode.nlink = nlink;
+            state.put_inode(ino, inode);
+        }
+    }
+
+    type Metadata = (
+        BTreeMap<Vec<u8>, Option<Entry>>,
+        BTreeMap<Vec<u8>, Entry>,
+        BTreeMap<Vec<u8>, Entry>,
+    );
+
+    fn metadata(volume: &Volume) -> Metadata {
+        let state = volume.state.read();
+        (state.shared.clone(), state.local.clone(), state.eph.clone())
+    }
+
+    fn exchange(volume: &Volume, parent: Ino) -> Result<()> {
+        volume.rename(
+            ROOT_INO,
+            b"left",
+            parent,
+            b"right",
+            RenameFlags {
+                noreplace: false,
+                exchange: true,
+            },
+        )
+    }
 
     #[test]
     fn workspace_config_rejects_huge_declared_size_before_reading() {
@@ -2446,5 +2943,205 @@ mod config_read_tests {
                 .to_string()
                 .contains("1048576-byte configuration limit")
         );
+    }
+
+    #[test]
+    fn auto_flush_failure_reaches_the_volume_operation_and_replays_after_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let org = Uuid::new_v4();
+        let lineage = Uuid::new_v4();
+        let branch = Uuid::new_v4();
+        let lmk = Key32::generate();
+        let ock = Key32::generate();
+        let options = || VolumeOptions {
+            state_dir: state_dir.clone(),
+            org,
+            lineage,
+            mode: Mode::ReadWrite { branch, epoch: 1 },
+            base: None,
+            keys: VolumeKeys::new(&lmk, Some(&ock)),
+            remote: None,
+            locations: None,
+            pack_size: PackSize::default(),
+            cache: CacheLimits {
+                memory_bytes: 4 << 20,
+                disk_bytes: 64 << 20,
+            },
+            owner: Owner { uid: 501, gid: 20 },
+            compact_journal_at: DEFAULT_COMPACT_AT,
+        };
+        let volume = Volume::mount(options()).unwrap();
+        let control = volume
+            .state
+            .read()
+            .journal
+            .as_ref()
+            .unwrap()
+            .lock()
+            .fail_writes_after(8);
+        let value = vec![0x5a; XATTR_VALUE_MAX];
+        let mut failed_name = None;
+        for index in 0..32 {
+            let name = format!("security.partial-{index}");
+            match volume.setxattr(ROOT_INO, name.as_bytes(), &value, XattrSet::Any) {
+                Ok(()) => {}
+                Err(Error::Io(_)) => {
+                    failed_name = Some(name);
+                    break;
+                }
+                Err(error) => panic!("unexpected volume error: {error}"),
+            }
+        }
+        let failed_name = failed_name.expect("the test must cross the auto-flush threshold");
+        assert!(matches!(
+            volume.create(ROOT_INO, b"blocked", Kind::File, 0o600),
+            Err(Error::Io(_))
+        ));
+
+        control.recover();
+        volume.sync().unwrap();
+        assert_eq!(
+            volume.getxattr(ROOT_INO, failed_name.as_bytes()).unwrap(),
+            value
+        );
+        drop(volume);
+
+        let reopened = Volume::mount(options()).unwrap();
+        assert_eq!(
+            reopened.getxattr(ROOT_INO, failed_name.as_bytes()).unwrap(),
+            value
+        );
+        assert!(matches!(
+            reopened.lookup(ROOT_INO, b"blocked"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+    }
+    #[test]
+    fn relayer_budget_uses_checked_counters() {
+        let mut budget = RelayerBudget::default();
+        budget.block_refs(RELAYER_MAX_BLOCK_REFS).unwrap();
+        assert!(matches!(
+            budget.block_refs(1),
+            Err(Error::Fs(Errno::TooBig))
+        ));
+
+        let mut counter = usize::MAX;
+        assert!(matches!(
+            RelayerBudget::charge(&mut counter, 1, usize::MAX),
+            Err(Error::Fs(Errno::TooBig))
+        ));
+    }
+
+    #[test]
+    fn exchange_nlink_adjustment_accepts_exact_boundaries() {
+        assert_eq!(Volume::adjust_nlink(1, -1).unwrap(), 0);
+        assert_eq!(Volume::adjust_nlink(u32::MAX - 1, 1).unwrap(), u32::MAX);
+        assert_eq!(Volume::adjust_nlink(0, 0).unwrap(), 0);
+        assert_eq!(Volume::adjust_nlink(u32::MAX, 0).unwrap(), u32::MAX);
+    }
+
+    #[test]
+    fn exchange_nlink_underflow_is_atomic_across_sync_and_reopen() {
+        let fixture = TestMount::new();
+        let volume = fixture.mount();
+        let tree = exchange_tree(&volume);
+        set_nlinks(&volume, &[(ROOT_INO, 0)]);
+        volume.sync().unwrap();
+        let before_metadata = metadata(&volume);
+        let before_journal = std::fs::read(fixture.journal_path()).unwrap();
+
+        let error = exchange(&volume, tree.parent).unwrap_err();
+        assert!(
+            matches!(&error, Error::Corrupt(message) if message == "directory link count underflow")
+        );
+        assert_eq!(error.errno(), libc::EIO);
+        assert_eq!(metadata(&volume), before_metadata);
+        assert_eq!(volume.lookup(ROOT_INO, b"left").unwrap().ino, tree.left);
+        assert_eq!(
+            volume.lookup(tree.parent, b"right").unwrap().ino,
+            tree.right
+        );
+        assert_eq!(volume.parent(tree.left).unwrap(), ROOT_INO);
+        volume.sync().unwrap();
+        assert_eq!(
+            std::fs::read(fixture.journal_path()).unwrap(),
+            before_journal
+        );
+
+        drop(volume);
+        let reopened = fixture.mount();
+        assert_eq!(metadata(&reopened), before_metadata);
+        assert_eq!(reopened.getattr(ROOT_INO).unwrap().nlink, 0);
+        assert_eq!(reopened.lookup(ROOT_INO, b"left").unwrap().ino, tree.left);
+        assert_eq!(
+            reopened.lookup(tree.parent, b"right").unwrap().ino,
+            tree.right
+        );
+    }
+
+    #[test]
+    fn exchange_nlink_overflow_is_atomic_across_sync_and_reopen() {
+        let fixture = TestMount::new();
+        let volume = fixture.mount();
+        let tree = exchange_tree(&volume);
+        set_nlinks(&volume, &[(tree.parent, u32::MAX)]);
+        volume.sync().unwrap();
+        let before_metadata = metadata(&volume);
+        let before_journal = std::fs::read(fixture.journal_path()).unwrap();
+
+        let error = exchange(&volume, tree.parent).unwrap_err();
+        assert!(matches!(error, Error::Fs(Errno::TooManyLinks)));
+        assert_eq!(metadata(&volume), before_metadata);
+        assert_eq!(volume.lookup(ROOT_INO, b"left").unwrap().ino, tree.left);
+        assert_eq!(
+            volume.lookup(tree.parent, b"right").unwrap().ino,
+            tree.right
+        );
+        assert_eq!(volume.parent(tree.left).unwrap(), ROOT_INO);
+        volume.sync().unwrap();
+        assert_eq!(
+            std::fs::read(fixture.journal_path()).unwrap(),
+            before_journal
+        );
+
+        drop(volume);
+        let reopened = fixture.mount();
+        assert_eq!(metadata(&reopened), before_metadata);
+        assert_eq!(reopened.getattr(tree.parent).unwrap().nlink, u32::MAX);
+        assert_eq!(reopened.lookup(ROOT_INO, b"left").unwrap().ino, tree.left);
+        assert_eq!(
+            reopened.lookup(tree.parent, b"right").unwrap().ino,
+            tree.right
+        );
+    }
+
+    #[test]
+    fn exchange_nlink_boundaries_survive_sync_and_reopen() {
+        let fixture = TestMount::new();
+        let volume = fixture.mount();
+        let tree = exchange_tree(&volume);
+        set_nlinks(&volume, &[(ROOT_INO, 1), (tree.parent, u32::MAX - 1)]);
+
+        exchange(&volume, tree.parent).unwrap();
+        assert_eq!(volume.getattr(ROOT_INO).unwrap().nlink, 0);
+        assert_eq!(volume.getattr(tree.parent).unwrap().nlink, u32::MAX);
+        assert_eq!(volume.lookup(ROOT_INO, b"left").unwrap().ino, tree.right);
+        assert_eq!(volume.lookup(tree.parent, b"right").unwrap().ino, tree.left);
+        assert_eq!(volume.parent(tree.left).unwrap(), tree.parent);
+        volume.sync().unwrap();
+        let after_metadata = metadata(&volume);
+
+        drop(volume);
+        let reopened = fixture.mount();
+        assert_eq!(metadata(&reopened), after_metadata);
+        assert_eq!(reopened.getattr(ROOT_INO).unwrap().nlink, 0);
+        assert_eq!(reopened.getattr(tree.parent).unwrap().nlink, u32::MAX);
+        assert_eq!(reopened.lookup(ROOT_INO, b"left").unwrap().ino, tree.right);
+        assert_eq!(
+            reopened.lookup(tree.parent, b"right").unwrap().ino,
+            tree.left
+        );
+        assert_eq!(reopened.parent(tree.left).unwrap(), tree.parent);
     }
 }

@@ -13,6 +13,7 @@ pub enum Errno {
     NameTooLong,
     Inval,
     CrossDev,
+    TooManyLinks,
     NoAttr,
     Range,
     FileTooBig,
@@ -33,6 +34,7 @@ impl Errno {
             Errno::NameTooLong => libc::ENAMETOOLONG,
             Errno::Inval => libc::EINVAL,
             Errno::CrossDev => libc::EXDEV,
+            Errno::TooManyLinks => libc::EMLINK,
             #[cfg(target_os = "linux")]
             Errno::NoAttr => libc::ENODATA,
             #[cfg(not(target_os = "linux"))]

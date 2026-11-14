@@ -421,7 +421,7 @@ impl Volume {
                 .as_ref()
                 .expect("read-write volumes have a journal")
                 .lock();
-            j.append(&Rec::Sealed { snapshot: id });
+            j.append(&Rec::Sealed { snapshot: id })?;
             j.sync()?;
         }
         st.base = Some(id);

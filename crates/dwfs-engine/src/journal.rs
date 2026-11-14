@@ -8,25 +8,130 @@
 //! point: the overlay before it is in that snapshot. Writes are buffered
 //! (NFS `UNSTABLE`); [`Journal::sync`] makes them durable (`fsync`,
 //! `F_FULLFSYNC` on macOS).
+//!
+//! Version 2 uses `journal.v2`. Migration first writes that file and an
+//! archival `journal.v1`, then atomically replaces the old `journal` with a
+//! v1 header and a rollback guard. The guard is a record old readers can
+//! decode, but it names a deliberately nonexistent snapshot. An old binary
+//! therefore fails the mount instead of replaying stale v1 state. Until the
+//! guarded `journal` is installed, the old journal remains authoritative and
+//! a retry rebuilds both versioned files from it. Once it is installed,
+//! `journal.v2` is authoritative and its absence is a hard error.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::error::{Error, Result};
+use crate::error::{Errno, Error, Result};
 use crate::ids::SnapshotId;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const LEGACY_VERSION: u32 = 1;
+const JOURNAL: &str = "journal.v2";
+const LEGACY_JOURNAL: &str = "journal";
+const LEGACY_ARCHIVE: &str = "journal.v1";
+const ROLLBACK_GUARD_SNAPSHOT: SnapshotId = SnapshotId([0xff; 32]);
+const ROLLBACK_TOMBSTONE: &[u8] = b"DWFS journal v2 rollback guard\n";
 const FLUSH_AT: usize = 1 << 20;
+/// Keep atomic metadata frames small enough to decode without a large
+/// allocation and far below the `u32` frame-length ceiling.
+pub(crate) const MAX_PUT_BATCH_PAYLOAD: usize = 1 << 20;
+pub(crate) const MAX_PUT_BATCH_MUTATIONS: usize = 4096;
+trait JournalFile: Write + Send {
+    fn sync_data(&self) -> io::Result<()>;
+}
+impl JournalFile for File {
+    fn sync_data(&self) -> io::Result<()> {
+        File::sync_data(self)
+    }
+}
+struct WriteFailure {
+    kind: io::ErrorKind,
+    message: String,
+    /// End of the frame that was being flushed when the write failed.
+    through: usize,
+}
+impl WriteFailure {
+    fn error(&self) -> Error {
+        io::Error::new(self.kind, self.message.clone()).into()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct JournalPut {
     pub local: bool,
     pub key: Vec<u8>,
     pub val: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PutBatchSize {
+    mutations: usize,
+    puts_payload: usize,
+}
+
+#[derive(Serialize)]
+struct JournalPutRef<'a> {
+    local: bool,
+    key: &'a [u8],
+    val: Option<&'a [u8]>,
+}
+
+impl PutBatchSize {
+    pub(crate) fn new() -> Self {
+        Self {
+            mutations: 0,
+            puts_payload: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, local: bool, key: &[u8], val: Option<&[u8]>) -> Result<()> {
+        let mutations = self.mutations.checked_add(1).ok_or(Errno::TooBig)?;
+        if mutations > MAX_PUT_BATCH_MUTATIONS {
+            return Err(Errno::TooBig.into());
+        }
+        let put = JournalPutRef { local, key, val };
+        let put_len = postcard::experimental::serialized_size(&put).map_err(Error::from)?;
+        let puts_payload = self
+            .puts_payload
+            .checked_add(put_len)
+            .ok_or(Errno::TooBig)?;
+        let encoded_len = Self::encoded_len_for(mutations, puts_payload)?;
+        if encoded_len > MAX_PUT_BATCH_PAYLOAD {
+            return Err(Errno::TooBig.into());
+        }
+        self.mutations = mutations;
+        self.puts_payload = puts_payload;
+        Ok(())
+    }
+
+    pub(crate) fn mutations(self) -> usize {
+        self.mutations
+    }
+
+    fn encoded_len_for(mutations: usize, puts_payload: usize) -> Result<usize> {
+        // An empty batch supplies the enum discriminant and empty Vec prefix.
+        // Replace that prefix with the prefix for the actual mutation count.
+        let empty = postcard::experimental::serialized_size(&Rec::PutBatch { puts: Vec::new() })?;
+        let empty_len = postcard::experimental::serialized_size(&0usize)?;
+        let mutations_len = postcard::experimental::serialized_size(&mutations)?;
+        empty
+            .checked_sub(empty_len)
+            .and_then(|n| n.checked_add(mutations_len))
+            .and_then(|n| n.checked_add(puts_payload))
+            .ok_or_else(|| Errno::TooBig.into())
+    }
+
+    fn from_puts(puts: &[JournalPut]) -> Result<Self> {
+        let mut size = Self::new();
+        for put in puts {
+            size.push(put.local, &put.key, put.val.as_deref())?;
+        }
+        Ok(size)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,30 +176,47 @@ pub(crate) enum Rec {
 
 pub(crate) struct Journal {
     path: PathBuf,
-    file: File,
+    file: Box<dyn JournalFile>,
     buf: Vec<u8>,
+    written: usize,
+    failed: Option<WriteFailure>,
     len: u64,
 }
 
 impl Journal {
     pub fn create(path: &Path, header: &Rec) -> Result<Self> {
-        let tmp = path.with_extension("tmp");
+        Self::replace(path, std::slice::from_ref(header))
+    }
+
+    fn replace(path: &Path, recs: &[Rec]) -> Result<Self> {
+        let tmp = path.with_file_name(format!(
+            "{}.tmp",
+            path.file_name().unwrap().to_string_lossy()
+        ));
         let mut j = Self {
             path: path.to_owned(),
-            file: File::create(&tmp)?,
+            file: Box::new(File::create(&tmp)?),
             buf: Vec::new(),
+            written: 0,
+            failed: None,
             len: 0,
         };
-        j.append(header);
+        for rec in recs {
+            j.append(rec)?;
+        }
         j.sync()?;
         fs::rename(&tmp, path)?;
         crate::store::sync_dir(path.parent().unwrap());
-        j.file = OpenOptions::new().append(true).open(path)?;
+        j.file = Box::new(OpenOptions::new().append(true).open(path)?);
         Ok(j)
     }
 
     /// Reads every intact record and truncates a torn tail.
     pub fn open(path: &Path) -> Result<(Self, Vec<Rec>)> {
+        Self::open_version(path, VERSION)
+    }
+
+    fn open_version(path: &Path, version: u32) -> Result<(Self, Vec<Rec>)> {
         let mut bytes = Vec::new();
         File::open(path)?.read_to_end(&mut bytes)?;
         let mut recs = Vec::new();
@@ -121,19 +243,173 @@ impl Journal {
             f.sync_all()?;
         }
         match recs.first() {
-            Some(Rec::Header { version, .. }) if *version == VERSION => {}
+            Some(Rec::Header { version: found, .. }) if *found == version => {}
             _ => return Err(Error::corrupt("journal header")),
         }
         let file = OpenOptions::new().append(true).open(path)?;
         Ok((
             Self {
                 path: path.to_owned(),
-                file,
+                file: Box::new(file),
                 buf: Vec::new(),
+                written: 0,
+                failed: None,
                 len: at as u64,
             },
             recs,
         ))
+    }
+
+    /// Opens the current journal, migrating an old `journal` if necessary.
+    /// Installing the guarded legacy pathname is the migration commit point.
+    pub fn open_volume(dir: &Path, header: &Rec) -> Result<(Self, Vec<Rec>)> {
+        let path = dir.join(JOURNAL);
+        let legacy_path = dir.join(LEGACY_JOURNAL);
+        let archive_path = dir.join(LEGACY_ARCHIVE);
+
+        if legacy_path.exists() {
+            let (_, legacy) = Self::open_version(&legacy_path, LEGACY_VERSION)?;
+            if Self::has_rollback_guard(&legacy) {
+                if !archive_path.exists() {
+                    return Err(Error::Format(format!(
+                        "DWFS journal migration is incomplete: {} is missing",
+                        archive_path.display()
+                    )));
+                }
+                return Self::open(&path).map_err(|e| {
+                    Error::Format(format!(
+                        "DWFS journal v2 is required after migration; refusing rollback: {e}"
+                    ))
+                });
+            }
+            return Self::migrate(dir, &legacy);
+        }
+
+        if path.exists() {
+            let (journal, recs) = Self::open(&path)?;
+            Self::install_rollback_barrier(dir, &recs)?;
+            return Ok((journal, recs));
+        }
+
+        let journal = Self::replace(&path, std::slice::from_ref(header))?;
+        let recs = vec![header.clone()];
+        Self::install_rollback_barrier(dir, &recs)?;
+        Ok((journal, recs))
+    }
+
+    /// Reads the authoritative journal without changing its on-disk version.
+    pub fn open_volume_read_only(dir: &Path) -> Result<Option<(Self, Vec<Rec>)>> {
+        let legacy_path = dir.join(LEGACY_JOURNAL);
+        let path = dir.join(JOURNAL);
+        if legacy_path.exists() {
+            let (_, legacy) = Self::open_version(&legacy_path, LEGACY_VERSION)?;
+            if Self::has_rollback_guard(&legacy) {
+                return Self::open(&path).map(Some).map_err(|e| {
+                    Error::Format(format!(
+                        "DWFS journal v2 is required after migration; refusing rollback: {e}"
+                    ))
+                });
+            }
+            return Self::open_version(&legacy_path, LEGACY_VERSION).map(Some);
+        }
+        if path.exists() {
+            return Self::open(&path).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn migrate(dir: &Path, legacy: &[Rec]) -> Result<(Self, Vec<Rec>)> {
+        let recs = Self::with_header_version(legacy, VERSION)?;
+        let journal = Self::replace(&dir.join(JOURNAL), &recs)?;
+        Self::install_rollback_barrier(dir, &recs)?;
+        Ok((journal, recs))
+    }
+
+    fn install_rollback_barrier(dir: &Path, current: &[Rec]) -> Result<()> {
+        let legacy = Self::with_header_version(current, LEGACY_VERSION)?;
+        Self::replace(&dir.join(LEGACY_ARCHIVE), &legacy)?;
+
+        let header = legacy
+            .first()
+            .ok_or_else(|| Error::corrupt("empty journal"))?
+            .clone();
+        Self::install_rollback_tombstone(dir, &header)?;
+        let guard = Self::rollback_guard(&header)?;
+        Self::replace(&dir.join(LEGACY_JOURNAL), &[header, guard])?;
+        Ok(())
+    }
+
+    fn install_rollback_tombstone(dir: &Path, header: &Rec) -> Result<()> {
+        let Rec::Header { org, .. } = header else {
+            return Err(Error::corrupt("journal header"));
+        };
+        let state_dir = dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| Error::corrupt("journal path"))?;
+        let path = state_dir
+            .join("orgs")
+            .join(org.to_string())
+            .join("snap")
+            .join(ROLLBACK_GUARD_SNAPSHOT.to_string());
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(ROLLBACK_TOMBSTONE)?;
+                file.sync_all()?;
+                crate::store::sync_dir(path.parent().unwrap());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if fs::read(&path)? != ROLLBACK_TOMBSTONE {
+                    return Err(Error::Format(format!(
+                        "reserved DWFS rollback guard object already exists: {}",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    fn with_header_version(recs: &[Rec], version: u32) -> Result<Vec<Rec>> {
+        let mut recs = recs.to_vec();
+        match recs.first_mut() {
+            Some(Rec::Header { version: found, .. }) => *found = version,
+            _ => return Err(Error::corrupt("journal header")),
+        }
+        Ok(recs)
+    }
+
+    fn rollback_guard(header: &Rec) -> Result<Rec> {
+        let Rec::Header {
+            org,
+            lineage,
+            branch,
+            ..
+        } = header
+        else {
+            return Err(Error::corrupt("journal header"));
+        };
+        Ok(Rec::Header {
+            version: LEGACY_VERSION,
+            org: *org,
+            lineage: *lineage,
+            branch: *branch,
+            base: Some(ROLLBACK_GUARD_SNAPSHOT),
+            epoch: u64::MAX,
+        })
+    }
+
+    fn has_rollback_guard(recs: &[Rec]) -> bool {
+        matches!(
+            recs.get(1),
+            Some(Rec::Header {
+                version: LEGACY_VERSION,
+                base: Some(ROLLBACK_GUARD_SNAPSHOT),
+                epoch: u64::MAX,
+                ..
+            })
+        )
     }
 
     pub fn header(
@@ -153,27 +429,77 @@ impl Journal {
         }
     }
 
-    pub fn append(&mut self, r: &Rec) {
+    pub fn append(&mut self, r: &Rec) -> Result<()> {
+        if let Rec::PutBatch { puts } = r {
+            PutBatchSize::from_puts(puts)?;
+        }
         let payload = postcard::to_stdvec(r).expect("journal records serialize");
-        self.buf
-            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        if matches!(r, Rec::PutBatch { .. }) && payload.len() > MAX_PUT_BATCH_PAYLOAD {
+            return Err(Errno::TooBig.into());
+        }
+        let payload_len = u32::try_from(payload.len()).map_err(|_| Errno::TooBig)?;
+        self.buf.extend_from_slice(&payload_len.to_le_bytes());
         self.buf
             .extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
         self.buf.extend_from_slice(&payload);
-        if self.buf.len() >= FLUSH_AT
-            && let Err(e) = self.flush()
-        {
-            tracing::error!(%e, "journal write failed; will retry at the next sync");
+        if self.buf.len() >= FLUSH_AT {
+            self.flush()?;
         }
+        self.status()
     }
 
     fn flush(&mut self) -> Result<()> {
+        while self.written < self.buf.len() {
+            match self.file.write(&self.buf[self.written..]) {
+                Ok(0) => {
+                    let error = io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write the buffered journal frame",
+                    );
+                    self.remember_failure(&error);
+                    return Err(error.into());
+                }
+                Ok(n) => {
+                    self.written += n;
+                    if self
+                        .failed
+                        .as_ref()
+                        .is_some_and(|failure| self.written >= failure.through)
+                    {
+                        self.failed = None;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.remember_failure(&error);
+                    return Err(error.into());
+                }
+            }
+        }
         if !self.buf.is_empty() {
-            self.file.write_all(&self.buf)?;
             self.len += self.buf.len() as u64;
             self.buf.clear();
+            self.written = 0;
+            self.failed = None;
         }
         Ok(())
+    }
+
+    fn remember_failure(&mut self, error: &io::Error) {
+        if self.failed.is_none() {
+            self.failed = Some(WriteFailure {
+                kind: error.kind(),
+                message: error.to_string(),
+                through: self.buf.len(),
+            });
+        }
+    }
+
+    pub fn status(&self) -> Result<()> {
+        match &self.failed {
+            Some(failure) => Err(failure.error()),
+            None => Ok(()),
+        }
     }
 
     pub fn sync(&mut self) -> Result<()> {
@@ -188,19 +514,321 @@ impl Journal {
 
     /// Replaces the journal with `recs` (a header and a dump of live state).
     pub fn rewrite(&mut self, recs: &[Rec]) -> Result<()> {
-        let mut j = Journal::create(&self.path, &recs[0])?;
-        for r in &recs[1..] {
-            j.append(r);
-        }
-        j.sync()?;
+        let j = Journal::replace(&self.path, recs)?;
         *self = j;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_writes_after(&mut self, bytes: usize) -> FailControl {
+        assert_eq!(self.written, 0);
+        let control = FailControl::new(bytes);
+        self.file = Box::new(FailingFile {
+            inner: OpenOptions::new().append(true).open(&self.path).unwrap(),
+            control: control.clone(),
+        });
+        control
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct FailControl {
+    state: std::sync::Arc<FailState>,
+}
+
+#[cfg(test)]
+struct FailState {
+    remaining: std::sync::Mutex<usize>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl FailControl {
+    fn new(bytes: usize) -> Self {
+        Self {
+            state: std::sync::Arc::new(FailState {
+                remaining: std::sync::Mutex::new(bytes),
+                failing: std::sync::atomic::AtomicBool::new(true),
+            }),
+        }
+    }
+
+    pub(crate) fn recover(&self) {
+        self.state
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+struct FailingFile {
+    inner: File,
+    control: FailControl,
+}
+
+#[cfg(test)]
+impl Write for FailingFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self
+            .control
+            .state
+            .failing
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return self.inner.write(buf);
+        }
+        let mut remaining = self.control.state.remaining.lock().unwrap();
+        if *remaining == 0 {
+            return Err(io::Error::other("injected journal write failure"));
+        }
+        let written = self.inner.write(&buf[..buf.len().min(*remaining)])?;
+        *remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+impl JournalFile for FailingFile {
+    fn sync_data(&self) -> io::Result<()> {
+        self.inner.sync_data()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(dead_code)]
+    #[derive(Debug, Deserialize)]
+    enum OldRec {
+        Header {
+            version: u32,
+            org: Uuid,
+            lineage: Uuid,
+            branch: Uuid,
+            base: Option<SnapshotId>,
+            epoch: u64,
+        },
+        Put {
+            local: bool,
+            key: Vec<u8>,
+            val: Option<Vec<u8>>,
+        },
+        Dirty {
+            ino: u64,
+            idx: u64,
+        },
+        Truncate {
+            ino: u64,
+            from: u64,
+        },
+        Sealed {
+            snapshot: SnapshotId,
+        },
+        Epoch {
+            epoch: u64,
+        },
+    }
+
+    fn volume_dir(root: &Path, org: Uuid, branch: Uuid) -> PathBuf {
+        let dir = root.join("volumes").join(branch.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(root.join("orgs").join(org.to_string()).join("snap")).unwrap();
+        dir
+    }
+
+    fn old_decode(path: &Path) -> (Vec<OldRec>, usize) {
+        let bytes = fs::read(path).unwrap();
+        let mut recs = Vec::new();
+        let mut at = 0;
+        while bytes.len() - at >= 8 {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            let crc = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+            let Some(payload) = bytes.get(at + 8..at + 8 + len) else {
+                break;
+            };
+            if crc32fast::hash(payload) != crc {
+                break;
+            }
+            let Ok(rec) = postcard::from_bytes(payload) else {
+                break;
+            };
+            recs.push(rec);
+            at += 8 + len;
+        }
+        (recs, at)
+    }
+
+    fn assert_guarded_for_old_reader(root: &Path, dir: &Path, org: Uuid) {
+        let legacy = dir.join(LEGACY_JOURNAL);
+        let legacy_len = fs::metadata(&legacy).unwrap().len() as usize;
+        let (recs, decoded) = old_decode(&legacy);
+        assert_eq!(decoded, legacy_len, "the old decoder must reach the guard");
+        assert_eq!(recs.len(), 2);
+        let OldRec::Header {
+            version,
+            org: guard_org,
+            base,
+            epoch,
+            ..
+        } = &recs[1]
+        else {
+            panic!("rollback guard is not an old-format header")
+        };
+        assert_eq!(*version, LEGACY_VERSION);
+        assert_eq!(*guard_org, org);
+        assert_eq!(*base, Some(ROLLBACK_GUARD_SNAPSHOT));
+        assert_eq!(*epoch, u64::MAX);
+
+        let tombstone = root
+            .join("orgs")
+            .join(org.to_string())
+            .join("snap")
+            .join(ROLLBACK_GUARD_SNAPSHOT.to_string());
+        assert_eq!(fs::read(&tombstone).unwrap(), ROLLBACK_TOMBSTONE);
+        assert!(crate::snapshot::SnapshotObject::parse(ROLLBACK_TOMBSTONE).is_err());
+    }
+
+    #[test]
+    fn new_journal_installs_versioned_files_and_rollback_barrier() {
+        let root = tempfile::tempdir().unwrap();
+        let org = Uuid::new_v4();
+        let branch = Uuid::new_v4();
+        let dir = volume_dir(root.path(), org, branch);
+        let header = Journal::header(org, Uuid::new_v4(), branch, None, 7);
+
+        let (_, recs) = Journal::open_volume(&dir, &header).unwrap();
+
+        assert_eq!(recs, [header]);
+        assert!(dir.join(JOURNAL).is_file());
+        assert!(dir.join(LEGACY_ARCHIVE).is_file());
+        assert_guarded_for_old_reader(root.path(), &dir, org);
+    }
+
+    #[test]
+    fn migrates_v1_with_a_put_batch_without_exposing_it_to_old_decoder() {
+        let root = tempfile::tempdir().unwrap();
+        let org = Uuid::new_v4();
+        let branch = Uuid::new_v4();
+        let dir = volume_dir(root.path(), org, branch);
+        let header = Journal::header(org, Uuid::new_v4(), branch, None, 3);
+        let mut old =
+            Journal::with_header_version(std::slice::from_ref(&header), LEGACY_VERSION).unwrap();
+        old.push(Rec::Put {
+            local: false,
+            key: b"before".to_vec(),
+            val: Some(b"exchange".to_vec()),
+        });
+        old.push(Rec::PutBatch {
+            puts: vec![JournalPut {
+                local: false,
+                key: b"after".to_vec(),
+                val: Some(b"exchange".to_vec()),
+            }],
+        });
+        Journal::replace(&dir.join(LEGACY_JOURNAL), &old).unwrap();
+
+        let (_, migrated) = Journal::open_volume(&dir, &header).unwrap();
+
+        assert_eq!(migrated.len(), 3);
+        assert!(matches!(migrated.last(), Some(Rec::PutBatch { .. })));
+        let (_, archive) =
+            Journal::open_version(&dir.join(LEGACY_ARCHIVE), LEGACY_VERSION).unwrap();
+        assert_eq!(archive.len(), 3, "the complete v1 journal is archived");
+        assert_guarded_for_old_reader(root.path(), &dir, org);
+    }
+
+    #[test]
+    fn migration_recovers_precommit_crash_states_and_restarts_after_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let org = Uuid::new_v4();
+        let lineage = Uuid::new_v4();
+        let branch = Uuid::new_v4();
+        let dir = volume_dir(root.path(), org, branch);
+        let header = Journal::header(org, lineage, branch, None, 1);
+
+        // Crash after journal.v2 was made but before any legacy path existed.
+        Journal::replace(&dir.join(JOURNAL), std::slice::from_ref(&header)).unwrap();
+        let (_, recs) = Journal::open_volume(&dir, &header).unwrap();
+        assert_eq!(recs.as_slice(), std::slice::from_ref(&header));
+        assert_guarded_for_old_reader(root.path(), &dir, org);
+
+        // A pre-commit retry must prefer an unguarded legacy journal over
+        // staged versioned files, including a leftover partial temp file.
+        let mut old_header =
+            Journal::with_header_version(std::slice::from_ref(&header), LEGACY_VERSION).unwrap();
+        let old_header = old_header.remove(0);
+        let authoritative = vec![old_header, Rec::Dirty { ino: 9, idx: 4 }];
+        Journal::replace(&dir.join(LEGACY_JOURNAL), &authoritative).unwrap();
+        fs::write(dir.join("journal.v2.tmp"), b"partial").unwrap();
+        let (_, recs) = Journal::open_volume(&dir, &header).unwrap();
+        assert_eq!(recs.last(), Some(&Rec::Dirty { ino: 9, idx: 4 }));
+
+        // Once the guarded rename commits, restart uses journal.v2 and keeps
+        // new-only records out of the rollback-visible legacy pathname.
+        let (mut journal, _) = Journal::open_volume(&dir, &header).unwrap();
+        journal
+            .append(&Rec::PutBatch {
+                puts: vec![JournalPut {
+                    local: true,
+                    key: b"restart".to_vec(),
+                    val: None,
+                }],
+            })
+            .unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+        let (_, restarted) = Journal::open_volume(&dir, &header).unwrap();
+        assert!(matches!(restarted.last(), Some(Rec::PutBatch { .. })));
+        assert_guarded_for_old_reader(root.path(), &dir, org);
+    }
+
+    #[test]
+    fn committed_migration_refuses_missing_v2_instead_of_falling_back() {
+        let root = tempfile::tempdir().unwrap();
+        let org = Uuid::new_v4();
+        let branch = Uuid::new_v4();
+        let dir = volume_dir(root.path(), org, branch);
+        let header = Journal::header(org, Uuid::new_v4(), branch, None, 1);
+        drop(Journal::open_volume(&dir, &header).unwrap());
+        fs::remove_file(dir.join(JOURNAL)).unwrap();
+
+        let error = match Journal::open_volume(&dir, &header) {
+            Ok(_) => panic!("missing journal.v2 was accepted"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, Error::Format(_)));
+        assert!(error.to_string().contains("refusing rollback"));
+        assert_guarded_for_old_reader(root.path(), &dir, org);
+    }
+
+    fn batch_with_encoded_len(target: usize) -> Rec {
+        let encoded = |value_len| Rec::PutBatch {
+            puts: vec![JournalPut {
+                local: false,
+                key: Vec::new(),
+                val: Some(vec![0; value_len]),
+            }],
+        };
+        let mut low = 0;
+        let mut high = target;
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            let record = encoded(mid);
+            match postcard::to_stdvec(&record).unwrap().len().cmp(&target) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid - 1,
+                std::cmp::Ordering::Equal => return record,
+            }
+        }
+        panic!("no batch encodes to exactly {target} bytes");
+    }
 
     #[test]
     fn replay_stops_at_a_torn_tail() {
@@ -209,7 +837,7 @@ mod tests {
         let h = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
         let mut j = Journal::create(&path, &h).unwrap();
         for i in 0..10 {
-            j.append(&Rec::Dirty { ino: i, idx: i });
+            j.append(&Rec::Dirty { ino: i, idx: i }).unwrap();
         }
         j.sync().unwrap();
         drop(j);
@@ -219,7 +847,7 @@ mod tests {
         let (mut j, recs) = Journal::open(&path).unwrap();
         assert_eq!(recs.len(), 10);
         assert_eq!(recs[9], Rec::Dirty { ino: 8, idx: 8 });
-        j.append(&Rec::Epoch { epoch: 2 });
+        j.append(&Rec::Epoch { epoch: 2 }).unwrap();
         j.sync().unwrap();
         drop(j);
         let (_, recs) = Journal::open(&path).unwrap();
@@ -232,20 +860,22 @@ mod tests {
         let path = dir.path().join("journal");
         let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
         let mut journal = Journal::create(&path, &header).unwrap();
-        journal.append(&Rec::PutBatch {
-            puts: vec![
-                JournalPut {
-                    local: false,
-                    key: b"left".to_vec(),
-                    val: Some(b"right".to_vec()),
-                },
-                JournalPut {
-                    local: false,
-                    key: b"right".to_vec(),
-                    val: Some(b"left".to_vec()),
-                },
-            ],
-        });
+        journal
+            .append(&Rec::PutBatch {
+                puts: vec![
+                    JournalPut {
+                        local: false,
+                        key: b"left".to_vec(),
+                        val: Some(b"right".to_vec()),
+                    },
+                    JournalPut {
+                        local: false,
+                        key: b"right".to_vec(),
+                        val: Some(b"left".to_vec()),
+                    },
+                ],
+            })
+            .unwrap();
         journal.sync().unwrap();
         drop(journal);
 
@@ -254,5 +884,123 @@ mod tests {
         file.set_len(len - 3).unwrap();
         let (_, records) = Journal::open(&path).unwrap();
         assert_eq!(records, [header]);
+    }
+
+    #[test]
+    fn put_batch_limits_accept_the_boundaries_and_reject_the_next_byte_or_mutation() {
+        let mut count_boundary = Vec::with_capacity(MAX_PUT_BATCH_MUTATIONS);
+        for _ in 0..MAX_PUT_BATCH_MUTATIONS {
+            count_boundary.push(JournalPut {
+                local: false,
+                key: Vec::new(),
+                val: None,
+            });
+        }
+        PutBatchSize::from_puts(&count_boundary).unwrap();
+        count_boundary.push(JournalPut {
+            local: false,
+            key: Vec::new(),
+            val: None,
+        });
+        assert!(matches!(
+            PutBatchSize::from_puts(&count_boundary),
+            Err(Error::Fs(Errno::TooBig))
+        ));
+
+        let boundary = batch_with_encoded_len(MAX_PUT_BATCH_PAYLOAD);
+        let Rec::PutBatch { puts } = &boundary else {
+            unreachable!();
+        };
+        PutBatchSize::from_puts(puts).unwrap();
+        let mut oversized = puts.clone();
+        oversized[0].val.as_mut().unwrap().push(0);
+        assert!(matches!(
+            PutBatchSize::from_puts(&oversized),
+            Err(Error::Fs(Errno::TooBig))
+        ));
+    }
+
+    #[test]
+    fn rejected_batch_does_not_change_or_truncate_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut journal = Journal::create(&path, &header).unwrap();
+        let boundary = batch_with_encoded_len(MAX_PUT_BATCH_PAYLOAD);
+        journal.append(&boundary).unwrap();
+        let before_rejection = journal.len();
+
+        let Rec::PutBatch { mut puts } = boundary.clone() else {
+            unreachable!();
+        };
+        puts[0].val.as_mut().unwrap().push(0);
+        assert!(matches!(
+            journal.append(&Rec::PutBatch { puts }),
+            Err(Error::Fs(Errno::TooBig))
+        ));
+        assert_eq!(journal.len(), before_rejection);
+
+        journal.append(&Rec::Epoch { epoch: 2 }).unwrap();
+        journal.sync().unwrap();
+        let durable_len = fs::metadata(&path).unwrap().len();
+        drop(journal);
+
+        let (journal, records) = Journal::open(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), durable_len);
+        assert_eq!(records, [header, boundary, Rec::Epoch { epoch: 2 }]);
+        assert_eq!(journal.len(), durable_len);
+    }
+
+    #[test]
+    fn retry_writes_only_the_unwritten_suffix_at_every_frame_boundary() {
+        let records = [Rec::Dirty { ino: 7, idx: 11 }, Rec::Epoch { epoch: 2 }];
+        for split in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal");
+            let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+            let mut journal = Journal::create(&path, &header).unwrap();
+            for record in &records {
+                journal.append(record).unwrap();
+            }
+            if split == journal.buf.len() {
+                break;
+            }
+
+            let control = journal.fail_writes_after(split);
+            assert!(journal.sync().is_err(), "split at byte {split}");
+            assert_eq!(journal.written, split, "split at byte {split}");
+            assert!(journal.status().is_err(), "split at byte {split}");
+            control.recover();
+            journal.sync().unwrap();
+            assert!(journal.status().is_ok(), "split at byte {split}");
+            drop(journal);
+
+            let (_, replayed) = Journal::open(&path).unwrap();
+            assert_eq!(replayed, [vec![header], records.to_vec()].concat());
+        }
+    }
+
+    #[test]
+    fn auto_flush_failure_is_sticky_until_the_frame_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut journal = Journal::create(&path, &header).unwrap();
+        let control = journal.fail_writes_after(8);
+        let record = Rec::Put {
+            local: false,
+            key: b"large".to_vec(),
+            val: Some(vec![0x5a; FLUSH_AT]),
+        };
+
+        assert!(journal.append(&record).is_err());
+        assert_eq!(journal.written, 8);
+        assert!(journal.status().is_err());
+        control.recover();
+        journal.sync().unwrap();
+        drop(journal);
+
+        let (_, replayed) = Journal::open(&path).unwrap();
+        assert_eq!(replayed, [header, record]);
     }
 }

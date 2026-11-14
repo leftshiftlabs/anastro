@@ -63,6 +63,15 @@ epoch can't be undone: once a node has booted it and found it healthy, it reseal
 release of an earlier epoch opens it. Raise `anastro.image.epoch` for a release, such as a security
 fix, that older ones must never replace.
 
+DWFS journal format 2 has its own local pathname, `journal.v2`. On first open, the writer keeps the
+previous contents in `journal.v1` and replaces the old `journal` pathname with a rollback guard.
+That replacement is the format commit point. A crash before it leaves `journal` authoritative and
+the migration restarts; a crash after it leaves `journal.v2` authoritative. A release that only
+understands format 1 then refuses to mount that local workspace instead of mounting the last
+snapshot and discarding newer journaled changes. Run the newer release to recover or checkpoint
+the workspace before moving it to an older writer. Do not delete `journal`, `journal.v1`, or
+`journal.v2` to force a rollback.
+
 :::note[Not yet]
 Releases come from a URL you serve; there's no registry, release channel, or automatic upgrade
 window. `[upgrade.download]` controls the active download limits, but the other `[upgrade]`
