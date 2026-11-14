@@ -659,8 +659,8 @@ impl State {
             return;
         }
         if let Some(j) = &self.journal {
-            // Records stay ineligible for automatic flushing until the
-            // operation has finished changing the live state.
+            // Records stay ineligible for publication until the operation has
+            // finished changing the live state.
             let _ = j.lock().append_pending(&r);
         }
     }
@@ -673,8 +673,8 @@ impl State {
     }
 
     /// Commits the journal records after their matching live mutations.
-    /// Automatic flushing can fail here, but any resumable bytes then describe
-    /// state already present exactly once in this `State`.
+    /// Publication waits for a later data barrier, so returning from an
+    /// ordinary mutation cannot make its metadata authoritative on disk.
     fn commit_journal(&self) -> Result<()> {
         match &self.journal {
             Some(journal) => journal.lock().commit_pending(),
@@ -3150,6 +3150,32 @@ mod tests {
         assert_local_file(&reopened, b"dirty-b", 0o644, bytes);
     }
 
+    fn fill_journal_past_flush_threshold(volume: &Volume, name: &[u8]) -> Attr {
+        let file = volume.create(ROOT_INO, name, Kind::File, 0o640).unwrap();
+        volume
+            .write(file.ino, 0, b"data protected by the journal commit barrier")
+            .unwrap();
+        let value = vec![0x5a; XATTR_VALUE_MAX];
+        for index in 0..17 {
+            let xattr = format!("user.commit-barrier-{index}");
+            volume
+                .setxattr(file.ino, xattr.as_bytes(), &value, XattrSet::Create)
+                .unwrap();
+        }
+        assert!(
+            volume
+                .state
+                .read()
+                .journal
+                .as_ref()
+                .unwrap()
+                .lock()
+                .buffered_past_flush_threshold(),
+            "test setup must exceed the former 1 MiB auto-flush point"
+        );
+        file
+    }
+
     #[test]
     fn fsync_retries_data_after_first_file_sync_failure() {
         use DurabilityOp::{DirectorySync, FileSync};
@@ -3320,6 +3346,73 @@ mod tests {
         mount.assert_replayed_file(&reopened, b"third", b"third bytes");
     }
 
+    #[test]
+    fn crash_before_data_barrier_cannot_replay_frames_past_flush_threshold() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let durable_journal_len = std::fs::metadata(mount.journal_path()).unwrap().len();
+        let _fail_if_published = fail_next_operation(&volume, 0);
+
+        fill_journal_past_flush_threshold(&volume, b"not-durable");
+        assert_eq!(
+            std::fs::metadata(mount.journal_path()).unwrap().len(),
+            durable_journal_len,
+            "committed frames were written before the data barrier"
+        );
+
+        // Leak the live descriptors to model a process crash without running
+        // Volume::drop. Replay can see only bytes written before the crash.
+        std::mem::forget(volume);
+        let replayed = mount.mount();
+        assert!(matches!(
+            replayed.lookup(ROOT_INO, b"not-durable"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+    }
+
+    #[test]
+    fn frames_past_flush_threshold_persist_after_data_and_directory_barrier() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let durable_journal_len = std::fs::metadata(mount.journal_path()).unwrap().len();
+        let control = fail_next_operation(&volume, 0);
+
+        let file = fill_journal_past_flush_threshold(&volume, b"durable");
+        assert_eq!(
+            std::fs::metadata(mount.journal_path()).unwrap().len(),
+            durable_journal_len
+        );
+
+        control.recover();
+        let durability = DurabilityFault::after(usize::MAX);
+        volume.sync().unwrap();
+        assert_eq!(
+            durability.operations(),
+            vec![FileSync, DirectorySync, FileSync],
+            "data file and its directory entry must precede journal publication"
+        );
+        drop(durability);
+        assert!(std::fs::metadata(mount.journal_path()).unwrap().len() > durable_journal_len);
+
+        std::mem::forget(volume);
+        let replayed = mount.mount();
+        mount.assert_replayed_file(
+            &replayed,
+            b"durable",
+            b"data protected by the journal commit barrier",
+        );
+        assert_eq!(
+            replayed
+                .getxattr(file.ino, b"user.commit-barrier-16")
+                .unwrap(),
+            vec![0x5a; XATTR_VALUE_MAX]
+        );
+    }
+
     fn exchange(volume: &Volume, parent: Ino) -> Result<()> {
         volume.rename(
             ROOT_INO,
@@ -3381,22 +3474,21 @@ mod tests {
     }
 
     #[test]
-    fn put_auto_flush_failures_only_resume_committed_live_state() {
+    fn put_sync_failures_only_resume_committed_live_state() {
         for split in FRAME_REGION_SPLITS {
             let mount = TestMount::new();
             let volume = mount.mount();
             volume.sync().unwrap();
             let control = fail_next_operation(&volume, split);
 
+            volume
+                .create(ROOT_INO, b"accepted", Kind::File, 0o600)
+                .unwrap();
+            assert!(volume.lookup(ROOT_INO, b"accepted").is_ok());
             assert!(
-                matches!(
-                    volume.create(ROOT_INO, b"accepted", Kind::File, 0o600),
-                    Err(Error::Io(_))
-                ),
+                matches!(volume.sync(), Err(Error::Io(_))),
                 "split at byte {split}"
             );
-            assert!(volume.lookup(ROOT_INO, b"accepted").is_ok());
-            assert!(matches!(volume.sync(), Err(Error::Io(_))));
             assert!(matches!(volume.checkpoint(), Err(Error::Io(_))));
 
             control.recover();
@@ -3429,11 +3521,11 @@ mod tests {
         });
         waiting_rx.recv().unwrap();
 
-        assert!(matches!(
-            volume.create(ROOT_INO, b"fence", Kind::File, 0o600),
-            Err(Error::Io(_))
-        ));
+        volume
+            .create(ROOT_INO, b"fence", Kind::File, 0o600)
+            .unwrap();
         assert!(volume.lookup(ROOT_INO, b"fence").is_ok());
+        assert!(matches!(volume.sync(), Err(Error::Io(_))));
         assert!(volume.state.read().journal_status().is_err());
 
         resume_tx.send(()).unwrap();
@@ -3495,7 +3587,7 @@ mod tests {
     }
 
     #[test]
-    fn put_batch_exchange_auto_flush_failures_replay_the_live_exchange() {
+    fn put_batch_exchange_sync_failures_replay_the_live_exchange() {
         for split in FRAME_REGION_SPLITS {
             let mount = TestMount::new();
             let volume = mount.mount();
@@ -3503,7 +3595,7 @@ mod tests {
             volume.sync().unwrap();
             let control = fail_next_operation(&volume, split);
 
-            assert!(matches!(exchange(&volume, tree.parent), Err(Error::Io(_))));
+            exchange(&volume, tree.parent).unwrap();
             assert_eq!(
                 volume.lookup(ROOT_INO, b"left").unwrap().ino,
                 tree.right,
@@ -3527,7 +3619,7 @@ mod tests {
     }
 
     #[test]
-    fn sealed_auto_flush_failures_resume_before_compaction() {
+    fn sealed_sync_failures_resume_before_compaction() {
         for split in FRAME_REGION_SPLITS {
             let mount = TestMount::new();
             let volume = mount.mount_with_compact_at(0);

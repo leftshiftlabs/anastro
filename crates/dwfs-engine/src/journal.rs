@@ -37,6 +37,7 @@ const LEGACY_JOURNAL: &str = "journal";
 const LEGACY_ARCHIVE: &str = "journal.v1";
 const ROLLBACK_GUARD_SNAPSHOT: SnapshotId = SnapshotId([0xff; 32]);
 const ROLLBACK_TOMBSTONE: &[u8] = b"DWFS journal v2 rollback guard\n";
+#[cfg(test)]
 const FLUSH_AT: usize = 1 << 20;
 // Normal seals compact at 64 MiB. The extra headroom lets a busy volume reach
 // its next seal, while still placing a fixed ceiling on disk and recovery
@@ -361,7 +362,6 @@ pub(crate) struct Journal {
     /// A total resource limit was reached after live state started changing.
     /// Keep the journal fenced so no prefix of that operation can be flushed.
     exhausted: Option<LimitKind>,
-    flush_at: usize,
     usage: JournalUsage,
 }
 
@@ -387,7 +387,6 @@ impl Journal {
             written: 0,
             failed: None,
             exhausted: None,
-            flush_at: FLUSH_AT,
             usage: JournalUsage::default(),
         };
         let staged = (|| {
@@ -529,7 +528,6 @@ impl Journal {
                 written: 0,
                 failed: None,
                 exhausted: None,
-                flush_at: FLUSH_AT,
                 usage,
             },
             recs,
@@ -743,7 +741,7 @@ impl Journal {
         self.commit_pending()
     }
 
-    /// Queues a record without making it eligible for automatic flushing.
+    /// Queues a record without making it eligible for publication.
     /// The caller must first commit the matching live mutation, then call
     /// [`Self::commit_pending`].
     pub fn append_pending(&mut self, r: &Rec) -> Result<()> {
@@ -782,17 +780,17 @@ impl Journal {
         Ok(())
     }
 
-    /// Marks every queued record as belonging to committed live state. Once
-    /// this returns, a write error may leave a resumable prefix, but replaying
-    /// the completed frame cannot introduce a mutation the live tree skipped.
+    /// Marks every queued record as belonging to committed live state.
+    ///
+    /// Committed frames stay in the bounded in-memory buffer until
+    /// [`Self::sync`]. Volume sync first makes the corresponding data files and
+    /// their directory entries durable, so the journal cannot reach stable
+    /// storage first through ordinary filesystem writeback.
     pub fn commit_pending(&mut self) -> Result<()> {
         if let Some(kind) = self.exhausted {
             return Err(kind.error(JOURNAL_LIMITS));
         }
         self.committed = self.buf.len();
-        if self.committed >= self.flush_at {
-            self.flush()?;
-        }
         self.status()
     }
 
@@ -857,8 +855,13 @@ impl Journal {
         // A volume operation normally commits at its return boundary. If an
         // unrelated error interrupted it after individual live mutations,
         // their adjacent pending records still describe those exact changes.
-        // An explicit sync is also a valid commit/retry boundary for them.
-        self.commit_pending()?;
+        // An explicit sync is also a valid commit/retry boundary for them. Do
+        // not call commit_pending here: a prior partial write must stay fenced
+        // from new mutations while sync can still resume its unwritten suffix.
+        if let Some(kind) = self.exhausted {
+            return Err(kind.error(JOURNAL_LIMITS));
+        }
+        self.committed = self.buf.len();
         self.flush()?;
         self.file.sync_data()?;
         Ok(())
@@ -895,13 +898,17 @@ impl Journal {
     #[cfg(test)]
     pub(crate) fn fail_writes_after(&mut self, bytes: usize) -> FailControl {
         assert_eq!(self.written, 0);
-        self.flush_at = 0;
         let control = FailControl::new(bytes);
         self.file = Box::new(FailingFile {
             inner: OpenOptions::new().append(true).open(&self.path).unwrap(),
             control: control.clone(),
         });
         control
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_past_flush_threshold(&self) -> bool {
+        self.committed > FLUSH_AT
     }
 
     #[cfg(test)]
@@ -1953,11 +1960,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_flush_failure_is_sticky_until_the_frame_finishes() {
+    fn sync_failure_is_sticky_until_the_frame_finishes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
         let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
         let mut journal = Journal::create(&path, &header).unwrap();
+        let durable_len = fs::metadata(&path).unwrap().len();
         let control = journal.fail_writes_after(8);
         let record = Rec::Put {
             local: false,
@@ -1965,7 +1973,10 @@ mod tests {
             val: Some(vec![0x5a; FLUSH_AT]),
         };
 
-        assert!(journal.append(&record).is_err());
+        journal.append(&record).unwrap();
+        assert!(journal.buffered_past_flush_threshold());
+        assert_eq!(fs::metadata(&path).unwrap().len(), durable_len);
+        assert!(journal.sync().is_err());
         assert_eq!(journal.written, 8);
         assert!(journal.status().is_err());
         control.recover();
@@ -1977,7 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_frame_cannot_auto_flush_before_the_live_commit() {
+    fn pending_frame_cannot_publish_before_sync() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
         let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
@@ -1989,7 +2000,9 @@ mod tests {
         journal.append_pending(&record).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), durable_len);
         assert!(journal.status().is_ok());
-        assert!(journal.commit_pending().is_err());
+        journal.commit_pending().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), durable_len);
+        assert!(journal.sync().is_err());
 
         control.recover();
         journal.sync().unwrap();

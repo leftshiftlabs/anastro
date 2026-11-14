@@ -417,7 +417,7 @@ impl Volume {
         c.store.write_snapshot(&id, &bytes)?;
 
         // Queue the replay commit point, then update the live tree before the
-        // frame becomes eligible for automatic flushing. A partial write can
+        // frame becomes eligible for publication. A partial write can
         // therefore be resumed only for this already-committed live seal.
         {
             let mut j = st
