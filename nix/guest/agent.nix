@@ -20,7 +20,17 @@ rustPlatform.buildRustPackage {
       ../../crates
     ];
   };
-  cargoLock.lockFile = ../../Cargo.lock;
+  cargoLock = {
+    lockFile = ../../Cargo.lock;
+    # Cargo.lock's git dependencies, pinned to commits by the crates that
+    # take them; a new one needs its hash here (`nix-prefetch-git`).
+    outputHashes = {
+      "age-0.12.1" = "sha256-CNYGypRocOTPj454fLOr0xGA2zFj54PKPEC6opGE9f4=";
+      "crypto-glue-0.2.2" = "sha256-doxb2V82wg+LvrTZb0nlq1FksXCcMPm6Fr6fzIPqf58=";
+      "oauth2-5.1.0" = "sha256-v2ABZ678/202yQrZJJ658x2ftsWj7vGyKuLtf5WnLN4=";
+      "openidconnect-4.1.0" = "sha256-kb9SXJaw722XHCxDWAQ4a2h132C/KVCpF0E+Hdt+SUM=";
+    };
+  };
 
   cargoBuildFlags = [
     "-p"
