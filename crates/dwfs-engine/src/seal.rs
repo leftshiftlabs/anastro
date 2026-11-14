@@ -14,6 +14,7 @@
 //! ([`crate::store::Store::upload`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::crypto::{BlockKey, MetaKeys, seal_block};
@@ -161,6 +162,13 @@ impl Volume {
         if self.branch.is_none() {
             return Err(Errno::ReadOnly.into());
         }
+        // Close admission before taking the tree lock. This drains writers
+        // that passed their writable check and keeps the sealed cut stable
+        // through its journal commit.
+        let _admission = self.admission.write();
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(Errno::ReadOnly.into());
+        }
         let c = &self.c;
         let ck = c
             .keys
@@ -178,9 +186,13 @@ impl Volume {
         // volume before this lock. Prove every data file and newly created
         // data-file name durable before publishing their journal records.
         c.data()?.sync_all()?;
-        if let Some(j) = &st.journal {
-            j.lock().prepare_checkpoint()?;
+        if  let Some(j) = &st.journal
+            && let Err(error) = j.lock().prepare_checkpoint()
+        {
+            self.journal_fenced.store(true, Ordering::SeqCst);
+            return Err(error);
         }
+        self.journal_fenced.store(false, Ordering::SeqCst);
         self.finish_data_removals(&mut st);
         let flush = t0.elapsed();
         let t1 = Instant::now();
@@ -463,6 +475,7 @@ impl Volume {
         }
         self.finish_data_removals(&mut st);
         self.compact_journal_if_needed(&st, id, epoch)?;
+        self.journal_fenced.store(false, Ordering::SeqCst);
         let mut packs_written = packs.written.clone();
         packs_written.extend(sink.seq.written.iter().copied());
         Ok(Sealed {

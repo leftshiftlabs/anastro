@@ -578,12 +578,12 @@ mod tests {
             n.read(&wrong, id, 0, 100).await,
             Err(nfsstat3::NFS3ERR_ACCES)
         ));
-        vol.set_paused(true);
+        vol.set_paused(true).unwrap();
         assert!(matches!(
             n.write(&auth(), id, 0, b"bad").await,
             Err(nfsstat3::NFS3ERR_ROFS)
         ));
-        vol.set_paused(false);
+        vol.set_paused(false).unwrap();
         n.remove(&auth(), ROOT_INO, &b"test".as_slice().into())
             .await
             .unwrap();

@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lru::LruCache;
-use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
 
 use crate::crypto::{VolumeKeys, open_block};
@@ -1838,12 +1838,32 @@ pub struct Volume {
     pub(crate) pack_size: PackSize,
     pub(crate) compact_at: u64,
     pub(crate) touched: Mutex<HashSet<Ino>>,
+    /// Mutation admission is always the outermost volume lock. Mutations hold
+    /// it shared from their writable check through journal commit. State
+    /// transitions and durability cuts hold it exclusively, which closes
+    /// admission and drains every mutation that passed the check.
+    pub(crate) admission: RwLock<()>,
     paused: AtomicBool,
+    pub(crate) read_only: AtomicBool,
+    pub(crate) journal_fenced: AtomicBool,
     reads: Mutex<HashMap<Ino, u64>>,
     owner: Owner,
     prefetch: Vec<Ino>,
     #[cfg(test)]
-    before_mutation_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    mutation_hooks: Mutex<HashMap<MutationAdmissionPhase, Box<dyn FnOnce() + Send>>>,
+}
+
+struct MutationAdmission<'a> {
+    _gate: RwLockReadGuard<'a, ()>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum MutationAdmissionPhase {
+    BeforeGate,
+    GateHeld,
+    Admitted,
+    StateHeld,
 }
 
 impl Volume {
@@ -2000,12 +2020,15 @@ impl Volume {
             pack_size: o.pack_size,
             compact_at: o.compact_journal_at,
             touched: Mutex::new(HashSet::new()),
+            admission: RwLock::new(()),
             paused: AtomicBool::new(false),
+            read_only: AtomicBool::new(false),
+            journal_fenced: AtomicBool::new(false),
             reads: Mutex::new(HashMap::new()),
             owner: o.owner,
             prefetch,
             #[cfg(test)]
-            before_mutation_lock: Mutex::new(None),
+            mutation_hooks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2098,47 +2121,154 @@ impl Volume {
     }
 
     /// Stops or resumes writes (`EROFS`), e.g. while a lease can't be
-    /// renewed (§13.7 `pause_after`).
-    pub fn set_paused(&self, paused: bool) {
+    /// renewed (§13.7 `pause_after`). A successful pause drains mutations
+    /// admitted before its linearization point. Resume never clears a
+    /// permanent read-only transition or a journal fence.
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        let _gate = self.admission.write();
+        if !paused {
+            if self.branch.is_none() || self.read_only.load(Ordering::SeqCst) {
+                return Err(Errno::ReadOnly.into());
+            }
+            let state = self.state.read();
+            if let Err(error) = state.journal_status() {
+                self.journal_fenced.store(true, Ordering::SeqCst);
+                return Err(error);
+            }
+            if self.journal_fenced.load(Ordering::SeqCst) {
+                return Err(Error::Other("the volume journal is fenced".into()));
+            }
+        }
         self.paused.store(paused, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Permanently closes mutation admission, for a revoked or handed-off
+    /// read-write lease. Every mutation admitted before this call has
+    /// finished when it returns.
+    pub fn set_read_only(&self) {
+        let _gate = self.admission.write();
+        self.read_only.store(true, Ordering::SeqCst);
+        self.paused.store(true, Ordering::SeqCst);
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.branch.is_none() || self.paused.load(Ordering::SeqCst)
+        self.branch.is_none()
+            || self.paused.load(Ordering::SeqCst)
+            || self.read_only.load(Ordering::SeqCst)
+            || self.journal_fenced.load(Ordering::SeqCst)
     }
 
-    fn check_rw(&self) -> Result<()> {
-        if self.is_read_only() {
+    fn check_preflight_rw(&self) -> Result<()> {
+        if self.branch.is_none()
+            || self.paused.load(Ordering::SeqCst)
+            || self.read_only.load(Ordering::SeqCst)
+        {
             return Err(Errno::ReadOnly.into());
         }
-        self.state.read().journal_status()
+        Ok(())
+    }
+
+    fn mutation_admission(&self) -> Result<MutationAdmission<'_>> {
+        #[cfg(test)]
+        self.run_mutation_hook(MutationAdmissionPhase::BeforeGate);
+
+        let gate = self.admission.read();
+        #[cfg(test)]
+        self.run_mutation_hook(MutationAdmissionPhase::GateHeld);
+
+        if self.branch.is_none()
+            || self.paused.load(Ordering::SeqCst)
+            || self.read_only.load(Ordering::SeqCst)
+        {
+            return Err(Errno::ReadOnly.into());
+        }
+        let state = self.state.read();
+        if let Err(error) = state.journal_status() {
+            self.journal_fenced.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        if self.journal_fenced.load(Ordering::SeqCst) {
+            return Err(Error::Other("the volume journal is fenced".into()));
+        }
+        drop(state);
+
+        #[cfg(test)]
+        self.run_mutation_hook(MutationAdmissionPhase::Admitted);
+        Ok(MutationAdmission { _gate: gate })
     }
 
     /// Takes the mutation lock and checks the journal fence before exposing
     /// mutable state. Journal failures are recorded while this same lock is
     /// held, so this is the linearization point for every journaled mutation.
     fn mutation_state(&self) -> Result<RwLockWriteGuard<'_, State>> {
-        #[cfg(test)]
-        let hook = self.before_mutation_lock.lock().take();
-        #[cfg(test)]
-        if let Some(hook) = hook {
-            hook();
-        }
-
         let state = self.state.write();
-        state.journal_status()?;
+        #[cfg(test)]
+        self.run_mutation_hook(MutationAdmissionPhase::StateHeld);
+        if self.read_only.load(Ordering::SeqCst) {
+            return Err(Errno::ReadOnly.into());
+        }
+        if let Err(error) = state.journal_status() {
+            self.journal_fenced.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        if self.journal_fenced.load(Ordering::SeqCst) {
+            return Err(Error::Other("the volume journal is fenced".into()));
+        }
         Ok(state)
+    }
+
+    fn commit_mutation(&self, state: &State) -> Result<()> {
+        match state.commit_journal() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.journal_fenced.store(true, Ordering::SeqCst);
+                Err(error)
+            }
+        }
+    }
+
+    fn run_mutation<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let admission = self.mutation_admission()?;
+        let result = operation();
+        if matches!(result, Err(Error::Corrupt(_))) {
+            // A shared admission cannot upgrade in place. Release it, then
+            // close the gate exclusively. Writers that enter before the
+            // exclusive acquisition are ordered before the fence and drain;
+            // the corruption error does not return until all of them finish.
+            drop(admission);
+            let _gate = self.admission.write();
+            self.read_only.store(true, Ordering::SeqCst);
+        }
+        result
     }
 
     #[cfg(test)]
     fn before_next_mutation_lock(&self, hook: impl FnOnce() + Send + 'static) {
+        self.on_next_mutation_phase(MutationAdmissionPhase::Admitted, hook);
+    }
+
+    #[cfg(test)]
+    fn on_next_mutation_phase(
+        &self,
+        phase: MutationAdmissionPhase,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
         assert!(
-            self.before_mutation_lock
+            self.mutation_hooks
                 .lock()
-                .replace(Box::new(hook))
+                .insert(phase, Box::new(hook))
                 .is_none(),
-            "a mutation lock hook is already installed"
+            "a mutation admission hook is already installed for {phase:?}"
         );
+    }
+
+    #[cfg(test)]
+    fn run_mutation_hook(&self, phase: MutationAdmissionPhase) {
+        let hook = self.mutation_hooks.lock().remove(&phase);
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn attr(&self, st: &State, ino: Ino, i: &Inode) -> Attr {
@@ -2321,7 +2451,7 @@ impl Volume {
     }
 
     pub fn write(&self, ino: Ino, off: u64, data: &[u8]) -> Result<u32> {
-        self.check_rw()?;
+        self.check_preflight_rw()?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -2333,40 +2463,42 @@ impl Volume {
         }
         let (first, last) = (off / BLOCK_SIZE, (end - 1) / BLOCK_SIZE);
         self.warm_edges(ino, &[first, last])?;
-        let c = &self.c;
-        let mut st = self.mutation_state()?;
-        let mut i = st.inode(c, ino)?;
-        match i.kind {
-            Kind::File => {}
-            Kind::Dir => return Err(Errno::IsDir.into()),
-            _ => return Err(Errno::Inval.into()),
-        }
-        let inline = matches!(&i.data, Data::Inline(_));
-        if inline && first > 0 && i.size > 0 {
-            st.make_dirty(c, ino, &i, 0, (0, 0))?;
-        }
-        for idx in first..=last {
-            st.make_dirty(c, ino, &i, idx, (off, end))?;
-        }
-        c.data()?.write(ino, off, data)?;
-        if inline {
-            i.data = Data::Blocks(Vec::new());
-        }
-        let now = now_ns();
-        i.size = i.size.max(end);
-        i.mtime = now;
-        i.ctime = now;
-        st.put_inode(ino, i);
-        st.touched(ino);
-        let journal_status = st.commit_journal();
-        drop(st);
-        self.touched.lock().insert(ino);
-        journal_status?;
-        Ok(data.len() as u32)
+        self.run_mutation(|| {
+            let c = &self.c;
+            let mut st = self.mutation_state()?;
+            let mut i = st.inode(c, ino)?;
+            match i.kind {
+                Kind::File => {}
+                Kind::Dir => return Err(Errno::IsDir.into()),
+                _ => return Err(Errno::Inval.into()),
+            }
+            let inline = matches!(&i.data, Data::Inline(_));
+            if inline && first > 0 && i.size > 0 {
+                st.make_dirty(c, ino, &i, 0, (0, 0))?;
+            }
+            for idx in first..=last {
+                st.make_dirty(c, ino, &i, idx, (off, end))?;
+            }
+            c.data()?.write(ino, off, data)?;
+            if inline {
+                i.data = Data::Blocks(Vec::new());
+            }
+            let now = now_ns();
+            i.size = i.size.max(end);
+            i.mtime = now;
+            i.ctime = now;
+            st.put_inode(ino, i);
+            st.touched(ino);
+            let journal_status = self.commit_mutation(&st);
+            drop(st);
+            self.touched.lock().insert(ino);
+            journal_status?;
+            Ok(data.len() as u32)
+        })
     }
 
     pub fn setattr(&self, ino: Ino, s: SetAttr) -> Result<Attr> {
-        self.check_rw()?;
+        self.check_preflight_rw()?;
         if s.uid.is_some_and(|u| u != self.owner.uid) || s.gid.is_some_and(|g| g != self.owner.gid)
         {
             return Err(Errno::Perm.into());
@@ -2377,6 +2509,10 @@ impl Volume {
             }
             self.warm_edges(ino, &[size / BLOCK_SIZE])?;
         }
+        self.run_mutation(|| self.setattr_admitted(ino, s))
+    }
+
+    fn setattr_admitted(&self, ino: Ino, s: SetAttr) -> Result<Attr> {
         let c = &self.c;
         let mut st = self.mutation_state()?;
         let mut i = st.inode(c, ino)?;
@@ -2402,7 +2538,7 @@ impl Volume {
         i.ctime = now;
         st.put_inode(ino, i.clone());
         let attr = self.attr(&st, ino, &i);
-        st.commit_journal()?;
+        self.commit_mutation(&st)?;
         Ok(attr)
     }
 
@@ -2440,7 +2576,17 @@ impl Volume {
         mode: u16,
         target: Option<&[u8]>,
     ) -> Result<Attr> {
-        self.check_rw()?;
+        self.run_mutation(|| self.insert_admitted(parent, name, kind, mode, target))
+    }
+
+    fn insert_admitted(
+        &self,
+        parent: Ino,
+        name: &[u8],
+        kind: Kind,
+        mode: u16,
+        target: Option<&[u8]>,
+    ) -> Result<Attr> {
         names::validate(name)?;
         let c = &self.c;
         let mut st = self.mutation_state()?;
@@ -2472,7 +2618,7 @@ impl Volume {
         st.put_inode(parent, dir);
         st.touched(ino);
         let attr = self.attr(&st, ino, &i);
-        st.commit_journal()?;
+        self.commit_mutation(&st)?;
         Ok(attr)
     }
 
@@ -2508,7 +2654,10 @@ impl Volume {
     /// Hardlinks never cross layers (`EXDEV`), so every link of an inode is
     /// in its snapshot or none is.
     pub fn link(&self, ino: Ino, parent: Ino, name: &[u8]) -> Result<Attr> {
-        self.check_rw()?;
+        self.run_mutation(|| self.link_admitted(ino, parent, name))
+    }
+
+    fn link_admitted(&self, ino: Ino, parent: Ino, name: &[u8]) -> Result<Attr> {
         names::validate(name)?;
         let c = &self.c;
         let mut st = self.mutation_state()?;
@@ -2545,7 +2694,7 @@ impl Volume {
         dir.ctime = now;
         st.put_inode(parent, dir);
         let attr = self.attr(&st, ino, &i);
-        st.commit_journal()?;
+        self.commit_mutation(&st)?;
         Ok(attr)
     }
 
@@ -2560,7 +2709,10 @@ impl Volume {
     }
 
     pub fn unlink(&self, parent: Ino, name: &[u8]) -> Result<()> {
-        self.check_rw()?;
+        self.run_mutation(|| self.unlink_admitted(parent, name))
+    }
+
+    fn unlink_admitted(&self, parent: Ino, name: &[u8]) -> Result<()> {
         let c = &self.c;
         let mut st = self.mutation_state()?;
         if !st.inode(c, parent)?.is_dir() {
@@ -2574,11 +2726,14 @@ impl Volume {
         st.remove_dirent(c, parent, name)?;
         st.drop_link(c, d.ino, i)?;
         Self::touch_dir(&mut st, c, parent, 0)?;
-        st.commit_journal()
+        self.commit_mutation(&st)
     }
 
     pub fn rmdir(&self, parent: Ino, name: &[u8]) -> Result<()> {
-        self.check_rw()?;
+        self.run_mutation(|| self.rmdir_admitted(parent, name))
+    }
+
+    fn rmdir_admitted(&self, parent: Ino, name: &[u8]) -> Result<()> {
         let c = &self.c;
         let mut st = self.mutation_state()?;
         let d = st.dirent(c, parent, name)?.ok_or(Errno::NoEnt)?;
@@ -2593,13 +2748,23 @@ impl Volume {
         st.remove_dirent(c, parent, name)?;
         st.purge(c, d.ino)?;
         Self::touch_dir(&mut st, c, parent, -(counted(&dir.layer, &i.layer) as i32))?;
-        st.commit_journal()
+        self.commit_mutation(&st)
     }
 
     /// Renaming between layers moves the inode (and a directory's subtree)
     /// to the new path's layer (§13.5).
     pub fn rename(&self, p1: Ino, n1: &[u8], p2: Ino, n2: &[u8], flags: RenameFlags) -> Result<()> {
-        self.check_rw()?;
+        self.run_mutation(|| self.rename_admitted(p1, n1, p2, n2, flags))
+    }
+
+    fn rename_admitted(
+        &self,
+        p1: Ino,
+        n1: &[u8],
+        p2: Ino,
+        n2: &[u8],
+        flags: RenameFlags,
+    ) -> Result<()> {
         names::validate(n1)?;
         names::validate(n2)?;
         if flags.exchange && flags.noreplace {
@@ -2711,7 +2876,7 @@ impl Volume {
                 Self::touch_dir(&mut st, c, p2, 0)?;
             }
         }
-        st.commit_journal()
+        self.commit_mutation(&st)
     }
 
     /// Atomically swaps two existing directory entries. All lookups and
@@ -2897,7 +3062,7 @@ impl Volume {
             st.put_inode(p2, dir2);
         }
         st.commit_journal_batch();
-        st.commit_journal()
+        self.commit_mutation(&st)
     }
 
     fn parent_is_inside(st: &State, c: &Ctx, mut parent: Ino, dir: Ino) -> Result<bool> {
@@ -2962,7 +3127,10 @@ impl Volume {
     /// Canonical (macOS-style) names; values up to 64 KiB (`E2BIG`).
     /// Quarantine and provenance xattrs live only on the live mount.
     pub fn setxattr(&self, ino: Ino, name: &[u8], value: &[u8], how: XattrSet) -> Result<()> {
-        self.check_rw()?;
+        self.run_mutation(|| self.setxattr_admitted(ino, name, value, how))
+    }
+
+    fn setxattr_admitted(&self, ino: Ino, name: &[u8], value: &[u8], how: XattrSet) -> Result<()> {
         if name.is_empty() || name.len() > NAME_MAX {
             return Err(Errno::Range.into());
         }
@@ -2987,11 +3155,14 @@ impl Volume {
         st.set(k, Entry::Xattr(value.to_vec()), &layer);
         i.ctime = now_ns();
         st.put_inode(ino, i);
-        st.commit_journal()
+        self.commit_mutation(&st)
     }
 
     pub fn removexattr(&self, ino: Ino, name: &[u8]) -> Result<()> {
-        self.check_rw()?;
+        self.run_mutation(|| self.removexattr_admitted(ino, name))
+    }
+
+    fn removexattr_admitted(&self, ino: Ino, name: &[u8]) -> Result<()> {
         let c = &self.c;
         let mut st = self.mutation_state()?;
         let mut i = st.inode(c, ino)?;
@@ -3002,7 +3173,7 @@ impl Volume {
         st.del(&k);
         i.ctime = now_ns();
         st.put_inode(ino, i);
-        st.commit_journal()
+        self.commit_mutation(&st)
     }
 
     /// Counts an open file handle: an unlinked file stays readable until
@@ -3015,6 +3186,10 @@ impl Volume {
     }
 
     pub fn release(&self, ino: Ino) -> Result<()> {
+        self.run_mutation(|| self.release_admitted(ino))
+    }
+
+    fn release_admitted(&self, ino: Ino) -> Result<()> {
         let c = &self.c;
         let mut st = self.mutation_state()?;
         let Some(n) = st.open.get_mut(&ino) else {
@@ -3029,7 +3204,7 @@ impl Volume {
                 st.purge(c, ino)?;
             }
         }
-        st.commit_journal()
+        self.commit_mutation(&st)
     }
 
     /// `fsync` means locally durable (§13.6). The journal has one global
@@ -3039,6 +3214,7 @@ impl Volume {
         if self.branch.is_none() {
             return Ok(());
         }
+        let _admission = self.admission.write();
         // Mutators hold this lock while writing data and appending metadata.
         // Keep it through both durability boundaries so no journaled write can
         // appear after its data-file flush but before the journal flush.
@@ -3047,9 +3223,13 @@ impl Volume {
         // fsync must not report success for a stale or invalid file handle.
         st.inode(&self.c, ino)?;
         self.c.data()?.sync_all()?;
-        if let Some(j) = &st.journal {
-            j.lock().sync()?;
+        if let Some(j) = &st.journal
+            && let Err(error) = j.lock().sync()
+        {
+            self.journal_fenced.store(true, Ordering::SeqCst);
+            return Err(error);
         }
+        self.journal_fenced.store(false, Ordering::SeqCst);
         self.finish_data_removals(&mut st);
         Ok(())
     }
@@ -3059,12 +3239,17 @@ impl Volume {
         if self.branch.is_none() {
             return Ok(());
         }
+        let _admission = self.admission.write();
         // See fsync(): state is the outer lock for data then journal order.
         let mut st = self.state.write();
         self.c.data()?.sync_all()?;
-        if let Some(j) = &st.journal {
-            j.lock().sync()?;
+        if let Some(j) = &st.journal
+            && let Err(error) = j.lock().sync()
+        {
+            self.journal_fenced.store(true, Ordering::SeqCst);
+            return Err(error);
         }
+        self.journal_fenced.store(false, Ordering::SeqCst);
         self.finish_data_removals(&mut st);
         Ok(())
     }
@@ -3413,6 +3598,279 @@ mod tests {
             .unwrap()
             .lock()
             .fail_writes_after(split)
+    }
+
+    fn journal_len(volume: &Volume) -> u64 {
+        let state = volume.state.read();
+        state.journal.as_ref().unwrap().lock().len()
+    }
+
+    fn block_next_mutation_at(
+        volume: &Volume,
+        phase: MutationAdmissionPhase,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::sync_channel(0);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
+        volume.on_next_mutation_phase(phase, move || {
+            blocked_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+        });
+        (blocked_rx, resume_tx)
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestReadOnlyTransition {
+        Pause,
+        Permanent,
+    }
+
+    fn race_read_only_transition(
+        phase: MutationAdmissionPhase,
+        transition: TestReadOnlyTransition,
+    ) {
+        let mount = TestMount::new();
+        let volume = Arc::new(mount.mount());
+        volume.sync().unwrap();
+        let (blocked, resume) = block_next_mutation_at(&volume, phase);
+
+        let writer_volume = Arc::clone(&volume);
+        let writer = std::thread::spawn(move || {
+            writer_volume.create(ROOT_INO, b"admitted", Kind::File, 0o600)
+        });
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
+        let transition_volume = Arc::clone(&volume);
+        let closing = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            match transition {
+                TestReadOnlyTransition::Pause => transition_volume.set_paused(true).unwrap(),
+                TestReadOnlyTransition::Permanent => transition_volume.set_read_only(),
+            }
+            closed_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+
+        if phase == MutationAdmissionPhase::BeforeGate {
+            closed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a writer before the gate cannot delay the transition");
+        } else {
+            assert!(
+                closed_rx
+                    .recv_timeout(std::time::Duration::from_millis(20))
+                    .is_err(),
+                "{phase:?} returned before its admitted writer drained"
+            );
+        }
+
+        resume.send(()).unwrap();
+        let writer_result = writer.join().unwrap();
+        closing.join().unwrap();
+        if phase == MutationAdmissionPhase::BeforeGate {
+            assert!(matches!(writer_result, Err(Error::Fs(Errno::ReadOnly))));
+            assert!(matches!(
+                volume.lookup(ROOT_INO, b"admitted"),
+                Err(Error::Fs(Errno::NoEnt))
+            ));
+        } else {
+            writer_result.unwrap();
+            assert!(volume.lookup(ROOT_INO, b"admitted").is_ok());
+        }
+
+        let closed_journal_len = journal_len(&volume);
+        assert!(matches!(
+            volume.create(ROOT_INO, b"after-close", Kind::File, 0o600),
+            Err(Error::Fs(Errno::ReadOnly))
+        ));
+        assert_eq!(journal_len(&volume), closed_journal_len);
+        assert!(matches!(
+            volume.lookup(ROOT_INO, b"after-close"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+
+        match transition {
+            TestReadOnlyTransition::Pause => {
+                volume.set_paused(false).unwrap();
+                volume
+                    .create(ROOT_INO, b"after-resume", Kind::File, 0o600)
+                    .unwrap();
+            }
+            TestReadOnlyTransition::Permanent => {
+                assert!(matches!(
+                    volume.set_paused(false),
+                    Err(Error::Fs(Errno::ReadOnly))
+                ));
+            }
+        }
+    }
+
+    const ADMISSION_RACE_REPETITIONS: usize = 16;
+
+    #[test]
+    fn pause_and_read_only_transitions_serialize_every_admission_phase() {
+        let phases = [
+            MutationAdmissionPhase::BeforeGate,
+            MutationAdmissionPhase::GateHeld,
+            MutationAdmissionPhase::Admitted,
+            MutationAdmissionPhase::StateHeld,
+        ];
+        for _ in 0..ADMISSION_RACE_REPETITIONS {
+            for phase in phases {
+                race_read_only_transition(phase, TestReadOnlyTransition::Pause);
+                race_read_only_transition(phase, TestReadOnlyTransition::Permanent);
+            }
+        }
+    }
+
+    fn race_journal_fence(phase: MutationAdmissionPhase) {
+        let mount = TestMount::new();
+        let volume = Arc::new(mount.mount());
+        volume.sync().unwrap();
+        let control = fail_next_operation(&volume, 0);
+        let (blocked, resume) = block_next_mutation_at(&volume, phase);
+
+        let first_volume = Arc::clone(&volume);
+        let first =
+            std::thread::spawn(move || first_volume.create(ROOT_INO, b"first", Kind::File, 0o600));
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let second_volume = Arc::clone(&volume);
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
+        let second = std::thread::spawn(move || {
+            let result = second_volume.create(ROOT_INO, b"second", Kind::File, 0o600);
+            second_tx.send(()).unwrap();
+            result
+        });
+
+        if phase == MutationAdmissionPhase::StateHeld {
+            assert!(
+                second_rx
+                    .recv_timeout(std::time::Duration::from_millis(20))
+                    .is_err(),
+                "a fence raced past the writer holding state"
+            );
+        }
+        resume.send(()).unwrap();
+
+        let first_result = first.join().unwrap();
+        let second_result = second.join().unwrap();
+        let (fenced, rejected) = if phase == MutationAdmissionPhase::StateHeld {
+            (first_result, second_result)
+        } else {
+            (second_result, first_result)
+        };
+        assert!(matches!(fenced, Err(Error::Io(_))), "{fenced:?}");
+        assert!(rejected.is_err(), "the queued mutation crossed the fence");
+        assert!(volume.is_read_only());
+
+        let fenced_journal_len = journal_len(&volume);
+        assert!(
+            volume
+                .create(ROOT_INO, b"after-fence", Kind::File, 0o600)
+                .is_err()
+        );
+        assert_eq!(journal_len(&volume), fenced_journal_len);
+        assert!(matches!(
+            volume.lookup(ROOT_INO, b"after-fence"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+
+        control.recover();
+        volume.sync().unwrap();
+        assert!(!volume.is_read_only());
+        volume
+            .create(ROOT_INO, b"after-recovery", Kind::File, 0o600)
+            .unwrap();
+    }
+
+    #[test]
+    fn journal_fences_serialize_every_admission_phase() {
+        let phases = [
+            MutationAdmissionPhase::BeforeGate,
+            MutationAdmissionPhase::GateHeld,
+            MutationAdmissionPhase::Admitted,
+            MutationAdmissionPhase::StateHeld,
+        ];
+        for _ in 0..ADMISSION_RACE_REPETITIONS {
+            for phase in phases {
+                race_journal_fence(phase);
+            }
+        }
+    }
+
+    #[test]
+    fn corruption_fence_drains_admitted_writers_before_returning() {
+        for _ in 0..ADMISSION_RACE_REPETITIONS {
+            let mount = TestMount::new();
+            let volume = Arc::new(mount.mount());
+            let corrupt = volume
+                .create(ROOT_INO, b"corrupt", Kind::File, 0o600)
+                .unwrap();
+            {
+                let mut state = volume.state.write();
+                state.shared.insert(
+                    key::inode(corrupt.ino),
+                    Some(Entry::Xattr(b"wrong record kind".to_vec())),
+                );
+            }
+
+            let (blocked, resume) =
+                block_next_mutation_at(&volume, MutationAdmissionPhase::StateHeld);
+            let corrupt_volume = Arc::clone(&volume);
+            let corrupting = std::thread::spawn(move || {
+                corrupt_volume.setattr(
+                    corrupt.ino,
+                    SetAttr {
+                        mode: Some(0o640),
+                        ..SetAttr::default()
+                    },
+                )
+            });
+            blocked
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+
+            let (gate_held_tx, gate_held_rx) = std::sync::mpsc::sync_channel(0);
+            volume.on_next_mutation_phase(MutationAdmissionPhase::GateHeld, move || {
+                gate_held_tx.send(()).unwrap();
+            });
+            let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel(1);
+            let writer_volume = Arc::clone(&volume);
+            let writer = std::thread::spawn(move || {
+                let result = writer_volume.create(ROOT_INO, b"drained", Kind::File, 0o600);
+                writer_tx.send(()).unwrap();
+                result
+            });
+            gate_held_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            resume.send(()).unwrap();
+
+            let corruption = corrupting.join().unwrap().unwrap_err();
+            assert!(matches!(corruption, Error::Corrupt(_)), "{corruption}");
+            writer_rx
+                .try_recv()
+                .expect("the corruption fence returned before an admitted writer drained");
+            writer.join().unwrap().unwrap();
+            assert!(volume.lookup(ROOT_INO, b"drained").is_ok());
+            assert!(volume.is_read_only());
+
+            let fenced_journal_len = journal_len(&volume);
+            assert!(matches!(
+                volume.create(ROOT_INO, b"after-corruption", Kind::File, 0o600),
+                Err(Error::Fs(Errno::ReadOnly))
+            ));
+            assert_eq!(journal_len(&volume), fenced_journal_len);
+        }
     }
 
     fn assert_local_file(volume: &Volume, name: &[u8], mode: u16, bytes: &[u8]) {

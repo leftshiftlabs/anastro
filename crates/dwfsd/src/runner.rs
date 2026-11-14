@@ -177,10 +177,14 @@ impl Mounted {
 
     fn pause(&self, fenced: bool) {
         if fenced {
+            self.vol.set_read_only();
             self.fenced.store(true, Ordering::SeqCst);
+        } else {
+            self.vol
+                .set_paused(true)
+                .expect("pausing a mounted read-write volume is infallible");
         }
         self.paused.store(true, Ordering::SeqCst);
-        self.vol.set_paused(true);
     }
 
     fn attached(&self) -> Option<Arc<dyn Attached>> {
@@ -630,9 +634,9 @@ impl Runner {
             self.start_tasks(&m);
             return Err(RunError::upstream("ReleaseLease", e));
         }
+        m.vol.set_read_only();
         m.handed_over.store(true, Ordering::SeqCst);
         m.paused.store(true, Ordering::SeqCst);
-        m.vol.set_paused(true);
         tracing::info!(%machine, branch = %m.spec.branch, head = ?m.head(), ms = t0.elapsed().as_millis() as u64, "handed over");
         Ok(done(&m))
     }
@@ -928,9 +932,15 @@ impl Runner {
                     }
                     last_ok = Instant::now();
                     if m.paused.load(Ordering::SeqCst) && !m.fenced.load(Ordering::SeqCst) {
-                        m.paused.store(false, Ordering::SeqCst);
-                        m.vol.set_paused(false);
-                        tracing::info!(branch = %m.spec.branch, "lease renewed: writable again");
+                        match m.vol.set_paused(false) {
+                            Ok(()) => {
+                                m.paused.store(false, Ordering::SeqCst);
+                                tracing::info!(branch = %m.spec.branch, "lease renewed: writable again");
+                            }
+                            Err(error) => {
+                                tracing::error!(branch = %m.spec.branch, %error, "lease renewed but the volume remains fenced");
+                            }
+                        }
                     }
                 }
                 Err(e)
@@ -951,9 +961,12 @@ impl Runner {
                 }
                 Err(e) => {
                     tracing::warn!(branch = %m.spec.branch, error = format!("{e:#}"), "renewing the lease");
-                    if remaining().is_zero() && !m.paused.swap(true, Ordering::SeqCst) {
+                    if remaining().is_zero() && !m.paused.load(Ordering::SeqCst) {
                         tracing::warn!(branch = %m.spec.branch, "no renewal for pause_after: the mount is read-only until one succeeds");
-                        m.vol.set_paused(true);
+                        m.vol
+                            .set_paused(true)
+                            .expect("pausing a mounted read-write volume is infallible");
+                        m.paused.store(true, Ordering::SeqCst);
                     }
                 }
             }
