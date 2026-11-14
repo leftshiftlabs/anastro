@@ -28,3 +28,9 @@ pub const NODE_CIPHERTEXT_MAX: u64 = 1 << 20;
 /// also constrain downstream hash maps and database arrays.
 pub const MANIFEST_ENTRIES_MAX: usize = 400_000;
 pub const SNAPSHOT_PREFETCH_MAX: usize = 65_536;
+
+/// Complete authenticated trees are checked before any operation may use
+/// them. These limits bound that admission pass even when a lineage key
+/// holder deliberately constructs a tree with one tiny entry per node.
+pub const SNAPSHOT_TREE_NODES_MAX: usize = 262_144;
+pub const SNAPSHOT_TREE_ENTRIES_MAX: usize = 4_194_304;

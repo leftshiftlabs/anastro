@@ -31,6 +31,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -40,7 +41,7 @@ use crate::crypto::{VolumeKeys, open_block};
 use crate::data::{DataFileRemoval, DataFiles, RemovalOutcome};
 use crate::error::{Errno, Error, Result};
 use crate::ids::{BlockId, EntryId, NodeId, SnapshotId};
-use crate::journal::{Journal, JournalPut, PutBatchSize, Rec, validate_replay};
+use crate::journal::{Journal, JournalPut, PutBatchSize, Rec, validate_entry, validate_replay};
 use crate::model::{
     BLOCK_SIZE, BlockRef, Data, Dirent, EXHAUSTED_NEXT_INO, Entry, INLINE_MAX, Ino, Inode, Kind,
     Layer, MAX_INO, NAME_MAX, ROOT_INO, XATTR_VALUE_MAX, key, now_ns,
@@ -48,6 +49,7 @@ use crate::model::{
 use crate::names;
 use crate::pack::PackSize;
 use crate::remote::{LocationIndex, Remote};
+use crate::snapshot::{SnapshotBody, SnapshotObject};
 use crate::store::Store;
 use crate::tree::{self, ChildRef, Node, NodeSource, PackSlot};
 use crate::workspace::{self, Rules, WorkspaceConfig};
@@ -98,6 +100,43 @@ pub struct CacheLimits {
     pub memory_bytes: usize,
     /// Ciphertext on disk (§13.6: 20% of free disk, at least 10 GiB).
     pub disk_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmLimits {
+    pub max_items: usize,
+    pub max_blocks: u64,
+    pub max_bytes: u64,
+    pub max_duration: Duration,
+}
+
+impl Default for WarmLimits {
+    fn default() -> Self {
+        Self {
+            max_items: 10_000,
+            max_blocks: 16_384,
+            max_bytes: 1 << 30,
+            max_duration: Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmStop {
+    Complete,
+    ItemLimit,
+    BlockLimit,
+    ByteLimit,
+    TimeLimit,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmReport {
+    pub stop: WarmStop,
+    pub items: usize,
+    pub blocks: u64,
+    pub bytes: u64,
 }
 
 impl Default for CacheLimits {
@@ -258,6 +297,18 @@ impl NodeSource for Ctx {
 }
 
 impl Ctx {
+    pub(crate) fn open_snapshot(&self, id: &SnapshotId) -> Result<(SnapshotObject, SnapshotBody)> {
+        let object = self.store.read_snapshot(id)?;
+        let body = object.open(&self.keys.meta)?;
+        if body.org != self.org || body.lineage != self.lineage {
+            return Err(Error::Key(format!(
+                "snapshot {id} belongs to another lineage"
+            )));
+        }
+        validate_snapshot_tree(self, &body)?;
+        Ok((object, body))
+    }
+
     /// A block's plaintext, verified: by its AEAD tag under the block key
     /// from the tree, and against its keyed-hash ID when we hold the OCK.
     pub fn block(&self, r: &BlockRef) -> Result<Arc<Vec<u8>>> {
@@ -293,6 +344,249 @@ fn block_len(size: u64, idx: u64) -> usize {
 
 fn blocks_for(size: u64) -> u64 {
     size.div_ceil(BLOCK_SIZE)
+}
+
+fn snapshot_entry(c: &Ctx, root: &ChildRef, key: &[u8]) -> Result<Entry> {
+    let value = tree::get(c, root, key)?
+        .ok_or_else(|| Error::corrupt("snapshot relationship names a missing metadata entry"))?;
+    Entry::decode(key, &value)
+}
+
+fn snapshot_inode(c: &Ctx, root: &ChildRef, ino: Ino) -> Result<Inode> {
+    match snapshot_entry(c, root, &key::inode(ino))? {
+        Entry::Inode(inode) => Ok(*inode),
+        _ => Err(Error::corrupt("snapshot inode key has another record")),
+    }
+}
+
+/// Authenticated bytes are not enough: every snapshot tree must obey the
+/// same filesystem invariants as live mutations before callers may iterate
+/// it or publish mount state.
+fn validate_snapshot_tree(c: &Ctx, body: &SnapshotBody) -> Result<()> {
+    if !(ROOT_INO + 1..=EXHAUSTED_NEXT_INO).contains(&body.next_ino) {
+        return Err(Error::corrupt("snapshot inode counter is out of range"));
+    }
+    let root = body.root.to_child();
+    let stats = tree::validate(c, &root)?;
+    let mut inodes = Vec::new();
+    let mut directories = Vec::new();
+    let mut incoming = HashMap::<Ino, u32>::new();
+    let mut subdirectories = HashMap::<Ino, u32>::new();
+    inodes
+        .try_reserve(stats.entries.min(65_536))
+        .map_err(|_| Error::Other("cannot allocate bounded snapshot validation".into()))?;
+    directories
+        .try_reserve(stats.entries.min(65_536))
+        .map_err(|_| Error::Other("cannot allocate bounded snapshot validation".into()))?;
+
+    tree::range(c, &root, &[], |key_bytes, value| {
+        let owner = key::checked_ino(key_bytes)?;
+        if !(ROOT_INO..=MAX_INO).contains(&owner) || owner >= body.next_ino {
+            return Err(Error::corrupt(
+                "snapshot metadata owner is outside its allocator range",
+            ));
+        }
+        let entry = Entry::decode(key_bytes, value)?;
+        validate_entry(false, key_bytes, &entry)?;
+        match &entry {
+            Entry::Inode(inode) => {
+                let ino = owner;
+                inodes.try_reserve(1).map_err(|_| {
+                    Error::Other("cannot allocate bounded snapshot validation".into())
+                })?;
+                inodes.push(ino);
+                if inode.is_dir() {
+                    directories.try_reserve(1).map_err(|_| {
+                        Error::Other("cannot allocate bounded snapshot validation".into())
+                    })?;
+                    directories.push(ino);
+                }
+                if let Data::Blocks(blocks) = &inode.data {
+                    for (index, block) in blocks.iter().enumerate() {
+                        if let Some(block) = block
+                            && block.len
+                                > u32::try_from(block_len(inode.size, index as u64))
+                                    .expect("a block length fits in u32")
+                        {
+                            return Err(Error::corrupt(
+                                "inline block length does not match its inode",
+                            ));
+                        }
+                    }
+                }
+            }
+            Entry::Dirent(dirent) => {
+                if dirent.ino >= body.next_ino {
+                    return Err(Error::corrupt(
+                        "directory entry target is outside the allocator range",
+                    ));
+                }
+                let parent = snapshot_inode(c, &root, owner)?;
+                let child = snapshot_inode(c, &root, dirent.ino)?;
+                if !parent.is_dir() || child.kind != dirent.kind {
+                    return Err(Error::corrupt("directory entry has an invalid target"));
+                }
+                if !incoming.contains_key(&dirent.ino) {
+                    incoming.try_reserve(1).map_err(|_| {
+                        Error::Other("cannot allocate bounded snapshot validation".into())
+                    })?;
+                }
+                let links = incoming.entry(dirent.ino).or_default();
+                *links = links
+                    .checked_add(1)
+                    .ok_or_else(|| Error::corrupt("snapshot link count overflows"))?;
+                if child.is_dir() && counted(&parent.layer, &child.layer) {
+                    if !subdirectories.contains_key(&owner) {
+                        subdirectories.try_reserve(1).map_err(|_| {
+                            Error::Other("cannot allocate bounded snapshot validation".into())
+                        })?;
+                    }
+                    let count = subdirectories.entry(owner).or_default();
+                    *count = count
+                        .checked_add(1)
+                        .ok_or_else(|| Error::corrupt("snapshot subdirectory count overflows"))?;
+                }
+                if let Some(normalized) = names::nfc(key::rest(key_bytes)) {
+                    match snapshot_entry(c, &root, &key::norm(owner, &normalized))? {
+                        Entry::Norm(canonical) if canonical == key::rest(key_bytes) => {}
+                        _ => {
+                            return Err(Error::corrupt(
+                                "directory entry has no matching normalized name",
+                            ));
+                        }
+                    }
+                }
+            }
+            Entry::Norm(canonical) => {
+                let parent = snapshot_inode(c, &root, owner)?;
+                let dirent_key = key::dirent(owner, canonical);
+                let dirent = match snapshot_entry(c, &root, &dirent_key)? {
+                    Entry::Dirent(dirent) => dirent,
+                    _ => return Err(Error::corrupt("normalized name has no directory entry")),
+                };
+                let target = snapshot_inode(c, &root, dirent.ino)?;
+                if !parent.is_dir() || target.kind != dirent.kind {
+                    return Err(Error::corrupt("normalized name has an invalid target"));
+                }
+            }
+            Entry::Xattr(_) => {
+                let inode = snapshot_inode(c, &root, owner)?;
+                if names::xattr_stripped_from_snapshots(key::rest(key_bytes))
+                    && map_of(&inode.layer) == Map::Shared
+                {
+                    return Err(Error::corrupt("ephemeral xattr was persisted"));
+                }
+            }
+            Entry::Block(block) => {
+                let inode = snapshot_inode(c, &root, owner)?;
+                let index = key::block_index(key_bytes);
+                if inode.kind != Kind::File
+                    || inode.data != Data::External
+                    || index >= blocks_for(inode.size)
+                    || block.len
+                        > u32::try_from(block_len(inode.size, index))
+                            .expect("a block length fits in u32")
+                {
+                    return Err(Error::corrupt("external block does not match its inode"));
+                }
+            }
+        }
+        Ok(true)
+    })?;
+
+    let root_inode = snapshot_inode(c, &root, ROOT_INO)?;
+    if !root_inode.is_dir() {
+        return Err(Error::corrupt("snapshot root is not a directory"));
+    }
+    for &ino in &inodes {
+        let inode = snapshot_inode(c, &root, ino)?;
+        let links = incoming.get(&ino).copied().unwrap_or(0);
+        if ino == ROOT_INO {
+            if links != 0 {
+                return Err(Error::corrupt("snapshot root has a directory entry"));
+            }
+        } else if inode.is_dir() {
+            if links != 1 {
+                return Err(Error::corrupt(
+                    "snapshot directory does not have exactly one parent link",
+                ));
+            }
+            match snapshot_entry(c, &root, &key::dirent(inode.parent, &inode.name))? {
+                Entry::Dirent(dirent) if dirent.ino == ino && dirent.kind == Kind::Dir => {}
+                _ => {
+                    return Err(Error::corrupt(
+                        "snapshot directory path does not match its parent entry",
+                    ));
+                }
+            }
+        } else if links != inode.nlink {
+            return Err(Error::corrupt("snapshot inode link count is inconsistent"));
+        }
+        if inode.is_dir() {
+            let expected = 2u32
+                .checked_add(subdirectories.get(&ino).copied().unwrap_or(0))
+                .ok_or_else(|| Error::corrupt("snapshot directory link count overflows"))?;
+            if inode.nlink != expected {
+                return Err(Error::corrupt(
+                    "snapshot directory link count is inconsistent",
+                ));
+            }
+        }
+    }
+
+    let mut paths = HashMap::<Ino, Option<(usize, usize)>>::new();
+    paths
+        .try_reserve(directories.len().min(65_536))
+        .map_err(|_| Error::Other("cannot allocate bounded snapshot path validation".into()))?;
+    paths.insert(ROOT_INO, Some((0, 0)));
+    for start in directories {
+        if paths.get(&start).is_some_and(Option::is_some) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut current = start;
+        let (mut depth, mut path_bytes) = loop {
+            match paths.get(&current) {
+                Some(Some(metrics)) => break *metrics,
+                Some(None) => return Err(Error::corrupt("snapshot directory parents loop")),
+                None => {}
+            }
+            paths.try_reserve(1).map_err(|_| {
+                Error::Other("cannot allocate bounded snapshot path validation".into())
+            })?;
+            paths.insert(current, None);
+            let inode = snapshot_inode(c, &root, current)?;
+            if !inode.is_dir() {
+                return Err(Error::corrupt(
+                    "snapshot directory parent is not a directory",
+                ));
+            }
+            chain.try_reserve(1).map_err(|_| {
+                Error::Other("cannot allocate bounded snapshot path validation".into())
+            })?;
+            chain.push((current, inode.name.len()));
+            current = inode.parent;
+        };
+        for (ino, name_len) in chain.into_iter().rev() {
+            depth = depth
+                .checked_add(1)
+                .ok_or_else(|| Error::corrupt("snapshot directory depth overflows"))?;
+            if depth >= 4096 {
+                return Err(Error::corrupt(
+                    "snapshot directory path exceeds depth limit",
+                ));
+            }
+            path_bytes = path_bytes
+                .checked_add(usize::from(path_bytes != 0))
+                .and_then(|bytes| bytes.checked_add(name_len))
+                .ok_or_else(|| Error::corrupt("snapshot directory path length overflows"))?;
+            if path_bytes > RELAYER_MAX_PATH_BYTES {
+                return Err(Error::corrupt("snapshot directory path exceeds size limit"));
+            }
+            paths.insert(ino, Some((depth, path_bytes)));
+        }
+    }
+    Ok(())
 }
 
 /// Where a block's current contents are.
@@ -1746,18 +2040,14 @@ impl State {
             self.next_ino = ROOT_INO + 1;
             return Ok(());
         };
-        let object = c
-            .store
-            .read_snapshot(&snapshot)
+        let (object, body) = c
+            .open_snapshot(&snapshot)
             .map_err(|error| Error::corrupt(format!("journal snapshot {snapshot}: {error}")))?;
         if expected_parent.is_some_and(|parent| object.header.parent != parent)
             || expected_epoch.is_some_and(|epoch| object.header.epoch != epoch)
         {
             return Err(Error::corrupt("journal seal has an impossible ancestry"));
         }
-        let body = object
-            .open(&c.keys.meta)
-            .map_err(|error| Error::corrupt(format!("journal snapshot {snapshot}: {error}")))?;
         if body.org != c.org
             || body.lineage != c.lineage
             || expected_branch.is_some_and(|branch| body.branch != Some(branch))
@@ -2119,17 +2409,9 @@ impl Volume {
             let mut st = State::new(epoch);
             st.base = o.base;
             if let Some(b) = o.base {
-                let body = c.store.read_snapshot(&b)?.open(&c.keys.meta)?;
-                if body.org != o.org || body.lineage != o.lineage {
-                    return Err(Error::Key(format!(
-                        "snapshot {b} belongs to another lineage"
-                    )));
-                }
+                let (_, body) = c.open_snapshot(&b)?;
                 st.root = body.root.to_child();
                 st.next_ino = body.next_ino;
-                if branch.is_some() {
-                    st.validate_snapshot_allocator(c)?;
-                }
                 *prefetch = body.prefetch;
             }
             Ok(st)
@@ -2277,29 +2559,142 @@ impl Volume {
         &self.prefetch
     }
 
-    /// Fetches the data of `inodes` into the caches (blocking; run it on a
-    /// background thread after mounting).
-    pub fn warm(&self, inodes: &[Ino]) -> Result<()> {
+    /// Fetches hinted data into the caches. Warm-up is only a performance
+    /// optimization: a stopped report never changes snapshot trust or mount
+    /// state. External sparse files are scanned by stored extents, not by
+    /// their implied logical block count.
+    pub fn warm(&self, inodes: &[Ino]) -> Result<WarmReport> {
+        static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+        self.warm_with(inodes, WarmLimits::default(), &NEVER_CANCEL)
+    }
+
+    pub fn warm_with(
+        &self,
+        inodes: &[Ino],
+        limits: WarmLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<WarmReport> {
+        const PAGE: usize = 64;
+
+        let started = Instant::now();
+        let mut report = WarmReport {
+            stop: WarmStop::Complete,
+            items: 0,
+            blocks: 0,
+            bytes: 0,
+        };
+        let stopped = |report: &WarmReport| {
+            if cancelled.load(Ordering::Relaxed) {
+                Some(WarmStop::Cancelled)
+            } else if started.elapsed() >= limits.max_duration {
+                Some(WarmStop::TimeLimit)
+            } else if report.items >= limits.max_items {
+                Some(WarmStop::ItemLimit)
+            } else {
+                None
+            }
+        };
+        let warm_refs = |refs: &[BlockRef], report: &mut WarmReport| -> Result<Option<WarmStop>> {
+            let mut allowed = Vec::new();
+            allowed
+                .try_reserve(refs.len().min(PAGE))
+                .map_err(|_| Error::Other("cannot allocate bounded warm-up batch".into()))?;
+            for &block in refs {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(Some(WarmStop::Cancelled));
+                }
+                if started.elapsed() >= limits.max_duration {
+                    return Ok(Some(WarmStop::TimeLimit));
+                }
+                if report.blocks >= limits.max_blocks {
+                    return Ok(Some(WarmStop::BlockLimit));
+                }
+                let bytes = report
+                    .bytes
+                    .checked_add(u64::from(block.len))
+                    .ok_or_else(|| Error::corrupt("warm-up byte count overflows"))?;
+                if bytes > limits.max_bytes {
+                    return Ok(Some(WarmStop::ByteLimit));
+                }
+                report.blocks += 1;
+                report.bytes = bytes;
+                allowed.push(block);
+            }
+            self.prefetch_refs(&allowed);
+            for block in allowed {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(Some(WarmStop::Cancelled));
+                }
+                if started.elapsed() >= limits.max_duration {
+                    return Ok(Some(WarmStop::TimeLimit));
+                }
+                self.c.block(&block)?;
+            }
+            Ok(None)
+        };
+
         for &ino in inodes {
-            let refs = {
-                let st = self.state.read();
-                let Ok(i) = st.inode(&self.c, ino) else {
-                    continue;
-                };
-                let mut refs = Vec::new();
-                for idx in 0..blocks_for(i.size) {
-                    if let Src::Ref(r) = st.src(&self.c, ino, &i, idx)? {
-                        refs.push(r);
+            if let Some(stop) = stopped(&report) {
+                report.stop = stop;
+                return Ok(report);
+            }
+            report.items += 1;
+            let inode = {
+                let state = self.state.read();
+                match state.inode(&self.c, ino) {
+                    Ok(inode) => inode,
+                    Err(Error::Fs(Errno::NoEnt)) => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            match inode.data {
+                Data::Inline(_) => {}
+                Data::Blocks(blocks) => {
+                    let refs: Vec<_> = blocks.into_iter().flatten().collect();
+                    if let Some(stop) = warm_refs(&refs, &mut report)? {
+                        report.stop = stop;
+                        return Ok(report);
                     }
                 }
-                refs
-            };
-            self.prefetch_refs(&refs);
-            for r in refs {
-                self.c.block(&r)?;
+                Data::External => {
+                    let prefix = key::blocks(ino);
+                    let mut after = None;
+                    loop {
+                        let page =
+                            self.state
+                                .read()
+                                .scan(&self.c, &prefix, after.as_deref(), PAGE)?;
+                        if page.is_empty() {
+                            break;
+                        }
+                        let more = page.len() == PAGE;
+                        let mut refs = Vec::new();
+                        refs.try_reserve(page.len()).map_err(|_| {
+                            Error::Other("cannot allocate bounded warm-up batch".into())
+                        })?;
+                        for (entry_key, entry) in page {
+                            after = Some(key::rest(&entry_key).to_vec());
+                            match entry {
+                                Entry::Block(block) => refs.push(block),
+                                _ => {
+                                    return Err(Error::corrupt(
+                                        "external block key has another record",
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(stop) = warm_refs(&refs, &mut report)? {
+                            report.stop = stop;
+                            return Ok(report);
+                        }
+                        if !more {
+                            break;
+                        }
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(report)
     }
 
     /// NFS and FUSE file handles: `{lineage_hash, ino, generation}` (§13.15).
@@ -3584,13 +3979,7 @@ impl Volume {
         mut f: impl FnMut(&[u8], Option<Entry>, Option<Entry>) -> Result<()>,
     ) -> Result<()> {
         let root = |id: &SnapshotId| -> Result<ChildRef> {
-            Ok(self
-                .c
-                .store
-                .read_snapshot(id)?
-                .open(&self.c.keys.meta)?
-                .root
-                .to_child())
+            Ok(self.c.open_snapshot(id)?.1.root.to_child())
         };
         tree::diff(&self.c, &root(a)?, &root(b)?, |k, o, n| {
             f(
@@ -3608,13 +3997,7 @@ impl Volume {
     /// to (§13.12). Needs the LMK; for checking GC marking and for tools.
     /// Verify every node and data block needed by this snapshot before accepting a peer handoff.
     pub fn materialize_snapshot(&self, id: &SnapshotId) -> Result<()> {
-        let root = self
-            .c
-            .store
-            .read_snapshot(id)?
-            .open(&self.c.keys.meta)?
-            .root
-            .to_child();
+        let root = self.c.open_snapshot(id)?.1.root.to_child();
         tree::walk(&self.c, &root, &mut |_, n| {
             if n.level == 0 {
                 for (k, v) in &n.entries {
@@ -3639,13 +4022,7 @@ impl Volume {
         &self,
         id: &SnapshotId,
     ) -> Result<(BTreeSet<NodeId>, BTreeMap<BlockId, i64>)> {
-        let root = self
-            .c
-            .store
-            .read_snapshot(id)?
-            .open(&self.c.keys.meta)?
-            .root
-            .to_child();
+        let root = self.c.open_snapshot(id)?.1.root.to_child();
         let mut nodes = BTreeSet::new();
         let mut blocks = BTreeMap::new();
         tree::walk(&self.c, &root, &mut |r, n| {
@@ -3876,6 +4253,13 @@ mod tests {
             inode.nlink = nlink;
             state.put_inode(ino, inode);
         }
+    }
+
+    fn rewrite_inode(volume: &Volume, ino: Ino, rewrite: impl FnOnce(&mut Inode)) {
+        let mut state = volume.state.write();
+        let mut inode = state.inode(&volume.c, ino).unwrap();
+        rewrite(&mut inode);
+        state.put_inode(ino, inode);
     }
 
     type Metadata = (
@@ -5383,6 +5767,244 @@ mod tests {
             .err()
             .expect("snapshot with a reusable inode counter mounted");
         assert!(matches!(error, Error::Corrupt(_)), "{error}");
+    }
+
+    #[test]
+    fn snapshot_admission_bounds_file_sizes_and_sparse_warm_work() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"maximum", Kind::File, 0o600)
+            .unwrap()
+            .ino;
+        rewrite_inode(&volume, file, |inode| {
+            inode.size = MAX_FILE_SIZE;
+            inode.data = Data::External;
+        });
+        let maximum = volume.checkpoint().unwrap().snapshot_id;
+        let mounted = mount
+            .try_mount_branch(Uuid::new_v4(), maximum)
+            .expect("the exact live file-size limit must remain compatible");
+        assert_eq!(mounted.getattr(file).unwrap().size, MAX_FILE_SIZE);
+        let report = mounted.warm(&[file]).unwrap();
+        assert_eq!(report.stop, WarmStop::Complete);
+        assert_eq!(report.blocks, 0, "logical holes must not be enumerated");
+        drop(mounted);
+
+        rewrite_inode(&volume, file, |inode| inode.size = MAX_FILE_SIZE + 1);
+        let too_large = volume.checkpoint().unwrap().snapshot_id;
+        let error = mount
+            .try_mount_branch(Uuid::new_v4(), too_large)
+            .err()
+            .expect("oversized snapshot mounted");
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
+
+        rewrite_inode(&volume, file, |inode| inode.size = u64::MAX);
+        let maximal_integer = volume.checkpoint().unwrap().snapshot_id;
+        let error = mount
+            .try_mount_branch(Uuid::new_v4(), maximal_integer)
+            .err()
+            .expect("u64::MAX snapshot mounted");
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
+    }
+
+    #[test]
+    fn snapshot_admission_rejects_kind_links_names_and_directory_cycles() {
+        let kind_mount = TestMount::new();
+        let kind_volume = kind_mount.mount();
+        let directory = kind_volume
+            .create(ROOT_INO, b"directory", Kind::Dir, 0o700)
+            .unwrap()
+            .ino;
+        rewrite_inode(&kind_volume, directory, |inode| inode.data = Data::External);
+        let hostile = kind_volume.checkpoint().unwrap().snapshot_id;
+        assert!(matches!(
+            kind_mount.try_mount_branch(Uuid::new_v4(), hostile),
+            Err(Error::Corrupt(_))
+        ));
+
+        let link_mount = TestMount::new();
+        let link_volume = link_mount.mount();
+        let file = link_volume
+            .create(ROOT_INO, b"one-name", Kind::File, 0o600)
+            .unwrap()
+            .ino;
+        rewrite_inode(&link_volume, file, |inode| inode.nlink = 2);
+        let hostile = link_volume.checkpoint().unwrap().snapshot_id;
+        assert!(matches!(
+            link_mount.try_mount_branch(Uuid::new_v4(), hostile),
+            Err(Error::Corrupt(_))
+        ));
+
+        let name_mount = TestMount::new();
+        let name_volume = name_mount.mount();
+        name_volume
+            .create(ROOT_INO, "é".as_bytes(), Kind::File, 0o600)
+            .unwrap();
+        name_volume
+            .state
+            .write()
+            .del(&key::norm(ROOT_INO, "é".as_bytes()));
+        let hostile = name_volume.checkpoint().unwrap().snapshot_id;
+        assert!(matches!(
+            name_mount.try_mount_branch(Uuid::new_v4(), hostile),
+            Err(Error::Corrupt(_))
+        ));
+
+        let cycle_mount = TestMount::new();
+        let cycle_volume = cycle_mount.mount();
+        let a = cycle_volume
+            .create(ROOT_INO, b"a", Kind::Dir, 0o700)
+            .unwrap()
+            .ino;
+        let b = cycle_volume.create(a, b"b", Kind::Dir, 0o700).unwrap().ino;
+        {
+            let mut state = cycle_volume.state.write();
+            state.del(&key::dirent(ROOT_INO, b"a"));
+            state.set(
+                key::dirent(b, b"a"),
+                Entry::Dirent(Dirent {
+                    ino: a,
+                    kind: Kind::Dir,
+                }),
+                &Layer::Shared,
+            );
+            for (ino, parent, name, nlink) in [
+                (ROOT_INO, ROOT_INO, b"".as_slice(), 2),
+                (a, b, b"a".as_slice(), 3),
+                (b, a, b"b".as_slice(), 3),
+            ] {
+                let mut inode = state.inode(&cycle_volume.c, ino).unwrap();
+                inode.parent = parent;
+                inode.name = name.to_vec();
+                inode.nlink = nlink;
+                state.put_inode(ino, inode);
+            }
+        }
+        let hostile = cycle_volume.checkpoint().unwrap().snapshot_id;
+        let error = cycle_mount
+            .try_mount_branch(Uuid::new_v4(), hostile)
+            .err()
+            .expect("cyclic snapshot mounted");
+        assert!(
+            matches!(error, Error::Corrupt(ref message) if message.contains("loop")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn warm_up_has_exact_aggregate_budgets_and_cancellation() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"blocks", Kind::File, 0o600)
+            .unwrap()
+            .ino;
+        volume
+            .write(file, 0, &vec![7; BLOCK_SIZE as usize * 6])
+            .unwrap();
+        rewrite_inode(&volume, file, |inode| {
+            inode.size = MAX_FILE_SIZE;
+            inode.data = Data::External;
+        });
+        let snapshot = volume.checkpoint().unwrap().snapshot_id;
+        let mounted = mount.mount_with_base_and_compact_at(Some(snapshot), DEFAULT_COMPACT_AT);
+        let exact = WarmLimits {
+            max_items: 1,
+            max_blocks: 6,
+            max_bytes: BLOCK_SIZE * 6,
+            max_duration: Duration::from_secs(60),
+        };
+        let cancelled = AtomicBool::new(false);
+        let report = mounted.warm_with(&[file], exact, &cancelled).unwrap();
+        assert_eq!(report.stop, WarmStop::Complete);
+        assert_eq!(report.blocks, 6);
+        assert_eq!(report.bytes, BLOCK_SIZE * 6);
+
+        let report = mounted
+            .warm_with(
+                &[file],
+                WarmLimits {
+                    max_blocks: 5,
+                    ..exact
+                },
+                &cancelled,
+            )
+            .unwrap();
+        assert_eq!(report.stop, WarmStop::BlockLimit);
+        assert_eq!(report.blocks, 5);
+
+        let report = mounted
+            .warm_with(
+                &[file],
+                WarmLimits {
+                    max_bytes: BLOCK_SIZE * 6 - 1,
+                    ..exact
+                },
+                &cancelled,
+            )
+            .unwrap();
+        assert_eq!(report.stop, WarmStop::ByteLimit);
+        assert_eq!(report.blocks, 5);
+
+        let report = mounted.warm_with(&[file, file], exact, &cancelled).unwrap();
+        assert_eq!(report.stop, WarmStop::ItemLimit);
+        assert_eq!(report.items, 1);
+
+        cancelled.store(true, Ordering::Relaxed);
+        let report = mounted.warm_with(&[file], exact, &cancelled).unwrap();
+        assert_eq!(report.stop, WarmStop::Cancelled);
+        assert_eq!(report.items, 0);
+        cancelled.store(false, Ordering::Relaxed);
+        let report = mounted
+            .warm_with(
+                &[file],
+                WarmLimits {
+                    max_duration: Duration::ZERO,
+                    ..exact
+                },
+                &cancelled,
+            )
+            .unwrap();
+        assert_eq!(report.stop, WarmStop::TimeLimit);
+
+        for _ in 0..16 {
+            let report = mounted
+                .warm_with(
+                    &[file],
+                    WarmLimits {
+                        max_blocks: 2,
+                        ..exact
+                    },
+                    &cancelled,
+                )
+                .unwrap();
+            assert_eq!(report.stop, WarmStop::BlockLimit);
+            assert_eq!(report.blocks, 2);
+        }
+    }
+
+    #[test]
+    fn concurrent_mounts_validate_before_publishing_state() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume
+            .create(ROOT_INO, b"shared", Kind::File, 0o600)
+            .unwrap();
+        let snapshot = volume.checkpoint().unwrap().snapshot_id;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mounted = mount.try_mount_branch(Uuid::new_v4(), snapshot).unwrap();
+                        mounted.lookup(ROOT_INO, b"shared").unwrap();
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
     }
 
     #[test]

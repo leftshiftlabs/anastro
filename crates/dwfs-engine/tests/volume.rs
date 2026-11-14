@@ -1161,8 +1161,15 @@ fn reads_survive_a_repack_through_the_location_index() {
     let r = anastro_dwfs_engine::Volume::mount(o).unwrap();
     assert_eq!(dump(&r), want);
 
-    let lost = env.ro("no-index", s.snapshot_id);
-    assert!(lost.readdir(ROOT_INO, None, 100).is_err());
+    let lost = anastro_dwfs_engine::Volume::mount(env.opts(
+        &env.state("no-index"),
+        Mode::ReadOnly,
+        Some(s.snapshot_id),
+    ));
+    assert!(
+        lost.is_err(),
+        "a snapshot with unreachable metadata must fail before mount publication"
+    );
 }
 
 /// Frontends call in from many threads; checkpoints cut between whole

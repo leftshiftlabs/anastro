@@ -283,12 +283,7 @@ fn data_differs(a: &Inode, b: &Inode) -> bool {
 impl Volume {
     /// A snapshot of this volume's lineage, to read by path.
     pub fn snapshot_tree(&self, id: &SnapshotId) -> Result<SnapshotTree<'_>> {
-        let body = self.c.store.read_snapshot(id)?.open(&self.c.keys.meta)?;
-        if body.lineage != self.c.lineage {
-            return Err(Error::Key(format!(
-                "snapshot {id} belongs to another lineage"
-            )));
-        }
+        let (_, body) = self.c.open_snapshot(id)?;
         Ok(SnapshotTree {
             v: self,
             root: body.root.to_child(),

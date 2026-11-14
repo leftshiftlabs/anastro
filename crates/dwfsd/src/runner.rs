@@ -140,6 +140,7 @@ pub struct Mounted {
     fenced: AtomicBool,
     /// Handed to another host in a live move: read-only, the lease released.
     handed_over: AtomicBool,
+    warm_cancel: Arc<AtomicBool>,
     releasing: Mutex<Option<Instant>>,
     wake: Notify,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -192,6 +193,7 @@ impl Mounted {
     }
 
     fn stop_tasks(&self) {
+        self.warm_cancel.store(true, Ordering::Relaxed);
         for t in self.tasks.lock().expect("tasks").drain(..) {
             t.abort();
         }
@@ -521,11 +523,12 @@ impl Runner {
             paused: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
             handed_over: AtomicBool::new(false),
+            warm_cancel: Arc::new(AtomicBool::new(false)),
             releasing: Mutex::new(None),
             wake: Notify::new(),
             tasks: Mutex::default(),
         });
-        warm(&m.vol);
+        warm(&m);
         if !m.uncommitted.lock().expect("uncommitted").is_empty() {
             tracing::info!(%machine, %branch, "committing seals from before a restart");
             self.commit_owed(&m, None).await?;
@@ -1198,19 +1201,36 @@ fn descends(v: &Volume, local: SnapshotId, head: Option<SnapshotId>) -> Option<V
 /// Fetches what the head's writer touched last (its prefetch hints, §13.7)
 /// in the background, so the first commands after a move don't wait on the
 /// store. Demand reads don't wait for it.
-fn warm(vol: &Arc<Volume>) {
-    let hints = vol.prefetch_hints().to_vec();
+fn warm(mounted: &Arc<Mounted>) {
+    let hints = mounted.vol.prefetch_hints().to_vec();
     if hints.is_empty() {
         return;
     }
-    let vol = vol.clone();
-    tokio::task::spawn_blocking(move || {
+    let vol = mounted.vol.clone();
+    let cancelled = mounted.warm_cancel.clone();
+    let _task = tokio::task::spawn_blocking(move || {
         let t = Instant::now();
-        match vol.warm(&hints) {
-            Ok(()) => tracing::info!(
-                inodes = hints.len(),
+        match vol.warm_with(
+            &hints,
+            anastro_dwfs_engine::volume::WarmLimits::default(),
+            &cancelled,
+        ) {
+            Ok(report) if report.stop == anastro_dwfs_engine::volume::WarmStop::Complete => {
+                tracing::info!(
+                    items = report.items,
+                    blocks = report.blocks,
+                    bytes = report.bytes,
+                    ms = t.elapsed().as_millis() as u64,
+                    "fetched the prefetch hints"
+                );
+            }
+            Ok(report) => tracing::warn!(
+                stop = ?report.stop,
+                items = report.items,
+                blocks = report.blocks,
+                bytes = report.bytes,
                 ms = t.elapsed().as_millis() as u64,
-                "fetched the prefetch hints"
+                "prefetch warm-up stopped at its safety budget; the validated mount remains usable"
             ),
             Err(e) => tracing::warn!(error = %e, "fetching the prefetch hints"),
         }

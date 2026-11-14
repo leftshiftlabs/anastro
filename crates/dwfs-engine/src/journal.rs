@@ -327,7 +327,7 @@ fn validate_put(local: bool, key: &[u8], val: Option<&[u8]>) -> Result<()> {
 /// Semantic checks on persisted entries that are also enforced by the live
 /// mutation API. Keep these beside put admission so every journal writer and
 /// replay path goes through the same constraints.
-fn validate_entry(local: bool, key: &[u8], entry: &Entry) -> Result<()> {
+pub(crate) fn validate_entry(local: bool, key: &[u8], entry: &Entry) -> Result<()> {
     use crate::model::{
         BLOCK_LIST_MAX, BLOCK_SIZE, BlockRef, Data, INLINE_MAX, Kind, Layer, NAME_MAX, ROOT_INO,
         XATTR_VALUE_MAX,

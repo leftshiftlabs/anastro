@@ -15,11 +15,12 @@
 //! same pack as their parent say "same pack", since a pack's ID isn't known
 //! until it's closed.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, PackId};
+use crate::limits::{NODE_CIPHERTEXT_MAX, SNAPSHOT_TREE_ENTRIES_MAX, SNAPSHOT_TREE_NODES_MAX};
 
 /// Nodes end once they reach this many encoded bytes, whatever the hash says.
 pub const MAX_NODE_BYTES: usize = 64 * 1024;
@@ -136,13 +137,16 @@ impl Node {
             return Err(Error::Format(format!("tree node {format}")));
         }
         let level = r.u8()?;
-        let n = r.uvarint()? as usize;
+        let n = usize::try_from(r.uvarint()?)
+            .map_err(|_| Error::corrupt("tree node entry count is not representable"))?;
         let mut entries = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
-            let klen = r.uvarint()? as usize;
+            let klen = usize::try_from(r.uvarint()?)
+                .map_err(|_| Error::corrupt("tree key length is not representable"))?;
             let k = r.take(klen)?.to_vec();
             let v = if level == 0 {
-                let vlen = r.uvarint()? as usize;
+                let vlen = usize::try_from(r.uvarint()?)
+                    .map_err(|_| Error::corrupt("tree value length is not representable"))?;
                 Val::Bytes(r.take(vlen)?.to_vec())
             } else {
                 let id = NodeId(r.take(32)?.try_into().unwrap());
@@ -157,7 +161,14 @@ impl Node {
                     None => None,
                     Some(p) => {
                         let offset = r.uvarint()?;
-                        let len = r.uvarint()? as u32;
+                        let len = u32::try_from(r.uvarint()?)
+                            .map_err(|_| Error::corrupt("child location length overflows"))?;
+                        if len == 0 || u64::from(len) > NODE_CIPHERTEXT_MAX {
+                            return Err(Error::corrupt("child location length exceeds limit"));
+                        }
+                        offset
+                            .checked_add(u64::from(len))
+                            .ok_or_else(|| Error::corrupt("child location overflows"))?;
                         p.map(|p| NodeLoc {
                             pack: PackSlot::Id(p),
                             offset,
@@ -171,6 +182,9 @@ impl Node {
         }
         if !r.0.is_empty() {
             return Err(Error::corrupt("trailing bytes in tree node"));
+        }
+        if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(Error::corrupt("tree node keys are not strictly ordered"));
         }
         Ok(Node { level, entries })
     }
@@ -208,10 +222,16 @@ impl<'a> Reader<'a> {
 
     pub fn uvarint(&mut self) -> Result<u64> {
         let mut v = 0u64;
-        for shift in (0..64).step_by(7) {
+        for (index, shift) in (0..64).step_by(7).enumerate() {
             let b = self.u8()?;
+            if shift == 63 && b > 1 {
+                return Err(Error::corrupt("varint overflows"));
+            }
             v |= ((b & 0x7f) as u64) << shift;
             if b < 0x80 {
+                if index != 0 && b == 0 {
+                    return Err(Error::corrupt("noncanonical varint"));
+                }
                 return Ok(v);
             }
         }
@@ -688,6 +708,118 @@ pub fn walk(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationStats {
+    pub nodes: usize,
+    pub entries: usize,
+}
+
+/// Validates the complete shape and ordering of an authenticated tree.
+/// Semantic record checks live in `volume`, where inode relationships are
+/// available. This pass makes every tree iterator safe to use first.
+pub fn validate(src: &dyn NodeSource, root: &ChildRef) -> Result<ValidationStats> {
+    struct Validator<'a> {
+        src: &'a dyn NodeSource,
+        seen: HashSet<NodeId>,
+        stats: ValidationStats,
+    }
+
+    impl Validator<'_> {
+        fn node(&mut self, reference: &ChildRef, root: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+            if self.seen.contains(&reference.id) {
+                return Err(Error::corrupt(
+                    "tree node is cyclic or referenced more than once",
+                ));
+            }
+            self.seen
+                .try_reserve(1)
+                .map_err(|_| Error::Other("cannot allocate bounded tree validation".into()))?;
+            self.seen.insert(reference.id);
+            self.stats.nodes = self
+                .stats
+                .nodes
+                .checked_add(1)
+                .ok_or_else(|| Error::corrupt("tree node count overflows"))?;
+            if self.stats.nodes > SNAPSHOT_TREE_NODES_MAX {
+                return Err(Error::corrupt("snapshot tree node count exceeds limit"));
+            }
+
+            let node = self.src.load(reference)?;
+            self.stats.entries = self
+                .stats
+                .entries
+                .checked_add(node.entries.len())
+                .ok_or_else(|| Error::corrupt("tree entry count overflows"))?;
+            if self.stats.entries > SNAPSHOT_TREE_ENTRIES_MAX {
+                return Err(Error::corrupt("snapshot tree entry count exceeds limit"));
+            }
+            if node.entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+                return Err(Error::corrupt("tree node keys are not strictly ordered"));
+            }
+            if node.entries.is_empty() {
+                if root && node.level == 0 {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                return Err(Error::corrupt("empty non-root tree node"));
+            }
+            if root && node.level > 0 && node.entries.len() == 1 {
+                return Err(Error::corrupt("tree root has a redundant level"));
+            }
+
+            if node.level == 0 {
+                if node
+                    .entries
+                    .iter()
+                    .any(|(_, value)| !matches!(value, Val::Bytes(_)))
+                {
+                    return Err(Error::corrupt("child reference in a leaf node"));
+                }
+                return Ok((
+                    node.entries.first().unwrap().0.clone(),
+                    node.entries.last().unwrap().0.clone(),
+                ));
+            }
+
+            let mut first = None;
+            let mut previous_last: Option<Vec<u8>> = None;
+            for (key, value) in &node.entries {
+                let child = value.child()?;
+                let loaded = self.src.load(child)?;
+                if loaded.level.checked_add(1) != Some(node.level) {
+                    return Err(Error::corrupt("tree levels are inconsistent"));
+                }
+                drop(loaded);
+                let (child_first, child_last) = self.node(child, false)?;
+                if child_first != *key {
+                    return Err(Error::corrupt(
+                        "tree child key does not match its first entry",
+                    ));
+                }
+                if previous_last
+                    .as_ref()
+                    .is_some_and(|last| last >= &child_first)
+                {
+                    return Err(Error::corrupt("tree child key ranges overlap"));
+                }
+                first.get_or_insert(child_first);
+                previous_last = Some(child_last);
+            }
+            Ok((first.unwrap(), previous_last.unwrap()))
+        }
+    }
+
+    let mut validator = Validator {
+        src,
+        seen: HashSet::new(),
+        stats: ValidationStats {
+            nodes: 0,
+            entries: 0,
+        },
+    };
+    validator.node(root, true)?;
+    Ok(validator.stats)
+}
+
 enum Item {
     Entry(Vec<u8>, Vec<u8>),
     Subtree(Vec<u8>, ChildRef),
@@ -1054,5 +1186,35 @@ mod tests {
         assert_eq!(c.loc.unwrap().pack, PackSlot::Id(own));
         assert_eq!(back.entries[1], node.entries[1]);
         assert_eq!(back.entries[2], node.entries[2]);
+    }
+
+    #[test]
+    fn node_decode_rejects_noncanonical_order_and_varints() {
+        let unordered = Node {
+            level: 0,
+            entries: vec![
+                (b"b".to_vec(), Val::Bytes(vec![1])),
+                (b"a".to_vec(), Val::Bytes(vec![2])),
+            ],
+        }
+        .encode(None, &|_| None);
+        assert!(Node::decode(&unordered, None).is_err());
+
+        let duplicate = Node {
+            level: 0,
+            entries: vec![
+                (b"a".to_vec(), Val::Bytes(vec![1])),
+                (b"a".to_vec(), Val::Bytes(vec![2])),
+            ],
+        }
+        .encode(None, &|_| None);
+        assert!(Node::decode(&duplicate, None).is_err());
+
+        let noncanonical_count = vec![NODE_FORMAT, 0, 0x80, 0];
+        assert!(Node::decode(&noncanonical_count, None).is_err());
+        let mut overflowing_count = vec![NODE_FORMAT, 0];
+        overflowing_count.extend_from_slice(&[0xff; 9]);
+        overflowing_count.push(2);
+        assert!(Node::decode(&overflowing_count, None).is_err());
     }
 }
