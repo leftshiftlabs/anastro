@@ -298,6 +298,10 @@ impl Gateway {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep each security limit explicit at gateway construction"
+    )]
     pub fn new_accounted(
         store: &str,
         key: GatewayKey,
