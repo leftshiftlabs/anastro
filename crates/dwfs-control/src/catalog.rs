@@ -1233,13 +1233,18 @@ pub async fn mark_portable(
 ) -> Result<bool> {
     let l = held_lease(conn, runner, lease, true).await?;
     let snap = get_snapshot(conn, snapshot).await?;
-    if snap.lineage != l.lineage {
-        return Err(Error::Forbidden(
-            "the snapshot is in another lineage than the lease".into(),
-        ));
+    validate_portable_owner(&l, &snap)?;
+    if !current(conn, &l).await? {
+        return Err(Error::Fenced);
     }
-    if snap.portable {
-        return Ok(false);
+    if snap.portable && snap.state != SnapshotState::Portable {
+        return Err(Error::Conflict("the snapshot state is inconsistent".into()));
+    }
+    if !snap.portable && snap.state != SnapshotState::Sealed {
+        return Err(Error::Conflict("the snapshot is not sealed".into()));
+    }
+    if snap.committed_at.is_none() {
+        return Err(Error::Conflict("the snapshot is not committed".into()));
     }
     if let Some(parent) = &snap.parent
         && !get_snapshot(conn, parent).await?.portable
@@ -1248,42 +1253,165 @@ pub async fn mark_portable(
             "its parent {parent} isn't Portable yet"
         )));
     }
-    if let Some(store) = store
-        && store
-            .head(&snap.manifest_key)
-            .await
-            .map_err(Error::Store)?
-            .is_none()
+    if !snap.portable
+        && let Some(store) = store
     {
-        return Err(Error::Conflict(format!(
-            "{} isn't in the store yet",
-            snap.manifest_key
-        )));
+        match store.head(&snap.manifest_key).await.map_err(Error::Store)? {
+            Some(meta) if meta.key == snap.manifest_key => {}
+            Some(_) => {
+                return Err(Error::Conflict(
+                    "the stored snapshot object has the wrong identity".into(),
+                ));
+            }
+            None => {
+                return Err(Error::Conflict(
+                    "the snapshot object isn't in the store yet".into(),
+                ));
+            }
+        }
     }
+
     let mut tx = conn.begin().await?;
-    let (state,): (String,) = sqlx::query_as(
-        "update dwfs.snapshots set portable_at = now(), \
-                state = case when state = 'sealed' then 'portable' else state end \
-          where id = $1 returning state",
+    let branch = l.branch.expect("an RW lease has a branch");
+    let epoch: Option<i64> =
+        sqlx::query_scalar("select epoch from dwfs.branches where id = $1 for share")
+            .bind(branch)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if epoch != Some(l.epoch) {
+        return Err(Error::Fenced);
+    }
+    let fresh_lease: Option<LeaseRow> = sqlx::query_as(concat!(
+        "select",
+        lease_columns!(),
+        "from dwfs.leases where id = $1 and runner = $2 for update"
+    ))
+    .bind(lease)
+    .bind(runner)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let fresh_lease = fresh_lease
+        .map(crate::catalog::lease)
+        .ok_or(Error::NotFound("lease"))?;
+    if !same_lease_identity(&l, &fresh_lease) {
+        return Err(Error::Forbidden(
+            "the lease changed while it was checked".into(),
+        ));
+    }
+    let fresh_lease = held_lease(&mut tx, runner, lease, true).await?;
+    let row: Option<SnapshotRow> = sqlx::query_as(
+        "select id, parent, epoch, state, format_version, manifest_key, org_id, workspace_id, \
+                lineage_id, branch_id, created_at, committed_at, portable_at is not null \
+         from dwfs.snapshots where id = $1 for update",
     )
     .bind(snapshot.as_str())
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if state == "portable" {
-        anastro_db::emit_event(
-            &mut *tx,
-            "snapshot.portable",
-            &format!("snapshot:{snapshot}"),
-            serde_json::json!({
-                "org": snap.org,
-                "workspace": snap.workspace,
-                "branch": snap.branch,
-            }),
-        )
-        .await?;
+    let fresh = row
+        .map(crate::catalog::snapshot)
+        .ok_or(Error::NotFound("snapshot"))?;
+    if !same_snapshot_identity(&snap, &fresh) {
+        return Err(Error::Conflict(
+            "the snapshot changed while it was checked".into(),
+        ));
     }
+    validate_portable_owner(&fresh_lease, &fresh)?;
+    if fresh.portable {
+        if fresh.state != SnapshotState::Portable {
+            return Err(Error::Conflict("the snapshot state is inconsistent".into()));
+        }
+        tx.commit().await?;
+        return Ok(false);
+    }
+    if snap.portable || fresh.state != SnapshotState::Sealed || fresh.committed_at.is_none() {
+        return Err(Error::Conflict(
+            "the snapshot state changed while it was checked".into(),
+        ));
+    }
+    if let Some(parent) = &fresh.parent {
+        let parent_portable: Option<bool> = sqlx::query_scalar(
+            "select portable_at is not null from dwfs.snapshots where id = $1 for share",
+        )
+        .bind(parent.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        match parent_portable {
+            Some(true) => {}
+            Some(false) => {
+                return Err(Error::Conflict(format!(
+                    "its parent {parent} isn't Portable yet"
+                )));
+            }
+            None => return Err(Error::NotFound("snapshot")),
+        }
+    }
+    let changed = sqlx::query(
+        "update dwfs.snapshots set portable_at = now(), state = 'portable' \
+         where id = $1 and portable_at is null and state = 'sealed'",
+    )
+    .bind(snapshot.as_str())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed != 1 {
+        return Err(Error::Conflict(
+            "the snapshot state changed while it was checked".into(),
+        ));
+    }
+    anastro_db::emit_event(
+        &mut *tx,
+        "snapshot.portable",
+        &format!("snapshot:{snapshot}"),
+        serde_json::json!({
+            "org": fresh.org,
+            "workspace": fresh.workspace,
+            "branch": fresh.branch,
+        }),
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+fn validate_portable_owner(lease: &Lease, snapshot: &Snapshot) -> Result<()> {
+    if snapshot.org != lease.org
+        || snapshot.workspace != lease.workspace
+        || snapshot.lineage != lease.lineage
+        || snapshot.branch != lease.branch
+        || snapshot.epoch != lease.epoch
+    {
+        return Err(Error::Forbidden(
+            "the snapshot does not belong to the lease".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn same_lease_identity(left: &Lease, right: &Lease) -> bool {
+    left.id == right.id
+        && left.org == right.org
+        && left.workspace == right.workspace
+        && left.lineage == right.lineage
+        && left.branch == right.branch
+        && left.snapshot == right.snapshot
+        && left.mode == right.mode
+        && left.epoch == right.epoch
+        && left.runner == right.runner
+        && left.grant_generation == right.grant_generation
+}
+
+fn same_snapshot_identity(left: &Snapshot, right: &Snapshot) -> bool {
+    left.id == right.id
+        && left.parent == right.parent
+        && left.epoch == right.epoch
+        && left.format_version == right.format_version
+        && left.manifest_key == right.manifest_key
+        && left.org == right.org
+        && left.workspace == right.workspace
+        && left.lineage == right.lineage
+        && left.branch == right.branch
+        && left.created_at == right.created_at
+        && left.committed_at == right.committed_at
 }
 
 macro_rules! snapshot_columns {

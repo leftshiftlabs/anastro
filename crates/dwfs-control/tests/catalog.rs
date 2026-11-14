@@ -1,11 +1,16 @@
 mod common;
 
+use std::sync::Arc;
+
 use anastro_api_types::dwfs::{CommitOutcome, LeaseMode, SnapshotState};
 use anastro_db::Db;
+use async_trait::async_trait;
+use bytes::Bytes;
 use common::*;
 use dwfs_control::catalog::{self, Error, Target};
-use dwfs_control::store::MemoryStore;
+use dwfs_control::store::{MemoryStore, ObjectMeta, ObjectStore};
 use sqlx::{Connection, PgPool};
+use tokio::sync::Barrier;
 
 /// Records the links it's asked to write.
 #[derive(Default)]
@@ -24,6 +29,260 @@ impl catalog::LinkWriter for Links {
             .push((snapshot.to_string(), link.clone()));
         Box::pin(async { Ok(()) })
     }
+}
+
+/// Holds `HEAD` until the test has made a concurrent catalog change.
+struct HeadGate {
+    store: Arc<MemoryStore>,
+    entered: Barrier,
+    resume: Barrier,
+}
+
+impl HeadGate {
+    fn new(store: Arc<MemoryStore>, callers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            entered: Barrier::new(callers + 1),
+            resume: Barrier::new(callers + 1),
+        })
+    }
+}
+
+#[async_trait]
+impl ObjectStore for HeadGate {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        self.store.get(key).await
+    }
+
+    async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes> {
+        self.store.get_range(key, start, end).await
+    }
+
+    async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>> {
+        let meta = self.store.head(key).await?;
+        self.entered.wait().await;
+        self.resume.wait().await;
+        Ok(meta)
+    }
+
+    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+        self.store.list(prefix).await
+    }
+
+    async fn put(&self, key: &str, bytes: Bytes) -> anyhow::Result<()> {
+        self.store.put(key, bytes).await
+    }
+
+    async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        self.store.delete(key).await
+    }
+}
+
+async fn portable_event_count(db: &Db, snapshot: &dwfs_control::ids::SnapshotId) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from core.events where type = 'snapshot.portable' and subject = $1",
+    )
+    .bind(format!("snapshot:{snapshot}"))
+    .fetch_one(&mut *db.read().await.unwrap())
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn mark_portable_rejects_a_lease_fenced_during_object_head(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = Arc::new(MemoryStore::new());
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["runner"]).await;
+    let lease = acquire(&db, "runner", ws.branch).await.unwrap();
+    let (snapshot, _) = commit(&db, &store, &lease, None, &[oid(1)], &[]).await;
+    let gate = HeadGate::new(store, 1);
+
+    let marking = {
+        let db = db.clone();
+        let gate = gate.clone();
+        let snapshot = snapshot.clone();
+        tokio::spawn(async move {
+            catalog::mark_portable(
+                &mut db.write().await.unwrap(),
+                "runner",
+                lease.id,
+                &snapshot,
+                Some(gate.as_ref()),
+            )
+            .await
+        })
+    };
+    gate.entered.wait().await;
+    catalog::fence_branch(&mut db.write().await.unwrap(), ws.branch)
+        .await
+        .unwrap();
+    gate.resume.wait().await;
+
+    assert!(matches!(marking.await.unwrap(), Err(Error::Fenced)));
+    let snapshot_row = catalog::get_snapshot(&mut db.read().await.unwrap(), &snapshot)
+        .await
+        .unwrap();
+    assert_eq!(snapshot_row.state, SnapshotState::Sealed);
+    assert!(!snapshot_row.portable);
+    assert_eq!(portable_event_count(&db, &snapshot).await, 0);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn concurrent_mark_portable_calls_emit_one_event(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = Arc::new(MemoryStore::new());
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["runner"]).await;
+    let lease = acquire(&db, "runner", ws.branch).await.unwrap();
+    let (snapshot, _) = commit(&db, &store, &lease, None, &[oid(1)], &[]).await;
+    let gate = HeadGate::new(store, 2);
+
+    let mut calls = Vec::new();
+    for _ in 0..2 {
+        let db = db.clone();
+        let gate = gate.clone();
+        let snapshot = snapshot.clone();
+        calls.push(tokio::spawn(async move {
+            catalog::mark_portable(
+                &mut db.write().await.unwrap(),
+                "runner",
+                lease.id,
+                &snapshot,
+                Some(gate.as_ref()),
+            )
+            .await
+        }));
+    }
+    gate.entered.wait().await;
+    gate.resume.wait().await;
+
+    let mut changed = Vec::new();
+    for call in calls {
+        changed.push(call.await.unwrap().unwrap());
+    }
+    changed.sort_unstable();
+    assert_eq!(changed, [false, true]);
+    assert_eq!(portable_event_count(&db, &snapshot).await, 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn mark_portable_rejects_snapshot_identity_changed_during_object_head(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = Arc::new(MemoryStore::new());
+    let primary_org = org(&db).await;
+    let other_org = org(&db).await;
+    let _other_ws = workspace(&db, other_org, &[]).await;
+    let ws = workspace(&db, primary_org, &["runner"]).await;
+    let lease = acquire(&db, "runner", ws.branch).await.unwrap();
+    let (snapshot, _) = commit(&db, &store, &lease, None, &[oid(1)], &[]).await;
+    let gate = HeadGate::new(store, 1);
+
+    let marking = {
+        let db = db.clone();
+        let gate = gate.clone();
+        let snapshot = snapshot.clone();
+        tokio::spawn(async move {
+            catalog::mark_portable(
+                &mut db.write().await.unwrap(),
+                "runner",
+                lease.id,
+                &snapshot,
+                Some(gate.as_ref()),
+            )
+            .await
+        })
+    };
+    gate.entered.wait().await;
+    sqlx::query(
+        "update dwfs.snapshots set org_id = $2, manifest_key = manifest_key || '.replaced' \
+         where id = $1",
+    )
+    .bind(snapshot.as_str())
+    .bind(other_org)
+    .execute(&mut *db.write().await.unwrap())
+    .await
+    .unwrap();
+    gate.resume.wait().await;
+
+    assert!(matches!(marking.await.unwrap(), Err(Error::Conflict(_))));
+    let snapshot_row = catalog::get_snapshot(&mut db.read().await.unwrap(), &snapshot)
+        .await
+        .unwrap();
+    assert_eq!(snapshot_row.state, SnapshotState::Sealed);
+    assert!(!snapshot_row.portable);
+    assert_eq!(portable_event_count(&db, &snapshot).await, 0);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn mark_portable_rejects_snapshot_state_changed_during_object_head(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = Arc::new(MemoryStore::new());
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["runner"]).await;
+    let lease = acquire(&db, "runner", ws.branch).await.unwrap();
+    let (snapshot, _) = commit(&db, &store, &lease, None, &[oid(1)], &[]).await;
+    let gate = HeadGate::new(store, 1);
+
+    let marking = {
+        let db = db.clone();
+        let gate = gate.clone();
+        let snapshot = snapshot.clone();
+        tokio::spawn(async move {
+            catalog::mark_portable(
+                &mut db.write().await.unwrap(),
+                "runner",
+                lease.id,
+                &snapshot,
+                Some(gate.as_ref()),
+            )
+            .await
+        })
+    };
+    gate.entered.wait().await;
+    sqlx::query("update dwfs.snapshots set state = 'orphaned' where id = $1")
+        .bind(snapshot.as_str())
+        .execute(&mut *db.write().await.unwrap())
+        .await
+        .unwrap();
+    gate.resume.wait().await;
+
+    assert!(matches!(marking.await.unwrap(), Err(Error::Conflict(_))));
+    let snapshot_row = catalog::get_snapshot(&mut db.read().await.unwrap(), &snapshot)
+        .await
+        .unwrap();
+    assert_eq!(snapshot_row.state, SnapshotState::Orphaned);
+    assert!(!snapshot_row.portable);
+    assert_eq!(portable_event_count(&db, &snapshot).await, 0);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn mark_portable_rejects_snapshot_owned_by_another_tenant(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let primary_org = org(&db).await;
+    let other_org = org(&db).await;
+    let _other_ws = workspace(&db, other_org, &[]).await;
+    let ws = workspace(&db, primary_org, &["runner"]).await;
+    let lease = acquire(&db, "runner", ws.branch).await.unwrap();
+    let (snapshot, _) = commit(&db, &store, &lease, None, &[oid(1)], &[]).await;
+    sqlx::query("update dwfs.snapshots set org_id = $2 where id = $1")
+        .bind(snapshot.as_str())
+        .bind(other_org)
+        .execute(&mut *db.write().await.unwrap())
+        .await
+        .unwrap();
+
+    let result = catalog::mark_portable(
+        &mut db.write().await.unwrap(),
+        "runner",
+        lease.id,
+        &snapshot,
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Forbidden(_))));
+    assert_eq!(portable_event_count(&db, &snapshot).await, 0);
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
