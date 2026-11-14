@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest, write_request};
-use anastro_agent_proto::{ExecEvent, ExecRequest};
+use anastro_agent_proto::{ExecEvent, ExecRequest, WriteFile};
 use anastro_guest::testvm::{Conn, ExecResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -79,6 +79,131 @@ async fn ping() {
     let a = Agent::start("ping").await;
     let ev = a.request(&GuestRequest::Ping).await.recv().await.unwrap();
     assert!(matches!(ev, Some(GuestEvent::Ready { .. })), "{ev:?}");
+}
+
+#[tokio::test]
+async fn interactive_saturation_preserves_every_critical_listener_operation() {
+    const INTERACTIVE_LIMIT: usize = 48;
+
+    let mut a = Agent::start("reserved-operations").await;
+    let mut interactive = Vec::new();
+    for index in 0..INTERACTIVE_LIMIT {
+        let mut connection = a
+            .request(&GuestRequest::Exec(ExecRequest {
+                command: "parent=$PPID; while kill -0 \"$parent\" 2>/dev/null; do sleep 1; done"
+                    .into(),
+                env: BTreeMap::new(),
+                cwd: None,
+                timeout_secs: None,
+                session: Some(format!("held-{index}")),
+            }))
+            .await;
+        assert!(matches!(
+            next(&mut connection).await,
+            GuestEvent::Attached { .. }
+        ));
+        interactive.push(connection);
+    }
+
+    let mut rejected = a
+        .request(&GuestRequest::Exec(ExecRequest {
+            command: "exit 99".into(),
+            env: BTreeMap::new(),
+            cwd: None,
+            timeout_secs: None,
+            session: Some("over-limit".into()),
+        }))
+        .await;
+    assert!(matches!(
+        next(&mut rejected).await,
+        GuestEvent::Error { message }
+            if message == "guest interactive operation limit reached; retry later"
+    ));
+
+    let mut ping = a.request(&GuestRequest::Ping).await;
+    assert!(matches!(next(&mut ping).await, GuestEvent::Ready { .. }));
+
+    let mut signal = a.request(&GuestRequest::Signal { signal: 18 }).await;
+    assert!(matches!(next(&mut signal).await, GuestEvent::Done));
+
+    let mut sync = a.request(&GuestRequest::Sync).await;
+    assert!(matches!(next(&mut sync).await, GuestEvent::Done));
+
+    for request in [
+        GuestRequest::WorkspaceRead {
+            path: "../admission-probe".into(),
+        },
+        GuestRequest::WorkspaceReadBounded {
+            path: "../admission-probe".into(),
+            max: 1,
+        },
+        GuestRequest::WorkspaceWrite {
+            path: "../admission-probe".into(),
+            mode: 0o600,
+            content: "unused".into(),
+        },
+        GuestRequest::WorkspaceRemove {
+            path: "../admission-probe".into(),
+        },
+        GuestRequest::WriteFile(WriteFile {
+            path: "../admission-probe".into(),
+            content: "".into(),
+            expected_sha256: None,
+        }),
+    ] {
+        let mut connection = a.request(&request).await;
+        assert!(
+            matches!(next(&mut connection).await, GuestEvent::Error { .. }),
+            "invalid filesystem request was dispatched and rejected"
+        );
+    }
+
+    let mut close = a
+        .request(&GuestRequest::Close {
+            session: "held-0".into(),
+        })
+        .await;
+    assert!(matches!(next(&mut close).await, GuestEvent::Done));
+    drop(interactive.remove(0));
+
+    let replacement = timeout(Duration::from_secs(5), async {
+        for attempt in 0..100 {
+            let mut connection = a
+                .request(&GuestRequest::Exec(ExecRequest {
+                    command:
+                        "parent=$PPID; while kill -0 \"$parent\" 2>/dev/null; do sleep 1; done"
+                            .into(),
+                    env: BTreeMap::new(),
+                    cwd: None,
+                    timeout_secs: None,
+                    session: Some(format!("replacement-{attempt}")),
+                }))
+                .await;
+            match next(&mut connection).await {
+                GuestEvent::Attached { .. } => return connection,
+                GuestEvent::Error { message }
+                    if message == "guest interactive operation limit reached; retry later" =>
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                other => panic!("unexpected replacement response: {other:?}"),
+            }
+        }
+        panic!("interactive permit was not released after close and disconnect")
+    })
+    .await
+    .expect("interactive permit is released");
+    assert_eq!(interactive.len() + 1, INTERACTIVE_LIMIT);
+
+    let mut shutdown = a.request(&GuestRequest::Shutdown).await;
+    assert!(matches!(next(&mut shutdown).await, GuestEvent::Done));
+    drop(replacement);
+    drop(interactive);
+    let status = timeout(Duration::from_secs(5), a._child.wait())
+        .await
+        .expect("shutdown exits the standalone guest agent")
+        .expect("wait for guest agent");
+    assert!(status.success(), "guest agent exits successfully: {status}");
 }
 
 #[tokio::test]

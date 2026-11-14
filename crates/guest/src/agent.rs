@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_proto::guest::{
-    GuestEvent, GuestRequest, GuestRequestClass, WORKSPACE_READ_MAX, read_request_body,
-    read_request_header, write_frame,
+    GuestEvent, GuestRequest, GuestRequestClass, GuestRequestKind, WORKSPACE_READ_MAX,
+    read_request_body, read_request_header, write_frame,
 };
 use agent_proto::{ExecEvent, ExecRequest};
 use anastro_agent_proto as agent_proto;
@@ -62,6 +62,112 @@ const INGRESS_REQUEST_LIMIT: usize = 16;
 const INGRESS_BYTE_LIMIT: usize = 64 << 20;
 const INGRESS_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const INGRESS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Operations have a separate lifetime budget after their bounded request
+/// ingress finishes. Interactive operations are Exec, AttachExec, Terminal,
+/// AttachTerminal, and Browser because their connections can legitimately
+/// remain open indefinitely. Every other operation is critical: filesystem
+/// requests and the Ping, Signal, Close, Sync, and Shutdown management path.
+///
+/// Interactive operations consume both budgets, so they can occupy at most
+/// 48 of 64 operation slots. The remaining 16 slots are reserved for critical
+/// operations. All admission is fail-fast; neither budget has a waiter queue.
+const OPERATION_LIMIT: usize = 64;
+const CRITICAL_OPERATION_RESERVE: usize = 16;
+const INTERACTIVE_OPERATION_LIMIT: usize = OPERATION_LIMIT - CRITICAL_OPERATION_RESERVE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperationClass {
+    Interactive,
+    Critical,
+}
+
+impl OperationClass {
+    fn for_kind(kind: GuestRequestKind) -> Self {
+        match kind {
+            GuestRequestKind::Exec
+            | GuestRequestKind::AttachExec
+            | GuestRequestKind::Terminal
+            | GuestRequestKind::AttachTerminal
+            | GuestRequestKind::Browser => Self::Interactive,
+            GuestRequestKind::Ping
+            | GuestRequestKind::WorkspaceRead
+            | GuestRequestKind::WorkspaceReadBounded
+            | GuestRequestKind::WorkspaceWrite
+            | GuestRequestKind::WorkspaceRemove
+            | GuestRequestKind::Signal
+            | GuestRequestKind::Close
+            | GuestRequestKind::Sync
+            | GuestRequestKind::WriteFile
+            | GuestRequestKind::Shutdown => Self::Critical,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Operations {
+    total: Arc<tokio::sync::Semaphore>,
+    interactive: Arc<tokio::sync::Semaphore>,
+}
+
+impl Operations {
+    fn new(total: usize, interactive: usize) -> Self {
+        assert!(total > 0);
+        assert!(interactive > 0);
+        assert!(interactive < total);
+        Self {
+            total: Arc::new(tokio::sync::Semaphore::new(total)),
+            interactive: Arc::new(tokio::sync::Semaphore::new(interactive)),
+        }
+    }
+
+    fn try_acquire(&self, class: OperationClass) -> Result<OperationPermit, OperationError> {
+        let total = self
+            .total
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| OperationError::Total)?;
+        let interactive = match class {
+            OperationClass::Interactive => Some(
+                self.interactive
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| OperationError::Interactive)?,
+            ),
+            OperationClass::Critical => None,
+        };
+        Ok(OperationPermit {
+            _total: total,
+            _interactive: interactive,
+        })
+    }
+}
+
+impl Default for Operations {
+    fn default() -> Self {
+        Self::new(OPERATION_LIMIT, INTERACTIVE_OPERATION_LIMIT)
+    }
+}
+
+struct OperationPermit {
+    _total: tokio::sync::OwnedSemaphorePermit,
+    _interactive: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OperationError {
+    Total,
+    Interactive,
+}
+
+impl std::fmt::Display for OperationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Total => "guest operation limit reached; retry later",
+            Self::Interactive => "guest interactive operation limit reached; retry later",
+        })
+    }
+}
 
 #[derive(Clone)]
 struct Ingress {
@@ -326,11 +432,23 @@ const BROWSER_PROFILE: &str = "/root/.cache/anastro/browser";
 #[cfg(target_os = "macos")]
 const BROWSER_PROFILE: &str = "/Users/anastro/Library/Caches/anastro/browser";
 
+#[derive(Clone)]
+struct HandlerState {
+    sessions: Sessions,
+    browser: Arc<Browser>,
+    workspace_filesystem: WorkspaceFilesystem,
+    workspace_read_responses: WorkspaceReadResponses,
+    ingress: Ingress,
+    operations: Operations,
+    in_vm: bool,
+}
+
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
     let browser = Arc::new(Browser::new(BROWSER_PROFILE, browser_env()));
     let workspace_filesystem = WorkspaceFilesystem::default();
     let ingress = Ingress::default();
+    let operations = Operations::default();
     let workspace_read_responses = WorkspaceReadResponses::default();
     #[cfg(target_os = "macos")]
     tokio::spawn(crate::gateway::run());
@@ -347,6 +465,15 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let in_vm = matches!(listen, Listen::Vsock(_));
     #[cfg(not(target_os = "linux"))]
     let in_vm = false;
+    let handler = HandlerState {
+        sessions,
+        browser,
+        workspace_filesystem,
+        workspace_read_responses,
+        ingress,
+        operations,
+        in_vm,
+    };
     match listen {
         #[cfg(target_os = "linux")]
         Listen::Vsock(port) => {
@@ -360,26 +487,12 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                 if peer.cid() != VMADDR_CID_HOST {
                     continue;
                 }
-                let Ok(connection) = ingress.try_connection() else {
+                let Ok(connection) = handler.ingress.try_connection() else {
                     continue;
                 };
-                let ingress = ingress.clone();
-                let sessions = sessions.clone();
-                let browser = browser.clone();
-                let workspace_filesystem = workspace_filesystem.clone();
-                let workspace_read_responses = workspace_read_responses.clone();
+                let handler = handler.clone();
                 tokio::spawn(async move {
-                    let _connection = connection;
-                    handle(
-                        stream,
-                        sessions,
-                        browser,
-                        workspace_filesystem,
-                        workspace_read_responses,
-                        ingress,
-                        in_vm,
-                    )
-                    .await;
+                    handle(stream, connection, handler).await;
                 });
             }
         }
@@ -388,26 +501,12 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             let listener = tokio::net::UnixListener::bind(&path)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                let Ok(connection) = ingress.try_connection() else {
+                let Ok(connection) = handler.ingress.try_connection() else {
                     continue;
                 };
-                let ingress = ingress.clone();
-                let sessions = sessions.clone();
-                let browser = browser.clone();
-                let workspace_filesystem = workspace_filesystem.clone();
-                let workspace_read_responses = workspace_read_responses.clone();
+                let handler = handler.clone();
                 tokio::spawn(async move {
-                    let _connection = connection;
-                    handle(
-                        stream,
-                        sessions,
-                        browser,
-                        workspace_filesystem,
-                        workspace_read_responses,
-                        ingress,
-                        in_vm,
-                    )
-                    .await;
+                    handle(stream, connection, handler).await;
                 });
             }
         }
@@ -420,13 +519,18 @@ pub fn log(msg: impl std::fmt::Display) {
 
 async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
-    sessions: Sessions,
-    browser: Arc<Browser>,
-    workspace_filesystem: WorkspaceFilesystem,
-    workspace_read_responses: WorkspaceReadResponses,
-    ingress: Ingress,
-    in_vm: bool,
+    ingress_connection: tokio::sync::OwnedSemaphorePermit,
+    state: HandlerState,
 ) {
+    let HandlerState {
+        sessions,
+        browser,
+        workspace_filesystem,
+        workspace_read_responses,
+        ingress,
+        operations,
+        in_vm,
+    } = state;
     let (mut r, mut w) = tokio::io::split(stream);
     let request_slot = match ingress.try_request() {
         Ok(permit) => permit,
@@ -479,6 +583,17 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
             }
         };
     drop(request_slot);
+    drop(ingress_connection);
+    let _operation = match operations.try_acquire(OperationClass::for_kind(header.kind())) {
+        Ok(permit) => permit,
+        Err(error) => {
+            let _ = reply_error(&mut w, error).await;
+            return;
+        }
+    };
+    // Keep the lifetime permit in the handler's outer scope. Every dispatch
+    // exit drops it, including terminal/browser disconnects, errors, and task
+    // cancellation.
     let mut body_bytes = Some(body_bytes);
     if header.class() == GuestRequestClass::Other {
         drop(body_bytes.take());
@@ -1172,10 +1287,10 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        INGRESS_BYTE_LIMIT, Ingress, IngressError, WORKSPACE_FILESYSTEM_LIMIT,
-        WORKSPACE_READ_RESPONSE_BYTES, WORKSPACE_READ_RESPONSE_LIMIT, WorkspaceFilesystem,
-        WorkspaceFilesystemError, WorkspaceReadResponseError, WorkspaceReadResponses, handle,
-        read_workspace_bounded, sync_workspace,
+        HandlerState, INGRESS_BYTE_LIMIT, Ingress, IngressError, OperationClass, Operations,
+        WORKSPACE_FILESYSTEM_LIMIT, WORKSPACE_READ_RESPONSE_BYTES, WORKSPACE_READ_RESPONSE_LIMIT,
+        WorkspaceFilesystem, WorkspaceFilesystemError, WorkspaceReadResponseError,
+        WorkspaceReadResponses, handle, read_workspace_bounded, sync_workspace,
     };
     use crate::browser::Browser;
     use crate::session::Sessions;
@@ -1208,6 +1323,29 @@ mod tests {
         fn drop(&mut self) {
             self.open();
         }
+    }
+
+    async fn test_handle<S>(stream: S, filesystem: WorkspaceFilesystem, ingress: Ingress)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    {
+        let connection = ingress
+            .try_connection()
+            .expect("test connection is admitted");
+        handle(
+            stream,
+            connection,
+            HandlerState {
+                sessions: Sessions::default(),
+                browser: Arc::new(Browser::new("/unused", Vec::new())),
+                workspace_filesystem: filesystem,
+                workspace_read_responses: WorkspaceReadResponses::default(),
+                ingress,
+                operations: Operations::default(),
+                in_vm: false,
+            },
+        )
+        .await;
     }
 
     struct RetainedPayload {
@@ -1919,6 +2057,65 @@ mod tests {
         assert_eq!(ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
     }
 
+    #[test]
+    fn operation_classes_and_reserved_capacity_are_explicit_and_fail_fast() {
+        for kind in [
+            GuestRequestKind::Exec,
+            GuestRequestKind::AttachExec,
+            GuestRequestKind::Terminal,
+            GuestRequestKind::AttachTerminal,
+            GuestRequestKind::Browser,
+        ] {
+            assert_eq!(OperationClass::for_kind(kind), OperationClass::Interactive);
+        }
+        for kind in [
+            GuestRequestKind::Ping,
+            GuestRequestKind::WorkspaceRead,
+            GuestRequestKind::WorkspaceReadBounded,
+            GuestRequestKind::WorkspaceWrite,
+            GuestRequestKind::WorkspaceRemove,
+            GuestRequestKind::Signal,
+            GuestRequestKind::Close,
+            GuestRequestKind::Sync,
+            GuestRequestKind::WriteFile,
+            GuestRequestKind::Shutdown,
+        ] {
+            assert_eq!(OperationClass::for_kind(kind), OperationClass::Critical);
+        }
+
+        let operations = Operations::new(4, 2);
+        let interactive = [
+            operations.try_acquire(OperationClass::Interactive).unwrap(),
+            operations.try_acquire(OperationClass::Interactive).unwrap(),
+        ];
+        assert_eq!(operations.total.available_permits(), 2);
+        assert_eq!(operations.interactive.available_permits(), 0);
+        assert!(matches!(
+            operations.try_acquire(OperationClass::Interactive),
+            Err(super::OperationError::Interactive)
+        ));
+        assert_eq!(
+            operations.total.available_permits(),
+            2,
+            "failed interactive admission returns its total slot"
+        );
+
+        let critical = [
+            operations.try_acquire(OperationClass::Critical).unwrap(),
+            operations.try_acquire(OperationClass::Critical).unwrap(),
+        ];
+        assert_eq!(operations.total.available_permits(), 0);
+        assert!(matches!(
+            operations.try_acquire(OperationClass::Critical),
+            Err(super::OperationError::Total)
+        ));
+
+        drop(interactive);
+        drop(critical);
+        assert_eq!(operations.total.available_permits(), 4);
+        assert_eq!(operations.interactive.available_permits(), 2);
+    }
+
     #[tokio::test]
     async fn many_partial_maximum_filesystem_frames_have_bounded_reservations() {
         const CLIENTS: usize = 24;
@@ -1933,14 +2130,10 @@ mod tests {
         let mut tasks = Vec::new();
         for _ in 0..CLIENTS {
             let (mut client, server) = tokio::io::duplex(2048);
-            tasks.push(tokio::spawn(handle(
+            tasks.push(tokio::spawn(test_handle(
                 server,
-                Sessions::default(),
-                Arc::new(Browser::new("/unused", Vec::new())),
                 filesystem.clone(),
-                WorkspaceReadResponses::default(),
                 ingress.clone(),
-                false,
             )));
             client.write_all(&header).await.unwrap();
             client.write_all(&[b'x'; 64]).await.unwrap();
@@ -1986,14 +2179,10 @@ mod tests {
             .with_timeouts(Duration::from_millis(30), Duration::from_millis(30));
 
         let (mut header_client, header_server) = tokio::io::duplex(4096);
-        let header_task = tokio::spawn(handle(
+        let header_task = tokio::spawn(test_handle(
             header_server,
-            Sessions::default(),
-            Arc::new(Browser::new("/unused", Vec::new())),
             filesystem.clone(),
-            WorkspaceReadResponses::default(),
             ingress.clone(),
-            false,
         ));
         let header_error = timeout(
             Duration::from_secs(1),
@@ -2016,14 +2205,10 @@ mod tests {
             .encode();
 
         let (mut body_client, body_server) = tokio::io::duplex(4096);
-        let body_task = tokio::spawn(handle(
+        let body_task = tokio::spawn(test_handle(
             body_server,
-            Sessions::default(),
-            Arc::new(Browser::new("/unused", Vec::new())),
             filesystem.clone(),
-            WorkspaceReadResponses::default(),
             ingress.clone(),
-            false,
         ));
         body_client.write_all(&header).await.unwrap();
         body_client
@@ -2047,14 +2232,10 @@ mod tests {
         let long_ingress = Ingress::new(4, 4, INGRESS_BYTE_LIMIT)
             .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
         let (mut cancel_client, cancel_server) = tokio::io::duplex(4096);
-        let cancel_task = tokio::spawn(handle(
+        let cancel_task = tokio::spawn(test_handle(
             cancel_server,
-            Sessions::default(),
-            Arc::new(Browser::new("/unused", Vec::new())),
             filesystem.clone(),
-            WorkspaceReadResponses::default(),
             long_ingress.clone(),
-            false,
         ));
         cancel_client.write_all(&header).await.unwrap();
         cancel_client.write_all(&body[..1]).await.unwrap();
@@ -2072,14 +2253,10 @@ mod tests {
         assert_eq!(long_ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
 
         let (mut eof_client, eof_server) = tokio::io::duplex(4096);
-        let eof_task = tokio::spawn(handle(
+        let eof_task = tokio::spawn(test_handle(
             eof_server,
-            Sessions::default(),
-            Arc::new(Browser::new("/unused", Vec::new())),
             filesystem.clone(),
-            WorkspaceReadResponses::default(),
             long_ingress.clone(),
-            false,
         ));
         eof_client.write_all(&header).await.unwrap();
         eof_client.write_all(&body[..body.len() - 1]).await.unwrap();
@@ -2189,15 +2366,7 @@ mod tests {
 
     async fn request(filesystem: WorkspaceFilesystem, request: GuestRequest) -> GuestEvent {
         let (mut client, server) = tokio::io::duplex(4096);
-        let server = tokio::spawn(handle(
-            server,
-            Sessions::default(),
-            Arc::new(Browser::new("/unused", Vec::new())),
-            filesystem,
-            WorkspaceReadResponses::default(),
-            Ingress::default(),
-            false,
-        ));
+        let server = tokio::spawn(test_handle(server, filesystem, Ingress::default()));
         write_request(&mut client, &request)
             .await
             .expect("write request");
