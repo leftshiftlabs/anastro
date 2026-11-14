@@ -487,6 +487,6 @@ impl Volume {
             .as_ref()
             .expect("read-write volumes have a journal")
             .lock()
-            .rewrite(&records)
+            .rewrite(records)
     }
 }

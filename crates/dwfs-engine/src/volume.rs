@@ -1499,32 +1499,28 @@ impl State {
         Ok(())
     }
 
-    /// A journal holding exactly the live state, for compaction.
-    pub fn dump(&self, header: Rec) -> Vec<Rec> {
-        let mut out = vec![header];
-        for (k, v) in &self.local {
-            out.push(Rec::Put {
-                local: true,
-                key: k.clone(),
-                val: Some(v.encode()),
-            });
-        }
-        for (k, v) in &self.shared {
-            out.push(Rec::Put {
-                local: false,
-                key: k.clone(),
-                val: v.as_ref().map(Entry::encode),
-            });
-        }
-        for (ino, d) in &self.dirty {
-            for idx in d {
-                out.push(Rec::Dirty {
-                    ino: *ino,
-                    idx: *idx,
-                });
-            }
-        }
-        out
+    /// Records holding exactly the live state, streamed into compaction.
+    pub fn dump(&self, header: Rec) -> impl Iterator<Item = Rec> + '_ {
+        let local = self.local.iter().map(|(k, v)| Rec::Put {
+            local: true,
+            key: k.clone(),
+            val: Some(v.encode()),
+        });
+        let shared = self.shared.iter().map(|(k, v)| Rec::Put {
+            local: false,
+            key: k.clone(),
+            val: v.as_ref().map(Entry::encode),
+        });
+        let dirty = self.dirty.iter().flat_map(|(ino, blocks)| {
+            blocks.iter().map(|idx| Rec::Dirty {
+                ino: *ino,
+                idx: *idx,
+            })
+        });
+        std::iter::once(header)
+            .chain(local)
+            .chain(shared)
+            .chain(dirty)
     }
 }
 

@@ -18,8 +18,9 @@
 //! a retry rebuilds both versioned files from it. Once it is installed,
 //! `journal.v2` is authoritative and its absence is a hard error.
 
+use std::borrow::Borrow;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -36,10 +37,102 @@ const LEGACY_ARCHIVE: &str = "journal.v1";
 const ROLLBACK_GUARD_SNAPSHOT: SnapshotId = SnapshotId([0xff; 32]);
 const ROLLBACK_TOMBSTONE: &[u8] = b"DWFS journal v2 rollback guard\n";
 const FLUSH_AT: usize = 1 << 20;
+// Normal seals compact at 64 MiB. The extra headroom lets a busy volume reach
+// its next seal, while still placing a fixed ceiling on disk and recovery
+// work. Existing journals above these limits fail to mount without changing
+// the authoritative file.
+const MAX_JOURNAL_BYTES: u64 = 128 << 20;
+const MAX_JOURNAL_RECORDS: u64 = 1 << 20;
+const MAX_JOURNAL_OPERATIONS: u64 = 1 << 20;
+// Current records are at most 1 MiB PutBatch frames. Keep room for record
+// overhead and journals written by older builds, but never allocate from the
+// on-disk u32 length without this smaller check.
+const MAX_JOURNAL_FRAME_PAYLOAD: u64 = 2 << 20;
 /// Keep atomic metadata frames small enough to decode without a large
 /// allocation and far below the `u32` frame-length ceiling.
 pub(crate) const MAX_PUT_BATCH_PAYLOAD: usize = 1 << 20;
 pub(crate) const MAX_PUT_BATCH_MUTATIONS: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct JournalLimits {
+    bytes: u64,
+    records: u64,
+    operations: u64,
+    frame_payload: u64,
+}
+
+const JOURNAL_LIMITS: JournalLimits = JournalLimits {
+    bytes: MAX_JOURNAL_BYTES,
+    records: MAX_JOURNAL_RECORDS,
+    operations: MAX_JOURNAL_OPERATIONS,
+    frame_payload: MAX_JOURNAL_FRAME_PAYLOAD,
+};
+
+#[derive(Clone, Copy, Default)]
+struct JournalUsage {
+    bytes: u64,
+    records: u64,
+    operations: u64,
+}
+
+#[derive(Clone, Copy)]
+enum LimitKind {
+    Bytes,
+    Records,
+    Operations,
+    FramePayload,
+}
+
+impl LimitKind {
+    fn error(self, limits: JournalLimits) -> Error {
+        let message = match self {
+            Self::Bytes => format!("journal exceeds the {}-byte resource limit", limits.bytes),
+            Self::Records => format!("journal exceeds the {}-record replay limit", limits.records),
+            Self::Operations => format!(
+                "journal exceeds the {}-operation replay limit",
+                limits.operations
+            ),
+            Self::FramePayload => format!(
+                "journal frame exceeds the {}-byte payload limit",
+                limits.frame_payload
+            ),
+        };
+        Error::Other(message)
+    }
+}
+
+impl JournalUsage {
+    fn add_record(
+        self,
+        frame_bytes: u64,
+        operations: u64,
+        limits: JournalLimits,
+    ) -> std::result::Result<Self, LimitKind> {
+        let bytes = self
+            .bytes
+            .checked_add(frame_bytes)
+            .ok_or(LimitKind::Bytes)?;
+        if bytes > limits.bytes {
+            return Err(LimitKind::Bytes);
+        }
+        let records = self.records.checked_add(1).ok_or(LimitKind::Records)?;
+        if records > limits.records {
+            return Err(LimitKind::Records);
+        }
+        let operations = self
+            .operations
+            .checked_add(operations)
+            .ok_or(LimitKind::Operations)?;
+        if operations > limits.operations {
+            return Err(LimitKind::Operations);
+        }
+        Ok(Self {
+            bytes,
+            records,
+            operations,
+        })
+    }
+}
 trait JournalFile: Write + Send {
     fn sync_data(&self) -> io::Result<()>;
 }
@@ -174,6 +267,21 @@ pub(crate) enum Rec {
     },
 }
 
+fn validate_record(record: &Rec) -> Result<()> {
+    if let Rec::PutBatch { puts } = record {
+        PutBatchSize::from_puts(puts)?;
+    }
+    Ok(())
+}
+
+fn record_operations(record: &Rec) -> Result<u64> {
+    match record {
+        Rec::Header { .. } => Ok(0),
+        Rec::PutBatch { puts } => u64::try_from(puts.len()).map_err(|_| Errno::TooBig.into()),
+        _ => Ok(1),
+    }
+}
+
 pub(crate) struct Journal {
     path: PathBuf,
     file: Box<dyn JournalFile>,
@@ -182,8 +290,11 @@ pub(crate) struct Journal {
     committed: usize,
     written: usize,
     failed: Option<WriteFailure>,
+    /// A total resource limit was reached after live state started changing.
+    /// Keep the journal fenced so no prefix of that operation can be flushed.
+    exhausted: Option<LimitKind>,
     flush_at: usize,
-    len: u64,
+    usage: JournalUsage,
 }
 
 impl Journal {
@@ -191,7 +302,11 @@ impl Journal {
         Self::replace(path, std::slice::from_ref(header))
     }
 
-    fn replace(path: &Path, recs: &[Rec]) -> Result<Self> {
+    fn replace<I>(path: &Path, recs: I) -> Result<Self>
+    where
+        I: IntoIterator,
+        I::Item: Borrow<Rec>,
+    {
         let tmp = path.with_file_name(format!(
             "{}.tmp",
             path.file_name().unwrap().to_string_lossy()
@@ -203,12 +318,13 @@ impl Journal {
             committed: 0,
             written: 0,
             failed: None,
+            exhausted: None,
             flush_at: FLUSH_AT,
-            len: 0,
+            usage: JournalUsage::default(),
         };
         let staged = (|| {
             for rec in recs {
-                journal.append(rec)?;
+                journal.append(rec.borrow())?;
             }
             journal.sync()
         })();
@@ -231,59 +347,106 @@ impl Journal {
     }
 
     fn open_version(path: &Path, version: u32) -> Result<(Self, Vec<Rec>)> {
-        let mut bytes = Vec::new();
-        File::open(path)?.read_to_end(&mut bytes)?;
+        Self::open_version_with_limits(path, version, JOURNAL_LIMITS)
+    }
+
+    fn open_version_with_limits(
+        path: &Path,
+        version: u32,
+        limits: JournalLimits,
+    ) -> Result<(Self, Vec<Rec>)> {
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len > limits.bytes {
+            return Err(LimitKind::Bytes.error(limits));
+        }
+        let mut reader = BufReader::new(file);
         let mut recs = Vec::new();
-        let mut at = 0usize;
-        while at < bytes.len() {
-            if bytes.len() - at < 8 {
-                break;
+        let mut usage = JournalUsage::default();
+        loop {
+            let at = usage.bytes;
+            let mut frame_header = [0; 8];
+            match reader.read(&mut frame_header[..1]) {
+                Ok(0) => break,
+                Ok(1) => {}
+                Ok(_) => unreachable!(),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
             }
-            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-            let crc = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+            if let Err(error) = reader.read_exact(&mut frame_header[1..]) {
+                if error.kind() == io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(error.into());
+            }
+            let len = u32::from_le_bytes(frame_header[..4].try_into().unwrap()) as u64;
             if len == 0 {
                 return Err(Error::corrupt(format!(
                     "journal frame at byte {at} has an invalid length"
                 )));
             }
-            let payload_start = at + 8;
-            let Some(payload_end) = payload_start.checked_add(len) else {
-                return Err(Error::corrupt(format!(
-                    "journal frame at byte {at} has an invalid length"
-                )));
-            };
-            let Some(payload) = bytes.get(payload_start..payload_end) else {
-                break;
-            };
-            if crc32fast::hash(payload) != crc {
+            if len > limits.frame_payload {
+                return Err(LimitKind::FramePayload.error(limits));
+            }
+            let frame_bytes = 8u64
+                .checked_add(len)
+                .ok_or_else(|| LimitKind::Bytes.error(limits))?;
+            if usage
+                .bytes
+                .checked_add(frame_bytes)
+                .is_none_or(|bytes| bytes > limits.bytes)
+            {
+                return Err(LimitKind::Bytes.error(limits));
+            }
+            let crc = u32::from_le_bytes(frame_header[4..].try_into().unwrap());
+            let payload_len =
+                usize::try_from(len).map_err(|_| LimitKind::FramePayload.error(limits))?;
+            let mut payload = Vec::new();
+            payload
+                .try_reserve_exact(payload_len)
+                .map_err(|_| Error::Other("cannot allocate bounded journal frame".into()))?;
+            payload.resize(payload_len, 0);
+            if let Err(error) = reader.read_exact(&mut payload) {
+                if error.kind() == io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(error.into());
+            }
+            if crc32fast::hash(&payload) != crc {
                 return Err(Error::corrupt(format!(
                     "journal frame at byte {at} has a checksum mismatch"
                 )));
             }
-            let rec: Rec = postcard::from_bytes(payload).map_err(|error| {
+            let record: Rec = postcard::from_bytes(&payload).map_err(|error| {
                 Error::corrupt(format!(
                     "journal frame at byte {at} has an invalid payload: {error}"
                 ))
             })?;
-            if let Rec::Header { version: found, .. } = &rec
+            if let Rec::Header { version: found, .. } = &record
                 && *found != version
             {
                 return Err(Error::corrupt(format!(
                     "journal frame at byte {at} has version {found}, expected {version}"
                 )));
             }
-            recs.push(rec);
-            at = payload_end;
+            validate_record(&record)?;
+            let operations = record_operations(&record)?;
+            usage = usage
+                .add_record(frame_bytes, operations, limits)
+                .map_err(|kind| kind.error(limits))?;
+            recs.try_reserve(1)
+                .map_err(|_| Error::Other("cannot allocate bounded journal replay".into()))?;
+            recs.push(record);
+        }
+        if usage.bytes < file_len {
+            tracing::warn!(path = %path.display(), dropped = file_len - usage.bytes, "journal had an incomplete final frame");
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(usage.bytes)?;
+            crate::store::sync_file(&f)?;
         }
         match recs.first() {
             Some(Rec::Header { version: found, .. }) if *found == version => {}
             _ => return Err(Error::corrupt("journal header")),
-        }
-        if at < bytes.len() {
-            tracing::warn!(path = %path.display(), dropped = bytes.len() - at, "journal had an incomplete final frame");
-            let f = OpenOptions::new().write(true).open(path)?;
-            f.set_len(at as u64)?;
-            crate::store::sync_file(&f)?;
         }
         let file = OpenOptions::new().append(true).open(path)?;
         Ok((
@@ -294,8 +457,9 @@ impl Journal {
                 committed: 0,
                 written: 0,
                 failed: None,
+                exhausted: None,
                 flush_at: FLUSH_AT,
-                len: at as u64,
+                usage,
             },
             recs,
         ))
@@ -513,18 +677,37 @@ impl Journal {
     /// [`Self::commit_pending`].
     pub fn append_pending(&mut self, r: &Rec) -> Result<()> {
         self.status()?;
-        if let Rec::PutBatch { puts } = r {
-            PutBatchSize::from_puts(puts)?;
+        validate_record(r)?;
+        let payload_len = postcard::experimental::serialized_size(r).map_err(Error::from)?;
+        let payload_len = u64::try_from(payload_len).map_err(|_| Errno::TooBig)?;
+        if payload_len > JOURNAL_LIMITS.frame_payload {
+            self.exhausted = Some(LimitKind::FramePayload);
+            return Err(LimitKind::FramePayload.error(JOURNAL_LIMITS));
         }
-        let payload = postcard::to_stdvec(r).expect("journal records serialize");
-        if matches!(r, Rec::PutBatch { .. }) && payload.len() > MAX_PUT_BATCH_PAYLOAD {
-            return Err(Errno::TooBig.into());
+        let frame_bytes = 8u64.checked_add(payload_len).ok_or(Errno::TooBig)?;
+        let operations = record_operations(r)?;
+        let usage = match self
+            .usage
+            .add_record(frame_bytes, operations, JOURNAL_LIMITS)
+        {
+            Ok(usage) => usage,
+            Err(kind) => {
+                self.exhausted = Some(kind);
+                return Err(kind.error(JOURNAL_LIMITS));
+            }
+        };
+        let payload = postcard::to_stdvec(r).expect("bounded journal records serialize");
+        if payload.len() as u64 != payload_len {
+            return Err(Error::Other(
+                "journal record size changed during serialization".into(),
+            ));
         }
         let payload_len = u32::try_from(payload.len()).map_err(|_| Errno::TooBig)?;
         self.buf.extend_from_slice(&payload_len.to_le_bytes());
         self.buf
             .extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
         self.buf.extend_from_slice(&payload);
+        self.usage = usage;
         Ok(())
     }
 
@@ -532,6 +715,9 @@ impl Journal {
     /// this returns, a write error may leave a resumable prefix, but replaying
     /// the completed frame cannot introduce a mutation the live tree skipped.
     pub fn commit_pending(&mut self) -> Result<()> {
+        if let Some(kind) = self.exhausted {
+            return Err(kind.error(JOURNAL_LIMITS));
+        }
         self.committed = self.buf.len();
         if self.committed >= self.flush_at {
             self.flush()?;
@@ -568,7 +754,6 @@ impl Journal {
             }
         }
         if self.committed != 0 {
-            self.len += self.committed as u64;
             self.buf.drain(..self.committed);
             self.committed = 0;
             self.written = 0;
@@ -588,6 +773,9 @@ impl Journal {
     }
 
     pub fn status(&self) -> Result<()> {
+        if let Some(kind) = self.exhausted {
+            return Err(kind.error(JOURNAL_LIMITS));
+        }
         match &self.failed {
             Some(failure) => Err(failure.error()),
             None => Ok(()),
@@ -606,11 +794,15 @@ impl Journal {
     }
 
     pub fn len(&self) -> u64 {
-        self.len + self.buf.len() as u64
+        self.usage.bytes
     }
 
     /// Replaces the journal with `recs` (a header and a dump of live state).
-    pub fn rewrite(&mut self, recs: &[Rec]) -> Result<()> {
+    pub fn rewrite<I>(&mut self, recs: I) -> Result<()>
+    where
+        I: IntoIterator,
+        I::Item: Borrow<Rec>,
+    {
         match Journal::replace(&self.path, recs) {
             Ok(journal) => {
                 *self = journal;
@@ -1126,6 +1318,124 @@ mod tests {
             }
         }
         panic!("no batch encodes to exactly {target} bytes");
+    }
+
+    fn replay_limit_fixture(path: &Path) -> (Vec<Rec>, u64) {
+        let records = vec![
+            Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1),
+            Rec::PutBatch {
+                puts: vec![
+                    JournalPut {
+                        local: false,
+                        key: b"a".to_vec(),
+                        val: None,
+                    },
+                    JournalPut {
+                        local: true,
+                        key: b"b".to_vec(),
+                        val: Some(b"value".to_vec()),
+                    },
+                ],
+            },
+            Rec::Epoch { epoch: 2 },
+        ];
+        let mut journal = Journal::replace(path, &records).unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+        let bytes = fs::metadata(path).unwrap().len();
+        (records, bytes)
+    }
+
+    #[test]
+    fn replay_accepts_exact_byte_record_and_operation_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (expected, bytes) = replay_limit_fixture(&path);
+        let limits = JournalLimits {
+            bytes,
+            records: 3,
+            operations: 3,
+            frame_payload: MAX_JOURNAL_FRAME_PAYLOAD,
+        };
+
+        let (journal, replayed) =
+            Journal::open_version_with_limits(&path, VERSION, limits).unwrap();
+
+        assert_eq!(replayed, expected);
+        assert_eq!(journal.len(), bytes);
+        assert_eq!(fs::metadata(&path).unwrap().len(), bytes);
+    }
+
+    #[test]
+    fn replay_rejects_excessive_record_and_operation_counts_without_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (_, bytes) = replay_limit_fixture(&path);
+
+        for (records, operations, message) in [
+            (2, 3, "record replay limit"),
+            (3, 2, "operation replay limit"),
+        ] {
+            let limits = JournalLimits {
+                bytes,
+                records,
+                operations,
+                frame_payload: MAX_JOURNAL_FRAME_PAYLOAD,
+            };
+            let error = match Journal::open_version_with_limits(&path, VERSION, limits) {
+                Ok(_) => panic!("journal over the {message} was accepted"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains(message));
+            assert_eq!(fs::metadata(&path).unwrap().len(), bytes);
+        }
+    }
+
+    #[test]
+    fn oversized_journal_bytes_are_rejected_without_reading_or_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        drop(Journal::create(&path, &header).unwrap());
+        let oversized = MAX_JOURNAL_BYTES + 1;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(oversized)
+            .unwrap();
+
+        let error = match Journal::open(&path) {
+            Ok(_) => panic!("oversized journal was accepted"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("byte resource limit"));
+        assert_eq!(fs::metadata(&path).unwrap().len(), oversized);
+    }
+
+    #[test]
+    fn append_accepts_the_byte_boundary_then_fences_further_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut journal = Journal::create(&path, &header).unwrap();
+        let durable_len = fs::metadata(&path).unwrap().len();
+        let record = Rec::Epoch { epoch: 2 };
+        let frame_bytes =
+            8 + u64::try_from(postcard::experimental::serialized_size(&record).unwrap()).unwrap();
+        journal.usage.bytes = MAX_JOURNAL_BYTES - frame_bytes;
+
+        journal.append_pending(&record).unwrap();
+        assert_eq!(journal.len(), MAX_JOURNAL_BYTES);
+        let buffered = journal.buf.len();
+
+        let error = journal.append_pending(&record).unwrap_err();
+        assert!(error.to_string().contains("byte resource limit"));
+        assert_eq!(journal.buf.len(), buffered);
+        assert!(journal.commit_pending().is_err());
+        assert!(journal.status().is_err());
+        assert_eq!(fs::metadata(&path).unwrap().len(), durable_len);
     }
 
     fn encoded_frame(record: &Rec) -> Vec<u8> {
