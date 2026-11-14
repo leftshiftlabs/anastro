@@ -37,7 +37,7 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
 
 use crate::crypto::{VolumeKeys, open_block};
-use crate::data::DataFiles;
+use crate::data::{DataFileRemoval, DataFiles, RemovalOutcome};
 use crate::error::{Errno, Error, Result};
 use crate::ids::{BlockId, EntryId, NodeId, SnapshotId};
 use crate::journal::{Journal, JournalPut, PutBatchSize, Rec, validate_replay};
@@ -67,6 +67,9 @@ const RELAYER_MAX_PATH_BYTES: usize = 1 << 20;
 const RELAYER_MAX_BLOCK_REFS: usize = 8192;
 const RELAYER_MAX_MUTATIONS: usize = 32_768;
 const RELAYER_SCAN_PAGE: usize = 64;
+/// At roughly one cache line per entry, this caps deferred-removal memory at
+/// a few MiB. Last-link operations reserve their slot before changing state.
+const MAX_PENDING_DATA_REMOVALS: usize = 65_536;
 pub(crate) const NODE_AAD: &[u8] = b"anastro dwfs v1 node";
 /// The empty tree before a new lineage's first seal; never stored.
 pub(crate) const EMPTY_ROOT: ChildRef = ChildRef {
@@ -341,9 +344,10 @@ pub(crate) struct State {
     pub local: BTreeMap<Vec<u8>, Entry>,
     pub eph: BTreeMap<Vec<u8>, Entry>,
     pub dirty: HashMap<Ino, BTreeSet<u64>>,
-    /// Data files made obsolete by a live `Sealed` commit. They stay until
-    /// that record is durable so a crash can still replay the pre-seal tree.
-    pub(crate) pending_data_removals: Vec<Ino>,
+    /// Data files made unreachable by metadata or obsolete by `Sealed`. Each
+    /// stays until the journal record for that state has crossed a durability
+    /// boundary.
+    pub(crate) pending_data_removals: PendingDataRemovals,
     /// First write since the last seal, for pack locality (§13.8).
     pub touch: HashMap<Ino, u64>,
     seq: u64,
@@ -354,6 +358,34 @@ pub(crate) struct State {
     /// one checksummed frame at the commit point.
     journal_batch: Option<ActiveJournalBatch>,
     rules: Option<((Ino, u64, i64), Arc<Rules>)>,
+}
+
+pub(crate) struct PendingDataRemoval {
+    ino: Ino,
+    generation: u64,
+    target: DataFileRemoval,
+    durable: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingDataRemovals {
+    entries: Vec<PendingDataRemoval>,
+}
+
+impl PendingDataRemovals {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn mark_durable(&mut self) {
+        for removal in &mut self.entries {
+            removal.durable = true;
+        }
+    }
 }
 
 struct ActiveJournalBatch {
@@ -608,7 +640,7 @@ impl State {
             local: BTreeMap::new(),
             eph: BTreeMap::new(),
             dirty: HashMap::new(),
-            pending_data_removals: Vec::new(),
+            pending_data_removals: PendingDataRemovals::default(),
             touch: HashMap::new(),
             seq: 0,
             open: HashMap::new(),
@@ -1201,16 +1233,109 @@ impl State {
         Ok(v)
     }
 
-    fn purge(&mut self, c: &Ctx, ino: Ino) -> Result<()> {
-        for (k, _) in self.own_keys(c, ino)? {
+    pub(crate) fn prepare_data_removals(
+        &mut self,
+        c: &Ctx,
+        candidates: &[(Ino, u64)],
+    ) -> Result<Vec<PendingDataRemoval>> {
+        let Some(data) = &c.data else {
+            return Ok(Vec::new());
+        };
+        let mut prepared: Vec<PendingDataRemoval> = Vec::new();
+        prepared
+            .try_reserve(candidates.len().min(MAX_PENDING_DATA_REMOVALS))
+            .map_err(|_| Errno::TooBig)?;
+        for &(ino, generation) in candidates {
+            let target = match data.prepare_removal(ino) {
+                Ok(target) => target,
+                Err(error) => {
+                    for pending in prepared.drain(..) {
+                        data.cancel_removal(&pending.target);
+                    }
+                    return Err(error);
+                }
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            let duplicate = self
+                .pending_data_removals
+                .entries
+                .iter()
+                .chain(prepared.iter())
+                .any(|pending| {
+                    pending.ino == ino
+                        && pending.generation == generation
+                        && pending.target.same_target(&target)
+                });
+            if duplicate {
+                continue;
+            }
+            if self.pending_data_removals.len() + prepared.len() >= MAX_PENDING_DATA_REMOVALS {
+                data.cancel_removal(&target);
+                for pending in prepared.drain(..) {
+                    data.cancel_removal(&pending.target);
+                }
+                return Err(Errno::TooBig.into());
+            }
+            prepared.push(PendingDataRemoval {
+                ino,
+                generation,
+                target,
+                durable: false,
+            });
+        }
+        if self
+            .pending_data_removals
+            .entries
+            .try_reserve(prepared.len())
+            .is_err()
+        {
+            for pending in prepared.drain(..) {
+                data.cancel_removal(&pending.target);
+            }
+            return Err(Errno::TooBig.into());
+        }
+        Ok(prepared)
+    }
+
+    fn reserve_data_removal(&mut self) -> Result<()> {
+        if self.pending_data_removals.len() >= MAX_PENDING_DATA_REMOVALS {
+            return Err(Errno::TooBig.into());
+        }
+        self.pending_data_removals
+            .entries
+            .try_reserve(1)
+            .map_err(|_| Errno::TooBig.into())
+    }
+
+    pub(crate) fn commit_data_removals(&mut self, prepared: Vec<PendingDataRemoval>) {
+        self.pending_data_removals.entries.extend(prepared);
+    }
+
+    pub(crate) fn cancel_data_removals(&self, c: &Ctx, prepared: Vec<PendingDataRemoval>) {
+        if let Some(data) = &c.data {
+            for pending in prepared {
+                data.cancel_removal(&pending.target);
+            }
+        }
+    }
+
+    fn queue_data_removal(&mut self, c: &Ctx, ino: Ino, generation: u64) -> Result<()> {
+        let prepared = self.prepare_data_removals(c, &[(ino, generation)])?;
+        self.commit_data_removals(prepared);
+        Ok(())
+    }
+
+    fn purge(&mut self, c: &Ctx, ino: Ino, generation: u64) -> Result<()> {
+        let own_keys = self.own_keys(c, ino)?;
+        self.queue_data_removal(c, ino, generation)?;
+        for (k, _) in own_keys {
             self.del(&k);
         }
         self.del(&key::inode(ino));
         self.truncate_dirty(ino, 0);
         self.touch.remove(&ino);
-        if let Some(d) = &c.data {
-            d.remove(ino);
-        }
         Ok(())
     }
 
@@ -1229,7 +1354,7 @@ impl State {
             i.layer = Layer::Ephemeral;
             self.put_inode(ino, i);
         } else {
-            self.purge(c, ino)?;
+            self.purge(c, ino, i.generation)?;
         }
         Ok(())
     }
@@ -1975,7 +2100,7 @@ impl Volume {
                 None => {
                     if let Some(d) = &c.data {
                         for ino in d.list()? {
-                            d.remove(ino);
+                            d.remove(ino)?;
                         }
                     }
                     let mut s = fresh(&c, &mut prefetch)?;
@@ -2003,7 +2128,7 @@ impl Volume {
             }
             for ino in d.list()? {
                 if !s.dirty.contains_key(&ino) {
-                    d.remove(ino);
+                    d.remove(ino)?;
                 }
             }
             if let Some(j) = &s.journal {
@@ -2723,6 +2848,9 @@ impl Volume {
         if i.is_dir() {
             return Err(Errno::IsDir.into());
         }
+        if i.nlink <= 1 && st.open.get(&d.ino).copied().unwrap_or(0) == 0 {
+            st.reserve_data_removal()?;
+        }
         st.remove_dirent(c, parent, name)?;
         st.drop_link(c, d.ino, i)?;
         Self::touch_dir(&mut st, c, parent, 0)?;
@@ -2746,7 +2874,7 @@ impl Volume {
         }
         let dir = st.inode(c, parent)?;
         st.remove_dirent(c, parent, name)?;
-        st.purge(c, d.ino)?;
+        st.purge(c, d.ino, i.generation)?;
         Self::touch_dir(&mut st, c, parent, -(counted(&dir.layer, &i.layer) as i32))?;
         self.commit_mutation(&st)
     }
@@ -2837,9 +2965,15 @@ impl Volume {
         };
         if let Some(e) = existing {
             let dst = st.inode(c, e.ino)?;
+            if !dst.is_dir() && dst.nlink <= 1 && st.open.get(&e.ino).copied().unwrap_or(0) == 0 {
+                st.reserve_data_removal()?;
+            }
+        }
+        if let Some(e) = existing {
+            let dst = st.inode(c, e.ino)?;
             st.remove_dirent(c, p2, n2)?;
             if dst.is_dir() {
-                st.purge(c, e.ino)?;
+                st.purge(c, e.ino, dst.generation)?;
                 Self::touch_dir(&mut st, c, p2, -(counted(&dir2.layer, &dst.layer) as i32))?;
             } else {
                 st.drop_link(c, e.ino, dst)?;
@@ -3192,6 +3326,12 @@ impl Volume {
     fn release_admitted(&self, ino: Ino) -> Result<()> {
         let c = &self.c;
         let mut st = self.mutation_state()?;
+        if st.open.get(&ino).copied() == Some(1)
+            && let Ok(i) = st.inode(c, ino)
+            && i.nlink == 0
+        {
+            st.reserve_data_removal()?;
+        }
         let Some(n) = st.open.get_mut(&ino) else {
             return Ok(());
         };
@@ -3201,7 +3341,7 @@ impl Volume {
             if let Ok(i) = st.inode(c, ino)
                 && i.nlink == 0
             {
-                st.purge(c, ino)?;
+                st.purge(c, ino, i.generation)?;
             }
         }
         self.commit_mutation(&st)
@@ -3230,7 +3370,8 @@ impl Volume {
             return Err(error);
         }
         self.journal_fenced.store(false, Ordering::SeqCst);
-        self.finish_data_removals(&mut st);
+        st.pending_data_removals.mark_durable();
+        self.finish_data_removals(&mut st)?;
         Ok(())
     }
 
@@ -3250,18 +3391,38 @@ impl Volume {
             return Err(error);
         }
         self.journal_fenced.store(false, Ordering::SeqCst);
-        self.finish_data_removals(&mut st);
+        st.pending_data_removals.mark_durable();
+        self.finish_data_removals(&mut st)?;
         Ok(())
     }
 
-    pub(crate) fn finish_data_removals(&self, st: &mut State) {
-        let Some(data) = &self.c.data else {
+    pub(crate) fn finish_data_removals(&self, st: &mut State) -> Result<()> {
+        Self::finish_data_removals_with(self.c.data.as_ref(), st)
+    }
+
+    fn finish_data_removals_with(data: Option<&DataFiles>, st: &mut State) -> Result<()> {
+        let Some(data) = data else {
             st.pending_data_removals.clear();
-            return;
+            return Ok(());
         };
-        for ino in st.pending_data_removals.drain(..) {
-            data.remove(ino);
+        let mut pending = std::mem::take(&mut st.pending_data_removals.entries);
+        let mut retained = Vec::with_capacity(pending.capacity());
+        let mut first_error = None;
+        for removal in pending.drain(..) {
+            if !removal.durable {
+                retained.push(removal);
+                continue;
+            }
+            match data.remove_prepared(&removal.target) {
+                Ok(RemovalOutcome::Removed | RemovalOutcome::Stale) => {}
+                Err(error) => {
+                    retained.push(removal);
+                    first_error.get_or_insert(error);
+                }
+            }
         }
+        st.pending_data_removals.entries = retained;
+        first_error.map_or(Ok(()), Err)
     }
 
     pub fn statfs(&self) -> StatFs {
@@ -3376,6 +3537,7 @@ impl Volume {
 enum UnmountSyncStage {
     Data,
     Journal,
+    DataRemoval,
 }
 
 impl Volume {
@@ -3385,17 +3547,16 @@ impl Volume {
                 .map_err(|error| (UnmountSyncStage::Data, error))?;
         }
 
+        let data = self.c.data.as_ref();
         let st = self.state.get_mut();
         if let Some(j) = &st.journal {
             j.lock()
                 .sync()
                 .map_err(|error| (UnmountSyncStage::Journal, error))?;
         }
-        if let Some(data) = &self.c.data {
-            for ino in st.pending_data_removals.drain(..) {
-                data.remove(ino);
-            }
-        }
+        st.pending_data_removals.mark_durable();
+        Self::finish_data_removals_with(data, st)
+            .map_err(|error| (UnmountSyncStage::DataRemoval, error))?;
         Ok(())
     }
 }
@@ -3417,6 +3578,11 @@ impl Drop for Volume {
                     pending_data_removals,
                     "journal durability barrier failed at unmount; data removals were not applied"
                 ),
+                UnmountSyncStage::DataRemoval => tracing::error!(
+                    %error,
+                    pending_data_removals,
+                    "data removal failed at unmount; durable work remains retryable"
+                ),
             }
         }
     }
@@ -3426,7 +3592,7 @@ impl Drop for Volume {
 mod tests {
     use super::*;
     use crate::crypto::Key32;
-    use crate::data::PartialWriteFault;
+    use crate::data::{PartialWriteFault, RemoveFault};
     use crate::store::{DurabilityFault, DurabilityOp};
 
     struct TestMount {
@@ -3998,11 +4164,7 @@ mod tests {
             .unwrap();
         volume.write(obsolete.ino, 0, b"old data").unwrap();
         volume.sync().unwrap();
-        volume
-            .state
-            .write()
-            .pending_data_removals
-            .push(obsolete.ino);
+        volume.unlink(ROOT_INO, b"obsolete").unwrap();
 
         let live = volume.create(ROOT_INO, b"live", Kind::File, 0o600).unwrap();
         volume.write(live.ino, 0, b"live data").unwrap();
@@ -4013,18 +4175,240 @@ mod tests {
             Err((UnmountSyncStage::Data, Error::Io(_)))
         ));
         assert_eq!(failure.operations(), vec![FileSync]);
+        assert_eq!(volume.state.read().pending_data_removals.len(), 1);
         assert_eq!(
-            volume.state.read().pending_data_removals,
-            vec![obsolete.ino]
+            volume.state.read().pending_data_removals.entries[0].ino,
+            obsolete.ino
         );
         assert!(mount.data_path(obsolete.ino).exists());
         drop(failure);
 
         let retry = DurabilityFault::after(usize::MAX);
         volume.sync_for_unmount().unwrap();
-        assert_eq!(retry.operations(), vec![FileSync, DirectorySync, FileSync]);
-        assert!(volume.state.read().pending_data_removals.is_empty());
+        assert_eq!(
+            retry.operations(),
+            vec![FileSync, DirectorySync, FileSync, DirectorySync]
+        );
+        assert_eq!(volume.state.read().pending_data_removals.len(), 0);
         assert!(!mount.data_path(obsolete.ino).exists());
+    }
+
+    #[test]
+    fn deferred_data_removal_crash_before_and_after_journal_sync() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"victim", Kind::File, 0o600)
+            .unwrap();
+        let bytes = b"bytes from the last durable namespace";
+        volume.write(file.ino, 0, bytes).unwrap();
+        volume.fsync(file.ino).unwrap();
+
+        volume.unlink(ROOT_INO, b"victim").unwrap();
+        assert!(mount.data_path(file.ino).exists());
+        std::mem::forget(volume);
+
+        let replayed = mount.mount();
+        mount.assert_replayed_file(&replayed, b"victim", bytes);
+        assert!(mount.data_path(file.ino).exists());
+
+        replayed.unlink(ROOT_INO, b"victim").unwrap();
+        replayed.sync().unwrap();
+        assert!(!mount.data_path(file.ino).exists());
+        std::mem::forget(replayed);
+
+        let deleted = mount.mount();
+        assert!(matches!(
+            deleted.lookup(ROOT_INO, b"victim"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+        assert!(!mount.data_path(file.ino).exists());
+    }
+
+    #[test]
+    fn deferred_data_removal_failure_stays_retryable() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"retry-remove", Kind::File, 0o600)
+            .unwrap();
+        volume.write(file.ino, 0, b"remove after journal").unwrap();
+        volume.sync().unwrap();
+        volume.unlink(ROOT_INO, b"retry-remove").unwrap();
+
+        let failure = RemoveFault::once();
+        assert!(matches!(volume.sync(), Err(Error::Io(_))));
+        drop(failure);
+        assert_eq!(volume.state.read().pending_data_removals.len(), 1);
+        assert!(volume.state.read().pending_data_removals.entries[0].durable);
+        assert!(mount.data_path(file.ino).exists());
+
+        volume.sync().unwrap();
+        assert_eq!(volume.state.read().pending_data_removals.len(), 0);
+        assert!(!mount.data_path(file.ino).exists());
+    }
+
+    #[test]
+    fn deferred_data_removal_preserves_non_last_hardlink() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"first-link", Kind::File, 0o600)
+            .unwrap();
+        let bytes = b"hard linked bytes";
+        volume.write(file.ino, 0, bytes).unwrap();
+        volume.link(file.ino, ROOT_INO, b"second-link").unwrap();
+        volume.sync().unwrap();
+
+        volume.unlink(ROOT_INO, b"first-link").unwrap();
+        assert_eq!(volume.state.read().pending_data_removals.len(), 0);
+        volume.sync().unwrap();
+        mount.assert_replayed_file(&volume, b"second-link", bytes);
+        assert!(mount.data_path(file.ino).exists());
+
+        volume.unlink(ROOT_INO, b"second-link").unwrap();
+        assert_eq!(volume.state.read().pending_data_removals.len(), 1);
+        assert!(mount.data_path(file.ino).exists());
+        volume.sync().unwrap();
+        assert!(!mount.data_path(file.ino).exists());
+    }
+
+    #[test]
+    fn deferred_data_removal_orders_rename_replacement_and_exchange() {
+        let replacement_mount = TestMount::new();
+        let volume = replacement_mount.mount();
+        let source = volume
+            .create(ROOT_INO, b"source", Kind::File, 0o600)
+            .unwrap();
+        let replaced = volume
+            .create(ROOT_INO, b"destination", Kind::File, 0o600)
+            .unwrap();
+        volume.write(source.ino, 0, b"source bytes").unwrap();
+        volume.write(replaced.ino, 0, b"destination bytes").unwrap();
+        volume.sync().unwrap();
+
+        volume
+            .rename(
+                ROOT_INO,
+                b"source",
+                ROOT_INO,
+                b"destination",
+                RenameFlags::default(),
+            )
+            .unwrap();
+        assert!(replacement_mount.data_path(replaced.ino).exists());
+        std::mem::forget(volume);
+
+        let replayed = replacement_mount.mount();
+        replacement_mount.assert_replayed_file(&replayed, b"source", b"source bytes");
+        replacement_mount.assert_replayed_file(&replayed, b"destination", b"destination bytes");
+        replayed
+            .rename(
+                ROOT_INO,
+                b"source",
+                ROOT_INO,
+                b"destination",
+                RenameFlags::default(),
+            )
+            .unwrap();
+        replayed.sync().unwrap();
+        assert!(!replacement_mount.data_path(replaced.ino).exists());
+        replacement_mount.assert_replayed_file(&replayed, b"destination", b"source bytes");
+
+        let exchange_mount = TestMount::new();
+        let exchange = exchange_mount.mount();
+        let left = exchange
+            .create(ROOT_INO, b"left-file", Kind::File, 0o600)
+            .unwrap();
+        let right = exchange
+            .create(ROOT_INO, b"right-file", Kind::File, 0o600)
+            .unwrap();
+        exchange.write(left.ino, 0, b"left bytes").unwrap();
+        exchange.write(right.ino, 0, b"right bytes").unwrap();
+        exchange.sync().unwrap();
+        exchange
+            .rename(
+                ROOT_INO,
+                b"left-file",
+                ROOT_INO,
+                b"right-file",
+                RenameFlags {
+                    exchange: true,
+                    ..RenameFlags::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(exchange.state.read().pending_data_removals.len(), 0);
+        exchange.sync().unwrap();
+        exchange_mount.assert_replayed_file(&exchange, b"left-file", b"right bytes");
+        exchange_mount.assert_replayed_file(&exchange, b"right-file", b"left bytes");
+        assert!(exchange_mount.data_path(left.ino).exists());
+        assert!(exchange_mount.data_path(right.ino).exists());
+    }
+
+    #[test]
+    fn deferred_data_removal_rejects_inode_aba() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let old = volume.create(ROOT_INO, b"old", Kind::File, 0o600).unwrap();
+        volume.write(old.ino, 0, b"old contents").unwrap();
+        volume.sync().unwrap();
+        volume.unlink(ROOT_INO, b"old").unwrap();
+
+        // Force the allocator reuse that normal monotonic allocation avoids.
+        // The data-file mutation watch must still reject the stale removal.
+        volume.state.write().next_ino = old.ino;
+        let new = volume.create(ROOT_INO, b"new", Kind::File, 0o600).unwrap();
+        assert_eq!(new.ino, old.ino);
+        let bytes = b"new inode data must survive";
+        volume.write(new.ino, 0, bytes).unwrap();
+        volume.sync().unwrap();
+
+        assert_eq!(volume.state.read().pending_data_removals.len(), 0);
+        assert!(mount.data_path(new.ino).exists());
+        std::mem::forget(volume);
+        let replayed = mount.mount();
+        mount.assert_replayed_file(&replayed, b"new", bytes);
+    }
+
+    #[test]
+    fn deferred_data_removal_crosses_drop_and_checkpoint_boundaries() {
+        let drop_mount = TestMount::new();
+        let drop_volume = drop_mount.mount();
+        let dropped = drop_volume
+            .create(ROOT_INO, b"drop-victim", Kind::File, 0o600)
+            .unwrap();
+        drop_volume.write(dropped.ino, 0, b"drop bytes").unwrap();
+        drop_volume.sync().unwrap();
+        drop_volume.unlink(ROOT_INO, b"drop-victim").unwrap();
+        assert!(drop_mount.data_path(dropped.ino).exists());
+        drop(drop_volume);
+        assert!(!drop_mount.data_path(dropped.ino).exists());
+        let after_drop = drop_mount.mount();
+        assert!(matches!(
+            after_drop.lookup(ROOT_INO, b"drop-victim"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+
+        let checkpoint_mount = TestMount::new();
+        let checkpoint_volume = checkpoint_mount.mount();
+        let checkpointed = checkpoint_volume
+            .create(ROOT_INO, b"checkpoint-victim", Kind::File, 0o600)
+            .unwrap();
+        checkpoint_volume
+            .write(checkpointed.ino, 0, b"checkpoint bytes")
+            .unwrap();
+        checkpoint_volume.sync().unwrap();
+        checkpoint_volume
+            .unlink(ROOT_INO, b"checkpoint-victim")
+            .unwrap();
+        assert!(checkpoint_mount.data_path(checkpointed.ino).exists());
+        checkpoint_volume.checkpoint().unwrap();
+        assert!(!checkpoint_mount.data_path(checkpointed.ino).exists());
+        assert_eq!(
+            checkpoint_volume.state.read().pending_data_removals.len(),
+            0
+        );
     }
 
     #[test]
@@ -4090,7 +4474,7 @@ mod tests {
         assert!(matches!(volume.fsync(clean.ino), Err(Error::Io(_))));
         assert_eq!(
             directory_failure.operations(),
-            vec![FileSync, DirectorySync]
+            vec![FileSync, FileSync, DirectorySync]
         );
         drop(directory_failure);
 
@@ -4098,8 +4482,8 @@ mod tests {
         volume.fsync(clean.ino).unwrap();
         assert_eq!(
             retry.operations(),
-            vec![DirectorySync, FileSync],
-            "the recreated data file name must become durable before the journal"
+            vec![DirectorySync, FileSync, DirectorySync],
+            "creation precedes the journal and deferred removal follows it"
         );
         drop(retry);
 
@@ -4308,7 +4692,7 @@ mod tests {
         let fault = DurabilityFault::on(DurabilityOp::DirectorySync);
         assert!(matches!(volume.sync(), Err(Error::Io(_))));
         drop(fault);
-        assert!(!mount.data_path(removed.ino).exists());
+        assert!(mount.data_path(removed.ino).exists());
 
         let retry = DurabilityFault::after(usize::MAX);
         volume.sync().unwrap();
@@ -4319,8 +4703,8 @@ mod tests {
                 .iter()
                 .filter(|operation| **operation == DurabilityOp::DirectorySync)
                 .count(),
-            1,
-            "one directory fsync commits every pending creation: {operations:?}"
+            2,
+            "creation is durable before the journal and removal after it: {operations:?}"
         );
         let directory_sync = operations
             .iter()
@@ -4331,6 +4715,13 @@ mod tests {
             .rposition(|operation| *operation == DurabilityOp::FileSync)
             .unwrap();
         assert!(directory_sync < journal_sync, "{operations:?}");
+        assert_eq!(
+            operations
+                .iter()
+                .rposition(|operation| *operation == DurabilityOp::DirectorySync),
+            Some(operations.len() - 1)
+        );
+        assert!(!mount.data_path(removed.ino).exists());
 
         std::mem::forget(volume);
         let reopened = mount.mount();

@@ -7,8 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -24,10 +26,44 @@ pub(crate) struct DataFiles {
     pending_creations: Mutex<HashSet<Ino>>,
     open: Mutex<HashMap<Ino, Arc<File>>>,
     unsynced: Mutex<HashSet<Ino>>,
+    /// Mutation counters exist only while a deferred removal watches an inode.
+    /// They make a queued unlink stale if the same host file is written again.
+    removal_watches: Mutex<HashMap<Ino, Arc<AtomicU64>>>,
     /// Serializes dirty-set extraction with data flushes. The dirty-set lock
     /// is never held while opening or syncing a file, so writers can record
     /// new dirtiness without waiting for disk I/O.
     syncing: Mutex<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostFileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+/// The particular contents of one inode data file that may be removed after
+/// its metadata deletion becomes durable.
+#[derive(Clone)]
+pub(crate) struct DataFileRemoval {
+    ino: Ino,
+    host: HostFileIdentity,
+    watch: Arc<AtomicU64>,
+    mutation: u64,
+}
+
+impl DataFileRemoval {
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        self.ino == other.ino
+            && self.host == other.host
+            && self.mutation == other.mutation
+            && Arc::ptr_eq(&self.watch, &other.watch)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalOutcome {
+    Removed,
+    Stale,
 }
 
 impl DataFiles {
@@ -40,6 +76,7 @@ impl DataFiles {
             pending_creations: Mutex::new(HashSet::new()),
             open: Mutex::new(HashMap::new()),
             unsynced: Mutex::new(HashSet::new()),
+            removal_watches: Mutex::new(HashMap::new()),
             syncing: Mutex::new(()),
         })
     }
@@ -137,10 +174,18 @@ impl DataFiles {
     /// extracted the first mark while the syscall was in progress.
     fn mutate(&self, ino: Ino, mutation: impl FnOnce() -> io::Result<()>) -> Result<()> {
         self.unsynced.lock().insert(ino);
+        self.mark_removal_watch_mutated(ino);
         let result = mutation();
         self.unsynced.lock().insert(ino);
+        self.mark_removal_watch_mutated(ino);
         result?;
         Ok(())
+    }
+
+    fn mark_removal_watch_mutated(&self, ino: Ino) {
+        if let Some(watch) = self.removal_watches.lock().get(&ino).cloned() {
+            watch.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Zeroes `[off, off + len)`, within the file's current length.
@@ -153,19 +198,94 @@ impl DataFiles {
         self.write(ino, off, &vec![0; n])
     }
 
-    pub fn remove(&self, ino: Ino) {
-        let mut open = self.open.lock();
-        open.remove(&ino);
-        self.unsynced.lock().remove(&ino);
-        match fs::remove_file(self.path(ino)) {
-            Ok(()) => {
-                self.pending_creations.lock().remove(&ino);
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.pending_creations.lock().remove(&ino);
-            }
-            Err(_) => {}
+    /// Captures both the host file identity and a mutation watch. A retry may
+    /// remove only this exact file incarnation with these exact contents.
+    pub(crate) fn prepare_removal(&self, ino: Ino) -> Result<Option<DataFileRemoval>> {
+        let Some(file) = self.file(ino, false)? else {
+            return Ok(None);
+        };
+        let metadata = file.metadata()?;
+        let host = HostFileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        let watch = self
+            .removal_watches
+            .lock()
+            .entry(ino)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        let mutation = watch.load(Ordering::SeqCst);
+        Ok(Some(DataFileRemoval {
+            ino,
+            host,
+            watch,
+            mutation,
+        }))
+    }
+
+    /// Removes a prepared file and durably records the directory change.
+    /// Mutation or path reuse makes the request stale instead of risking new
+    /// data. I/O failures leave the watch installed so the caller can retry.
+    pub(crate) fn remove_prepared(&self, removal: &DataFileRemoval) -> Result<RemovalOutcome> {
+        let _syncing = self.syncing.lock();
+        if removal.watch.load(Ordering::SeqCst) != removal.mutation {
+            self.release_removal_watch(removal);
+            return Ok(RemovalOutcome::Stale);
         }
+
+        let path = self.path(removal.ino);
+        match fs::metadata(&path) {
+            Ok(metadata)
+                if HostFileIdentity {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                } != removal.host =>
+            {
+                self.release_removal_watch(removal);
+                return Ok(RemovalOutcome::Stale);
+            }
+            Ok(_) => {
+                remove_file(&path)?;
+                self.open.lock().remove(&removal.ino);
+                self.unsynced.lock().remove(&removal.ino);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        // Keep the request retryable until the unlink itself is durable.
+        crate::store::sync_directory(&self.directory)?;
+        self.pending_creations.lock().remove(&removal.ino);
+        self.release_removal_watch(removal);
+        Ok(RemovalOutcome::Removed)
+    }
+
+    fn release_removal_watch(&self, removal: &DataFileRemoval) {
+        let mut watches = self.removal_watches.lock();
+        if watches.get(&removal.ino).is_some_and(|watch| {
+            Arc::ptr_eq(watch, &removal.watch) && Arc::strong_count(watch) == 2
+        }) {
+            watches.remove(&removal.ino);
+        }
+    }
+
+    pub(crate) fn cancel_removal(&self, removal: &DataFileRemoval) {
+        self.release_removal_watch(removal);
+    }
+
+    /// Removes restart garbage. Mounting fails rather than reusing an inode
+    /// whose stale host data could not be removed durably.
+    pub(crate) fn remove(&self, ino: Ino) -> Result<()> {
+        if let Some(removal) = self.prepare_removal(ino)? {
+            match self.remove_prepared(&removal)? {
+                RemovalOutcome::Removed => {}
+                RemovalOutcome::Stale => {
+                    return Err(io::Error::other("data file changed during restart cleanup").into());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn sync_all(&self) -> Result<()> {
@@ -211,6 +331,47 @@ impl DataFiles {
         }
         Ok(out)
     }
+}
+
+#[cfg(not(test))]
+fn remove_file(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    static REMOVE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct RemoveFault;
+
+#[cfg(test)]
+impl RemoveFault {
+    pub(crate) fn once() -> Self {
+        REMOVE_FAULT.with(|active| {
+            assert!(
+                !active.replace(true),
+                "a data-removal fault is already active on this thread"
+            );
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RemoveFault {
+    fn drop(&mut self) {
+        REMOVE_FAULT.with(|active| active.set(false));
+    }
+}
+
+#[cfg(test)]
+fn remove_file(path: &Path) -> io::Result<()> {
+    if REMOVE_FAULT.with(std::cell::Cell::take) {
+        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+    }
+    fs::remove_file(path)
 }
 
 #[cfg(not(test))]

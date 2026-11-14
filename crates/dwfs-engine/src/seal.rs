@@ -193,7 +193,8 @@ impl Volume {
             return Err(error);
         }
         self.journal_fenced.store(false, Ordering::SeqCst);
-        self.finish_data_removals(&mut st);
+        st.pending_data_removals.mark_durable();
+        self.finish_data_removals(&mut st)?;
         let flush = t0.elapsed();
         let t1 = Instant::now();
 
@@ -436,6 +437,12 @@ impl Volume {
         let (id, bytes) = snapshot::build(&c.keys.meta, parent, epoch, &manifest, &body);
         c.store.write_snapshot(&id, &bytes)?;
 
+        let removal_candidates: Vec<(Ino, u64)> = sealed_inos
+            .iter()
+            .map(|&ino| Ok((ino, st.inode(c, ino)?.generation)))
+            .collect::<Result<_>>()?;
+        let prepared_removals = st.prepare_data_removals(c, &removal_candidates)?;
+
         // A normal seal uses reserved capacity for its replay commit point.
         // If normal admission already rejected part of a logical operation,
         // leave that prefix uncommitted and publish the complete live state
@@ -452,7 +459,11 @@ impl Volume {
                 .as_ref()
                 .expect("read-write volumes have a journal")
                 .lock();
-            j.append_recovery_pending(&Rec::Sealed { snapshot: id })?;
+            if let Err(error) = j.append_recovery_pending(&Rec::Sealed { snapshot: id }) {
+                drop(j);
+                st.cancel_data_removals(c, prepared_removals);
+                return Err(error);
+            }
         }
         st.base = Some(id);
         st.root = root;
@@ -461,7 +472,7 @@ impl Volume {
         for ino in &sealed_inos {
             st.dirty.remove(ino);
         }
-        st.pending_data_removals.extend(sealed_inos.iter().copied());
+        st.commit_data_removals(prepared_removals);
         self.touched.lock().clear();
         if rewrite_commit {
             self.rewrite_journal(&st, id, epoch)?;
@@ -473,7 +484,8 @@ impl Volume {
                 .lock();
             j.sync_recovery()?;
         }
-        self.finish_data_removals(&mut st);
+        st.pending_data_removals.mark_durable();
+        self.finish_data_removals(&mut st)?;
         self.compact_journal_if_needed(&st, id, epoch)?;
         self.journal_fenced.store(false, Ordering::SeqCst);
         let mut packs_written = packs.written.clone();
