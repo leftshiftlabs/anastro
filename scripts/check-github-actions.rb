@@ -309,6 +309,7 @@ class BoundedGitCommand
           count += 1
           children_path = "/proc/#{current}/task/#{current}/children"
           children = File.open(children_path, "rb") { |file| file.read(4_097) }
+          children = "".b if children.nil?
           raise "Git process tree metadata is too large" if children.bytesize > 4_096
 
           pending.concat(children.split.map { |child| Integer(child, 10) })

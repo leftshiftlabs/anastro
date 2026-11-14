@@ -3,6 +3,7 @@
 
 require "fileutils"
 require "minitest/autorun"
+require "stringio"
 require "tmpdir"
 require_relative "check-github-actions"
 
@@ -2872,6 +2873,40 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       error = assert_raises(WorkflowResourceBudget::Exceeded, name.to_s) { budget.observe(name, 3) }
       assert_includes error.message, WorkflowResourceBudget::LABELS.fetch(name)
     end
+  end
+
+  def test_procfs_empty_children_nil_counts_only_the_root_process
+    read_lengths = []
+    reader = Object.new
+    reader.define_singleton_method(:read) do |length|
+      read_lengths << length
+      nil
+    end
+
+    File.stub(:directory?, true) do
+      File.stub(:open, proc { |_path, _mode, &block| block.call(reader) }) do
+        assert_equal 1, BoundedGitCommand.send(:linux_descendant_count, 123)
+      end
+    end
+    assert_equal [4_097], read_lengths
+  end
+
+  def test_procfs_children_metadata_remains_bounded_and_strictly_parsed
+    File.stub(:directory?, true) do
+      File.stub(:open, proc { |_path, _mode, &block| block.call(StringIO.new("1" * 4_097)) }) do
+        error = assert_raises(RuntimeError) { BoundedGitCommand.send(:linux_descendant_count, 123) }
+        assert_equal "Git process tree metadata is too large", error.message
+      end
+      File.stub(:open, proc { |_path, _mode, &block| block.call(StringIO.new("not-a-pid")) }) do
+        assert_raises(ArgumentError) { BoundedGitCommand.send(:linux_descendant_count, 123) }
+      end
+    end
+  end
+
+  def test_linux_procfs_empty_children_metadata_is_accepted
+    skip "Linux procfs regression" unless RUBY_PLATFORM.include?("linux")
+
+    assert_equal 1, BoundedGitCommand.send(:linux_descendant_count, Process.pid)
   end
 
   def test_many_tiny_hardlinked_files_count_every_path_alias
