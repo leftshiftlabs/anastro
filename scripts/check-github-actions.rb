@@ -93,7 +93,6 @@ class RunCommandScanner
     %w[git diff --exit-code src/api/cluster.d.ts],
     %w[git diff --exit-code ../api/openapi/agents.json src/anastrod/cluster.d.ts]
   ].map(&:freeze).freeze
-  DATA_COMMANDS = %w[cat echo false grep printf true].freeze
   SUDO_SHORT_OPTIONS_WITH_ARGUMENTS = %w[C D R T U a c g h p r t u].freeze
   SUDO_SHORT_OPTIONS_WITHOUT_ARGUMENTS = %w[A B E H K P S b k n].freeze
   SUDO_LONG_OPTIONS_WITH_ARGUMENTS = %w[
@@ -108,103 +107,55 @@ class RunCommandScanner
   SUDO_TERMINAL_OPTIONS = %w[
     --help --list --validate --version
   ].freeze
+  CONTAINER_EXECUTABLES = %w[docker podman].freeze
+  CONTAINER_EXECUTABLE_ALIASES = %w[
+    docker.exe podman.exe podman-remote podman-remote.exe
+    docker-compose docker-compose.exe podman-compose podman-compose.exe
+  ].freeze
   CONTAINER_GLOBAL_OPTIONS = {
     "docker" => {
-      arguments: %w[
-        -H -c -l --config --context --host --log-level --tlscacert --tlscert --tlskey
-      ],
-      flags: %w[-D --debug --tls --tlsverify],
+      arguments: %w[-l --log-level],
+      flags: %w[-D --debug],
       terminal: %w[-v --help --version]
     },
     "podman" => {
-      arguments: %w[
-        -c --cgroup-manager --connection --conmon --db-backend --events-backend
-        --hooks-dir --identity --imagestore --log-level --module --network-cmd-path
-        --network-config-dir --out --root --runroot --runtime --runtime-flag --ssh
-        --storage-driver --storage-opt --tmpdir --url --volumepath
-      ],
-      flags: %w[-r --remote --syslog --transient-store],
+      arguments: %w[--log-level],
+      flags: %w[--syslog],
       terminal: %w[-v --help --version]
     }
   }.freeze
   CONTAINER_IMAGE_OPTIONS = {
     arguments: %w[
-      -a -c -e -h -l -m -p -u -v -w
-      --add-host --annotation --arch --attach --authfile --blkio-weight
-      --blkio-weight-device --cap-add --cap-drop --cgroup-parent --cgroupns
-      --cidfile --conmon-pidfile --cpu-count --cpu-percent --cpu-period
-      --cpu-quota --cpu-rt-period --cpu-rt-runtime --cpu-shares --cpus
-      --cpuset-cpus --cpuset-mems --creds --decryption-key --detach-keys
-      --device --device-cgroup-rule --device-read-bps --device-read-iops
-      --device-write-bps --device-write-iops --dns --dns-option --dns-search
-      --domainname --entrypoint --env --env-file --expose --gidmap --gpus
-      --group-add --health-cmd --health-interval --health-retries
-      --health-start-interval --health-start-period --health-timeout --hostname
-      --ip --ip6 --ipc --isolation --label --label-file --link --link-local-ip
-      --log-driver --log-opt --mac-address --memory --memory-reservation
-      --memory-swap --memory-swappiness --mount --name --network --network-alias
-      --os --oom-score-adj --pid --pids-limit --platform --policy --publish
-      --pull --restart --retry --retry-delay --runtime --security-opt --shm-size
-      --stop-signal --stop-timeout --storage-opt --sysctl --tmpfs --uidmap
-      --ulimit --user --userns --uts --variant --volume --volume-driver
-      --volumes-from --workdir
+      -a -u -w --arch --attach --authfile --creds --name --os --platform
+      --pull --retry --retry-delay --user --variant --workdir
     ],
     flags: %w[
-      -d -i -P -q -t --all-tags --disable-content-trust --env-host
-      --init --interactive --no-healthcheck --oom-kill-disable
-      --preserve-fds --privileged --publish-all --quiet --read-only --replace
-      --rm --sig-proxy --tls-verify --tty
+      -d -i -q -t --interactive --quiet --read-only --replace --rm
+      --tls-verify --tty
     ],
     terminal: %w[--help]
   }.freeze
-  CONTAINER_EXECUTION_OVERRIDE_OPTIONS = %w[
-    -e --entrypoint --env --env-file --env-host
-  ].freeze
   CONTAINER_PULL_OPTIONS = {
     arguments: %w[
-      --arch --authfile --cert-dir --creds --decryption-key --os --platform
-      --policy --retry --retry-delay --variant
+      --arch --os --platform --retry --retry-delay --variant
     ],
-    flags: %w[
-      -a -q --all-tags --disable-content-trust --quiet --tls-verify
-    ],
+    flags: %w[-q --quiet --tls-verify],
     terminal: %w[--help]
   }.freeze
   DOCKER_SERVICE_OPTIONS = {
-    arguments: %w[
-      -e -l -p
-      --cap-add --cap-drop --config --constraint --container-label
-      --credential-spec --dns --dns-option --dns-search --endpoint-mode
-      --entrypoint --env --env-file --generic-resource --group --health-cmd
-      --health-interval --health-retries --health-start-interval
-      --health-start-period --health-timeout --host --hostname --image
-      --isolation --label --limit-cpu --limit-memory --limit-pids --log-driver
-      --log-opt --max-concurrent --mode --mount --name --network
-      --oom-score-adj --placement-pref --publish --replicas
-      --replicas-max-per-node --reserve-cpu --reserve-memory --restart-condition
-      --restart-delay --restart-max-attempts --restart-window --rollback-delay
-      --rollback-failure-action --rollback-max-failure-ratio
-      --rollback-monitor --rollback-order --rollback-parallelism --secret
-      --stop-grace-period --stop-signal --sysctl --ulimit --update-delay
-      --update-failure-action --update-max-failure-ratio --update-monitor
-      --update-order --update-parallelism --user --workdir
-    ],
+    arguments: %w[--image --name],
     flags: %w[
-      -d -q -t --detach --force --init --no-healthcheck --no-resolve-image
-      --quiet --read-only --rollback --tty --with-registry-auth
+      -d -q -t --detach --force --quiet --read-only --tty --with-registry-auth
     ],
     terminal: %w[--help]
   }.freeze
   CONTAINER_MANIFEST_OPTIONS = {
-    arguments: %w[--arch --authfile --cert-dir --creds --os --variant],
+    arguments: %w[--arch --os --variant],
     flags: %w[--all --amend --insecure --tls-verify --verbose],
     terminal: %w[--help]
   }.freeze
   COMPOSE_GLOBAL_OPTIONS = {
-    arguments: %w[
-      -f -p --ansi --env-file --file --parallel --profile --progress
-      --project-directory --project-name
-    ],
+    arguments: %w[-f -p --file --project-name],
     flags: %w[--all-resources --compatibility --dry-run],
     terminal: %w[--help --version]
   }.freeze
@@ -509,7 +460,7 @@ class RunCommandScanner
   end
 
   def analyze_command(tokens, variables, findings)
-    analyze_redirections(tokens, variables, findings)
+    analyze_redirections(tokens, findings)
     words = command_words(tokens)
     return if words.empty?
 
@@ -556,18 +507,22 @@ class RunCommandScanner
       return
     end
 
-    case shell_basename(executable)
+    executable_name = shell_basename(executable)
+    case executable_name
     when "curl", "wget"
       findings << DOWNLOAD_ERROR
-    when "docker", "docker.exe", "podman", "podman.exe", "podman-remote", "podman-remote.exe",
-         "docker-compose", "docker-compose.exe", "podman-compose", "podman-compose.exe"
-      analyze_container_command(executable_name, words, values, index + 1, findings)
+    when *CONTAINER_EXECUTABLES
+      if executable == executable_name
+        analyze_container_command(executable, words, values, index + 1, findings)
+      else
+        findings << "#{UNSAFE_ERROR}: container executable #{executable.inspect} is not a trusted command identity"
+      end
+    when *CONTAINER_EXECUTABLE_ALIASES
+      findings << "#{UNSAFE_ERROR}: container executable #{executable.inspect} is not a trusted command identity"
     when "eval"
       findings << "#{UNSAFE_ERROR}: eval constructs commands at runtime"
     when *SHELL_EXECUTABLES
       findings << "#{UNSAFE_ERROR}: shell execution from command text, a file, or standard input is outside the static command policy"
-    when *DATA_COMMANDS
-      nil
     when "sed"
       unless values[index..] == %w[sed -n 1p]
         findings << "#{UNSAFE_ERROR}: sed invocation is outside the static command policy"
@@ -581,18 +536,11 @@ class RunCommandScanner
     end
   end
 
-  def analyze_redirections(tokens, variables, findings)
-    tokens.each_with_index do |token, index|
+  def analyze_redirections(tokens, findings)
+    tokens.each do |token|
       next unless token.kind == :redirect
 
-      target = tokens[(index + 1)..].to_a.find { |candidate| candidate.kind == :word }
-      next unless target
-
-      value = target.value.resolve(variables)
-      next unless value
-      next unless %r{\A/dev/(?:tcp|udp)(?:/|\z)}.match?(value)
-
-      findings << "#{UNSAFE_ERROR}: shell network redirection through #{value.inspect}"
+      findings << "#{UNSAFE_ERROR}: shell redirections are outside the approved workflow command policy (found #{token.value.inspect})"
     end
   end
 
@@ -918,27 +866,12 @@ class RunCommandScanner
   end
 
   def analyze_container_command(executable, words, values, index, findings)
-    normalized_executable = executable.delete_suffix(".exe")
-    compose = normalized_executable.end_with?("-compose")
-    cli = if compose
-            normalized_executable.delete_suffix("-compose")
-          elsif normalized_executable == "podman-remote"
-            "podman"
-          else
-            normalized_executable
-          end
-    unless CONTAINER_GLOBAL_OPTIONS.key?(cli)
-      findings << "#{UNSAFE_ERROR}: unsupported container CLI #{executable.inspect}"
-      return
-    end
+    cli = executable
+    index = skip_container_options(words, values, index, CONTAINER_GLOBAL_OPTIONS.fetch(cli), cli, findings)
+    return unless index
 
-    unless compose
-      index = skip_container_options(words, values, index, CONTAINER_GLOBAL_OPTIONS.fetch(cli), cli, findings)
-      return unless index
-    end
-
-    if compose || values[index] == "compose"
-      analyze_compose_command(cli, words, values, compose ? index : index + 1, findings)
+    if values[index] == "compose"
+      analyze_compose_command(cli, words, values, index + 1, findings)
       return
     end
 
@@ -998,24 +931,9 @@ class RunCommandScanner
       findings << "container operation may fetch an image without an immutable sha256 digest: #{display}"
     end
 
-    reject_container_execution_overrides(words, values, index, command, findings)
-  end
+    return unless index + 1 < values.length
 
-  def reject_container_execution_overrides(words, values, image_index, command, findings)
-    option_index = values[0...image_index].find_index do |value|
-      next false unless value
-
-      name = value.start_with?("--") ? value.split("=", 2).first : value
-      CONTAINER_EXECUTION_OVERRIDE_OPTIONS.include?(name) || value.start_with?("-e") && value != "-e"
-    end
-    if option_index
-      display = words[option_index]&.raw || values[option_index]
-      findings << "#{UNSAFE_ERROR}: #{command} execution override #{display.inspect} is outside the approved container command policy"
-    end
-
-    return unless image_index + 1 < values.length
-
-    payload = words[(image_index + 1)..].map(&:raw).join(" ")
+    payload = words[(index + 1)..].map(&:raw).join(" ")
     findings << "#{UNSAFE_ERROR}: #{command} payload #{payload.inspect} is outside the approved container command policy"
   end
 
@@ -1057,9 +975,10 @@ class RunCommandScanner
 
     if subcommand == "create"
       validate_container_image(values[operand_index], words[operand_index], findings)
-      reject_container_execution_overrides(
-        words, values, operand_index, "docker service create", findings
-      )
+      if operand_index + 1 < values.length
+        payload = words[(operand_index + 1)..].map(&:raw).join(" ")
+        findings << "#{UNSAFE_ERROR}: docker service create payload #{payload.inspect} is outside the approved container command policy"
+      end
       return
     end
 
@@ -1076,17 +995,6 @@ class RunCommandScanner
       end
     end
     validate_container_image(image, image_word, findings) if image || image_word
-    option_index = values[options_start...operand_index].to_a.find_index do |value|
-      next false unless value
-
-      name = value.start_with?("--") ? value.split("=", 2).first : value
-      CONTAINER_EXECUTION_OVERRIDE_OPTIONS.include?(name) || value.start_with?("-e") && value != "-e"
-    end
-    if option_index
-      absolute_index = options_start + option_index
-      display = words[absolute_index]&.raw || values[absolute_index]
-      findings << "#{UNSAFE_ERROR}: docker service update execution override #{display.inspect} is outside the approved container command policy"
-    end
   end
 
   def analyze_container_manifest(cli, words, values, index, findings)
@@ -1184,14 +1092,37 @@ class WorkflowSecurityChecker
     "actions/setup-node" => ["node-version", "setup-node runtime"],
     "dtolnay/rust-toolchain" => ["toolchain", "Rust toolchain"]
   }.freeze
+  APPROVED_RUNNER_OS = {
+    "ubuntu-latest" => "linux",
+    "macos-latest" => "macos",
+    "windows-latest" => "windows"
+  }.freeze
+  # A run step inherits workflow, job, and step env entries. None of the
+  # repository's commands needs a caller-supplied variable, so keep this empty
+  # until a concrete name and exact value have been reviewed together.
+  APPROVED_RUN_ENVIRONMENT = {}.freeze
+  # These are repository directories used by the live workflows. Each entry is
+  # also required to be a directory in the pinned commit, so a symlink cannot
+  # redirect a run step outside GITHUB_WORKSPACE.
+  APPROVED_WORKING_DIRECTORIES = %w[. agents web].freeze
+  ENVIRONMENT_NAME = /\A[A-Za-z_][A-Za-z0-9_]*\z/
+  TOP_LEVEL_PERMISSIONS = { "contents" => "read" }.freeze
+  PERMISSION_LEVELS = { "none" => 0, "read" => 1, "write" => 2 }.freeze
+  EXECUTABLE_REDIRECTING_ENVIRONMENT = %w[
+    BASH_ENV BASHOPTS ENV HOME PATH PATHEXT SHELLOPTS
+    XDG_CONFIG_DIRS XDG_CONFIG_HOME XDG_DATA_DIRS XDG_DATA_HOME XDG_RUNTIME_DIR
+  ].freeze
+  CONTAINER_ENVIRONMENT_PREFIXES = %w[DOCKER_ CONTAINER_ CONTAINERS_ PODMAN_].freeze
 
-  attr_reader :errors, :scanned_sources
+  attr_reader :errors, :local_action_references, :scanned_sources
 
   SourceFile = Struct.new(:path, :label, :source, :workflow, keyword_init: true)
 
-  def initialize(root)
+  def initialize(root, repository_directory: nil)
     @root = Pathname(root).expand_path
+    @repository_directory = repository_directory
     @errors = []
+    @local_action_references = []
   end
 
   def check
@@ -1206,17 +1137,21 @@ class WorkflowSecurityChecker
     close_directory(@root_directory) if @root_directory
   end
 
-  def check_sources(files)
+  def check_sources(files, require_workflow: true)
     workflows = files.select(&:workflow)
 
-    add_error(".github/workflows contains no workflow files") if workflows.empty?
+    add_error(".github/workflows contains no workflow files") if require_workflow && workflows.empty?
 
     files.each do |file|
       parsed = parse(file.path, file.source)
       next unless parsed
 
       check_common(parsed)
-      check_workflow(parsed) if file.workflow
+      if file.workflow
+        check_workflow(parsed)
+      else
+        check_action_metadata(parsed)
+      end
     end
 
     errors
@@ -1225,6 +1160,7 @@ class WorkflowSecurityChecker
   private
 
   ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
+  LocalActionReference = Struct.new(:path, :label, :line, keyword_init: true)
   Directory = Struct.new(:path, :label, :components, :stream, :parent, :name, :fingerprint, keyword_init: true)
   YamlFile = Struct.new(:path, :label, :components, :parent, :name, :fingerprint, :source, :workflow, keyword_init: true)
   RemoteActionReference = Struct.new(:owner, :repository, :path, :ref, keyword_init: true) do
@@ -1656,10 +1592,15 @@ class WorkflowSecurityChecker
           check_container_image(parsed, value) if value.is_a?(Psych::Nodes::Scalar)
         when "run"
           check_run_command(parsed, value)
+        when "steps"
+          check_checkout_sequence(parsed, value)
+        when "env"
+          check_environment(parsed, value)
         end
       end
 
       check_runtime_version(parsed, mapping)
+      check_checkout_inputs(parsed, mapping)
     end
   end
 
@@ -1678,6 +1619,9 @@ class WorkflowSecurityChecker
       check_top_level_permissions(parsed, permissions)
     end
 
+    workflow_environment = read_environment(parsed, mapping_value(root, "env"), "workflow")
+    workflow_defaults = read_run_defaults(parsed, mapping_value(root, "defaults"), "workflow")
+
     jobs = mapping_value(root, "jobs")
     return unless jobs.is_a?(Psych::Nodes::Mapping)
 
@@ -1685,9 +1629,223 @@ class WorkflowSecurityChecker
       next unless job_key.is_a?(Psych::Nodes::Scalar) && job.is_a?(Psych::Nodes::Mapping)
 
       job_permissions = mapping_value(job, "permissions")
-      next unless job_permissions
+      if job_permissions
+        check_job_permissions(parsed, job_permissions, "job #{job_key.value.inspect}")
+      end
 
-      check_permissions(parsed, job_permissions, "job #{job_key.value.inspect}", triggers.include?("pull_request"))
+      check_job_run_steps(parsed, job_key, job, workflow_environment, workflow_defaults)
+    end
+  end
+
+  def check_job_run_steps(parsed, job_key, job, workflow_environment, workflow_defaults)
+    location = "job #{job_key.value.inspect}"
+    job_environment = read_environment(parsed, mapping_value(job, "env"), location)
+    job_defaults = read_run_defaults(parsed, mapping_value(job, "defaults"), location)
+    steps = mapping_value(job, "steps")
+    return unless steps.is_a?(Psych::Nodes::Sequence)
+
+    run_steps = steps.children.select do |step|
+      step.is_a?(Psych::Nodes::Mapping) && mapping_value(step, "run")
+    end
+    runner_os = runner_os(parsed, mapping_value(job, "runs-on"), location) unless run_steps.empty?
+    container = mapping_value(job, "container")
+    effective_defaults = workflow_defaults.merge(job_defaults)
+
+    steps.children.each_with_index do |step, index|
+      next unless step.is_a?(Psych::Nodes::Mapping)
+
+      step_location = "#{location} step #{index + 1}"
+      step_environment = read_environment(parsed, mapping_value(step, "env"), step_location)
+      run = mapping_value(step, "run")
+      next unless run
+
+      unless run.is_a?(Psych::Nodes::Scalar)
+        add_node_error(parsed, run, "#{step_location} run must be a scalar")
+        next
+      end
+
+      # GitHub merges env by variable name and defaults.run by property, with
+      # the most specific scope winning. Build both effective views even though
+      # declarations are checked at their own scope too, so overrides cannot
+      # hide an unsafe parent value.
+      merge_environment(parsed, [workflow_environment, job_environment, step_environment], runner_os)
+      shell = mapping_value(step, "shell") || effective_defaults["shell"]
+      working_directory = mapping_value(step, "working-directory") || effective_defaults["working-directory"]
+      check_effective_shell(parsed, run, shell, runner_os, !container.nil?, step_location)
+      check_working_directory(parsed, working_directory, step_location) if working_directory
+    end
+  end
+
+  def read_run_defaults(parsed, defaults, location)
+    return {} unless defaults
+    unless defaults.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, defaults, "#{location} defaults must be a mapping")
+      return {}
+    end
+
+    run = mapping_value(defaults, "run")
+    return {} unless run
+    unless run.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, run, "#{location} defaults.run must be a mapping")
+      return {}
+    end
+
+    %w[shell working-directory].each_with_object({}) do |name, values|
+      value = mapping_value(run, name)
+      next unless value
+
+      values[name] = value
+      if name == "shell"
+        check_declared_shell(parsed, value, "#{location} defaults.run.shell")
+      else
+        check_working_directory(parsed, value, "#{location} defaults.run.working-directory")
+      end
+    end
+  end
+
+  def read_environment(parsed, environment, location)
+    return [] unless environment
+    unless environment.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, environment, "#{location} env must be a mapping")
+      return []
+    end
+
+    mapping_pairs(environment).each_with_object([]) do |(name, value), entries|
+      unless name.is_a?(Psych::Nodes::Scalar) && ENVIRONMENT_NAME.match?(name.value)
+        add_node_error(parsed, name, "#{location} environment variable name is not a static portable name")
+        next
+      end
+
+      unless value.is_a?(Psych::Nodes::Scalar)
+        add_node_error(parsed, value, "#{location} environment variable #{name.value.inspect} must have a scalar value")
+        entries << [name.value, nil, name]
+        next
+      end
+
+      if value.value.include?("${{")
+        add_node_error(parsed, value, "#{location} environment variable #{name.value.inspect} must not use expressions")
+      end
+
+      approved = APPROVED_RUN_ENVIRONMENT[name.value]
+      unless approved&.include?(value.value)
+        add_node_error(
+          parsed,
+          value,
+          "#{location} environment variable #{name.value.inspect}=#{value.value.inspect} is outside the approved run environment policy"
+        )
+      end
+      entries << [name.value, value.value, name]
+    end
+  end
+
+  def merge_environment(parsed, scopes, runner_os)
+    effective = {}
+    scopes.each do |entries|
+      local = {}
+      entries.each do |name, value, node|
+        identity = runner_os == "windows" ? name.tr("a-z", "A-Z") : name
+        if local.key?(identity) && local.fetch(identity).first != name
+          add_node_error(parsed, node, "Windows environment contains case-insensitive duplicate #{name.inspect}")
+        end
+        local[identity] = [name, value]
+      end
+      effective.merge!(local)
+    end
+    effective
+  end
+
+  def runner_os(parsed, runs_on, location)
+    unless runs_on.is_a?(Psych::Nodes::Scalar) && !runs_on.value.include?("${{")
+      add_node_error(parsed, runs_on || parsed.root, "#{location} runner OS cannot be determined from runs-on")
+      return
+    end
+
+    os = APPROVED_RUNNER_OS[runs_on.value]
+    return os if os
+
+    add_node_error(parsed, runs_on, "#{location} runner OS cannot be determined from runs-on #{runs_on.value.inspect}")
+    nil
+  end
+
+  def check_declared_shell(parsed, shell, location)
+    unless shell.is_a?(Psych::Nodes::Scalar) && shell.value == "bash"
+      value = shell.is_a?(Psych::Nodes::Scalar) ? shell.value.inspect : shell.class.name
+      add_node_error(parsed, shell, "#{location} uses unapproved shell #{value}; only the built-in bash shell is allowed")
+    end
+  end
+
+  def check_effective_shell(parsed, run, shell, runner_os, container, location)
+    check_declared_shell(parsed, shell, "#{location} shell") if shell
+
+    if container
+      add_node_error(parsed, run, "#{location} runs in a job container whose shell executable is outside the approved runner image")
+      return
+    end
+
+    return if shell
+
+    if runner_os == "windows"
+      add_node_error(parsed, run, "#{location} uses the unapproved Windows default shell; set shell: bash")
+    elsif runner_os.nil?
+      add_node_error(parsed, run, "#{location} shell cannot be derived without a known runner OS")
+    end
+  end
+
+  def check_working_directory(parsed, directory, location)
+    unless directory.is_a?(Psych::Nodes::Scalar)
+      add_node_error(parsed, directory, "#{location} working-directory must be a static scalar")
+      return
+    end
+
+    value = directory.value
+    unless APPROVED_WORKING_DIRECTORIES.include?(value)
+      add_node_error(
+        parsed,
+        directory,
+        "#{location} working-directory #{value.inspect} is outside the approved immutable repository directories"
+      )
+      return
+    end
+
+    safe = if @repository_directory
+      @repository_directory.call(value)
+    else
+      path = value == "." ? @root : @root.join(value)
+      stat = path.lstat
+      stat.directory? && !stat.symlink?
+    end
+    add_node_error(parsed, directory, "#{location} working-directory #{value.inspect} is not a repository directory") unless safe
+  rescue SystemCallError
+    add_node_error(parsed, directory, "#{location} working-directory #{value.inspect} is not a repository directory")
+  end
+
+  def check_action_metadata(parsed)
+    runs = mapping_value(parsed.root, "runs")
+    return unless runs.is_a?(Psych::Nodes::Mapping)
+
+    using = mapping_value(runs, "using")
+    return unless using.is_a?(Psych::Nodes::Scalar) && using.value == "composite"
+
+    steps = mapping_value(runs, "steps")
+    return unless steps.is_a?(Psych::Nodes::Sequence)
+
+    steps.children.each_with_index do |step, index|
+      next unless step.is_a?(Psych::Nodes::Mapping)
+
+      location = "composite action step #{index + 1}"
+      read_environment(parsed, mapping_value(step, "env"), location)
+      run = mapping_value(step, "run")
+      next unless run
+
+      shell = mapping_value(step, "shell")
+      if shell
+        check_declared_shell(parsed, shell, "#{location} shell")
+      else
+        add_node_error(parsed, run, "#{location} must declare shell: bash")
+      end
+      working_directory = mapping_value(step, "working-directory")
+      check_working_directory(parsed, working_directory, location) if working_directory
+      add_node_error(parsed, run, "#{location} run inherits caller environment that this policy cannot derive")
     end
   end
 
@@ -1710,7 +1868,7 @@ class WorkflowSecurityChecker
   end
 
   def check_top_level_permissions(parsed, node)
-    check_permissions(parsed, node, "top-level", false)
+    check_permissions(parsed, node, "top-level")
     return unless node.is_a?(Psych::Nodes::Mapping)
 
     scopes = mapping_pairs(node).each_with_object([]) do |(key, value), entries|
@@ -1718,12 +1876,12 @@ class WorkflowSecurityChecker
         entries << [key.value, value.value]
       end
     end
-    return if scopes == [["contents", "read"]]
+    return if scopes == TOP_LEVEL_PERMISSIONS.to_a
 
     add_node_error(parsed, node, "top-level permissions must contain only contents: read")
   end
 
-  def check_permissions(parsed, node, location, pull_request_workflow)
+  def check_permissions(parsed, node, location)
     if node.is_a?(Psych::Nodes::Scalar)
       value = node.value.strip
       if %w[read-all write-all].include?(value)
@@ -1746,10 +1904,46 @@ class WorkflowSecurityChecker
         add_node_error(parsed, value, "#{location} permission #{key.value.inspect} must be read, write, or none")
         next
       end
+    end
+  end
 
-      if pull_request_workflow && value.value == "write"
-        add_node_error(parsed, value, "#{location} grants #{key.value}: write in a workflow that runs pull request code")
+  def check_job_permissions(parsed, node, location)
+    if node.is_a?(Psych::Nodes::Scalar)
+      value = node.value.strip
+      if %w[read-all write-all].include?(value)
+        add_node_error(parsed, node, "#{location} permissions must not use #{value}")
+      else
+        add_node_error(parsed, node, "#{location} permissions must be a mapping, not #{value.inspect}")
       end
+      return
+    end
+
+    unless node.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, node, "#{location} permissions must be a mapping")
+      return
+    end
+
+    mapping_pairs(node).each do |key, value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+
+      allowed_value = TOP_LEVEL_PERMISSIONS[key.value]
+      unless allowed_value
+        add_node_error(parsed, key, "#{location} permission scope #{key.value.inspect} is outside the top-level policy")
+      end
+
+      unless value.is_a?(Psych::Nodes::Scalar) && PERMISSION_LEVELS.key?(value.value)
+        add_node_error(parsed, value, "#{location} permission #{key.value.inspect} must be read, write, or none")
+        next
+      end
+
+      next unless allowed_value
+      next if PERMISSION_LEVELS.fetch(value.value) <= PERMISSION_LEVELS.fetch(allowed_value)
+
+      add_node_error(
+        parsed,
+        value,
+        "#{location} permission #{key.value}: #{value.value} exceeds top-level #{key.value}: #{allowed_value}"
+      )
     end
   end
 
@@ -1760,7 +1954,25 @@ class WorkflowSecurityChecker
     end
 
     reference = value.value
-    return if reference.start_with?("./")
+    if reference.start_with?("./", ".\\")
+      add_node_error(parsed, value, "workspace-relative local actions are not allowed; use a normalized $/ reference")
+      return
+    end
+
+    if reference.start_with?("$/")
+      path = self_repository_action_path(reference)
+      unless path
+        add_node_error(parsed, value, "self-repository action reference is not strictly normalized: #{reference.inspect}")
+        return
+      end
+
+      @local_action_references << LocalActionReference.new(
+        path: path,
+        label: parsed.label,
+        line: value.start_line + 1
+      )
+      return
+    end
 
     if reference.start_with?("docker://")
       image = reference.delete_prefix("docker://")
@@ -1784,6 +1996,74 @@ class WorkflowSecurityChecker
     return if version_annotation?(parsed, key, value)
 
     add_node_error(parsed, value, "pinned action needs an adjacent version comment")
+  end
+
+  def self_repository_action_path(reference)
+    path = reference.delete_prefix("$/")
+    return "" if path.empty?
+
+    # The runner accepts $// and removes every leading slash. Reject those
+    # aliases, along with path forms whose meaning changes across filesystems.
+    segments = path.split("/", -1)
+    return unless segments.all? { |segment| safe_action_path_segment?(segment) }
+
+    segments.join("/")
+  end
+
+  def check_checkout_inputs(parsed, mapping)
+    uses = mapping_value(mapping, "uses")
+    return unless uses.is_a?(Psych::Nodes::Scalar)
+
+    action = remote_action_reference(uses.value)
+    return unless action&.canonical_identity == "actions/checkout"
+
+    mapping_pairs(mapping).each do |key, _value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+      next if %w[uses with].include?(key.value)
+
+      add_node_error(parsed, key, "actions/checkout step contains unsupported key #{key.value.inspect}")
+    end
+
+    with = mapping_value(mapping, "with")
+    unless with.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, uses, "actions/checkout must set only persist-credentials: false")
+      return
+    end
+
+    mapping_pairs(with).each do |key, _value|
+      unless key.is_a?(Psych::Nodes::Scalar) && key.value == "persist-credentials"
+        name = key.is_a?(Psych::Nodes::Scalar) ? key.value.inspect : "a non-scalar name"
+        add_node_error(parsed, key, "actions/checkout input #{name} is not allowed")
+      end
+    end
+
+    persist_credentials = mapping_value(with, "persist-credentials")
+    return if persist_credentials.is_a?(Psych::Nodes::Scalar) && persist_credentials.value == "false"
+
+    add_node_error(parsed, uses, "actions/checkout must set only persist-credentials: false")
+  end
+
+  def check_checkout_sequence(parsed, steps)
+    return unless steps.is_a?(Psych::Nodes::Sequence)
+
+    checkout_indexes = []
+    steps.children.each_with_index do |step, index|
+      next unless step.is_a?(Psych::Nodes::Mapping)
+
+      uses = mapping_value(step, "uses")
+      next unless uses.is_a?(Psych::Nodes::Scalar)
+
+      action = remote_action_reference(uses.value)
+      checkout_indexes << index if action&.canonical_identity == "actions/checkout"
+    end
+    return if checkout_indexes.empty?
+
+    if checkout_indexes.length > 1
+      add_node_error(parsed, steps, "a step sequence must not run actions/checkout more than once")
+    end
+    unless checkout_indexes.first.zero?
+      add_node_error(parsed, steps.children.fetch(checkout_indexes.first), "actions/checkout must be the first step in its step sequence")
+    end
   end
 
   def version_annotation?(parsed, key, value)
@@ -1910,6 +2190,21 @@ class WorkflowSecurityChecker
     end
   end
 
+  def check_environment(parsed, node)
+    return unless node.is_a?(Psych::Nodes::Mapping)
+
+    mapping_pairs(node).each do |key, _value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+
+      name = key.value
+      canonical_name = name.upcase
+      next unless EXECUTABLE_REDIRECTING_ENVIRONMENT.include?(canonical_name) ||
+                  CONTAINER_ENVIRONMENT_PREFIXES.any? { |prefix| canonical_name.start_with?(prefix) }
+
+      add_node_error(parsed, key, "environment variable #{name.inspect} can redirect executable or container helper discovery")
+    end
+  end
+
   def each_mapping(root)
     stack = [root]
     until stack.empty?
@@ -1979,13 +2274,17 @@ class RepositoryWorkflowSecurityChecker
     return errors unless prepare_repository
 
     sources = committed_yaml_sources
+    local_actions = []
     if sources
-      committed_checker = WorkflowSecurityChecker.new(@root)
-      errors.concat(committed_checker.check_sources(sources))
+      committed_checker = WorkflowSecurityChecker.new(@root, repository_directory: method(:committed_directory?))
+      committed_checker.check_sources(sources)
+      validate_committed_local_actions(committed_checker)
+      errors.concat(committed_checker.errors)
+      local_actions = committed_checker.local_action_references
     end
 
-    check_index_agreement
-    worktree_checker = WorkflowSecurityChecker.new(@root)
+    check_index_agreement(local_actions)
+    worktree_checker = WorkflowSecurityChecker.new(@root, repository_directory: method(:committed_directory?))
     errors.concat(worktree_checker.check)
     compare_worktree_sources(sources, worktree_checker.scanned_sources) if sources
     validate_repository_root
@@ -2098,7 +2397,115 @@ class RepositoryWorkflowSecurityChecker
     nil
   end
 
-  def check_index_agreement
+  def committed_directory?(path)
+    return true if path == "."
+
+    @committed_directories ||= {}
+    return @committed_directories.fetch(path) if @committed_directories.key?(path)
+
+    output, status = git("cat-file", "-t", "#{@head}:#{path}")
+    @committed_directories[path] = status.success? && output == "tree\n"
+  end
+
+  def validate_committed_local_actions(checker)
+    checked_paths = {}
+    index = 0
+    while index < checker.local_action_references.length
+      action = checker.local_action_references.fetch(index)
+      index += 1
+      next if checked_paths[action.path]
+
+      checked_paths[action.path] = true
+      label = action.path.empty? ? "$/" : "$/#{action.path}"
+      unless action.path.empty?
+        entry = head_tree_entry(action.path)
+        if entry.nil?
+          errors << "#{action.label}:#{action.line} local action #{label} does not exist in the workflow commit"
+          next
+        end
+        unless entry[0] == "040000" && entry[1] == "tree"
+          errors << "#{action.label}:#{action.line} local action #{label} is not a directory in the workflow commit"
+          next
+        end
+      end
+
+      entries = head_tree_entries(action.path)
+      next unless entries
+
+      entries.each do |mode, type, _object, path|
+        if mode == "120000"
+          errors << "#{action.label}:#{action.line} local action #{label} contains symlink #{path.dump}"
+        elsif mode == "160000" || type == "commit"
+          errors << "#{action.label}:#{action.line} local action #{label} contains nested repository #{path.dump}"
+        end
+      end
+
+      manifests = %w[action.yml action.yaml].each_with_object([]) do |name, found|
+        path = action.path.empty? ? name : "#{action.path}/#{name}"
+        entry = head_tree_entry(path)
+        found << [path, entry] if entry
+      end
+      if manifests.empty?
+        errors << "#{action.label}:#{action.line} local action #{label} has no action.yml or action.yaml in the workflow commit"
+      elsif manifests.length > 1
+        errors << "#{action.label}:#{action.line} local action #{label} has both action.yml and action.yaml"
+      elsif !%w[100644 100755].include?(manifests.first[1][0]) || manifests.first[1][1] != "blob"
+        errors << "#{action.label}:#{action.line} local action manifest #{manifests.first[0].dump} is not a regular file"
+      else
+        manifest_path, manifest_entry = manifests.first
+        source = read_blob(manifest_entry[2], manifest_path)
+        if source
+          checker.check_sources(
+            [WorkflowSecurityChecker::SourceFile.new(
+              path: @root.join(manifest_path),
+              label: manifest_path,
+              source: source,
+              workflow: false
+            )],
+            require_workflow: false
+          )
+        end
+      end
+    end
+  end
+
+  def head_tree_entry(path)
+    output, status = git("ls-tree", "-z", @head, "--", literal_pathspec(path))
+    return git_failure("inspect #{path.dump} in the workflow commit", output, status) unless status.success?
+
+    records = output.split("\0", -1).reject(&:empty?).each_with_object([]) do |record, parsed|
+      entry = parse_tree_entry(record)
+      parsed << entry if entry
+    end
+    records.find { |_mode, _type, _object, candidate| candidate == path }
+  end
+
+  def head_tree_entries(path)
+    arguments = ["ls-tree", "-r", "-z", "--full-tree", @head]
+    arguments.concat(["--", literal_pathspec(path)]) unless path.empty?
+    output, status = git(*arguments)
+    return git_failure("inspect local action tree", output, status) unless status.success?
+
+    output.split("\0", -1).reject(&:empty?).each_with_object([]) do |record, parsed|
+      entry = parse_tree_entry(record)
+      parsed << entry if entry
+    end
+  end
+
+  def parse_tree_entry(record)
+    match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64})\t(.*)\z/m.match(record)
+    unless match
+      errors << "workflow commit contains an unparseable local action tree entry"
+      return
+    end
+    match.captures
+  end
+
+  def literal_pathspec(path)
+    ":(literal)#{path}"
+  end
+
+  def check_index_agreement(local_actions)
     check_clean_command(
       "Git index differs from HEAD under .github",
       "diff-index", "--cached", "--quiet", "--no-ext-diff", "--no-textconv",
@@ -2133,6 +2540,28 @@ class RepositoryWorkflowSecurityChecker
 
     check_index_flags("-v", "assume-unchanged")
     check_index_flags("-f", "fsmonitor-valid")
+
+    local_actions.map(&:path).uniq.each do |path|
+      label = path.empty? ? "$/" : "$/#{path}"
+      pathspec = path.empty? ? ":(top)" : literal_pathspec(path)
+      check_clean_command(
+        "Git index differs from HEAD under local action #{label}",
+        "diff-index", "--cached", "--quiet", "--no-ext-diff", "--no-textconv",
+        "--ignore-submodules=none", @head, "--", pathspec
+      )
+      check_clean_command(
+        "worktree differs from the Git index under local action #{label}",
+        "diff-files", "--quiet", "--no-ext-diff", "--no-textconv",
+        "--ignore-submodules=none", "--", pathspec
+      )
+
+      output, status = git("ls-files", "--others", "-z", "--", pathspec)
+      if !status.success?
+        git_failure("find untracked files under local action #{label}", output, status)
+      elsif !output.empty?
+        errors << "worktree contains untracked files under local action #{label}"
+      end
+    end
   end
 
   def compare_worktree_sources(committed, worktree)
