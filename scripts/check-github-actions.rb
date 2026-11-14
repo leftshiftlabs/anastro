@@ -69,6 +69,31 @@ class RunCommandScanner
     autoload busybox chroot chrt doas enable find hash ionice nice numactl
     parallel runuser setsid stdbuf su systemd-run taskset timeout toybox watch xargs
   ].freeze
+  # `run` is already a shell program. Trying to identify every program which can
+  # start another program would just move the bypass to the next interpreter,
+  # debugger, package runner, or extensible utility. Keep the executable policy
+  # closed instead. These are the complete command lines used by this repository's
+  # workflows; adding a new one requires an explicit security review here.
+  APPROVED_WORKFLOW_COMMANDS = [
+    %w[./scripts/check-github-actions.sh],
+    %w[ruby scripts/test-check-github-actions.rb],
+    %w[cargo fmt --all --check],
+    %w[cargo clippy --workspace --all-targets -- -D warnings],
+    %w[cargo xtask codegen --check],
+    %w[cargo test --workspace],
+    %w[pnpm install --frozen-lockfile --filter @anastro/web],
+    %w[pnpm install --frozen-lockfile --filter @anastro/agents],
+    ["pnpm", "install", "--frozen-lockfile", "--filter", "./sites/*"],
+    %w[pnpm codegen],
+    %w[pnpm typecheck],
+    %w[pnpm test],
+    %w[pnpm build],
+    ["pnpm", "--filter", "./sites/*", "check"],
+    ["pnpm", "--filter", "./sites/*", "build"],
+    %w[git diff --exit-code src/api/cluster.d.ts],
+    %w[git diff --exit-code ../api/openapi/agents.json src/anastrod/cluster.d.ts]
+  ].map(&:freeze).freeze
+  DATA_COMMANDS = %w[cat echo false grep printf true].freeze
   SUDO_SHORT_OPTIONS_WITH_ARGUMENTS = %w[C D R T U a c g h p r t u].freeze
   SUDO_SHORT_OPTIONS_WITHOUT_ARGUMENTS = %w[A B E H K P S b k n].freeze
   SUDO_LONG_OPTIONS_WITH_ARGUMENTS = %w[
@@ -367,6 +392,7 @@ class RunCommandScanner
   end
 
   def analyze_command(tokens, variables, findings)
+    analyze_redirections(tokens, variables, findings)
     words = command_words(tokens)
     return if words.empty?
 
@@ -387,6 +413,11 @@ class RunCommandScanner
       return
     end
 
+    unless assignments.empty?
+      findings << "#{UNSAFE_ERROR}: command-scoped environment assignments are outside the static command policy"
+    end
+
+    direct_index = index
     index = unwrap_prefixes(words, values, index, findings)
     return unless index
 
@@ -403,6 +434,7 @@ class RunCommandScanner
     end
 
     if STATIC_ASSIGNMENT_BUILTINS.include?(executable)
+      findings << "#{UNSAFE_ERROR}: #{executable} mutates the command environment"
       record_static_assignments(values, index + 1, variables)
       return
     end
@@ -416,6 +448,33 @@ class RunCommandScanner
       findings << "#{UNSAFE_ERROR}: eval constructs commands at runtime"
     when *SHELL_EXECUTABLES
       findings << "#{UNSAFE_ERROR}: shell execution from command text, a file, or standard input is outside the static command policy"
+    when *DATA_COMMANDS
+      nil
+    when "sed"
+      unless values[index..] == %w[sed -n 1p]
+        findings << "#{UNSAFE_ERROR}: sed invocation is outside the static command policy"
+      end
+    else
+      command = values[index..]
+      direct = direct_index == index && assignments.empty?
+      unless direct && APPROVED_WORKFLOW_COMMANDS.include?(command)
+        findings << "#{UNSAFE_ERROR}: #{executable_name} invocation is outside the approved workflow command policy"
+      end
+    end
+  end
+
+  def analyze_redirections(tokens, variables, findings)
+    tokens.each_with_index do |token, index|
+      next unless token.kind == :redirect
+
+      target = tokens[(index + 1)..].to_a.find { |candidate| candidate.kind == :word }
+      next unless target
+
+      value = target.value.resolve(variables)
+      next unless value
+      next unless %r{\A/dev/(?:tcp|udp)(?:/|\z)}.match?(value)
+
+      findings << "#{UNSAFE_ERROR}: shell network redirection through #{value.inspect}"
     end
   end
 
@@ -485,6 +544,7 @@ class RunCommandScanner
       elsif value.start_with?("-")
         index = skip_env_short_options(values, index, findings)
       elsif assignment?(value)
+        findings << "#{UNSAFE_ERROR}: env assignments can change command execution"
         index += 1
       else
         return index
@@ -695,11 +755,20 @@ class RunCommandScanner
     return unless index
 
     index += 1 if values[index] == "image"
-    return unless values[index] == "pull"
+    unless values[index] == "pull"
+      subcommand = values[index] || words[index]&.raw || "<dynamic or missing subcommand>"
+      findings << "#{UNSAFE_ERROR}: docker subcommand #{subcommand.inspect} is outside the static command policy"
+      return
+    end
 
     index = skip_options(values, index + 1, DOCKER_PULL_OPTIONS_WITH_ARGUMENTS)
     image = index && values[index]
+    if image && @digest_pattern.match?(image) && index + 1 == values.length
+      return
+    end
+
     if image && @digest_pattern.match?(image)
+      findings << "#{UNSAFE_ERROR}: docker pull has unsupported trailing arguments"
       return
     end
 
