@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anastro_config::GARAGE_REGION;
 use anastro_db::Db;
-use anastro_db::object_quota::{self, ObjectKind, Reservation, Reserved};
+use anastro_db::object_quota::{self, ObjectKind, Reserved};
 use anastro_objstore::garage::{self, Access, GatewayKey, PutObject};
 use anastro_objstore::sigv4::{self, Incoming, Refused};
 use anyhow::Context;
@@ -318,11 +318,11 @@ impl Gateway {
             put_once_timeout,
         )
         .map(|mut gateway| {
-            gateway.accounting = Some(Accounting {
-                db,
-                quota,
-                lease: UPLOAD_LEASE,
-            });
+            let lease = put_once_timeout
+                .saturating_mul(2)
+                .saturating_add(Duration::from_secs(30))
+                .max(UPLOAD_LEASE);
+            gateway.accounting = Some(Accounting { db, quota, lease });
             gateway
         })
     }
@@ -906,33 +906,7 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
                 PutObject::Snapshot(_) => gw.limits.max_snapshot_put,
             };
             let length = content_length(&parts.headers, true, limit)?;
-            let (org, kind) = accounted_key(&key).ok_or_else(|| {
-                S3Error(
-                    StatusCode::BAD_REQUEST,
-                    "InvalidRequest",
-                    "the object key is not quota-accountable".into(),
-                )
-            })?;
-            let reservation = if let Some(accounting) = &gw.accounting {
-                match object_quota::reserve(
-                    &accounting.db,
-                    org,
-                    &key,
-                    kind,
-                    u64::from(length),
-                    accounting.quota,
-                    accounting.lease,
-                )
-                .await
-                .map_err(quota_error)?
-                {
-                    Reserved::New(reservation) => Some(reservation),
-                    Reserved::AlreadyCommitted => None,
-                }
-            } else {
-                None
-            };
-            let upload = put_once(
+            put_once(
                 gw,
                 canonical.path(),
                 &key,
@@ -940,37 +914,8 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
                 &forwarded_headers,
                 body,
                 length,
-                reservation.as_ref(),
-            );
-            tokio::pin!(upload);
-            let result = loop {
-                let Some(accounting) = &gw.accounting else {
-                    break upload.await;
-                };
-                let Some(reservation) = reservation.as_ref() else {
-                    break upload.await;
-                };
-                tokio::select! {
-                    result = &mut upload => break result,
-                    () = tokio::time::sleep(accounting.lease / 3) => {
-                        object_quota::renew(&accounting.db, reservation, accounting.lease)
-                            .await
-                            .map_err(quota_error)?;
-                    }
-                }
-            };
-            if (result.is_err()
-                || result
-                    .as_ref()
-                    .is_ok_and(|response| !response.status().is_success()))
-                && let (Some(accounting), Some(reservation)) =
-                    (&gw.accounting, reservation.as_ref())
-            {
-                object_quota::release_reservation(&accounting.db, reservation)
-                    .await
-                    .map_err(quota_error)?;
-            }
-            result
+            )
+            .await
         }
     }
 }
@@ -1417,7 +1362,7 @@ fn response_headers(
     } else {
         content_length
     };
-    if body_length.is_none()
+    if !nominated.contains(&CONTENT_LENGTH)
         && let Some(length) = content_length
     {
         to.insert(
@@ -1626,7 +1571,6 @@ async fn put_once(
     headers: &[(String, String)],
     body: Body,
     length: u32,
-    reservation: Option<&Reservation>,
 ) -> Result<Response, S3Error> {
     let permit = reserve_body(gw, length)?;
     let mut spool = spool_body(gw, body, length, permit).await?;
@@ -1713,6 +1657,36 @@ async fn put_once(
         return Err(conflicting_put());
     }
 
+    // The immutable-key row lock is the single cross-gateway ordering point.
+    // Authenticate bytes before this reservation, then reserve quota while the
+    // lock is held and before inspecting or publishing anything in Garage.
+    let reservation = if let Some(accounting) = &gw.accounting {
+        let (org, kind) = accounted_key(key).ok_or_else(|| {
+            S3Error(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "the object key is not quota-accountable".into(),
+            )
+        })?;
+        match object_quota::reserve_fenced(
+            &accounting.db,
+            org,
+            key,
+            kind,
+            u64::from(length),
+            accounting.quota,
+            accounting.lease,
+        )
+        .await
+        .map_err(quota_error)?
+        {
+            Reserved::New(reservation) => Some(reservation),
+            Reserved::AlreadyCommitted => None,
+        }
+    } else {
+        None
+    };
+
     let stored = tokio::time::timeout(gw.put_once_timeout, inspect_object(gw, path))
         .await
         .map_err(|_| bad_gateway("the Garage integrity check timed out"))??;
@@ -1747,7 +1721,7 @@ async fn put_once(
             .await
             .map_err(|e| put_once_db("committing recovered bytes", e))?;
         }
-        if let Some(reservation) = reservation {
+        if let Some(reservation) = reservation.as_ref() {
             object_quota::commit_in(&mut tx, reservation)
                 .await
                 .map_err(quota_error)?;
@@ -1784,6 +1758,11 @@ async fn put_once(
     .await
     .map_err(|_| bad_gateway("the Garage PutObject timed out"))??;
     if !response.status().is_success() {
+        if let (Some(accounting), Some(reservation)) = (&gw.accounting, reservation.as_ref()) {
+            object_quota::release_reservation(&accounting.db, reservation)
+                .await
+                .map_err(quota_error)?;
+        }
         return Ok(response);
     }
     sqlx::query(
@@ -1795,7 +1774,7 @@ async fn put_once(
     .execute(&mut *tx)
     .await
     .map_err(|e| put_once_db("recording the stored object", e))?;
-    if let Some(reservation) = reservation {
+    if let Some(reservation) = reservation.as_ref() {
         object_quota::commit_in(&mut tx, reservation)
             .await
             .map_err(quota_error)?;
@@ -2495,7 +2474,7 @@ mod response_policy_tests {
     }
 
     #[test]
-    fn keeps_safe_metadata_and_only_head_content_length() {
+    fn keeps_one_validated_content_length_and_safe_metadata() {
         let upstream = headers(&[
             ("content-length", b"05"),
             ("content-length", b"5"),
@@ -2503,7 +2482,8 @@ mod response_policy_tests {
             ("etag", b"\"abc\""),
         ]);
         let (get, body_length) = response_headers(StatusCode::OK, false, &upstream).unwrap();
-        assert!(!get.contains_key(CONTENT_LENGTH));
+        assert_eq!(get.get(CONTENT_LENGTH).unwrap(), "5");
+        assert_eq!(get.get_all(CONTENT_LENGTH).iter().count(), 1);
         assert_eq!(body_length, Some(5));
         assert_eq!(get.get("content-type").unwrap(), "application/octet-stream");
         assert_eq!(get.get("etag").unwrap(), "\"abc\"");

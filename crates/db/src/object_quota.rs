@@ -158,6 +158,36 @@ pub async fn reserve(
     quota: u64,
     lease_for: Duration,
 ) -> Result<Reserved, Error> {
+    reserve_inner(db, org, key, kind, bytes, quota, lease_for, false).await
+}
+
+/// Replace an uploader's live lease after the caller has acquired the
+/// immutable put-once fence for this key. The fence proves no prior uploader
+/// can still publish; the new lease token prevents its stale cleanup from
+/// releasing this reservation.
+pub async fn reserve_fenced(
+    db: &Db,
+    org: Uuid,
+    key: &str,
+    kind: ObjectKind,
+    bytes: u64,
+    quota: u64,
+    lease_for: Duration,
+) -> Result<Reserved, Error> {
+    reserve_inner(db, org, key, kind, bytes, quota, lease_for, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reserve_inner(
+    db: &Db,
+    org: Uuid,
+    key: &str,
+    kind: ObjectKind,
+    bytes: u64,
+    quota: u64,
+    lease_for: Duration,
+    fenced: bool,
+) -> Result<Reserved, Error> {
     let (bytes, quota, lease_for) = (amount(bytes)?, amount(quota)?, lease_seconds(lease_for)?);
     if quota == 0 {
         return Err(Error::Invalid("quota must be greater than zero"));
@@ -165,16 +195,17 @@ pub async fn reserve(
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let (reserved, committed) = lock_quota(&mut tx, org, quota).await?;
-    let reserved = reclaim_expired(&mut tx, org, reserved).await?;
-    let current: Option<(Uuid, String, Option<Uuid>, bool)> = sqlx::query_as(
+    let mut reserved = reclaim_expired(&mut tx, org, reserved).await?;
+    let current: Option<(Uuid, String, Option<Uuid>, bool, i64)> = sqlx::query_as(
         "select org_id, state, lease_id, \
                 lease_expires_at is not null and lease_expires_at > now() \
+                , size_bytes \
          from dwfs.object_accounting where object_key = $1 for update",
     )
     .bind(key)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((owner, state, _, live)) = &current {
+    if let Some((owner, state, _, live, current_bytes)) = &current {
         if *owner != org {
             return Err(Error::Invalid(
                 "an object key cannot move between organizations",
@@ -184,11 +215,15 @@ pub async fn reserve(
             tx.commit().await?;
             return Ok(Reserved::AlreadyCommitted);
         }
-        if state == "reserved" && *live {
+        if state == "reserved" && *live && !fenced {
             tx.commit().await?;
             return Err(Error::Busy);
         }
-        if state == "reserved" {
+        if state == "reserved" && *live {
+            reserved = reserved
+                .checked_sub(*current_bytes)
+                .ok_or(Error::Invalid("reserved byte counter underflow"))?;
+        } else if state == "reserved" {
             return Err(Error::Invalid("expired reservation was not reclaimed"));
         }
     }

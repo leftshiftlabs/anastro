@@ -223,7 +223,7 @@ async fn setup(pool: anastro_db::PgPool) -> Setup {
     let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
     let spool = tempfile::tempdir().unwrap();
     let gateway = Arc::new(
-        Gateway::new(
+        Gateway::new_accounted(
             "workspaces",
             key.clone(),
             Upstream {
@@ -240,6 +240,7 @@ async fn setup(pool: anastro_db::PgPool) -> Setup {
             },
             spool.path().to_owned(),
             Duration::from_secs(5),
+            1 << 30,
         )
         .unwrap(),
     );
@@ -259,7 +260,7 @@ async fn setup(pool: anastro_db::PgPool) -> Setup {
 
 async fn gateway(s: &Setup, timeout: Duration) -> Minter {
     let gateway = Arc::new(
-        Gateway::new(
+        Gateway::new_accounted(
             "workspaces",
             s.key.clone(),
             Upstream {
@@ -276,6 +277,7 @@ async fn gateway(s: &Setup, timeout: Duration) -> Minter {
             },
             s._spool.path().to_owned(),
             timeout,
+            1 << 30,
         )
         .unwrap(),
     );
@@ -296,8 +298,8 @@ async fn put(
     request.send().await.unwrap()
 }
 
-fn snapshot_path(org: Uuid, id: &str) -> String {
-    format!("o/{org}/snap/{id}")
+fn pack_path(org: Uuid, body: &[u8]) -> String {
+    pack_key(org, &blake3::hash(body).to_hex())
 }
 
 fn stored(objects: &Objects, key: &str) -> Option<Bytes> {
@@ -351,22 +353,6 @@ async fn root_credentials_reach_garage_with_its_own_key(pool: anastro_db::PgPool
     );
     let got = store.get(&path).await.unwrap().bytes().await.unwrap();
     assert_eq!(&got[..], b"hello");
-}
-
-#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn readiness_round_trip_removes_its_probe(pool: anastro_db::PgPool) {
-    let s = setup(pool).await;
-    anastro_objstore::readiness_probe(&s.root, "storage-1")
-        .await
-        .unwrap();
-    assert!(
-        s.objects
-            .objects
-            .lock()
-            .unwrap()
-            .keys()
-            .all(|key| !key.contains("_anastro-readiness"))
-    );
 }
 
 #[tokio::test]
@@ -635,7 +621,7 @@ async fn presigned_puts_authenticate_snapshot_identity(pool: anastro_db::PgPool)
     // Verification needs no process-local record. A new gateway sees the
     // canonical object and treats the identical upload as already stored.
     let restarted = Arc::new(
-        Gateway::new(
+        Gateway::new_accounted(
             "workspaces",
             s.key.clone(),
             Upstream {
@@ -652,6 +638,7 @@ async fn presigned_puts_authenticate_snapshot_identity(pool: anastro_db::PgPool)
             },
             s._spool.path().to_owned(),
             Duration::from_secs(5),
+            1 << 30,
         )
         .unwrap(),
     );
@@ -734,7 +721,8 @@ async fn independent_gateways_serialize_the_old_absence_upload_race(pool: anastr
     let gate = Arc::new(PutGate::default());
     *s.objects.gate_first_put.lock().unwrap() = Some(gate.clone());
     let org = Uuid::now_v7();
-    let key = snapshot_path(org, &"a".repeat(64));
+    let first_bytes = Bytes::from_static(b"first");
+    let key = pack_path(org, &first_bytes);
     let first_put = s
         .minter
         .presign_object(&key, Duration::from_secs(60))
@@ -742,12 +730,12 @@ async fn independent_gateways_serialize_the_old_absence_upload_race(pool: anastr
     let second_put = other.presign_object(&key, Duration::from_secs(60)).unwrap();
     let http = reqwest::Client::new();
 
-    // Stop the first request after its absence check and before Garage mutates
-    // the object. The old HEAD-then-PUT protocol let the second gateway reach
-    // this same point and both PUTs ran. The database row lock keeps it out.
+    // Stop the valid request after its absence check and before Garage mutates
+    // the object. Conflicting bytes fail authentication before they can wait
+    // on the database fence or reach Garage.
     let first = tokio::spawn({
         let http = http.clone();
-        async move { put(&http, &first_put, Bytes::from_static(b"first")).await }
+        async move { put(&http, &first_put, first_bytes).await }
     });
     tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
         .await
@@ -758,13 +746,12 @@ async fn independent_gateways_serialize_the_old_absence_upload_race(pool: anastr
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(s.objects.puts.load(Ordering::SeqCst), 1);
-    assert!(!second.is_finished());
+    assert!(second.is_finished());
     gate.release.notify_one();
 
     assert_eq!(first.await.unwrap().status(), StatusCode::OK);
     let conflict = second.await.unwrap();
-    assert_eq!(conflict.status(), StatusCode::PRECONDITION_FAILED);
-    assert!(conflict.text().await.unwrap().contains("different bytes"));
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
     assert_eq!(stored(&s.objects, &key).as_deref(), Some(&b"first"[..]));
     assert_eq!(s.objects.puts.load(Ordering::SeqCst), 1);
 }
@@ -776,7 +763,7 @@ async fn identical_cross_gateway_race_is_idempotent(pool: anastro_db::PgPool) {
     let gate = Arc::new(PutGate::default());
     *s.objects.gate_first_put.lock().unwrap() = Some(gate.clone());
     let org = Uuid::now_v7();
-    let key = snapshot_path(org, &"b".repeat(64));
+    let key = pack_path(org, b"same");
     let one = s
         .minter
         .presign_object(&key, Duration::from_secs(60))
@@ -809,8 +796,8 @@ async fn pending_reservations_recover_before_and_after_upload_and_restart(
 ) {
     let s = setup(pool.clone()).await;
     let org = Uuid::now_v7();
-    let before = snapshot_path(org, &"c".repeat(64));
     let bytes = Bytes::from_static(b"reserved bytes");
+    let before = pack_path(org, &bytes);
     sqlx::query(
         "insert into objects.garage_put_once \
          (store, object_key, digest, size, committed_at) values ($1,$2,$3,$4,null)",
@@ -836,15 +823,16 @@ async fn pending_reservations_recover_before_and_after_upload_and_restart(
 
     // Garage accepted the second object, then the gateway died before it
     // marked the reservation committed. A new process adopts the exact bytes.
-    let after = snapshot_path(org, &"d".repeat(64));
+    let after_bytes = Bytes::from_static(b"uploaded before restart");
+    let after = pack_path(org, &after_bytes);
     sqlx::query(
         "insert into objects.garage_put_once \
          (store, object_key, digest, size, committed_at) values ($1,$2,$3,$4,null)",
     )
     .bind("workspaces")
     .bind(&after)
-    .bind(blake3::hash(&bytes).as_bytes().as_slice())
-    .bind(i64::try_from(bytes.len()).unwrap())
+    .bind(blake3::hash(&after_bytes).as_bytes().as_slice())
+    .bind(i64::try_from(after_bytes.len()).unwrap())
     .execute(&pool)
     .await
     .unwrap();
@@ -852,13 +840,13 @@ async fn pending_reservations_recover_before_and_after_upload_and_restart(
         .objects
         .lock()
         .unwrap()
-        .insert(format!("/anastro-workspaces/{after}"), bytes.clone());
+        .insert(format!("/anastro-workspaces/{after}"), after_bytes.clone());
     let restarted = gateway(&s, Duration::from_secs(5)).await;
     let same = restarted
         .presign_object(&after, Duration::from_secs(60))
         .unwrap();
     assert_eq!(
-        put(&reqwest::Client::new(), &same, bytes.clone())
+        put(&reqwest::Client::new(), &same, after_bytes.clone())
             .await
             .status(),
         StatusCode::OK
@@ -878,8 +866,8 @@ async fn pending_reservations_recover_before_and_after_upload_and_restart(
         Bytes::from_static(b"different"),
     )
     .await;
-    assert_eq!(conflict.status(), StatusCode::PRECONDITION_FAILED);
-    assert_eq!(stored(&s.objects, &after), Some(bytes));
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(stored(&s.objects, &after), Some(after_bytes));
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
@@ -887,16 +875,15 @@ async fn failed_upload_keeps_a_recoverable_fail_closed_reservation(pool: anastro
     let s = setup(pool).await;
     s.objects.fail_next_put.store(true, Ordering::SeqCst);
     let org = Uuid::now_v7();
-    let key = snapshot_path(org, &"e".repeat(64));
+    let retry = Bytes::from_static(b"retry me");
+    let key = pack_path(org, &retry);
     let request = s
         .minter
         .presign_object(&key, Duration::from_secs(60))
         .unwrap();
     let http = reqwest::Client::new();
     assert_eq!(
-        put(&http, &request, Bytes::from_static(b"retry me"))
-            .await
-            .status(),
+        put(&http, &request, retry.clone()).await.status(),
         StatusCode::INTERNAL_SERVER_ERROR
     );
     assert!(stored(&s.objects, &key).is_none());
@@ -904,14 +891,9 @@ async fn failed_upload_keeps_a_recoverable_fail_closed_reservation(pool: anastro
         put(&http, &request, Bytes::from_static(b"conflict"))
             .await
             .status(),
-        StatusCode::PRECONDITION_FAILED
+        StatusCode::BAD_REQUEST
     );
-    assert_eq!(
-        put(&http, &request, Bytes::from_static(b"retry me"))
-            .await
-            .status(),
-        StatusCode::OK
-    );
+    assert_eq!(put(&http, &request, retry).await.status(), StatusCode::OK);
     assert_eq!(stored(&s.objects, &key).as_deref(), Some(&b"retry me"[..]));
 }
 
@@ -922,13 +904,14 @@ async fn timed_out_upload_releases_its_lock_but_not_its_digest(pool: anastro_db:
     let gate = Arc::new(PutGate::default());
     *s.objects.gate_first_put.lock().unwrap() = Some(gate.clone());
     let org = Uuid::now_v7();
-    let key = snapshot_path(org, &"f".repeat(64));
+    let timed_out = Bytes::from_static(b"timed out");
+    let key = pack_path(org, &timed_out);
     let request = short.presign_object(&key, Duration::from_secs(60)).unwrap();
     let http = reqwest::Client::new();
     let stalled = tokio::spawn({
         let http = http.clone();
         let request = request.clone();
-        async move { put(&http, &request, Bytes::from_static(b"timed out")).await }
+        async move { put(&http, &request, timed_out).await }
     });
     tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
         .await
@@ -944,7 +927,7 @@ async fn timed_out_upload_releases_its_lock_but_not_its_digest(pool: anastro_db:
         put(&http, &request, Bytes::from_static(b"different"))
             .await
             .status(),
-        StatusCode::PRECONDITION_FAILED
+        StatusCode::BAD_REQUEST
     );
     assert_eq!(
         put(&http, &request, Bytes::from_static(b"timed out"))

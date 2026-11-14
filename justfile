@@ -259,11 +259,11 @@ garage-test: db-up
       "rpc_secret = \"$(openssl rand -hex 32)\"" '[s3_api]' 's3_region = "garage"' 'api_bind_addr = "[::]:3900"' \
       '[admin]' 'api_bind_addr = "[::]:3903"' "admin_token = \"$token\"" \
       > "$dir/garage.toml"
-    docker run -d --rm --name "$name" -p 127.0.0.1::3900 -p 127.0.0.1::3903 \
+    docker run -d --rm --name "$name" -p 127.0.0.1::3900 -p 127.0.0.1:3903:3903 \
       -v "$dir/garage.toml:/etc/garage.toml:ro" dxflrs/garage:v2.1.0 >/dev/null
     port() { docker port "$name" "$1/tcp" | head -1 | cut -d: -f2; }
-    for _ in $(seq 30); do curl -sf "http://127.0.0.1:$(port 3903)/health" >/dev/null 2>&1 && break; sleep 1; done
-    export ANASTRO_TEST_GARAGE="http://127.0.0.1:$(port 3900) http://127.0.0.1:$(port 3903) $token"
+    for _ in $(seq 30); do curl -sf "http://127.0.0.1:3903/health" >/dev/null 2>&1 && break; sleep 1; done
+    export ANASTRO_TEST_GARAGE="http://127.0.0.1:$(port 3900) http://127.0.0.1:3903 $token"
     cargo test -p anastro-objects --test gateway a_real_garage -- --nocapture
 
 # Local VM cluster from nix/clusters/<name>: `just cluster up ha`, `just cluster status`, ... (`just cluster` for help).

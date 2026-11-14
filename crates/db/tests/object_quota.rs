@@ -27,6 +27,50 @@ fn key(org: Uuid, n: usize) -> String {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn put_once_fence_can_take_over_without_stale_release(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let org = make_org(&pool, "fenced-takeover").await;
+    let key = key(org, 99);
+    let Reserved::New(old) = object_quota::reserve(
+        &db,
+        org,
+        &key,
+        ObjectKind::Pack,
+        10,
+        100,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap() else {
+        panic!("first lease was not new");
+    };
+    let Reserved::New(current) = object_quota::reserve_fenced(
+        &db,
+        org,
+        &key,
+        ObjectKind::Pack,
+        10,
+        100,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap() else {
+        panic!("fenced lease was not new");
+    };
+    assert_ne!(old.lease, current.lease);
+    assert!(!object_quota::release_reservation(&db, &old).await.unwrap());
+    object_quota::commit(&db, &current).await.unwrap();
+    let counters: (i64, i64) = sqlx::query_as(
+        "select reserved_bytes, committed_bytes from dwfs.object_quotas where org_id=$1",
+    )
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counters, (0, 10));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn concurrent_gateways_cannot_oversubscribe_an_org(pool: PgPool) {
     let db = Db::from(pool.clone());
     let org = make_org(&pool, "race").await;

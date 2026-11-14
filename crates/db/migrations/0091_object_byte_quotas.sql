@@ -3,7 +3,10 @@
 -- uploaders.
 
 create table dwfs.object_quotas (
-    org_id          uuid   primary key references dwfs.orgs (org_id) on delete cascade,
+    -- Accounting follows immutable object ownership, not the mutable org
+    -- catalog row. Deleting an org must not erase charges while Garage still
+    -- contains its bytes; reconciliation releases them only after deletion.
+    org_id          uuid   primary key,
     quota_bytes     bigint not null check (quota_bytes > 0),
     reserved_bytes  bigint not null default 0 check (reserved_bytes >= 0),
     committed_bytes bigint not null default 0 check (committed_bytes >= 0),
