@@ -179,6 +179,36 @@ pub fn init(bundle: &mut Bundle) -> anyhow::Result<Vec<&'static str>> {
     Ok(added)
 }
 
+/// A `garage` workspaces store's secrets the bundle lacks (§12.5): the
+/// gateway key, and Garage's key (its `GK…` ID and secret), RPC secret and
+/// admin token.
+pub fn init_garage(repo: &Repo, bundle: &mut Bundle) -> anyhow::Result<Vec<String>> {
+    let cfg = repo.cluster_config()?;
+    let Some(store) = anastro_config::garage_store(&cfg) else {
+        return Ok(Vec::new());
+    };
+    let hex = |n: usize| -> anyhow::Result<String> {
+        let mut bytes = vec![0u8; n];
+        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+        Ok(data_encoding::HEXLOWER.encode(&bytes))
+    };
+    let mut added = Vec::new();
+    for (name, value) in [
+        (anastro_config::GARAGE_GATEWAY_KEY, hex(32)?),
+        ("garage_access_key_id", format!("GK{}", hex(12)?)),
+        ("garage_secret_access_key", hex(32)?),
+        ("garage_rpc_secret", hex(32)?),
+        ("garage_admin_token", hex(32)?),
+    ] {
+        let path = format!("storage/{store}/{name}");
+        if !bundle.contains_key(&path) {
+            bundle.insert(path.clone(), value);
+            added.push(path);
+        }
+    }
+    Ok(added)
+}
+
 /// The bundle's `auth/recovery_key` (§18.3).
 pub fn recovery_key(seed: &str) -> anyhow::Result<anastro_iroh_transport::SecretKey> {
     let bytes: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE

@@ -59,6 +59,44 @@ pub const SECRETS_PREVIOUS_KEK: &str = "secrets/kek_previous";
 pub const RECOVERY_KEY: &str = "auth/recovery_key";
 pub const RECOVERY_PUBLIC_KEY: &str = "auth/recovery_public_key";
 
+/// A `garage` workspaces store's secrets (§12.5), each `storage/<store>/<name>`:
+/// the gateway key every credential is derived from (control-plane and
+/// storage nodes), and Garage's own key, RPC secret and admin token (storage
+/// nodes only).
+pub const GARAGE_GATEWAY_KEY: &str = "gateway_key";
+pub const GARAGE_STORAGE_ONLY: [&str; 4] = [
+    "garage_access_key_id",
+    "garage_secret_access_key",
+    "garage_rpc_secret",
+    "garage_admin_token",
+];
+
+/// The `garage` store `filesystem.store` names, if it is one.
+pub fn garage_store(cfg: &Config) -> Option<&str> {
+    let name = cfg.filesystem.store.as_deref()?;
+    (cfg.storage.get(name)?.provider == crate::StoreProvider::Garage).then_some(name)
+}
+
+/// What of a `garage` store's secrets this node needs.
+fn garage_secrets(cfg: &Config) -> Vec<String> {
+    let Some(store) = garage_store(cfg) else {
+        return Vec::new();
+    };
+    let path = |name: &str| format!("storage/{store}/{name}");
+    let storage = cfg
+        .node
+        .as_ref()
+        .is_none_or(|n| n.roles.contains(&crate::Role::Storage));
+    let mut paths = Vec::new();
+    if controlplane(cfg) || storage {
+        paths.push(path(GARAGE_GATEWAY_KEY));
+    }
+    if storage {
+        paths.extend(GARAGE_STORAGE_ONLY.map(path));
+    }
+    paths
+}
+
 /// Secrets a control-plane node is sent when the bundle has them, but isn't
 /// sealed without: the DWFS root key, with the filesystem on and the built-in
 /// key provider. Without it the node runs and `keyd` doesn't, and the node
@@ -110,6 +148,7 @@ pub fn required_secrets(cfg: &Config) -> BTreeSet<String> {
                 .values()
                 .map(|r| r.path().to_owned()),
         );
+        paths.extend(garage_secrets(cfg));
         return paths;
     }
     let mut value = serde_json::to_value(cfg).expect("config serializes");
@@ -129,6 +168,7 @@ pub fn required_secrets(cfg: &Config) -> BTreeSet<String> {
     if cfg.filesystem.enabled {
         paths.insert(DWFS_LEASE_SIGNING_KEY.into());
     }
+    paths.extend(garage_secrets(cfg));
     paths
 }
 

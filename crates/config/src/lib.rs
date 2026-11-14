@@ -13,9 +13,10 @@ use serde::Deserialize;
 
 pub use schedule::Schedule;
 pub use secrets::{
-    DWFS_LEASE_SIGNING_KEY, DWFS_PREVIOUS_ROOT_KEY, DWFS_ROOT_KEY, INFERENCE, INTEGRATIONS_KEK,
-    ONEPASSWORD_KEK, POSTGRES_HA, RECOVERY_KEY, RECOVERY_PUBLIC_KEY, SECRETS_KEK,
-    SECRETS_PREVIOUS_KEK, postgres_ha, required_secrets, valid_secret_path, wanted_secrets,
+    DWFS_LEASE_SIGNING_KEY, DWFS_PREVIOUS_ROOT_KEY, DWFS_ROOT_KEY, GARAGE_GATEWAY_KEY,
+    GARAGE_STORAGE_ONLY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK, POSTGRES_HA, RECOVERY_KEY,
+    RECOVERY_PUBLIC_KEY, SECRETS_KEK, SECRETS_PREVIOUS_KEK, garage_store, postgres_ha,
+    required_secrets, valid_secret_path, wanted_secrets,
 };
 
 /// Where `local` stores (§12.1) live: a directory the image lets Postgres write.
@@ -109,6 +110,10 @@ impl Repo {
         {
             private.insert("members".into(), toml::Value::Table(members));
         }
+        let storage = self.storage_nodes()?;
+        if !storage.is_empty() {
+            merged.insert("storage_nodes".into(), toml::Value::Table(storage));
+        }
         let relays = self.control_plane_relays()?;
         if !relays.is_empty() {
             let iroh = merged
@@ -119,6 +124,42 @@ impl Repo {
             }
         }
         parse(&path, merged)
+    }
+
+    /// Every node with the `storage` role, with its address, relay and zone.
+    fn storage_nodes(&self) -> Result<toml::Table, Error> {
+        let mut nodes = toml::Table::new();
+        for name in self.node_names()? {
+            let path = self.root.join("nodes").join(format!("{name}.toml"));
+            let table = read_table(&path)?;
+            let node = table.get("node");
+            let storage = node
+                .and_then(|n| n.get("roles"))
+                .and_then(|r| r.as_array())
+                .is_some_and(|r| r.iter().any(|r| r.as_str() == Some("storage")));
+            if !storage {
+                continue;
+            }
+            let mut entry = toml::Table::new();
+            if let Some(addr) = first_address(&table) {
+                entry.insert("address".into(), toml::Value::String(addr));
+            }
+            if let Some(url) = node
+                .and_then(|n| n.get("iroh"))
+                .and_then(|i| i.get("relay_url"))
+                .and_then(|u| u.as_str())
+            {
+                entry.insert("relay_url".into(), toml::Value::String(url.into()));
+            }
+            let zone = node
+                .and_then(|n| n.get("storage"))
+                .and_then(|s| s.get("zone"))
+                .and_then(|z| z.as_str())
+                .unwrap_or(&name);
+            entry.insert("zone".into(), toml::Value::String(zone.into()));
+            nodes.insert(name, toml::Value::Table(entry));
+        }
+        Ok(nodes)
     }
 
     /// Control-plane nodes' `node.iroh.relay_url`s.
@@ -169,26 +210,28 @@ impl Repo {
             if !path.exists() {
                 continue;
             }
-            let addr = read_table(&path)?
-                .get("node")
-                .and_then(|n| n.get("network"))
-                .and_then(|n| n.get("interfaces"))
-                .and_then(|i| {
-                    i.as_array()?
-                        .first()?
-                        .get("addresses")?
-                        .as_array()?
-                        .first()?
-                        .as_str()
-                        .map(str::to_owned)
-                });
-            if let Some(addr) = addr {
-                let ip = addr.split('/').next().unwrap_or(&addr).to_owned();
+            if let Some(ip) = first_address(&read_table(&path)?) {
                 members.insert(name.to_owned(), toml::Value::String(ip));
             }
         }
         Ok(members)
     }
+}
+
+/// A node file's first address of its first interface, without the prefix
+/// length.
+fn first_address(node_file: &toml::Table) -> Option<String> {
+    let addr = node_file
+        .get("node")?
+        .get("network")?
+        .get("interfaces")?
+        .as_array()?
+        .first()?
+        .get("addresses")?
+        .as_array()?
+        .first()?
+        .as_str()?;
+    Some(addr.split('/').next().unwrap_or(addr).to_owned())
 }
 
 fn read_table(path: &Path) -> Result<toml::Table, Error> {

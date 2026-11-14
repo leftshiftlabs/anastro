@@ -88,6 +88,12 @@ pub struct Config {
     pub postgres: Postgres,
     #[serde(default)]
     pub storage: BTreeMap<String, Store>,
+    /// Every node with the `storage` role. Filled in from the node files when
+    /// rendering a node's config, like `network.private.members`: Garage's
+    /// nodes find each other, and every node that uses a `garage` store finds
+    /// its gateways, through them (§12.5).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage_nodes: BTreeMap<String, StorageNode>,
     #[serde(default)]
     pub backup: Backup,
     #[serde(default)]
@@ -297,6 +303,18 @@ impl Default for PostgresUpgrade {
             auto_cutover: false,
         }
     }
+}
+
+/// A node with the `storage` role, as other nodes see it (§12.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StorageNode {
+    /// Its private address, the first of its first interface's.
+    pub address: Option<String>,
+    /// Its `node.iroh.relay_url`.
+    pub relay_url: Option<String>,
+    /// Its `node.storage.zone`, default its name.
+    pub zone: String,
 }
 
 /// A named object store (§12.1), referenced by `backup.store`,

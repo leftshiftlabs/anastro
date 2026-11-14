@@ -593,6 +593,7 @@ name = "anastro-objects"
 version = "0.1.0"
 dependencies = [
  "anastro-config",
+ "anastro-iroh-transport",
  "anastro-objstore",
  "anyhow",
  "axum",
@@ -603,6 +604,8 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls",
+ "serde",
+ "serde_json",
  "time",
  "tokio",
  "toml 1.1.8+spec-1.1.0",

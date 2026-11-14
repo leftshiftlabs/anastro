@@ -5,6 +5,9 @@
 //! once), and passes the request on to the local Garage signed with
 //! Garage's own key, which never leaves the storage node.
 
+mod admin;
+mod prepare;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,24 +25,50 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use time::OffsetDateTime;
 
+pub use admin::LayoutArgs;
+pub use prepare::{PrepareArgs, prepare};
+
 #[derive(clap::Args, Debug)]
 pub struct Args {
     /// The `[storage.<name>]` this gateway serves.
-    #[arg(long, default_value = "workspaces")]
+    #[arg(long, env = "ANASTRO_OBJECTS_STORE", default_value = "workspaces")]
     pub store: String,
-    /// Where clients' S3 requests come in.
-    #[arg(long, default_value = "127.0.0.1:7449")]
-    pub listen: SocketAddr,
-    /// The node's secrets: the store's gateway key and Garage's key.
-    #[arg(long, default_value = "/run/anastro/secrets")]
+    /// The socket `machined` hands `anastro/objects/1` streams to, each
+    /// with the line naming its peer.
+    #[arg(
+        long,
+        env = "ANASTRO_OBJECTS_SOCKET",
+        default_value = "/run/anastro-objects/gateway.sock"
+    )]
+    pub socket: PathBuf,
+    /// The endpoints that may use the gateway, one per line: the nodes the
+    /// signed config names, which `machined` keeps current. Unset, any.
+    #[arg(long, env = "ANASTRO_OBJECTS_NODES")]
+    pub nodes: Option<PathBuf>,
+    /// Plain TCP besides the socket, with no peer to check: tests.
+    #[arg(long, env = "ANASTRO_OBJECTS_LISTEN")]
+    pub listen: Option<SocketAddr>,
+    /// The store's gateway key and Garage's key, RPC secret and admin token,
+    /// as files `storage/<store>/<name>` or credentials `storage.<store>.<name>`.
+    #[arg(
+        long,
+        env = "ANASTRO_OBJECTS_SECRETS",
+        default_value = "/run/anastro-secrets"
+    )]
     pub secrets: PathBuf,
     /// The local Garage's S3 API.
-    #[arg(long, default_value = "http://127.0.0.1:3900")]
+    #[arg(
+        long,
+        env = "ANASTRO_OBJECTS_GARAGE",
+        default_value = "http://127.0.0.1:3900"
+    )]
     pub garage: String,
     /// The largest object a presigned PUT may store (it's held in memory
     /// until checked).
-    #[arg(long, default_value_t = 1 << 30)]
+    #[arg(long, env = "ANASTRO_OBJECTS_MAX_PRESIGNED_PUT", default_value_t = 1 << 30)]
     pub max_presigned_put: usize,
+    #[command(flatten)]
+    pub layout: admin::LayoutArgs,
 }
 
 /// Garage's S3 API and the key the gateway signs with there.
@@ -89,34 +118,81 @@ impl Gateway {
     }
 }
 
+/// One of the store's secrets, `storage/<store>/<name>`.
+pub(crate) fn secret(dir: &std::path::Path, store: &str, name: &str) -> anyhow::Result<String> {
+    let tree = dir.join("storage").join(store).join(name);
+    let flat = dir.join(format!("storage.{store}.{name}"));
+    let path = if tree.exists() { tree } else { flat };
+    Ok(std::fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .trim_end()
+        .to_owned())
+}
+
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let key = GatewayKey::load(&args.secrets, &args.store)?;
-    let secret = |name: &str| -> anyhow::Result<String> {
-        let path = args.secrets.join("storage").join(&args.store).join(name);
-        let flat = args.secrets.join(format!("storage.{}.{name}", args.store));
-        let path = if path.exists() { path } else { flat };
-        Ok(std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?
-            .trim_end()
-            .to_owned())
-    };
     let upstream = Upstream {
         endpoint: args.garage.trim_end_matches('/').into(),
-        access_key_id: secret("garage_access_key_id")?,
-        secret_access_key: secret("garage_secret_access_key")?,
+        access_key_id: secret(&args.secrets, &args.store, "garage_access_key_id")?,
+        secret_access_key: secret(&args.secrets, &args.store, "garage_secret_access_key")?,
     };
     let gateway = Arc::new(Gateway::new(
         &args.store,
         key,
-        upstream,
+        upstream.clone(),
         args.max_presigned_put,
     ));
-    let listener = tokio::net::TcpListener::bind(args.listen)
-        .await
-        .with_context(|| format!("listening on {}", args.listen))?;
-    tracing::info!(store = %args.store, listen = %args.listen, "serving the garage gateway");
-    axum::serve(listener, gateway.router()).await?;
+    let admin = admin::Admin::new(&args, &upstream)?;
+    tokio::spawn(admin.run());
+
+    if let Some(addr) = args.listen {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("listening on {addr}"))?;
+        let router = gateway.clone().router();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+    }
+    let nodes = args
+        .nodes
+        .clone()
+        .map(anastro_iroh_transport::Enrolled::watch_file);
+    let router = gateway.router().layer(axum::middleware::from_fn(
+        move |req: Request, next: axum::middleware::Next| {
+            let nodes = nodes.clone();
+            async move {
+                let peer = req.extensions().get::<anastro_iroh_transport::Peer>();
+                match (&nodes, peer) {
+                    (Some(nodes), Some(p)) if !nodes.contains(&p.0) => S3Error(
+                        StatusCode::FORBIDDEN,
+                        "AccessDenied",
+                        "not one of the cluster's nodes".into(),
+                    )
+                    .into_response(),
+                    _ => next.run(req).await,
+                }
+            }
+        },
+    ));
+    let listener = bind_socket(&args.socket)?;
+    tracing::info!(store = %args.store, socket = %args.socket.display(), "serving the garage gateway");
+    anastro_iroh_transport::serve_forwarded(listener, router).await;
     Ok(())
+}
+
+/// The socket, in a directory only `machined` (root) and this service may
+/// enter (the unit's `RuntimeDirectory`, 0700): whoever reaches it can claim
+/// any peer.
+fn bind_socket(path: &std::path::Path) -> anyhow::Result<tokio::net::UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("removing {}", path.display()));
+        }
+        _ => {}
+    }
+    tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))
 }
 
 async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {

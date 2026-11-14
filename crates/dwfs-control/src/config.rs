@@ -46,9 +46,13 @@ impl DwfsConfig {
     }
 
     /// The secrets the store's clients read: its root credentials and, for
-    /// R2, the token that mints runners' credentials.
-    pub fn secrets(&self) -> Vec<&SecretRef> {
+    /// R2, the token that mints runners' credentials; for a `garage` store,
+    /// the gateway key both are derived from (§12.5).
+    pub fn secrets(&self) -> Vec<SecretRef> {
         let s = &self.store;
+        if s.provider == anastro_config::StoreProvider::Garage {
+            return vec![anastro_objstore::garage::gateway_key_ref(&self.store_name)];
+        }
         [&s.access_key_id, &s.secret_access_key]
             .into_iter()
             .flatten()
@@ -57,6 +61,7 @@ impl DwfsConfig {
                     .as_ref()
                     .and_then(|t| t.api_token.as_ref()),
             )
+            .cloned()
             .collect()
     }
 

@@ -1352,6 +1352,7 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                         .map(str::to_owned)
                         .collect();
                     added.extend(etcd_pki::provision(&repo, &mut bundle, false)?);
+                    added.extend(secrets::init_garage(&repo, &mut bundle)?);
                     if added.is_empty() {
                         println!("nothing to add");
                         return Ok(ExitCode::SUCCESS);

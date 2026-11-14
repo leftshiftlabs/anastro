@@ -329,35 +329,73 @@ impl Setup {
     }
 }
 
-/// `ANASTRO_TEST_GARAGE="<s3 endpoint> <access key id> <secret>"`: a Garage
-/// whose key may read and write the bucket `anastro-workspaces`.
+/// `ANASTRO_TEST_GARAGE="<s3 endpoint> <admin endpoint> <admin token>"`: a
+/// fresh Garage, with no layout, bucket or key, which the gateway sets up.
 #[tokio::test]
 async fn a_real_garage_passes_the_storage_checks() {
     let Ok(env) = std::env::var("ANASTRO_TEST_GARAGE") else {
         eprintln!("ANASTRO_TEST_GARAGE unset: skipped (`just garage-test`)");
         return;
     };
-    let [endpoint, access_key_id, secret_access_key] =
-        env.split_whitespace().collect::<Vec<_>>()[..]
-    else {
-        panic!("ANASTRO_TEST_GARAGE is \"<endpoint> <key id> <secret>\"");
+    let [s3, admin, token] = env.split_whitespace().collect::<Vec<_>>()[..] else {
+        panic!("ANASTRO_TEST_GARAGE is \"<s3 endpoint> <admin endpoint> <admin token>\"");
     };
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
-    let gateway = Arc::new(Gateway::new(
-        "workspaces",
-        key.clone(),
-        Upstream {
-            endpoint: endpoint.trim_end_matches('/').into(),
-            access_key_id: access_key_id.into(),
-            secret_access_key: secret_access_key.into(),
+    let dir = std::env::temp_dir().join(format!("anastro-garage-{}", Uuid::now_v7()));
+    let secrets = dir.join("secrets");
+    let gateway_key = "a gateway key of at least 32 bytes";
+    for (name, value) in [
+        ("gateway_key", gateway_key.to_owned()),
+        (
+            "garage_access_key_id",
+            format!("GK{}", &Uuid::now_v7().simple().to_string()[..24]),
+        ),
+        ("garage_secret_access_key", "0".repeat(64)),
+        ("garage_admin_token", token.to_owned()),
+    ] {
+        std::fs::create_dir_all(secrets.join("storage/workspaces")).unwrap();
+        std::fs::write(secrets.join("storage/workspaces").join(name), value).unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let args = anastro_objects::Args {
+        store: "workspaces".into(),
+        socket: std::path::PathBuf::from(format!("/tmp/agw-{}.sock", std::process::id())),
+        nodes: None,
+        listen: Some(addr),
+        secrets,
+        garage: s3.into(),
+        max_presigned_put: 1 << 20,
+        layout: anastro_objects::LayoutArgs {
+            garage_admin: admin.into(),
+            zone: Some("dc1".into()),
+            node: "test".into(),
+            capacity: "1G".into(),
+            data_dir: dir.clone(),
+            peers: Vec::new(),
+            rpc_port: 3901,
+            admin_port: 3903,
         },
-        1 << 20,
-    ));
-    let url = serve(gateway.router()).await;
-    let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&url);
+    };
+    tokio::spawn(async move {
+        if let Err(e) = anastro_objects::run(args).await {
+            panic!("the gateway: {e:#}");
+        }
+    });
+    let key = GatewayKey::new(gateway_key.as_bytes());
+    let root =
+        Root::garage("workspaces", &garage_store(), &key).with_gateway(&format!("http://{addr}"));
     let minter = Minter::garage(root.clone(), key).unwrap();
-    let checks = anastro_objstore::test_store(&root, Some(&minter)).await;
+    // The gateway lays Garage out and makes the bucket and key on its own.
+    let mut checks = Vec::new();
+    for _ in 0..60 {
+        checks = anastro_objstore::test_store(&root, Some(&minter)).await;
+        if checks.iter().all(|c| c.ok) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     for c in &checks {
         eprintln!(
             "{} {}: {:?}",
@@ -379,4 +417,5 @@ async fn a_real_garage_passes_the_storage_checks() {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status(), 400);
+    std::fs::remove_dir_all(dir).ok();
 }

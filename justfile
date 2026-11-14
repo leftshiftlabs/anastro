@@ -220,30 +220,26 @@ s3-test: db-up
     cargo test -p anastro-objstore --test objstore a_real_s3_store
     cargo test -p anastro-api --test dwfs_store
 
-# The garage store's gateway (§12.5) in front of a real Garage in Docker: the storage checks.
+# The garage store's gateway (§12.5) in front of a real Garage in Docker: it lays out a fresh
+# Garage, makes the bucket and key, and passes the storage checks.
 garage-test:
     #!/usr/bin/env bash
     set -euo pipefail
     name=anastro-garage-test-$$
     mkdir -p .data && dir=$(mktemp -d "$PWD/.data/garage-test.XXXXXX")
     trap 'docker rm -f "$name" >/dev/null 2>&1; rm -rf "$dir"' EXIT
+    token=$(openssl rand -hex 32)
     printf '%s\n' \
-      'metadata_dir = "/var/lib/garage/meta"' 'data_dir = "/var/lib/garage/data"' 'db_engine = "sqlite"' \
+      'metadata_dir = "/var/lib/garage/meta"' 'data_dir = "/var/lib/garage/data"' 'db_engine = "lmdb"' \
       'replication_factor = 1' 'rpc_bind_addr = "[::]:3901"' 'rpc_public_addr = "127.0.0.1:3901"' \
       "rpc_secret = \"$(openssl rand -hex 32)\"" '[s3_api]' 's3_region = "garage"' 'api_bind_addr = "[::]:3900"' \
+      '[admin]' 'api_bind_addr = "[::]:3903"' "admin_token = \"$token\"" \
       > "$dir/garage.toml"
-    docker run -d --rm --name "$name" -p 127.0.0.1::3900 -v "$dir/garage.toml:/etc/garage.toml:ro" dxflrs/garage:v2.1.0 >/dev/null
-    g() { docker exec -e RUST_LOG=warn "$name" /garage "$@"; }
-    for _ in $(seq 30); do g status >/dev/null 2>&1 && break; sleep 1; done
-    node=$(g node id -q | cut -d@ -f1)
-    g layout assign -z dc1 -c 1G "$node" >/dev/null
-    g layout apply --version 1 >/dev/null
-    g bucket create anastro-workspaces >/dev/null
-    key=GK$(openssl rand -hex 12) secret=$(openssl rand -hex 32)
-    g key import --yes -n anastro-test "$key" "$secret" >/dev/null
-    g bucket allow --read --write --owner anastro-workspaces --key "$key" >/dev/null
-    port=$(docker port "$name" 3900/tcp | head -1 | cut -d: -f2)
-    export ANASTRO_TEST_GARAGE="http://127.0.0.1:$port $key $secret"
+    docker run -d --rm --name "$name" -p 127.0.0.1::3900 -p 127.0.0.1::3903 \
+      -v "$dir/garage.toml:/etc/garage.toml:ro" dxflrs/garage:v2.1.0 >/dev/null
+    port() { docker port "$name" "$1/tcp" | head -1 | cut -d: -f2; }
+    for _ in $(seq 30); do curl -sf "http://127.0.0.1:$(port 3903)/health" >/dev/null 2>&1 && break; sleep 1; done
+    export ANASTRO_TEST_GARAGE="http://127.0.0.1:$(port 3900) http://127.0.0.1:$(port 3903) $token"
     cargo test -p anastro-objects --test gateway a_real_garage -- --nocapture
 
 # Local VM cluster from nix/clusters/<name>: `just cluster up ha`, `just cluster status`, ... (`just cluster` for help).
