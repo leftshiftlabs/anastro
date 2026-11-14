@@ -15,7 +15,7 @@ use anastro_config::Repo;
 use anastro_config::apply::{
     RELEASE_SECURITY_FILE, release_message, signed_message, validate_release_security,
 };
-use anastro_config::release::{MAX_UKI_BYTES, parse_release_manifest};
+use anastro_config::release::{MAX_UKI_BYTES, ReleaseManifest, parse_release_manifest};
 use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey, parse_ticket};
 use anyhow::{Context as _, bail};
 
@@ -87,6 +87,11 @@ pub fn sign_node(
 }
 
 /// Sign `dir/SHA256SUMS` into `dir/SHA256SUMS.sig` (§9.3).
+const MAX_RELEASE_MANIFEST_BYTES: usize = 1 << 20;
+const MAX_RELEASE_SECURITY_BYTES: usize = 1 << 20;
+const MAX_RELEASE_STORE_BYTES: u64 = 64 << 30;
+const MAX_RELEASE_VERITY_BYTES: u64 = 64 << 20;
+
 pub fn sign_release(
     key: &SecretKey,
     dir: &Path,
@@ -154,7 +159,7 @@ where
     let sums_path = dir.join("SHA256SUMS");
     checkpoint(ReleaseSignPoint::BeforeInputOpen, "SHA256SUMS")?;
     let mut sums_input = release_dir.open_input("SHA256SUMS")?;
-    let sums = sums_input.read_bounded(1 << 20)?;
+    let sums = sums_input.read_bounded(MAX_RELEASE_MANIFEST_BYTES)?;
 
     let security_path = dir.join(RELEASE_SECURITY_FILE);
     checkpoint(ReleaseSignPoint::BeforeInputOpen, RELEASE_SECURITY_FILE)?;
@@ -162,25 +167,26 @@ where
     let security = security_input
         .as_mut()
         .expect("security input was just opened")
-        .read_bounded(1 << 20)
+        .read_bounded(MAX_RELEASE_SECURITY_BYTES)
         .with_context(|| {
             format!(
                 "reading {}; run the external Secure Boot signer before the operator release signer",
                 security_path.display()
             )
         })?;
-
     let manifest = parse_release_manifest(&sums).map_err(anyhow::Error::msg)?;
-    let ukis: Vec<_> = manifest
-        .entries()
-        .filter_map(|(name, _)| name.ends_with(".efi").then_some(name))
-        .collect();
-    let [uki_name] = ukis.as_slice() else {
-        bail!("SHA256SUMS must contain exactly one UKI");
-    };
-
+    let release_artifacts = release_artifacts(&manifest)?;
+    let uki_name = release_artifacts
+        .iter()
+        .find(|artifact| artifact.kind == ReleaseArtifactKind::Uki)
+        .expect("validated release has one UKI")
+        .name;
     let mut artifacts = BTreeMap::new();
-    for (name, wanted) in manifest.entries() {
+    for artifact in release_artifacts {
+        let name = artifact.name;
+        let wanted = manifest
+            .get(name)
+            .expect("validated release artifact came from the manifest");
         let mut input = if name == RELEASE_SECURITY_FILE {
             security_input
                 .take()
@@ -189,7 +195,7 @@ where
             checkpoint(ReleaseSignPoint::BeforeInputOpen, name)?;
             release_dir.open_input(name)?
         };
-        let actual = input.sha256()?;
+        let actual = input.sha256(artifact.max_bytes)?;
         if actual != wanted {
             bail!("release artifact {name} does not match SHA256SUMS");
         }
@@ -197,7 +203,7 @@ where
     }
 
     let uki = artifacts
-        .get_mut(*uki_name)
+        .get_mut(uki_name)
         .expect("UKI came from the parsed manifest")
         .read_bounded(MAX_UKI_BYTES)?;
     let mut secure_boot_certificate = PathInput::open(secure_boot_certificate)?;
@@ -236,6 +242,98 @@ where
         .with_context(|| format!("writing {}", out.display()))?;
     println!("signed {} with {}", sums_path.display(), sig.signer);
     Ok(())
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReleaseArtifactKind {
+    Uki,
+    Store,
+    Verity,
+    Security,
+}
+
+#[derive(Clone, Copy)]
+struct ReleaseArtifact<'a> {
+    kind: ReleaseArtifactKind,
+    name: &'a str,
+    max_bytes: u64,
+}
+
+fn release_artifacts(manifest: &ReleaseManifest) -> anyhow::Result<[ReleaseArtifact<'_>; 4]> {
+    let ukis: Vec<_> = manifest
+        .entries()
+        .filter_map(|(name, _)| release_uki_version(name).map(|version| (name, version)))
+        .collect();
+    let [(uki_name, version)] = ukis.as_slice() else {
+        bail!("SHA256SUMS must contain exactly one canonical release UKI");
+    };
+
+    let mut store_name = None;
+    let mut verity_name = None;
+    let mut security_name = None;
+    for (name, _) in manifest.entries() {
+        if name == *uki_name {
+            continue;
+        }
+        let kind = if release_partition_name(name, version, "store") {
+            &mut store_name
+        } else if release_partition_name(name, version, "verity") {
+            &mut verity_name
+        } else if name == RELEASE_SECURITY_FILE {
+            &mut security_name
+        } else {
+            bail!("SHA256SUMS contains unexpected release artifact {name:?}");
+        };
+        if kind.replace(name).is_some() {
+            bail!("SHA256SUMS contains more than one release artifact of the same kind");
+        }
+    }
+
+    let store_name = store_name.context("SHA256SUMS is missing the release store image")?;
+    let verity_name = verity_name.context("SHA256SUMS is missing the release verity image")?;
+    let security_name = security_name.context("SHA256SUMS is missing ANASTRO-SECURITY.json")?;
+    Ok([
+        ReleaseArtifact {
+            kind: ReleaseArtifactKind::Uki,
+            name: uki_name,
+            max_bytes: MAX_UKI_BYTES as u64,
+        },
+        ReleaseArtifact {
+            kind: ReleaseArtifactKind::Store,
+            name: store_name,
+            max_bytes: MAX_RELEASE_STORE_BYTES,
+        },
+        ReleaseArtifact {
+            kind: ReleaseArtifactKind::Verity,
+            name: verity_name,
+            max_bytes: MAX_RELEASE_VERITY_BYTES,
+        },
+        ReleaseArtifact {
+            kind: ReleaseArtifactKind::Security,
+            name: security_name,
+            max_bytes: MAX_RELEASE_SECURITY_BYTES as u64,
+        },
+    ])
+}
+
+fn release_uki_version(name: &str) -> Option<&str> {
+    let version = name.strip_prefix("anastro_")?.strip_suffix(".efi")?;
+    let mut bytes = version.bytes();
+    let first = bytes.next()?;
+    (version.len() <= 128
+        && first.is_ascii_alphanumeric()
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'+' | b'-')))
+    .then_some(version)
+}
+
+fn release_partition_name(name: &str, version: &str, kind: &str) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("anastro_{version}_")) else {
+        return false;
+    };
+    let Some(uuid) = rest.strip_suffix(&format!(".{kind}.raw")) else {
+        return false;
+    };
+    uuid::Uuid::parse_str(uuid).is_ok_and(|parsed| parsed.hyphenated().to_string().as_str() == uuid)
 }
 
 #[cfg(unix)]
@@ -517,10 +615,8 @@ impl ReleaseInput {
         read_bounded_file(&mut self.file, &self.opened, &self.path, max)
     }
 
-    fn sha256(&mut self) -> anyhow::Result<String> {
-        use std::io::{Read as _, Seek as _};
-
-        use sha2::{Digest as _, Sha256};
+    fn sha256(&mut self, max: u64) -> anyhow::Result<String> {
+        use std::io::Seek as _;
 
         self.file
             .rewind()
@@ -533,22 +629,13 @@ impl ReleaseInput {
         )?;
         let expected = u64::try_from(before.st_size)
             .with_context(|| format!("{} has a negative size", self.path.display()))?;
-        let mut digest = Sha256::new();
-        let mut total = 0_u64;
-        let mut buffer = [0_u8; 64 << 10];
-        loop {
-            let read = self
-                .file
-                .read(&mut buffer)
-                .with_context(|| format!("reading {}", self.path.display()))?;
-            if read == 0 {
-                break;
-            }
-            total = total
-                .checked_add(u64::try_from(read)?)
-                .context("release artifact size overflow")?;
-            digest.update(&buffer[..read]);
-        }
+        anyhow::ensure!(
+            expected <= max,
+            "{} exceeds its {max}-byte limit",
+            self.path.display()
+        );
+        let (actual, total) = sha256_bounded_reader(&mut self.file, max)
+            .with_context(|| format!("hashing {}", self.path.display()))?;
         anyhow::ensure!(
             total == expected,
             "release input {} changed size while it was hashed",
@@ -560,7 +647,7 @@ impl ReleaseInput {
             &after,
             &format!("release input {}", self.path.display()),
         )?;
-        Ok(data_encoding::HEXLOWER.encode(&digest.finalize()))
+        Ok(actual)
     }
 
     fn ensure_current(&self, directory: &std::os::fd::OwnedFd) -> anyhow::Result<()> {
@@ -674,6 +761,32 @@ fn read_bounded_file(
     let after = rustix::fs::fstat(file)?;
     ensure_same_file_state(opened, &after, &path.display().to_string())?;
     Ok(bytes)
+}
+
+fn sha256_bounded_reader(reader: impl std::io::Read, max: u64) -> anyhow::Result<(String, u64)> {
+    use std::io::Read as _;
+
+    use sha2::{Digest as _, Sha256};
+
+    let limit = max.checked_add(1).context("bounded hash limit overflow")?;
+    let mut reader = reader.take(limit);
+    let mut digest = Sha256::new();
+    let mut total = 0_u64;
+    let mut buffer = [0_u8; 64 << 10];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(u64::try_from(read)?)
+            .context("release artifact size overflow")?;
+        if total > max {
+            bail!("release artifact exceeds its {max}-byte limit");
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok((data_encoding::HEXLOWER.encode(&digest.finalize()), total))
 }
 
 #[cfg(unix)]
@@ -1142,6 +1255,24 @@ pub async fn apply_maintenance(
 mod tests {
     use super::*;
 
+    fn test_manifest(names: &[&str]) -> ReleaseManifest {
+        let hash = "0".repeat(64);
+        let sums = names
+            .iter()
+            .map(|name| format!("{hash}  {name}\n"))
+            .collect::<String>();
+        parse_release_manifest(sums.as_bytes()).unwrap()
+    }
+
+    fn valid_release_names() -> [&'static str; 4] {
+        [
+            "anastro_1.efi",
+            "anastro_1_00000000-0000-0000-0000-000000000001.store.raw",
+            "anastro_1_00000000-0000-0000-0000-000000000002.verity.raw",
+            RELEASE_SECURITY_FILE,
+        ]
+    }
+
     fn write_test_release(dir: &Path, uki: &[u8]) {
         use sha2::{Digest as _, Sha256};
 
@@ -1187,6 +1318,94 @@ mod tests {
             })
             .collect::<String>();
         std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+    }
+
+    #[test]
+    fn release_manifest_requires_the_exact_canonical_artifact_set() {
+        let names = valid_release_names();
+        let manifest = test_manifest(&names);
+        let artifacts = release_artifacts(&manifest).unwrap();
+        assert_eq!(artifacts.len(), 4);
+
+        for invalid in [
+            vec![names[0], names[1], names[2]],
+            vec![names[0], names[1], names[2], names[3], "release-notes.txt"],
+            vec![
+                names[0],
+                names[1],
+                "anastro_1_10000000-0000-0000-0000-000000000001.store.raw",
+                names[2],
+                names[3],
+            ],
+            vec![names[0], names[1], names[2], "ANASTRO-SECURITY.JSON"],
+            vec![names[0], names[1], names[2], "ANASTRO-SECURİTY.json"],
+            vec![
+                names[0],
+                "anastro_2_00000000-0000-0000-0000-000000000001.store.raw",
+                names[2],
+                names[3],
+            ],
+        ] {
+            assert!(release_artifacts(&test_manifest(&invalid)).is_err());
+        }
+
+        let hash = "0".repeat(64);
+        let duplicate = format!("{hash}  {}\n{hash}  {}\n", names[0], names[0]);
+        assert!(parse_release_manifest(duplicate.as_bytes()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_artifact_hash_limits_reject_sparse_files_without_reading_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let release = ReleaseDirectory::open(directory.path()).unwrap();
+        for (name, max) in [
+            ("oversized-uki", MAX_UKI_BYTES as u64),
+            ("oversized-store", MAX_RELEASE_STORE_BYTES),
+            ("oversized-verity", MAX_RELEASE_VERITY_BYTES),
+            ("oversized-security", MAX_RELEASE_SECURITY_BYTES as u64),
+        ] {
+            let path = directory.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(max.checked_add(1).unwrap()).unwrap();
+            drop(file);
+
+            let error = release.open_input(name).unwrap().sha256(max).unwrap_err();
+            assert!(error.to_string().contains("byte limit"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn bounded_hash_accepts_the_exact_limit_and_reads_at_most_limit_plus_one() {
+        use std::cell::Cell;
+        use std::io::Read;
+        use std::rc::Rc;
+
+        use sha2::Digest as _;
+
+        let exact = vec![0x5a; 4096];
+        let (digest, bytes) =
+            sha256_bounded_reader(std::io::Cursor::new(&exact), exact.len() as u64).unwrap();
+        assert_eq!(bytes, exact.len() as u64);
+        assert_eq!(
+            digest,
+            data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&exact))
+        );
+
+        struct CountingReader(Rc<Cell<u64>>);
+        impl Read for CountingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.0.set(self.0.get() + buffer.len() as u64);
+                buffer.fill(0);
+                Ok(buffer.len())
+            }
+        }
+
+        let read = Rc::new(Cell::new(0));
+        let max = 17;
+        assert!(sha256_bounded_reader(CountingReader(Rc::clone(&read)), max).is_err());
+        assert_eq!(read.get(), max + 1);
+        assert!(sha256_bounded_reader(std::io::empty(), u64::MAX).is_err());
     }
 
     #[cfg(unix)]
