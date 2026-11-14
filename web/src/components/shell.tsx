@@ -157,7 +157,7 @@ export function Shell() {
         <div className="flex h-dvh pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-sm">
           {compact ? <NavDrawer /> : sidebar ? <Sidebar /> : <SidebarRail />}
           <main
-            className={cn("flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background", maximized ? "w-0 flex-none" : "flex-1")}
+            className={cn("flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background md:*:min-w-md", maximized ? "w-0 flex-none" : "flex-1")}
             data-chat-column-maximized-away={maximized}
             data-chat-width={chatWidth}
             {...workspaceArea("chat", 1)}

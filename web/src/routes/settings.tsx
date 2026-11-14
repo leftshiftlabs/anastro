@@ -124,7 +124,7 @@ export function SettingsLayout() {
           </SettingsSearch>
         </div>
       </nav>
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col md:min-w-md">
         <Outlet />
       </div>
     </div>
