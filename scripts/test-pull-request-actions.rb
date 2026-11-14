@@ -900,6 +900,35 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     assert_match(%r{run: \./scripts/check-pull-request-actions\.sh}, workflow)
   end
 
+  def test_production_wrapper_runs_both_suites_under_utf8_before_event_inspection
+    if ENV["ANASTRO_PR_WORKFLOW_WRAPPER"] == "1"
+      assert_equal "C.UTF-8", ENV.fetch("LC_ALL")
+      assert_equal Encoding::UTF_8, Encoding.default_external
+      return
+    end
+
+    Dir.mktmpdir("trusted-pr-wrapper") do |directory|
+      event_path = File.join(directory, "event.json")
+      File.write(event_path, "{}\n")
+      stdout, stderr, status = Open3.capture3(
+        { "GITHUB_EVENT_PATH" => event_path },
+        File.join(__dir__, "check-pull-request-actions.sh"),
+        unsetenv_others: true,
+        binmode: true
+      )
+
+      summaries = stdout.scan(/\d+ runs, \d+ assertions, 0 failures, 0 errors, \d+ skips/)
+      assert_equal 2, summaries.length, "expected both wrapper suites to pass:\n#{stdout}\n#{stderr}"
+      assert_equal 1, status.exitstatus
+      assert_includes stderr, 'pull request could not be inspected safely: key not found: "pull_request"'
+      assert_includes stderr, "pull request workflow security: 1 error(s) found"
+      refute_includes stdout, directory
+      refute_includes stderr, directory
+      assert_operator stdout.bytesize, :<, 64 * 1024
+      assert_operator stderr.bytesize, :<, 64 * 1024
+    end
+  end
+
   def test_combined_hostile_candidate_is_rejected_without_reading_or_executing_candidate_sources
     with_candidate do |fixture|
       marker = File.join(fixture.root, "candidate-ran")
