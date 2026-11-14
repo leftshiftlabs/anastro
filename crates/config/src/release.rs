@@ -11,7 +11,7 @@ use object::LittleEndian;
 use object::pe::{IMAGE_FILE_DLL, IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_SUBSYSTEM_EFI_APPLICATION};
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader, PeFile, PeFile32, PeFile64};
 use object::{Architecture, FileKind, Object as _, ObjectSection as _};
-use rsa::pkcs1::DecodeRsaPublicKey as _;
+use rsa::pkcs1::{DecodeRsaPublicKey as _, EncodeRsaPublicKey as _};
 use rsa::pkcs8::{DecodePublicKey as _, EncodePublicKey as _};
 use rsa::traits::PublicKeyParts as _;
 use sha2::{Digest as _, Sha256};
@@ -21,14 +21,35 @@ use crate::apply::{RELEASE_SECURITY_FILE, ReleaseSecurity};
 
 pub const MAX_MANIFEST_ENTRIES: usize = 32;
 pub const MAX_UKI_BYTES: usize = 512 << 20;
+/// JSON and Nix both represent this bound exactly without signed overflow.
+pub const MAX_RELEASE_GENERATION: u64 = i64::MAX as u64;
 const MAX_MANIFEST_BYTES: usize = 1 << 20;
 const MAX_SECURITY_BYTES: usize = 1 << 20;
 const MAX_PCRSIG_BYTES: usize = 1 << 20;
-const MAX_PCRSIG_ENTRIES: usize = 256;
+const MAX_PCRSIG_EPOCHS: usize = 256;
+const SYSTEMD_BOOT_PHASES: [&str; 4] = [
+    "enter-initrd",
+    "enter-initrd:leave-initrd",
+    "enter-initrd:leave-initrd:sysinit",
+    "enter-initrd:leave-initrd:sysinit:ready",
+];
+const MAX_PCRSIG_ENTRIES: usize = MAX_PCRSIG_EPOCHS * SYSTEMD_BOOT_PHASES.len();
 const MAX_PE_SECTIONS: usize = 96;
 const MAX_AUTHENTICODE_BYTES: usize = 4 << 20;
 const MIN_RSA_BYTES: usize = 256;
 const MAX_RSA_BYTES: usize = 1024;
+
+// systemd 262 src/fundamental/uki.[ch]. This order is part of the PCR 11 ABI.
+// Anastro's Nix/ukify pipeline emits exactly the required subset below. A new
+// measured section must be added here when that pipeline or systemd-stub's
+// measurement contract changes.
+const SYSTEMD_UNIFIED_SECTIONS: [&str; 15] = [
+    ".linux", ".osrel", ".cmdline", ".initrd", ".ucode", ".splash", ".dtb", ".uname", ".sbat",
+    ".pcrsig", ".pcrpkey", ".profile", ".dtbauto", ".hwids", ".efifw",
+];
+const ANASTRO_UKI_SECTIONS: [&str; 8] = [
+    ".linux", ".osrel", ".cmdline", ".initrd", ".uname", ".sbat", ".pcrsig", ".pcrpkey",
+];
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +182,11 @@ pub fn validate_release_security(
     }
     let security: ReleaseSecurity = serde_json::from_slice(security_bytes)
         .map_err(|error| format!("{RELEASE_SECURITY_FILE}: {error}"))?;
+    if serde_json::to_vec(&security).map_err(|error| error.to_string())? != security_bytes {
+        return Err(format!(
+            "{RELEASE_SECURITY_FILE} is not canonical compact JSON"
+        ));
+    }
     validate_metadata(&manifest, &security, requested_version)?;
     if hex_sha256(uki) != security.uki_sha256 {
         return Err("release UKI content does not match its signed manifest hash".into());
@@ -214,12 +240,17 @@ fn validate_metadata(
     security: &ReleaseSecurity,
     requested_version: Option<&str>,
 ) -> Result<(), String> {
-    if security.format != 2 || !security.secure_boot {
+    if security.format != 3 || !security.secure_boot {
         return Err("release does not require verified Secure Boot".into());
     }
-    if security.epoch == 0 || security.epoch > MAX_PCRSIG_ENTRIES as u64 {
+    if security.epoch == 0 || security.epoch > MAX_PCRSIG_EPOCHS as u64 {
         return Err(format!(
-            "release PCR policy epoch must be between 1 and {MAX_PCRSIG_ENTRIES}"
+            "release PCR policy epoch must be between 1 and {MAX_PCRSIG_EPOCHS}"
+        ));
+    }
+    if security.generation == 0 || security.generation > MAX_RELEASE_GENERATION {
+        return Err(format!(
+            "release generation must be between 1 and {MAX_RELEASE_GENERATION}"
         ));
     }
     if security.pcrs != [7, 11] {
@@ -353,7 +384,10 @@ fn validate_pe_layout<I: ImageNtHeaders>(pe: &PeFile<'_, I>) -> Result<(), Strin
         }
 
         let virtual_start = section.virtual_address.get(LittleEndian) as usize;
-        let virtual_size = (section.virtual_size.get(LittleEndian) as usize).max(raw_size);
+        // The loader maps VirtualSize bytes. File-alignment padding in
+        // SizeOfRawData is not part of the in-memory section and may extend
+        // past SizeOfImage for the last section of a ukify-built image.
+        let virtual_size = section.virtual_size.get(LittleEndian) as usize;
         if virtual_size != 0 {
             let virtual_end = virtual_start
                 .checked_add(virtual_size)
@@ -406,28 +440,56 @@ fn validate_pe_layout<I: ImageNtHeaders>(pe: &PeFile<'_, I>) -> Result<(), Strin
     Ok(())
 }
 
-fn unique_section<'a, I: ImageNtHeaders>(
+fn uki_sections<'a, I: ImageNtHeaders>(
     pe: &PeFile<'a, I>,
-    wanted: &str,
-) -> Result<&'a [u8], String> {
-    let mut found = None;
-    for section in pe.sections() {
+) -> Result<BTreeMap<String, &'a [u8]>, String> {
+    let mut found = BTreeMap::new();
+    let data = pe.data();
+    for (header, section) in pe.section_table().iter().zip(pe.sections()) {
         let name = section
             .name()
             .map_err(|error| format!("reading PE section name: {error}"))?;
-        if name != wanted {
+        if !SYSTEMD_UNIFIED_SECTIONS.contains(&name) {
             continue;
         }
-        if found.is_some() {
-            return Err(format!("release UKI has duplicate {wanted} sections"));
+        if !ANASTRO_UKI_SECTIONS.contains(&name) {
+            return Err(format!(
+                "release UKI contains unsupported measured section {name}"
+            ));
         }
-        found = Some(
-            section
-                .data()
-                .map_err(|error| format!("reading {wanted} section: {error}"))?,
-        );
+        let virtual_size = header.virtual_size.get(LittleEndian) as usize;
+        let raw_size = header.size_of_raw_data.get(LittleEndian) as usize;
+        let raw_start = header.pointer_to_raw_data.get(LittleEndian) as usize;
+        if virtual_size == 0 || raw_size < virtual_size {
+            return Err(format!(
+                "release UKI {name} section is empty or not fully file-backed"
+            ));
+        }
+        let raw_end = raw_start
+            .checked_add(raw_size)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| format!("release UKI {name} section is out of bounds"))?;
+        let memory_end = raw_start
+            .checked_add(virtual_size)
+            .ok_or_else(|| format!("release UKI {name} section size overflows"))?;
+        if data[memory_end..raw_end].iter().any(|byte| *byte != 0) {
+            return Err(format!(
+                "release UKI {name} section has nonzero data outside its measured size"
+            ));
+        }
+        if found
+            .insert(name.to_owned(), &data[raw_start..memory_end])
+            .is_some()
+        {
+            return Err(format!("release UKI has duplicate {name} sections"));
+        }
     }
-    found.ok_or_else(|| format!("release UKI has no {wanted} section"))
+    for wanted in ANASTRO_UKI_SECTIONS {
+        if !found.contains_key(wanted) {
+            return Err(format!("release UKI has no {wanted} section"));
+        }
+    }
+    Ok(found)
 }
 
 fn verify_pe<I: ImageNtHeaders>(
@@ -457,8 +519,9 @@ fn verify_pe<I: ImageNtHeaders>(
         ));
     }
 
-    let pcrsig = unique_section(pe, ".pcrsig")?;
-    let embedded_pcr_key = unique_section(pe, ".pcrpkey")?;
+    let sections = uki_sections(pe)?;
+    let pcrsig = sections[".pcrsig"];
+    let embedded_pcr_key = sections[".pcrpkey"];
     let embedded_pcr_key = std::str::from_utf8(embedded_pcr_key)
         .map_err(|_| "release UKI .pcrpkey is not UTF-8 PEM")?;
     let embedded_pcr_key = rsa::PublicKey::from_public_key_pem(embedded_pcr_key)
@@ -466,7 +529,8 @@ fn verify_pe<I: ImageNtHeaders>(
     if embedded_pcr_key != *pcr_key {
         return Err("release UKI embeds a different PCR public key".into());
     }
-    verify_pcrsig(pcrsig, pcr_key, security)?;
+    let expected_policies = derive_pcr_policies(&sections);
+    verify_pcrsig(pcrsig, pcr_key, security, &expected_policies)?;
     verify_authenticode(pe, anchor)
 }
 
@@ -647,10 +711,72 @@ fn validate_certificate_time(anchor: &Certificate, now: SystemTime) -> Result<()
     Ok(())
 }
 
+/// Reproduce systemd 262's systemd-stub/systemd-measure PCR 11 ABI.
+///
+/// Each event extends the SHA-256 PCR with the SHA-256 digest of the event
+/// bytes. Unified-section names include their terminating NUL; section data
+/// and phase words do not. PolicyPCR uses the TPM wire encoding for a single
+/// SHA-256 selection containing PCR 11.
+fn derive_pcr_policies(sections: &BTreeMap<String, &[u8]>) -> Vec<[u8; 32]> {
+    let mut kernel_pcr = [0_u8; 32];
+    for name in SYSTEMD_UNIFIED_SECTIONS {
+        if name == ".pcrsig" {
+            continue;
+        }
+        let Some(data) = sections.get(name) else {
+            continue;
+        };
+        let mut terminated_name = Vec::with_capacity(name.len() + 1);
+        terminated_name.extend_from_slice(name.as_bytes());
+        terminated_name.push(0);
+        extend_pcr(&mut kernel_pcr, &Sha256::digest(&terminated_name));
+        extend_pcr(&mut kernel_pcr, &Sha256::digest(data));
+    }
+
+    SYSTEMD_BOOT_PHASES
+        .iter()
+        .map(|phase| {
+            let mut pcr = kernel_pcr;
+            for word in phase.split(':').filter(|word| !word.is_empty()) {
+                extend_pcr(&mut pcr, &Sha256::digest(word.as_bytes()));
+            }
+            policy_pcr_digest(&pcr)
+        })
+        .collect()
+}
+
+fn extend_pcr(pcr: &mut [u8; 32], event_digest: &[u8]) {
+    let mut digest = Sha256::new();
+    digest.update(*pcr);
+    digest.update(event_digest);
+    pcr.copy_from_slice(&digest.finalize());
+}
+
+fn policy_pcr_digest(pcr: &[u8; 32]) -> [u8; 32] {
+    // TPM2_CC_PolicyPCR followed by TPML_PCR_SELECTION. TPM wire integers are
+    // big-endian. The three-byte selector has bit 11 set in its second byte.
+    const TPM2_CC_POLICY_PCR: u32 = 0x0000_017f;
+    const TPM2_ALG_SHA256: u16 = 0x000b;
+    let mut marshalled = Vec::with_capacity(4 + 4 + 2 + 1 + 3);
+    marshalled.extend_from_slice(&TPM2_CC_POLICY_PCR.to_be_bytes());
+    marshalled.extend_from_slice(&1_u32.to_be_bytes());
+    marshalled.extend_from_slice(&TPM2_ALG_SHA256.to_be_bytes());
+    marshalled.push(3);
+    marshalled.extend_from_slice(&[0, 1 << (11 % 8), 0]);
+
+    let pcr_values_digest = Sha256::digest(pcr);
+    let mut digest = Sha256::new();
+    digest.update([0_u8; 32]);
+    digest.update(marshalled);
+    digest.update(pcr_values_digest);
+    digest.finalize().into()
+}
+
 fn verify_pcrsig(
     bytes: &[u8],
     pcr_key: &rsa::PublicKey,
     security: &ReleaseSecurity,
+    expected_policies: &[[u8; 32]],
 ) -> Result<(), String> {
     if bytes.is_empty() || bytes.len() > MAX_PCRSIG_BYTES {
         return Err("release UKI has an empty or oversized .pcrsig section".into());
@@ -661,17 +787,37 @@ fn verify_pcrsig(
     if entries.is_empty() || entries.len() > MAX_PCRSIG_ENTRIES {
         return Err(".pcrsig has no policies or too many policies".into());
     }
-    let expected_refs: BTreeSet<_> = security.policy_refs.iter().map(String::as_str).collect();
-    let mut found_refs = BTreeSet::new();
-    let mut policies_by_ref: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for entry in &entries {
+    let expected_entries = security
+        .policy_refs
+        .len()
+        .checked_mul(expected_policies.len())
+        .ok_or(".pcrsig policy count overflows")?;
+    if entries.len() != expected_entries {
+        return Err(".pcrsig does not contain the complete Anastro policy epoch set".into());
+    }
+    // systemd's pubkey_fingerprint() hashes the PKCS#1 RSAPublicKey DER, not
+    // the SubjectPublicKeyInfo DER used by ANASTRO-SECURITY.json.
+    let expected_fingerprint = hex_sha256(
+        pcr_key
+            .to_pkcs1_der()
+            .map_err(|error| format!("encoding PCR public key fingerprint: {error}"))?
+            .as_bytes(),
+    );
+    for (index, entry) in entries.iter().enumerate() {
+        let expected_reference = &security.policy_refs[index / expected_policies.len()];
+        let expected_policy = &expected_policies[index % expected_policies.len()];
         let reference = short_string(&entry.reference, "ref", 128)?;
+        if reference != expected_reference {
+            return Err(
+                ".pcrsig policy epochs or boot phases are missing, extra, or out of order".into(),
+            );
+        }
         let policy = short_string(&entry.pol, "pol", 64)?;
         if !valid_sha256(policy) {
             return Err(".pcrsig policy digest is not SHA-256".into());
         }
         let fingerprint = short_string(&entry.pkfp, "pkfp", 64)?;
-        if !fingerprint.eq_ignore_ascii_case(&security.pcr_public_key_sha256) {
+        if !fingerprint.eq_ignore_ascii_case(&expected_fingerprint) {
             return Err(".pcrsig was made for a different PCR public key".into());
         }
         let tbs_hex = short_string(&entry.tbs, "tbs", 8192)?;
@@ -684,6 +830,11 @@ fn verify_pcrsig(
         let policy_bytes = data_encoding::HEXLOWER_PERMISSIVE
             .decode(policy.as_bytes())
             .map_err(|_| ".pcrsig policy digest has invalid hexadecimal encoding")?;
+        if policy_bytes.as_slice() != expected_policy {
+            return Err(
+                ".pcrsig policy digest was not derived from this UKI and boot phase".into(),
+            );
+        }
         let reference_digest = Sha256::digest(reference.as_bytes());
         if tbs.len() != 64 || tbs[..32] != policy_bytes || tbs[32..] != reference_digest[..] {
             return Err(".pcrsig signed payload does not bind its policy and reference".into());
@@ -701,18 +852,6 @@ fn verify_pcrsig(
         if entry.pcrs != [11] {
             return Err(".pcrsig policy is not for PCR 11".into());
         }
-        found_refs.insert(reference);
-        if !policies_by_ref.entry(reference).or_default().insert(policy) {
-            return Err(".pcrsig contains a duplicate phase policy".into());
-        }
-    }
-    if found_refs != expected_refs {
-        return Err(".pcrsig policy references do not match the release epoch".into());
-    }
-    let mut phase_sets = policies_by_ref.values();
-    let first = phase_sets.next().expect("entries are nonempty");
-    if phase_sets.any(|set| set != first) {
-        return Err(".pcrsig epochs do not authorize the same phase policies".into());
     }
     Ok(())
 }
@@ -739,6 +878,9 @@ mod tests {
 
     const UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64.efi");
     const ARM64_UKI: &[u8] = include_bytes!("../tests/signed-uki-aarch64.efi");
+    const STALE_LINUX_UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64-stale-linux.efi");
+    const STALE_PCRSIG_UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64-stale-pcrsig.efi");
+    const ZERO_POLICY_UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64-zero-policy.efi");
     const DB_CERT: &[u8] = include_bytes!("../../../nix/dev/secureboot/public/db.crt");
     const PCR_KEY: &[u8] =
         include_bytes!("../../../nix/dev/secureboot/public/tpm2-pcr-public-key.pem");
@@ -758,7 +900,7 @@ mod tests {
         let pcr_hash = hex_sha256(pcr.to_public_key_der().unwrap().as_bytes());
         let uki_hash = hex_sha256(uki);
         let security = format!(
-            r#"{{"format":2,"version":"1","secure_boot":true,"pcrs":[7,11],"epoch":1,"policy_refs":["anastro-epoch-1"],"uki":"anastro_1.efi","uki_sha256":"{uki_hash}","architecture":"{architecture}","secure_boot_certificate_sha256":"{cert_hash}","pcr_public_key_sha256":"{pcr_hash}"}}"#
+            r#"{{"format":3,"version":"1","secure_boot":true,"pcrs":[7,11],"epoch":1,"generation":1,"policy_refs":["anastro-epoch-1"],"uki":"anastro_1.efi","uki_sha256":"{uki_hash}","architecture":"{architecture}","secure_boot_certificate_sha256":"{cert_hash}","pcr_public_key_sha256":"{pcr_hash}"}}"#
         )
         .into_bytes();
         let sums = format!(
@@ -785,6 +927,27 @@ mod tests {
             Some("x86_64"),
         )
         .unwrap_err()
+    }
+
+    fn assert_fixture_signatures_valid(uki: &[u8]) {
+        let pe = PeFile64::parse(uki).unwrap();
+        let anchor = Certificate::load_pem_chain(DB_CERT).unwrap().remove(0);
+        verify_authenticode(&pe, &anchor).unwrap();
+
+        let sections = uki_sections(&pe).unwrap();
+        let policies: PcrSignatureBanks = serde_json::from_slice(sections[".pcrsig"]).unwrap();
+        let key =
+            rsa::PublicKey::from_public_key_pem(std::str::from_utf8(PCR_KEY).unwrap()).unwrap();
+        for entry in policies.sha256 {
+            let tbs = data_encoding::HEXLOWER_PERMISSIVE
+                .decode(entry.tbs.as_bytes())
+                .unwrap();
+            let signature = base64::engine::general_purpose::STANDARD
+                .decode(entry.sig)
+                .unwrap();
+            key.pkcs1v15_verify::<sha2_11::Sha256>(&tbs, &signature)
+                .unwrap();
+        }
     }
 
     fn pe_header_offset(uki: &[u8]) -> usize {
@@ -843,6 +1006,33 @@ mod tests {
             Some("aarch64"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn rust_policies_match_pinned_systemd_measure_for_both_architectures() {
+        for uki in [UKI, ARM64_UKI] {
+            let pe = PeFile64::parse(uki).unwrap();
+            let sections = uki_sections(&pe).unwrap();
+            let expected = derive_pcr_policies(&sections);
+            let policies: PcrSignatureBanks = serde_json::from_slice(sections[".pcrsig"]).unwrap();
+            assert_eq!(policies.sha256.len(), SYSTEMD_BOOT_PHASES.len());
+            for (entry, policy) in policies.sha256.iter().zip(expected) {
+                assert_eq!(
+                    data_encoding::HEXLOWER_PERMISSIVE
+                        .decode(entry.pol.as_bytes())
+                        .unwrap(),
+                    policy
+                );
+                let mut tbs = policy.to_vec();
+                tbs.extend_from_slice(&Sha256::digest(entry.reference.as_bytes()));
+                assert_eq!(
+                    data_encoding::HEXLOWER_PERMISSIVE
+                        .decode(entry.tbs.as_bytes())
+                        .unwrap(),
+                    tbs
+                );
+            }
+        }
     }
 
     #[test]
@@ -999,7 +1189,11 @@ mod tests {
         let second = section_header_offset(&overlap, 1);
         overlap[second + 20..second + 24].copy_from_slice(&512_u32.to_le_bytes());
         let error = reject(&overlap, DB_CERT);
-        assert!(error.contains("overlapping or non-contiguous"), "{error}");
+        assert!(
+            error.contains("overlapping or non-contiguous")
+                || error.contains("misaligned PE section"),
+            "{error}"
+        );
 
         let mut too_many = UKI.to_vec();
         let pe = pe_header_offset(&too_many);
@@ -1046,6 +1240,50 @@ mod tests {
     }
 
     #[test]
+    fn rejects_trusted_signed_stale_or_unrelated_pcr_policies() {
+        for uki in [STALE_LINUX_UKI, STALE_PCRSIG_UKI, ZERO_POLICY_UKI] {
+            let error = reject(uki, DB_CERT);
+            assert!(
+                error.contains("was not derived from this UKI and boot phase"),
+                "{error}"
+            );
+
+            // Each regression artifact has valid trusted Authenticode and
+            // valid PCR RSA signatures. Rejection is specifically the
+            // policy-to-UKI binding.
+            assert_fixture_signatures_valid(uki);
+        }
+    }
+
+    #[test]
+    fn rejects_missing_empty_or_duplicate_linux() {
+        let name_offset = UKI
+            .windows(b".linux\0\0".len())
+            .position(|window| window == b".linux\0\0")
+            .unwrap();
+
+        let mut missing = UKI.to_vec();
+        missing[name_offset..name_offset + 8].copy_from_slice(b".lbad\0\0\0");
+        let error = reject(&missing, DB_CERT);
+        assert!(error.contains("no .linux section"), "{error}");
+
+        let mut empty = UKI.to_vec();
+        let header = name_offset - (name_offset - section_header_offset(&empty, 0)) % 40;
+        empty[header + 8..header + 12].fill(0);
+        let error = reject(&empty, DB_CERT);
+        assert!(error.contains(".linux section is empty"), "{error}");
+
+        let mut duplicate = UKI.to_vec();
+        let osrel = duplicate
+            .windows(b".osrel\0\0".len())
+            .position(|window| window == b".osrel\0\0")
+            .unwrap();
+        duplicate[osrel..osrel + 8].copy_from_slice(b".linux\0\0");
+        let error = reject(&duplicate, DB_CERT);
+        assert!(error.contains("duplicate .linux sections"), "{error}");
+    }
+
+    #[test]
     fn rejects_missing_duplicate_or_mismatched_pcr_key_sections() {
         let mut missing = UKI.to_vec();
         let offset = missing
@@ -1081,18 +1319,116 @@ mod tests {
             rsa::PublicKey::from_public_key_pem(std::str::from_utf8(PCR_KEY).unwrap()).unwrap();
         let metadata: ReleaseSecurity =
             serde_json::from_slice(&release(UKI, DB_CERT, PCR_KEY).1).unwrap();
-        let fixture = std::str::from_utf8(include_bytes!("../tests/fixture-pcrsig.json")).unwrap();
+        let pe = PeFile64::parse(UKI).unwrap();
+        let sections = uki_sections(&pe).unwrap();
+        let fixture = std::str::from_utf8(sections[".pcrsig"]).unwrap();
 
         let duplicate = fixture.replace(
-            "\"ref\":\"anastro-epoch-1\"",
-            "\"ref\":\"anastro-epoch-1\",\"ref\":\"anastro-epoch-1\"",
+            "\"ref\": \"anastro-epoch-1\"",
+            "\"ref\": \"anastro-epoch-1\",\"ref\":\"anastro-epoch-1\"",
         );
-        let error = verify_pcrsig(duplicate.as_bytes(), &key, &metadata).unwrap_err();
+        let expected = [[0_u8; 32]; SYSTEMD_BOOT_PHASES.len()];
+        let error = verify_pcrsig(duplicate.as_bytes(), &key, &metadata, &expected).unwrap_err();
         assert!(error.contains("duplicate field"), "{error}");
 
         let unknown = fixture.replace("\"pcrs\":", "\"unknown\":0,\"pcrs\":");
-        let error = verify_pcrsig(unknown.as_bytes(), &key, &metadata).unwrap_err();
+        let error = verify_pcrsig(unknown.as_bytes(), &key, &metadata, &expected).unwrap_err();
         assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn rejects_incomplete_reordered_zero_and_wrong_bank_policy_sets() {
+        let key =
+            rsa::PublicKey::from_public_key_pem(std::str::from_utf8(PCR_KEY).unwrap()).unwrap();
+        let metadata: ReleaseSecurity =
+            serde_json::from_slice(&release(UKI, DB_CERT, PCR_KEY).1).unwrap();
+        let pe = PeFile64::parse(UKI).unwrap();
+        let sections = uki_sections(&pe).unwrap();
+        let expected = derive_pcr_policies(&sections);
+        let fixture = sections[".pcrsig"];
+        let mut value: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+
+        value["sha256"].as_array_mut().unwrap().swap(0, 1);
+        let error = verify_pcrsig(
+            &serde_json::to_vec(&value).unwrap(),
+            &key,
+            &metadata,
+            &expected,
+        )
+        .unwrap_err();
+        assert!(error.contains("not derived"), "{error}");
+
+        let mut value: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        value["sha256"].as_array_mut().unwrap().pop();
+        let error = verify_pcrsig(
+            &serde_json::to_vec(&value).unwrap(),
+            &key,
+            &metadata,
+            &expected,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("complete Anastro policy epoch set"),
+            "{error}"
+        );
+
+        let mut value: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        value["sha256"][0]["pol"] = serde_json::Value::String("0".repeat(64));
+        let error = verify_pcrsig(
+            &serde_json::to_vec(&value).unwrap(),
+            &key,
+            &metadata,
+            &expected,
+        )
+        .unwrap_err();
+        assert!(error.contains("not derived"), "{error}");
+
+        let wrong_bank =
+            std::str::from_utf8(fixture)
+                .unwrap()
+                .replacen("\"sha256\"", "\"sha384\"", 1);
+        let error = verify_pcrsig(wrong_bank.as_bytes(), &key, &metadata, &expected).unwrap_err();
+        assert!(
+            error.contains("unknown field") || error.contains("missing field"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_extra_or_missing_policy_epochs() {
+        let key =
+            rsa::PublicKey::from_public_key_pem(std::str::from_utf8(PCR_KEY).unwrap()).unwrap();
+        let pe = PeFile64::parse(UKI).unwrap();
+        let sections = uki_sections(&pe).unwrap();
+        let expected = derive_pcr_policies(&sections);
+        let fixture = sections[".pcrsig"];
+        let mut metadata: ReleaseSecurity =
+            serde_json::from_slice(&release(UKI, DB_CERT, PCR_KEY).1).unwrap();
+
+        metadata.epoch = 2;
+        metadata.policy_refs.push("anastro-epoch-2".into());
+        let error = verify_pcrsig(fixture, &key, &metadata, &expected).unwrap_err();
+        assert!(
+            error.contains("complete Anastro policy epoch set"),
+            "{error}"
+        );
+
+        let mut value: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        let extra = value["sha256"][0].clone();
+        value["sha256"].as_array_mut().unwrap().push(extra);
+        metadata.epoch = 1;
+        metadata.policy_refs.truncate(1);
+        let error = verify_pcrsig(
+            &serde_json::to_vec(&value).unwrap(),
+            &key,
+            &metadata,
+            &expected,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("complete Anastro policy epoch set"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1109,6 +1445,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("node architecture aarch64"), "{error}");
+
+        let (sums, security) = release_for_arch(ARM64_UKI, DB_CERT, PCR_KEY, "x86_64");
+        let error = validate_release_security(
+            &sums,
+            &security,
+            ARM64_UKI,
+            DB_CERT,
+            PCR_KEY,
+            Some("1"),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("architecture does not match"), "{error}");
     }
 
     #[test]
@@ -1180,7 +1529,8 @@ mod tests {
             rsa::PublicKey::from_public_key_pem(std::str::from_utf8(PCR_KEY).unwrap()).unwrap();
         let metadata: ReleaseSecurity =
             serde_json::from_slice(&release(UKI, DB_CERT, PCR_KEY).1).unwrap();
-        let error = verify_pcrsig(&vec![b' '; MAX_PCRSIG_BYTES + 1], &key, &metadata).unwrap_err();
+        let error =
+            verify_pcrsig(&vec![b' '; MAX_PCRSIG_BYTES + 1], &key, &metadata, &[]).unwrap_err();
         assert!(error.contains("oversized"));
 
         let (sums, security) = release(UKI, DB_CERT, PCR_KEY);
@@ -1208,6 +1558,53 @@ mod tests {
     }
 
     #[test]
+    fn generation_is_required_canonical_and_bounded() {
+        let (sums, security) = release(UKI, DB_CERT, PCR_KEY);
+        let text = String::from_utf8(security.clone()).unwrap();
+        let manifest = parse_release_manifest(&sums).unwrap();
+
+        for invalid in [
+            text.replace("\"generation\":1,", ""),
+            text.replace("\"generation\":1", "\"generation\":0"),
+            text.replace("\"generation\":1", "\"generation\":9223372036854775808"),
+            text.replace("\"generation\":1", "\"generation\":18446744073709551616"),
+            text.replace("\"generation\":1", "\"generation\":1,\"generation\":2"),
+        ] {
+            let parsed = serde_json::from_str::<ReleaseSecurity>(&invalid);
+            if let Ok(metadata) = parsed {
+                assert!(validate_metadata(&manifest, &metadata, Some("1")).is_err());
+            }
+        }
+
+        let maximum = text.replace(
+            "\"generation\":1",
+            &format!("\"generation\":{MAX_RELEASE_GENERATION}"),
+        );
+        let maximum: ReleaseSecurity = serde_json::from_str(&maximum).unwrap();
+        validate_metadata(&manifest, &maximum, Some("1")).unwrap();
+
+        let mut noncanonical = security;
+        noncanonical.push(b'\n');
+        let mut entries = manifest.entries;
+        entries.insert(RELEASE_SECURITY_FILE.into(), hex_sha256(&noncanonical));
+        let sums: String = entries
+            .into_iter()
+            .map(|(name, hash)| format!("{hash}  {name}\n"))
+            .collect();
+        let error = validate_release_security(
+            sums.as_bytes(),
+            &noncanonical,
+            UKI,
+            DB_CERT,
+            PCR_KEY,
+            Some("1"),
+            Some("x86_64"),
+        )
+        .unwrap_err();
+        assert!(error.contains("canonical compact JSON"), "{error}");
+    }
+
+    #[test]
     fn rejects_incomplete_security_policy() {
         let (sums, security) = release(UKI, DB_CERT, PCR_KEY);
         for invalid in [
@@ -1219,10 +1616,10 @@ mod tests {
                 .replace("[7,11]", "[7]"),
             String::from_utf8(security.clone())
                 .unwrap()
-                .replace("\"format\":2", "\"format\":1"),
+                .replace("\"format\":3", "\"format\":2"),
             String::from_utf8(security.clone())
                 .unwrap()
-                .replace("\"format\":2", "\"format\":2,\"format\":2"),
+                .replace("\"format\":3", "\"format\":3,\"format\":3"),
             String::from_utf8(security.clone())
                 .unwrap()
                 .replace("\"epoch\":1", "\"epoch\":257"),

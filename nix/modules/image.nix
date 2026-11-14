@@ -38,6 +38,8 @@
 
 let
   cfg = config.anastro.image;
+  anastrod = lib.getExe' config.services.anastro.package "anastrod";
+  nodeStateDir = "/var/lib/anastro-node";
   efiArch = pkgs.stdenv.hostPlatform.efiArch;
   inherit (config.system.boot.loader) ukiFile;
   installerUkiFile = "anastro-installer_${cfg.version}.efi";
@@ -313,7 +315,17 @@ in
         back after (a security fix). Once a node has booted a release of this
         epoch and found it healthy, /var's key is sealed again so that only a
         UKI signed for this epoch or a later one opens it: an earlier release
-        no longer boots there. Releases of one epoch can replace each other.
+        no longer boots there. Release generation orders releases within an
+        epoch.
+      '';
+    };
+
+    generation = lib.mkOption {
+      type = lib.types.addCheck lib.types.ints.positive (value: value <= 9223372036854775807);
+      description = ''
+        The monotonically increasing release generation within this epoch.
+        Never reuse a generation for different artifacts. A higher epoch may
+        restart at generation 1.
       '';
     };
 
@@ -469,6 +481,7 @@ in
         uki = config.system.build.uki;
         architecture = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
         epoch = cfg.epoch;
+        generation = cfg.generation;
         version = cfg.version;
       }
     );
@@ -487,7 +500,7 @@ in
     };
 
     environment.etc."anastro/production-image" = lib.mkIf production {
-      text = "secure-boot=pcr7+pcr11\nepoch=${toString cfg.epoch}\n";
+      text = ''{"format":1,"version":${builtins.toJSON cfg.version},"epoch":${toString cfg.epoch},"generation":${toString cfg.generation}}'';
     };
 
     systemd.services.anastro-machined.environment = lib.mkIf secureBootEnabled {
@@ -926,6 +939,41 @@ in
       '';
     };
 
+    # systemd-bless-boot runs at boot-complete.target, after anastro-healthy.
+    # Record the immutable image order only after that service has succeeded.
+    # This unit also runs on later boots, so a crash after blessing but before
+    # the durable rename retries without weakening the floor.
+    systemd.services.anastro-release-floor = lib.mkIf production {
+      description = "Persist the highest healthy, blessed Anastro release";
+      requiredBy = [ "multi-user.target" ];
+      requires = [
+        "boot-complete.target"
+        "systemd-bless-boot.service"
+      ];
+      after = [
+        "boot-complete.target"
+        "systemd-bless-boot.service"
+        "local-fs.target"
+      ];
+      before = [ "anastro-var-epoch.service" ];
+      unitConfig.ConditionKernelCommandLine = "!anastro.installer";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        UMask = "0077";
+        ExecStart = lib.escapeShellArgs [
+          anastrod
+          "bless-release"
+          "--current-metadata"
+          "/etc/anastro/production-image"
+          "--floor"
+          "${nodeStateDir}/release-floor.json"
+          "--booted-uki"
+          "/efi/EFI/Linux/anastro_${cfg.version}.efi"
+        ];
+      };
+    };
+
     # Downgrades: once this boot is complete (blessed, or not a new version),
     # /var's key sealed for an earlier epoch is sealed again for this one,
     # which no earlier release's UKI is signed for. systemd-cryptenroll checks
@@ -933,13 +981,13 @@ in
     systemd.services.anastro-var-epoch = lib.mkIf secureBootEnabled {
       description = "Seal /var's key to this image's epoch";
       wantedBy = [ "multi-user.target" ];
-      requires = [ "boot-complete.target" ];
+      requires = [ "boot-complete.target" ] ++ lib.optional production "anastro-release-floor.service";
       after = [
         "boot-complete.target"
         "systemd-bless-boot.service"
         "local-fs.target"
         "tpm2.target"
-      ];
+      ] ++ lib.optional production "anastro-release-floor.service";
       conflicts = [ "shutdown.target" ];
       before = [ "shutdown.target" ];
       unitConfig = {

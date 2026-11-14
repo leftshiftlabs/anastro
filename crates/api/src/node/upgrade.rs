@@ -15,12 +15,16 @@ use std::time::Duration;
 
 use anastro_api_types::{Problem, ReleaseSignature, UpgradeRequest, UpgradeResult};
 use anastro_config::ReleaseDownload;
-use anastro_config::apply::{RELEASE_SECURITY_FILE, release_message, validate_release_security};
-use anastro_config::release::{MAX_UKI_BYTES, expected_architecture, parse_release_manifest};
+use anastro_config::apply::{
+    RELEASE_SECURITY_FILE, ReleaseSecurity, release_message, validate_release_security,
+};
+use anastro_config::release::{
+    MAX_RELEASE_GENERATION, MAX_UKI_BYTES, expected_architecture, parse_release_manifest,
+};
 use anyhow::Context as _;
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Version, header};
 use futures::{StreamExt as _, stream};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -32,6 +36,10 @@ use super::config::{hand_off, reboot_soon, verify_signature};
 use super::services::Layout;
 use super::system::image_version;
 use crate::ApiError;
+
+const CURRENT_RELEASE_SECURITY: &str = "/etc/anastro/production-image";
+const RELEASE_FLOOR_FILE: &str = "release-floor.json";
+const MAX_RELEASE_STATE_BYTES: usize = 4096;
 
 pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::new().routes(routes!(upgrade))
@@ -92,6 +100,18 @@ async fn upgrade(
         }));
     }
 
+    let admission = AdmissionFloor::load(
+        Path::new(CURRENT_RELEASE_SECURITY),
+        &layout.release_floor,
+        from.as_deref(),
+    )
+    .map_err(|error| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            format!("release freshness floor is unavailable: {error:#}"),
+        )
+    })?;
+
     let disk = boot_disk().map_err(|e| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -112,7 +132,7 @@ async fn upgrade(
     let limits = DownloadLimits::from(&config.upgrade.download);
     let release = ReleaseDirectory::create(&layout.downloads, &version).map_err(internal)?;
     tracing::info!(from = ?from, to = req.version, url = req.url, "upgrading");
-    let verified = match fetch(&req.url, &version, &release, &limits, &trust).await {
+    let verified = match fetch(&req.url, &version, &release, &limits, &trust, &admission).await {
         Ok(verified) => verified,
         Err(error) => {
             if let Err(cleanup_error) = release.cleanup() {
@@ -238,6 +258,408 @@ impl ReleaseVersion {
     fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ReleaseOrder {
+    epoch: u64,
+    generation: u64,
+}
+
+impl ReleaseOrder {
+    fn checked(epoch: u64, generation: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=256).contains(&epoch),
+            "release epoch must be between 1 and 256"
+        );
+        anyhow::ensure!(
+            (1..=MAX_RELEASE_GENERATION).contains(&generation),
+            "release generation must be between 1 and {MAX_RELEASE_GENERATION}"
+        );
+        Ok(Self { epoch, generation })
+    }
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentReleaseSecurity {
+    format: u8,
+    version: String,
+    epoch: u64,
+    generation: u64,
+}
+
+impl CurrentReleaseSecurity {
+    fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            bytes.len() <= MAX_RELEASE_STATE_BYTES,
+            "current-image release security metadata exceeds {MAX_RELEASE_STATE_BYTES} bytes"
+        );
+        let value: Self = serde_json::from_slice(bytes)
+            .context("parsing current-image release security metadata")?;
+        anyhow::ensure!(
+            serde_json::to_vec(&value)? == bytes,
+            "current-image release security metadata is not canonical compact JSON"
+        );
+        anyhow::ensure!(
+            value.format == 1,
+            "unsupported current-image release security format"
+        );
+        ReleaseVersion::parse(&value.version)
+            .map_err(|error| anyhow::anyhow!("current-image release version: {error}"))?;
+        ReleaseOrder::checked(value.epoch, value.generation)?;
+        Ok(value)
+    }
+
+    fn order(&self) -> ReleaseOrder {
+        ReleaseOrder {
+            epoch: self.epoch,
+            generation: self.generation,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct BlessedReleaseFloor {
+    format: u8,
+    version: String,
+    epoch: u64,
+    generation: u64,
+    uki_sha256: String,
+}
+
+impl BlessedReleaseFloor {
+    fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            bytes.len() <= MAX_RELEASE_STATE_BYTES,
+            "release floor exceeds {MAX_RELEASE_STATE_BYTES} bytes"
+        );
+        let value: Self = serde_json::from_slice(bytes).context("parsing release floor")?;
+        anyhow::ensure!(
+            serde_json::to_vec(&value)? == bytes,
+            "release floor is not canonical compact JSON"
+        );
+        anyhow::ensure!(value.format == 1, "unsupported release floor format");
+        ReleaseVersion::parse(&value.version)
+            .map_err(|error| anyhow::anyhow!("release floor version: {error}"))?;
+        ReleaseOrder::checked(value.epoch, value.generation)?;
+        anyhow::ensure!(
+            value.uki_sha256.len() == 64
+                && value
+                    .uki_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "release floor has an invalid UKI SHA-256 digest"
+        );
+        Ok(value)
+    }
+
+    fn order(&self) -> ReleaseOrder {
+        ReleaseOrder {
+            epoch: self.epoch,
+            generation: self.generation,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AdmissionFloor {
+    current: CurrentReleaseSecurity,
+    blessed: Option<BlessedReleaseFloor>,
+}
+
+impl AdmissionFloor {
+    fn load(
+        current_path: &Path,
+        floor_path: &Path,
+        running_version: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let current = read_current_release_security(current_path)?;
+        anyhow::ensure!(
+            running_version == Some(current.version.as_str()),
+            "immutable release version {:?} does not match the running image version {:?}",
+            current.version,
+            running_version
+        );
+        let blessed = read_blessed_release_floor(floor_path)?;
+        if let Some(blessed) = &blessed
+            && blessed.order() == current.order()
+        {
+            anyhow::ensure!(
+                blessed.version == current.version,
+                "current image reuses blessed epoch {} generation {} for different artifacts",
+                current.epoch,
+                current.generation
+            );
+        }
+        Ok(Self { current, blessed })
+    }
+
+    #[cfg(test)]
+    fn for_test(current: ReleaseOrder, blessed: Option<ReleaseOrder>) -> Self {
+        let image = |order: ReleaseOrder| CurrentReleaseSecurity {
+            format: 1,
+            version: format!("{}-{}", order.epoch, order.generation),
+            epoch: order.epoch,
+            generation: order.generation,
+        };
+        Self {
+            current: image(current),
+            blessed: blessed.map(|order| BlessedReleaseFloor {
+                format: 1,
+                version: format!("{}-{}", order.epoch, order.generation),
+                epoch: order.epoch,
+                generation: order.generation,
+                uki_sha256: "0".repeat(64),
+            }),
+        }
+    }
+
+    fn check(&self, candidate: &ReleaseSecurity) -> Result<(), String> {
+        let candidate = ReleaseOrder::checked(candidate.epoch, candidate.generation)
+            .map_err(|error| error.to_string())?;
+        let floor = self
+            .blessed
+            .as_ref()
+            .map(BlessedReleaseFloor::order)
+            .unwrap_or(self.current.order())
+            .max(self.current.order());
+        if candidate < floor {
+            return Err(format!(
+                "release epoch {} generation {} is below the node freshness floor epoch {} generation {}",
+                candidate.epoch, candidate.generation, floor.epoch, floor.generation
+            ));
+        }
+        if candidate == floor {
+            return Err(format!(
+                "release epoch {} generation {} equals the node freshness floor and is rejected as a replay",
+                candidate.epoch, candidate.generation
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_current_release_security(path: &Path) -> anyhow::Result<CurrentReleaseSecurity> {
+    let resolved = std::fs::canonicalize(path)
+        .with_context(|| format!("resolving immutable metadata {}", path.display()))?;
+    if !cfg!(test) {
+        anyhow::ensure!(
+            resolved.starts_with("/nix/store/"),
+            "current-image release security metadata is not in the immutable Nix store"
+        );
+    }
+    let metadata = std::fs::metadata(&resolved)
+        .with_context(|| format!("checking immutable metadata {}", resolved.display()))?;
+    use std::os::unix::fs::MetadataExt as _;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "current-image release security metadata is not a file"
+    );
+    anyhow::ensure!(
+        owner_is_trusted(metadata.uid()),
+        "current-image release security metadata has an untrusted owner"
+    );
+    anyhow::ensure!(
+        metadata.mode() & 0o022 == 0,
+        "current-image release security metadata is writable by group or other users"
+    );
+    anyhow::ensure!(
+        metadata.len() <= MAX_RELEASE_STATE_BYTES as u64,
+        "current-image release security metadata is oversized"
+    );
+    let bytes = std::fs::read(&resolved)
+        .with_context(|| format!("reading immutable metadata {}", resolved.display()))?;
+    CurrentReleaseSecurity::parse(&bytes)
+}
+
+fn open_release_floor_parent(path: &Path) -> anyhow::Result<OwnedFd> {
+    anyhow::ensure!(
+        path.file_name()
+            .is_some_and(|name| name == RELEASE_FLOOR_FILE),
+        "release floor must be named {RELEASE_FLOOR_FILE}"
+    );
+    let parent = path
+        .parent()
+        .context("release floor has no parent directory")?;
+    open_secure_directory(parent)
+}
+
+fn read_blessed_release_floor(path: &Path) -> anyhow::Result<Option<BlessedReleaseFloor>> {
+    use rustix::fs::FlockOperation;
+
+    let parent = open_release_floor_parent(path)?;
+    rustix::fs::flock(&parent, FlockOperation::LockShared)
+        .context("locking release floor directory")?;
+    read_blessed_release_floor_at(&parent)
+}
+
+fn read_blessed_release_floor_at(parent: &OwnedFd) -> anyhow::Result<Option<BlessedReleaseFloor>> {
+    use rustix::fs::{FileType, Mode, OFlags};
+
+    let file = match rustix::fs::openat(
+        parent,
+        RELEASE_FLOOR_FILE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => file,
+        Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
+        Err(error) => return Err(error).context("opening release floor"),
+    };
+    let stat = rustix::fs::fstat(&file)?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+        "release floor is not a regular file"
+    );
+    anyhow::ensure!(
+        owner_is_trusted(stat.st_uid),
+        "release floor has an untrusted owner"
+    );
+    anyhow::ensure!(
+        stat.st_mode & 0o7777 == 0o600,
+        "release floor mode is not 0600"
+    );
+    anyhow::ensure!(stat.st_nlink == 1, "release floor has hard links");
+    anyhow::ensure!(
+        u64::try_from(stat.st_size).is_ok_and(|size| size <= MAX_RELEASE_STATE_BYTES as u64),
+        "release floor is oversized"
+    );
+    let mut bytes = Vec::with_capacity(usize::try_from(stat.st_size).unwrap_or(0));
+    std::fs::File::from(file)
+        .take(MAX_RELEASE_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_RELEASE_STATE_BYTES,
+        "release floor is oversized"
+    );
+    Ok(Some(BlessedReleaseFloor::parse(&bytes)?))
+}
+
+/// Record the running release after `systemd-bless-boot` has made its boot
+/// successful. The fixed image metadata supplies ordering; the booted UKI hash
+/// binds that order to the artifact that actually reached the health gate.
+pub fn bless_release(
+    current_metadata: &Path,
+    floor_path: &Path,
+    booted_uki: &Path,
+) -> anyhow::Result<()> {
+    bless_release_inner(current_metadata, floor_path, booted_uki, false)
+}
+
+fn bless_release_inner(
+    current_metadata: &Path,
+    floor_path: &Path,
+    booted_uki: &Path,
+    simulate_storage_full: bool,
+) -> anyhow::Result<()> {
+    use rustix::fs::{FileType, FlockOperation, Mode, OFlags};
+    use std::io::Write as _;
+
+    let current = read_current_release_security(current_metadata)?;
+    let expected_uki = format!("anastro_{}.efi", current.version);
+    anyhow::ensure!(
+        booted_uki
+            .file_name()
+            .is_some_and(|name| name == expected_uki.as_str()),
+        "booted UKI path does not match immutable release metadata"
+    );
+    let uki = rustix::fs::open(
+        booted_uki,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .context("opening booted UKI")?;
+    let stat = rustix::fs::fstat(&uki)?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+        "booted UKI is not a regular file"
+    );
+    anyhow::ensure!(
+        u64::try_from(stat.st_size).is_ok_and(|size| size <= MAX_UKI_BYTES as u64),
+        "booted UKI is oversized"
+    );
+    let mut hash = Sha256::new();
+    let mut reader = std::fs::File::from(uki).take(MAX_UKI_BYTES as u64 + 1);
+    let mut buffer = [0_u8; 64 << 10];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    let next = BlessedReleaseFloor {
+        format: 1,
+        version: current.version,
+        epoch: current.epoch,
+        generation: current.generation,
+        uki_sha256: data_encoding::HEXLOWER.encode(&hash.finalize()),
+    };
+
+    let parent = open_release_floor_parent(floor_path)?;
+    rustix::fs::flock(&parent, FlockOperation::LockExclusive)
+        .context("locking release floor directory")?;
+    if let Some(existing) = read_blessed_release_floor_at(&parent)? {
+        if existing.order() > next.order() {
+            anyhow::bail!(
+                "stale boot at epoch {} generation {} cannot replace blessed floor epoch {} generation {}",
+                next.epoch,
+                next.generation,
+                existing.epoch,
+                existing.generation
+            );
+        }
+        if existing.order() == next.order() {
+            anyhow::ensure!(
+                existing.version == next.version && existing.uki_sha256 == next.uki_sha256,
+                "epoch {} generation {} is already bound to different boot artifacts",
+                next.epoch,
+                next.generation
+            );
+            return Ok(());
+        }
+    }
+
+    let bytes = serde_json::to_vec(&next)?;
+    let temporary = format!(".release-floor-{}.partial", uuid::Uuid::new_v4());
+    let result = (|| -> anyhow::Result<()> {
+        let file = rustix::fs::openat(
+            &parent,
+            temporary.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from(0o600),
+        )
+        .context("creating release floor temporary file")?;
+        let mut file = std::fs::File::from(file);
+        if simulate_storage_full {
+            return Err(io::Error::from_raw_os_error(
+                rustix::io::Errno::NOSPC.raw_os_error(),
+            ))
+            .context("writing release floor");
+        }
+        file.write_all(&bytes).context("writing release floor")?;
+        file.sync_all().context("syncing release floor")?;
+        let stat = rustix::fs::fstat(&file)?;
+        anyhow::ensure!(
+            owner_is_trusted(stat.st_uid),
+            "new release floor has an untrusted owner"
+        );
+        anyhow::ensure!(
+            stat.st_mode & 0o7777 == 0o600,
+            "new release floor mode is not 0600"
+        );
+        anyhow::ensure!(stat.st_nlink == 1, "new release floor has hard links");
+        rustix::fs::renameat(&parent, temporary.as_str(), &parent, RELEASE_FLOOR_FILE)
+            .context("publishing release floor")?;
+        sync_directory(&parent).context("syncing release floor directory")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = rustix::fs::unlinkat(&parent, temporary.as_str(), rustix::fs::AtFlags::empty());
+    }
+    result
 }
 
 fn parse_persisted_release_version(raw: &str) -> anyhow::Result<ReleaseVersion> {
@@ -1429,18 +1851,25 @@ struct ReleaseTrust<'a> {
     architecture: &'a str,
 }
 
+struct ReleaseChecks<'a> {
+    trust: &'a ReleaseTrust<'a>,
+    admission: &'a AdmissionFloor,
+}
+
 async fn fetch(
     url: &str,
     version: &ReleaseVersion,
     release: &ReleaseDirectory,
     limits: &DownloadLimits,
     trust: &ReleaseTrust<'_>,
+    admission: &AdmissionFloor,
 ) -> Result<VerifiedRelease, ApiError> {
     remove_stale_partials(&release.directory).map_err(internal)?;
     let base = release_url(url)?;
-    let http = release_client(&base, limits)?;
+    let http = release_client(limits)?;
     let context = DownloadContext::new(Arc::new(FilesystemFreeSpace));
-    let operation = fetch_bounded(&http, &base, version, release, limits, context, trust);
+    let checks = ReleaseChecks { trust, admission };
+    let operation = fetch_bounded(&http, &base, version, release, limits, context, &checks);
     tokio::time::timeout(limits.total_timeout, operation)
         .await
         .map_err(|_| bad_gateway("release download exceeded its total time limit"))?
@@ -1453,8 +1882,9 @@ async fn fetch_bounded(
     release: &ReleaseDirectory,
     limits: &DownloadLimits,
     context: Arc<DownloadContext>,
-    trust: &ReleaseTrust<'_>,
+    checks: &ReleaseChecks<'_>,
 ) -> Result<VerifiedRelease, ApiError> {
+    let trust = checks.trust;
     let sums_file = download(
         http,
         base,
@@ -1577,7 +2007,7 @@ async fn fetch_bounded(
         .1
         .read_limited(MAX_UKI_BYTES)
         .map_err(|error| bad_gateway(format!("release UKI: {error}")))?;
-    validate_release_security(
+    let security = validate_release_security(
         &sums,
         &security,
         &uki,
@@ -1587,6 +2017,12 @@ async fn fetch_bounded(
         Some(trust.architecture),
     )
     .map_err(|error| bad_gateway(format!("release image security: {error}")))?;
+    checks.admission.check(&security).map_err(|error| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            format!("release freshness check failed: {error}"),
+        )
+    })?;
 
     sums_file.publish(release, "SHA256SUMS")?;
     sig_file.publish(release, "SHA256SUMS.sig")?;
@@ -1605,23 +2041,67 @@ async fn download(
     limits: &DownloadLimits,
     context: Arc<DownloadContext>,
 ) -> Result<StagedDownload, ApiError> {
-    let artifact_url = base
+    let mut artifact_url = base
         .join(name)
         .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
-    let response = tokio::time::timeout(limits.first_byte_timeout, http.get(artifact_url).send())
-        .await
-        .map_err(|_| bad_gateway(format!("fetching {name}: first-byte timeout")))?
-        .and_then(reqwest::Response::error_for_status)
+    let first_byte_deadline = tokio::time::Instant::now() + limits.first_byte_timeout;
+    let mut redirects = 0_usize;
+    let (response, declared) = loop {
+        let response =
+            tokio::time::timeout_at(first_byte_deadline, http.get(artifact_url.clone()).send())
+                .await
+                .map_err(|_| bad_gateway(format!("fetching {name}: first-byte timeout")))?
+                .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
+        let declared = check_response_headers(&response, limits, name)?;
+
+        if !is_release_redirect(response.status()) {
+            break (response, declared);
+        }
+        let location = single_header(&response, header::LOCATION, name, "Location")?
+            .ok_or_else(|| bad_gateway(format!("fetching {name}: redirect has no Location")))?;
+        let location = location.to_str().map_err(|_| {
+            bad_gateway(format!(
+                "fetching {name}: redirect Location is not valid UTF-8"
+            ))
+        })?;
+        let next = artifact_url.join(location).map_err(|error| {
+            bad_gateway(format!(
+                "fetching {name}: invalid redirect Location: {error}"
+            ))
+        })?;
+        if !next.username().is_empty() || next.password().is_some() {
+            return Err(bad_gateway(format!(
+                "fetching {name}: release redirect contains credentials"
+            )));
+        }
+        if !same_origin(base, &next) {
+            return Err(bad_gateway(format!(
+                "fetching {name}: release redirect leaves its origin"
+            )));
+        }
+        if redirects >= limits.max_redirects {
+            return Err(bad_gateway(format!(
+                "fetching {name}: too many release redirects"
+            )));
+        }
+
+        // Do not consume a redirect body. Dropping it prevents an attacker
+        // from making an unbounded body part of redirect processing.
+        drop(response);
+        artifact_url = next;
+        redirects += 1;
+    };
+    let mut response = response
+        .error_for_status()
         .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
-    check_headers(&response, limits, name)?;
-    if let Some(length) = response.content_length()
+    if let Some(length) = declared
         && length > max_bytes
     {
         return Err(bad_gateway(format!(
             "fetching {name}: Content-Length {length} exceeds the {max_bytes}-byte limit"
         )));
     }
-    if let Some(length) = response.content_length() {
+    if let Some(length) = declared {
         let current = context.total_bytes.load(Ordering::Relaxed);
         if current
             .checked_add(length)
@@ -1634,13 +2114,11 @@ async fn download(
         }
     }
 
-    let reservation = response.content_length().unwrap_or(max_bytes);
+    let reservation = declared.unwrap_or(max_bytes);
     let _reservation =
         context.reserve(&release.directory, reservation, limits.min_free_bytes, name)?;
     let (partial, file) = release.create_partial_file().map_err(internal)?;
     let mut writer = tokio::fs::File::from_std(file);
-    let declared = response.content_length();
-    let mut response = response;
     let mut bytes = 0_u64;
     let mut hash = Sha256::new();
     loop {
@@ -1703,26 +2181,7 @@ fn release_url(url: &str) -> Result<reqwest::Url, ApiError> {
     Ok(url)
 }
 
-fn release_client(
-    base: &reqwest::Url,
-    limits: &DownloadLimits,
-) -> Result<reqwest::Client, ApiError> {
-    let scheme = base.scheme().to_owned();
-    let host = base.host_str().unwrap_or_default().to_owned();
-    let port = base.port_or_known_default();
-    let max_redirects = limits.max_redirects;
-    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
-        let same_origin = attempt.url().scheme() == scheme
-            && attempt.url().host_str() == Some(host.as_str())
-            && attempt.url().port_or_known_default() == port;
-        if !same_origin {
-            attempt.error("release redirect leaves its origin")
-        } else if attempt.previous().len() > max_redirects {
-            attempt.error("too many release redirects")
-        } else {
-            attempt.follow()
-        }
-    });
+fn release_client(limits: &DownloadLimits) -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
         .no_proxy()
         .no_gzip()
@@ -1730,22 +2189,68 @@ fn release_client(
         .no_deflate()
         .no_zstd()
         .retry(reqwest::retry::never())
-        .redirect(redirect)
+        .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .connect_timeout(limits.connect_timeout)
-        .http1_max_headers(limits.max_headers)
-        .http2_max_header_list_size(limits.max_header_bytes as u32)
+        // Keep parser caps finite but above every configurable product limit.
+        // check_response_headers applies the exact configured limits.
+        .http1_max_headers(128)
+        .http2_max_header_list_size((64 << 10) + (128 * 32))
         .pool_max_idle_per_host(limits.max_concurrent)
         .build()
         .map_err(|error| internal(format!("release HTTP client: {error}")))
 }
 
-fn check_headers(
+fn is_release_redirect(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn same_origin(base: &reqwest::Url, next: &reqwest::Url) -> bool {
+    next.username().is_empty()
+        && next.password().is_none()
+        && matches!(next.scheme(), "http" | "https")
+        && next.scheme() == base.scheme()
+        && next.host_str() == base.host_str()
+        && next.port_or_known_default() == base.port_or_known_default()
+}
+
+fn single_header<'a>(
+    response: &'a reqwest::Response,
+    header: header::HeaderName,
+    name: &str,
+    display: &str,
+) -> Result<Option<&'a header::HeaderValue>, ApiError> {
+    let mut values = response.headers().get_all(header).iter();
+    let value = values.next();
+    if values.next().is_some() {
+        return Err(bad_gateway(format!(
+            "fetching {name}: response has duplicate {display} headers"
+        )));
+    }
+    Ok(value)
+}
+
+fn check_response_headers(
     response: &reqwest::Response,
     limits: &DownloadLimits,
     name: &str,
-) -> Result<(), ApiError> {
-    if response.headers().len() > limits.max_headers {
+) -> Result<Option<u64>, ApiError> {
+    if !matches!(
+        response.version(),
+        Version::HTTP_10 | Version::HTTP_11 | Version::HTTP_2
+    ) {
+        return Err(bad_gateway(format!(
+            "fetching {name}: unsupported HTTP response version"
+        )));
+    }
+    if response.headers().iter().count() > limits.max_headers {
         return Err(bad_gateway(format!("fetching {name}: too many headers")));
     }
     let bytes = response
@@ -1762,7 +2267,50 @@ fn check_headers(
             limits.max_header_bytes
         )));
     }
-    Ok(())
+    let content_length = single_header(response, header::CONTENT_LENGTH, name, "Content-Length")?;
+    let transfer_encoding = single_header(
+        response,
+        header::TRANSFER_ENCODING,
+        name,
+        "Transfer-Encoding",
+    )?;
+    if content_length.is_some() && transfer_encoding.is_some() {
+        return Err(bad_gateway(format!(
+            "fetching {name}: response has both Content-Length and Transfer-Encoding"
+        )));
+    }
+    if let Some(value) = transfer_encoding {
+        let encoding = value.to_str().map_err(|_| {
+            bad_gateway(format!(
+                "fetching {name}: Transfer-Encoding is not valid UTF-8"
+            ))
+        })?;
+        if response.version() != Version::HTTP_11 || !encoding.eq_ignore_ascii_case("chunked") {
+            return Err(bad_gateway(format!(
+                "fetching {name}: unsupported Transfer-Encoding"
+            )));
+        }
+    }
+    if response.headers().contains_key(header::CONTENT_ENCODING) {
+        return Err(bad_gateway(format!(
+            "fetching {name}: unsupported Content-Encoding"
+        )));
+    }
+    content_length
+        .map(|value| {
+            let bytes = value.as_bytes();
+            if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+                return Err(bad_gateway(format!(
+                    "fetching {name}: invalid Content-Length"
+                )));
+            }
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| bad_gateway(format!("fetching {name}: invalid Content-Length")))
+        })
+        .transpose()
 }
 
 /// Write the checked release with systemd-sysupdate.
@@ -2135,6 +2683,249 @@ mod tests {
             max_headers: 16,
             max_header_bytes: 1024,
         }
+    }
+
+    fn security_at(epoch: u64, generation: u64, uki_sha256: &str) -> ReleaseSecurity {
+        ReleaseSecurity {
+            format: 3,
+            version: "candidate".into(),
+            secure_boot: true,
+            pcrs: vec![7, 11],
+            epoch,
+            generation,
+            policy_refs: (1..=epoch)
+                .map(|value| format!("anastro-epoch-{value}"))
+                .collect(),
+            uki: "anastro_candidate.efi".into(),
+            uki_sha256: uki_sha256.into(),
+            architecture: "x86_64".into(),
+            secure_boot_certificate_sha256: "1".repeat(64),
+            pcr_public_key_sha256: "2".repeat(64),
+        }
+    }
+
+    fn order(epoch: u64, generation: u64) -> ReleaseOrder {
+        ReleaseOrder { epoch, generation }
+    }
+
+    #[test]
+    fn admission_enforces_lexicographic_epoch_and_generation() {
+        let floor = AdmissionFloor::for_test(order(4, 9), Some(order(4, 12)));
+        assert!(
+            floor
+                .check(&security_at(3, MAX_RELEASE_GENERATION, &"a".repeat(64)))
+                .unwrap_err()
+                .contains("below")
+        );
+        assert!(
+            floor
+                .check(&security_at(4, 11, &"b".repeat(64)))
+                .unwrap_err()
+                .contains("below")
+        );
+        assert!(
+            floor
+                .check(&security_at(4, 12, &"c".repeat(64)))
+                .unwrap_err()
+                .contains("replay")
+        );
+        floor.check(&security_at(4, 13, &"d".repeat(64))).unwrap();
+        // A higher epoch resets generation because ordering is (epoch, generation).
+        floor.check(&security_at(5, 1, &"e".repeat(64))).unwrap();
+    }
+
+    #[test]
+    fn equal_generation_with_different_artifacts_is_still_a_replay() {
+        let floor = AdmissionFloor::for_test(order(2, 7), None);
+        let first = security_at(2, 7, &"a".repeat(64));
+        let different = security_at(2, 7, &"b".repeat(64));
+        assert!(floor.check(&first).is_err());
+        assert!(floor.check(&different).is_err());
+    }
+
+    fn blessing_fixture(
+        root: &Path,
+        version: &str,
+        epoch: u64,
+        generation: u64,
+        uki: &[u8],
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let current = root.join("production-image");
+        let metadata = CurrentReleaseSecurity {
+            format: 1,
+            version: version.into(),
+            epoch,
+            generation,
+        };
+        std::fs::write(&current, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let booted = root.join(format!("anastro_{version}.efi"));
+        std::fs::write(&booted, uki).unwrap();
+        let floor = root.join(RELEASE_FLOOR_FILE);
+        (current, floor, booted)
+    }
+
+    fn write_floor(path: &Path, floor: &BlessedReleaseFloor) {
+        std::fs::write(path, serde_json::to_vec(floor).unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn blessing_is_atomic_durable_and_idempotent_after_a_crash_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp_root(&temp);
+        let (current, floor, booted) = blessing_fixture(&root, "2", 3, 8, b"booted-uki");
+
+        // Download, staging, reboot request, or a crash before blessing never creates the floor.
+        assert!(read_blessed_release_floor(&floor).unwrap().is_none());
+        bless_release(&current, &floor, &booted).unwrap();
+        let first = std::fs::read(&floor).unwrap();
+        assert_eq!(
+            std::fs::metadata(&floor).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        }));
+
+        // A crash after systemd blessed the boot is retried on the next boot.
+        bless_release(&current, &floor, &booted).unwrap();
+        assert_eq!(std::fs::read(&floor).unwrap(), first);
+    }
+
+    #[test]
+    fn floor_symlinks_and_torn_state_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp_root(&temp);
+        let (current, floor, booted) = blessing_fixture(&root, "2", 2, 2, b"uki");
+        let outside = root.join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        symlink(&outside, &floor).unwrap();
+        assert!(bless_release(&current, &floor, &booted).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+
+        std::fs::remove_file(&floor).unwrap();
+        std::fs::write(&floor, br#"{"format":1,"version":"2""#).unwrap();
+        std::fs::set_permissions(&floor, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_blessed_release_floor(&floor).is_err());
+        assert!(bless_release(&current, &floor, &booted).is_err());
+    }
+
+    #[test]
+    fn disk_full_before_publish_preserves_the_previous_floor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp_root(&temp);
+        let (current, floor, booted) = blessing_fixture(&root, "2", 2, 3, b"new-uki");
+        let previous = BlessedReleaseFloor {
+            format: 1,
+            version: "1".into(),
+            epoch: 2,
+            generation: 2,
+            uki_sha256: "a".repeat(64),
+        };
+        write_floor(&floor, &previous);
+        let before = std::fs::read(&floor).unwrap();
+
+        let error = bless_release_inner(&current, &floor, &booted, true).unwrap_err();
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(rustix::io::Errno::NOSPC.raw_os_error())
+        );
+        assert_eq!(std::fs::read(&floor).unwrap(), before);
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        }));
+    }
+
+    #[test]
+    fn open_floor_descriptor_survives_parent_path_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp_root(&temp);
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let original = BlessedReleaseFloor {
+            format: 1,
+            version: "2".into(),
+            epoch: 2,
+            generation: 4,
+            uki_sha256: "a".repeat(64),
+        };
+        write_floor(&state.join(RELEASE_FLOOR_FILE), &original);
+        let directory = open_secure_directory(&state).unwrap();
+
+        let moved = root.join("state-moved");
+        std::fs::rename(&state, &moved).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        let replacement = BlessedReleaseFloor {
+            generation: 1,
+            uki_sha256: "b".repeat(64),
+            ..original.clone()
+        };
+        write_floor(&state.join(RELEASE_FLOOR_FILE), &replacement);
+
+        let read = read_blessed_release_floor_at(&directory).unwrap().unwrap();
+        assert_eq!(read.generation, 4);
+        assert_eq!(read.uki_sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn stale_boot_cannot_bless_over_a_newer_floor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp_root(&temp);
+        let (current, floor, booted) = blessing_fixture(&root, "old", 1, 2, b"old-uki");
+        let newer = BlessedReleaseFloor {
+            format: 1,
+            version: "new".into(),
+            epoch: 1,
+            generation: 9,
+            uki_sha256: "f".repeat(64),
+        };
+        write_floor(&floor, &newer);
+        let before = std::fs::read(&floor).unwrap();
+
+        let error = bless_release(&current, &floor, &booted).unwrap_err();
+        assert!(error.to_string().contains("stale boot"), "{error:#}");
+        assert_eq!(std::fs::read(&floor).unwrap(), before);
+    }
+
+    #[test]
+    fn concurrent_blessing_writers_do_not_lose_or_corrupt_the_floor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp_root(&temp);
+        let (current, floor, booted) = blessing_fixture(&root, "4", 2, 10, b"same-uki");
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut writers = Vec::new();
+        for _ in 0..2 {
+            let current = current.clone();
+            let floor = floor.clone();
+            let booted = booted.clone();
+            let barrier = Arc::clone(&barrier);
+            writers.push(std::thread::spawn(move || {
+                barrier.wait();
+                bless_release(&current, &floor, &booted)
+            }));
+        }
+        barrier.wait();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        let floor = read_blessed_release_floor(&floor).unwrap().unwrap();
+        assert_eq!(floor.order(), order(2, 10));
+        assert_eq!(
+            floor.uki_sha256,
+            data_encoding::HEXLOWER.encode(&Sha256::digest(b"same-uki"))
+        );
     }
 
     #[test]
@@ -2557,6 +3348,10 @@ mod download_tests {
         }
     }
 
+    fn order(epoch: u64, generation: u64) -> ReleaseOrder {
+        ReleaseOrder { epoch, generation }
+    }
+
     fn test_release(temp: &tempfile::TempDir) -> ReleaseDirectory {
         ReleaseDirectory::create(
             &temp.path().canonicalize().unwrap().join("downloads"),
@@ -2593,6 +3388,65 @@ mod download_tests {
         )
     }
 
+    async fn raw_sequence_server(
+        responses: Vec<Vec<(Duration, Vec<u8>)>>,
+    ) -> (reqwest::Url, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            for chunks in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = [0_u8; 2048];
+                let _ = socket.read(&mut request).await;
+                for (delay, bytes) in chunks {
+                    tokio::time::sleep(delay).await;
+                    if socket.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        (
+            reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
+            task,
+        )
+    }
+
+    async fn hanging_redirect_server() -> (reqwest::Url, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut redirect, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = redirect.read(&mut request).await;
+            redirect
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            let (mut terminal, _) = listener.accept().await.unwrap();
+            let _ = terminal.read(&mut request).await;
+            terminal
+                .write_all(&response(
+                    "Content-Length: 8\r\nConnection: close\r\n",
+                    b"12345678",
+                ))
+                .await
+                .unwrap();
+            let _ = terminal.shutdown().await;
+            drop(redirect);
+        });
+        (
+            reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
+            task,
+        )
+    }
+
     fn response(headers: &str, body: &[u8]) -> Vec<u8> {
         let mut response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n").into_bytes();
         response.extend_from_slice(body);
@@ -2605,7 +3459,7 @@ mod download_tests {
         limits: &DownloadLimits,
         free: u64,
     ) -> Result<StagedDownload, ApiError> {
-        let client = release_client(base, limits).unwrap();
+        let client = release_client(limits).unwrap();
         let context = DownloadContext::new(Arc::new(FixedFree(free)));
         download(
             &client,
@@ -2617,6 +3471,16 @@ mod download_tests {
             context,
         )
         .await
+    }
+
+    async fn raw_rejection(response: Vec<u8>) -> String {
+        let (base, server) = raw_server(vec![(Duration::ZERO, response)], 1).await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let message = error(test_download(&base, &release, &limits(), 1024).await);
+        assert!(partials(&release).is_empty());
+        server.abort();
+        message
     }
 
     fn error(result: Result<StagedDownload, ApiError>) -> String {
@@ -2754,7 +3618,7 @@ mod download_tests {
         let temp = tempfile::tempdir().unwrap();
         let release = test_release(&temp);
         let message = error(test_download(&base, &release, &limits(), 1024).await);
-        assert!(message.contains("error following redirect"), "{message}");
+        assert!(message.contains("too many release redirects"), "{message}");
         server.abort();
     }
 
@@ -2773,9 +3637,255 @@ mod download_tests {
         let temp = tempfile::tempdir().unwrap();
         let release = test_release(&temp);
         let message = error(test_download(&base, &release, &limits(), 1024).await);
-        assert!(message.contains("error following redirect"), "{message}");
+        assert!(
+            message.contains("release redirect leaves its origin"),
+            "{message}"
+        );
         server.abort();
         other_server.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_same_origin_redirect_is_accepted() {
+        let first = b"HTTP/1.1 302 Found\r\nLocation: /one\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let second = b"HTTP/1.1 307 Temporary Redirect\r\nLocation: final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let body = b"12345678";
+        let (base, server) = raw_sequence_server(vec![
+            vec![(Duration::ZERO, first)],
+            vec![(Duration::ZERO, second)],
+            vec![(
+                Duration::ZERO,
+                response("Content-Length: 8\r\nConnection: close\r\n", body),
+            )],
+        ])
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+
+        let staged = test_download(&base, &release, &limits(), 1024)
+            .await
+            .unwrap();
+
+        assert_eq!(staged.read().unwrap(), body);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_body_is_not_drained() {
+        let (base, server) = hanging_redirect_server().await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.first_byte_timeout = Duration::from_secs(1);
+
+        let staged = tokio::time::timeout(
+            Duration::from_secs(2),
+            test_download(&base, &release, &limits, 1024),
+        )
+        .await
+        .expect("redirect body was drained")
+        .unwrap();
+
+        assert_eq!(staged.read().unwrap(), b"12345678");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_byte_deadline_is_shared_by_redirects() {
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (base, server) = raw_sequence_server(vec![
+            vec![(Duration::from_millis(35), redirect.clone())],
+            vec![(Duration::from_millis(35), redirect)],
+            vec![(
+                Duration::from_millis(35),
+                response("Content-Length: 0\r\nConnection: close\r\n", b""),
+            )],
+        ])
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.first_byte_timeout = Duration::from_millis(80);
+
+        let message = error(test_download(&base, &release, &limits, 1024).await);
+
+        assert!(message.contains("first-byte timeout"), "{message}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_intermediate_header_bytes_are_rejected_by_configured_limit() {
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: /final\r\nX-Pad: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "x".repeat(128)
+        )
+        .into_bytes();
+        let (base, server) = raw_sequence_server(vec![
+            vec![(Duration::ZERO, redirect)],
+            vec![(
+                Duration::ZERO,
+                response("Content-Length: 0\r\nConnection: close\r\n", b""),
+            )],
+        ])
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.max_header_bytes = 64;
+
+        let message = error(test_download(&base, &release, &limits, 1024).await);
+
+        assert!(message.contains("response headers exceed the 64-byte limit"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn too_many_intermediate_headers_are_rejected_by_configured_limit() {
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /final\r\nX-One: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (base, server) = raw_sequence_server(vec![
+            vec![(Duration::ZERO, redirect)],
+            vec![(
+                Duration::ZERO,
+                response("Content-Length: 0\r\nConnection: close\r\n", b""),
+            )],
+        ])
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.max_headers = 3;
+
+        let message = error(test_download(&base, &release, &limits, 1024).await);
+
+        assert!(message.contains("too many headers"), "{message}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn redirect_with_credentials_is_rejected() {
+        let (base, server) = raw_server(
+            vec![(
+                Duration::ZERO,
+                b"HTTP/1.1 302 Found\r\nLocation: http://user:secret@example.com/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            )],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+
+        let message = error(test_download(&base, &release, &limits(), 1024).await);
+
+        assert!(
+            message.contains("redirect contains credentials"),
+            "{message}"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn redirect_origin_normalization_matches_effective_origin() {
+        let base = reqwest::Url::parse("http://example.com/releases/").unwrap();
+        let same = reqwest::Url::parse("http://example.com:80/next#part").unwrap();
+        let credentials = reqwest::Url::parse("http://user:pass@example.com:80/next").unwrap();
+        let other_scheme = reqwest::Url::parse("https://example.com/next").unwrap();
+        let other_port = reqwest::Url::parse("http://example.com:81/next").unwrap();
+        let non_http = reqwest::Url::parse("file://example.com/next").unwrap();
+
+        assert!(same_origin(&base, &same));
+        assert!(!same_origin(&base, &credentials));
+        assert!(!same_origin(&base, &other_scheme));
+        assert!(!same_origin(&base, &other_port));
+        assert!(!same_origin(&base, &non_http));
+    }
+
+    #[tokio::test]
+    async fn malformed_and_non_http_redirect_locations_are_rejected() {
+        for location in ["http://[::1", "file://example.com/release"] {
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            let (base, server) = raw_server(vec![(Duration::ZERO, redirect)], 1).await;
+            let temp = tempfile::tempdir().unwrap();
+            let release = test_release(&temp);
+
+            let message = error(test_download(&base, &release, &limits(), 1024).await);
+
+            assert!(
+                message.contains("invalid redirect Location")
+                    || message.contains("release redirect leaves its origin"),
+                "{message}"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_location_is_rejected_before_redirect_processing() {
+        let message = raw_rejection(
+            b"HTTP/1.1 302 Found\r\nLocation: /one\r\nLocation: /two\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(message.contains("duplicate Location headers"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_content_length_is_rejected() {
+        let message = raw_rejection(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(
+            message.contains("duplicate Content-Length headers"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_framing_is_rejected() {
+        let message = raw_rejection(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(
+            message.contains("both Content-Length and Transfer-Encoding")
+                || message.contains("fetching artifact:"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_transfer_and_content_encodings_are_rejected() {
+        let transfer = raw_rejection(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(
+            transfer.contains("unsupported Transfer-Encoding"),
+            "{transfer}"
+        );
+
+        let content = raw_rejection(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(
+            content.contains("unsupported Content-Encoding"),
+            "{content}"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_headers_and_unsupported_response_versions_are_rejected() {
+        let malformed = raw_rejection(
+            b"HTTP/1.1 200 OK\r\nBad Header: value\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(malformed.contains("fetching artifact:"), "{malformed}");
+
+        let version = raw_rejection(b"HTTP/0.9 200 OK\r\n\r\n".to_vec()).await;
+        assert!(version.contains("fetching artifact:"), "{version}");
     }
 
     #[tokio::test]
@@ -2865,6 +3975,13 @@ mod download_tests {
             pcr_public_key: b"",
             architecture: "x86_64",
         };
+        let admission = AdmissionFloor::for_test(
+            ReleaseOrder {
+                epoch: 1,
+                generation: 1,
+            },
+            None,
+        );
 
         let error = fetch(
             base.as_str(),
@@ -2872,6 +3989,7 @@ mod download_tests {
             &release,
             &limits,
             &trust,
+            &admission,
         )
         .await
         .unwrap_err();
@@ -2909,7 +4027,7 @@ mod download_tests {
     }
 
     #[tokio::test]
-    async fn content_encoding_is_never_decompressed() {
+    async fn content_encoding_is_rejected() {
         let body = b"not-gzip";
         let (base, server) = raw_server(
             vec![(
@@ -2921,10 +4039,12 @@ mod download_tests {
         .await;
         let temp = tempfile::tempdir().unwrap();
         let release = test_release(&temp);
-        let staged = test_download(&base, &release, &limits(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(staged.read().unwrap(), body);
+        let message = error(test_download(&base, &release, &limits(), 1024).await);
+        assert!(
+            message.contains("unsupported Content-Encoding"),
+            "{message}"
+        );
+        assert!(partials(&release).is_empty());
         server.abort();
     }
 
@@ -2944,6 +4064,25 @@ mod download_tests {
         limits.max_header_bytes = 8;
         let message = error(test_download(&base, &release, &limits, 1024).await);
         assert!(message.contains("response headers exceed"), "{message}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn terminal_response_header_count_is_bounded() {
+        let (base, server) = raw_server(
+            vec![(
+                Duration::ZERO,
+                response("X-One: 1\r\nContent-Length: 0\r\n", b""),
+            )],
+            1,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let release = test_release(&temp);
+        let mut limits = limits();
+        limits.max_headers = 1;
+        let message = error(test_download(&base, &release, &limits, 1024).await);
+        assert!(message.contains("too many headers"), "{message}");
         server.abort();
     }
 
@@ -2990,7 +4129,7 @@ mod download_tests {
         let uki = include_bytes!("../../../config/tests/signed-uki-x86_64.efi").to_vec();
         let uki_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&uki));
         let mut security = format!(
-            r#"{{"format":2,"version":"{version}","secure_boot":true,"pcrs":[7,11],"epoch":1,"policy_refs":["anastro-epoch-1"],"uki":"anastro_{version}.efi","uki_sha256":"{uki_hash}","architecture":"x86_64","secure_boot_certificate_sha256":"0062eb4bce2d3b852916020d71087c22611b27394e60927ff5fbfaa9660ed482","pcr_public_key_sha256":"bf934d16de703a06e50a36850868c3d2e9f2940c2c6d15fe5924143ca1d6edf9"}}"#
+            r#"{{"format":3,"version":"{version}","secure_boot":true,"pcrs":[7,11],"epoch":1,"generation":2,"policy_refs":["anastro-epoch-1"],"uki":"anastro_{version}.efi","uki_sha256":"{uki_hash}","architecture":"x86_64","secure_boot_certificate_sha256":"0062eb4bce2d3b852916020d71087c22611b27394e60927ff5fbfaa9660ed482","pcr_public_key_sha256":"bf934d16de703a06e50a36850868c3d2e9f2940c2c6d15fe5924143ca1d6edf9"}}"#
         )
         .into_bytes();
         security.extend(std::iter::repeat_n(b' ', security_padding));
@@ -3034,8 +4173,11 @@ mod download_tests {
 
     fn release_limits() -> DownloadLimits {
         DownloadLimits {
-            max_artifact_bytes: 4096,
-            max_release_bytes: 16384,
+            // A real pinned systemd-stub UKI is larger than the retired
+            // trivial EFI fixture. These are test-local ceilings; production
+            // network limits and their hard bounds are unchanged.
+            max_artifact_bytes: 256 << 10,
+            max_release_bytes: 512 << 10,
             max_manifest_bytes: 4096,
             ..limits()
         }
@@ -3067,13 +4209,28 @@ mod download_tests {
         ReleaseDirectory,
         JoinHandle<()>,
     ) {
+        fetch_test_release_at_floor(root, files, signer, limits, order(1, 1), None).await
+    }
+
+    async fn fetch_test_release_at_floor(
+        root: &Path,
+        files: HashMap<String, Vec<u8>>,
+        signer: String,
+        limits: &DownloadLimits,
+        current: ReleaseOrder,
+        blessed: Option<ReleaseOrder>,
+    ) -> (
+        Result<VerifiedRelease, ApiError>,
+        ReleaseDirectory,
+        JoinHandle<()>,
+    ) {
         let (base, server) = release_server(files).await;
         let release = ReleaseDirectory::create(
             &root.join("downloads"),
             &ReleaseVersion::parse("7").unwrap(),
         )
         .unwrap();
-        let client = release_client(&base, limits).unwrap();
+        let client = release_client(limits).unwrap();
         let context = DownloadContext::new(Arc::new(FixedFree(1 << 20)));
         let operator_keys = [signer];
         let trust = ReleaseTrust {
@@ -3084,6 +4241,11 @@ mod download_tests {
             ),
             architecture: "x86_64",
         };
+        let admission = AdmissionFloor::for_test(current, blessed);
+        let checks = ReleaseChecks {
+            trust: &trust,
+            admission: &admission,
+        };
         let result = fetch_bounded(
             &client,
             &base,
@@ -3091,7 +4253,7 @@ mod download_tests {
             &release,
             limits,
             context,
-            &trust,
+            &checks,
         )
         .await;
         (result, release, server)
@@ -3139,6 +4301,26 @@ mod download_tests {
         assert!(release.path().join(RELEASE_SECURITY_FILE).is_file());
         assert!(partials(&release).is_empty());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn freshness_rejection_precedes_release_publication() {
+        for (floor, expected) in [(order(1, 3), "below"), (order(1, 2), "replay")] {
+            let (files, signer) = signed_release(true, false, 0);
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let (result, release, server) =
+                fetch_test_release_at_floor(&root, files, signer, &release_limits(), floor, None)
+                    .await;
+            let error = result.unwrap_err();
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert!(
+                error.detail.unwrap().contains(expected),
+                "expected {expected} freshness failure"
+            );
+            assert_eq!(std::fs::read_dir(release.path()).unwrap().count(), 0);
+            server.abort();
+        }
     }
 
     #[test]

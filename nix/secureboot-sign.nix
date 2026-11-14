@@ -20,6 +20,7 @@
   ukiFile,
   architecture,
   epoch,
+  generation,
   version,
 }:
 
@@ -252,9 +253,31 @@ writeShellApplication {
       # The verifier pins the whole certificate, not only its public key.
       db_sha256=$(openssl x509 -in ${publicKeys}/db.crt -outform DER | sha256sum | cut -d' ' -f1)
       pcr_sha256=$(sha256sum "$work/pcr-public.pub" | cut -d' ' -f1)
-      cat >"$output/ANASTRO-SECURITY.json" <<EOF
-    {"format":2,"version":"${version}","secure_boot":true,"pcrs":[7,11],"epoch":${toString epoch},"policy_refs":[$(seq 1 ${toString epoch} | sed 's/.*/"anastro-epoch-&"/' | paste -sd,)],"uki":"${ukiFile}","uki_sha256":"$uki_sha256","architecture":"${architecture}","secure_boot_certificate_sha256":"$db_sha256","pcr_public_key_sha256":"$pcr_sha256"}
-    EOF
+      python3 - "$output/ANASTRO-SECURITY.json" "$uki_sha256" "$db_sha256" "$pcr_sha256" \
+        ${lib.escapeShellArgs [ version ukiFile architecture (toString epoch) (toString generation) ]} <<'PY'
+    import json
+    import sys
+
+    path, uki_sha256, db_sha256, pcr_sha256, version, uki, architecture, epoch, generation = sys.argv[1:]
+    epoch = int(epoch)
+    generation = int(generation)
+    metadata = {
+        "format": 3,
+        "version": version,
+        "secure_boot": True,
+        "pcrs": [7, 11],
+        "epoch": epoch,
+        "generation": generation,
+        "policy_refs": [f"anastro-epoch-{value}" for value in range(1, epoch + 1)],
+        "uki": uki,
+        "uki_sha256": uki_sha256,
+        "architecture": architecture,
+        "secure_boot_certificate_sha256": db_sha256,
+        "pcr_public_key_sha256": pcr_sha256,
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(metadata, f, separators=(",", ":"))
+    PY
       rm -f "$output/SHA256SUMS" "$output/SHA256SUMS.sig"
       (cd "$output" && sha256sum -- * >SHA256SUMS)
     }

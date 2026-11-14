@@ -80,6 +80,7 @@ in
       "2".anastro.image.epoch = 2;
       "3" = {
         anastro.image.epoch = 2;
+        anastro.image.generation = 2;
         systemd.services.anastro-healthy.script = pkgs.lib.mkForce "exit 1";
       };
     };

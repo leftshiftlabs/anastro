@@ -582,6 +582,13 @@ with subtest("upgrade: every node moves to image version 2, leader last, and kee
         m.succeed("[ \"$(ls /sys/dev/block/$(mountpoint -d /usr)/slaves | sort | xargs)\" = 'vda4 vda5' ]")
         # Blessed: systemd-bless-boot dropped the boot counter from its name.
         m.succeed("test -e /efi/EFI/Linux/anastro_2.efi")
+        m.wait_until_succeeds(
+            "test \"$(jq -r '[.format,.version,.epoch,.generation,.uki_sha256] | @tsv'"
+            " /var/lib/anastro-node/release-floor.json)\" = \"1\t2\t2\t1\t$(sha256sum"
+            " /efi/EFI/Linux/anastro_2.efi | cut -d' ' -f1)\"",
+            timeout=120,
+        )
+        m.succeed("[ \"$(stat -c '%U:%G:%a' /var/lib/anastro-node/release-floor.json)\" = root:root:600 ]")
         # Of epoch 2: once healthy, /var's key is sealed again for it, so
         # version 1's UKI no longer opens /var.
         m.wait_until_succeeds(

@@ -2,33 +2,42 @@
 set -euo pipefail
 
 repo=$(git rev-parse --show-toplevel)
-fixture_dir=$(mktemp -d)
-trap 'rm -rf "$fixture_dir"' EXIT
+mode=${1:-write}
+case "$mode" in
+  write|check) ;;
+  *) echo "usage: $0 [write|check]" >&2; exit 2 ;;
+esac
 
-build_fixture() {
-  local architecture=$1
-  local target=$2
-  local work="$fixture_dir/$architecture"
-  mkdir "$work"
-  "${ANASTRO_FIXTURE_CLANG:?run under nix develop}" \
-    --target="$target" -fuse-ld=lld -nostdlib \
-    -Wl,/subsystem:efi_application -Wl,/entry:efi_main -Wl,/timestamp:0 \
-    -o "$work/base.efi" crates/config/tests/fixture-efi.c
-  llvm-objcopy \
-    --add-section .pcrsig=crates/config/tests/fixture-pcrsig.json \
-    --set-section-flags .pcrsig=alloc,load,readonly,data \
-    --add-section .pcrpkey=nix/dev/secureboot/public/tpm2-pcr-public-key.pem \
-    --set-section-flags .pcrpkey=alloc,load,readonly,data \
-    "$work/base.efi" "$work/pcr.efi"
-  osslsigncode sign \
-    -certs nix/dev/secureboot/public/db.crt \
-    -key nix/dev/secureboot/private/db.key \
-    -h sha256 -time 0 \
-    -in "$work/pcr.efi" \
-    -out "$work/signed.efi"
-  install -m 0644 "$work/signed.efi" "crates/config/tests/signed-uki-$architecture.efi"
-}
+# systemd-measure is a Linux binary. Build on the configured pinned
+# aarch64-linux builder, which can generate both PE architectures because the
+# x86_64 stub is an ordinary derivation input.
+output=$(nix build --impure --no-link --print-out-paths --expr "
+  let
+    f = builtins.getFlake \"path:$repo\";
+    keys = builtins.path {
+      path = $repo/nix/dev/secureboot;
+      name = \"anastro-m7-fixture-keys\";
+    };
+  in import $repo/crates/config/tests/signed-uki-fixtures.nix {
+    pkgs = f.inputs.nixpkgs.legacyPackages.aarch64-linux;
+    x86Systemd = f.inputs.nixpkgs.legacyPackages.x86_64-linux.systemd;
+    inherit keys;
+  }")
 
-cd "$repo"
-build_fixture x86_64 x86_64-pc-windows-msvc
-build_fixture aarch64 aarch64-pc-windows-msvc
+files=(
+  signed-uki-aarch64.efi
+  signed-uki-x86_64.efi
+  signed-uki-x86_64-stale-linux.efi
+  signed-uki-x86_64-stale-pcrsig.efi
+  signed-uki-x86_64-zero-policy.efi
+)
+for file in "${files[@]}"; do
+  target="$repo/crates/config/tests/$file"
+  if [ "$mode" = check ]; then
+    cmp "$output/$file" "$target"
+  else
+    install -m 0644 "$output/$file" "$target"
+  fi
+done
+
+echo "signed UKI fixture regeneration $mode passed"

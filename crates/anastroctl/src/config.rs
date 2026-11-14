@@ -603,7 +603,7 @@ mod tests {
 
         let uki_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(uki));
         let security = format!(
-            r#"{{"format":2,"version":"1","secure_boot":true,"pcrs":[7,11],"epoch":1,"policy_refs":["anastro-epoch-1"],"uki":"anastro_1.efi","uki_sha256":"{uki_hash}","architecture":"x86_64","secure_boot_certificate_sha256":"0062eb4bce2d3b852916020d71087c22611b27394e60927ff5fbfaa9660ed482","pcr_public_key_sha256":"bf934d16de703a06e50a36850868c3d2e9f2940c2c6d15fe5924143ca1d6edf9"}}"#
+            r#"{{"format":3,"version":"1","secure_boot":true,"pcrs":[7,11],"epoch":1,"generation":1,"policy_refs":["anastro-epoch-1"],"uki":"anastro_1.efi","uki_sha256":"{uki_hash}","architecture":"x86_64","secure_boot_certificate_sha256":"0062eb4bce2d3b852916020d71087c22611b27394e60927ff5fbfaa9660ed482","pcr_public_key_sha256":"bf934d16de703a06e50a36850868c3d2e9f2940c2c6d15fe5924143ca1d6edf9"}}"#
         );
         let files: [(&str, &[u8]); 4] = [
             ("anastro_1.efi", uki),
@@ -663,6 +663,45 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("PE/COFF"), "{error:#}");
+        assert!(!release.path().join("SHA256SUMS.sig").exists());
+    }
+
+    #[test]
+    fn release_signer_requires_a_generation() {
+        use sha2::{Digest as _, Sha256};
+
+        let release = tempfile::tempdir().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write_test_release(
+            release.path(),
+            include_bytes!("../../config/tests/signed-uki-x86_64.efi"),
+        );
+        let security_path = release.path().join(RELEASE_SECURITY_FILE);
+        let security = std::fs::read_to_string(&security_path)
+            .unwrap()
+            .replace("\"generation\":1,", "");
+        std::fs::write(&security_path, &security).unwrap();
+        let mut sums = std::fs::read_to_string(release.path().join("SHA256SUMS")).unwrap();
+        let line = sums
+            .lines()
+            .find(|line| line.ends_with(RELEASE_SECURITY_FILE))
+            .unwrap()
+            .to_owned();
+        let replacement = format!(
+            "{}  {RELEASE_SECURITY_FILE}",
+            data_encoding::HEXLOWER.encode(&Sha256::digest(security.as_bytes()))
+        );
+        sums = sums.replace(&line, &replacement);
+        std::fs::write(release.path().join("SHA256SUMS"), sums).unwrap();
+
+        let error = sign_release(
+            &SecretKey::generate(),
+            release.path(),
+            &root.join("nix/dev/secureboot/public/db.crt"),
+            &root.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("generation"), "{error:#}");
         assert!(!release.path().join("SHA256SUMS.sig").exists());
     }
 

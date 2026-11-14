@@ -11,8 +11,8 @@ Postgres major upgrades.
 
 ## Upgrade the OS
 
-1. [Build and sign a release](/operate/build-images/#releases) with a later `version`, and the
-   same Secure Boot keys as the installer.
+1. [Build and sign a release](/operate/build-images/#releases) with a higher signed generation, and
+   the same Secure Boot keys as the installer. `version` is only a label.
 
 2. Serve the release directory over HTTP or HTTPS from somewhere every node can reach, for
    example:
@@ -56,12 +56,29 @@ installer, keep quorum, and let data return from peers and backups.
 
 Each node keeps two versions: the one it runs and the one before.
 
-### Downgrades
+### Release freshness and downgrades
 
-Releases of the same `epoch` can replace each other. A release with a higher
-epoch can't be undone: once a node has booted it and found it healthy, it reseals `/var` so that no
-release of an earlier epoch opens it. Raise `anastro.image.epoch` for a release, such as a security
-fix, that older ones must never replace.
+Every production image and signed release has an `epoch` and `generation`. Nodes compare them
+lexicographically. A candidate must be newer than both the immutable running-image value and the
+highest healthy, blessed release recorded on that node. Equal values are replay attempts, even if
+the artifacts differ. Raise `generation` for each release in an epoch. A higher epoch may restart
+at generation 1.
+
+After `anastro-healthy` passes and `systemd-bless-boot` succeeds, the node records the tuple,
+version, and booted UKI hash in `/var/lib/anastro-node/release-floor.json`. It writes a root-owned
+0600 temporary file, syncs it, renames it over the old state, and syncs the directory. A malformed,
+symlinked, replaced, or weaker state fails closed. A crash before blessing leaves the old floor; a
+crash after blessing retries the idempotent write on the next boot. The immutable image value means
+restoring an older state file cannot lower the running node's floor.
+
+The floor is on the mutable `/var` disk, not in TPM NV storage. An unprivileged process cannot
+change it. Root, physical disk rollback, or reinstalling an older signed image and its old `/var`
+snapshot remain outside this boundary. Reinstall from the intended current installer; a new or
+wiped node starts from that image's immutable tuple.
+
+A higher epoch also reseals `/var`, so no release from an earlier epoch can open it. Raise the epoch
+for a security boundary that must also be enforced during unseal. Ordinary releases raise only the
+generation.
 
 DWFS journal format 2 has its own local pathname, `journal.v2`. On first open, the writer keeps the
 previous contents in `journal.v1` and replaces the old `journal` pathname with a rollback guard.

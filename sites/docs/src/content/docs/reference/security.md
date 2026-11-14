@@ -33,6 +33,7 @@ node's TPM. There is no passphrase and no recovery key, so **a node needs a TPM*
 | PCR 7 | The Secure Boot state: on, and the enrolled PK, KEK, db and dbx. |
 | PCR 11, by a signed policy | The UKI as measured at boot, signed by the image's PCR key. Any UKI that key signed opens `/var`; nothing else does. |
 | An epoch | A release raises `anastro.image.epoch` when older ones mustn't come back (a security fix). Once a node blesses a release of a later epoch, `/var` is resealed and no earlier release opens it: downgrades are refused. |
+| A generation | Every public release increments `anastro.image.generation`. Nodes reject a signed release unless its `(epoch, generation)` is newer than the immutable running image and the highest healthy, blessed release recorded on the node. Version strings do not order releases. |
 
 So `/var` opens only on the machine that sealed it, with Secure Boot on, booting a UKI signed
 with the image's keys. A new TPM, or a firmware or dbx update that changes PCR 7, leaves it
@@ -59,8 +60,9 @@ Nodes take configs and OS releases only when signed by an **operator key** (Ed25
 - Rotating operator keys is an ordinary `anastroctl cluster apply`, signed by an old key.
 - `anastroctl cluster release sign <dir>` requires the configured Secure Boot db certificate and PCR
   public key. It verifies the UKI's PE architecture, Authenticode signature, `.pcrsig`, and every
-  manifest hash before signing `SHA256SUMS`. A node repeats those checks against the trust material
-  built into its production image before writing the release to its inactive slot.
+  manifest hash before signing `SHA256SUMS`. Format 3 security metadata must contain a canonical,
+  bounded generation. A node repeats those checks and the freshness-floor comparison against trust
+  material built into its production image before publishing any staging file.
 - Operator keys are also admins of the node API (`anastroctl --as-operator`), without the
   database. On the cluster API they may only list and drain nodes and hosts.
 

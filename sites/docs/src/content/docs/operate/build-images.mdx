@@ -47,7 +47,7 @@ Write the raw installer to a stick, replacing `/dev/sdX` with the stick (this er
 sudo dd if=result/anastro-installer.raw of=/dev/sdX bs=4M conv=fsync
 ```
 
-## Set the version, epoch and keys
+## Set the version, epoch, generation and keys
 
 The flake's production node configurations default to version `1` and require public Secure Boot
 keys. To supply your keys and version, extend the configuration from a small file kept outside
@@ -55,18 +55,18 @@ the repository:
 
 ```nix
 # node-image.nix
-{ arch ? "x86_64", version, publicKeys ? null }:
+{ arch ? "x86_64", version, generation, epoch ? 1, publicKeys ? null }:
 let
   anastro = builtins.getFlake "git+file:///path/to/anastro";
   node = anastro.nixosConfigurations."node-${arch}".extendModules {
-    modules = [ { anastro.image = { inherit version; secureBoot.publicKeys = publicKeys; }; } ];
+    modules = [ { anastro.image = { inherit version epoch generation; secureBoot.publicKeys = publicKeys; }; } ];
   };
 in
 node.config.system.build
 ```
 
 ```sh
-nix build --impure -f node-image.nix --argstr version 2 \
+nix build --impure -f node-image.nix --argstr version 2 --arg generation 2 \
   --arg publicKeys /secure/anastro-keys/public installer -o result-unsigned
 ```
 
@@ -76,6 +76,7 @@ nix build --impure -f node-image.nix --argstr version 2 \
 |---|---|---|
 | `version` | `"1"` | The image's version: in the UKI's name and the partition labels, and what `anastroctl cluster upgrade --version` names |
 | `epoch` | `1` | Raise it for a release that older ones must never replace, such as a security fix |
+| `generation` | required | Security ordering within an epoch. Allocate each public release the next integer and never reuse one for different artifacts |
 | `development` | `false` | Explicit unsigned local development mode. Its named outputs cannot be published or accepted as releases |
 | `secureBoot.publicKeys` | required | The production public key directory, below. It must contain no private keys |
 | `secureBoot.enroll` | `"if-safe"` | When systemd-boot enrolls the keys: `off`, `manual`, `if-safe` or `force` |
@@ -103,7 +104,7 @@ booted an image signed with your keys and its signed PCR 11 epoch policy matches
    copy this directory to its store because it contains no secrets.
 
    ```sh
-   nix build --impure -f node-image.nix --argstr version 2 \
+   nix build --impure -f node-image.nix --argstr version 2 --arg generation 2 \
      --arg publicKeys /secure/anastro-keys/public installer -o result-unsigned
    ```
 
@@ -112,7 +113,7 @@ booted an image signed with your keys and its signed PCR 11 epoch policy matches
 
    ```sh
    signer=$(nix build --no-link --print-out-paths --impure -f node-image.nix \
-     --argstr version 2 --arg publicKeys /secure/anastro-keys/public secureBootSign)
+     --argstr version 2 --arg generation 2 --arg publicKeys /secure/anastro-keys/public secureBootSign)
    "$signer/bin/anastro-secureboot-sign" /secure/anastro-keys/private \
      installer result-unsigned installer-2
    ```
@@ -150,15 +151,15 @@ the data partition to PCR 7 alone, prints a warning, and emits `developmentImage
 
 ## Releases
 
-A release is what [`anastroctl cluster upgrade`](/operate/upgrades/) installs on running nodes. Build it with
-a later `version` than the nodes run, then sign it with the operator key that's in
-`cluster.operator_keys`:
+A release is what [`anastroctl cluster upgrade`](/operate/upgrades/) installs on running nodes.
+Pick any useful `version` label, allocate the next `generation` in the current epoch, then sign it
+with an operator key in `cluster.operator_keys`:
 
 ```sh
-nix build --impure -f node-image.nix --argstr version 2 \
+nix build --impure -f node-image.nix --argstr version 2 --arg generation 2 \
   --arg publicKeys /secure/anastro-keys/public release -o result-unsigned
 signer=$(nix build --no-link --print-out-paths --impure -f node-image.nix \
-  --argstr version 2 --arg publicKeys /secure/anastro-keys/public secureBootSign)
+  --argstr version 2 --arg generation 2 --arg publicKeys /secure/anastro-keys/public secureBootSign)
 "$signer/bin/anastro-secureboot-sign" /secure/anastro-keys/private \
   release result-unsigned release-2
 anastroctl cluster release sign release-2 \
@@ -170,6 +171,22 @@ anastroctl cluster release sign release-2 \
 configured db certificate, and signed PCR policy before it writes `SHA256SUMS.sig`. Nodes repeat
 those checks against the db certificate and PCR key built into their production image before they
 write the inactive slot.
+
+The signed `ANASTRO-SECURITY.json` uses compact JSON with a fixed field order and no trailing
+newline. Its schema is format 3. `epoch` is `1..=256`; `generation` is
+`1..=9223372036854775807`. Duplicate or unknown fields, alternate serialization, missing
+generation, zero, and overflow are rejected. Ordering is lexicographic by `(epoch, generation)`.
+Generation can restart at 1 only after raising the epoch. Keep a durable allocation ledger beside
+the signing keys. Rotating the operator key does not reset either number: add the new key through a
+config authorized by the old key, confirm every node trusts it, sign the next allocated generation
+with the new key, then remove the old key. Rotating the Secure Boot or PCR key requires reinstalling
+nodes and starts a new hardware trust lineage, not a silent generation reset.
+
+There is no legacy-manifest bootstrap exception. Format 2 manifests do not bind generation and the
+new verifier rejects them. Nodes running the pre-generation verifier cannot admit format 3, so
+migrate them by reinstalling one replica at a time from a format 3 installer while preserving
+quorum. Accepting a legacy manifest in the public-release path would reopen the replay window that
+generation closes.
 
 :::note[Not yet]
 Releases aren't published to a registry or signed in CI. You build and sign each one yourself.

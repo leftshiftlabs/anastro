@@ -42,6 +42,15 @@ enum Role {
     Hostagent(Box<anastro_hostagent::Args>),
     /// DWFS runner: mounts workspaces with Linux FUSE or macOS NFS (§13.2).
     Dwfsd(Box<anastro_dwfsd::Args>),
+    /// Persist the booted release floor after systemd has blessed this boot.
+    BlessRelease {
+        #[arg(long)]
+        current_metadata: std::path::PathBuf,
+        #[arg(long)]
+        floor: std::path::PathBuf,
+        #[arg(long)]
+        booted_uki: std::path::PathBuf,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -79,6 +88,11 @@ async fn run(role: Role) -> anyhow::Result<()> {
         Role::Opd(args) => anastro_integrations::opd::server::run(*args).await,
         Role::Dwfsd(args) => anastro_dwfsd::run(*args).await,
         Role::Secretd(args) => anastro_secretd::run(args, shutdown_signal()).await,
+        Role::BlessRelease {
+            current_metadata,
+            floor,
+            booted_uki,
+        } => anastro_api::node::bless_release(&current_metadata, &floor, &booted_uki),
     }
 }
 

@@ -81,6 +81,8 @@ pub struct Layout {
     /// Where a release is downloaded and checked before it's written, on
     /// /var (`/var/lib/anastro-node/release`).
     pub downloads: PathBuf,
+    /// Highest release that completed the boot health and blessing path.
+    pub release_floor: PathBuf,
     /// While it exists, on /var, the node is held for a restore of the
     /// Patroni cluster: Patroni and `apid` stay stopped, reboots included.
     pub restore_hold: PathBuf,
@@ -1873,6 +1875,7 @@ mod tests {
             walg: "/walg".into(),
             sysupdate: "/sysupdate".into(),
             downloads: "/downloads".into(),
+            release_floor: "/release-floor.json".into(),
             restore_hold: "/hold".into(),
             unit_dir: "/run/systemd/system".into(),
             network_dir: "/run/systemd/network".into(),

@@ -156,7 +156,7 @@ pub const RELEASE_SECURITY_FILE: &str = "ANASTRO-SECURITY.json";
 
 /// Security evidence emitted only by the external Secure Boot signer. The
 /// operator signature covers this file through `SHA256SUMS`.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseSecurity {
     pub format: u8,
@@ -164,6 +164,7 @@ pub struct ReleaseSecurity {
     pub secure_boot: bool,
     pub pcrs: Vec<u8>,
     pub epoch: u64,
+    pub generation: u64,
     pub policy_refs: Vec<String>,
     pub uki: String,
     pub uki_sha256: String,

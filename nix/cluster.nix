@@ -110,6 +110,7 @@ let
           ]
       );
       services.anastro.enable = true;
+      anastro.image.generation = lib.mkDefault 1;
       # The tests' operator works from the nodes.
       environment.systemPackages = [
         (config.services.anastro.package.ctl or config.services.anastro.package)

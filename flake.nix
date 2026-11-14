@@ -54,6 +54,7 @@
               ./nix/modules/anastro.nix
               ./nix/modules/image.nix
               {
+                anastro.image.generation = nixpkgs.lib.mkDefault 1;
                 services.anastro.enable = true;
                 networking.hostName = "";
                 system.stateVersion = "25.11";
@@ -83,6 +84,7 @@
               ./nix/modules/image.nix
               {
                 anastro.image.development = true;
+                anastro.image.generation = nixpkgs.lib.mkDefault 1;
                 services.anastro.enable = true;
                 networking.hostName = "";
                 system.stateVersion = "25.11";

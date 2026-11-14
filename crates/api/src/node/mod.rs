@@ -37,6 +37,7 @@ pub use postgres::Postgres;
 pub use reset::Reset;
 pub use secrets::Secrets;
 pub use services::spawn_converge;
+pub use upgrade::bless_release;
 
 #[derive(OpenApi)]
 #[openapi(
