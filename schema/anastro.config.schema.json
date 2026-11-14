@@ -62,6 +62,13 @@
       },
       "default": {}
     },
+    "storage_nodes": {
+      "description": "Every node with the `storage` role. Filled in from the node files when\nrendering a node's config, like `network.private.members`: Garage's\nnodes find each other, and every node that uses a `garage` store finds\nits gateways, through them (§12.5).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/StorageNode"
+      }
+    },
     "backup": {
       "$ref": "#/$defs/Backup",
       "default": {
@@ -684,6 +691,34 @@
         }
       },
       "additionalProperties": false
+    },
+    "StorageNode": {
+      "description": "A node with the `storage` role, as other nodes see it (§12.5).",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "Its private address, the first of its first interface's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relay_url": {
+          "description": "Its `node.iroh.relay_url`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone": {
+          "description": "Its `node.storage.zone`, default its name.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "zone"
+      ]
     },
     "Backup": {
       "type": "object",

@@ -127,6 +127,18 @@ How runners' read-only credentials are minted.
 | `api_token` | secret reference |  | `r2`: a Cloudflare API token that may create R2 temporary access credentials for the bucket. |
 | `max_ttl` | string | `"1h"` | The longest a runner's credentials last, however long its lease. |
 
+## [storage_nodes.&lt;name&gt;]
+
+Every node with the `storage` role. Filled in from the node files when rendering a node's config, like `network.private.members`: Garage's nodes find each other, and every node that uses a `garage` store finds its gateways, through them.
+
+A node with the `storage` role, as other nodes see it.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `address` | string |  | Its private address, the first of its first interface's. |
+| `relay_url` | string |  | Its `node.iroh.relay_url`. |
+| `zone` | string | required | Its `node.storage.zone`, default its name. |
+
 ## [backup]
 
 | Key | Type | Default | Description |

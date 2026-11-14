@@ -504,6 +504,7 @@ CRATES = {
         "declared_features": [],
         "deps": [
             "//crates/config:anastro_config",
+            "//crates/iroh-transport:anastro_iroh_transport",
             "//crates/objstore:anastro_objstore"
         ],
         "dev_deps": [],
