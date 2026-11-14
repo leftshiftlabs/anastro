@@ -3614,6 +3614,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checkpoint_public_api_syncs_data_and_directory_before_journal() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let file = volume
+            .create(ROOT_INO, b"checkpointed", Kind::File, 0o600)
+            .unwrap();
+        volume
+            .write(file.ino, 0, b"checkpoint owns this durability barrier")
+            .unwrap();
+
+        let recorder = DurabilityFault::after(usize::MAX);
+        volume.checkpoint().unwrap();
+        let operations = recorder.operations();
+        drop(recorder);
+        assert!(
+            operations.starts_with(&[FileSync, DirectorySync, FileSync]),
+            "data, its directory entry, and then the journal: {operations:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_retries_each_initial_durability_failure_in_order() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let cases: &[(usize, &[DurabilityOp], &[DurabilityOp])] = &[
+            (0, &[FileSync], &[FileSync, DirectorySync, FileSync]),
+            (1, &[FileSync, DirectorySync], &[DirectorySync, FileSync]),
+            (2, &[FileSync, DirectorySync, FileSync], &[FileSync]),
+        ];
+        for (fail_at, failed_prefix, retry_prefix) in cases {
+            let mount = TestMount::new();
+            let volume = mount.mount();
+            volume.sync().unwrap();
+            let file = volume
+                .create(ROOT_INO, b"checkpointed", Kind::File, 0o600)
+                .unwrap();
+            volume.write(file.ino, 0, b"retry me").unwrap();
+
+            let fault = DurabilityFault::after(*fail_at);
+            assert!(matches!(volume.checkpoint(), Err(Error::Io(_))));
+            assert_eq!(fault.operations(), *failed_prefix, "failure {fail_at}");
+            drop(fault);
+
+            let retry = DurabilityFault::after(usize::MAX);
+            volume.checkpoint().unwrap();
+            let operations = retry.operations();
+            drop(retry);
+            assert!(
+                operations.starts_with(retry_prefix),
+                "retry after failure {fail_at}: {operations:?}"
+            );
+        }
+    }
+
     fn exchange(volume: &Volume, parent: Ino) -> Result<()> {
         volume.rename(
             ROOT_INO,
@@ -3898,20 +3956,31 @@ mod tests {
         for split in FRAME_REGION_SPLITS {
             let mount = TestMount::new();
             let volume = mount.mount_with_compact_at(0);
-            volume
+            let checkpointed = volume
                 .create(ROOT_INO, b"checkpointed", Kind::File, 0o600)
+                .unwrap();
+            volume
+                .write(checkpointed.ino, 0, b"kept until Sealed is durable")
                 .unwrap();
             volume.sync().unwrap();
             let control = fail_next_operation(&volume, split);
 
             assert!(matches!(volume.checkpoint(), Err(Error::Io(_))));
             let committed_base = volume.base().expect("the live seal committed");
+            assert!(
+                mount.data_path(checkpointed.ino).exists(),
+                "split at byte {split}: replay data stays until Sealed is durable"
+            );
             assert!(matches!(volume.sync(), Err(Error::Io(_))));
 
             control.recover();
             let retried = volume.checkpoint().unwrap();
             assert!(retried.unchanged);
             assert_eq!(retried.snapshot_id, committed_base);
+            assert!(
+                !mount.data_path(checkpointed.ino).exists(),
+                "split at byte {split}: a durable Sealed record releases replay data"
+            );
             let (_, compacted) = Journal::open(&mount.journal_path()).unwrap();
             assert!(matches!(
                 compacted.as_slice(),

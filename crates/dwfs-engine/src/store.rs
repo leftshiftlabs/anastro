@@ -485,7 +485,8 @@ pub(crate) enum DurabilityOp {
 }
 
 #[cfg(not(test))]
-fn durability_boundary(_operation: DurabilityOp) -> io::Result<()> {
+fn durability_boundary(operation: DurabilityOp) -> io::Result<()> {
+    tracing::trace!(?operation, "durability boundary");
     Ok(())
 }
 
@@ -553,6 +554,7 @@ impl Drop for DurabilityFault {
 
 #[cfg(test)]
 fn durability_boundary(operation: DurabilityOp) -> io::Result<()> {
+    tracing::trace!(?operation, "durability boundary");
     DURABILITY_FAULT.with(|active| {
         let active = active.borrow();
         let Some(state) = active.as_ref() else {

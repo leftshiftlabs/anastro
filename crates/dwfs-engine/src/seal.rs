@@ -156,8 +156,7 @@ fn refs_of(e: &Option<Entry>) -> Vec<BlockRef> {
 }
 
 impl Volume {
-    /// Seals the open tree into a snapshot. Call it after the frontend's
-    /// flush (`syncfs()` of the mount, and the guest's for microVMs).
+    /// Seals the open tree into a snapshot.
     pub fn checkpoint(&self) -> Result<Sealed> {
         if self.branch.is_none() {
             return Err(Errno::ReadOnly.into());
@@ -168,8 +167,17 @@ impl Volume {
             .chunk
             .as_ref()
             .ok_or_else(|| Error::Key("sealing needs the org chunk key".into()))?;
+        let checkpoint_span = tracing::trace_span!(
+            "dwfs_checkpoint",
+            branch = %self.branch.expect("read-write volumes have a branch")
+        );
+        let _checkpoint_span = checkpoint_span.enter();
         let t0 = Instant::now();
         let mut st = self.state.write();
+        // A caller's earlier syncfs cannot cover a writer that reaches the
+        // volume before this lock. Prove every data file and newly created
+        // data-file name durable before publishing their journal records.
+        c.data()?.sync_all()?;
         if let Some(j) = &st.journal {
             j.lock().sync()?;
         }

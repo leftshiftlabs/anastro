@@ -41,6 +41,135 @@ async fn read(vol: Arc<Volume>, name: &'static str) -> Vec<u8> {
     .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_syncs_a_writer_after_the_runner_frontend_boundary() {
+    use anastro_dwfsd::runner::{Attached, Frontend};
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::sync::{Mutex, OnceLock};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct TraceOutput(Arc<Mutex<Vec<u8>>>);
+    struct TraceWriter(TraceOutput);
+    impl Write for TraceWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for TraceOutput {
+        type Writer = TraceWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            TraceWriter(self.clone())
+        }
+    }
+
+    struct BoundaryFrontend {
+        after_sync: SyncSender<()>,
+        writer_done: Arc<Mutex<Receiver<()>>>,
+    }
+    struct BoundaryClient {
+        after_sync: SyncSender<()>,
+        writer_done: Arc<Mutex<Receiver<()>>>,
+    }
+    impl Frontend for BoundaryFrontend {
+        fn prepare(&self, path: &Path) -> anyhow::Result<()> {
+            std::fs::create_dir_all(path)?;
+            Ok(())
+        }
+
+        fn attach(&self, _: Arc<Volume>, _: &Path, _: &str) -> anyhow::Result<Arc<dyn Attached>> {
+            Ok(Arc::new(BoundaryClient {
+                after_sync: self.after_sync.clone(),
+                writer_done: self.writer_done.clone(),
+            }))
+        }
+    }
+    impl Attached for BoundaryClient {
+        fn sync(&self) -> anyhow::Result<()> {
+            // This marks the instant after the runner's syncfs call. Admit a
+            // direct volume writer before checkpoint can take the state lock.
+            self.after_sync.send(())?;
+            self.writer_done.lock().unwrap().recv()?;
+            Ok(())
+        }
+
+        fn detach(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    static TRACE: OnceLock<TraceOutput> = OnceLock::new();
+    let trace = TRACE.get_or_init(|| {
+        let output = TraceOutput::default();
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_env_filter("anastro_dwfs_engine::seal=trace,anastro_dwfs_engine::store=trace")
+                .with_writer(output.clone())
+                .finish(),
+        )
+        .expect("the runner test process installs one tracing subscriber");
+        output
+    });
+    trace.0.lock().unwrap().clear();
+
+    let (after_sync_tx, after_sync_rx) = sync_channel(0);
+    let (writer_done_tx, writer_done_rx) = sync_channel(0);
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(&dir.path().join("bucket"));
+    let runner = Runner::new(
+        fake.clone(),
+        Arc::new(BoundaryFrontend {
+            after_sync: after_sync_tx,
+            writer_done: Arc::new(Mutex::new(writer_done_rx)),
+        }),
+        settings(&dir.path().join("writer")),
+    );
+    let machine = Uuid::new_v4();
+    runner.mount(machine, req(&fake, dir.path())).await.unwrap();
+    let volume = runner.volume(machine).unwrap();
+
+    let checkpoint = tokio::spawn({
+        let runner = runner.clone();
+        async move { runner.checkpoint(machine, None).await }
+    });
+    tokio::task::spawn_blocking(move || after_sync_rx.recv().unwrap())
+        .await
+        .unwrap();
+    write(
+        volume,
+        "after-syncfs",
+        b"must be durable before its journal",
+    )
+    .await;
+    writer_done_tx.send(()).unwrap();
+    checkpoint.await.unwrap().unwrap();
+
+    let branch = fake.branch.to_string();
+    let log = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+    let operations: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(&branch) && line.contains("durability boundary"))
+        .filter_map(|line| {
+            ["FileSync", "DirectorySync", "Rename"]
+                .into_iter()
+                .find(|operation| line.contains(&format!("operation={operation}")))
+        })
+        .collect();
+    assert!(
+        operations.starts_with(&["FileSync", "DirectorySync", "FileSync"]),
+        "data, its directory entry, and then the journal: {operations:?}\n{log}"
+    );
+}
+
 fn req(fake: &Fake, dir: &std::path::Path) -> MountRequest {
     MountRequest {
         workspace: fake.spec(),
