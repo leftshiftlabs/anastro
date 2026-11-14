@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
+import { invalidateSensitiveStateLeases } from "@/lib/account-generation";
 import { useUi } from "@/lib/store";
 import { useDrafts } from "@/lib/drafts";
 import { choose, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
@@ -276,6 +277,56 @@ test("sign-in identities link and unlink", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Link Google" }));
   await waitFor(() => expect(assign).toHaveBeenCalledWith("https://accounts.example/authorize?state=l"));
   expect(api.find("POST", "/v1/auth/oidc/google/link")[0].body).toMatchObject({ return_to: "/settings" });
+});
+
+test("an invalidated identity-link response cannot redirect", async () => {
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign, origin: window.location.origin });
+  const api = fakeApi({
+    ...signedIn,
+    ...account,
+    "POST /v1/auth/oidc/:provider/link": () => {
+      queueMicrotask(invalidateSensitiveStateLeases);
+      return { url: "https://accounts.example/authorize?state=stale" };
+    },
+  });
+  renderApp("/settings");
+  fireEvent.click(await screen.findByRole("button", { name: "Link Google" }));
+
+  await waitFor(() => expect(api.find("POST", "/v1/auth/oidc/google/link")).toHaveLength(1));
+  await act(() => Promise.resolve());
+  expect(assign).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
+});
+
+test("invalidated phone enrollment cannot invalidate queries or construct a pairing link", async () => {
+  const publicKey = {} as CryptoKey;
+  const privateKey = {} as CryptoKey;
+  const subtle = {
+    generateKey: vi.fn(async () => ({ publicKey, privateKey })),
+    exportKey: vi.fn(async (format: string) =>
+      format === "raw" ? new Uint8Array(32).fill(1).buffer : new Uint8Array(48).fill(2).buffer,
+    ),
+  };
+  vi.stubGlobal("crypto", { subtle });
+  const api = fakeApi({
+    ...signedIn,
+    ...account,
+    "POST /v1/auth/devices": () => {
+      queueMicrotask(invalidateSensitiveStateLeases);
+      return { nodes: [{ name: "cp1", node_id: "node1", relay: "https://relay.example" }] };
+    },
+  });
+  renderApp("/settings/devices");
+  fireEvent.click(await screen.findByRole("button", { name: "Connect a device" }));
+
+  await waitFor(() => expect(api.find("POST", "/v1/auth/devices")).toHaveLength(1));
+  await act(() => Promise.resolve());
+  expect(api.find("GET", "/v1/auth/devices")).toHaveLength(1);
+  expect(api.find("GET", "/.anastroctl/nodes")).toHaveLength(0);
+  expect(screen.queryByRole("img", { name: "QR code to connect a phone or computer" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  vi.unstubAllGlobals();
 });
 
 test("members: roles changed, people removed and invited by admins", async () => {

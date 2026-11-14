@@ -258,6 +258,26 @@ test("StrictMode polls once per mount and a stale mount cannot commit", async ()
   second.unmount();
 });
 
+test("a web-login response invalidated before its commit cannot navigate", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "POST /v1/auth/web-logins": { secret: "stale-secret", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/web-logins/complete": () => {
+      queueMicrotask(invalidateSensitiveStateLeases);
+      return { status: "signed_in" };
+    },
+  });
+  const { router } = renderApp("/sign-in");
+  await screen.findByTestId("login-code");
+
+  await act(() => vi.advanceTimersByTimeAsync(2_100));
+
+  expect(api.find("POST", "/v1/auth/web-logins/complete")).toHaveLength(1);
+  expect(router.state.location.pathname).toBe("/sign-in");
+});
+
 test("a session that ends clears caches and routes when draft removal throws", async () => {
   activateAccountStorage(window.location.origin, me.id);
   useUi.getState().setDraft("t1", "session secret");
@@ -332,6 +352,22 @@ test("an OIDC sign-in is finished from the UI, then goes where it was headed", a
   expect(api.find("POST", "/v1/auth/oidc/finish")).toHaveLength(1);
 });
 
+test("an invalidated OIDC finish response cannot clear queries or change route", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "POST /v1/auth/oidc/finish": () => {
+      queueMicrotask(invalidateSensitiveStateLeases);
+      return { user: "u1", name: "frank", return_to: "/settings" };
+    },
+  });
+  const { router } = renderApp("/sign-in/finish");
+
+  await waitFor(() => expect(api.find("POST", "/v1/auth/oidc/finish")).toHaveLength(1));
+  await act(() => Promise.resolve());
+  expect(router.state.location.pathname).toBe("/sign-in/finish");
+});
+
 test("an invalid stored OIDC return path falls back to the home page", async () => {
   let finished = false;
   const api = fakeApi({
@@ -369,6 +405,24 @@ test("behind Cloudflare Access, the sign-in page signs in by itself", async () =
   const { router } = renderApp("/sign-in");
   await waitFor(() => expect(router.state.location.pathname).toBe("/"));
   expect(api.find("POST", "/v1/auth/cloudflare-access/sign-in")[0].body).toMatchObject({ name: expect.any(String) });
+});
+
+test("an invalidated Cloudflare Access response cannot sign in", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "GET /v1/auth/methods": { passkeys: false, oidc: [], cloudflare_access: true },
+    "POST /v1/auth/web-logins": { secret: "s", code: "KQ7-4MZ", expires_at: "2030-01-01T00:00:00Z" },
+    "POST /v1/auth/cloudflare-access/sign-in": () => {
+      queueMicrotask(invalidateSensitiveStateLeases);
+      return { user: "u1", name: "frank" };
+    },
+  });
+  const { router } = renderApp("/sign-in");
+
+  await waitFor(() => expect(api.find("POST", "/v1/auth/cloudflare-access/sign-in")).toHaveLength(1));
+  await act(() => Promise.resolve());
+  expect(router.state.location.pathname).toBe("/sign-in");
 });
 
 test("without Access's assertion, it offers the button and stays quiet", async () => {
@@ -418,6 +472,35 @@ test("an invite is accepted by signing in with a provider", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("that name is taken");
   await waitFor(() => expect(api.find("POST", "/v1/auth/enrollments/lookup").at(-1)?.body).toEqual({ token: "anastro_en_abc" }));
   window.sessionStorage.clear();
+});
+
+test("an invalidated enrollment OIDC response stores no token and does not redirect", async () => {
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign, hash: "#anastro_en_stale", origin: window.location.origin });
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/auth/whoami": { kind: "anonymous" },
+    "GET /v1/auth/methods": { passkeys: true, oidc: [{ name: "google" }] },
+    "POST /v1/auth/enrollments/lookup": {
+      kind: "invite",
+      email: "dana@example.com",
+      org: "acme",
+      role: "member",
+      expires_at: "2030-01-01T00:00:00Z",
+    },
+    "POST /v1/auth/enrollments/oidc": () => {
+      queueMicrotask(invalidateSensitiveStateLeases);
+      return { url: "https://accounts.example/authorize?state=stale" };
+    },
+  });
+  renderApp("/enroll");
+  fireEvent.click(await screen.findByRole("button", { name: "Continue with Google" }));
+
+  await waitFor(() => expect(api.find("POST", "/v1/auth/enrollments/oidc")).toHaveLength(1));
+  await act(() => Promise.resolve());
+  expect(assign).not.toHaveBeenCalled();
+  expect(window.sessionStorage.getItem("anastro_enroll_token")).toBeNull();
+  vi.unstubAllGlobals();
 });
 
 test("names the browser for the approver", () => {

@@ -34,25 +34,59 @@ export class AccountChangedError extends Error {
 
 type Result<T> = { data?: T; error?: unknown; response: Response };
 
+type SensitiveStateOutcome<T> = { value: T; error?: never } | { value?: never; error: unknown };
+
 /** Reject work whose authenticated account changed after it began. */
 export function assertSensitiveStateLease(lease: number) {
   if (!sensitiveStateLeaseIsCurrent(lease)) throw new AccountChangedError();
 }
 
-/** Await non-API work without letting rejection bypass the account check. */
-export async function waitWithSensitiveStateLease<T>(lease: number, promise: Promise<T>): Promise<T> {
-  try {
-    const value = await promise;
-    assertSensitiveStateLease(lease);
-    return value;
-  } catch (error) {
-    assertSensitiveStateLease(lease);
-    throw error;
+/**
+ * A value or error that can only be consumed while its original account is
+ * still active. JavaScript runs `commit` synchronously, so invalidation cannot
+ * interleave between its lease check and the callback's state change.
+ */
+export interface SensitiveStateResult<T> {
+  commit<R>(commit: (value: T) => R): R;
+}
+
+class GuardedSensitiveStateResult<T> implements SensitiveStateResult<T> {
+  constructor(
+    private readonly lease: number,
+    private readonly outcome: SensitiveStateOutcome<T>,
+  ) {}
+
+  commit<R>(commit: (value: T) => R): R {
+    assertSensitiveStateLease(this.lease);
+    if ("error" in this.outcome) throw this.outcome.error;
+    return commit(this.outcome.value);
   }
 }
 
-async function result<T>(promise: Promise<Result<T>>, lease: number): Promise<T> {
-  const { data, error, response } = await waitWithSensitiveStateLease(lease, promise);
+async function guardedSensitiveStateResult<T>(lease: number, work: () => Promise<T>): Promise<SensitiveStateResult<T>> {
+  try {
+    const value = await work();
+    assertSensitiveStateLease(lease);
+    return new GuardedSensitiveStateResult(lease, { value });
+  } catch (error) {
+    try {
+      assertSensitiveStateLease(lease);
+    } catch (accountChanged) {
+      return new GuardedSensitiveStateResult(lease, { error: accountChanged });
+    }
+    return new GuardedSensitiveStateResult(lease, { error });
+  }
+}
+
+/** Start and await non-API work, guarding its factory, value, and rejection. */
+export function waitWithSensitiveStateLease<T>(lease: number, work: () => Promise<T>): Promise<SensitiveStateResult<T>> {
+  return guardedSensitiveStateResult(lease, () => {
+    assertSensitiveStateLease(lease);
+    return work();
+  });
+}
+
+function resultValue<T>({ data, error, response }: Result<T>): T {
   if (response.ok) return data as T;
   const problem = (error ?? {}) as { type?: string; title?: string; detail?: string };
   throw new ApiError(
@@ -60,6 +94,17 @@ async function result<T>(promise: Promise<Result<T>>, lease: number): Promise<T>
     response.status,
     problem.type,
   );
+}
+
+async function result<T>(promise: Promise<Result<T>>, lease: number): Promise<T> {
+  try {
+    const value = resultValue(await promise);
+    assertSensitiveStateLease(lease);
+    return value;
+  } catch (error) {
+    assertSensitiveStateLease(lease);
+    throw error;
+  }
 }
 
 /** The data of a call, or an `ApiError` with the problem's detail. */
@@ -71,9 +116,22 @@ export function call<T>(promise: Promise<Result<T>>): Promise<T> {
  * Make an API call as part of work bound to an earlier account generation.
  * The callback keeps a stale request from reaching the server at all.
  */
-export function callWithSensitiveStateLease<T>(lease: number, request: () => Promise<Result<T>>): Promise<T> {
-  assertSensitiveStateLease(lease);
-  return result(request(), lease);
+export function callWithSensitiveStateLease<T>(
+  lease: number,
+  request: () => Promise<Result<T>>,
+): Promise<SensitiveStateResult<T>> {
+  return guardedSensitiveStateResult(lease, async () => {
+    assertSensitiveStateLease(lease);
+    return resultValue(await request());
+  });
+}
+
+/** Capture every exit from a sensitive multi-step workflow in the same lease. */
+export function runWithSensitiveStateLease<T>(lease: number, work: () => Promise<T>): Promise<SensitiveStateResult<T>> {
+  return guardedSensitiveStateResult(lease, () => {
+    assertSensitiveStateLease(lease);
+    return work();
+  });
 }
 
 export function errorMessage(e: unknown): string {

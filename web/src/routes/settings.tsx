@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import { type ComponentType, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { api, call, errorMessage, isStepUp } from "@/api/client";
+import { AccountChangedError, api, call, errorMessage, isStepUp } from "@/api/client";
 import {
   apiTokensQuery,
   devicesQuery,
@@ -72,7 +72,7 @@ import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
 /** A failure worth a notice: the step-up prompt explains itself. */
 export const report = (what: string) => (e: Error) => {
-  if (!isStepUp(e) && !cancelled(e)) notify(`${what}: ${e.message}`);
+  if (!(e instanceof AccountChangedError) && !isStepUp(e) && !cancelled(e)) notify(`${what}: ${e.message}`);
 };
 
 type Page = {
@@ -522,7 +522,11 @@ function Passkeys() {
   const passkeys = useQuery(passkeysQuery);
   const [name, setName] = useState(browserName());
   const refresh = () => void qc.invalidateQueries({ queryKey: ["passkeys"] });
-  const add = useMutation({ mutationFn: () => registerPasskey(name), onSuccess: refresh, onError: report("Adding a passkey") });
+  const add = useMutation({
+    mutationFn: () => registerPasskey(name),
+    onSuccess: (result) => result.commit(refresh),
+    onError: report("Adding a passkey"),
+  });
   const remove = useMutation({
     mutationFn: (id: string) => call(api.DELETE("/v1/auth/passkeys/{id}", { params: { path: { id } } })),
     onSuccess: refresh,
@@ -655,6 +659,7 @@ function Identities() {
   const identities = useQuery({ ...identitiesQuery, enabled: providers.length > 0 });
   const link = useMutation({
     mutationFn: (provider: string) => startOidc(provider, "link", browserName(), "/settings"),
+    onSuccess: (result) => result.commit(({ url }) => window.location.assign(url)),
     onError: report("Linking"),
   });
   const unlink = useMutation({

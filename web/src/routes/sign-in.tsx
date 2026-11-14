@@ -2,7 +2,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { CircleAlert, KeyRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { AccountChangedError, api, call, callWithSensitiveStateLease, errorMessage, waitWithSensitiveStateLease } from "@/api/client";
+import {
+  AccountChangedError,
+  api,
+  callWithSensitiveStateLease,
+  errorMessage,
+  type SensitiveStateResult,
+  waitWithSensitiveStateLease,
+} from "@/api/client";
 import { methodsQuery } from "@/api/queries";
 import type { WebLogin } from "@/api/types";
 import { CodeBox, CopyButton } from "@/components/page";
@@ -38,11 +45,38 @@ export function SignIn({ error, returnTo }: { error?: string; returnTo?: string 
   };
   const passkey = useMutation({
     mutationFn: () => signInWithPasskey(browserName()),
-    onSuccess: signedIn,
+    onSuccess: (result) => {
+      try {
+        result.commit(signedIn);
+      } catch (error) {
+        if (!(error instanceof AccountChangedError)) throw error;
+      }
+    },
   });
-  const oidc = useMutation({ mutationFn: (provider: string) => startOidc(provider, "sign-in", browserName(), returnTo) });
-  const viaAccess = () => call(api.POST("/v1/auth/cloudflare-access/sign-in", { body: { name: browserName() } }));
-  const access = useMutation({ mutationFn: viaAccess, onSuccess: signedIn });
+  const oidc = useMutation({
+    mutationFn: (provider: string) => startOidc(provider, "sign-in", browserName(), returnTo),
+    onSuccess: (result) => {
+      try {
+        result.commit(({ url }) => window.location.assign(url));
+      } catch (error) {
+        if (!(error instanceof AccountChangedError)) throw error;
+      }
+    },
+  });
+  const viaAccess = () => {
+    const lease = sensitiveStateLease();
+    return callWithSensitiveStateLease(lease, () => api.POST("/v1/auth/cloudflare-access/sign-in", { body: { name: browserName() } }));
+  };
+  const access = useMutation({
+    mutationFn: viaAccess,
+    onSuccess: (result) => {
+      try {
+        result.commit(signedIn);
+      } catch (error) {
+        if (!(error instanceof AccountChangedError)) throw error;
+      }
+    },
+  });
   // Behind Cloudflare Access, try it once by itself, quietly.
   const done = useRef(signedIn);
   done.current = signedIn;
@@ -50,10 +84,13 @@ export function SignIn({ error, returnTo }: { error?: string; returnTo?: string 
   useEffect(() => {
     if (!m?.cloudflare_access || triedAccess.current) return;
     triedAccess.current = true;
-    viaAccess().then(
-      () => done.current(),
-      () => {},
-    );
+    viaAccess().then((result) => {
+      try {
+        result.commit(done.current);
+      } catch {
+        // The button can report a current failure; the automatic attempt stays quiet.
+      }
+    });
   }, [m?.cloudflare_access]);
   const failed = passkey.error && !cancelled(passkey.error) ? passkey.error : (oidc.error ?? access.error);
 
@@ -104,18 +141,27 @@ export function SignInFinish() {
   const qc = useQueryClient();
   const router = useRouter();
   const finish = useMutation({
-    mutationFn: () => call(api.POST("/v1/auth/oidc/finish")),
-    onSuccess: ({ return_to }) => {
-      // Everything cached so far was read as someone else, or nobody.
-      clearSensitiveAccountState();
-      qc.removeQueries();
-      // An invite accepted with OIDC is used up.
+    mutationFn: () => {
+      const lease = sensitiveStateLease();
+      return callWithSensitiveStateLease(lease, () => api.POST("/v1/auth/oidc/finish"));
+    },
+    onSuccess: (result) => {
       try {
-        window.sessionStorage.removeItem("anastro_enroll_token");
-      } catch {
-        // Nothing kept.
+        result.commit(({ return_to }) => {
+          // Everything cached so far was read as someone else, or nobody.
+          clearSensitiveAccountState();
+          qc.removeQueries();
+          // An invite accepted with OIDC is used up.
+          try {
+            window.sessionStorage.removeItem("anastro_enroll_token");
+          } catch {
+            // Nothing kept.
+          }
+          router.history.replace(sameOriginPath(return_to));
+        });
+      } catch (error) {
+        if (!(error instanceof AccountChangedError)) throw error;
       }
-      router.history.replace(sameOriginPath(return_to));
     },
   });
   const { mutate } = finish;
@@ -166,7 +212,7 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
     };
   }, []);
 
-  const [pending, setPending] = useState<{ login: WebLogin; lease: number }>();
+  const [pending, setPending] = useState<{ lease: number; result: SensitiveStateResult<WebLogin> }>();
   const [expired, setExpired] = useState(false);
   const start = useMutation({
     mutationFn: async () => {
@@ -174,21 +220,27 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
       if (!live.current || !sensitiveStateLeaseIsCurrent(lease)) throw new AccountChangedError();
       const controller = new AbortController();
       createRequest.current = controller;
-      let login: WebLogin;
+      let result: SensitiveStateResult<WebLogin>;
       try {
-        login = await callWithSensitiveStateLease(lease, () =>
+        result = await callWithSensitiveStateLease(lease, () =>
           api.POST("/v1/auth/web-logins", { body: { name: browserName() }, signal: controller.signal }),
         );
       } finally {
         if (createRequest.current === controller) createRequest.current = undefined;
       }
-      if (!live.current || !sensitiveStateLeaseIsCurrent(lease)) throw new AccountChangedError();
-      return { login, lease };
+      return { lease, result };
     },
-    onSuccess: (value) => {
-      if (!live.current || !sensitiveStateLeaseIsCurrent(value.lease)) return;
-      setExpired(false);
-      setPending(value);
+    onSuccess: ({ lease, result }) => {
+      if (!live.current) return;
+      try {
+        result.commit(() => {
+          if (!live.current) return;
+          setExpired(false);
+          setPending({ lease, result });
+        });
+      } catch (error) {
+        if (!(error instanceof AccountChangedError)) throw error;
+      }
     },
   });
   const { mutate } = start;
@@ -204,7 +256,7 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
   done.current = onSignedIn;
   useEffect(() => {
     if (!pending) return;
-    const { login, lease } = pending;
+    const { lease, result } = pending;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let resolveSleep: (() => void) | undefined;
@@ -222,33 +274,31 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
         resolveSleep = resolve;
         timer = setTimeout(wake, POLL_MS);
       });
-    const poll = async () => {
+    const poll = async (login: WebLogin) => {
       while (current()) {
         try {
           if (!current()) return;
-          await waitWithSensitiveStateLease(lease, sleep());
+          const waited = await waitWithSensitiveStateLease(lease, sleep);
           if (!current()) return;
           const controller = new AbortController();
           request = controller;
-          let status: "pending" | "signed_in" | "expired";
+          let status: SensitiveStateResult<{ status: "pending" | "signed_in" | "expired" }>;
           try {
-            ({ status } = await callWithSensitiveStateLease(lease, () =>
-              api.POST("/v1/auth/web-logins/complete", { body: { secret: login.secret }, signal: controller.signal }),
-            ));
+            status = await waited.commit(() =>
+              callWithSensitiveStateLease(lease, () =>
+                api.POST("/v1/auth/web-logins/complete", { body: { secret: login.secret }, signal: controller.signal }),
+              ),
+            );
           } finally {
             if (request === controller) request = undefined;
           }
-          if (!current()) return;
-          if (status === "signed_in") {
+          const finished = status.commit(({ status: value }) => {
             if (!current()) return;
-            done.current();
-            return;
-          }
-          if (status === "expired") {
-            if (!current()) return;
-            setExpired(true);
-            return;
-          }
+            if (value === "signed_in") done.current();
+            if (value === "expired") setExpired(true);
+            return value !== "pending";
+          });
+          if (finished) return;
         } catch (error) {
           if (!current()) return;
           if (error instanceof AccountChangedError) return;
@@ -256,7 +306,11 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
         }
       }
     };
-    void poll();
+    try {
+      result.commit((login) => void poll(login));
+    } catch (error) {
+      if (!(error instanceof AccountChangedError)) throw error;
+    }
     return () => {
       stopped = true;
       request?.abort();
@@ -264,7 +318,14 @@ function DeviceCode({ onSignedIn }: { onSignedIn(): void }) {
     };
   }, [pending]);
 
-  const login = pending?.login;
+  let login: WebLogin | undefined;
+  try {
+    pending?.result.commit((value) => {
+      login = value;
+    });
+  } catch (error) {
+    if (!(error instanceof AccountChangedError)) throw error;
+  }
 
   return (
     <div className="space-y-3">

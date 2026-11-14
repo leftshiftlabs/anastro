@@ -67,7 +67,8 @@ test("account invalidation while passkey creation is pending blocks registration
   invalidateSensitiveStateLeases();
   pending.resolve(registrationCredential);
 
-  await expect(registration).rejects.toBeInstanceOf(AccountChangedError);
+  const result = await registration;
+  expect(() => result.commit((value) => value)).toThrow(AccountChangedError);
   expect(api.find("POST", "/v1/auth/passkeys")).toHaveLength(0);
 });
 
@@ -85,7 +86,8 @@ test("account invalidation while passkey assertion is pending blocks reauthentic
   invalidateSensitiveStateLeases();
   pending.resolve(assertionCredential);
 
-  await expect(reauthentication).rejects.toBeInstanceOf(AccountChangedError);
+  const result = await reauthentication;
+  expect(() => result.commit((value) => value)).toThrow(AccountChangedError);
   expect(api.find("POST", "/v1/auth/passkeys/reauths/complete")).toHaveLength(0);
 });
 
@@ -99,12 +101,12 @@ test("passkey cancellation after account invalidation reports the stale account"
   });
 
   const reauthentication = reauthWithPasskey();
-  const rejected = expect(reauthentication).rejects.toBeInstanceOf(AccountChangedError);
   await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
   invalidateSensitiveStateLeases();
   pending.reject(new DOMException("cancelled", "NotAllowedError"));
 
-  await rejected;
+  const result = await reauthentication;
+  expect(() => result.commit((value) => value)).toThrow(AccountChangedError);
   expect(api.find("POST", "/v1/auth/passkeys/reauths/complete")).toHaveLength(0);
 });
 
@@ -116,7 +118,8 @@ test("passkey registration completes while its account generation stays current"
     "POST /v1/auth/passkeys": { id: "pk1", name: "Laptop" },
   });
 
-  await expect(registerPasskey("Laptop")).resolves.toMatchObject({ id: "pk1", name: "Laptop" });
+  const result = await registerPasskey("Laptop");
+  expect(result.commit((value) => value)).toMatchObject({ id: "pk1", name: "Laptop" });
   expect(api.find("POST", "/v1/auth/passkeys")).toHaveLength(1);
   expect(api.find("POST", "/v1/auth/passkeys")[0].body).toMatchObject({ challenge: "registration", name: "Laptop" });
 });
@@ -129,7 +132,8 @@ test("passkey reauthentication completes while its account generation stays curr
     "POST /v1/auth/passkeys/reauths/complete": { user: "alice", name: "Alice" },
   });
 
-  await expect(reauthWithPasskey()).resolves.toMatchObject({ user: "alice", name: "Alice" });
+  const result = await reauthWithPasskey();
+  expect(result.commit((value) => value)).toMatchObject({ user: "alice", name: "Alice" });
   expect(api.find("POST", "/v1/auth/passkeys/reauths/complete")).toHaveLength(1);
   expect(api.find("POST", "/v1/auth/passkeys/reauths/complete")[0].body).toMatchObject({ challenge: "reauth" });
 });

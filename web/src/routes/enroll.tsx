@@ -2,7 +2,15 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { CircleAlert, KeyRound } from "lucide-react";
 import { useState } from "react";
-import { api, call, callWithSensitiveStateLease, errorMessage, waitWithSensitiveStateLease } from "@/api/client";
+import {
+  AccountChangedError,
+  api,
+  call,
+  callWithSensitiveStateLease,
+  errorMessage,
+  runWithSensitiveStateLease,
+  waitWithSensitiveStateLease,
+} from "@/api/client";
 import { methodsQuery } from "@/api/queries";
 import { Field } from "@/components/settings-layout";
 import { Or, StandaloneHeader, StandalonePage } from "@/components/standalone";
@@ -55,37 +63,61 @@ export function Enroll({ error }: { error?: string }) {
     mutationFn: async () => {
       const lease = sensitiveStateLease();
       const user_name = wantedName();
-      const { challenge, options } = await callWithSensitiveStateLease(lease, () =>
-        api.POST("/v1/auth/enrollments/passkeys", { body: { token, user_name } }),
-      );
-      const credential = await waitWithSensitiveStateLease(lease, createPasskey(options as Record<string, unknown>));
-      return callWithSensitiveStateLease(lease, () =>
-        api.POST("/v1/auth/enrollments/passkeys/complete", {
-          body: { token, challenge, credential: credential as never, name: keyName, user_name, browser: browserName() },
-        }),
-      );
+      return runWithSensitiveStateLease(lease, async () => {
+        const started = await callWithSensitiveStateLease(lease, () =>
+          api.POST("/v1/auth/enrollments/passkeys", { body: { token, user_name } }),
+        );
+        const credential = await started.commit(({ options }) =>
+          waitWithSensitiveStateLease(lease, () => createPasskey(options as Record<string, unknown>)),
+        );
+        const completed = await credential.commit((value) =>
+          started.commit(({ challenge }) =>
+            callWithSensitiveStateLease(lease, () =>
+              api.POST("/v1/auth/enrollments/passkeys/complete", {
+                body: { token, challenge, credential: value as never, name: keyName, user_name, browser: browserName() },
+              }),
+            ),
+          ),
+        );
+        return completed.commit((value) => value);
+      });
     },
-    onSuccess: () => {
-      clearSensitiveAccountState();
-      forget();
-      window.history.replaceState(window.history.state, "", window.location.pathname);
-      qc.removeQueries();
-      void navigate({ to: "/" });
+    onSuccess: (result) => {
+      try {
+        result.commit(() => {
+          clearSensitiveAccountState();
+          forget();
+          window.history.replaceState(window.history.state, "", window.location.pathname);
+          qc.removeQueries();
+          void navigate({ to: "/" });
+        });
+      } catch (error) {
+        if (!(error instanceof AccountChangedError)) throw error;
+      }
     },
   });
   const oidc = useMutation({
     mutationFn: async (provider: string) => {
-      const { url } = await call(
+      const lease = sensitiveStateLease();
+      return callWithSensitiveStateLease(lease, () =>
         api.POST("/v1/auth/enrollments/oidc", {
           body: { token, provider, user_name: wantedName(), name: browserName() },
         }),
       );
+    },
+    onSuccess: (result) => {
       try {
-        window.sessionStorage.setItem(PENDING, token);
-      } catch {
-        // Without storage a failed return just can't show the invite again.
+        result.commit(({ url }) => {
+          try {
+            window.sessionStorage.setItem(PENDING, token);
+          } catch {
+            // Without storage a failed return just can't show the invite again.
+          }
+          window.location.assign(url);
+        });
+      } catch (error) {
+        if (!(error instanceof AccountChangedError)) throw error;
       }
-      window.location.assign(url);
     },
   });
   const i = info.data;

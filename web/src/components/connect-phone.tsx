@@ -1,7 +1,16 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Smartphone } from "lucide-react";
-import { useState } from "react";
-import { api, callWithSensitiveStateLease, errorMessage, isStepUp, waitWithSensitiveStateLease } from "@/api/client";
+import { useEffect, useRef, useState } from "react";
+import {
+  AccountChangedError,
+  api,
+  assertSensitiveStateLease,
+  callWithSensitiveStateLease,
+  errorMessage,
+  isStepUp,
+  runWithSensitiveStateLease,
+  waitWithSensitiveStateLease,
+} from "@/api/client";
 import { sensitiveStateLease } from "@/lib/account-generation";
 import { enrollLink, newDeviceKey, qrPath, reachableNodes } from "@/lib/phone-link";
 import { Button } from "./ui/button";
@@ -9,7 +18,12 @@ import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPopup, Dia
 import { Spinner } from "./ui/spinner";
 import { showCopiedNotice } from "./ui/toast";
 
-type State = { step: "making" } | { step: "ready"; link: string } | { step: "failed"; message: string };
+type State =
+  | { step: "making" }
+  | { step: "ready"; link: string; lease: number; flow: number }
+  | { step: "failed"; message: string };
+
+class PairingAbandonedError extends Error {}
 
 /**
  * A QR code that signs the Anastro app on a phone in as you (§15.7): a
@@ -22,26 +36,90 @@ export function ConnectPhone() {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<State>({ step: "making" });
+  const mounted = useRef(false);
+  const activeFlow = useRef(0);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      activeFlow.current++;
+    };
+  }, []);
 
   const start = async () => {
     const lease = sensitiveStateLease();
+    const flow = ++activeFlow.current;
+    const current = () => {
+      assertSensitiveStateLease(lease);
+      if (!mounted.current || activeFlow.current !== flow) throw new PairingAbandonedError();
+    };
     setState({ step: "making" });
     setOpen(true);
-    try {
+    const result = await runWithSensitiveStateLease(lease, async () => {
       if (!crypto.subtle) throw new Error("this browser can't make keys here (it needs HTTPS or localhost)");
-      const { seed, endpointId } = await waitWithSensitiveStateLease(lease, newDeviceKey());
+      const key = await waitWithSensitiveStateLease(lease, () => newDeviceKey());
       const name = "Anastro app";
-      const enrolled = await callWithSensitiveStateLease(lease, () =>
-        api.POST("/v1/auth/devices", { body: { endpoint_id: endpointId, name, pairing: true } }),
-      );
-      void qc.invalidateQueries({ queryKey: ["devices"] });
-      const nodes = await waitWithSensitiveStateLease(lease, reachableNodes(enrolled.nodes));
-      if (!nodes.some((n) => n.relay)) throw new Error("the cluster's nodes name no relay for a phone to reach them by");
-      setState({ step: "ready", link: enrollLink(seed, "cluster", nodes) });
+      const enrolled = await key.commit(({ endpointId }) => {
+        current();
+        return callWithSensitiveStateLease(lease, () =>
+          api.POST("/v1/auth/devices", { body: { endpoint_id: endpointId, name, pairing: true } }),
+        );
+      });
+      const nodes = await enrolled.commit((value) => {
+        current();
+        return waitWithSensitiveStateLease(lease, () => reachableNodes(value.nodes));
+      });
+      return nodes.commit((value) => {
+        current();
+        if (!value.some((node) => node.relay)) throw new Error("the cluster's nodes name no relay for a phone to reach them by");
+        current();
+        const link = key.commit(({ seed }) => {
+          current();
+          const valueLink = enrollLink(seed, "cluster", value);
+          current();
+          return valueLink;
+        });
+        current();
+        void qc.invalidateQueries({ queryKey: ["devices"] });
+        current();
+        return link;
+      });
+    });
+    try {
+      result.commit((link) => {
+        current();
+        setState({ step: "ready", link, lease, flow });
+      });
     } catch (e) {
+      if (e instanceof AccountChangedError || e instanceof PairingAbandonedError) return;
+      try {
+        current();
+      } catch (stale) {
+        if (stale instanceof AccountChangedError || stale instanceof PairingAbandonedError) return;
+        throw stale;
+      }
       // A stale sign-in: the step-up prompt asks, then the button again.
       if (isStepUp(e)) setOpen(false);
       else setState({ step: "failed", message: errorMessage(e) });
+    }
+  };
+
+  const copy = async (ready: Extract<State, { step: "ready" }>) => {
+    const current = () => {
+      assertSensitiveStateLease(ready.lease);
+      if (!mounted.current || activeFlow.current !== ready.flow) throw new PairingAbandonedError();
+    };
+    try {
+      current();
+      const copied = await waitWithSensitiveStateLease(ready.lease, () => navigator.clipboard.writeText(ready.link));
+      copied.commit(() => {
+        current();
+        showCopiedNotice("Sign-in link");
+      });
+    } catch (e) {
+      if (e instanceof AccountChangedError || e instanceof PairingAbandonedError) return;
+      throw e;
     }
   };
 
@@ -78,7 +156,7 @@ export function ConnectPhone() {
                 <button
                   type="button"
                   className="text-primary underline-offset-4 hover:underline"
-                  onClick={() => void navigator.clipboard.writeText(state.link).then(() => showCopiedNotice("Sign-in link"))}
+                  onClick={() => void copy(state)}
                 >
                   Copy link
                 </button>
