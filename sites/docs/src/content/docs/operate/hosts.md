@@ -5,9 +5,9 @@ sidebar:
   order: 9
 ---
 
-A **host** is a node with the `worker` role: it runs machines. It can be a converged node (also on
-the control plane) or a worker-only node. This page covers configuring hosts, adding a worker,
-taints, and moving machines off a host without stopping them.
+A **host** runs machines. Linux hosts use the `worker` role, either on a converged node that also
+runs the control plane, or on a worker-only node. Dedicated Apple Silicon hosts run macOS VMs
+through Tart. This page covers host setup, capabilities, draining and removal.
 
 ## Configure a host
 
@@ -51,6 +51,55 @@ host agent restarts, and its machines keep running.
 
 A worker-only node runs no Postgres or API and admits only your operator key: reach its node API
 with `--as-operator`, for example `anastroctl node status -n w1 --as-operator`.
+
+## Dedicated worker capabilities
+
+Machines can require named worker capabilities. The scheduler places them only on hosts that
+advertise every required capability. Projects can set [defaults](/using/environments/#project-defaults),
+and a machine can override them at creation.
+
+### Linux GPU and USB controllers
+
+Device assignments require a dedicated Linux worker, not a converged node. Enable IOMMU in the
+firmware and host, bind devices to `vfio-pci` before starting the host agent, and map each
+capability to its PCI sysfs path:
+
+```toml
+[node.worker.devices]
+"gpu:cuda" = "/sys/bus/pci/devices/0000:01:00.0"
+"usb:lab" = "/sys/bus/pci/devices/0000:02:00.0"
+```
+
+Use paths discovered on your host, not these example addresses. Every member of an IOMMU group
+must be included and bound to VFIO. USB assigns a whole PCI controller; `/dev/bus/usb` device
+paths are refused. Devices stay reserved exclusively, including while a failed machine awaits
+retry. GPU requests require a Nix guest image with suitable drivers.
+
+GPU and USB capabilities must come from `devices`, rather than merely being listed in
+`node.worker.capabilities`. Device-backed machines cannot live-move or save VM memory for a
+host restart. Test with the actual device and guest driver before relying on it.
+
+### Apple Silicon macOS workers
+
+The flake exports `darwinModules.worker`, implemented in `nix/macos/worker.nix`. Configure
+`services.anastro-tart-worker` on a dedicated Apple Silicon host with:
+
+- the native `anastrod` package, a provisioned local Tart image and a node name;
+- a node key pinned in the cluster's signed config, and a `controlPlaneFile` containing a JSON
+  `ControlPlaneNode` array;
+- an SSH identity and pinned guest host key under alias `anastro-tart-guest`;
+- capabilities such as `xcode` or `ios-simulator`, matching the tools installed in the image.
+
+Use `nix/macos/guest.nix` to provision the base image. It installs a root-owned workspace daemon,
+a non-admin command agent and git helpers. The worker requires Tart built with Softnet enabled
+and isolated networking; the module supplies that build. Unlike the Linux node appliance, this
+worker needs host and guest provisioning, including guest SSH for the VM control connection.
+
+Workspaces mount through loopback NFS inside the guest. Shutdown checkpoints and hands over the
+workspace before stopping the VM; failed handovers keep the clone for recovery. Mac VMs do not
+support passthrough, live migration or saved VM memory. Native daemon and contract tests pass,
+but real Tart/Softnet boots, kernel NFS and FSEvents still need hardware verification. See the
+[integration notes](https://github.com/leftshiftlabs/anastro/blob/main/docs/machine-lifecycle-validation.md).
 
 ## Where machines go
 
@@ -129,8 +178,9 @@ Machines move only between hosts with the same CPU model, features and architect
 group**), and never to a host with an older Cloud Hypervisor than their own.
 
 :::note[Not yet]
-GPU and USB passthrough, and restoring saved machines across an upgrade that changes the guest
-image or Cloud Hypervisor (they boot again from their disk and last checkpoint instead).
+Restoring saved machines across an upgrade that changes the guest image or Cloud Hypervisor.
+They boot again from their disk and last checkpoint instead. Mac and device-backed machines
+cannot use live moves or saved VM state.
 :::
 
 ## Next

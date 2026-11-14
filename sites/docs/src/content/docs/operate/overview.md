@@ -59,7 +59,9 @@ Common shapes:
 
 ## What runs on a node
 
-Every node runs the same OS image. Its config decides which services start.
+Every Linux cluster node runs the same OS image. Its config decides which services start.
+Dedicated macOS workers use the [nix-darwin Tart module](/operate/hosts/#apple-silicon-macos-workers)
+and a provisioned guest image instead.
 
 | Service | Runs on | Does |
 |---|---|---|

@@ -107,17 +107,33 @@ const NOT_USED = new Set([
   "filesystem.peers",
   "pidurable.dsn",
   "pidurable.inline_payload_max",
+  "pidurable.payload_store",
   "pidurable.compacted_event_retention",
-  "pidurable.rolled_back_retention",
-  "machines.destroy_after_archive",
   "inference.policy.on_limit",
   "inference.policy.default_daily_budget",
-  "git.enforce_branch_prefix",
   "secrets.unseal",
-  "upgrade",
+  "upgrade.image",
+  "upgrade.channel",
+  "upgrade.auto",
+  "upgrade.window",
   "node.storage.postgres_disk",
   "node.worker.warm_pools",
 ]);
+// Context not carried by the schema. Keep these notes here so regeneration preserves them.
+const descriptions = {
+  "node.boot.secure_boot": "Require Secure Boot for node health. Set false only for an explicit local development node.",
+  "machines.destroy_after_archive": "Destroy eligible machines created by archived threads after this interval. Retained machines, attachments, pins and recovery guards block expiry.",
+  "pidurable.rolled_back_retention": "Collect abandoned rollback branches after this interval, preserving ancestors used by surviving forks. Default: 30d.",
+};
+const sectionNotes = {
+  upgrade: "Release download limits are active. Image, channel and automatic-upgrade settings are not used yet.",
+  "upgrade.download": "All byte and time limits must be finite. Validation rejects values above the hard caps below. Redirects stay on the release URL's scheme, host and port; max_redirects = 0 disables them. Downloads ignore ambient proxies and compressed content encodings.",
+};
+const downloadCaps = {
+  max_artifact_bytes: "64 GiB", max_release_bytes: "128 GiB", max_manifest_bytes: "8 MiB",
+  min_free_bytes: "1 TiB", connect_timeout: "60s", first_byte_timeout: "2m", idle_timeout: "5m",
+  total_timeout: "4h", max_redirects: "5", max_concurrent: "4", max_headers: "128", max_header_bytes: "65536",
+};
 const notUsed = (path) => path.split(".").some((_, i, a) => NOT_USED.has(a.slice(0, i + 1).join(".")));
 
 function table(path, raw, inherited, intro, array = false, skipOwn = false) {
@@ -128,7 +144,7 @@ function table(path, raw, inherited, intro, array = false, skipOwn = false) {
   for (const [key, praw] of Object.entries(s.properties || {})) {
     const p = unnull(praw);
     const def = praw.default !== undefined ? praw.default : inherited && inherited[key];
-    const desc = text(praw.description);
+    const desc = text(praw.description) || descriptions[`${path}.${key}`] || "";
     if (isTable(p) && !isRefTo(praw, "SecretRef")) {
       subs.push(() => table(`${path}.${key}`, praw, def, desc));
     } else if (p.type === "object" && p.additionalProperties && isTable(unnull(p.additionalProperties))) {
@@ -164,9 +180,14 @@ function render(sec) {
   const lines = [`## ${name.replace(/</g, "&lt;").replace(/>/g, "&gt;")}`, ""];
   for (const d of sec.descs) lines.push(prose(d.replace(/([^.!?])$/, "$1.")), "");
   if (sec.inert) lines.push("Accepted, but nothing reads this table yet.", "");
+  if (sectionNotes[sec.path]) lines.push(sectionNotes[sec.path], "");
   if (sec.rows.length) {
     lines.push("| Key | Type | Default | Description |", "| --- | --- | --- | --- |");
-    lines.push(...sec.rows.map(renderRow), "");
+    lines.push(...sec.rows.map((r) => {
+      const row = renderRow(r);
+      const cap = sec.path === "upgrade.download" && downloadCaps[r.key];
+      return cap ? row.replace(/ \|$/, ` Hard cap: ${cap}. |`) : row;
+    }), "");
   }
   return lines;
 }

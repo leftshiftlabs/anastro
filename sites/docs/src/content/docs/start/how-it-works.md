@@ -23,14 +23,15 @@ down, another node picks it up where it left off.
 
 ## Machines
 
-A **machine** is a sandbox: a Linux microVM under Cloud Hypervisor, with its own disk and its own
+A **machine** is a sandbox: a Linux microVM under Cloud Hypervisor or a macOS VM on a dedicated
+Apple Silicon Tart worker, with its own disk and its own
 **workspace**, the files you and the agent work on. Machines belong to a project, and each is
 attached to at most one thread at a time, so there is never more than one writer.
 
 A machine runs only while something uses it. After 15 minutes without a command or terminal it
 stops on its own, which frees its CPU and memory, and starts again the next time something uses
-it, possibly on another host. Its environment, the packages and tools it boots with, comes from a
-Nix flake, so every machine built from it is the same.
+it, possibly on another compatible host. Linux environments can come from a Nix flake; macOS uses
+a provisioned Tart image. Project defaults select environments and required worker capabilities.
 
 ## Snapshots, rollback and fork
 
@@ -74,12 +75,13 @@ the web UI in your browser through the same connection.
 
 The control plane holds the credentials agents need, so machines don't have to:
 
-- **Models.** You link a ChatGPT subscription or an OpenAI or Anthropic API key to your org once.
+- **Models.** You link a ChatGPT or Claude subscription, or an OpenAI or Anthropic API key to your org once.
   Threads call models through the cluster's gateway; the key never reaches a machine.
 - **GitHub.** A GitHub App gives machines git tokens scoped to one repository that expire within
   the hour.
-- **Secrets.** Project secrets come from 1Password and reach a machine only when it starts, and
-  agents can save new ones without the model seeing the value.
+- **Secrets.** Project secrets come from 1Password and are injected into commands, terminals or
+  excluded files. Changes to access and bindings invalidate running machines' secret caches.
+  Agents can save new values through a helper without printing them.
 
 ## Next
 

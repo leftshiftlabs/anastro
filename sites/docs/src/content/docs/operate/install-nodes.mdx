@@ -140,17 +140,17 @@ A 5-node cluster is the same with five node files. To add worker-only nodes, see
 
 ## The first admin
 
-`bootstrap` creates no user. Until someone is signed in, use your operator key with
-`--as-operator`: nodes admit it as an admin on every node's API (health, status, logs, backups,
-Postgres, etcd, upgrades), and on the cluster API for listing, cordoning and draining hosts.
+`anastroctl cluster bootstrap` uses your operator key to name the invoking device as the first
+admin through `PUT /v1/bootstrap-admin` on the node API. Once the cluster is healthy, open
+`anastroctl ui` from that device. You do not need a shell or SSH on the node.
 
-:::caution[Current gap]
-The first web and CLI admin is the device whose endpoint ID (`anastroctl account device id`) is in
-`/var/lib/anastro-bootstrap/admin` on a control-plane node. The image has no shell or SSH, so on
-installed hardware there's no supported way to write that file yet. Signing in a second device
-(`anastroctl login`) also needs an `https://` API endpoint, which you'd have to put in front of the
-cluster yourself (see [networking](/operate/networking/)).
-:::
+The bootstrap identity is accepted only while the database has no users. Re-running bootstrap
+does not replace an existing admin. Keep using `--as-operator` for node administration; daily
+thread and project work uses your enrolled device key.
+
+Signing in another CLI device with `anastroctl login` needs an HTTPS API endpoint you provide.
+Native apps can instead use a pairing link from a signed-in browser or device. See
+[networking](/operate/networking/) and [Apps](/using/apps/).
 
 ## Next
 

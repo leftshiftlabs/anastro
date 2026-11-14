@@ -112,9 +112,37 @@ anastroctl cluster secret delete <path>
 
 Every write, read and reveal is an audit event.
 
+## Deliver store secrets to services
+
+Set a service consumer on a cluster-store secret to deliver new versions as systemd credentials:
+
+```sh
+anastroctl cluster secret set storage/workspaces/secret_access_key --consumer apid
+anastroctl cluster secret get storage/workspaces/secret_access_key
+anastroctl cluster secret rotate storage/workspaces/secret_access_key --value
+```
+
+`set` replaces the consumer list with the names you pass; repeat `--consumer` for more services.
+`rotate --value` reads the replacement value from stdin or a hidden prompt. A rotation without
+`--value` generates 32 random bytes. `get` shows versions and consumers without revealing values.
+Use `get <path> --reveal --version <number>` to inspect the retained previous version when needed.
+
+The node preserves configured credentials a consumer still needs, replaces matching secret
+sources with the new value, and restarts consumers one node at a time. Deleting a secret or
+removing a consumer removes its delivered credential. A failed or long restart keeps its
+reservation until that node completes a successful retry, so another node cannot overlap it.
+If the owning node disappears permanently, an operator must verify its restart jobs have ended
+before manually releasing that reservation. The
+[storage validation notes](https://github.com/leftshiftlabs/anastro/blob/main/docs/storage-secrets-validation.md)
+describe that recovery operation.
+
+Bootstrap keys stay in the bundle workflow, including database credentials, DWFS keys, inference
+and integration keys, the recovery key and the secret-store KEK. Store delivery also excludes
+`secretd`, `keyd`, Postgres and etcd themselves. Keep `secrets.age` current for reinstall and
+disaster recovery; store delivery does not replace the bundle.
+
 :::note[Not yet]
-Services don't read the cluster secret store yet: they get their secrets from the bundle through
-`unseal`. The bundle takes only age X25519 recipients (no YubiKey or SSH keys), and
+The bundle takes only age X25519 recipients, without YubiKey or SSH keys, and
 `[secrets] unseal` is accepted but not read: TPM and peer unsealing are always on.
 :::
 

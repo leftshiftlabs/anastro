@@ -216,9 +216,9 @@ Accepted, but nothing reads this table yet.
 | `database` | string | `"builtin"` | One of `"builtin"`, `"external"`. |
 | `dsn` | secret reference |  | Not used yet. |
 | `inline_payload_max` | string |  | Not used yet. |
-| `payload_store` | string |  |  |
+| `payload_store` | string |  | Not used yet. |
 | `compacted_event_retention` | string |  | Not used yet. |
-| `rolled_back_retention` | string |  | Not used yet. |
+| `rolled_back_retention` | string |  | Collect abandoned rollback branches after this interval, preserving ancestors used by surviving forks. Default: 30d. |
 | `steer_grace` | string |  |  |
 
 ## [threads]
@@ -232,7 +232,7 @@ Accepted, but nothing reads this table yet.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `idle_spin_down` | string | `"15m"` | Stop a running machine with no command, terminal or service activity for this long. `schedd` reads it. |
-| `destroy_after_archive` | string | `"7d"` | Not used yet. |
+| `destroy_after_archive` | string | `"7d"` | Destroy eligible machines created by archived threads after this interval. Retained machines, attachments, pins and recovery guards block expiry. |
 
 ## [machines.history]
 
@@ -295,6 +295,7 @@ Web sign-in.
 | `session_max` | string | `"7d"` | And this long after it started, however busy. |
 | `step_up` | string | `"5m"` | How recent a passkey or OIDC sign-in must be for sensitive actions. |
 | `api_token_max_ttl` | string | `"90d"` | The longest an API token may last. |
+| `trusted_proxies` | array of string | `[]` | Direct reverse-proxy addresses whose `X-Forwarded-For` chain may name the client for authentication-flow admission control. Forwarding headers from every other peer are ignored. |
 
 ## [[auth.oidc]]
 
@@ -363,7 +364,7 @@ Browsers behind Cloudflare Access sign in with its assertion.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enforce_branch_prefix` | boolean | `false` | A git proxy on each host rejects pushes outside the branch prefix. Not used yet. |
+| `enforce_branch_prefix` | boolean | `false` | A git proxy on each host rejects pushes outside the branch prefix. |
 
 ## [secrets]
 
@@ -382,36 +383,35 @@ Browsers behind Cloudflare Access sign in with its assertion.
 
 ## [upgrade]
 
-The release download limits below are active. The channel and automatic-upgrade settings are not
-used yet.
+Release download limits are active. Image, channel and automatic-upgrade settings are not used yet.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `image` | string |  |  |
-| `channel` | string |  |  |
-| `auto` | boolean | `false` |  |
-| `window` | string |  |  |
+| `image` | string |  | Not used yet. |
+| `channel` | string |  | Not used yet. |
+| `auto` | boolean | `false` | Not used yet. |
+| `window` | string |  | Not used yet. |
 
 ## [upgrade.download]
 
-All byte and time limits must be finite. Validation rejects values above the documented hard caps.
-Redirects stay on the release URL's scheme, host, and port. Setting `max_redirects` to `0`
-disables them. Downloads ignore ambient proxies and compressed content encodings.
+Resource limits for downloading and staging an OS release.
 
-| Key | Type | Default | Hard cap |
+All byte and time limits must be finite. Validation rejects values above the hard caps below. Redirects stay on the release URL's scheme, host and port; max_redirects = 0 disables them. Downloads ignore ambient proxies and compressed content encodings.
+
+| Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `max_artifact_bytes` | integer | `17179869184` (16 GiB) | 64 GiB |
-| `max_release_bytes` | integer | `34359738368` (32 GiB) | 128 GiB |
-| `max_manifest_bytes` | integer | `1048576` (1 MiB) | 8 MiB |
-| `min_free_bytes` | integer | `1073741824` (1 GiB) | 1 TiB |
-| `connect_timeout` | duration | `10s` | 60s |
-| `first_byte_timeout` | duration | `30s` | 2m |
-| `idle_timeout` | duration | `30s` | 5m |
-| `total_timeout` | duration | `1h` | 4h |
-| `max_redirects` | integer | `3` | 5 |
-| `max_concurrent` | integer | `2` | 4 |
-| `max_headers` | integer | `64` | 128 |
-| `max_header_bytes` | integer | `32768` | 65536 |
+| `max_artifact_bytes` | integer | `17179869184` | Maximum bytes in one UKI or raw partition image. Hard cap: 64 GiB. |
+| `max_release_bytes` | integer | `34359738368` | Maximum bytes read across the manifest, signature, and all artifacts. Hard cap: 128 GiB. |
+| `max_manifest_bytes` | integer | `1048576` | Maximum bytes in `SHA256SUMS`, its signature, or signed-image metadata. Hard cap: 8 MiB. |
+| `min_free_bytes` | integer | `1073741824` | Free space kept on the staging filesystem while downloading. Hard cap: 1 TiB. |
+| `connect_timeout` | string | `"10s"` | Maximum time to establish a connection. Hard cap: 60s. |
+| `first_byte_timeout` | string | `"30s"` | Maximum time from a request until its response headers arrive. Hard cap: 2m. |
+| `idle_timeout` | string | `"30s"` | Maximum time between reads from a response body. Hard cap: 5m. |
+| `total_timeout` | string | `"1h"` | Maximum time for the complete release download and verification. Hard cap: 4h. |
+| `max_redirects` | integer | `3` | Maximum same-origin redirects per artifact. Hard cap: 5. |
+| `max_concurrent` | integer | `2` | Maximum artifact downloads in flight at once. Hard cap: 4. |
+| `max_headers` | integer | `64` | Maximum response header count. Hard cap: 128. |
+| `max_header_bytes` | integer | `32768` | Maximum combined response header bytes. Hard cap: 65536. |
 
 ## nodes/&lt;name&gt;.toml
 
@@ -457,6 +457,8 @@ Each node's own file, under `[node]`. A node with the `controlplane` role must b
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `capabilities` | array of string | `[]` | Worker capabilities, e.g. xcode or ios-simulator. |
+| `devices` | table of string | `{}` | Exclusive VFIO devices: gpu:&lt;name&gt; or usb:&lt;name&gt; to a PCI sysfs path. USB assigns an entire controller, never a host USB device node. |
 | `max_cpu` | string |  |  |
 | `max_memory` | string |  |  |
 | `vm_disk` | string |  |  |

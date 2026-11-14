@@ -84,9 +84,37 @@ for a replica.
 
 ## Machines' network
 
+The rules below describe Linux machines. Dedicated Mac workers use Tart's isolated Softnet
+network; the worker module requires a Softnet-enabled build. Physical enforcement remains a
+hardware verification gate. See [Hosts](/operate/hosts/#apple-silicon-macos-workers).
+
 Each machine has its own address, the same on any host, and reaches the internet through NAT on its
 host. It can't reach other machines, its host, private and link-local ranges, the host's LAN, or any
 network the host routes to other than by its default route.
+
+## etcd peer certificates
+
+In HA clusters, etcd peers use mutual TLS with per-member identities. Keep certificates in
+the encrypted secrets bundle, and renew them before expiry:
+
+```sh
+anastroctl cluster bundle renew-etcd
+anastroctl cluster unseal
+```
+
+Rotate the peer CA in stages so every member trusts the new CA before using it:
+
+```sh
+anastroctl cluster bundle etcd-ca prepare
+anastroctl cluster unseal
+anastroctl cluster bundle etcd-ca activate
+anastroctl cluster unseal
+anastroctl cluster bundle etcd-ca finish
+anastroctl cluster unseal
+```
+
+Wait for every node to receive each stage before continuing. Commit the updated `secrets.age`
+and retain it with the config repo. Private-network firewall rules still apply to etcd ports.
 
 ## The web UI
 

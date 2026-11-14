@@ -1,0 +1,68 @@
+---
+title: Desktop and iPhone apps
+description: Build the native apps, sign in with a device or pairing link, and receive thread notifications.
+sidebar:
+  order: 11
+---
+
+Anastro's native apps put the web UI in a window on macOS, Linux and Windows, and on an iPhone.
+They connect over iroh using an enrolled device key. A public HTTPS endpoint is not required
+for this connection. There are no published app downloads yet; build from source.
+
+## Run or build the desktop app
+
+From a repository checkout with the [development tools](/contributing/development/):
+
+```sh
+just desktop             # use the cluster selected in your client file
+just desktop web         # use a local web UI build against that cluster
+just desktop-bundle      # package the app with the Tauri CLI
+```
+
+Install `tauri-cli` with `cargo install tauri-cli` for packaging. Linux builds also need Tauri's
+GTK and WebKit dependencies. The flake's `desktop` package provides a Linux build. macOS signing
+and notarization settings are in `desktop/.env.example`; Windows packaging uses the Tauri build
+from a Windows environment. Packaging is not a published release channel.
+
+The desktop app shares `anastroctl`'s client file and device key. If you are already signed in
+with the CLI, select that cluster in the app. Otherwise, use a pairing link from a signed-in
+browser. The app handles the `anastro://enroll` link and saves the cluster in its client file.
+
+Native notifications can open the thread that finished, failed or needs input. Enable them in
+**Settings → Notifications**. The desktop tray also shows cluster connection and waiting work.
+
+## Pair an iPhone
+
+Build and install the iOS app using Xcode and the Tauri CLI:
+
+```sh
+just ios                 # development in a simulator
+just ios build           # build the bundled app
+```
+
+The build bundles the UI. An installed app does not need a Mac or development server to launch.
+Signing and installation require your own Apple development setup.
+
+1. On a signed-in computer, open **Settings → Devices & sessions → Connect a device**.
+2. In the iPhone app's welcome screen, scan the QR code, or open the pairing link on the phone.
+3. Wait for enrollment. The phone creates its own device key and stores it in the iOS Keychain.
+
+You can also generate a code from the CLI:
+
+```sh
+anastroctl account device connect-phone --name "My iPhone"
+```
+
+The pairing credential lasts ten minutes and can only enroll the app's device key. Treat the
+code or link as a sign-in credential. The browser pairing dialog requires a configured relay. The phone must be able to reach
+that relay or a node's direct address; the link does not create a network path. Revoke the phone from **Devices & sessions** or
+with `anastroctl account device revoke <device>`.
+
+## Work on a small screen
+
+The sidebar becomes a drawer and the right panel becomes a full-width sheet. Thread menus,
+approvals and model selection have touch controls. After you return from another app, Anastro
+reconnects while preserving the page and open controls. If iOS discards the web process, the app
+reloads the UI and signs it in again.
+
+See the [web UI guide](/using/web-ui/) for the panels and [Threads](/using/threads/) for daily work.

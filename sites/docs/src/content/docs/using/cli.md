@@ -119,7 +119,8 @@ anastroctl account device list
 anastroctl account device revoke <device>   # by name or ID prefix
 ```
 
-Your first device comes from your operator or an invite ([Teams](/using/teams/)).
+Your first device can be enrolled by [cluster bootstrap](/operate/install-nodes/#the-first-admin).
+For native apps, use [a pairing link](/using/apps/) from an already signed-in device or browser.
 
 ## Open the web UI
 
@@ -127,7 +128,7 @@ Your first device comes from your operator or an invite ([Teams](/using/teams/))
 anastroctl ui
 ```
 
-opens the UI at a fresh `http://localhost:<port>` origin, signed in as this device. See [The web UI](/using/web-ui/).
+opens the UI at a fresh `http://anastro-<random>.localhost:<port>` origin, signed in as this device. See [The web UI](/using/web-ui/).
 To sign in a browser elsewhere by its code instead, and to see your signed-in browsers:
 
 ```sh

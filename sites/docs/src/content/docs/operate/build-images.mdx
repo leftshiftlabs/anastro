@@ -27,9 +27,15 @@ Each output is `nixosConfigurations.node-<arch>.config.system.build.<output>`, w
 | `release` | A directory: the UKI, the store and hash images, `SHA256SUMS` | [Upgrading](/operate/upgrades/) installed nodes |
 | `image` | The installed disk image itself | VMs and tests |
 
+Production outputs require a configuration with your public Secure Boot keys. Use the
+`node-image.nix` wrapper and external signer below. For an unsigned local VM experiment:
+
 ```sh
-nix build .#nixosConfigurations.node-x86_64.config.system.build.installer
+nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentInstaller
 ```
+
+Development nodes must set `[node.boot] secure_boot = false`. Keep the production default
+`true` for signed images.
 
 The installer boots into maintenance mode, and installs itself to the disk the node's config names
 (see [install nodes](/operate/install-nodes/)). The ISO is the same installer for servers that
@@ -43,8 +49,9 @@ sudo dd if=result/anastro-installer.raw of=/dev/sdX bs=4M conv=fsync
 
 ## Set the version, epoch and keys
 
-The flake's node configurations build version `1` without Secure Boot. To build with your own
-settings, extend the configuration from a small file kept outside the repository:
+The flake's production node configurations default to version `1` and require public Secure Boot
+keys. To supply your keys and version, extend the configuration from a small file kept outside
+the repository:
 
 ```nix
 # node-image.nix

@@ -57,6 +57,8 @@ anastroctl thread list --one-off
 | `machine_create`, `machine_list`, `machine_attach`, `machine_detach`, `machine_spin_down`, `machine_move`, `machine_destroy` | Create, find, take, let go of, stop, move and destroy machines |
 | `bash` | Run a command in a machine; each one that changes files is snapshotted |
 | `fs_checkpoint`, `fs_diff`, `fs_restore` | Snapshot a machine, compare snapshots, go back to one |
+| `browser_open` and other `browser_*` tools | Share a machine's browser with you, inspect pages and test apps |
+| `html_preview`, `html_render`, `image_show` | Preview interactive HTML, display it in chat and show workspace images |
 | `user_ask` | Ask you questions and wait for the answers |
 | `todo_update` | Keep a task list |
 | `agent_spawn`, `agent_wait` and the other `agent_*` tools | Hand work to [sub-agents](#sub-agents) |
@@ -91,7 +93,7 @@ can add these rules.
 If you send a message while an approval waits, the call is declined with your message as the reason,
 and the agent goes on with what you wrote.
 
-From the CLI, `thread show` lists pending approvals as `approval <id> <tool>: <summary>`:
+From the CLI, `thread get` lists pending approvals as `approval <id> <tool>: <summary>`:
 
 ```sh
 anastroctl thread approve <thread> <approval>
@@ -137,7 +139,7 @@ run that stopped or failed.
 ## Task lists
 
 For work with several steps, the agent keeps a task list. It shows as "Tasks updated" rows in the
-log and as a badge over the composer (for example "Tasks 3/5"); `thread show` prints it too. There's
+log and as a badge over the composer (for example "Tasks 3/5"); `thread get` prints it too. There's
 no separate planning mode, and nothing waits for a plan to be approved.
 
 ## Roll back a thread
@@ -168,7 +170,7 @@ at that point.
 A machine whose files go back boots again, so its `.dwfs.toml` rebuild hooks and services run
 ([Environments](/using/environments/#workspace-settings)).
 
-From the CLI, take an entry ID from `thread show`:
+From the CLI, take an entry ID from `thread get`:
 
 ```sh
 anastroctl thread rollback <thread> <entry>
@@ -234,6 +236,26 @@ anastroctl thread clear <thread> --undo
 ring by the send button shows how full the context is; once it's 75% full, a toggle there makes your
 next send compact first.
 
+## Switch models and recover from usage limits
+
+Change the model in the composer to continue with another model account. When the account or
+provider protocol changes, Anastro creates a context handoff for the new model. It carries the
+conversation's decisions and progress as text; previous tool calls are historical, and earlier
+attachments remain in the log. Machines and the thread's history stay with the thread.
+
+When a provider reports a usage limit with a reset time, the thread shows **Usage limit reached**.
+Choose **Resume at reset** to schedule another attempt, **Cancel auto-resume** to withdraw it, or
+**Snooze until reset** to hide the thread until then. The control plane saves these choices, so
+resumption does not depend on leaving your browser open. If no reset time is available, retry
+manually or select another model account.
+
+## Visuals in chat
+
+Agents can preview an interactive HTML page in a machine, inspect its screenshot and console,
+and publish it inline in the conversation. You can interact with the page, inspect its source,
+or download it as HTML. Workspace images can appear in answers and open in a gallery. These
+previews use an isolated frame; the machine's shared Browser tab stays on its current page.
+
 ## Sub-agents
 
 The agent can hand self-contained parts of its work to **sub-agents**: threads of their own, each in
@@ -272,7 +294,9 @@ anastroctl thread set <thread> --wake
 
 **Archive thread** (in the title's menu or the row's right-click menu) stops its work and takes it
 out of the list. **Settings → Archived threads** lists them to unarchive or delete. A thread that's
-working can't be archived from the menu.
+working can't be archived from the menu. Archiving stops and detaches its machines; machines
+created by that thread become eligible for cleanup after the archive retention period. Use
+[Keep after archive](/using/machines/#keep-a-machine-after-archive) to preserve one.
 
 **Delete thread** removes it for good. Its attached machines are detached and keep running in the
 project, unless you switch on destroying them. Its side chats are deleted with it; threads forked

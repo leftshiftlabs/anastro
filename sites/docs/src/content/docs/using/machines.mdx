@@ -5,8 +5,8 @@ sidebar:
   order: 3
 ---
 
-A **machine** is a sandbox where commands run: a Linux microVM on one of the cluster's worker hosts,
-with its own disk and its own **workspace** at `/workspace`. Threads create machines as they need
+A **machine** is a sandbox where commands run: a Linux microVM or a macOS VM on one of the
+cluster's worker hosts, with its own disk and its own **workspace**. Threads create machines as they need
 them, and you can create and use them yourself, with or without a thread. This page covers both.
 
 A machine belongs to a project and has an owner (whoever created it, or the person whose thread
@@ -16,10 +16,11 @@ did). It's attached to at most one thread at a time, so its files have a single 
 
 | Where | Kept | In snapshots |
 |---|---|---|
-| `/workspace` | Follows the machine to any host | Yes: rollback, fork and restore bring it back |
-| Everything else (`/root`, `/nix`, installed tools) | On the machine's own disk, on its host, across restarts and spin-downs | No |
+| Workspace: `/workspace` on Linux, `/Users/anastro/workspace` on macOS | Follows the machine to a compatible host | Yes: rollback, fork and restore bring it back |
+| Everything else, including installed tools | On the machine's own disk, on its host, across local restarts and spin-downs | No |
 
-Commands run as root, in `/workspace`. Keep anything you'd want back after a rollback in the
+Linux commands run as root in `/workspace`; macOS commands run as the non-admin `anastro` user
+in `/Users/anastro/workspace`. Keep anything you'd want back after a rollback in the
 workspace. Some regenerable directories inside it, such as `node_modules/` and `target/`, are kept
 out of snapshots too ([Environments](/using/environments/#workspace-settings)).
 
@@ -53,12 +54,32 @@ anastroctl machine create --project <project> --name scratch \
 | Option | Effect |
 |---|---|
 | `--nix <flake>` | Boot a Nix environment instead of the base image ([Environments](/using/environments/)) |
+| `--macos` | Use a macOS VM on a dedicated Apple Silicon Tart worker |
+| `--base` | Use base Linux even when the project has another default |
+| `--capability <name>` | Require a worker capability, such as `xcode`, `gpu:cuda` or `usb:lab`; repeat for more |
+| `--no-capabilities` | Override the project's required capabilities with an empty list |
 | `--from <fs_id>` | Start from a snapshot of another machine instead of an empty workspace |
 | `--thread <thread>` | Attach it to a thread |
 | `--env KEY=VALUE` | Add a variable to every command and terminal (repeat for more) |
 
 A machine's resources and environment are fixed once it's created; to change them, create another
 machine `--from` its latest snapshot.
+
+Omitted environments and capabilities inherit the project's defaults. An explicit environment or
+capability list overrides that field. See [Project defaults](/using/environments/#project-defaults).
+
+### Choose a specialized worker
+
+```sh
+anastroctl machine create --project ios --macos --capability xcode
+anastroctl machine create --project training --nix github:acme/envs#cuda --capability gpu:cuda
+```
+
+macOS requires a provisioned Tart image on an Apple Silicon worker. GPU machines require a Nix
+guest image with the right drivers. Device capabilities assign exclusive PCI devices, including
+whole USB controllers, rather than arbitrary USB device paths. These machines cannot live-move
+or save VM memory across host restarts. See [Hosts](/operate/hosts/#dedicated-worker-capabilities)
+for setup and the remaining hardware checks.
 
 ## Find machines
 
@@ -78,7 +99,7 @@ anastroctl machine get <machine>      # by ID or name: workspace, branch, latest
 anastroctl machine exec <machine> "pnpm test"
 ```
 
-The command runs as `bash -lc` in `/workspace`. A stopped machine is resumed first. Output streams
+The command runs as `bash -lc` in the machine's workspace. A stopped machine is resumed first. Output streams
 as it comes, and `anastroctl` exits with the command's exit code. Afterwards the workspace is
 snapshotted, and the snapshots before and after (`fs_before`, `fs_after`) are printed on stderr.
 
@@ -89,7 +110,7 @@ snapshotted, and the snapshots before and after (`fs_before`, `fs_after`) are pr
 To stop what's running, send a signal (2, SIGINT, by default):
 
 ```sh
-anastroctl machine signal <machine> 9
+anastroctl machine signal <machine> 2
 ```
 
 ## Open a terminal
@@ -150,9 +171,18 @@ anastroctl machine ls <fs_id> src/
 anastroctl machine cat <fs_id> src/auth.ts
 ```
 
-A machine keeps its last 50 snapshots and everything from the last 30 days, plus any snapshot a
-thread's log still points to. The **Machine** tab in the right panel shows recent snapshots; click
-one to see its diff.
+A machine keeps its last 50 snapshots and everything from the last 30 days, plus snapshots
+referenced by retained thread history, forks or user pins. The **Machine** tab in the right panel
+shows recent snapshots; click one to see its diff or pin it to keep it:
+
+```sh
+anastroctl machine pin <fs_id> --machine <machine> --note "Before dependency update"
+anastroctl machine pins <machine>
+anastroctl machine unpin <fs_id> --machine <machine>
+```
+
+Pins protect snapshots from garbage collection and prevent automatic expiry of the machine.
+You can also [mount a workspace on your workstation](/using/workspace-mounts/).
 
 :::note[Not yet]
 Restoring a snapshot, taking a checkpoint and moving a machine from the web UI. Use `anastroctl`.
@@ -199,9 +229,28 @@ anastroctl machine move <machine> [<host>]
 anastroctl machine delete <machine>     # its disk goes; its files stay only in kept snapshots
 ```
 
-A move keeps the machine running and carries its memory, disk and workspace to the other host in one
-short pause. Without a host, it goes to any other host with room. Spin down, resume and destroy are
-in the UI as well.
+A live move keeps a compatible Linux machine running and carries its memory, disk and workspace
+to the other host in one short pause. Without a host, it goes to another compatible host with room.
+Use `machine move <machine> <host> --graceful` to checkpoint, stop and boot elsewhere instead.
+A graceful move transfers the workspace; the machine's own disk stays on its old host.
+Spin down, resume and destroy are in the UI as well.
+
+## Keep a machine after archive
+
+Archiving a thread stops and detaches its machines. By default, the scheduler destroys machines
+created by that thread after seven days, controlled by `[machines] destroy_after_archive`.
+Machines created directly do not expire through this rule. Keeping a machine, pinning its
+snapshots, attaching it to another thread or unarchiving its creator protects it from expiry.
+An interrupted workspace writer also blocks cleanup until recovery finishes.
+
+Project editors can choose **Keep after archive** on the Machines page, or:
+
+```sh
+anastroctl machine keep <machine>
+anastroctl machine keep <machine> --retained false
+```
+
+Releasing retention allows normal expiry again. It does not immediately delete the machine.
 
 ## Next
 

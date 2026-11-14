@@ -34,16 +34,19 @@ Contributors can run a whole cluster in local VMs with one command. See
    cargo install --path crates/anastroctl
    ```
 
-3. Build the installer for your node's architecture. The ISO boots from a USB stick or a
-   server's virtual media; `installer` is a raw disk image for a USB stick.
+3. Build and sign a production installer following [Build images](/operate/build-images/).
+   Production builds require your public Secure Boot keys and an external signing step.
+   The ISO boots from a USB stick or a server's virtual media.
+
+   For a local VM experiment only, build the explicitly unsigned development installer:
 
    ```sh
-   nix build .#nixosConfigurations.node-x86_64.config.system.build.iso
-   # or: node-aarch64, and .installer for the raw USB image
+   nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso
+   # Use dev-node-aarch64 for an ARM node.
    ```
 
-   The result is in `./result`. To sign the image for Secure Boot, see
-   [Build images](/operate/build-images/).
+   The result is in `./result`. A development image needs `secure_boot = false` under
+   `[node.boot]` in the node config below. It cannot become a production upgrade release.
 
 </Steps>
 
@@ -75,6 +78,15 @@ and `secrets.age`, the encrypted secrets bundle. Start from the single-node exam
 3. In `anastro.toml`, set `[secrets] recipients` to your age recipient and
    `[network.private] cidr` to the node's LAN. Do not copy an operator key from documentation or
    another cluster.
+
+   If you built the development installer, add this to `nodes/node1.toml`:
+
+   ```toml
+   [node.boot]
+   secure_boot = false
+   ```
+
+   Production nodes keep the default `true` and use the signed installer.
 
 4. Generate the cluster's own secrets (database passwords, encryption keys, the recovery key)
    into `secrets.age`, and check the repository:
@@ -160,16 +172,9 @@ network you control until they're installed.
 
 ## 5. Sign in and start a thread
 
-The first person to sign in becomes the cluster's admin. The cluster makes the device named in
-its bootstrap-admin file the first admin, then ignores the file.
-
-:::caution[Not yet]
-An installed node has no supported way to write that file yet: nodes have no shell, and no
-command sets it. The [local VM clusters](/contributing/local-clusters/) set it for you. Until
-there is a command for it, an installed cluster can't get its first user.
-:::
-
-Once your device is an admin:
+`anastroctl cluster bootstrap` names the device that ran it as the first admin through the
+operator-authenticated node API. The cluster accepts that device only while it has no users.
+Running bootstrap again does not replace an existing admin.
 
 <Steps>
 
@@ -179,18 +184,22 @@ Once your device is an admin:
    anastroctl ui
    ```
 
-   In **Settings**, add a passkey so you can sign in from a browser without the CLI.
+   In **Settings → Account**, add a passkey. Local UI passkeys use the `localhost` relying
+   party across proxy restarts. If you also use a stable HTTPS address, add a passkey there too.
 
 2. Link a model account to your org. A ChatGPT plan links with a one-time code; OpenAI and
-   Anthropic API keys are read from a prompt:
+   Anthropic API keys are read from a prompt. A Claude subscription takes a `claude setup-token`
+   token in **Settings → Inference**:
 
    ```sh
    anastroctl inference account add codex
    ```
 
-3. Create a project and start a thread, from the UI or the CLI:
+3. Start a one-off thread, or create a project for related work:
 
    ```sh
+   anastroctl thread create --one-off "Help me explore this cluster"
+   # Or group work in a project:
    anastroctl project create demo
    anastroctl thread create --project demo "Write a hello world web server in Go and run it"
    ```

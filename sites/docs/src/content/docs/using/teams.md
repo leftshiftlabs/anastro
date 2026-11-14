@@ -17,10 +17,11 @@ To work with others, create a shared org, which you own:
 ```sh
 anastroctl org create acme
 anastroctl org list                  # your orgs and your role in each
-anastroctl --org acme org members    # who's in it
+anastroctl --org acme org member list # who's in it
 ```
 
-Once you're in more than one org, the web UI shows an org switcher at the top of the sidebar.
+The sidebar's org menu lets you create an org and switch between your orgs.
+**Settings → General** under the org name manages its name and membership actions.
 `anastroctl` picks the org as [The CLI](/using/cli/#pick-an-org) describes. You can rename or
 delete an org you manage (`org rename`, `org delete`), and leave any org (`org leave`), as long as
 it keeps an owner.
@@ -94,14 +95,14 @@ minutes.
 
 ## Recover an account
 
-If you've lost every passkey and device, ask an owner of a shared org you're in, or a cluster admin,
-to issue a recovery link:
+If you've lost every passkey and device, ask a cluster admin to issue a recovery link:
 
 ```sh
 anastroctl org member recover <user>
 ```
 
-The link is single-use and valid for 24 hours. Open it and register a new passkey; your other
+Org ownership alone does not permit account recovery. The link is single-use and valid for
+24 hours. Open it and register a new passkey; your other
 credentials stay as they were. A cluster admin who has lost everything recovers with the operator's
 secrets bundle instead ([Running a cluster](/operate/overview/)).
 
@@ -128,7 +129,8 @@ A thread acts as the person who started it (or who [took it over](/using/threads
 and a machine as its thread's person, or its owner when it's unattached. That decides which projects,
 repositories and secrets they can use. They can never do more than that person, and never approve
 their own calls, change membership or link accounts. If that person loses access to the project,
-the thread's calls stop working.
+the thread pauses durably and its credentials are fenced. Restoring access does not silently
+restart work; an authorized person resumes it.
 
 ## Audit log
 

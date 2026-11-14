@@ -2,7 +2,7 @@
 
 Coding agents on hardware you own.
 
-Anastro turns one server, or three, into a cluster where coding agents work in isolated microVMs.
+Anastro turns your servers into a cluster where coding agents work in isolated machines.
 Agents work in **threads**: conversations you can steer while they run, approve commands in,
 roll back and fork. Every command an agent runs is followed by a snapshot of its machine's
 files, so rolling a thread back puts its files back too.
@@ -16,45 +16,74 @@ scheduler and the agent runtime built in. You keep the cluster's configuration i
 
 ## What you get
 
-- **Threads** with steering, approvals in supervised mode, rollback, forks, side chats and
-  sub-agents, in a web UI or from the CLI.
-- **Machines**: Cloud Hypervisor microVMs with environments from a Nix flake. Idle machines stop
-  to free their compute and resume later on any host; upgrades live-move running machines.
+- **Threads** with steering, supervised approvals, rollback, forks, side chats and sub-agents.
+  Start with a project or a one-off conversation. Switch model accounts with a context handoff,
+  and choose whether a usage-limited thread resumes when its limit resets.
+- **Machines**: Linux microVMs under Cloud Hypervisor, plus macOS VMs on dedicated Apple Silicon
+  Tart workers. Projects can set default environments and required worker capabilities. Dedicated
+  Linux workers can assign exclusive GPUs or USB controllers through VFIO.
+- **A shared workspace for you and the agent**: terminals, file editing, diffs and a browser in
+  the UI, interactive HTML previews in chat, and native apps for macOS, Linux, Windows and iPhone.
 - **Snapshotted workspaces**: every command checkpoints the machine's files, stored as encrypted
-  packs on S3, R2 or the node's own disk.
+  packs on S3, R2 or the node's own disk. Pin snapshots, mount them on your workstation, or take
+  over a stopped machine's workspace for local editing.
+- **GitHub workflows**: repository-scoped credentials for `git` and `gh`, signed API commits,
+  pull request reviews and comments, and ordered PR stacks.
+- **MCP in both directions**: give threads remote tools, resources and prompts with per-user
+  authentication, or connect an external MCP client to Anastro with scoped OAuth grants.
 - **A self-managing cluster**: 1, 3 or 5 control-plane nodes, built-in Postgres with automatic
   failover, backups and point-in-time restore, A/B upgrades that roll back on their own.
-- **Credentials kept on the control plane**: link a ChatGPT plan or an OpenAI or Anthropic API key
+- **Credentials kept on the control plane**: link a ChatGPT or Claude plan, or an OpenAI or Anthropic API key,
   once per org; machines get hour-long git tokens from a GitHub App and project secrets from
   1Password, and never see the model provider's keys.
 - **Security from the first boot**: dm-verity-checked image, Secure Boot, a TPM-sealed data
   partition, signed configs and releases, and key-authenticated connections over
   [iroh](https://iroh.computer), with no public IP or inbound TCP port.
 
+Idle machines stop to free compute. Compatible Linux machines can move live; Mac and device-backed
+machines have different move and restart limits. The Mac, physical device and live storage paths
+still need hardware or service verification. See [known limitations](https://docs.anastro.dev/reference/limitations/).
+
 ## Get started
 
 You need x86_64 or aarch64 machines with UEFI and a TPM 2.0 (a VM is fine for a first try), and
 Nix on your workstation. The [quickstart](https://docs.anastro.dev/start/quickstart/) walks
-through it; in short:
+through a single-node install, including image signing, secrets and the first admin. For an
+unsigned local VM experiment, start with:
 
 ```sh
-nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso   # unsigned local development installer
-cargo install --path crates/anastroctl                                # the CLI
-cp -r examples/single-node ~/my-cluster                               # a config repo
+nix develop
+cargo install --path crates/anastroctl
+nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso
+cp -r examples/single-node ~/my-cluster
 cd ~/my-cluster
-operator_key="$(anastroctl cluster key operator)"                    # creates a unique private key
-sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$operator_key/" anastro.toml && rm anastro.toml.bak
-anastroctl cluster validate                                           # refuses placeholders and published test keys
-anastroctl node inspect <ticket>                                       # what the booted node has
-anastroctl cluster apply -n node1 --maintenance <ticket>                      # install it
-anastroctl cluster bootstrap                                                  # start the cluster
-anastroctl ui                                                         # open the web UI
+operator_key="$(anastroctl cluster key operator)"
+sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$operator_key/" anastro.toml
+rm anastro.toml.bak
+anastroctl cluster key age
 ```
 
-That installer is deliberately limited to local development. Production image
-evaluation requires a public Secure Boot directory, and the external signer
-must add the db signature and signed PCR 11 epoch policy before packaging. The
-operator release signer and node upgrade API both reject unsigned build inputs.
+Set `[secrets] recipients` to the printed age recipient, set the private LAN CIDR, and set
+`install_disk` in `nodes/node1.toml` to the target disk. For this development image only, add
+`[node.boot] secure_boot = false` to that node file. Then:
+
+```sh
+anastroctl cluster bundle init
+anastroctl cluster validate
+# Boot the installer and read its ticket from the console.
+anastroctl node inspect <ticket>
+anastroctl cluster apply -n node1 --maintenance <ticket>
+# Add the node entry printed by apply to ~/.config/anastro/config.toml.
+anastroctl cluster bootstrap
+anastroctl ui
+```
+
+Bootstrap enrolls the invoking device as the first admin when the cluster has no users.
+Link a model account in Settings, then start a one-off thread or create a project.
+
+Production requires your own Secure Boot keys and an external signing step. Follow
+[Build images](https://docs.anastro.dev/operate/build-images/) for that path. Development
+images cannot be signed or admitted as production upgrade releases.
 
 ## Documentation
 
@@ -65,6 +94,8 @@ The docs are at **[docs.anastro.dev](https://docs.anastro.dev)** (source in
   [requirements](https://docs.anastro.dev/start/requirements/)
 - [Using Anastro](https://docs.anastro.dev/using/threads/): threads, machines, environments,
   models, GitHub and secrets
+- [Desktop and iPhone apps](https://docs.anastro.dev/using/apps/) and
+  [workspace mounts](https://docs.anastro.dev/using/workspace-mounts/)
 - [Running a cluster](https://docs.anastro.dev/operate/overview/): config, installs, backups,
   upgrades and recovery
 - [Reference](https://docs.anastro.dev/reference/cli/): the CLI, `anastro.toml`, the API, the
@@ -79,6 +110,7 @@ what isn't yet.
 |---|---|
 | [`crates/`](crates) | The Rust workspace: `anastrod` (every node service, one binary), `anastroctl` (the CLI), the API, scheduler, workspace filesystem, host agent and guest agent |
 | [`web/`](web) | The web UI, embedded in `anastrod` |
+| [`desktop/`](desktop) | Tauri desktop and iOS apps, device enrollment and native notifications |
 | [`agents/`](agents) | The agent runtime sidecar (TypeScript, Node) |
 | [`nix/`](nix) | The node OS image, guest images, VM tests and local clusters |
 | [`api/`](api), [`schema/`](schema) | Generated OpenAPI documents, Cedar policies and the config's JSON Schema |

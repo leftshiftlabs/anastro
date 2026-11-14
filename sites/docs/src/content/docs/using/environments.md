@@ -5,10 +5,13 @@ sidebar:
   order: 4
 ---
 
-Every machine boots the same small base image. You add tools in two ways: install them inside the
+Linux machines boot a small base image. You add tools in two ways: install them inside the
 machine with Nix, or boot the machine from a **Nix environment** that already has them. A
 `.dwfs.toml` file in the workspace then says what to keep out of snapshots, what to rebuild and what
 to run at boot.
+
+macOS machines use a separately provisioned Tart image. Their command user and workspace path
+differ from Linux; see [Machines](/using/machines/).
 
 ## The base image
 
@@ -16,7 +19,7 @@ The base image is a read-only Linux root with:
 
 - `bash`, coreutils, `findutils`, `diffutils`, `grep`, `sed`, `gawk`, `tar`, `gzip`, `xz`, `less`,
   `procps`, `which` and `ncurses`
-- `git` and `curl`, with CA certificates
+- `git`, brokered `gh`, Chromium and `curl`, with CA certificates
 - Nix, single-user, with flakes on and `https://cache.nixos.org` as its cache
 - `git-credential-anastro` ([GitHub](/using/github/)) and `anastro-secret` ([Secrets](/using/secrets/))
 
@@ -97,10 +100,21 @@ The agent's `machine_create` tool takes an environment too, so you can tell it w
 - A reference into nixpkgs, such as `nixpkgs#python3`, is refused: it isn't a guest image. Leave
   the environment unset and install the package inside the machine instead.
 
-:::note[Not yet]
-A default environment per project; for now, name it on each machine. Fetching an environment from a
-cache and booting it hasn't been run end to end on a real cluster yet.
-:::
+## Project defaults
+
+A project owner can save the default environment and required worker capabilities on the
+**Machines** page, or through the CLI:
+
+```sh
+anastroctl project machine-defaults --project api --nix github:acme/envs#python
+anastroctl project machine-defaults --project ios --macos --capability xcode
+anastroctl project machine-defaults --project api               # show defaults
+anastroctl machine create --project api --base --no-capabilities # explicit override
+```
+
+UI, CLI and agent-created machines inherit omitted fields. Defaults apply to new machines;
+changing them does not rebuild existing machines. `--base` selects base Linux, and
+`--no-capabilities` clears required capabilities.
 
 ## Workspace settings
 
@@ -133,15 +147,14 @@ env  = "STRIPE_KEY"
 |---|---|
 | `[exclude]` | Excluded paths stay on the machine but aren't snapshotted. By default: `node_modules/`, `.venv/`, `venv/`, `__pycache__/`, `target/`, `.next/`, `.turbo/`, `dist/`, `build/`, `.gradle/` and `DerivedData/`. |
 | `[[rebuild]]` | After each boot (create, resume, restore, rollback), runs the hook if its `when` files changed since it last succeeded. Commands wait for the hooks; terminals don't. |
-| `[[service]]` | Starts in the background after each boot, and waits up to 2 minutes for its `ready` check (`tcp` or `http`). Its log is `/var/log/anastro/<name>.log` in the machine. |
+| `[[service]]` | Starts in the background after each boot, waits up to 2 minutes for its `ready` check (`tcp` or `http`), and restarts after either a successful or failed exit with bounded backoff. Linux logs go to `/var/log/anastro/<name>.log`; macOS logs go to `/Users/anastro/Library/Logs/anastro/<name>.log`. |
 | `[[secret]]` | Declares a secret the code needs ([Secrets](/using/secrets/)). |
 
 Because excluded directories aren't in snapshots, a restored or forked machine doesn't have them;
 a `[[rebuild]]` hook is how they come back.
 
 :::note[Not yet]
-Restarting a service that exits: it stays down until the machine boots again. Caching rebuilt
-directories between machines.
+Caching rebuilt directories between machines.
 :::
 
 ## Next

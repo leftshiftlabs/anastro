@@ -12,7 +12,7 @@ what you do there.
 
 ## Open the UI
 
-There are two ways in:
+Use the browser, or the [desktop and iPhone apps](/using/apps/). In a browser, there are two ways in:
 
 - **From `anastroctl`.** On a device that's signed in ([The CLI](/using/cli/)), run:
 
@@ -20,11 +20,11 @@ There are two ways in:
   anastroctl ui
   ```
 
-  It forwards the cluster's API to a fresh `http://localhost:<port>` origin and opens your browser there, already
+  It forwards the cluster's API to a fresh `http://anastro-<random>.localhost:<port>` origin and opens your browser there, already
   signed in as you. `--no-open` prints the link instead, and `--listen` picks a loopback interface
   with port 0. The
-  link is single-use: only the browser that opens it is served, so other programs on your computer
-  can't act as you through the port.
+  sign-in link is single-use, and its HTTP credential is bound to that exact browser origin.
+  Each launch changes both the hostname and port.
 
 - **At your cluster's address.** If your operator has put the UI behind an HTTPS address, open it
   and sign in there.
@@ -51,9 +51,10 @@ and enter it. Codes expire after 10 minutes.
 
 ### Add a passkey
 
-Open **Settings → Account → Passkeys → Add a passkey**. A passkey belongs to the address you added it
-on: one added through `anastroctl ui` works on `localhost`, and one added at your cluster's HTTPS
-address works there. Add one at each if you use both.
+Open **Settings → Account → Passkeys → Add a passkey**. A passkey added through the local UI uses the `localhost` relying party, even though the
+proxy's hostname and port change at each launch. It remains usable after a proxy restart.
+A passkey added at your cluster's HTTPS address belongs to that hostname instead; add one
+at each address if you use both. The CLI and native apps also authenticate with their device key.
 
 A browser session lasts until it's been unused for 2 hours, and at most 7 days (your operator can
 change both). Sensitive actions, such as linking an inference account or approving a device, ask you
@@ -67,11 +68,11 @@ on the right.
 
 ### Sidebar
 
-- **Org switcher**, once you belong to more than one org.
+- **Org menu**, to create an org, switch orgs and open org settings.
 - **Projects**, each with its threads. Hover a project for **New thread**, rename and delete. New
   projects are created inline with **New project**.
 - **Threads**, sorted into shelves: your pinned threads, then active ones by latest activity, then
-  **Working**, **Snoozed** and **Settled**. A row shows a status when it needs you or has news
+  **Working** and **Snoozed**. **Settled** threads share one shelf at the bottom of the sidebar. A row shows a status when it needs you or has news
   (Working, Waiting, Approval, Input, Failed, Woke, Done). See
   [Organize your thread list](/using/threads/#organize-your-thread-list).
 - **Search**, over thread titles and messages in the open project.
@@ -95,7 +96,7 @@ its letter while no tab is open.
 | Tab | Letter | What it shows |
 |---|---|---|
 | Diff | `D` | A turn's changes, or the workspace's between two snapshots |
-| Files | `F` | The workspace at a snapshot; text files can be edited and saved |
+| Files | `F` | The workspace at a snapshot; text files can be edited and saved, images open in a gallery |
 | Terminal | `T` | Terminals of its own on the machine |
 | Browser | `B` | The machine's browser, which you and the agent share ([The browser](/using/machines/#the-browser)) |
 | Machine | `M` | The machine's details, actions and recent snapshots |
@@ -114,12 +115,16 @@ Agents can read them only after an editor turns on **Agents can read these notes
 | Group | Pages |
 |---|---|
 | You | Account, Devices & sessions, API tokens, Appearance, Interface, Notifications, Defaults, Keybindings, Diff, Threads, Archived threads, Usage, About |
-| Your org | Members, Inference, MCP servers, Secrets |
+| Your org | General, Members, GitHub, Inference, MCP servers, Secrets |
 
 Settings has its own search (`/` or `⌘F` on a settings page). **Notifications** are off by default;
 turn them on to hear when a thread finishes, fails, or needs your approval or an answer while the tab
 is in the background. **Interface → Follow-ups** chooses whether `↵` steers or queues while the agent
 works.
+
+Drafts and attachments are stored by cluster and authenticated account. Signing out or changing
+accounts closes terminals and clears the previous account's live state, including in other open
+tabs. Drafts are local browser data, not shared project notes.
 
 ## Command palette
 

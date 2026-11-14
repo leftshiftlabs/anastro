@@ -97,7 +97,7 @@ Without host prefix enforcement, a token that can push can push to any branch, i
 with a GitHub ruleset that lets the app push only under your branch prefix.
 :::
 
-The `gh` CLI in Linux machines uses the same broker. Run it from a repository, set `GH_REPO`,
+The `gh` CLI in provisioned Linux and macOS machines uses the same broker. Run it from a repository, set `GH_REPO`,
 or pass `--repo owner/name`. It gets a short-lived installation token for that repository in its
 process environment and acts as the app. It does not save login credentials to the workspace.
 
@@ -116,7 +116,7 @@ anastroctl github account unlink
 
 With your account linked, commits from your threads' machines carry your GitHub name and its
 no-reply email, or one of your verified GitHub emails if you pick one (in **Settings → Account**
-or with `github user email`), and pull request actions from the UI are done as you, with your own GitHub permissions. If
+or with `github account email`), and pull request actions from the UI are done as you, with your own GitHub permissions. If
 your operator turned on checking each person's own access, machines acting for you get only what
 your GitHub account can reach.
 

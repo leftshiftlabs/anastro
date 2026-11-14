@@ -12,8 +12,10 @@ and moving to another store.
 
 ## Stores
 
-A feature names the store it uses: `backup.store` and `filesystem.store` (and
-`pidurable.payload_store`). Backups and workspaces must use different buckets, and no two stores may
+A feature names the store it uses: `backup.store` and `filesystem.store`.
+Thread payloads currently live inline in Postgres. `pidurable.payload_store` is accepted for
+configuration compatibility, but no writer stores thread payload objects there.
+Backups and workspaces must use different buckets, and no two stores may
 overlap; validation refuses either.
 
 | Provider | Fields | Use |
@@ -93,6 +95,11 @@ org's prefix. Run it after setting the secrets and `anastroctl cluster unseal`.
 
 ## Workspace garbage collection
 
+A checkpoint is **Portable** once its files are uploaded to object storage. A local checkpoint
+can record work before those uploads finish. Moves, worker removal and writable workstation
+takeover wait for the required durable checkpoint; lease expiry does not make an unuploaded
+workspace safe to discard. Peer transfers stage and flush data before the writer releases it.
+
 The `schedd` leader collects unreferenced workspace data on `[filesystem.gc] schedule`:
 
 ```toml
@@ -107,11 +114,40 @@ Data a deleted workspace held alone is gone within about `grace` + `delete_after
 backups on, `backup.policy.pitr_window` must be no longer than `delete_after`, so a restore never
 points at deleted data.
 
+User pins, retained thread links and fork heads protect their snapshots. Pinning is serialized
+with garbage collection, so a successful pin cannot race deletion. Archived-thread machine
+expiry also checks retention, attachments, pins and interrupted writer recovery. See
+[machine retention](/using/machines/#keep-a-machine-after-archive).
+
 ```sh
 anastroctl cluster fs status        # the last pass, and whether GC waits for a reindex
 anastroctl cluster fs gc            # the last pass in full
 anastroctl cluster fs gc --now      # run a pass now and wait for it
 ```
+
+The sidecar also collects abandoned rollback branches after `[pidurable] rolled_back_retention`,
+30 days by default. Surviving forks retain the history they inherit. This cleans up unreachable
+inline thread records in Postgres; there is no separate thread-payload object prefix to collect.
+
+## Rotate workspace encryption keys
+
+Rotate the DWFS root without rewriting workspace contents:
+
+```sh
+anastroctl cluster bundle rekey --dwfs-root
+```
+
+The CLI updates `secrets.age`, sends the new and previous roots to control-plane nodes, rewraps
+org keys, and drops the previous root after completion. Rerun after a failure to continue, and
+commit the updated bundle. This is separate from `cluster bundle rekey --kek`, which rotates the
+cluster secret store's key.
+
+An org's human owner can permanently destroy its workspace keys using
+`anastroctl cluster fs org shred <org UUID> --confirm 'shred <org UUID>'`. Thread credentials,
+service accounts and API tokens cannot do this. It makes the org's encrypted workspace data
+unreadable, but old key copies remain recoverable from backups until those backups expire.
+
+For local access to workspace files, see [Workspace mounts](/using/workspace-mounts/).
 
 ## Move to another store
 

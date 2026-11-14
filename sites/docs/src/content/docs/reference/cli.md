@@ -422,6 +422,7 @@ anastroctl machine [OPTIONS] <COMMAND>
 | [`create`](#anastroctl-machine-create) | Create a machine in a project; it starts once it's placed on a host. |
 | [`list`](#anastroctl-machine-list) | Machines in the projects you can see. |
 | [`get`](#anastroctl-machine-get) | One machine, by ID or name. |
+| [`keep`](#anastroctl-machine-keep) | Keep a machine after its creating thread is archived, or allow expiry. |
 | [`spin-down`](#anastroctl-machine-spin-down) | Stop it and release its compute; it resumes on next use. |
 | [`resume`](#anastroctl-machine-resume) | Start a stopped or failed machine again. |
 | [`delete`](#anastroctl-machine-delete) | Delete it and its disk. |
@@ -432,6 +433,9 @@ anastroctl machine [OPTIONS] <COMMAND>
 | [`checkpoint`](#anastroctl-machine-checkpoint) | Snapshot its workspace now. |
 | [`history`](#anastroctl-machine-history) | Its snapshots, newest first. |
 | [`restore`](#anastroctl-machine-restore) | Remount an earlier snapshot, on a new branch (the current one is kept). |
+| [`pin`](#anastroctl-machine-pin) | Keep a snapshot until you unpin it. |
+| [`unpin`](#anastroctl-machine-unpin) | Remove your retention pin. |
+| [`pins`](#anastroctl-machine-pins) | Your pins in a machine's workspace. |
 | [`diff`](#anastroctl-machine-diff) | What changed between two snapshots. |
 | [`cat`](#anastroctl-machine-cat) | A file's contents at a snapshot, to stdout. |
 | [`ls`](#anastroctl-machine-ls) | A directory's entries at a snapshot. |
@@ -449,7 +453,11 @@ anastroctl machine create [OPTIONS]
 | Option | Description |
 | --- | --- |
 | `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
-| `--nix <NIX>` | Boot this Nix flake output (default: the base image). |
+| `--nix <NIX>` | Boot this Nix flake output instead of the project's default environment. |
+| `--macos` | Use the macOS image on a dedicated Tart worker. |
+| `--base` | Use the base Linux image instead of the project's default environment. |
+| `--capability <CAPABILITIES>` | Require a worker capability, e.g. xcode, gpu:cuda or usb:lab. |
+| `--no-capabilities` | Override project capabilities with an empty list. |
 | `--name <NAME>` |  |
 | `--cpus <CPUS>` |  |
 | `--memory <MEMORY>` | e.g. 4GiB. |
@@ -485,6 +493,22 @@ anastroctl machine get [OPTIONS] <MACHINE>
 | Argument | Description |
 | --- | --- |
 | `<MACHINE>` |  |
+
+## anastroctl machine keep
+
+Keep a machine after its creating thread is archived, or allow expiry.
+
+```sh
+anastroctl machine keep [OPTIONS] <MACHINE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--retained <RETAINED>` | One of `true`, `false`. Default: `true`. |
 
 ## anastroctl machine spin-down
 
@@ -626,6 +650,51 @@ anastroctl machine restore [OPTIONS] <MACHINE> <FS_ID>
 | `<MACHINE>` |  |
 | `<FS_ID>` |  |
 
+## anastroctl machine pin
+
+Keep a snapshot until you unpin it.
+
+```sh
+anastroctl machine pin [OPTIONS] <FS_ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<FS_ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--machine <MACHINE>` |  |
+| `--note <NOTE>` |  |
+
+## anastroctl machine unpin
+
+Remove your retention pin.
+
+```sh
+anastroctl machine unpin [OPTIONS] <FS_ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<FS_ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--machine <MACHINE>` |  |
+
+## anastroctl machine pins
+
+Your pins in a machine's workspace.
+
+```sh
+anastroctl machine pins [OPTIONS] <MACHINE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+
 ## anastroctl machine diff
 
 What changed between two snapshots.
@@ -725,6 +794,7 @@ anastroctl project [OPTIONS] <COMMAND>
 
 | Command | Description |
 | --- | --- |
+| [`machine-defaults`](#anastroctl-project-machine-defaults) | Read or set machine environment/capability defaults. Owners may set them. |
 | [`list`](#anastroctl-project-list) | Projects you can see in the org. |
 | [`create`](#anastroctl-project-create) | Create a project, which you own. |
 | [`rename`](#anastroctl-project-rename) | Rename a project. |
@@ -734,6 +804,23 @@ anastroctl project [OPTIONS] <COMMAND>
 | [`repo`](#anastroctl-project-repo) | The GitHub repositories a project uses. |
 | [`secret`](#anastroctl-project-secret) | A project's secrets from 1Password: bindings, approvals and agents' saves. |
 | [`notes`](#anastroctl-project-notes) | A project's shared notes. |
+
+## anastroctl project machine-defaults
+
+Read or set machine environment/capability defaults. Owners may set them.
+
+```sh
+anastroctl project machine-defaults [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--nix <NIX>` |  |
+| `--macos` |  |
+| `--base` |  |
+| `--capability <CAPABILITIES>` |  |
+| `--no-capabilities` |  |
 
 ## anastroctl project list
 
@@ -2305,6 +2392,8 @@ anastroctl mcp [OPTIONS] <COMMAND>
 | --- | --- |
 | [`list`](#anastroctl-mcp-list) | The org's servers, and your status on each. |
 | [`add`](#anastroctl-mcp-add) | Add a server (org owners and admins). |
+| [`edit`](#anastroctl-mcp-edit) | Edit a server in place. Omitted fields keep their current values. |
+| [`request`](#anastroctl-mcp-request) | Browse resources and prompts, or read/get one, using your own credential. |
 | [`connect`](#anastroctl-mcp-connect) | Connect your account: prints the authorization URL to open. |
 | [`tools`](#anastroctl-mcp-tools) | The server's tools, as you see them. |
 | [`disconnect`](#anastroctl-mcp-disconnect) | Delete your connection to the server. |
@@ -2335,10 +2424,51 @@ anastroctl mcp add [OPTIONS] <NAME> <URL>
 
 | Option | Description |
 | --- | --- |
+| `--auth <AUTH>` | Authentication: none, header, user\_header or oauth. |
 | `--header <HEADER>` | A header everyone in the org shares, `Name: value`; `Name: -` reads the value from stdin. |
 | `--client-id <CLIENT_ID>` | An OAuth client registered by hand, when the server's authorization server doesn't register clients itself. |
 | `--client-secret-file <CLIENT_SECRET_FILE>` | A file holding that client's secret. |
 | `-p, --project <PROJECTS>` | Only these projects may use it (repeat); default: all. |
+
+## anastroctl mcp edit
+
+Edit a server in place. Omitted fields keep their current values.
+
+```sh
+anastroctl mcp edit [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--new-name <NEW_NAME>` |  |
+| `--url <URL>` |  |
+| `--auth <AUTH>` |  |
+| `--header <HEADER>` |  |
+| `--client-id <CLIENT_ID>` |  |
+| `--client-secret-file <CLIENT_SECRET_FILE>` |  |
+| `-p, --project <PROJECTS>` | Replace the allowed projects. Use --all-projects to clear restrictions. |
+| `--all-projects` |  |
+
+## anastroctl mcp request
+
+Browse resources and prompts, or read/get one, using your own credential.
+
+```sh
+anastroctl mcp request [OPTIONS] <NAME> <METHOD>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+| `<METHOD>` | resources/list, resources/templates/list, resources/read, prompts/list, prompts/get. |
+
+| Option | Description |
+| --- | --- |
+| `--params <PARAMS>` | Default: `{}`. |
 
 ## anastroctl mcp connect
 
@@ -2356,6 +2486,7 @@ anastroctl mcp connect [OPTIONS] <NAME>
 
 | Option | Description |
 | --- | --- |
+| `--header <HEADER>` | Set your own header credential: `Name: value` or `Name: -` for stdin. |
 | `--no-open` | Don't try to open a browser. |
 
 ## anastroctl mcp tools
@@ -2535,6 +2666,7 @@ anastroctl cluster unseal [OPTIONS]
 
 | Option | Description |
 | --- | --- |
+| `--recover-etcd` | Recover expired etcd peer identities after quorum is lost. Restart peers without quorum checks, preserving data and membership. Renew certificates first and send every peer; use only for recovery. |
 | `-n, --node <NODES>` | Only these nodes (default: all in the context). |
 
 ## anastroctl cluster upgrade
@@ -2638,10 +2770,12 @@ anastroctl cluster bundle [OPTIONS] <COMMAND>
 | Command | Description |
 | --- | --- |
 | [`init`](#anastroctl-cluster-bundle-init) | Generate the cluster's own secrets the bundle lacks. |
+| [`renew-etcd`](#anastroctl-cluster-bundle-renew-etcd) | Renew etcd peer certificates under the cluster CA. Unseal each node afterwards. |
+| [`etcd-ca`](#anastroctl-cluster-bundle-etcd-ca) | Roll the etcd CA in stages; unseal every node between stages. |
 | [`set`](#anastroctl-cluster-bundle-set) | Set a secret, from stdin or a prompt. |
 | [`list`](#anastroctl-cluster-bundle-list) | Secret paths in the bundle. Never values. |
 | [`delete`](#anastroctl-cluster-bundle-delete) | Remove a secret. |
-| [`rekey`](#anastroctl-cluster-bundle-rekey) | Rotate the cluster KEK. |
+| [`rekey`](#anastroctl-cluster-bundle-rekey) | Rotate the cluster secret-store KEK or DWFS root. |
 
 ## anastroctl cluster bundle init
 
@@ -2652,6 +2786,26 @@ Postgres passwords, DWFS keys, inference keys and the recovery key.
 ```sh
 anastroctl cluster bundle init [OPTIONS]
 ```
+
+## anastroctl cluster bundle renew-etcd
+
+Renew etcd peer certificates under the cluster CA. Unseal each node afterwards.
+
+```sh
+anastroctl cluster bundle renew-etcd [OPTIONS]
+```
+
+## anastroctl cluster bundle etcd-ca
+
+Roll the etcd CA in stages; unseal every node between stages.
+
+```sh
+anastroctl cluster bundle etcd-ca [OPTIONS] <PHASE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PHASE>` | One of `prepare`, `activate`, `finish`. |
 
 ## anastroctl cluster bundle set
 
@@ -2687,17 +2841,18 @@ anastroctl cluster bundle delete [OPTIONS] <PATH>
 
 ## anastroctl cluster bundle rekey
 
-Rotate the cluster KEK.
+Rotate the cluster secret-store KEK or DWFS root.
 
 A new one in the bundle, sent to every node, every data key re-wrapped with it, and the old one dropped.
 
 ```sh
-anastroctl cluster bundle rekey [OPTIONS] --kek
+anastroctl cluster bundle rekey [OPTIONS]
 ```
 
 | Option | Description |
 | --- | --- |
-| `--kek` | The KEK (the only key this rotates). |
+| `--kek` |  |
+| `--dwfs-root` | Rewrap org KEKs with a new DWFS root, keeping every workspace readable. |
 
 ## anastroctl cluster secret
 
@@ -3077,6 +3232,8 @@ anastroctl cluster host [OPTIONS] <COMMAND>
 | [`cordon`](#anastroctl-cluster-host-cordon) | No new machine lands on it (taint draining:NoSchedule). |
 | [`uncordon`](#anastroctl-cluster-host-uncordon) | Let machines land on it again. |
 | [`drain`](#anastroctl-cluster-host-drain) | Cordon it and move its machines to other hosts. |
+| [`remove`](#anastroctl-cluster-host-remove) | Remove a drained worker and revoke its enrollment. Control-plane membership stays. |
+| [`admit`](#anastroctl-cluster-host-admit) | Permit a removed worker to enroll again using its signed configuration. |
 | [`rebalance`](#anastroctl-cluster-host-rebalance) | Even out the hosts. |
 
 ## anastroctl cluster host list
@@ -3132,6 +3289,34 @@ anastroctl cluster host drain [OPTIONS] <HOST>
 | `--no-wait` | Return once the moves are asked for, rather than once they're done. |
 | `--timeout <TIMEOUT>` | How long to wait for the host to run no machines, in seconds. Default: `1800`. |
 
+## anastroctl cluster host remove
+
+Remove a drained worker and revoke its enrollment. Control-plane membership stays.
+
+```sh
+anastroctl cluster host remove [OPTIONS] <HOST>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<HOST>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--detach-stopped` | Detach stopped DWFS machines so they can resume elsewhere. Never discards local disks. |
+
+## anastroctl cluster host admit
+
+Permit a removed worker to enroll again using its signed configuration.
+
+```sh
+anastroctl cluster host admit [OPTIONS] <NODE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NODE>` |  |
+
 ## anastroctl cluster host rebalance
 
 Even out the hosts.
@@ -3157,9 +3342,58 @@ anastroctl cluster fs [OPTIONS] <COMMAND>
 
 | Command | Description |
 | --- | --- |
+| [`mount`](#anastroctl-cluster-fs-mount) | Mount a Portable snapshot, or take over the live branch with --write. |
+| [`org`](#anastroctl-cluster-fs-org) | Cryptographic destruction of an org's workspace keys. |
 | [`status`](#anastroctl-cluster-fs-status) | Whether GC waits for a reindex after a restore, and its last pass. |
 | [`reindex`](#anastroctl-cluster-fs-reindex) | Rebuild the location index from the pack indexes in the workspaces store. |
 | [`gc`](#anastroctl-cluster-fs-gc) | The last GC pass in full: what it tombstoned and deleted. |
+
+## anastroctl cluster fs mount
+
+Mount a Portable snapshot, or take over the live branch with --write.
+
+```sh
+anastroctl cluster fs mount [OPTIONS] <MACHINE> <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MACHINE>` |  |
+| `<PATH>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--snapshot <SNAPSHOT>` |  |
+| `--write` | Stop the machine and take its live branch under an exclusive writer lease. |
+| `--confirm <CONFIRM>` | Must be exactly 'take over &lt;machine UUID&gt;'. |
+
+## anastroctl cluster fs org
+
+Cryptographic destruction of an org's workspace keys.
+
+```sh
+anastroctl cluster fs org [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`shred`](#anastroctl-cluster-fs-org-shred) | Destroy every workspace key in this org. Backup copies last until backup expiry. |
+
+## anastroctl cluster fs org shred
+
+Destroy every workspace key in this org. Backup copies last until backup expiry.
+
+```sh
+anastroctl cluster fs org shred [OPTIONS] --confirm <CONFIRM> <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--confirm <CONFIRM>` | Must be exactly 'shred &lt;org UUID&gt;'. |
 
 ## anastroctl cluster fs status
 

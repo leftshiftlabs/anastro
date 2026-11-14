@@ -16,9 +16,9 @@ has the long-term list, and each spec section ends with what's built so far.
 | --- | --- |
 | **No published releases.** There are no prebuilt images, no OCI registry and no cosign signatures. | Build the image and its releases from the flake, and sign releases with `anastroctl cluster release sign <dir>`. `anastroctl cluster upgrade` takes the release's `--url` and `--version`. |
 | **No public HTTPS endpoint.** Cloudflare Tunnel isn't built: the image runs no `cloudflared`, and `apid` listens on loopback only. | Use `anastroctl ui` for the web UI, or put your own ingress in front of `apid`. `anastroctl login` and `anastroctl cluster recover` need an HTTPS API. |
-| **The first admin can't be set on installed hardware.** `apid` makes the device named in `/var/lib/anastro-bootstrap/admin` the first admin, but only root on the node can write that file, and the image has no shell or SSH. `anastroctl cluster bootstrap` doesn't create a first admin yet. | The dev clusters and VM tests write the file for you. On an installed cluster, the node API works with `anastroctl --as-operator`; the cluster API's user features need a first admin. |
+| **Production images require your own signing keys.** Plain production flake outputs fail evaluation without public Secure Boot keys. | Follow [Build images](/operate/build-images/) and use the external signer. Use explicitly named development outputs only for local experiments. |
 | **Nodes need a TPM.** `/var` is sealed by the TPM, with no recovery key. | A node whose TPM won't unseal (new TPM, firmware or dbx update) is reinstalled and rejoins. |
-| **Some config keys do nothing yet.** `[cloudflare]`, `[network.wireguard]`, `[upgrade]`, `[secrets] unseal`, `node.storage.postgres_disk`, `node.worker.warm_pools` and a few others are accepted and ignored. | [Configuration](/reference/configuration/) marks each one "Not used yet". |
+| **Some config keys do nothing yet.** `[cloudflare]`, `[network.wireguard]`, automatic-upgrade settings, `[secrets] unseal`, `node.storage.postgres_disk`, `node.worker.warm_pools` and a few others are accepted and ignored. | [Configuration](/reference/configuration/) marks each one "Not used yet". |
 | **Control planes are 1, 3 or 5 full nodes.** There's no witness (etcd-only) role, and even counts are rejected. | |
 
 ## Machines and workspaces
@@ -26,9 +26,17 @@ has the long-term list, and each spec section ends with what's built so far.
 - **Live moves reset a machine's outbound TCP connections.** The old host's NAT state doesn't
   move with it. Running commands and terminals carry on; clients that retry (git, package
   managers, model APIs) recover on their own.
-- **Linux microVMs only.** Mac hosts aren't built, and the guest image has only been booted on
-  aarch64 so far.
-- **No GPU or USB passthrough.**
+- **Specialized workers have hardware verification gates.** Apple Silicon Tart workers and
+  dedicated Linux VFIO GPU/USB-controller assignments are implemented. Physical Tart/Softnet,
+  kernel NFS/FSEvents, GPU/USB/KVM and live S3-fleet checks remain outstanding in the lifecycle
+  validation notes. See [Hosts](/operate/hosts/#dedicated-worker-capabilities).
+- **Mac and device-backed machines cannot live-move or save VM memory.** GPU requests need a
+  Nix image with drivers; USB assigns whole isolated PCI controllers, not individual host paths.
+- **Only the workspace moves with a graceful restart on another host.** Tools and data on the
+  old machine's private disk do not follow it. Keep durable work in the workspace.
+- **Workstation mounts need S3 or R2.** A node-local workspace store is inaccessible to them.
+  Writable takeover stops the machine and waits for a Portable checkpoint. An interrupted
+  writer may need recovery on the workstation that owns its journal.
 - **Postgres data directories in a workspace aren't portable** across CPU architectures or
   operating systems. Forking or moving such a machine to a host of another architecture can
   corrupt its indexes silently, and Anastro doesn't detect it yet.
@@ -37,13 +45,11 @@ has the long-term list, and each spec section ends with what's built so far.
 
 ## Secrets and credentials
 
-- **Project secrets don't reach terminals' environment**, only commands'.
 - **Terminal output is scrubbed chunk by chunk** so typing stays live: a secret value split across
   two reads can get through there. Command output is scrubbed in full. Values shorter than 6
   bytes aren't scrubbed anywhere.
 - **No brokered secrets.** Agents see the values they're given; there's no egress proxy that
   swaps in a real value for a placeholder.
-- **`gh` isn't wired to the git credential helper**; `git` is.
 - **GitHub.com only.** No GitHub Enterprise Server, GitLab or Gitea.
 - **The key provider is built in.** No cloud KMS, OpenBao or customer-owned keys.
 
@@ -51,13 +57,31 @@ has the long-term list, and each spec section ends with what's built so far.
 
 - **Invite links aren't emailed.** The inviter is shown the link to send.
 - **No self-service recovery codes.** A user who loses every passkey and device needs a recovery
-  link from an org owner or cluster admin (`anastroctl org member recover <user>`).
+  link from a cluster admin (`anastroctl org member recover <user>`).
 - **No SCIM provisioning.** Use invites, or OIDC auto-provisioning.
-- **No MCP OAuth.** Remote MCP clients can't sign in to Anastro yet.
+- **External MCP clients need an HTTPS cluster endpoint.** OAuth grants are supported, but
+  built-in HTTPS ingress is not. Remote-server URL elicitation and image/audio sampling are
+  unsupported; forms accept a bounded set of flat field schemas.
 - **No audit view in the web UI**, and audit events aren't exported over OTLP. Read them with
   `anastroctl org audit`.
-- **Hosts can't be removed.** There's no command or API for it, and a host's endpoint stays
-  enrolled while its record exists. Cordon and drain one to stop using it.
+- **Worker removal is guarded by durable workspace state.** Drain the host and release its
+  leases first. Stopped DWFS machines can detach only after their checkpoints are Portable.
+  [Host removal](/operate/hosts/#remove-a-worker) does not remove control-plane membership.
+
+## GitHub and model accounts
+
+- **Signed API commits support regular files.** Use unsigned Git commits for executable files,
+  symlinks, submodules or mode changes. Push the branch before the first signed API commit.
+- **PR stacks do not rebase branches.** Anastro records dependencies, enforces merge order and
+  retargets the next layer; it does not rebase or force-push a stack for you.
+- **Usage recovery does not automatically switch to a paid account.** Choose another model
+  yourself or enable resumption at the reported reset time. Thread budgets and Bedrock/Vertex
+  accounts are not implemented.
+
+## Apps
+
+- **No published desktop or iPhone downloads.** Build from source. iOS installation needs Xcode
+  and your own Apple signing setup. Pairing still requires network access to a node or relay.
 
 ## Tools
 

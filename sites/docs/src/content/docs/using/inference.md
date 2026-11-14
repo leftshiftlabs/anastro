@@ -92,11 +92,16 @@ Beside it, `⌘⇧E` sets the effort and fast mode, for models that have them. B
 message and stay with the thread until you change them. **Settings → Defaults** sets the model new
 threads start with; otherwise they get the default account's model.
 
+Switching model accounts or provider protocols creates a context handoff, so the new model can
+continue with the thread's decisions and progress. See [Switch models](/using/threads/#switch-models-and-recover-from-usage-limits).
+
 ## Usage
 
 **Settings → Usage** (`⌘U`) shows tokens and requests over the last day, week, 30 or 90 days, by
 account, by day and by model. Org owners and admins can switch to everyone's usage. The gateway
-records tokens, not prices.
+records tokens, not prices. A thread paused by a provider limit can **Resume at reset** or
+**Snooze until reset**. These choices are stored on the control plane and work with the browser
+closed. Without a reported reset time, retry manually or choose another model account.
 
 ```sh
 anastroctl inference usage --since 2026-11-01T00:00:00Z

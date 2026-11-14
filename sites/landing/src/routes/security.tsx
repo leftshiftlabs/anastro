@@ -11,7 +11,7 @@ const layers: { title: string; points: string[] }[] = [
     title: "The image",
     points: [
       "Every node boots the same read-only system, built with Nix. Its store is checked block by block with dm-verity, so a changed file reads as an error rather than running.",
-      "With Secure Boot keys of your own, the bootloader and kernel image are signed and the firmware refuses anything else.",
+      "Production builds require your Secure Boot public keys and an external signing step. The firmware verifies the signed bootloader and kernel image; development outputs are explicitly unsigned.",
       "There is no SSH daemon, no shell to log in to and no package manager.",
     ],
   },
@@ -41,9 +41,9 @@ const layers: { title: string; points: string[] }[] = [
   {
     title: "Machines",
     points: [
-      "Each machine is its own Cloud Hypervisor microVM, run as an unprivileged, sandboxed user.",
-      "Its firewall drops traffic to other machines, to the host, and to every private and local network the host can reach. It gets the internet and nothing else.",
-      "Git access is a token for one repository that expires within the hour. Model calls go through the control plane's gateway, so provider keys never enter a machine.",
+      "Linux machines run in Cloud Hypervisor microVMs under sandboxed host users. Dedicated Apple Silicon workers run Tart macOS VMs, with commands under a non-admin guest user and isolated Softnet networking.",
+      "Linux host firewall rules block machine traffic to the host, other machines and private networks. Mac workers require Tart with Softnet enabled. Physical Tart/Softnet and device isolation still need hardware verification.",
+      "Git and gh use short-lived tokens scoped to one repository. Optional branch-prefix enforcement keeps write tokens in the host broker. Model provider keys stay on the control plane; approved project secrets reach machines and are scrubbed from command output.",
     ],
   },
   {
@@ -51,7 +51,7 @@ const layers: { title: string; points: string[] }[] = [
     points: [
       "People sign in with passkeys, OIDC or Cloudflare Access; the CLI uses device keys that a signed-in device approves.",
       "Every API operation declares the role it needs, compiled into Cedar policies and enforced in one place. Agents act only as the person who started the thread.",
-      "Changes are recorded in an audit log.",
+      "Changes are recorded in an audit log. Remote MCP grants use current project access; sampling and server questions require review by the thread's acting user. Account changes invalidate stale browser state.",
     ],
   },
 ];

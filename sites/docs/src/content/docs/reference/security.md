@@ -110,15 +110,23 @@ yourself.
   from the control plane.
 
 :::note[Not yet]
-The KEK isn't TPM-sealed on its own, services don't read the cluster store yet (they get their
-secrets from the bundle through `unseal`), and age recipients are X25519 keys only (no YubiKey or
-SSH). Patroni's passwords, WAL-G's credentials and the OIDC client secrets are still rendered as
+The KEK is delivered through the bundle's sealed-secret workflow, rather than a separate
+KEK-specific unseal mechanism. Age recipients are X25519 keys only, without YubiKey or SSH
+support. Patroni's passwords, WAL-G's credentials and the OIDC client secrets are still rendered as
 files or environment, and `apid` and `schedd` share a user.
 :::
 
+Non-bootstrap secrets in the cluster store can name service consumers. Nodes deliver them as
+systemd credentials and serialize consumer restarts across the cluster. A failed or long-running
+restart keeps its reservation for retry. Bootstrap keys remain in the bundle workflow. See
+[service delivery](/operate/secrets/#deliver-store-secrets-to-services).
+
+HA etcd peers use mutual TLS with pinned per-member identities. Keep peer certificate renewal
+and staged CA rotation in the bundle workflow described in [Networking](/operate/networking/#etcd-peer-certificates).
+
 ## Machines
 
-Each machine is a Cloud Hypervisor microVM, run as an unprivileged, sandboxed user in its own
+Each Linux machine is a Cloud Hypervisor microVM, run as an unprivileged, sandboxed user in its own
 systemd unit under `workloads.slice`, with the guest image's root filesystem attached read-only.
 
 A machine reaches the internet and nothing else. The host agent's nftables rules drop its traffic:
@@ -134,13 +142,25 @@ Inbound traffic reaches a machine only through `apid` and the host agent. A mach
 to the control plane are two vsock ports its host agent serves: one for git credentials and one
 for the inference gateway's model endpoints.
 
+Dedicated Apple Silicon workers use Tart with isolated Softnet networking. Their provisioned
+macOS guests run commands as a non-admin user; privileged sockets and workspace services live
+under root-controlled paths. Linux device passthrough requires a dedicated worker and whole
+IOMMU groups bound to VFIO. Neither Mac nor device-backed machines can live-move or save VM
+memory. Physical enforcement still needs the checks listed in [Known limitations](/reference/limitations/).
+
+Workstation mounts use the enrolled person's current project access and filesystem grants.
+Writable takeover stops the machine, waits for a durable handover and admits only one writer.
+Recovery guards preserve local journals after interruption. Snapshot pins and org key shredding
+require human credentials; a thread or service account cannot use them to change retention or
+destroy workspace keys.
+
 ## Credentials that stay on the control plane
 
 | Need | What the machine gets |
 | --- | --- |
 | Git | A GitHub installation token for one repository, read or write as the acting user's project role allows, for at most an hour. The host agent keeps it in memory and hands it to git's credential helper; it's never written to the workspace, so it can't come back through a snapshot, rollback or fork. Each mint is an audit event. |
 | Model access | Nothing, unless the cluster (`inference.policy.allow_machine_tokens`) and the project both opt in. Then a machine token, injected into each command's environment, valid only from inside that machine and only for the gateway's model endpoints. Provider credentials never leave the control plane. |
-| Project secrets | Values from 1Password, resolved per boot, added to each command's environment or written to files in the workspace, and scrubbed from command output (also in base64 and URL-encoded forms) before the agent or UI sees it. |
+| Project secrets | Values from 1Password, added to commands and terminals or written to excluded files. Binding and access changes invalidate cached values. Command output is scrubbed, including base64 and URL-encoded forms, before the agent or UI sees it. |
 
 Tokens are revoked when the machine spins down, is destroyed, restored, attached, detached, or
 changes owner, and when the acting user loses edit access.
@@ -165,6 +185,15 @@ resource and its org and project, then let Cedar decide.
 - A thread acts as the user who started it, never with more than that user's project role, and
   can't approve its own actions, manage devices or call admin operations. Another editor can take
   it over, revoking its tokens.
+
+If the acting user loses project access, the thread pauses durably and its credentials are
+fenced. Another authorized person must resume or take over the work. Remote MCP OAuth grants
+also check current project access; a grant cannot restore a role the user no longer has.
+
+The CLI and native apps use random `.localhost` hostnames and ephemeral ports for local UI
+proxies, with authentication bound to the exact origin. Signing out or changing accounts
+invalidates live browser state across tabs. Local proxy passkeys share the `localhost` relying party
+across launches. External MCP clients require a stable HTTPS cluster address.
 
 ## Audit
 

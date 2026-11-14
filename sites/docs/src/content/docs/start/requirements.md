@@ -13,7 +13,7 @@ erased.
 | | Requirement |
 |---|---|
 | Architecture | x86_64 or aarch64 |
-| Firmware | UEFI. Secure Boot is optional, and recommended |
+| Firmware | UEFI. Secure Boot with your own keys is required for production; explicit development images can run without it |
 | TPM | TPM 2.0. The node's data partition is encrypted with a key sealed to it; a machine without a TPM can't be installed |
 | Virtualization | `/dev/kvm`, for a node that runs machines (the `worker` role). In a VM, turn on nested virtualization |
 | Memory | Enough for Postgres, the control plane and the machines you want to run. A worker's machine cap plus Postgres's share must leave at least 2 GiB for the OS |
@@ -24,7 +24,10 @@ A virtual machine works well for a first try: in Proxmox, for example, use OVMF 
 state disk, and set the CPU type to `host` so the node gets `/dev/kvm`.
 
 Clusters have 1, 3 or 5 control-plane nodes; even numbers are refused. You can add worker-only
-nodes to any of them.
+nodes to any of them. Dedicated Apple Silicon macOS workers use a separate nix-darwin module
+and Tart VMs, rather than the node OS image. Linux GPU and USB-controller assignments require
+dedicated workers with IOMMU isolation and devices already bound to VFIO.
+See [Hosts](/operate/hosts/#dedicated-worker-capabilities).
 
 ## Your workstation
 
@@ -41,7 +44,7 @@ nodes to any of them.
 |---|---|
 | Backups | An S3-compatible bucket, such as Cloudflare R2 |
 | Workspaces that survive losing a node | An S3-compatible bucket for workspaces (a single node can keep them on its own disk) |
-| Models | A ChatGPT subscription, or an OpenAI or Anthropic API key |
+| Models | A ChatGPT or Claude subscription, or an OpenAI or Anthropic API key |
 | Git access for agents | A GitHub App you create for the cluster |
 | Project secrets | A 1Password service account |
 
