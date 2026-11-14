@@ -1290,8 +1290,8 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                     pcr_public_key,
                 },
         } => {
-            config::sign_release(
-                &config::operator_key(&ctx.operator_key)?,
+            config::sign_release_from_operator_key(
+                &ctx.operator_key,
                 &dir,
                 &secure_boot_certificate,
                 &pcr_public_key,

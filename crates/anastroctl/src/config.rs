@@ -92,6 +92,7 @@ const MAX_RELEASE_SECURITY_BYTES: usize = 1 << 20;
 const MAX_RELEASE_STORE_BYTES: u64 = 64 << 30;
 const MAX_RELEASE_VERITY_BYTES: u64 = 64 << 20;
 
+#[cfg(test)]
 pub fn sign_release(
     key: &SecretKey,
     dir: &Path,
@@ -103,6 +104,43 @@ pub fn sign_release(
     })
 }
 
+/// Load the operator key only after the release publication lock is held, then
+/// sign `dir/SHA256SUMS` into `dir/SHA256SUMS.sig` (§9.3).
+pub fn sign_release_from_operator_key(
+    operator_key_path: &Path,
+    dir: &Path,
+    secure_boot_certificate: &Path,
+    pcr_public_key: &Path,
+) -> anyhow::Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            operator_key_path,
+            dir,
+            secure_boot_certificate,
+            pcr_public_key,
+        );
+        bail!("secure release signature publication is unsupported on this platform")
+    }
+    #[cfg(unix)]
+    {
+        let mut now = std::time::Instant::now;
+        let mut wait = |duration| {
+            std::thread::sleep(duration);
+            Ok(())
+        };
+        sign_release_from_operator_key_unix_with(
+            operator_key_path,
+            dir,
+            secure_boot_certificate,
+            pcr_public_key,
+            RELEASE_PUBLICATION_LOCK_TIMEOUT,
+            &mut now,
+            &mut wait,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ReleaseSignPoint {
     DirectoryOpened,
@@ -111,6 +149,7 @@ enum ReleaseSignPoint {
     BeforePublication,
 }
 
+#[cfg(test)]
 fn sign_release_with<F>(
     key: &SecretKey,
     dir: &Path,
@@ -142,7 +181,7 @@ where
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn sign_release_unix<F>(
     key: &SecretKey,
     dir: &Path,
@@ -156,6 +195,61 @@ where
     let mut release_dir = ReleaseDirectory::open(dir)?;
     let _publication_lock = release_dir.lock_publication()?;
     release_dir.refresh_after_lock()?;
+    sign_release_locked(
+        key,
+        dir,
+        secure_boot_certificate,
+        pcr_public_key,
+        checkpoint,
+        &mut release_dir,
+    )
+}
+
+#[cfg(unix)]
+fn sign_release_from_operator_key_unix_with<N, W>(
+    operator_key_path: &Path,
+    dir: &Path,
+    secure_boot_certificate: &Path,
+    pcr_public_key: &Path,
+    lock_timeout: std::time::Duration,
+    now: &mut N,
+    wait: &mut W,
+) -> anyhow::Result<()>
+where
+    N: FnMut() -> std::time::Instant,
+    W: FnMut(std::time::Duration) -> anyhow::Result<()>,
+{
+    let mut release_dir = ReleaseDirectory::open(dir)?;
+    let _publication_lock = release_dir.lock_publication_with(lock_timeout, now, wait)?;
+    release_dir.refresh_after_lock()?;
+
+    // SecretKey zeroizes on drop. Keep it inside the locked scope and destroy
+    // it before releasing the publication lock.
+    let key = operator_key(operator_key_path)?;
+    let result = sign_release_locked(
+        &key,
+        dir,
+        secure_boot_certificate,
+        pcr_public_key,
+        &mut |_, _| Ok(()),
+        &mut release_dir,
+    );
+    drop(key);
+    result
+}
+
+#[cfg(unix)]
+fn sign_release_locked<F>(
+    key: &SecretKey,
+    dir: &Path,
+    secure_boot_certificate: &Path,
+    pcr_public_key: &Path,
+    checkpoint: &mut F,
+    release_dir: &mut ReleaseDirectory,
+) -> anyhow::Result<()>
+where
+    F: FnMut(ReleaseSignPoint, &str) -> anyhow::Result<()>,
+{
     checkpoint(ReleaseSignPoint::DirectoryOpened, "")?;
 
     let sums_path = dir.join("SHA256SUMS");
@@ -344,6 +438,14 @@ const RELEASE_SIGNATURE_FILE: &str = "SHA256SUMS.sig";
 const RELEASE_SIGNATURE_TEMP_PREFIX: &str = ".SHA256SUMS.sig.";
 #[cfg(unix)]
 const RELEASE_SIGNATURE_STAGED_FILE: &str = "signature";
+#[cfg(unix)]
+const RELEASE_PUBLICATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(unix)]
+const RELEASE_PUBLICATION_LOCK_INITIAL_RETRY: std::time::Duration =
+    std::time::Duration::from_millis(10);
+#[cfg(unix)]
+const RELEASE_PUBLICATION_LOCK_MAX_RETRY: std::time::Duration =
+    std::time::Duration::from_millis(100);
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -737,8 +839,27 @@ impl ReleaseDirectory {
         bail!("could not create a unique release signature staging directory")
     }
 
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     fn lock_publication(&self) -> anyhow::Result<ReleasePublicationLock> {
+        let mut now = std::time::Instant::now;
+        let mut wait = |duration| {
+            std::thread::sleep(duration);
+            Ok(())
+        };
+        self.lock_publication_with(RELEASE_PUBLICATION_LOCK_TIMEOUT, &mut now, &mut wait)
+    }
+
+    #[cfg(unix)]
+    fn lock_publication_with<N, W>(
+        &self,
+        timeout: std::time::Duration,
+        now: &mut N,
+        wait: &mut W,
+    ) -> anyhow::Result<ReleasePublicationLock>
+    where
+        N: FnMut() -> std::time::Instant,
+        W: FnMut(std::time::Duration) -> anyhow::Result<()>,
+    {
         use rustix::fs::{FlockOperation, Mode, OFlags};
 
         let directory = rustix::fs::openat(
@@ -751,8 +872,44 @@ impl ReleaseDirectory {
         let locked =
             rustix::fs::fstat(&directory).context("checking release publication lock identity")?;
         ensure_same_directory_identity(&self.opened, &locked, "release publication lock")?;
-        rustix::fs::flock(&directory, FlockOperation::LockExclusive)
-            .context("locking release signature publication")?;
+        self.ensure_current()?;
+
+        let started = now();
+        let deadline = started
+            .checked_add(timeout)
+            .context("release signature publication lock timeout overflow")?;
+        let mut retry = RELEASE_PUBLICATION_LOCK_INITIAL_RETRY;
+        let mut first_attempt = true;
+        loop {
+            let current = now();
+            if !first_attempt && current >= deadline {
+                bail!("release is already being signed");
+            }
+            first_attempt = false;
+
+            let locked = rustix::fs::fstat(&directory)
+                .context("rechecking release publication lock identity while waiting")?;
+            ensure_same_directory_identity(&self.opened, &locked, "release publication lock")?;
+            self.ensure_current()?;
+            match rustix::fs::flock(&directory, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(error) if error == rustix::io::Errno::WOULDBLOCK => {
+                    let current = now();
+                    if current >= deadline {
+                        bail!("release is already being signed");
+                    }
+                    let remaining = deadline.duration_since(current);
+                    wait(retry.min(remaining))
+                        .context("waiting for release signature publication lock")?;
+                    retry = retry
+                        .saturating_mul(2)
+                        .min(RELEASE_PUBLICATION_LOCK_MAX_RETRY);
+                }
+                Err(error) => {
+                    return Err(error).context("locking release signature publication");
+                }
+            }
+        }
         let locked = rustix::fs::fstat(&directory)
             .context("rechecking release publication lock identity")?;
         ensure_same_directory_identity(&self.opened, &locked, "release publication lock")?;
@@ -912,6 +1069,7 @@ impl ReleaseDirectory {
 }
 
 #[cfg(unix)]
+#[derive(Debug)]
 struct ReleasePublicationLock {
     directory: std::os::fd::OwnedFd,
 }
@@ -1897,6 +2055,157 @@ mod tests {
         assert!(
             names.is_empty(),
             "temporary signature files remain: {names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn hold_release_publication_lock(path: &Path) -> ReleasePublicationLock {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+
+        let directory = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        rustix::fs::flock(&directory, FlockOperation::NonBlockingLockExclusive).unwrap();
+        ReleasePublicationLock { directory }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_lock_times_out_at_the_deadline_before_loading_the_key() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
+        let release = tempfile::tempdir().unwrap();
+        let holder = Rc::new(RefCell::new(Some(hold_release_publication_lock(
+            release.path(),
+        ))));
+        let started = Instant::now();
+        let elapsed = Rc::new(Cell::new(Duration::ZERO));
+        let waits = Rc::new(RefCell::new(Vec::new()));
+        let mut now = {
+            let elapsed = Rc::clone(&elapsed);
+            move || started + elapsed.get()
+        };
+        let mut wait = {
+            let elapsed = Rc::clone(&elapsed);
+            let holder = Rc::clone(&holder);
+            let waits = Rc::clone(&waits);
+            move |duration| {
+                waits.borrow_mut().push(duration);
+                elapsed.set(elapsed.get() + duration);
+                if elapsed.get() == Duration::from_millis(25) {
+                    drop(holder.borrow_mut().take());
+                }
+                Ok(())
+            }
+        };
+
+        let missing_key = release.path().join("missing-operator.key");
+        let error = sign_release_from_operator_key_unix_with(
+            &missing_key,
+            release.path(),
+            Path::new("unused-certificate"),
+            Path::new("unused-pcr-key"),
+            Duration::from_millis(25),
+            &mut now,
+            &mut wait,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "release is already being signed");
+        assert_eq!(elapsed.get(), Duration::from_millis(25));
+        assert_eq!(
+            waits.borrow().as_slice(),
+            [Duration::from_millis(10), Duration::from_millis(15)]
+        );
+        assert!(
+            !missing_key.exists(),
+            "lock contention must not load or create the operator key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_lock_acquires_when_holder_releases_before_deadline() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
+        let release = tempfile::tempdir().unwrap();
+        let directory = ReleaseDirectory::open(release.path()).unwrap();
+        let mut holder = Some(hold_release_publication_lock(release.path()));
+        let started = Instant::now();
+        let elapsed = Rc::new(Cell::new(Duration::ZERO));
+        let mut now = {
+            let elapsed = Rc::clone(&elapsed);
+            move || started + elapsed.get()
+        };
+        let mut wait = |duration| {
+            elapsed.set(elapsed.get() + duration);
+            drop(holder.take());
+            Ok(())
+        };
+
+        let lock = directory
+            .lock_publication_with(Duration::from_millis(25), &mut now, &mut wait)
+            .unwrap();
+        assert_eq!(elapsed.get(), Duration::from_millis(10));
+        drop(lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_lock_wait_can_be_cancelled() {
+        use std::time::{Duration, Instant};
+
+        let release = tempfile::tempdir().unwrap();
+        let directory = ReleaseDirectory::open(release.path()).unwrap();
+        let holder = hold_release_publication_lock(release.path());
+        let mut now = Instant::now;
+        let mut wait = |_| bail!("test cancellation");
+
+        let error = directory
+            .lock_publication_with(Duration::from_secs(1), &mut now, &mut wait)
+            .unwrap_err();
+        assert!(error.to_string().contains("waiting for release signature"));
+        assert!(format!("{error:#}").contains("test cancellation"));
+
+        drop(holder);
+        directory.lock_publication().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_lock_rejects_directory_replacement_while_waiting() {
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release");
+        let displaced = root.path().join("displaced");
+        std::fs::create_dir(&release).unwrap();
+        let directory = ReleaseDirectory::open(&release).unwrap();
+        let _holder = hold_release_publication_lock(&release);
+        let mut now = Instant::now;
+        let mut replaced = false;
+        let mut wait = |_| {
+            assert!(!replaced);
+            std::fs::rename(&release, &displaced)?;
+            std::fs::create_dir(&release)?;
+            replaced = true;
+            Ok(())
+        };
+
+        let error = directory
+            .lock_publication_with(Duration::from_secs(1), &mut now, &mut wait)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("release directory path")
+                && error.to_string().contains("was replaced"),
+            "{error:#}"
         );
     }
 
