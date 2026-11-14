@@ -1,5 +1,9 @@
 import { expect, test } from "vitest";
+import { activateAccountStorage, clearSensitiveAccountState } from "./account-storage";
 import { DRAWER_HEIGHT, drawerOf, useUi } from "./store";
+
+const TEST_CLUSTER = "c_store";
+const TEST_USER = "00000000-0000-4000-8000-000000000010";
 
 test("a side chat opens in a tab of the thread's panel, once, keeping the machine shown", () => {
   const ui = useUi.getState();
@@ -20,6 +24,7 @@ test("a side chat opens in a tab of the thread's panel, once, keeping the machin
 });
 
 test("each thread keeps its panel, and gets it back after a reload", async () => {
+  activateAccountStorage(TEST_CLUSTER, TEST_USER);
   const ui = useUi.getState();
   ui.showThread("t1");
   ui.inspectFile("m1", "src/main.rs");
@@ -37,14 +42,12 @@ test("each thread keeps its panel, and gets it back after a reload", async () =>
   expect(useUi.getState()).toMatchObject({ inspector: { tab: "file:m1:src/main.rs", machine: "m1" }, panel: { width: 700 } });
 
   // A reload: the panel outside threads as it was, each thread's when it shows.
-  const stored = localStorage.getItem("anastro.ui")!;
-  useUi.setState({ thread: undefined, threads: {}, inspector: { tab: null }, tabs: [], diff: undefined });
-  localStorage.setItem("anastro.ui", stored);
-  await useUi.persist.rehydrate();
+  clearSensitiveAccountState(false);
+  activateAccountStorage(TEST_CLUSTER, TEST_USER);
   expect(useUi.getState().inspector).toEqual({ tab: "term", machine: "m3" });
   useUi.getState().showThread("t2");
   expect(useUi.getState().inspector).toEqual({ tab: "diff", machine: "m2" });
-  expect(useUi.getState().diff).toEqual({ machine: "m2", from: "s0", to: "s1" });
+  expect(useUi.getState().diff).toMatchObject({ machine: "m2", from: "s0", to: "s1", path: "auth.ts" });
   useUi.getState().showThread("t1");
   expect(useUi.getState()).toMatchObject({ inspector: { tab: "file:m1:src/main.rs", machine: "m1" }, panel: { width: 700 } });
   expect(useUi.getState().tabs).toEqual([{ id: "file:m1:src/main.rs", kind: "file", machine: "m1", path: "src/main.rs" }]);
@@ -85,23 +88,22 @@ test("the tabs you open, close and reopen, latest first; the one shown comes bac
   expect(useUi.getState().tabs).toHaveLength(4);
 });
 
-test("a panel kept before tabs were yours opens with the tab it showed", async () => {
+test("a panel from the old unscoped record is discarded before hydration", async () => {
   localStorage.setItem("anastro.ui", JSON.stringify({ state: { threads: { "": { tab: "diff", machine: "m1", files: {}, width: 540 } } }, version: 0 }));
   await useUi.persist.rehydrate();
-  expect(useUi.getState()).toMatchObject({ tabs: [{ id: "diff", kind: "diff" }], inspector: { tab: "diff", machine: "m1" } });
+  expect(useUi.getState()).toMatchObject({ tabs: [], inspector: { tab: null }, threads: {} });
+  expect(localStorage.getItem("anastro.ui")).not.toContain("m1");
 });
 
-test("a panel kept with plan mode's Plan tab opens without it", async () => {
-  const plan = { id: "plan", kind: "plan" };
-  const kept = { tabs: [plan, { id: "files", kind: "files" }], tab: "plan", closed: [plan], width: 540 };
-  localStorage.setItem("anastro.ui", JSON.stringify({ state: { threads: { "": kept, t1: kept } }, version: 0 }));
+test("safe global preferences survive migration of an old unscoped record", async () => {
+  localStorage.setItem("anastro.ui", JSON.stringify({ state: { theme: "light", wordWrap: true, org: "private-org", favoriteModels: ["private/model"] }, version: 0 }));
   await useUi.persist.rehydrate();
-  expect(useUi.getState()).toMatchObject({ tabs: [{ id: "files" }], closed: [], inspector: { tab: "files" } });
-  useUi.getState().showThread("t1");
-  expect(useUi.getState()).toMatchObject({ tabs: [{ id: "files" }], closed: [], inspector: { tab: "files" } });
+  expect(useUi.getState()).toMatchObject({ theme: "light", wordWrap: true, org: undefined, favoriteModels: [] });
+  expect(localStorage.getItem("anastro.ui")).not.toContain("private");
 });
 
 test("each thread keeps its terminal drawer, shown or not, how tall and on which machine, across a reload", async () => {
+  activateAccountStorage(TEST_CLUSTER, TEST_USER);
   const ui = useUi.getState();
   ui.showThread("t1");
   expect(drawerOf(useUi.getState())).toEqual({ open: false, height: DRAWER_HEIGHT });
@@ -118,10 +120,8 @@ test("each thread keeps its terminal drawer, shown or not, how tall and on which
   expect(useUi.getState().inspector.machine).toBe("m3");
   expect(drawerOf(useUi.getState())).toEqual({ open: true, height: DRAWER_HEIGHT });
 
-  const stored = localStorage.getItem("anastro.ui")!;
-  useUi.setState({ drawers: {} });
-  localStorage.setItem("anastro.ui", stored);
-  await useUi.persist.rehydrate();
+  clearSensitiveAccountState(false);
+  activateAccountStorage(TEST_CLUSTER, TEST_USER);
   useUi.getState().showThread("t1");
   expect(drawerOf(useUi.getState())).toEqual({ open: true, height: 400, machine: "m2" });
   useUi.getState().toggleDrawer();

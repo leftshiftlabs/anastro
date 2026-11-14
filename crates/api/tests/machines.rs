@@ -1282,6 +1282,121 @@ async fn terminals_reach_the_machine_through_its_host(pool: PgPool) {
     }
 }
 
+async fn open_terminal_socket(
+    c: &Cluster,
+    machine: &str,
+    peer: EndpointId,
+) -> tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream> {
+    let (client, server) = tokio::io::duplex(64 << 10);
+    tokio::spawn(anastro_iroh_transport::serve_http(
+        server,
+        Peer(peer),
+        c.api.clone(),
+    ));
+    let url = format!("ws://anastro/v1/machines/{machine}/terminal?rows=24&cols=80");
+    tokio_tungstenite::client_async(url, client)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn terminal_input_is_revoked(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let _ = ws
+        .send(Message::Binary(b"echo forbidden\n".to_vec().into()))
+        .await;
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(frame))) => return frame,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Binary(bytes))) => {
+                    panic!("revoked terminal input reached the guest: {bytes:?}")
+                }
+                Some(Ok(other)) => panic!("unexpected terminal frame after revocation: {other:?}"),
+                Some(Err(_)) | None => return None,
+            }
+        }
+    })
+    .await
+    .expect("revoked terminal socket should close");
+    if let Some(frame) = ended {
+        assert_eq!(u16::from(frame.code), 1008);
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn terminals_recheck_each_input_and_close_while_idle(pool: PgPool) {
+    let c = Cluster::new(pool.clone(), None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let m = c.create(json!({ "name": "guarded-term" })).await;
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    let machine = m["id"].as_str().unwrap();
+
+    let mut downgraded = open_terminal_socket(&c, machine, c.alice).await;
+    sqlx::query(
+        "update auth.project_members set role = 'viewer' where project_id = $1 and user_id = $2",
+    )
+    .bind(c.project)
+    .bind(c.alice_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    terminal_input_is_revoked(&mut downgraded).await;
+
+    // A different authorized account taking over the same device key cannot
+    // reauthorize the socket that opened as Alice.
+    sqlx::query(
+        "update auth.project_members set role = 'editor' where project_id = $1 and user_id = $2",
+    )
+    .bind(c.project)
+    .bind(c.alice_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut replaced = open_terminal_socket(&c, machine, c.alice).await;
+    let (bob, _) = user(&pool, "terminal-bob").await;
+    sqlx::query(
+        "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'editor')",
+    )
+    .bind(c.project)
+    .bind(bob)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update auth.devices set user_id = $2 where endpoint_id = $1")
+        .bind(c.alice.to_string())
+        .bind(bob)
+        .execute(&pool)
+        .await
+        .unwrap();
+    terminal_input_is_revoked(&mut replaced).await;
+
+    let (idle_user, idle_key) = user(&pool, "terminal-idle").await;
+    sqlx::query(
+        "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'editor')",
+    )
+    .bind(c.project)
+    .bind(idle_user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut idle = open_terminal_socket(&c, machine, idle_key).await;
+    sqlx::query("update auth.devices set revoked_at = now() where endpoint_id = $1")
+        .bind(idle_key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    terminal_input_is_revoked(&mut idle).await;
+}
+
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn converged_nodes_take_any_machine_while_there_are_no_workers(pool: PgPool) {
     let c = Cluster::new(pool, None).await;

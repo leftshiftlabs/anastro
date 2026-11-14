@@ -29,7 +29,17 @@ const HOST: &str = "ui.example.test";
 const ORIGIN: &str = "https://ui.example.test";
 const STEP_UP: &str = "urn:anastro:problem:step-up-required";
 
-struct Api(Router);
+fn request_session_cookie(cookies: &str) -> Option<&str> {
+    cookies
+        .split(';')
+        .map(str::trim)
+        .find(|cookie| cookie.starts_with("anastro_session="))
+}
+
+struct Api {
+    router: Router,
+    bindings: Mutex<HashMap<String, String>>,
+}
 
 #[derive(Default)]
 struct Call<'a> {
@@ -41,22 +51,29 @@ struct Call<'a> {
     access: Option<&'a str>,
     client: Option<SocketAddr>,
     forwarded_for: Option<&'a str>,
+    bearer: Option<&'a str>,
     account_binding: Option<&'a str>,
-    browser: bool,
+    duplicate_account_binding: Option<&'a str>,
+    omit_account_binding: bool,
+    duplicate_origin: Option<&'a str>,
+    omit_origin: bool,
 }
 
 impl Api {
     fn new(pool: PgPool, mut auth: WebAuth) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         auth.ui_hostname.get_or_insert_with(|| HOST.to_owned());
-        Self(app(
-            AppState {
-                db: Some(pool.into()),
-                auth: Arc::new(auth),
-                ..Default::default()
-            },
-            ServeOptions { ui_dir: None },
-        ))
+        Self {
+            router: app(
+                AppState {
+                    db: Some(pool.into()),
+                    auth: Arc::new(auth),
+                    ..Default::default()
+                },
+                ServeOptions { ui_dir: None },
+            ),
+            bindings: Mutex::new(HashMap::new()),
+        }
     }
 
     async fn call(
@@ -65,8 +82,18 @@ impl Api {
         path: &str,
         c: Call<'_>,
     ) -> (StatusCode, HeaderMap, Value) {
+        let automatic_binding = c
+            .cookie
+            .and_then(request_session_cookie)
+            .and_then(|cookie| {
+                (!c.omit_account_binding
+                    && c.account_binding.is_none()
+                    && !path.contains("anastro_account_binding"))
+                .then(|| self.bindings.lock().unwrap().get(cookie).cloned())
+                .flatten()
+            });
         let mut req = Request::builder()
-            .method(method)
+            .method(method.clone())
             .uri(path)
             .header(header::HOST, c.host.unwrap_or(HOST));
         if c.body.is_some() {
@@ -75,8 +102,17 @@ impl Api {
         if let Some(cookie) = c.cookie {
             req = req.header(header::COOKIE, cookie);
         }
-        if let Some(origin) = c.origin {
+        let origin = c
+            .origin
+            .or_else(|| (c.cookie.is_some() && !c.omit_origin).then_some(ORIGIN));
+        if let Some(origin) = origin {
             req = req.header(header::ORIGIN, origin);
+        }
+        if let Some(origin) = c.duplicate_origin {
+            req = req.header(header::ORIGIN, origin);
+        }
+        if let Some(token) = c.bearer {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
         if let Some(assertion) = c.access {
             req = req.header("cf-access-jwt-assertion", assertion);
@@ -84,11 +120,11 @@ impl Api {
         if let Some(forwarded_for) = c.forwarded_for {
             req = req.header("x-forwarded-for", forwarded_for);
         }
-        if let Some(binding) = c.account_binding {
+        if let Some(binding) = c.account_binding.or(automatic_binding.as_deref()) {
             req = req.header("x-anastro-account-binding", binding);
         }
-        if c.browser {
-            req = req.header("sec-fetch-site", "same-origin");
+        if let Some(binding) = c.duplicate_account_binding {
+            req = req.header("x-anastro-account-binding", binding);
         }
         let mut req = req
             .body(c.body.map_or(Body::empty(), |b| Body::from(b.to_string())))
@@ -99,14 +135,24 @@ impl Api {
         if let Some(client) = c.client {
             req.extensions_mut().insert(ConnectInfo(client));
         }
-        let res = self.0.clone().oneshot(req).await.unwrap();
+        let res = self.router.clone().oneshot(req).await.unwrap();
         let (status, headers) = (res.status(), res.headers().clone());
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        (
-            status,
-            headers,
-            serde_json::from_slice(&bytes).unwrap_or_default(),
-        )
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if method == Method::GET
+            && path == "/v1/auth/whoami"
+            && let (Some(cookie), Some(binding)) = (
+                c.cookie.and_then(request_session_cookie),
+                body["device"].as_str(),
+            )
+            && binding.starts_with("session:")
+        {
+            self.bindings
+                .lock()
+                .unwrap()
+                .insert(cookie.to_owned(), binding.to_owned());
+        }
+        (status, headers, body)
     }
 
     async fn post(&self, path: &str, cookie: &str, body: Value) -> (StatusCode, HeaderMap, Value) {
@@ -156,7 +202,15 @@ impl Api {
                 },
             )
             .await;
-        session_cookie(&headers).expect("a session cookie")
+        let cookie = session_cookie(&headers).expect("a session cookie");
+        let me = self.whoami(&cookie).await;
+        assert!(
+            me["device"]
+                .as_str()
+                .is_some_and(|device| device.starts_with("session:")),
+            "{me}"
+        );
+        cookie
     }
 
     async fn whoami(&self, cookie: &str) -> Value {
@@ -174,7 +228,7 @@ impl Api {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn browser_requests_are_bound_to_the_session_that_loaded_the_ui(pool: PgPool) {
+async fn web_sessions_require_exact_origin_and_loaded_session_binding(pool: PgPool) {
     let (device, _) = admin(&pool).await;
     let api = Api::new(pool.clone(), WebAuth::default());
     let stale_cookie = api.device_code_session(device).await;
@@ -190,84 +244,105 @@ async fn browser_requests_are_bound_to_the_session_that_loaded_the_ui(pool: PgPo
     assert_ne!(stale_binding, binding);
     let forged = "session:00000000-0000-0000-0000-000000000000";
 
-    // Public bootstrap calls must work before the UI knows its binding.
-    let (status, _, me) = api
+    // An exact replay of the origin and immutable binding succeeds.
+    let (status, ..) = api
         .call(
-            Method::GET,
-            "/v1/auth/whoami",
+            Method::POST,
+            "/v1/orgs",
             Call {
                 cookie: Some(&cookie),
-                browser: true,
+                account_binding: Some(&binding),
+                body: Some(json!({ "name": "exact-header-replay" })),
                 ..Default::default()
             },
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{me}");
-    assert_eq!(me["device"], binding);
+    assert_eq!(status, StatusCode::CREATED);
 
-    for account_binding in [None, Some(stale_binding.as_str()), Some(forged)] {
+    let exact_query = format!("/v1/orgs?anastro_account_binding={binding}");
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            &exact_query,
+            Call {
+                cookie: Some(&cookie),
+                body: Some(json!({ "name": "exact-query-replay" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let orgs_before_attacks: i64 = sqlx::query_scalar("select count(*) from auth.orgs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let origin_attacks = [
+        ("missing-origin", None, true, None),
+        ("http-origin", Some("http://ui.example.test"), false, None),
+        (
+            "default-port-origin",
+            Some("https://ui.example.test:443"),
+            false,
+            None,
+        ),
+        (
+            "punycode-origin",
+            Some("https://xn--ui-9la.example.test"),
+            false,
+            None,
+        ),
+        (
+            "mismatched-origin",
+            Some("https://attacker.example.test"),
+            false,
+            None,
+        ),
+        ("malformed-origin", Some("https://["), false, None),
+        (
+            "combined-origin",
+            Some("https://ui.example.test, https://ui.example.test"),
+            false,
+            None,
+        ),
+        ("duplicate-origin", Some(ORIGIN), false, Some(ORIGIN)),
+    ];
+    for (name, origin, omit_origin, duplicate_origin) in origin_attacks {
         let (status, _, problem) = api
             .call(
-                Method::GET,
-                "/v1/auth/sessions",
+                Method::POST,
+                "/v1/orgs",
                 Call {
                     cookie: Some(&cookie),
-                    account_binding,
-                    browser: true,
+                    origin,
+                    omit_origin,
+                    duplicate_origin,
+                    account_binding: Some(&binding),
+                    body: Some(json!({ "name": name })),
                     ..Default::default()
                 },
             )
             .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
-        assert_eq!(problem["type"], "urn:anastro:problem:account-changed");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {problem}");
     }
 
-    let (status, ..) = api
-        .call(
-            Method::GET,
-            "/v1/auth/sessions",
-            Call {
-                cookie: Some(&cookie),
-                account_binding: Some(&binding),
-                browser: true,
-                ..Default::default()
-            },
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-
-    let stale_path = format!("/v1/auth/sessions?anastro_account_binding={stale_binding}");
-    let (status, _, problem) = api
-        .call(
-            Method::GET,
-            &stale_path,
-            Call {
-                cookie: Some(&cookie),
-                browser: true,
-                ..Default::default()
-            },
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
-
-    let correct_path = format!("/v1/auth/sessions?anastro_account_binding={binding}");
-    let (status, ..) = api
-        .call(
-            Method::GET,
-            &correct_path,
-            Call {
-                cookie: Some(&cookie),
-                browser: true,
-                ..Default::default()
-            },
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-
-    for (name, account_binding) in [
-        ("missing-binding", None),
-        ("stale-binding", Some(stale_binding.as_str())),
-        ("forged-binding", Some(forged)),
+    for (name, account_binding, duplicate_account_binding) in [
+        ("missing-binding", None, None),
+        ("stale-binding", Some(stale_binding.as_str()), None),
+        ("forged-binding", Some(forged), None),
+        (
+            "combined-binding",
+            Some(
+                "session:00000000-0000-0000-0000-000000000000, session:00000000-0000-0000-0000-000000000000",
+            ),
+            None,
+        ),
+        ("malformed-binding", Some("session:not-a-uuid"), None),
+        (
+            "duplicate-binding",
+            Some(binding.as_str()),
+            Some(binding.as_str()),
+        ),
     ] {
         let (status, _, problem) = api
             .call(
@@ -276,7 +351,8 @@ async fn browser_requests_are_bound_to_the_session_that_loaded_the_ui(pool: PgPo
                 Call {
                     cookie: Some(&cookie),
                     account_binding,
-                    browser: true,
+                    duplicate_account_binding,
+                    omit_account_binding: account_binding.is_none(),
                     body: Some(json!({ "name": name })),
                     ..Default::default()
                 },
@@ -285,13 +361,79 @@ async fn browser_requests_are_bound_to_the_session_that_loaded_the_ui(pool: PgPo
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
         assert_eq!(problem["type"], "urn:anastro:problem:account-changed");
     }
-    let rejected: i64 = sqlx::query_scalar(
-        "select count(*) from auth.orgs where name in ('missing-binding', 'stale-binding', 'forged-binding')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(rejected, 0);
+    let duplicate_query =
+        format!("/v1/orgs?anastro_account_binding={binding}&anastro_account_binding={binding}");
+    let (status, _, problem) = api
+        .call(
+            Method::POST,
+            &duplicate_query,
+            Call {
+                cookie: Some(&cookie),
+                body: Some(json!({ "name": "duplicate-query-binding" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+
+    let header_and_query = format!("/v1/orgs?anastro_account_binding={binding}");
+    let (status, _, problem) = api
+        .call(
+            Method::POST,
+            &header_and_query,
+            Call {
+                cookie: Some(&cookie),
+                account_binding: Some(&binding),
+                body: Some(json!({ "name": "header-and-query-binding" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+
+    let orgs_after_attacks: i64 = sqlx::query_scalar("select count(*) from auth.orgs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(orgs_after_attacks, orgs_before_attacks);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn whoami_is_the_only_unbound_web_session_bootstrap(pool: PgPool) {
+    let (device, _) = admin(&pool).await;
+    let api = Api::new(pool, WebAuth::default());
+    let cookie = api.device_code_session(device).await;
+    let binding = api.whoami(&cookie).await["device"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, _, me) = api
+        .call(
+            Method::GET,
+            "/v1/auth/whoami",
+            Call {
+                cookie: Some(&cookie),
+                omit_account_binding: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["device"], binding);
+
+    let (status, _, problem) = api
+        .call(
+            Method::GET,
+            "/v1/auth/methods",
+            Call {
+                cookie: Some(&cookie),
+                omit_account_binding: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
 
     let (status, _, problem) = api
         .call(
@@ -299,8 +441,7 @@ async fn browser_requests_are_bound_to_the_session_that_loaded_the_ui(pool: PgPo
             "/v1/auth/sign-out",
             Call {
                 cookie: Some(&cookie),
-                account_binding: Some(&stale_binding),
-                browser: true,
+                omit_account_binding: true,
                 ..Default::default()
             },
         )
@@ -308,31 +449,71 @@ async fn browser_requests_are_bound_to_the_session_that_loaded_the_ui(pool: PgPo
     assert_eq!(status, StatusCode::CONFLICT, "{problem}");
     assert_eq!(api.whoami(&cookie).await["device"], binding);
 
+    let (status, _, methods) = api
+        .call(Method::GET, "/v1/auth/methods", Call::default())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{methods}");
+
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            "/v1/auth/sign-out",
+            Call {
+                cookie: Some(&cookie),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(api.whoami(&cookie).await["kind"], "anonymous");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn bearer_and_enrolled_device_credentials_ignore_web_session_headers(pool: PgPool) {
+    let (device, _) = admin(&pool).await;
+    let api = Api::new(pool, WebAuth::default());
+    let cookie = api.device_code_session(device).await;
+
     let (status, ..) = api
         .call(
             Method::POST,
             "/v1/orgs",
             Call {
+                peer: Some(device),
                 cookie: Some(&cookie),
-                account_binding: Some(&binding),
-                browser: true,
-                body: Some(json!({ "name": "correct-binding" })),
+                origin: Some("null"),
+                omit_account_binding: true,
+                body: Some(json!({ "name": "device-client" })),
                 ..Default::default()
             },
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
 
-    // A programmatic client can keep using a session cookie by omitting both
-    // browser-only headers. Stronger bearer and peer credentials bypass this
-    // branch before it is reached as well.
+    let (status, _, token) = api
+        .call(
+            Method::POST,
+            "/v1/auth/tokens",
+            Call {
+                peer: Some(device),
+                body: Some(json!({ "name": "test", "ttl_seconds": 3600 })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{token}");
+    let token = token["token"].as_str().unwrap();
+
     let (status, ..) = api
         .call(
             Method::POST,
             "/v1/orgs",
             Call {
+                bearer: Some(token),
                 cookie: Some(&cookie),
-                body: Some(json!({ "name": "non-browser-client" })),
+                origin: Some("null"),
+                omit_account_binding: true,
+                body: Some(json!({ "name": "bearer-client" })),
                 ..Default::default()
             },
         )
@@ -1903,6 +2084,7 @@ async fn invites_and_recovery_links(pool: PgPool) {
         enroll(&api, owner_token, Some("Olga"), &mut Authenticator::new()).await;
     assert_eq!(status, StatusCode::OK);
     let olga = session_cookie(&headers).unwrap();
+    assert_eq!(api.whoami(&olga).await["name"], "Olga");
     let (_, _, members) = api
         .call(
             Method::GET,

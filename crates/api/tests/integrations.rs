@@ -206,6 +206,16 @@ impl Cluster {
         self.send(&self.api, method, path, Some(who), body).await
     }
 
+    async fn open(&self, path: &str, who: EndpointId) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(Peer(who));
+        self.api.clone().oneshot(req).await.unwrap()
+    }
+
     async fn ok(&self, method: Method, path: &str, who: EndpointId, body: Option<Value>) -> Value {
         let (status, v) = self.call(method, path, who, body).await;
         assert!(status.is_success(), "{path}: {status} {v}");
@@ -1395,6 +1405,40 @@ impl Cluster {
         )
         .await;
     }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn pull_request_event_stream_ends_when_project_access_is_revoked(pool: PgPool) {
+    let c = Cluster::new(pool.clone()).await;
+    let (thread, _) = c.thread().await;
+    let response = c
+        .open(
+            &format!("/v1/threads/{thread}/pull-requests/events"),
+            c.bob.1,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("pull request SSE should send its initial revision")
+        .expect("pull request SSE ended before its initial revision")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(first.data_ref().unwrap()).contains("pull-requests"),
+        "unexpected first SSE frame: {first:?}"
+    );
+
+    sqlx::query("delete from auth.project_members where project_id = $1 and user_id = $2")
+        .bind(c.project)
+        .bind(c.bob.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let end = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("revoked pull request SSE should end");
+    assert!(end.is_none(), "revoked stream produced another frame");
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

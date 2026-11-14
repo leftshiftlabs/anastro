@@ -2,11 +2,12 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { Approval, Question } from "@/api/types";
+import { accountUiStorageKey, activateAccountStorage } from "@/lib/account-storage";
 import { useDrafts } from "@/lib/drafts";
 import { useSettings } from "@/lib/settings";
 import { drawerOf, useUi } from "@/lib/store";
 import * as terminals from "@/lib/terminals";
-import { FakeEventSource, fakeApi, machine, problem, renderApp, signedIn, thread } from "@/test/fake-api";
+import { FakeEventSource, fakeApi, machine, me, problem, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const entries = {
   entries: [
@@ -370,6 +371,7 @@ test("summarizes multiple machine starts and keeps individual placement in the d
 });
 
 test("the panel opens on the thread as it was left; a drag keeps its width when it ends", async () => {
+  activateAccountStorage(window.location.origin, me.id, me.device);
   useUi.setState({ threads: { t1: { tabs: [{ id: "files", kind: "files" }], tab: "files", machine: "m1", width: 600 } } });
   vi.stubGlobal("innerWidth", 1600);
   setup("idle");
@@ -386,10 +388,16 @@ test("the panel opens on the thread as it was left; a drag keeps its width when 
   expect(useUi.getState().threads.t1.width).toBe(600);
   fireEvent.pointerUp(handle, { clientX: 900, pointerId: 1 });
   expect(useUi.getState().threads.t1.width).toBe(700);
-  expect(JSON.parse(localStorage.getItem("anastro.ui")!).state.threads.t1).toMatchObject({ tab: "files", machine: "m1", tabs: [{ id: "files", kind: "files" }], width: 700 });
+  expect(JSON.parse(localStorage.getItem(accountUiStorageKey(window.location.origin, "u1", me.device))!).state.threads.t1).toMatchObject({
+    tab: "files",
+    machine: "m1",
+    tabs: [{ id: "files", kind: "files" }],
+    width: 700,
+  });
 });
 
 test("the panel maximizes over the chat, per thread, until it's restored or hidden", async () => {
+  activateAccountStorage(window.location.origin, me.id, me.device);
   useUi.setState({ panel: { open: true, width: 540 }, threads: { t1: { tabs: [{ id: "machine", kind: "machine" }], tab: "machine", machine: "m1", width: 600 } } });
   vi.stubGlobal("innerWidth", 1600);
   setup("idle");
@@ -426,6 +434,7 @@ test("on a narrow screen the panel slides over the chat, and closes with Escape"
     addEventListener: (_: string, fn: () => void) => listeners.add(fn),
     removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
   }));
+  activateAccountStorage(window.location.origin, me.id, me.device);
   useUi.setState({ panel: { open: true, width: 540 }, threads: { t1: { tabs: [{ id: "machine", kind: "machine" }], tab: "machine", machine: "m1", width: 600, maximized: true } } });
   setup("idle");
   renderApp("/projects/p1/threads/t1");

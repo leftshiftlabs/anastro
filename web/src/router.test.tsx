@@ -72,7 +72,7 @@ test("cross-tab account replacement removes the private cache and route", async 
     .execute(undefined);
   const settledMutation = pendingMutation.catch((error: unknown) => error);
 
-  const key = accountStorageKey(window.location.origin, me.id);
+  const key = accountStorageKey(window.location.origin, me.id, me.device);
   expect(localStorage.getItem(key)).toBeNull();
   const signal = JSON.stringify({ version: 1, source: "other-tab", sequence: 1 });
   localStorage.setItem(ACCOUNT_CHANGE_SIGNAL_KEY, signal);

@@ -272,10 +272,56 @@ impl WebAuth {
     /// request. Local proxies authenticate upstream as devices and strip
     /// browser cookies, so sessions belong only to the configured HTTPS UI.
     pub fn accepts_session(&self, headers: &HeaderMap) -> bool {
-        let Ok(origin) = self.origin(headers) else {
+        let Some(hostname) = self.ui_hostname.as_deref() else {
             return false;
         };
-        origin.url.scheme() == "https"
+        let expected = format!("https://{hostname}");
+        let Ok(configured) = Url::parse(&expected) else {
+            return false;
+        };
+        // Keep configuration and request comparison textual as well as
+        // structural. URL normalization must not turn a Unicode name, an
+        // explicit default port, or another ambiguous spelling into the
+        // configured browser origin.
+        if configured.scheme() != "https"
+            || configured.host_str() != Some(hostname)
+            || configured.port().is_some()
+            || configured.username() != ""
+            || configured.password().is_some()
+            || configured.path() != "/"
+            || configured.query().is_some()
+            || configured.fragment().is_some()
+            || configured.as_str() != format!("{expected}/")
+        {
+            return false;
+        }
+
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
+            return false;
+        };
+        if hosts.next().is_some() || host != hostname {
+            return false;
+        }
+
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let Some(raw) = origins.next().and_then(|value| value.to_str().ok()) else {
+            return false;
+        };
+        if origins.next().is_some() || raw != expected {
+            return false;
+        }
+        let Ok(origin) = Url::parse(raw) else {
+            return false;
+        };
+        origin.scheme() == "https"
+            && origin.host_str() == Some(hostname)
+            && origin.port().is_none()
+            && origin.username().is_empty()
+            && origin.password().is_none()
+            && origin.path() == "/"
+            && origin.query().is_none()
+            && origin.fragment().is_none()
     }
 
     /// Passkeys at `origin`.
@@ -413,15 +459,38 @@ mod tests {
             ui_hostname: Some("ui.example.com".into()),
             ..Default::default()
         };
-        assert!(auth.accepts_session(&at("ui.example.com")));
+        assert!(!auth.accepts_session(&at("ui.example.com")));
 
         let mut same = at("ui.example.com");
         same.insert(header::ORIGIN, "https://ui.example.com".parse().unwrap());
         assert!(auth.accepts_session(&same));
 
-        let mut wrong = at("ui.example.com");
-        wrong.insert(header::ORIGIN, "http://ui.example.com".parse().unwrap());
-        assert!(!auth.accepts_session(&wrong));
+        for origin in [
+            "http://ui.example.com",
+            "https://ui.example.com:443",
+            "https://UI.EXAMPLE.COM",
+            "https://ui.example.com.",
+            "https://xn--ui-9la.example.com",
+            "https://ui.example.com/",
+            "https://ui.example.com/path",
+            "https://ui.example.com?query",
+            "https://user@ui.example.com",
+            "https://[",
+            "null",
+            "https://ui.example.com, https://ui.example.com",
+        ] {
+            let mut headers = at("ui.example.com");
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(!auth.accepts_session(&headers), "{origin}");
+        }
+
+        let mut duplicate = same.clone();
+        duplicate.append(header::ORIGIN, "https://ui.example.com".parse().unwrap());
+        assert!(!auth.accepts_session(&duplicate));
+
+        let mut duplicate_host = same;
+        duplicate_host.append(header::HOST, "ui.example.com".parse().unwrap());
+        assert!(!auth.accepts_session(&duplicate_host));
     }
 
     #[test]

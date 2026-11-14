@@ -279,10 +279,10 @@ test("a web-login response invalidated before its commit cannot navigate", async
 });
 
 test("a session that ends clears caches and routes when draft removal throws", async () => {
-  activateAccountStorage(window.location.origin, me.id);
+  activateAccountStorage(window.location.origin, me.id, me.device);
   useUi.getState().setDraft("t1", "session secret");
   useDrafts.getState().setFiles("t1", [{ name: "secret.txt", media_type: "text/plain", data: "c2VjcmV0" }]);
-  const key = accountStorageKey(window.location.origin, me.id);
+  const key = accountStorageKey(window.location.origin, me.id, me.device);
   fakeApi({
     ...signedIn,
     "GET /v1/projects": () =>
@@ -322,7 +322,7 @@ test("signing out signals other tabs without a persisted draft", async () => {
   fakeApi({ ...signedIn, "POST /v1/auth/sign-out": {} });
   const { router } = renderApp("/");
   const signOut = await screen.findByRole("button", { name: "Sign out" });
-  const key = accountStorageKey(window.location.origin, me.id);
+  const key = accountStorageKey(window.location.origin, me.id, me.device);
   expect(localStorage.getItem(key)).toBeNull();
   const before = localStorage.getItem(ACCOUNT_CHANGE_SIGNAL_KEY);
 

@@ -1,9 +1,11 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { thread } from "@/test/fake-api";
+import { invalidateSensitiveStateLeases } from "./account-generation";
 import {
   applyPatch,
   bulkActionItems,
   clearSelection,
+  clearThreadUndo,
   inverse,
   offerUndo,
   pick,
@@ -19,7 +21,7 @@ const NOW = new Date("2026-11-10T12:00:00Z");
 const t = (over: Parameters<typeof thread>[0] = {}) => thread({ last_activity_at: "2026-11-10T11:00:00Z", ...over }).thread;
 
 afterEach(() => {
-  useThreadUndo.setState({ notice: null });
+  clearThreadUndo();
   clearSelection();
 });
 
@@ -86,10 +88,22 @@ test("an undo groups the same action and runs them all; it lapses after 5 second
   expect(undoLatest()).toBe(true);
   expect(undone).toEqual(["a", "b"]);
   expect(undoLatest()).toBe(false);
-  offerUndo("Snoozed", () => {});
+  offerUndo("Snoozed", () => void undone.push("expired"));
   vi.advanceTimersByTime(5_001);
   expect(useThreadUndo.getState().notice).toBeNull();
+  expect(undoLatest()).toBe(false);
+  expect(undone).toEqual(["a", "b"]);
   vi.useRealTimers();
+});
+
+test("an undo captured under a stale account lease is rejected", () => {
+  const undo = vi.fn();
+  offerUndo("Discarded", undo);
+  invalidateSensitiveStateLeases();
+
+  expect(undoLatest()).toBe(false);
+  expect(undo).not.toHaveBeenCalled();
+  expect(useThreadUndo.getState().notice).toBeNull();
 });
 
 test("mod+click toggles a thread into the selection; shift+click takes the range", () => {

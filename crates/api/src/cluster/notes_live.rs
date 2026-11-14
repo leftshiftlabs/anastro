@@ -20,7 +20,7 @@ use anastro_api_types::Problem;
 use anastro_db::notes::{self, Stored};
 use axum::Extension;
 use axum::extract::State;
-use axum::extract::ws::{Message as Ws, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message as Ws, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::Response;
 use data_encoding::BASE64;
 use tokio::sync::broadcast;
@@ -32,6 +32,7 @@ use yrs::updates::encoder::Encode;
 use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
 
 use super::notes_doc;
+use crate::auth::live::LiveAuthorization;
 use crate::auth::{Access, Principal, Resource};
 use crate::{ApiError, AppState};
 
@@ -268,15 +269,26 @@ async fn live_notes(
 ) -> Result<Response, ApiError> {
     let hub = app.notes.clone();
     let room = hub.join(&app, resource.id).await?;
-    let editor = access.has("project:editor");
-    let by = principal.user();
+    let authorization = SessionAuthorization {
+        editor: access.has("project:editor"),
+        by: principal.user(),
+        live: LiveAuthorization::new(&app, &principal, resource),
+    };
     Ok(ws.on_upgrade(move |socket| async move {
         let id = hub.conns.fetch_add(1, Ordering::SeqCst);
-        if let Err(e) = session(&app, &hub, &room, socket, id, editor, by).await {
+        if let Err(e) = session(&app, &hub, &room, socket, id, authorization).await {
             tracing::debug!(project = %room.project, error = %e, "a notes socket ended");
         }
         hub.leave(&app, &room).await;
     }))
+}
+
+struct SessionAuthorization {
+    /// Authority at upgrade time is an upper bound. A viewer does not gain
+    /// mutation rights by keeping its old socket open until a later promotion.
+    editor: bool,
+    by: Option<Uuid>,
+    live: LiveAuthorization,
 }
 
 async fn session(
@@ -285,8 +297,7 @@ async fn session(
     room: &Arc<Room>,
     mut socket: WebSocket,
     id: u64,
-    editor: bool,
-    by: Option<Uuid>,
+    authorization: SessionAuthorization,
 ) -> anyhow::Result<()> {
     let db = app
         .db
@@ -309,8 +320,16 @@ async fn session(
         socket.send(Ws::Binary(m.into())).await?;
     }
     let mut clients: HashSet<yrs::block::ClientID> = HashSet::new();
-    let result = loop {
+    let mut recheck = authorization.live.interval();
+    let mut revoked = false;
+    let result = 'session: loop {
         tokio::select! {
+            _ = recheck.tick() => {
+                if !authorization.live.authorized("project:viewer").await {
+                    revoked = true;
+                    break Ok(());
+                }
+            }
             msg = socket.recv() => {
                 let bytes = match msg {
                     Some(Ok(Ws::Binary(b))) => b,
@@ -328,20 +347,41 @@ async fn session(
                             replies.push(Message::Sync(SyncMessage::SyncStep2(diff)).encode_v1());
                         }
                         Message::Sync(SyncMessage::SyncStep2(u) | SyncMessage::Update(u)) => {
-                            if !editor {
+                            if !authorization.editor {
                                 continue;
                             }
                             let Ok(update) = Update::decode_v1(&u) else { continue };
+                            // The socket's opening editor bit is only an upper
+                            // bound. Current editor access is required for
+                            // every persisted document mutation.
+                            if !authorization.live.authorized("project:editor").await {
+                                if !authorization.live.authorized("project:viewer").await {
+                                    revoked = true;
+                                    break 'session Ok(());
+                                }
+                                continue;
+                            }
                             {
                                 let aw = room.awareness.lock().expect("awareness");
                                 let _ = aw.doc().transact_mut().apply_update(update);
                             }
                             room.send(id, &Message::Sync(SyncMessage::Update(u.clone())));
-                            let kept = notes::append(db, room.project, &u, by, &hub.origin).await?;
+                            let kept = notes::append(
+                                db,
+                                room.project,
+                                &u,
+                                authorization.by,
+                                &hub.origin,
+                            )
+                            .await?;
                             room.mine.lock().expect("mine").insert(kept);
                             room.seen.fetch_max(kept, Ordering::SeqCst);
                         }
                         Message::Awareness(update) => {
+                            if !authorization.live.authorized("project:viewer").await {
+                                revoked = true;
+                                break 'session Ok(());
+                            }
                             clients.extend(update.clients.keys().copied());
                             let _ = room.awareness.lock().expect("awareness").apply_update(update.clone());
                             room.send(id, &Message::Awareness(update.clone()));
@@ -387,6 +427,14 @@ async fn session(
             )
             .await;
         }
+    }
+    if revoked {
+        let _ = socket
+            .send(Ws::Close(Some(CloseFrame {
+                code: close_code::POLICY,
+                reason: "notes authorization changed".into(),
+            })))
+            .await;
     }
     result
 }

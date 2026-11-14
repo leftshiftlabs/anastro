@@ -8,6 +8,7 @@ import { api, call } from "@/api/client";
 import type { components } from "@/api/cluster";
 import { threadsQuery } from "@/api/queries";
 import type { Thread, ThreadDetail } from "@/api/types";
+import { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "./account-generation";
 import { type SnoozePreset, settled, snoozePresets, snoozed, woke } from "./thread-list";
 
 export type ThreadPatch = components["schemas"]["UpdateThreadState"];
@@ -214,28 +215,48 @@ export function inverse(before: Thread, p: ThreadPatch): ThreadPatch {
 
 export type UndoAction = "Settled" | "Snoozed" | "Unpinned" | "Discarded" | "Marked unread";
 
-type Notice = { action: UndoAction; count: number; undos: (() => Promise<unknown> | void)[] };
+type Notice = { action: UndoAction; count: number };
+type PendingUndo = Notice & { generation: number; undos: (() => Promise<unknown> | void)[] };
 
 /** The last thread action that can be undone, for 5 seconds (T3 Code's undo notice). */
 export const useThreadUndo = create<{ notice: Notice | null }>(() => ({ notice: null }));
 
 let expiry: ReturnType<typeof setTimeout> | undefined;
+let pendingUndo: PendingUndo | undefined;
+
+/** Cancel the timer and erase callback closures before another account can load. */
+export function clearThreadUndo() {
+  const timer = expiry;
+  expiry = undefined;
+  pendingUndo = undefined;
+  if (timer !== undefined) clearTimeout(timer);
+  useThreadUndo.setState({ notice: null });
+}
 
 /** Offer to undo an action; the same action again soon after joins it. */
 export function offerUndo(action: UndoAction, undo: () => Promise<unknown> | void) {
-  const notice = useThreadUndo.getState().notice;
-  const undos = notice?.action === action ? [...notice.undos, undo] : [undo];
-  useThreadUndo.setState({ notice: { action, count: undos.length, undos } });
-  clearTimeout(expiry);
-  expiry = setTimeout(() => useThreadUndo.setState({ notice: null }), 5_000);
+  const generation = sensitiveStateLease();
+  const undos = pendingUndo?.action === action && pendingUndo.generation === generation ? [...pendingUndo.undos, undo] : [undo];
+  const next = { action, count: undos.length, generation, undos };
+  pendingUndo = next;
+  useThreadUndo.setState({ notice: { action, count: undos.length } });
+  if (expiry !== undefined) clearTimeout(expiry);
+  expiry = setTimeout(() => {
+    if (pendingUndo !== next) return;
+    expiry = undefined;
+    pendingUndo = undefined;
+    useThreadUndo.setState({ notice: null });
+  }, 5_000);
 }
 
 /** Undo the action on offer, if one is. */
 export function undoLatest(): boolean {
-  const notice = useThreadUndo.getState().notice;
-  if (!notice) return false;
-  clearTimeout(expiry);
-  useThreadUndo.setState({ notice: null });
+  const notice = pendingUndo;
+  if (!notice || !sensitiveStateLeaseIsCurrent(notice.generation)) {
+    clearThreadUndo();
+    return false;
+  }
+  clearThreadUndo();
   for (const undo of notice.undos) void undo();
   return true;
 }
@@ -272,3 +293,22 @@ export function pick(id: string, order: string[], range: boolean) {
 }
 
 export const clearSelection = () => useThreadSelection.setState({ ids: [], anchor: undefined });
+
+/** Clear account-bearing thread actions even if one backing store fails. */
+export function clearThreadActionState() {
+  let failure: unknown;
+  let failed = false;
+  try {
+    clearThreadUndo();
+  } catch (error) {
+    failure = error;
+    failed = true;
+  }
+  try {
+    clearSelection();
+  } catch (error) {
+    if (!failed) failure = error;
+    failed = true;
+  }
+  if (failed) throw failure;
+}

@@ -10,6 +10,7 @@ import { api, call, errorMessage } from "@/api/client";
 import { machineFileSearchQuery, machinesQuery } from "@/api/queries";
 import type { FsMatch, Machine } from "@/api/types";
 import { matches } from "@/lib/keybindings";
+import { registerSensitiveStateCleanup } from "@/lib/account-generation";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { Command, CommandCollection, CommandDialog, CommandDialogPopup, CommandFooter, CommandGroup, CommandGroupLabel, CommandInput, CommandItem, CommandList, CommandPanel } from "./ui/command";
@@ -65,8 +66,10 @@ export function FileSearch() {
     };
     const show = (v: View) => setView(v);
     openers.add(show);
+    const stopAccountCleanup = registerSensitiveStateCleanup(() => setView(null));
     window.addEventListener("keydown", onKey, true);
     return () => {
+      stopAccountCleanup();
       openers.delete(show);
       window.removeEventListener("keydown", onKey, true);
     };

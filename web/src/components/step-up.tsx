@@ -6,7 +6,7 @@ import { AccountChangedError, errorMessage, isStepUp } from "@/api/client";
 import { methodsQuery } from "@/api/queries";
 import { providerLabel, reauthWithPasskey, startOidc } from "@/lib/auth";
 import { clearSensitiveAccountState } from "@/lib/account-storage";
-import { sensitiveStateLease } from "@/lib/account-generation";
+import { registerSensitiveStateCleanup, sensitiveStateLease } from "@/lib/account-generation";
 import { browserName } from "@/lib/browser";
 import { cancelled } from "@/lib/webauthn";
 import { Alert, AlertDescription } from "./ui/alert";
@@ -22,6 +22,8 @@ export const useStepUp = create<StepUp>()((set) => ({
   finish: () => set({ done: true }),
   close: () => set({ reason: undefined, done: false }),
 }));
+
+registerSensitiveStateCleanup(() => useStepUp.setState({ reason: undefined, done: false }));
 
 /**
  * Mutations that ask for a fresh sign-in themselves, inside a dialog of

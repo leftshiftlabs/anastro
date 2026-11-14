@@ -2,6 +2,7 @@
 // threadSearch.ts's case folding, threadFind.ts's counting and
 // threadFindHighlights.ts's ranges over the rendered messages. T3 Code
 // searches on its server; here the whole log is on the page already.
+import { registerSensitiveStateCleanup } from "./account-generation";
 
 /** Lowercase that keeps every character's length, so offsets still line up with the text. */
 function fold(text: string): string {
@@ -169,6 +170,11 @@ type Opener = (query?: string) => void;
 const openers = new Map<Opener, string | undefined>();
 /** Find asked of a thread that isn't open yet: it opens when the thread does. */
 let pending: { thread: string; query: string } | undefined;
+
+registerSensitiveStateCleanup(() => {
+  pending = undefined;
+  clearFind();
+});
 
 /** Open find in the thread on screen, or in `thread` (with `query`) once it is. */
 export function requestFind(query?: string, thread?: string) {

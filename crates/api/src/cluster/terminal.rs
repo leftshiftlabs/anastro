@@ -40,7 +40,8 @@ use super::activity::{self, Action, Change};
 use super::db as database;
 use super::exec::{Host, moved_to};
 use super::machines::machine_for;
-use crate::auth::Principal;
+use crate::auth::live::LiveAuthorization;
+use crate::auth::{Principal, Resource};
 use crate::{ApiError, AppState};
 
 const PATH: &str = "/v1/machines/{id}/terminal";
@@ -109,6 +110,7 @@ enum Control {
 async fn terminal(
     State(app): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
     Path(id): Path<Uuid>,
     Query(q): Query<TerminalQuery>,
     ws: WebSocketUpgrade,
@@ -139,8 +141,10 @@ async fn terminal(
     };
     anastro_db::machines::touch(db, id).await?;
     let quiet = app.terminal_quiet.unwrap_or(QUIET);
+    let authorization = LiveAuthorization::new(&app, &principal, resource);
     let bridge = Bridge {
         app,
+        authorization,
         principal,
         quiet,
         pending: None,
@@ -160,6 +164,7 @@ fn unavailable(detail: &str) -> ApiError {
 
 struct Bridge {
     app: AppState,
+    authorization: LiveAuthorization,
     principal: Principal,
     /// How long it goes quiet before a checkpoint.
     quiet: Duration,
@@ -182,6 +187,8 @@ enum Ended {
     Done,
     /// The host ended it: the shell exited.
     Exited,
+    /// The opening credential or current machine access was revoked.
+    Revoked,
     /// The machine moved: go on from this offset on its new host.
     Moved(u64),
 }
@@ -189,6 +196,7 @@ enum Ended {
 impl Bridge {
     async fn run(mut self, mut socket: WebSocket, mut remote: anastro_iroh_transport::Upgraded) {
         let mut held = Vec::new();
+        let mut revoked = false;
         loop {
             let ended = self.relay(&mut socket, &mut remote, &mut held).await;
             remote.shutdown().await.ok();
@@ -201,8 +209,21 @@ impl Bridge {
                 self.ended().await;
                 return;
             }
+            if let Ended::Revoked = ended {
+                revoked = true;
+                break;
+            }
             let Ended::Moved(offset) = ended else { break };
-            match self.resume(offset).await {
+            let authorization = self.authorization.clone();
+            let resumed = tokio::select! {
+                remote = self.resume(offset) => Some(remote),
+                () = authorization.cancelled("project:editor") => None,
+            };
+            let Some(resumed) = resumed else {
+                revoked = true;
+                break;
+            };
+            match resumed {
                 Ok(r) => remote = r,
                 Err(why) => {
                     tracing::warn!(machine = %self.machine, error = why, "a terminal lost in a move");
@@ -217,7 +238,11 @@ impl Bridge {
                 }
             }
         }
-        socket.send(Message::Close(None)).await.ok();
+        let close = revoked.then(|| CloseFrame {
+            code: close_code::POLICY,
+            reason: "terminal authorization changed".into(),
+        });
+        socket.send(Message::Close(close)).await.ok();
         self.ended().await;
     }
 
@@ -244,14 +269,25 @@ impl Bridge {
         held: &mut Vec<u8>,
     ) -> Ended {
         let (mut from_host, mut to_host) = tokio::io::split(remote);
-        if !held.is_empty() && to_host.write_all(held).await.is_ok() {
-            held.clear();
+        if !held.is_empty() {
+            if !self.authorization.authorized("project:editor").await {
+                return Ended::Revoked;
+            }
+            if to_host.write_all(held).await.is_ok() {
+                held.clear();
+            }
         }
+        let mut authorization = self.authorization.interval();
         let mut frames = Decoder::default();
         let mut buf = vec![0u8; 16 << 10];
         loop {
             let due = self.due();
             tokio::select! {
+                _ = authorization.tick() => {
+                    if !self.authorization.authorized("project:editor").await {
+                        return Ended::Revoked;
+                    }
+                }
                 () = async {
                     match due {
                         Some(at) => tokio::time::sleep_until(at).await,
@@ -277,6 +313,11 @@ impl Bridge {
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                         Some(Ok(Message::Close(_)) | Err(_)) | None => return Ended::Done,
                     };
+                    // Never forward terminal input using authority cached at
+                    // the WebSocket upgrade.
+                    if !self.authorization.authorized("project:editor").await {
+                        return Ended::Revoked;
+                    }
                     self.last_io = Instant::now();
                     self.pending.get_or_insert(self.last_io);
                     if to_host.write_all(&bytes).await.is_err() {

@@ -377,9 +377,8 @@ async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
                 });
                 async move {
                     Ok::<_, Infallible>(match (local, proxy) {
-                        (Some(page), Some(p)) if p.accepts_host(req.headers()) => page,
+                        (Some(page), Some(p)) => p.handle_static(&req, page),
                         (None, Some(p)) => p.handle(req).await,
-                        (Some(_), Some(p)) => p.handle(req).await,
                         (_, None) => {
                             ui::page(StatusCode::SERVICE_UNAVAILABLE, "Not connected yet.")
                         }
@@ -394,10 +393,102 @@ async fn serve(cluster: Arc<Cluster>, listener: TcpListener) {
     }
 }
 
+/// With `ANASTRO_DESKTOP_UI` naming a built UI (`web/dist`), its pages come
+/// from there and only the API from the cluster: for working on the UI
+/// against a cluster that serves another build.
+fn local_ui(dir: &Path, path: &str) -> Option<Response<ui::Body>> {
+    let rel = ui_path(path)?;
+    // A route of the app, not a file: its index, as apid serves it.
+    let requested = dir.join(rel);
+    let file = if !rel.is_empty() && requested.is_file() {
+        requested
+    } else if rel.starts_with("assets/") || Path::new(rel).extension().is_some() {
+        return Some(ui::page(StatusCode::NOT_FOUND, "UI asset not found."));
+    } else {
+        dir.join("index.html")
+    };
+    let bytes = std::fs::read(&file).ok()?;
+    Some(ui_response(&file, Bytes::from(bytes)))
+}
+
+fn ui_path(path: &str) -> Option<&str> {
+    let api = ["/v1/", "/api/", "/healthz", "/.anastroctl/"];
+    if api.iter().any(|p| path.starts_with(p)) {
+        return None;
+    }
+    let rel = path.trim_start_matches('/');
+    if rel
+        .split('/')
+        .any(|seg| seg == ".." || seg.starts_with('.'))
+    {
+        return None;
+    }
+    Some(rel)
+}
+
+#[cfg(target_os = "ios")]
+fn phone_ui(path: &str) -> Option<Response<ui::Body>> {
+    bundled_ui_response(path, bundled_ui)
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn bundled_ui_response(
+    path: &str,
+    bundled: impl Fn(&str) -> Option<&'static [u8]>,
+) -> Option<Response<ui::Body>> {
+    let rel = ui_path(path)?;
+    let (name, bytes) = if let Some(bytes) = bundled(rel) {
+        (rel, bytes)
+    } else if rel.starts_with("assets/") || Path::new(rel).extension().is_some() {
+        return Some(ui::page(StatusCode::NOT_FOUND, "UI asset not found."));
+    } else {
+        ("index.html", bundled("index.html")?)
+    };
+    Some(ui_response(Path::new(name), Bytes::from_static(bytes)))
+}
+
+fn ui_response(file: &Path, bytes: Bytes) -> Response<ui::Body> {
+    let kind = match file.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("woff2") => "font/woff2",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    ui::harden(
+        Response::builder()
+            .header(header::CONTENT_TYPE, kind)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Either::Right(Either::Left(Full::new(bytes))))
+            .expect("static UI response headers"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn assert_hardened<B>(response: &Response<B>) {
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            "worker-src blob:"
+        );
+        assert_eq!(
+            response.headers()["service-worker-allowed"],
+            "/.anastroctl/no-service-workers/"
+        );
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+    }
 
     #[tokio::test]
     async fn wakeup_retries_a_dropped_connection_and_stops_after_success() {
@@ -450,6 +541,121 @@ mod tests {
         assert_eq!(ui_path("/assets/app.js"), Some("assets/app.js"));
     }
 
+    #[tokio::test]
+    async fn desktop_and_ios_static_responses_cover_assets_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("index.html"), b"desktop root").unwrap();
+        std::fs::write(dir.path().join("assets/app.js"), b"desktop asset").unwrap();
+
+        for (path, status, content_type, expected_body) in [
+            (
+                "/",
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                "desktop root",
+            ),
+            (
+                "/assets/app.js",
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                "desktop asset",
+            ),
+            (
+                "/service-worker.js",
+                StatusCode::NOT_FOUND,
+                "text/html; charset=utf-8",
+                "UI asset not found.",
+            ),
+        ] {
+            let response = local_ui(dir.path(), path).unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                content_type,
+                "{path}"
+            );
+            assert_hardened(&response);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(
+                String::from_utf8_lossy(&bytes).contains(expected_body),
+                "{path}"
+            );
+        }
+
+        fn bundle(path: &str) -> Option<&'static [u8]> {
+            match path {
+                "index.html" => Some(b"ios root"),
+                "assets/app.js" => Some(b"ios asset"),
+                _ => None,
+            }
+        }
+        for (path, status, content_type, expected_body) in [
+            ("/", StatusCode::OK, "text/html; charset=utf-8", "ios root"),
+            (
+                "/assets/app.js",
+                StatusCode::OK,
+                "text/javascript; charset=utf-8",
+                "ios asset",
+            ),
+            (
+                "/service-worker.js",
+                StatusCode::NOT_FOUND,
+                "text/html; charset=utf-8",
+                "UI asset not found.",
+            ),
+        ] {
+            let response = bundled_ui_response(path, bundle).unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                content_type,
+                "{path}"
+            );
+            assert_hardened(&response);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(
+                String::from_utf8_lossy(&bytes).contains(expected_body),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_bundled_asset_type_has_an_explicit_content_type() {
+        for (name, expected) in [
+            ("index.html", "text/html; charset=utf-8"),
+            ("app.js", "text/javascript; charset=utf-8"),
+            ("worker.mjs", "text/javascript; charset=utf-8"),
+            ("app.css", "text/css; charset=utf-8"),
+            ("data.json", "application/json"),
+            ("app.js.map", "application/json"),
+            ("logo.svg", "image/svg+xml"),
+            ("logo.png", "image/png"),
+            ("symbols.woff2", "font/woff2"),
+            ("terminal.wasm", "application/wasm"),
+            ("licenses.txt", "text/plain; charset=utf-8"),
+        ] {
+            let response = ui_response(Path::new(name), Bytes::new());
+            assert_eq!(response.headers()[header::CONTENT_TYPE], expected, "{name}");
+            assert_hardened(&response);
+        }
+    }
+
+    #[test]
+    fn tauri_start_page_has_a_worker_blocking_policy() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let security = &config["app"]["security"];
+        let csp = security["csp"].as_str().unwrap();
+        assert!(csp.contains("worker-src 'none'"), "{csp}");
+        assert_eq!(
+            security["headers"]["Service-Worker-Allowed"],
+            "/.anastroctl/no-service-workers/"
+        );
+        assert_eq!(security["headers"]["X-Content-Type-Options"], "nosniff");
+    }
+
     async fn serves_startup_response(addr: SocketAddr, host: &str) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
@@ -464,6 +670,19 @@ mod tests {
         .unwrap();
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         assert!(response.contains("Not connected yet."));
+        let response = response.to_ascii_lowercase();
+        assert!(
+            response.contains("content-security-policy: worker-src blob:"),
+            "{response}"
+        );
+        assert!(
+            response.contains("service-worker-allowed: /.anastroctl/no-service-workers/"),
+            "{response}"
+        );
+        assert!(
+            response.contains("x-content-type-options: nosniff"),
+            "{response}"
+        );
     }
 
     #[tokio::test]
@@ -493,64 +712,4 @@ mod tests {
             let _ = task.await;
         }
     }
-}
-
-/// With `ANASTRO_DESKTOP_UI` naming a built UI (`web/dist`), its pages come
-/// from there and only the API from the cluster: for working on the UI
-/// against a cluster that serves another build.
-fn local_ui(dir: &Path, path: &str) -> Option<Response<ui::Body>> {
-    let rel = ui_path(path)?;
-    // A route of the app, not a file: its index, as apid serves it.
-    let file = Some(dir.join(rel))
-        .filter(|f| !rel.is_empty() && f.is_file())
-        .unwrap_or_else(|| dir.join("index.html"));
-    let bytes = std::fs::read(&file).ok()?;
-    Some(ui_response(&file, Bytes::from(bytes)))
-}
-
-fn ui_path(path: &str) -> Option<&str> {
-    let api = ["/v1/", "/api/", "/healthz", "/.anastroctl/"];
-    if api.iter().any(|p| path.starts_with(p)) {
-        return None;
-    }
-    let rel = path.trim_start_matches('/');
-    if rel
-        .split('/')
-        .any(|seg| seg == ".." || seg.starts_with('.'))
-    {
-        return None;
-    }
-    Some(rel)
-}
-
-#[cfg(target_os = "ios")]
-fn phone_ui(path: &str) -> Option<Response<ui::Body>> {
-    let rel = ui_path(path)?;
-    let (name, bytes) = if let Some(bytes) = bundled_ui(rel) {
-        (rel, bytes)
-    } else if rel.starts_with("assets/") || Path::new(rel).extension().is_some() {
-        return Some(ui::page(StatusCode::NOT_FOUND, "UI asset not found."));
-    } else {
-        ("index.html", bundled_ui("index.html")?)
-    };
-    Some(ui_response(Path::new(name), Bytes::from_static(bytes)))
-}
-
-fn ui_response(file: &Path, bytes: Bytes) -> Response<ui::Body> {
-    let kind = match file.extension().and_then(|e| e.to_str()) {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js" | "mjs") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("json" | "map") => "application/json",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("woff2") => "font/woff2",
-        Some("wasm") => "application/wasm",
-        _ => "application/octet-stream",
-    };
-    Response::builder()
-        .header(header::CONTENT_TYPE, kind)
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Either::Right(Either::Left(Full::new(bytes))))
-        .expect("static UI response headers")
 }

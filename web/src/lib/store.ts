@@ -27,10 +27,101 @@ export const pullRequestTab = (repo: string, number: number): PanelTab => ({ id:
 
 const MAX_CLOSED = 20;
 
+type GlobalUiPreferences = Pick<
+  Ui,
+  | "theme"
+  | "diffPrefs"
+  | "filePrefs"
+  | "terminalFontSize"
+  | "notifications"
+  | "followUp"
+  | "sendKey"
+  | "timestampFormat"
+  | "chatWidth"
+  | "toolCalls"
+  | "wordWrap"
+  | "math"
+  | "sidebar"
+  | "shelves"
+  | "autoSettleDays"
+> & { panel: Pick<Ui["panel"], "open"> };
+
+const GLOBAL_UI_KEYS = new Set<keyof GlobalUiPreferences>([
+  "theme",
+  "panel",
+  "diffPrefs",
+  "filePrefs",
+  "terminalFontSize",
+  "notifications",
+  "followUp",
+  "sendKey",
+  "timestampFormat",
+  "chatWidth",
+  "toolCalls",
+  "wordWrap",
+  "math",
+  "sidebar",
+  "shelves",
+  "autoSettleDays",
+]);
+
+function globalUiPreferences(s: Ui): GlobalUiPreferences {
+  return {
+    theme: s.theme,
+    panel: { open: s.panel.open },
+    diffPrefs: s.diffPrefs,
+    filePrefs: s.filePrefs,
+    terminalFontSize: s.terminalFontSize,
+    notifications: s.notifications,
+    followUp: s.followUp,
+    sendKey: s.sendKey,
+    timestampFormat: s.timestampFormat,
+    chatWidth: s.chatWidth,
+    toolCalls: s.toolCalls,
+    wordWrap: s.wordWrap,
+    math: s.math,
+    sidebar: s.sidebar,
+    shelves: s.shelves,
+    autoSettleDays: s.autoSettleDays,
+  };
+}
+
+/** Strip records written before account-derived UI state was scoped. */
+function sanitizeGlobalUiRecord(raw: string): { value: string; changed: boolean } | undefined {
+  try {
+    const record = JSON.parse(raw) as { state?: unknown; version?: unknown };
+    if (!record.state || typeof record.state !== "object" || Array.isArray(record.state)) return undefined;
+    const state = Object.fromEntries(Object.entries(record.state).filter(([key]) => GLOBAL_UI_KEYS.has(key as keyof GlobalUiPreferences)));
+    const value = JSON.stringify({ state, version: typeof record.version === "number" ? record.version : 0 });
+    return { value, changed: value !== raw };
+  } catch {
+    return undefined;
+  }
+}
+
 const uiStorage = createJSONStorage(() => ({
   getItem: (key) => {
     try {
-      return localStorage.getItem(key);
+      const raw = localStorage.getItem(key);
+      if (raw === null) return null;
+      const clean = sanitizeGlobalUiRecord(raw);
+      if (!clean) {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // Never hydrate a record that could not be inspected or removed.
+        }
+        return null;
+      }
+      if (clean.changed) {
+        try {
+          localStorage.setItem(key, clean.value);
+        } catch {
+          // Stale account data remains inaccessible when migration cannot commit.
+          return null;
+        }
+      }
+      return clean.value;
     } catch {
       return null;
     }
@@ -284,6 +375,105 @@ function restore(p: ThreadPanel | undefined): Shown & Pick<ThreadPanel, "width" 
   };
 }
 
+export type AccountUiState = Pick<Ui, "org" | "lastProject" | "threads" | "drawers" | "favoriteModels">;
+
+function object(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function panelTab(value: unknown): value is PanelTab {
+  if (!object(value) || typeof value.id !== "string" || typeof value.kind !== "string") return false;
+  if (value.kind === "file") return typeof value.machine === "string" && typeof value.path === "string";
+  if (value.kind === "side") return typeof value.thread === "string";
+  if (value.kind === "pr") return typeof value.repo === "string" && typeof value.number === "number" && Number.isSafeInteger(value.number);
+  return ["diff", "files", "term", "browser", "machine", "prs", "notes"].includes(value.kind);
+}
+
+function threadPanel(value: unknown): ThreadPanel | undefined {
+  if (!object(value) || !Array.isArray(value.tabs) || !value.tabs.every(panelTab) || typeof value.width !== "number" || !Number.isFinite(value.width)) return;
+  if (value.tab !== null && typeof value.tab !== "string") return;
+  if (value.closed !== undefined && (!Array.isArray(value.closed) || !value.closed.every(panelTab))) return;
+  if (value.machine !== undefined && typeof value.machine !== "string") return;
+  const diff = value.diff;
+  if (
+    diff !== undefined &&
+    (!object(diff) ||
+      typeof diff.machine !== "string" ||
+      typeof diff.from !== "string" ||
+      (diff.to !== undefined && typeof diff.to !== "string") ||
+      (diff.path !== undefined && typeof diff.path !== "string"))
+  )
+    return;
+  return {
+    tabs: value.tabs,
+    tab: value.tab,
+    ...(typeof value.machine === "string" && { machine: value.machine }),
+    ...(Array.isArray(value.closed) && { closed: value.closed }),
+    ...(diff && { diff: diff as DiffTarget }),
+    width: Math.max(360, value.width),
+    ...(typeof value.maximized === "boolean" && { maximized: value.maximized }),
+  };
+}
+
+/** Parse account-scoped UI data from localStorage without trusting its shape. */
+export function sanitizeAccountUiState(value: unknown): AccountUiState {
+  const source = object(value) ? value : {};
+  const threads: Record<string, ThreadPanel> = {};
+  if (object(source.threads)) {
+    for (const [id, candidate] of Object.entries(source.threads)) {
+      const panel = threadPanel(candidate);
+      if (panel) threads[id] = panel;
+    }
+  }
+  const drawers: Record<string, TerminalDrawer> = {};
+  if (object(source.drawers)) {
+    for (const [id, candidate] of Object.entries(source.drawers)) {
+      if (!object(candidate) || typeof candidate.open !== "boolean" || typeof candidate.height !== "number" || !Number.isFinite(candidate.height)) continue;
+      if (candidate.machine !== undefined && typeof candidate.machine !== "string") continue;
+      drawers[id] = {
+        open: candidate.open,
+        height: candidate.height,
+        ...(typeof candidate.machine === "string" && { machine: candidate.machine }),
+      };
+    }
+  }
+  return {
+    ...(typeof source.org === "string" && { org: source.org }),
+    ...(typeof source.lastProject === "string" && { lastProject: source.lastProject }),
+    threads,
+    drawers,
+    favoriteModels: Array.isArray(source.favoriteModels) ? source.favoriteModels.filter((key): key is string => typeof key === "string") : [],
+  };
+}
+
+export function accountUiState(s = useUi.getState()): AccountUiState {
+  return { org: s.org, lastProject: s.lastProject, threads: s.threads, drawers: s.drawers, favoriteModels: s.favoriteModels };
+}
+
+/** Replace every account-derived UI field at the account identity boundary. */
+export function replaceAccountUiState(value?: unknown) {
+  const state = sanitizeAccountUiState(value);
+  const { width, maximized, ...shown } = restore(state.threads[""]);
+  useUi.setState((current) => ({
+    org: state.org,
+    lastProject: state.lastProject,
+    thread: undefined,
+    threads: state.threads,
+    ...shown,
+    panel: { ...current.panel, width, maximized },
+    drawers: state.drawers,
+    favoriteModels: state.favoriteModels,
+    fileLine: undefined,
+    actions: 0,
+  }));
+}
+
+/** Commit a data-free global preference record. Account changes must not continue if this throws. */
+export function rewriteGlobalUiStorage() {
+  if (typeof localStorage === "undefined") return;
+  localStorage.setItem("anastro.ui", JSON.stringify({ state: globalUiPreferences(useUi.getState()), version: 0 }));
+}
+
 export const useUi = create<Ui>()(
   persist(
     (set, get) => {
@@ -467,46 +657,11 @@ export const useUi = create<Ui>()(
     {
       name: "anastro.ui",
       storage: uiStorage,
-      partialize: (s) => ({
-        org: s.org,
-        lastProject: s.lastProject,
-        theme: s.theme,
-        panel: { open: s.panel.open },
-        // The scope is kept, not the file the chat last scrolled it to.
-        threads: Object.fromEntries(
-          Object.entries(s.threads).map(([id, p]) => [
-            id,
-            { ...p, diff: p.diff && { machine: p.diff.machine, from: p.diff.from, to: p.diff.to } },
-          ]),
-        ),
-        diffPrefs: s.diffPrefs,
-        filePrefs: s.filePrefs,
-        terminalFontSize: s.terminalFontSize,
-        drawers: s.drawers,
-        favoriteModels: s.favoriteModels,
-        notifications: s.notifications,
-        followUp: s.followUp,
-        sidebar: s.sidebar,
-        shelves: s.shelves,
-        autoSettleDays: s.autoSettleDays,
-        sendKey: s.sendKey,
-        timestampFormat: s.timestampFormat,
-        chatWidth: s.chatWidth,
-        toolCalls: s.toolCalls,
-        wordWrap: s.wordWrap,
-        math: s.math,
-      }),
-      // A reload outside a thread shows the panel as it was left there; a thread's page shows its own.
+      partialize: globalUiPreferences,
       merge: (persisted, current) => {
-        const p = (persisted ?? {}) as Partial<Ui>;
-        // Drafts used to live in this unscoped store. Never hydrate them;
-        // account-storage.ts removes the legacy field and persists drafts only
-        // after the cluster and authenticated user are known.
-        delete p.drafts;
-        const threads = p.threads ?? current.threads;
-        const { width, maximized, ...shown } = restore(threads[""]);
+        const p = (persisted ?? {}) as Partial<GlobalUiPreferences>;
         setClock(p.timestampFormat ?? current.timestampFormat);
-        return { ...current, ...p, threads, ...shown, panel: { ...current.panel, ...p.panel, width, maximized } };
+        return { ...current, ...p, panel: { ...current.panel, ...p.panel } };
       },
     },
   ),

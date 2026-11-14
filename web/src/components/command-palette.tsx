@@ -26,6 +26,7 @@ import {
 import { type KeyboardEvent, useEffect, useState } from "react";
 import { threadsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
+import { registerSensitiveStateCleanup } from "@/lib/account-generation";
 import { filterGroups, type PaletteGroup, type PaletteItem, type PaletteSubmenu, RECENT_THREAD_LIMIT, rootGroups } from "@/lib/command-palette";
 import { requestFind } from "@/lib/find";
 import { ago } from "@/lib/format";
@@ -77,8 +78,13 @@ export function CommandPalette() {
       setOpen(true);
     };
     openers.add(show);
+    const stopAccountCleanup = registerSensitiveStateCleanup(() => {
+      setView(undefined);
+      setOpen(false);
+    });
     window.addEventListener("keydown", onKey, true);
     return () => {
+      stopAccountCleanup();
       openers.delete(show);
       window.removeEventListener("keydown", onKey, true);
     };

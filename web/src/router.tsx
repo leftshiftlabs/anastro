@@ -257,7 +257,12 @@ export function createApp(history?: RouterHistory) {
   const onError = (e: unknown, meta?: Record<string, unknown>) => {
     if (isStepUp(e) && meta?.stepUp !== "inline") useStepUp.getState().request((e as ApiError).message);
     if (e instanceof ApiError && e.status === 401) {
-      clearSensitiveAccountState();
+      try {
+        clearSensitiveAccountState();
+      } catch {
+        // Memory invalidation ran before cleanup reported the storage error.
+        // Cache and route invalidation below must still fail closed.
+      }
       queryClient.clear();
       queryClient.setQueryData(whoamiQuery.queryKey, { kind: "anonymous" });
       void router.navigate({ to: "/sign-in" });

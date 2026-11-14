@@ -3,6 +3,7 @@
 //! for cluster admins only; a reveal needs a fresh strong sign-in, and every
 //! write, reveal and removal is audited.
 
+use anastro_api::auth::web::WebAuth;
 use anastro_api::{AppState, ServeOptions, app};
 use anastro_db::sessions::{AuthMethod, Lifetimes};
 use anastro_db::{Db, PgPool};
@@ -17,11 +18,13 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const STEP_UP: &str = "urn:anastro:problem:step-up-required";
+const HOST: &str = "ui.example.test";
+const ORIGIN: &str = "https://ui.example.test";
 
 #[derive(Clone)]
 enum As {
     Device(EndpointId),
-    Session(String),
+    Session { token: String, binding: String },
 }
 
 struct World {
@@ -50,6 +53,10 @@ async fn world(pool: PgPool) -> World {
             AppState {
                 db: Some(pool.clone().into()),
                 secrets: Some(anastro_secretd::client::Client::new(socket)),
+                auth: std::sync::Arc::new(WebAuth {
+                    ui_hostname: Some(HOST.to_owned()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             ServeOptions { ui_dir: None },
@@ -66,12 +73,18 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(path);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, HOST);
     if body.is_some() {
         req = req.header("content-type", "application/json");
     }
-    if let As::Session(token) = who {
-        req = req.header(header::COOKIE, format!("anastro_session={token}"));
+    if let As::Session { token, binding } = who {
+        req = req
+            .header(header::COOKIE, format!("anastro_session={token}"))
+            .header(header::ORIGIN, ORIGIN)
+            .header("x-anastro-account-binding", binding);
     }
     let mut req = req
         .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
@@ -112,7 +125,10 @@ async fn session(pool: &PgPool, user: Uuid, method: AuthMethod) -> As {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    As::Session(s.token)
+    As::Session {
+        token: s.token,
+        binding: format!("session:{}", s.id),
+    }
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

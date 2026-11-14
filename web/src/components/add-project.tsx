@@ -4,6 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
+import { registerSensitiveStateCleanup } from "@/lib/account-generation";
 import { useCurrent } from "@/lib/org";
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "./ui/dialog";
@@ -37,6 +38,16 @@ function AddProjectDialog({ open, onOpenChange }: { open: boolean; onOpenChange(
       void navigate({ to: "/projects/$projectId", params: { projectId: p.id } });
     },
   });
+  const resetCreate = create.reset;
+  useEffect(
+    () =>
+      registerSensitiveStateCleanup(() => {
+        onOpenChange(false);
+        setName("");
+        resetCreate();
+      }),
+    [onOpenChange, resetCreate],
+  );
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-md">

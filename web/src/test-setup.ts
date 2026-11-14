@@ -1,8 +1,8 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
-import { afterEach, vi } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
 import { useDrafts } from "./lib/drafts";
-import { clearSensitiveAccountState } from "./lib/account-storage";
+import { activateAccountStorage, clearSensitiveAccountState } from "./lib/account-storage";
 import { useKeybindings } from "./lib/keybindings";
 import { DEFAULT_SETTINGS, useSettings } from "./lib/settings";
 import { SIDEBAR_WIDTH, useUi } from "./lib/store";
@@ -11,6 +11,10 @@ import { useThreadSelection, useThreadUndo } from "./lib/thread-actions";
 // The first test in a file waits on its lazy chunks (Pierre, the highlighter),
 // which under a full parallel run can take longer than the default second.
 configure({ asyncUtilTimeout: 5000 });
+
+// Route tests manipulate account-owned UI before the router repeats whoami.
+// Start them in the same identity returned by the shared signed-in fixture.
+beforeEach(() => activateAccountStorage(window.location.origin, "u1"));
 
 afterEach(() => {
   cleanup();

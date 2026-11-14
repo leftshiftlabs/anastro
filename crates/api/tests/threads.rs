@@ -343,6 +343,18 @@ async fn sidecar(fake: Shared) -> String {
                 Json(s)
             }),
         )
+        .route(
+            "/threads/{id}/events",
+            get(|| async {
+                let stream = futures::stream::pending::<
+                    Result<axum::body::Bytes, std::convert::Infallible>,
+                >();
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }),
+        )
         // As the sidecar takes any size.
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(fake);
@@ -419,6 +431,16 @@ impl Api {
             .filter(|(o, _)| o == op)
             .map(|(_, b)| b.clone())
             .collect()
+    }
+
+    async fn open(&self, path: &str, who: EndpointId) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(Peer(who));
+        self.app.clone().oneshot(req).await.unwrap()
     }
 }
 
@@ -623,6 +645,41 @@ async fn people_create_and_steer_threads_by_their_project_role(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(archived["thread"]["status"], "archived");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn idle_thread_event_stream_ends_when_its_device_is_revoked(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice-events").await;
+    let Who::Peer(alice_key) = alice.clone() else {
+        unreachable!()
+    };
+    let project = project(&pool, &[(alice_id, "editor")]).await;
+    let (status, created) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            alice,
+            Some(json!({ "project": project, "title": "events", "message": "go" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let thread = created["thread"]["id"].as_str().unwrap();
+    let response = api
+        .open(&format!("/v1/threads/{thread}/events"), alice_key)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+
+    sqlx::query("update auth.devices set revoked_at = now() where endpoint_id = $1")
+        .bind(alice_key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let end = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("revoked idle thread SSE should end");
+    assert!(end.is_none(), "revoked stream produced another frame");
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

@@ -3,6 +3,7 @@
 
 pub mod access;
 pub mod admission;
+pub(crate) mod live;
 pub mod oidc;
 pub mod policy;
 pub mod resource;
@@ -389,34 +390,33 @@ async fn authorize(
             "sign in to use this operation",
         ));
     }
-    // Cross-tab messages only speed up invalidation. For every protected UI
-    // request, the server is the hard boundary: the tab must name the exact
-    // web session that populated its state, and that session must still own
-    // the shared cookie. Bearer, peer, and other non-browser callers keep
-    // their existing credential paths and do not depend on this UI header.
-    let query_binding = req.uri().query().and_then(|query| {
-        url_pairs(query)
-            .find(|(key, _)| key == "anastro_account_binding")
-            .map(|(_, value)| value)
-    });
-    let browser_request = req.headers().contains_key("sec-fetch-site")
-        || req.headers().contains_key("x-anastro-account-binding")
-        || query_binding.is_some();
-    // Sign-out is public so an expired or missing cookie can still be cleared,
-    // but a live cookie makes it account-changing and therefore bound.
-    let session_bound_operation = !public || op.id == "sign_out";
-    if web_cookie && session_bound_operation && principal.web_session().is_some() && browser_request
-    {
+    // `whoami` is the one bootstrap request that has to discover the binding.
+    // Every other use of a live web session must name that exact session once,
+    // independent of fetch metadata. Bearer and peer credentials take
+    // precedence over cookies and never enter this branch.
+    if web_cookie && principal.web_session().is_some() && op.id != "whoami" {
         let expected = match &principal {
             Principal::User { device, .. } => device.as_str(),
             _ => return Err(ApiError::account_changed()),
         };
-        let header_binding = req.headers().get("x-anastro-account-binding");
-        let binding_matches = match header_binding {
-            Some(value) => value.to_str().ok() == Some(expected),
-            None => query_binding.as_deref() == Some(expected),
-        };
-        if !binding_matches {
+        let mut count = 0;
+        let mut exact = true;
+        for value in req.headers().get_all("x-anastro-account-binding") {
+            count += 1;
+            exact &= value.to_str().ok() == Some(expected);
+        }
+        if let Some(query) = req.uri().query() {
+            for pair in query.split('&') {
+                let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+                if raw_key == "anastro_account_binding"
+                    || decode(raw_key).as_deref() == Some("anastro_account_binding")
+                {
+                    count += 1;
+                    exact &= decode(raw_value).as_deref() == Some(expected);
+                }
+            }
+        }
+        if count != 1 || !exact {
             tracing::info!(operation = op.id, "denied stale browser session");
             return Err(ApiError::account_changed());
         }

@@ -5,6 +5,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { orgsQuery } from "@/api/queries";
+import { registerSensitiveStateCleanup } from "@/lib/account-generation";
 import { useUi } from "@/lib/store";
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "./ui/dialog";
@@ -49,6 +50,16 @@ function NewOrgDialog({ open, onOpenChange }: { open: boolean; onOpenChange(open
       setOrg(org.id);
     },
   });
+  const resetCreate = create.reset;
+  useEffect(
+    () =>
+      registerSensitiveStateCleanup(() => {
+        onOpenChange(false);
+        setName("");
+        resetCreate();
+      }),
+    [onOpenChange, resetCreate],
+  );
   return (
     <Dialog
       open={open}

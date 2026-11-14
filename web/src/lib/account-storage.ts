@@ -6,10 +6,19 @@ import {
   invalidateSensitiveStateLeases,
   notifySensitiveAccountInvalidated,
   registerSensitiveStateResetter,
+  resetSensitiveUiState,
   setSensitiveAccountBinding,
 } from "./account-generation";
-import { useUi } from "./store";
+import {
+  type AccountUiState,
+  accountUiState,
+  replaceAccountUiState,
+  rewriteGlobalUiStorage,
+  sanitizeAccountUiState,
+  useUi,
+} from "./store";
 import { closeTerminals } from "./terminals";
+import { clearThreadActionState } from "./thread-actions";
 
 export { registerAccountInvalidationHandler, sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "./account-generation";
 
@@ -20,13 +29,14 @@ export const MAX_PERSISTED_DRAFTS = 100;
 export const PERSISTED_TEXT_CHARS = 1_000_000;
 
 const PREFIX = "anastro.account-drafts.v1";
+const UI_PREFIX = "anastro.account-ui.v1";
 /** Cross-tab account changes must not depend on an account having a draft. */
 export const ACCOUNT_CHANGE_SIGNAL_KEY = "anastro.account-change.v1";
 export const ACCOUNT_CHANGE_CHANNEL = "anastro.account-change.v1";
 const LEGACY_LOCAL_KEYS = ["anastro.drafts"];
 const LEGACY_DATABASES = ["anastro.drafts", "anastro.attachments", "anastro.uploads"];
 
-type Scope = { cluster: string; user: string; key: string };
+type Scope = { cluster: string; user: string; key: string; uiKey: string };
 type AccountRecord = {
   version: 1;
   savedAt: number;
@@ -35,11 +45,13 @@ type AccountRecord = {
   files: Record<string, DraftFile[]>;
   stash: StashEntry[];
 };
+type AccountUiRecord = { version: 1; state: AccountUiState };
 
 let active: Scope | undefined;
 let touched: Record<string, number> = {};
 let changing = false;
 let previousDrafts = useUi.getState().drafts;
+let previousAccountUi = accountUiState(useUi.getState());
 let previousFiles = useDrafts.getState().files;
 let previousStash = useDrafts.getState().stash;
 let accountChangeSequence = 0;
@@ -84,8 +96,11 @@ function removeStoredValue(key: string) {
   }
 }
 
-/** The exact localStorage key for one cluster and authenticated user UUID. */
-export const accountStorageKey = (cluster: string, user: string) => `${PREFIX}:${encodeURIComponent(cluster)}:${encodeURIComponent(user)}`;
+/** The exact localStorage key for one loaded cluster, user and session. */
+export const accountStorageKey = (cluster: string, user: string, binding = "") =>
+  `${PREFIX}:${encodeURIComponent(cluster)}:${encodeURIComponent(user)}:${encodeURIComponent(binding)}`;
+export const accountUiStorageKey = (cluster: string, user: string, binding = "") =>
+  `${UI_PREFIX}:${encodeURIComponent(cluster)}:${encodeURIComponent(user)}:${encodeURIComponent(binding)}`;
 
 function accountChangeNonce() {
   try {
@@ -162,6 +177,10 @@ useUi.subscribe((state) => {
   const before = previousDrafts;
   previousDrafts = state.drafts;
   note(changedKeys(before, state.drafts));
+  const accountUi = accountUiState(state);
+  const changed = Object.keys(accountUi).some((key) => accountUi[key as keyof AccountUiState] !== previousAccountUi[key as keyof AccountUiState]);
+  previousAccountUi = accountUi;
+  if (changed && active && !changing) persistAccountUiState();
 });
 
 useDrafts.subscribe((state) => {
@@ -216,6 +235,20 @@ function readRecord(key: string): { available: boolean; record?: AccountRecord }
   const record = parseRecord(result.value);
   if (!record) removeStoredValue(key);
   return { available: true, record };
+}
+
+function readAccountUiRecord(key: string): { available: boolean; state?: AccountUiState } {
+  const result = storedValue(key);
+  if (!result.available) return { available: false };
+  if (result.value === null) return { available: true };
+  try {
+    const record = JSON.parse(result.value) as Partial<AccountUiRecord>;
+    if (record.version !== 1 || !recordObject(record.state)) throw new Error("invalid account UI record");
+    return { available: true, state: sanitizeAccountUiState(record.state) };
+  } catch {
+    removeStoredValue(key);
+    return { available: true };
+  }
 }
 
 function clean(record: AccountRecord): AccountRecord {
@@ -281,17 +314,25 @@ function persistAccountState() {
   else removeStoredValue(active.key);
 }
 
-function replaceMemory(record?: AccountRecord) {
+function persistAccountUiState() {
+  if (!active || changing) return;
+  const record: AccountUiRecord = { version: 1, state: accountUiState() };
+  storeValue(active.uiKey, JSON.stringify(record));
+}
+
+function replaceMemory(record?: AccountRecord, ui?: AccountUiState) {
   changing = true;
   try {
     const drafts = record?.drafts ?? {};
     const files = record?.files ?? {};
     const stash = record?.stash ?? [];
+    replaceAccountUiState(ui);
     useUi.setState({ drafts });
     useDrafts.setState({ files, stash });
     useFileDrafts.setState({ drafts: {} });
     closeTerminals(() => false);
     previousDrafts = drafts;
+    previousAccountUi = accountUiState();
     previousFiles = files;
     previousStash = stash;
   } finally {
@@ -299,14 +340,36 @@ function replaceMemory(record?: AccountRecord) {
   }
 }
 
+/** Run every mandatory cleanup, reporting the first failure after all ran. */
+function runCleanups(cleanups: (() => void)[]) {
+  let failure: unknown;
+  let failed = false;
+  for (const cleanup of cleanups) {
+    try {
+      cleanup();
+    } catch (error) {
+      if (!failed) failure = error;
+      failed = true;
+    }
+  }
+  if (failed) throw failure;
+}
+
+/** Clear every account-owned in-memory store, even when one store is broken. */
+function clearSensitiveMemory() {
+  runCleanups([clearThreadActionState, resetSensitiveUiState, replaceMemory]);
+}
+
 /**
- * Load account-owned state after `whoami` identifies both the cluster and
- * user. Switching either deletes the old account's local copy first.
+ * Load account-owned state after `whoami` identifies the cluster, user and
+ * loaded session. Switching any part deletes the old account's local copy.
  */
 export function activateAccountStorage(cluster: string, user: string, binding?: string) {
-  const key = accountStorageKey(cluster, user);
+  const loadedBinding = binding?.trim() ?? "";
+  const key = accountStorageKey(cluster, user, loadedBinding);
+  const uiKey = accountUiStorageKey(cluster, user, loadedBinding);
   if (active?.key === key) {
-    setSensitiveAccountBinding(binding);
+    setSensitiveAccountBinding(loadedBinding || undefined);
     return;
   }
   invalidateSensitiveStateLeases();
@@ -314,21 +377,36 @@ export function activateAccountStorage(cluster: string, user: string, binding?: 
   const previous = active;
   active = undefined;
   touched = {};
-  replaceMemory();
+  let failure: unknown;
+  let failed = false;
+  try {
+    runCleanups([
+      clearSensitiveMemory,
+      rewriteGlobalUiStorage,
+      () => {
+        if (previous) storage()?.removeItem(previous.uiKey);
+      },
+    ]);
+  } catch (error) {
+    failure = error;
+    failed = true;
+  }
   if (previous) {
     signalAccountChange();
     removeStoredValue(previous.key);
   }
-  active = { cluster, user, key };
+  if (failed) throw failure;
+  active = { cluster, user, key, uiKey };
   const result = readRecord(key);
+  const accountUi = readAccountUiRecord(uiKey);
   if (result.available) {
     const record = result.record;
     touched = record?.touched ?? {};
-    replaceMemory(record);
+    replaceMemory(record, accountUi.available ? accountUi.state : undefined);
     if (record && hasContent(record)) storeValue(key, JSON.stringify(record));
     else if (record) removeStoredValue(key);
   }
-  setSensitiveAccountBinding(binding);
+  setSensitiveAccountBinding(loadedBinding || undefined);
 }
 
 /**
@@ -341,17 +419,39 @@ function resetSensitiveAccountState(deletePersisted: boolean, notifyOtherTabs: b
   const previous = active;
   active = undefined;
   touched = {};
-  replaceMemory();
+  let failure: unknown;
+  let failed = false;
+  try {
+    runCleanups([
+      clearSensitiveMemory,
+      rewriteGlobalUiStorage,
+      () => {
+        if (deletePersisted && previous) storage()?.removeItem(previous.uiKey);
+      },
+    ]);
+  } catch (error) {
+    failure = error;
+    failed = true;
+  }
   if (notifyOtherTabs) signalAccountChange();
   if (deletePersisted && previous) removeStoredValue(previous.key);
   void clearLegacyBrowserContainers();
+  if (failed) throw failure;
 }
 
 function resetSensitiveAccountStateFromAnotherContext() {
   active = undefined;
   touched = {};
-  replaceMemory();
+  let failure: unknown;
+  let failed = false;
+  try {
+    runCleanups([clearSensitiveMemory, rewriteGlobalUiStorage]);
+  } catch (error) {
+    failure = error;
+    failed = true;
+  }
   void clearLegacyBrowserContainers();
+  if (failed) throw failure;
 }
 
 registerSensitiveStateResetter(resetSensitiveAccountStateFromAnotherContext);
@@ -377,16 +477,11 @@ export function purgeLegacySensitiveStorage() {
   } catch {
     // Unavailable in privacy mode.
   }
-  const stored = storedValue("anastro.ui");
-  if (!stored.available || !stored.value) return;
   try {
-    const raw = stored.value;
-    const value = JSON.parse(raw) as { state?: Record<string, unknown> };
-    if (!value.state || !("drafts" in value.state)) return;
-    delete value.state.drafts;
-    storeValue("anastro.ui", JSON.stringify(value));
+    const stored = storedValue("anastro.ui");
+    if (stored.available && stored.value) rewriteGlobalUiStorage();
   } catch {
-    // A malformed preference record will be replaced by Zustand later.
+    // Store hydration has already rejected data it could not migrate safely.
   }
 }
 
@@ -441,13 +536,21 @@ if (typeof window !== "undefined") {
     if (!active) return;
     if (event.key !== null && event.key !== active.key) return;
     if (event.key === null || event.newValue === null) {
-      resetSensitiveAccountState(false, false);
+      try {
+        resetSensitiveAccountState(false, false);
+      } catch {
+        // Memory is empty. Do not load another account after cleanup failed.
+      }
       notifySensitiveAccountInvalidated();
       return;
     }
     const record = parseRecord(event.newValue);
     if (!record) {
-      resetSensitiveAccountState(true, false);
+      try {
+        resetSensitiveAccountState(true, false);
+      } catch {
+        // Memory is empty. Do not load another account after cleanup failed.
+      }
       notifySensitiveAccountInvalidated();
       return;
     }

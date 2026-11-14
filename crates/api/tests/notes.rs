@@ -312,3 +312,89 @@ async fn notes_are_edited_live_across_apids_and_compacted_when_everyone_leaves(p
         true
     );
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn live_notes_recheck_mutations_account_identity_and_idle_authority(pool: PgPool) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let api = apid(&pool);
+    let (alice_id, alice) = user(&pool, "alice").await;
+    let (bob_id, bob) = user(&pool, "bob").await;
+    let (replaced_id, replaced) = user(&pool, "replaced").await;
+    let (idle_id, idle) = user(&pool, "idle").await;
+    let (org, project) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query("insert into auth.orgs (id, name) values ($1, $2)")
+        .bind(org)
+        .bind(format!("org-{org}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into auth.projects (id, org_id, name) values ($1, $2, 'notes')")
+        .bind(project)
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for user in [alice_id, bob_id, replaced_id, idle_id] {
+        sqlx::query(
+            "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'editor')",
+        )
+        .bind(project)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Losing editor access between frames rejects the update at the mutation
+    // boundary even before the periodic idle check is due.
+    let mut mutation = Editor::open(&api, alice, &project.to_string()).await;
+    sqlx::query(
+        "update auth.project_members set role = 'viewer' where project_id = $1 and user_id = $2",
+    )
+    .bind(project)
+    .bind(alice_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    mutation.write("stale editor mutation").await;
+
+    // Reassigning the enrolled key to another authorized account must not
+    // turn the old socket into that account's capability.
+    let mut replacement = Editor::open(&api, replaced, &project.to_string()).await;
+    sqlx::query("update auth.devices set user_id = $2 where endpoint_id = $1")
+        .bind(replaced.to_string())
+        .bind(bob_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    replacement.write("replacement account mutation").await;
+
+    // An idle socket closes without needing another client frame.
+    let mut idle_socket = Editor::open(&api, idle, &project.to_string()).await;
+    sqlx::query("update auth.devices set revoked_at = now() where endpoint_id = $1")
+        .bind(idle.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), idle_socket.ws.next())
+        .await
+        .expect("revoked idle notes socket should close");
+    assert!(matches!(
+        ended,
+        None | Some(Err(_)) | Some(Ok(Ws::Close(_)))
+    ));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, stored) = call(
+        &api,
+        bob,
+        Method::GET,
+        &format!("/v1/projects/{project}/notes"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    let text = stored["text"].as_str().unwrap_or_default();
+    assert!(!text.contains("stale editor mutation"), "{text}");
+    assert!(!text.contains("replacement account mutation"), "{text}");
+}

@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { create } from "zustand";
+import { registerSensitiveStateCleanup } from "@/lib/account-generation";
 import { type CustomSnooze, customSnooze, localDate, localTime } from "@/lib/thread-list";
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "./ui/dialog";
@@ -21,6 +22,8 @@ function finish(until: string | null) {
   useRequest.setState({ request: null });
   request?.resolve(until);
 }
+
+registerSensitiveStateCleanup(() => finish(null));
 
 export function CustomSnoozeHost() {
   const request = useRequest((s) => s.request);

@@ -23,12 +23,14 @@ use anastro_integrations::github::{GithubError, InstallationToken};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use futures::StreamExt;
 use serde_json::json;
 use time::OffsetDateTime;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use super::{Integrations, LoadedApp, github, github_error, integrations, now};
+use crate::auth::live::LiveAuthorization;
 use crate::auth::{Access, Principal, Resource};
 use crate::{ApiError, AppState};
 
@@ -1405,6 +1407,7 @@ async fn set_pull_request_stack(
     params(("id" = Uuid, Path)), responses((status = 200, description = "Pull request invalidations as SSE")))]
 async fn pull_request_events(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Extension(thread): Extension<Resource>,
 ) -> Result<
     axum::response::Sse<
@@ -1412,6 +1415,7 @@ async fn pull_request_events(
     >,
     ApiError,
 > {
+    let authorization = LiveAuthorization::new(&state, &principal, thread);
     let db = crate::cluster::db(&state)?.clone();
     let stream = futures::stream::unfold(
         (db, thread.id, None::<String>),
@@ -1432,6 +1436,9 @@ async fn pull_request_events(
                 }
             }
         },
-    );
+    )
+    .take_until(async move {
+        authorization.cancelled("project:viewer").await;
+    });
     Ok(axum::response::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
 }

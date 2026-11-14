@@ -1,17 +1,31 @@
 import { X } from "lucide-react";
 import { create } from "zustand";
+import { registerSensitiveStateCleanup } from "@/lib/account-generation";
 
 type Notice = { id: number; text: string };
+const noticeTimers = new Set<ReturnType<typeof setTimeout>>();
 
 const useNotices = create<{ list: Notice[]; push(text: string): void; drop(id: number): void }>()((set) => ({
   list: [],
   push: (text) => {
     const id = Date.now() + Math.random();
     set((s) => ({ list: [...s.list.slice(-3), { id, text }] }));
-    setTimeout(() => set((s) => ({ list: s.list.filter((n) => n.id !== id) })), 8_000);
+    const timer = setTimeout(() => {
+      noticeTimers.delete(timer);
+      set((s) => ({ list: s.list.filter((n) => n.id !== id) }));
+    }, 8_000);
+    noticeTimers.add(timer);
   },
   drop: (id) => set((s) => ({ list: s.list.filter((n) => n.id !== id) })),
 }));
+
+function clearNotices() {
+  for (const timer of noticeTimers) clearTimeout(timer);
+  noticeTimers.clear();
+  useNotices.setState({ list: [] });
+}
+
+registerSensitiveStateCleanup(clearNotices);
 
 /** Report a failed action where nothing else on screen would. */
 export const notify = (text: string) => useNotices.getState().push(text);

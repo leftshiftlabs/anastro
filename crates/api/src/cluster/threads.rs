@@ -30,6 +30,7 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::{Extension, Json};
 use dwfs_control::SnapshotId;
+use futures::StreamExt;
 use serde::Deserialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -39,7 +40,8 @@ use uuid::Uuid;
 
 use super::inference::Serving;
 use super::{db, machines};
-use crate::auth::{Access, Principal};
+use crate::auth::live::LiveAuthorization;
+use crate::auth::{Access, Principal, Resource};
 use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -2477,6 +2479,7 @@ struct EventsQuery {
 async fn thread_events(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
     Path(id): Path<Uuid>,
     Query(q): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
@@ -2486,10 +2489,14 @@ async fn thread_events(
         .events(&id, q.after)
         .await
         .map_err(from_agents)?;
+    let authorization = LiveAuthorization::new(&state, &principal, resource);
+    let stream = upstream.bytes_stream().take_until(async move {
+        authorization.cancelled("project:viewer").await;
+    });
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(upstream.bytes_stream()))
+        .body(Body::from_stream(stream))
         .expect("valid response"))
 }
 

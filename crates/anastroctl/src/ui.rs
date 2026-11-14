@@ -21,17 +21,22 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anastro_api_types::WhoAmI;
+use anastro_api_types::mcp::McpAuthorization;
 use anastro_api_types::redirect::SameOriginPath;
+use anastro_api_types::sessions::OidcRedirect;
 use anastro_iroh_transport::{API_ALPN, Client};
 use anyhow::{Context as _, bail};
-use http_body_util::{BodyExt, Either, Empty, Full};
+use http_body_util::{BodyExt, Either, Empty, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use crate::remote::{As, Session};
 
@@ -47,6 +52,10 @@ const PROXY_HOST_ENTROPY_BYTES: usize = 16;
 /// The context's nodes as this device reaches them, for the UI to hand a
 /// phone it enrolls (the cluster knows only the relays its nodes name).
 const NODES: &str = "/.anastroctl/nodes";
+const OIDC_CALLBACK: &str = "/v1/auth/oidc/callback";
+const MCP_CALLBACK: &str = "/v1/mcp/oauth/callback";
+const CALLBACK_TTL: Duration = Duration::from_secs(10 * 60);
+const CALLBACK_RESPONSE_LIMIT: usize = 64 * 1024;
 
 pub type Connect =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<Client>> + Send>> + Send + Sync>;
@@ -195,10 +204,66 @@ pub struct Proxy {
     origin: String,
     realm: String,
     code: Mutex<Option<String>>,
-    token: Mutex<Option<String>>,
+    credential: Mutex<BrowserCredential>,
+    callbacks: Mutex<CallbackBindings>,
+    credential_changed: watch::Sender<u64>,
     upstream: tokio::sync::Mutex<Upstream>,
     nodes: Option<String>,
     dev: Option<dev::Server>,
+}
+
+#[derive(Default)]
+struct BrowserCredential {
+    token: Option<String>,
+    /// Changes whenever a sign-in replaces or clears the HTTP credential.
+    generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackKind {
+    Oidc,
+    Mcp,
+}
+
+impl CallbackKind {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Oidc => OIDC_CALLBACK,
+            Self::Mcp => MCP_CALLBACK,
+        }
+    }
+
+    fn cookie(self) -> &'static str {
+        match self {
+            Self::Oidc => "anastro_oidc",
+            Self::Mcp => "anastro_mcp_oauth",
+        }
+    }
+}
+
+struct CallbackBinding {
+    /// The provider state parsed from the API's authorization URL.
+    state: String,
+    /// The API's dedicated binding cookie, never exposed to the browser.
+    upstream_cookie: Option<String>,
+    origin: String,
+    credential_generation: u64,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct CallbackBindings {
+    oidc: Option<CallbackBinding>,
+    mcp: Option<CallbackBinding>,
+}
+
+impl CallbackBindings {
+    fn slot(&mut self, kind: CallbackKind) -> &mut Option<CallbackBinding> {
+        match kind {
+            CallbackKind::Oidc => &mut self.oidc,
+            CallbackKind::Mcp => &mut self.mcp,
+        }
+    }
 }
 
 struct Upstream {
@@ -263,12 +328,15 @@ impl Proxy {
             bail!("invalid local proxy hostname");
         }
         let host = format!("{hostname}:{}", addr.port());
+        let (credential_changed, _) = watch::channel(0);
         Ok(Self {
             origin: format!("http://{host}"),
             host,
             realm: random()?,
             code: Mutex::new(Some(random()?)),
-            token: Mutex::new(None),
+            credential: Mutex::new(BrowserCredential::default()),
+            callbacks: Mutex::new(CallbackBindings::default()),
+            credential_changed,
             upstream: tokio::sync::Mutex::new(Upstream { connect, client }),
             nodes: None,
             dev: None,
@@ -325,12 +393,6 @@ impl Proxy {
         Self::header(headers, "host") == Some(&self.host)
     }
 
-    /// Whether a desktop-owned static response may be served on this proxy's
-    /// authority. API and sign-in requests perform the same check internally.
-    pub fn accepts_host(&self, headers: &HeaderMap) -> bool {
-        self.own_host(headers)
-    }
-
     fn own_origin(&self, headers: &HeaderMap) -> bool {
         Self::header(headers, "origin") == Some(&self.origin)
     }
@@ -343,6 +405,25 @@ impl Proxy {
 
     fn is_upgrade<B>(req: &Request<B>) -> bool {
         req.headers().contains_key(header::UPGRADE)
+    }
+
+    fn callback_kind(path: &str) -> Option<CallbackKind> {
+        match path {
+            OIDC_CALLBACK => Some(CallbackKind::Oidc),
+            MCP_CALLBACK => Some(CallbackKind::Mcp),
+            _ => None,
+        }
+    }
+
+    /// The only cluster documents a provider may navigate to from another
+    /// site. The binding checks run later, after the browser authenticates.
+    fn external_callback<B>(req: &Request<B>) -> Option<CallbackKind> {
+        let kind = Self::callback_kind(req.uri().path())?;
+        let site = Self::header(req.headers(), "sec-fetch-site");
+        (req.method() == Method::GET
+            && Self::top_level(req)
+            && matches!(site, Some("cross-site" | "same-site")))
+        .then_some(kind)
     }
 
     /// Admit a request from the signed-in browser. Fetch Metadata headers are
@@ -359,6 +440,9 @@ impl Proxy {
         }
 
         let site = Self::header(headers, "sec-fetch-site");
+        if Self::external_callback(req).is_some() {
+            return Ok(());
+        }
         if site == Some("none") {
             if !Self::top_level(req) || cluster_path(req.uri().path()) {
                 return Err("only UI pages may be opened from the address bar");
@@ -434,12 +518,32 @@ impl Proxy {
         Self::credential(headers).is_some_and(|given| same(&given, want))
     }
 
-    fn signed_in(&self, headers: &HeaderMap) -> bool {
-        self.token
-            .lock()
-            .unwrap()
+    /// The immutable credential generation that authenticated this request.
+    fn credential_generation(&self, headers: &HeaderMap) -> Option<u64> {
+        let credential = self.credential.lock().unwrap();
+        credential
+            .token
             .as_deref()
             .is_some_and(|token| Self::has_credential(headers, token))
+            .then_some(credential.generation)
+    }
+
+    /// Replace the browser credential and wake every upgraded connection
+    /// authenticated by an older generation.
+    fn replace_credential(&self, token: Option<String>) {
+        let generation = {
+            let mut credential = self.credential.lock().unwrap();
+            credential.generation = credential
+                .generation
+                .checked_add(1)
+                .expect("browser credential generation exhausted");
+            credential.token = token;
+            credential.generation
+        };
+        self.credential_changed.send_replace(generation);
+    }
+    fn signed_in(&self, headers: &HeaderMap) -> bool {
+        self.credential_generation(headers).is_some()
     }
 
     fn challenge(&self, status: StatusCode, text: &str) -> Response<Body> {
@@ -504,7 +608,8 @@ impl Proxy {
             );
         };
         *code = None;
-        *self.token.lock().unwrap() = Some(given);
+        drop(code);
+        self.replace_credential(Some(given));
         Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(header::LOCATION, "/")
@@ -518,6 +623,24 @@ impl Proxy {
         harden(self.handle_inner(req).await)
     }
 
+    /// Apply the proxy's browser boundary to a UI response served by the
+    /// desktop process rather than forwarded from the cluster.
+    pub fn handle_static<B>(&self, req: &Request<B>, response: Response<Body>) -> Response<Body> {
+        let response = if self.sent_from_elsewhere(req) {
+            again_from_here(req.uri())
+        } else if let Err(why) = self.browser_request(req) {
+            page(StatusCode::FORBIDDEN, why)
+        } else if !self.signed_in(req.headers()) {
+            self.challenge(
+                StatusCode::UNAUTHORIZED,
+                "Signed out. Open the link anastroctl ui printed, or run it again.",
+            )
+        } else {
+            response
+        };
+        harden(response)
+    }
+
     async fn handle_inner(&self, req: Request<Incoming>) -> Response<Body> {
         if self.sent_from_elsewhere(&req) {
             return again_from_here(req.uri());
@@ -528,12 +651,12 @@ impl Proxy {
         if let Err(why) = self.browser_request(&req) {
             return page(StatusCode::FORBIDDEN, why);
         }
-        if !self.signed_in(req.headers()) {
+        let Some(credential_generation) = self.credential_generation(req.headers()) else {
             return self.challenge(
                 StatusCode::UNAUTHORIZED,
                 "Signed out. Open the link anastroctl ui printed, or run it again.",
             );
-        }
+        };
         if req.method() == Method::GET && req.uri().path() == NODES {
             return match &self.nodes {
                 Some(json) => Response::builder()
@@ -549,7 +672,7 @@ impl Proxy {
         // Signing out of the UI ends this browser's turn with the proxy; the
         // device itself stays signed in.
         if req.method() == Method::POST && req.uri().path() == "/v1/auth/sign-out" {
-            *self.token.lock().unwrap() = None;
+            self.replace_credential(None);
             return Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 // This includes cached HTTP authentication credentials in
@@ -569,7 +692,7 @@ impl Proxy {
         {
             return dev.forward(req).await;
         }
-        self.forward(req).await
+        self.forward(req, credential_generation).await
     }
 
     async fn client(&self) -> anyhow::Result<Client> {
@@ -582,8 +705,108 @@ impl Proxy {
         Ok(c)
     }
 
-    async fn forward(&self, mut req: Request<Incoming>) -> Response<Body> {
+    fn callback_start(method: &Method, path: &str) -> Option<CallbackKind> {
+        if method != Method::POST {
+            return None;
+        }
+        if path == "/v1/auth/enrollments/oidc" {
+            return Some(CallbackKind::Oidc);
+        }
+        if let Some(rest) = path.strip_prefix("/v1/auth/oidc/") {
+            let (_, action) = rest.split_once('/')?;
+            if !action.contains('/') && matches!(action, "sign-in" | "reauth" | "link") {
+                return Some(CallbackKind::Oidc);
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/v1/mcp-servers/") {
+            let (server, action) = rest.split_once('/')?;
+            if !server.is_empty() && action == "connect" {
+                return Some(CallbackKind::Mcp);
+            }
+        }
+        None
+    }
+
+    fn callback_request(
+        &self,
+        req: &Request<Incoming>,
+        generation: u64,
+    ) -> Result<Option<(CallbackKind, Option<String>)>, &'static str> {
+        let Some(kind) = Self::external_callback(req) else {
+            return Ok(None);
+        };
+        reject_browser_binding_cookies(req.headers())?;
+        let state = callback_state(req.uri())?;
+        let mut callbacks = self.callbacks.lock().unwrap();
+        let slot = callbacks.slot(kind);
+        let Some(binding) = slot.as_ref() else {
+            return Err("this callback did not begin in this local UI");
+        };
+        if binding.expires_at <= Instant::now() {
+            *slot = None;
+            return Err("this callback binding expired");
+        }
+        if binding.origin != self.origin
+            || binding.credential_generation != generation
+            || !same(&binding.state, &state)
+        {
+            return Err("this callback does not match the local UI that started it");
+        }
+        let binding = slot.take().expect("checked callback binding");
+        Ok(Some((kind, binding.upstream_cookie)))
+    }
+
+    /// Capture one successful authorization start. The API response itself
+    /// names both the provider state and the exact redirect URI, so the proxy
+    /// does not release a binding for an attacker-chosen callback state.
+    async fn capture_callback(
+        &self,
+        kind: CallbackKind,
+        generation: u64,
+        resp: Response<Incoming>,
+    ) -> Result<Response<Body>, &'static str> {
+        let cookie = binding_cookie(resp.headers(), kind)?;
+        let (mut parts, body) = resp.into_parts();
+        let body = Limited::new(body, CALLBACK_RESPONSE_LIMIT)
+            .collect()
+            .await
+            .map_err(|_| "the callback start response was too large or unreadable")?
+            .to_bytes();
+        let state = callback_response_state(kind, &self.origin, &body)?;
+        parts.headers.remove(header::SET_COOKIE);
+        *self.callbacks.lock().unwrap().slot(kind) = Some(CallbackBinding {
+            state,
+            upstream_cookie: cookie,
+            origin: self.origin.clone(),
+            credential_generation: generation,
+            expires_at: Instant::now() + CALLBACK_TTL,
+        });
+        Ok(Response::from_parts(
+            parts,
+            Either::Right(Either::Left(Full::new(body))),
+        ))
+    }
+
+    async fn forward(
+        &self,
+        mut req: Request<Incoming>,
+        credential_generation: u64,
+    ) -> Response<Body> {
+        let Some(generation) = self.credential_generation(req.headers()) else {
+            return self.challenge(
+                StatusCode::UNAUTHORIZED,
+                "Signed out. Open the link anastroctl ui printed, or run it again.",
+            );
+        };
+        let callback = match self.callback_request(&req, generation) {
+            Ok(callback) => callback,
+            Err(why) => return page(StatusCode::FORBIDDEN, why),
+        };
         let upgrade = req.headers().contains_key(header::UPGRADE);
+        let mut credential_changed = self.credential_changed.subscribe();
+        if *credential_changed.borrow() != credential_generation {
+            return self.challenge(StatusCode::UNAUTHORIZED, "Signed out.");
+        }
         let local = upgrade.then(|| hyper::upgrade::on(&mut req));
         let (parts, body) = req.into_parts();
         let body = match body.collect().await {
@@ -596,6 +819,7 @@ impl Proxy {
             }
         };
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        let callback_start = Self::callback_start(&parts.method, parts.uri.path());
         // The exact Host was already checked. Apid takes the passkey relying
         // party and OIDC callback from this enrolled-device-authenticated
         // randomized origin.
@@ -605,7 +829,7 @@ impl Proxy {
             .cloned()
             .unwrap_or(HeaderValue::from_static("anastro"));
         let mut out = Request::builder()
-            .method(parts.method)
+            .method(parts.method.clone())
             .uri(path)
             .header(header::HOST, host);
         for (k, v) in &parts.headers {
@@ -621,6 +845,9 @@ impl Proxy {
             if !skip {
                 out = out.header(k, v);
             }
+        }
+        if let Some((_, Some(cookie))) = &callback {
+            out = out.header(header::COOKIE, cookie);
         }
         let out = match out.body(Full::new(body)) {
             Ok(r) => r,
@@ -641,15 +868,36 @@ impl Proxy {
                 );
             }
         };
+        if let Some(kind) = callback_start
+            && resp.status().is_success()
+        {
+            return match self.capture_callback(kind, generation, resp).await {
+                Ok(response) => response,
+                Err(why) => page(StatusCode::BAD_GATEWAY, why),
+            };
+        }
         // Cookies for localhost would reach every local port.
         resp.headers_mut().remove(header::SET_COOKIE);
         if let (StatusCode::SWITCHING_PROTOCOLS, Some(local)) = (resp.status(), local) {
             let remote = hyper::upgrade::on(&mut resp);
             tokio::spawn(async move {
                 if let (Ok(a), Ok(b)) = tokio::join!(local, remote) {
-                    let _ =
-                        tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b))
-                            .await;
+                    let (mut a, mut b) = (TokioIo::new(a), TokioIo::new(b));
+                    let changed = async {
+                        loop {
+                            if credential_changed.changed().await.is_err()
+                                || *credential_changed.borrow() != credential_generation
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+                        () = changed => {}
+                    }
+                    let _ = a.shutdown().await;
+                    let _ = b.shutdown().await;
                 }
             });
             let (parts, _) = resp.into_parts();
@@ -665,7 +913,7 @@ impl Proxy {
 /// worker registration. The scope cap also
 /// makes a worker script response unable to claim `/`, including on browsers
 /// that do not enforce `worker-src` for service-worker registration.
-fn harden(mut response: Response<Body>) -> Response<Body> {
+pub fn harden<B>(mut response: Response<B>) -> Response<B> {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -689,19 +937,184 @@ fn cluster_path(path: &str) -> bool {
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
+fn opaque_state(state: &str) -> bool {
+    (32..=128).contains(&state.len())
+        && state
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn one_query_parameter(url: &reqwest::Url, name: &str) -> Result<String, &'static str> {
+    let mut values = url
+        .query_pairs()
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned());
+    let value = values.next().ok_or("the callback state is missing")?;
+    if values.next().is_some() {
+        return Err("the callback state is duplicated");
+    }
+    if !opaque_state(&value) {
+        return Err("the callback state has malformed encoding");
+    }
+    Ok(value)
+}
+
+fn callback_state(uri: &hyper::Uri) -> Result<String, &'static str> {
+    let path = uri.path_and_query().map_or(uri.path(), |v| v.as_str());
+    let url = reqwest::Url::parse(&format!("http://callback.invalid{path}"))
+        .map_err(|_| "the callback URL is malformed")?;
+    one_query_parameter(&url, "state")
+}
+
+fn callback_response_state(
+    kind: CallbackKind,
+    origin: &str,
+    body: &[u8],
+) -> Result<String, &'static str> {
+    let (authorization_url, redirect_uri) = match kind {
+        CallbackKind::Oidc => {
+            let response: OidcRedirect =
+                serde_json::from_slice(body).map_err(|_| "the OIDC start response is malformed")?;
+            let authorization = reqwest::Url::parse(&response.url)
+                .map_err(|_| "the OIDC authorization URL is malformed")?;
+            let redirect = authorization
+                .query_pairs()
+                .filter(|(key, _)| key == "redirect_uri")
+                .map(|(_, value)| value.into_owned())
+                .collect::<Vec<_>>();
+            if redirect.len() != 1 {
+                return Err("the OIDC authorization URL has an ambiguous redirect URI");
+            }
+            (authorization, redirect[0].clone())
+        }
+        CallbackKind::Mcp => {
+            let response: McpAuthorization = serde_json::from_slice(body)
+                .map_err(|_| "the MCP authorization response is malformed")?;
+            let authorization = reqwest::Url::parse(&response.authorization_url)
+                .map_err(|_| "the MCP authorization URL is malformed")?;
+            let redirect = authorization
+                .query_pairs()
+                .filter(|(key, _)| key == "redirect_uri")
+                .map(|(_, value)| value.into_owned())
+                .collect::<Vec<_>>();
+            if redirect.as_slice() != [response.redirect_uri.as_str()] {
+                return Err("the MCP authorization URL has an ambiguous redirect URI");
+            }
+            (authorization, response.redirect_uri)
+        }
+    };
+    let redirect =
+        reqwest::Url::parse(&redirect_uri).map_err(|_| "the callback redirect URI is malformed")?;
+    let expected = format!("{origin}{}", kind.path());
+    if !redirect.as_str().starts_with(&expected)
+        || redirect.as_str()[expected.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c != '?')
+        || redirect.fragment().is_some()
+        || !redirect.username().is_empty()
+        || redirect.password().is_some()
+    {
+        return Err("the callback redirect URI names the wrong local UI");
+    }
+    one_query_parameter(&authorization_url, "state")
+}
+
+fn reject_browser_binding_cookies(headers: &HeaderMap) -> Result<(), &'static str> {
+    for value in headers.get_all(header::COOKIE) {
+        let value = value
+            .to_str()
+            .map_err(|_| "the callback cookie header is malformed")?;
+        for pair in value.split(';') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (name, _) = pair
+                .split_once('=')
+                .ok_or("the callback cookie header is malformed")?;
+            if matches!(name, "anastro_oidc" | "anastro_mcp_oauth") {
+                return Err("browser-supplied callback binding cookies are refused");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn binding_cookie(headers: &HeaderMap, kind: CallbackKind) -> Result<Option<String>, &'static str> {
+    let mut found = None;
+    for value in headers.get_all(header::SET_COOKIE) {
+        let value = value
+            .to_str()
+            .map_err(|_| "the callback binding cookie is malformed")?;
+        let mut fields = value.split(';').map(str::trim);
+        let (name, binding) = fields
+            .next()
+            .and_then(|v| v.split_once('='))
+            .ok_or("the callback binding cookie is malformed")?;
+        if !matches!(name, "anastro_oidc" | "anastro_mcp_oauth") {
+            continue;
+        }
+        if name != kind.cookie() || found.is_some() || !opaque_state(binding) {
+            return Err("the callback binding cookie is ambiguous or malformed");
+        }
+        let mut path = None;
+        let mut max_age = None;
+        let mut http_only = false;
+        let mut same_site = None;
+        for field in fields {
+            let (attribute, value) = field.split_once('=').unwrap_or((field, ""));
+            if attribute.eq_ignore_ascii_case("path") && path.replace(value).is_none() {
+                continue;
+            }
+            if attribute.eq_ignore_ascii_case("max-age") && max_age.replace(value).is_none() {
+                continue;
+            }
+            if attribute.eq_ignore_ascii_case("samesite") && same_site.replace(value).is_none() {
+                continue;
+            }
+            if attribute.eq_ignore_ascii_case("httponly") && !http_only && value.is_empty() {
+                http_only = true;
+                continue;
+            }
+            if attribute.eq_ignore_ascii_case("secure") && value.is_empty() {
+                continue;
+            }
+            return Err("the callback binding cookie has unsafe attributes");
+        }
+        let max_age = max_age
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| (1..=CALLBACK_TTL.as_secs()).contains(v));
+        if path != Some(kind.path())
+            || max_age.is_none()
+            || !http_only
+            || !same_site.is_some_and(|v| v.eq_ignore_ascii_case("lax"))
+        {
+            return Err("the callback binding cookie has unsafe attributes");
+        }
+        found = Some(format!("{name}={binding}"));
+    }
+    if kind == CallbackKind::Oidc && found.is_none() {
+        return Err("the OIDC start response omitted its binding cookie");
+    }
+    Ok(found)
+}
+
 /// A plain page saying `text`.
 pub fn page(status: StatusCode, text: &str) -> Response<Body> {
     let html = format!(
         "<!doctype html><meta charset=utf-8><title>anastroctl ui</title><p>{}</p>\n",
         text.replace('&', "&amp;").replace('<', "&lt;")
     );
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_FRAME_OPTIONS, "DENY")
-        .body(Either::Right(Either::Left(Full::new(Bytes::from(html)))))
-        .expect("valid response")
+    harden(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_FRAME_OPTIONS, "DENY")
+            .body(Either::Right(Either::Left(Full::new(Bytes::from(html)))))
+            .expect("valid response"),
+    )
 }
 
 /// A page that loads `uri` again, now as a navigation from this origin, which
@@ -766,8 +1179,15 @@ mod tests {
     use axum::extract::ws::WebSocketUpgrade;
     use axum::routing::{get, post};
     use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+
+    const OIDC_STATE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const MCP_STATE: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const OIDC_BINDING: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    const MCP_BINDING: &str = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    const MCP_SERVER: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 
     #[tokio::test]
     async fn a_taken_port_moves_the_ui_to_the_next_one_up() {
@@ -881,6 +1301,107 @@ mod tests {
             .route(
                 "/cookie",
                 get(|| async { ([(header::SET_COOKIE, "anastro_session=x")], "ok") }),
+            )
+            .route(
+                "/v1/auth/oidc/test/link",
+                post(|headers: HeaderMap| async move {
+                    let redirect = format!(
+                        "http://{}{}",
+                        headers[header::HOST].to_str().unwrap(),
+                        OIDC_CALLBACK
+                    );
+                    let mut url = reqwest::Url::parse("https://oidc.example/authorize").unwrap();
+                    url.query_pairs_mut()
+                        .append_pair("redirect_uri", &redirect)
+                        .append_pair("state", OIDC_STATE);
+                    (
+                        [(
+                            header::SET_COOKIE,
+                            format!(
+                                "anastro_oidc={OIDC_BINDING}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age=600"
+                            ),
+                        )],
+                        axum::Json(OidcRedirect {
+                            url: url.to_string(),
+                        }),
+                    )
+                }),
+            )
+            .route(
+                OIDC_CALLBACK,
+                get(|headers: HeaderMap| async move {
+                    if headers.get_all(header::COOKIE).iter().count() == 1
+                        && headers[header::COOKIE]
+                            == format!("anastro_oidc={OIDC_BINDING}")
+                    {
+                        (
+                            StatusCode::SEE_OTHER,
+                            [
+                                (header::LOCATION, "/oidc-complete"),
+                                (header::SET_COOKIE, "anastro_session=must-not-escape"),
+                            ],
+                        )
+                    } else {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            [
+                                (header::LOCATION, "/oidc-cookie-was-wrong"),
+                                (header::SET_COOKIE, "anastro_session=must-not-escape"),
+                            ],
+                        )
+                    }
+                }),
+            )
+            .route(
+                &format!("/v1/mcp-servers/{MCP_SERVER}/connect"),
+                post(|headers: HeaderMap| async move {
+                    let redirect = format!(
+                        "http://{}{}?mcp_server={MCP_SERVER}",
+                        headers[header::HOST].to_str().unwrap(),
+                        MCP_CALLBACK
+                    );
+                    let mut url = reqwest::Url::parse("https://mcp.example/authorize").unwrap();
+                    url.query_pairs_mut()
+                        .append_pair("redirect_uri", &redirect)
+                        .append_pair("state", MCP_STATE);
+                    (
+                        [(
+                            header::SET_COOKIE,
+                            format!(
+                                "anastro_mcp_oauth={MCP_BINDING}; Path={MCP_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age=600"
+                            ),
+                        )],
+                        axum::Json(McpAuthorization {
+                            authorization_url: url.to_string(),
+                            redirect_uri: redirect,
+                        }),
+                    )
+                }),
+            )
+            .route(
+                MCP_CALLBACK,
+                get(|headers: HeaderMap| async move {
+                    if headers.get_all(header::COOKIE).iter().count() == 1
+                        && headers[header::COOKIE]
+                            == format!("anastro_mcp_oauth={MCP_BINDING}")
+                    {
+                        (
+                            StatusCode::SEE_OTHER,
+                            [
+                                (header::LOCATION, "/mcp-complete"),
+                                (header::SET_COOKIE, "anastro_session=must-not-escape"),
+                            ],
+                        )
+                    } else {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            [
+                                (header::LOCATION, "/mcp-cookie-was-wrong"),
+                                (header::SET_COOKIE, "anastro_session=must-not-escape"),
+                            ],
+                        )
+                    }
+                }),
             )
             .route(
                 "/malicious-worker.js",
@@ -1016,6 +1537,23 @@ mod tests {
             )
         }
 
+        async fn post(
+            &self,
+            path: &str,
+            headers: &[(&str, &str)],
+        ) -> (StatusCode, HeaderMap, String) {
+            let resp = self
+                .send(self.request(path, headers).method(Method::POST))
+                .await;
+            let (parts, body) = resp.into_parts();
+            let body = body.collect().await.unwrap().to_bytes();
+            (
+                parts.status,
+                parts.headers,
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+        }
+
         fn raw_request(
             &self,
             path: &str,
@@ -1065,6 +1603,29 @@ mod tests {
             assert_eq!(headers["location"], "/");
             assert!(!headers.contains_key(header::SET_COOKIE));
             authorization
+        }
+
+        async fn websocket(
+            &self,
+            path: &str,
+            authorization: &str,
+        ) -> WebSocketStream<anastro_iroh_transport::Upgraded> {
+            let origin = self.origin();
+            let req = self.request(
+                path,
+                &[
+                    ("authorization", authorization),
+                    ("origin", &origin),
+                    ("connection", "upgrade"),
+                    ("upgrade", "websocket"),
+                    ("sec-websocket-version", "13"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ],
+            );
+            let resp = self.send(req).await;
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+            WebSocketStream::from_raw_socket(upgraded(resp).await.unwrap(), Role::Client, None)
+                .await
         }
     }
 
@@ -1272,6 +1833,309 @@ mod tests {
         let (status, headers, _) = s.get("/cookie", &[("authorization", &authorization)]).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!headers.contains_key("set-cookie"));
+    }
+
+    fn provider_navigation(authorization: &str) -> [(&str, &str); 5] {
+        [
+            ("authorization", authorization),
+            ("cookie", "anastro_session=browser-secret; unrelated=value"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn oidc_provider_callback_uses_only_the_proxy_held_binding() {
+        let s = stack().await;
+        let authorization = s.sign_in().await;
+        let origin = s.origin();
+        let (status, headers, body) = s
+            .post(
+                "/v1/auth/oidc/test/link",
+                &[("authorization", &authorization), ("origin", &origin)],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let started: OidcRedirect = serde_json::from_str(&body).unwrap();
+        let provider = reqwest::Url::parse(&started.url).unwrap();
+        assert_eq!(one_query_parameter(&provider, "state").unwrap(), OIDC_STATE);
+
+        let path = format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=provider-code");
+        let (status, headers, _) = s.get(&path, &provider_navigation(&authorization)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/oidc-complete");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+
+        assert_eq!(
+            s.get(&path, &provider_navigation(&authorization)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_provider_callback_uses_only_the_proxy_held_binding() {
+        let s = stack().await;
+        let authorization = s.sign_in().await;
+        let origin = s.origin();
+        let start = format!("/v1/mcp-servers/{MCP_SERVER}/connect");
+        let (status, headers, body) = s
+            .post(
+                &start,
+                &[("authorization", &authorization), ("origin", &origin)],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let started: McpAuthorization = serde_json::from_str(&body).unwrap();
+        let provider = reqwest::Url::parse(&started.authorization_url).unwrap();
+        assert_eq!(one_query_parameter(&provider, "state").unwrap(), MCP_STATE);
+        assert!(
+            started
+                .redirect_uri
+                .starts_with(&format!("{}{MCP_CALLBACK}?", s.origin()))
+        );
+
+        let path =
+            format!("{MCP_CALLBACK}?mcp_server={MCP_SERVER}&state={MCP_STATE}&code=provider-code");
+        let (status, headers, _) = s.get(&path, &provider_navigation(&authorization)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/mcp-complete");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+
+        assert_eq!(
+            s.get(&path, &provider_navigation(&authorization)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_bindings_reject_navigation_cookie_and_state_attacks() {
+        let s = stack().await;
+        let authorization = s.sign_in().await;
+        let origin = s.origin();
+        assert_eq!(
+            s.post(
+                "/v1/auth/oidc/test/link",
+                &[("authorization", &authorization), ("origin", &origin),],
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let navigate = provider_navigation(&authorization);
+        for path in [
+            format!("{OIDC_CALLBACK}?state=EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE&code=x"),
+            format!("{OIDC_CALLBACK}?state={OIDC_STATE}&state={OIDC_STATE}&code=x"),
+            format!("{OIDC_CALLBACK}?state=%GG{OIDC_STATE}&code=x"),
+            format!("{OIDC_CALLBACK}/extra?state={OIDC_STATE}&code=x"),
+        ] {
+            assert_eq!(
+                s.get(&path, &navigate).await.0,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+        let external_origin = [
+            ("authorization", authorization.as_str()),
+            ("origin", "https://oidc.example"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ];
+        assert_eq!(
+            s.get(
+                &format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=x"),
+                &external_origin,
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let callback = format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=x");
+        for provenance in [
+            [
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+            [
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "cors"),
+                ("sec-fetch-dest", "empty"),
+            ],
+            [
+                ("sec-fetch-site", "none"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+        ] {
+            let headers = [
+                ("authorization", authorization.as_str()),
+                provenance[0],
+                provenance[1],
+                provenance[2],
+            ];
+            assert_eq!(
+                s.get(&callback, &headers).await.0,
+                StatusCode::FORBIDDEN,
+                "{provenance:?}"
+            );
+        }
+        let head = s
+            .send(
+                s.raw_request(&callback, &provider_navigation(&authorization))
+                    .method(Method::HEAD),
+            )
+            .await;
+        assert_eq!(head.status(), StatusCode::FORBIDDEN);
+        for cookie in [
+            format!("anastro_oidc={OIDC_BINDING}"),
+            format!("anastro_oidc={OIDC_BINDING}; anastro_oidc={OIDC_BINDING}"),
+            "broken-cookie".to_owned(),
+        ] {
+            let malicious = [
+                ("authorization", authorization.as_str()),
+                ("cookie", cookie.as_str()),
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ];
+            assert_eq!(
+                s.get(
+                    &format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=x"),
+                    &malicious,
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN,
+                "{cookie}"
+            );
+        }
+
+        assert_eq!(s.get(&callback, &navigate).await.0, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn callback_binding_expires_and_does_not_survive_credential_replacement() {
+        let s = stack().await;
+        let authorization = s.sign_in().await;
+        let origin = s.origin();
+        assert_eq!(
+            s.post(
+                "/v1/auth/oidc/test/link",
+                &[
+                    ("authorization", authorization.as_str()),
+                    ("origin", origin.as_str()),
+                ],
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        s.proxy.relink().unwrap();
+        let replacement = s.sign_in().await;
+        let callback = format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=x");
+        assert_eq!(
+            s.get(&callback, &provider_navigation(&replacement)).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        assert_eq!(
+            s.post(
+                "/v1/auth/oidc/test/link",
+                &[("authorization", &replacement), ("origin", &origin),],
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        s.proxy
+            .callbacks
+            .lock()
+            .unwrap()
+            .oidc
+            .as_mut()
+            .unwrap()
+            .expires_at = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            s.get(&callback, &provider_navigation(&replacement)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn callback_binding_cookie_parser_rejects_duplicates_and_unsafe_encoding() {
+        let valid = format!(
+            "anastro_oidc={OIDC_BINDING}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age=600"
+        );
+        let headers = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(header::SET_COOKIE, value.parse().unwrap());
+            }
+            headers
+        };
+        assert_eq!(
+            binding_cookie(&headers(&[&valid]), CallbackKind::Oidc).unwrap(),
+            Some(format!("anastro_oidc={OIDC_BINDING}"))
+        );
+        assert!(binding_cookie(&headers(&[&valid, &valid]), CallbackKind::Oidc).is_err());
+        for invalid in [
+            format!(
+                "anastro_oidc=bad%2Fencoding; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age=600"
+            ),
+            format!("anastro_oidc={OIDC_BINDING}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"),
+            format!(
+                "anastro_oidc={OIDC_BINDING}; Path={OIDC_CALLBACK}; Domain=anastro.localhost; HttpOnly; SameSite=Lax; Max-Age=600"
+            ),
+            format!(
+                "anastro_oidc={OIDC_BINDING}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=None; Max-Age=600"
+            ),
+        ] {
+            assert!(
+                binding_cookie(&headers(&[&invalid]), CallbackKind::Oidc).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn callback_start_response_is_bound_to_the_exact_proxy_origin_and_path() {
+        let authorization = |redirect: &str, states: &[&str]| {
+            let mut url = reqwest::Url::parse("https://oidc.example/authorize").unwrap();
+            url.query_pairs_mut().append_pair("redirect_uri", redirect);
+            for state in states {
+                url.query_pairs_mut().append_pair("state", state);
+            }
+            serde_json::to_vec(&OidcRedirect {
+                url: url.to_string(),
+            })
+            .unwrap()
+        };
+        let origin = "http://00000000000000000000000000000000.anastro.localhost:7480";
+        assert!(
+            callback_response_state(
+                CallbackKind::Oidc,
+                origin,
+                &authorization(&format!("{origin}{OIDC_CALLBACK}"), &[OIDC_STATE]),
+            )
+            .is_ok()
+        );
+        for body in [
+            authorization(
+                &format!("http://evil.example{OIDC_CALLBACK}"),
+                &[OIDC_STATE],
+            ),
+            authorization(&format!("{origin}{OIDC_CALLBACK}/extra"), &[OIDC_STATE]),
+            authorization(
+                &format!("{origin}{OIDC_CALLBACK}"),
+                &[OIDC_STATE, OIDC_STATE],
+            ),
+        ] {
+            assert!(callback_response_state(CallbackKind::Oidc, origin, &body).is_err());
+        }
     }
 
     #[tokio::test]
@@ -1572,6 +2436,124 @@ mod tests {
             malicious["service-worker-allowed"],
             "/.anastroctl/no-service-workers/"
         );
+        assert_eq!(malicious[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn hardening_replaces_duplicate_untrusted_headers() {
+        let mut response = Response::new(());
+        for value in ["worker-src *", "worker-src https:"] {
+            response.headers_mut().append(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(value),
+            );
+        }
+        for value in ["/", "/assets/"] {
+            response.headers_mut().append(
+                header::HeaderName::from_static("service-worker-allowed"),
+                HeaderValue::from_static(value),
+            );
+        }
+        for value in ["", "invalid"] {
+            response.headers_mut().append(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static(value),
+            );
+        }
+
+        let response = harden(response);
+        for (name, expected) in [
+            (header::CONTENT_SECURITY_POLICY, "worker-src blob:"),
+            (
+                header::HeaderName::from_static("service-worker-allowed"),
+                "/.anastroctl/no-service-workers/",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ] {
+            let values: Vec<_> = response.headers().get_all(&name).iter().collect();
+            assert_eq!(values, [expected], "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bundled_responses_use_the_full_browser_gate() {
+        let s = stack().await;
+        let static_response = || {
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/javascript")
+                .body(Either::Right(Either::Left(Full::new(Bytes::from_static(
+                    b"asset",
+                )))))
+                .unwrap()
+        };
+
+        let missing_host = Request::get("/").body(()).unwrap();
+        assert_eq!(
+            s.proxy
+                .handle_static(&missing_host, static_response())
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let wrong_host = s
+            .request("/", &[("host", "evil.example")])
+            .body(())
+            .unwrap();
+        assert_eq!(
+            s.proxy
+                .handle_static(&wrong_host, static_response())
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let signed_out = s.request("/assets/app.js", &[]).body(()).unwrap();
+        assert_eq!(
+            s.proxy
+                .handle_static(&signed_out, static_response())
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let authorization = s.sign_in().await;
+        for (path, status, content_type) in [
+            ("/", StatusCode::OK, "text/html; charset=utf-8"),
+            ("/assets/app.js", StatusCode::OK, "text/javascript"),
+            (
+                "/service-worker.js",
+                StatusCode::NOT_FOUND,
+                "text/html; charset=utf-8",
+            ),
+        ] {
+            let request = s
+                .request(path, &[("authorization", &authorization)])
+                .body(())
+                .unwrap();
+            let response = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Either::Right(Either::Left(Full::new(Bytes::new()))))
+                .unwrap();
+            let response = s.proxy.handle_static(&request, response);
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                content_type,
+                "{path}"
+            );
+            assert_eq!(
+                response.headers()[header::CONTENT_SECURITY_POLICY],
+                "worker-src blob:",
+                "{path}"
+            );
+            assert_eq!(
+                response.headers()["service-worker-allowed"],
+                "/.anastroctl/no-service-workers/",
+                "{path}"
+            );
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff",
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1702,24 +2684,54 @@ mod tests {
     async fn websockets_go_through() {
         let s = stack().await;
         let authorization = s.sign_in().await;
-        let origin = s.origin();
-        let req = s.request(
-            "/ws",
-            &[
-                ("authorization", &authorization),
-                ("origin", &origin),
-                ("connection", "upgrade"),
-                ("upgrade", "websocket"),
-                ("sec-websocket-version", "13"),
-                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
-            ],
-        );
-        let resp = s.send(req).await;
-        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
-        let io = upgraded(resp).await.unwrap();
-        let mut ws = WebSocketStream::from_raw_socket(io, Role::Client, None).await;
+        let mut ws = s.websocket("/ws", &authorization).await;
         ws.send(Message::text("hello")).await.unwrap();
         let back = ws.next().await.unwrap().unwrap();
         assert_eq!(back, Message::text("hello"));
+    }
+
+    #[tokio::test]
+    async fn sign_out_and_credential_replacement_close_upgraded_connections() {
+        async fn closed(ws: &mut WebSocketStream<anastro_iroh_transport::Upgraded>) {
+            let ended = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("the old credential generation should close its upgrade");
+            assert!(
+                matches!(ended, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+                "unexpected frame after credential replacement: {ended:?}"
+            );
+        }
+
+        let s = stack().await;
+        let first = s.sign_in().await;
+        let mut signed_out = s.websocket("/ws", &first).await;
+        let response = s
+            .send(
+                s.request(
+                    "/v1/auth/sign-out",
+                    &[("authorization", &first), ("origin", &s.origin())],
+                )
+                .method(Method::POST),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        closed(&mut signed_out).await;
+
+        s.proxy.relink().unwrap();
+        let second = s.sign_in().await;
+        let mut replaced = s.websocket("/ws", &second).await;
+        s.proxy.relink().unwrap();
+        let (path, third) = s.login();
+        let response = s
+            .send(s.raw_request(&path, &[("authorization", &third)]))
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        closed(&mut replaced).await;
+        assert_eq!(
+            s.get("/v1/auth/whoami", &[("authorization", &second)])
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

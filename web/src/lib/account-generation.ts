@@ -2,6 +2,7 @@ let generation = 0;
 let accountBinding: string | undefined;
 let sensitiveStateResetter: (() => void) | undefined;
 let accountInvalidationHandler: (() => void) | undefined;
+const sensitiveStateCleanups = new Set<() => void>();
 const ACCOUNT_BINDING_QUERY = "anastro_account_binding";
 
 /** Capture before account-owned asynchronous work. */
@@ -46,6 +47,27 @@ export function registerSensitiveStateResetter(resetter: () => void) {
   sensitiveStateResetter = resetter;
 }
 
+/** Add account-owned UI state to the mandatory synchronous cleanup pass. */
+export function registerSensitiveStateCleanup(cleanup: () => void) {
+  sensitiveStateCleanups.add(cleanup);
+  return () => void sensitiveStateCleanups.delete(cleanup);
+}
+
+/** Clear every registered store, without one broken store preserving the rest. */
+export function resetSensitiveUiState() {
+  let failure: unknown;
+  let failed = false;
+  for (const cleanup of sensitiveStateCleanups) {
+    try {
+      cleanup();
+    } catch (error) {
+      if (!failed) failure = error;
+      failed = true;
+    }
+  }
+  if (failed) throw failure;
+}
+
 /**
  * Install the one app-level handler for this browser tab. A later createApp
  * replaces an earlier test or app instance; stale disposers cannot remove it.
@@ -66,6 +88,15 @@ export function notifySensitiveAccountInvalidated() {
 export function invalidateSensitiveAccount() {
   invalidateSensitiveStateLeases();
   clearSensitiveAccountBinding();
-  sensitiveStateResetter?.();
-  notifySensitiveAccountInvalidated();
+  let failure: unknown;
+  let failed = false;
+  for (const cleanup of [sensitiveStateResetter, notifySensitiveAccountInvalidated]) {
+    try {
+      cleanup?.();
+    } catch (error) {
+      if (!failed) failure = error;
+      failed = true;
+    }
+  }
+  if (failed) throw failure;
 }

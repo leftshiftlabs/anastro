@@ -2,6 +2,10 @@
 //! browser's code approved by a device, the cookie it gets, and what that
 //! cookie may do.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anastro_api::auth::web::WebAuth;
 use anastro_api::{AppState, ServeOptions, app};
 use anastro_db::{Db, PgPool};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
@@ -12,25 +16,39 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-struct Api(Router);
+const HOST: &str = "ui.example.test";
+const ORIGIN: &str = "https://ui.example.test";
+
+struct Api {
+    router: Router,
+    bindings: Mutex<HashMap<String, String>>,
+}
 
 #[derive(Default)]
 struct Call<'a> {
     peer: Option<EndpointId>,
     cookie: Option<&'a str>,
     origin: Option<&'a str>,
+    account_binding: Option<&'a str>,
     body: Option<Value>,
 }
 
 impl Api {
     fn new(pool: PgPool) -> Self {
-        Self(app(
-            AppState {
-                db: Some(pool.into()),
-                ..Default::default()
-            },
-            ServeOptions { ui_dir: None },
-        ))
+        Self {
+            router: app(
+                AppState {
+                    db: Some(pool.into()),
+                    auth: Arc::new(WebAuth {
+                        ui_hostname: Some(HOST.to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ServeOptions { ui_dir: None },
+            ),
+            bindings: Mutex::new(HashMap::new()),
+        }
     }
 
     async fn call(
@@ -39,18 +57,27 @@ impl Api {
         path: &str,
         c: Call<'_>,
     ) -> (StatusCode, HeaderMap, Value) {
+        let automatic_binding = c.cookie.and_then(|cookie| {
+            c.account_binding
+                .is_none()
+                .then(|| self.bindings.lock().unwrap().get(cookie).cloned())
+                .flatten()
+        });
         let mut req = Request::builder()
-            .method(method)
+            .method(method.clone())
             .uri(path)
-            .header(header::HOST, "127.0.0.1:7443");
+            .header(header::HOST, HOST);
         if c.body.is_some() {
             req = req.header("content-type", "application/json");
         }
         if let Some(cookie) = c.cookie {
             req = req.header(header::COOKIE, cookie);
         }
-        if let Some(origin) = c.origin {
+        if let Some(origin) = c.origin.or_else(|| c.cookie.map(|_| ORIGIN)) {
             req = req.header(header::ORIGIN, origin);
+        }
+        if let Some(binding) = c.account_binding.or(automatic_binding.as_deref()) {
+            req = req.header("x-anastro-account-binding", binding);
         }
         let mut req = req
             .body(c.body.map_or(Body::empty(), |b| Body::from(b.to_string())))
@@ -58,14 +85,21 @@ impl Api {
         if let Some(id) = c.peer {
             req.extensions_mut().insert(Peer(id));
         }
-        let res = self.0.clone().oneshot(req).await.unwrap();
+        let res = self.router.clone().oneshot(req).await.unwrap();
         let (status, headers) = (res.status(), res.headers().clone());
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        (
-            status,
-            headers,
-            serde_json::from_slice(&bytes).unwrap_or_default(),
-        )
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if method == Method::GET
+            && path == "/v1/auth/whoami"
+            && let (Some(cookie), Some(binding)) = (c.cookie, body["device"].as_str())
+            && binding.starts_with("session:")
+        {
+            self.bindings
+                .lock()
+                .unwrap()
+                .insert(cookie.to_owned(), binding.to_owned());
+        }
+        (status, headers, body)
     }
 
     /// Start a sign-in, approve it from `device`, and return the cookie.
@@ -111,8 +145,21 @@ impl Api {
             set.contains("HttpOnly") && set.contains("SameSite=Strict"),
             "{set}"
         );
-        assert!(!set.contains("Secure"), "plain HTTP on loopback: {set}");
-        set.split(';').next().unwrap().to_owned()
+        assert!(set.contains("Secure"), "configured HTTPS UI: {set}");
+        let cookie = set.split(';').next().unwrap().to_owned();
+        let me = self
+            .call(
+                Method::GET,
+                "/v1/auth/whoami",
+                Call {
+                    cookie: Some(&cookie),
+                    ..Default::default()
+                },
+            )
+            .await
+            .2;
+        assert!(me["device"].as_str().unwrap().starts_with("session:"));
+        cookie
     }
 }
 
@@ -169,14 +216,14 @@ async fn a_device_signs_a_browser_in(pool: PgPool) {
     assert_eq!(me["name"], "admin");
     assert!(me["device"].as_str().unwrap().starts_with("session:"));
 
-    // The session acts as the user: their orgs, from the UI's own origin.
+    // The session acts as the user from the configured UI origin and with the
+    // binding returned by its bootstrap request.
     let (status, _, orgs) = api
         .call(
             Method::GET,
             "/v1/orgs",
             Call {
                 cookie: Some(&cookie),
-                origin: Some("http://127.0.0.1:7443"),
                 ..Default::default()
             },
         )

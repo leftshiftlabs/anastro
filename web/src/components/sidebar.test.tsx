@@ -1,6 +1,11 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
+import { activateAccountStorage, clearSensitiveAccountState } from "@/lib/account-storage";
+import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
+import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
+import { notify } from "./notices";
+import { useStepUp } from "./step-up";
 import { type Call, FakeEventSource, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
 test("the mobile thread actions button opens its menu without opening the thread", async () => {
@@ -379,7 +384,10 @@ test("double-click renames a row in place; an unsent draft shows and can be disc
   renderApp("/projects/p1");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
   const link = await within(nav).findByRole("link", { name: /Fix flaky auth test/ });
-  act(() => useUi.getState().setDraft("t1", "half a thought"));
+  act(() => {
+    useUi.getState().setDraft("t1", "half a thought");
+    useDrafts.getState().setFiles("t1", [{ name: "thought.txt", media_type: "text/plain", data: btoa("half a thought") }]);
+  });
   const li = link.closest("li")!;
   expect(within(li).getByRole("img", { name: "Unsent draft" })).toBeInTheDocument();
   fireEvent.click(within(li).getByRole("button", { name: "Discard draft" }));
@@ -387,6 +395,7 @@ test("double-click renames a row in place; an unsent draft shows and can be disc
   expect(within(nav).getByRole("status")).toHaveTextContent("Discarded,");
   fireEvent.click(within(nav).getByRole("button", { name: /to undo/ }));
   expect(useUi.getState().drafts.t1).toBe("half a thought");
+  expect(useDrafts.getState().files.t1).toEqual([{ name: "thought.txt", media_type: "text/plain", data: btoa("half a thought") }]);
 
   fireEvent.doubleClick(within(nav).getByRole("link", { name: /Fix flaky auth test/ }));
   const box = within(nav).getByRole("textbox", { name: "Thread title" });
@@ -394,6 +403,42 @@ test("double-click renames a row in place; an unsent draft shows and can be disc
   fireEvent.keyDown(box, { key: "Enter" });
   await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1")[0]?.body).toEqual({ title: "Auth flake" }));
   expect(await within(nav).findByRole("link", { name: /Auth flake/ })).toBeInTheDocument();
+});
+
+test("discard undo cannot restore account A's draft or attachment after account B activates", async () => {
+  threadsApi([thread({ id: "t1", title: "Private draft" }).thread]);
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const link = await within(nav).findByRole("link", { name: /Private draft/ });
+  act(() => {
+    useUi.getState().setDraft("t1", "ALICE SECRET");
+    useDrafts.getState().setFiles("t1", [{ name: "secret.txt", media_type: "text/plain", data: btoa("ALICE SECRET") }]);
+  });
+
+  fireEvent.click(within(link.closest("li")!).getByRole("button", { name: "Discard draft" }));
+  expect(useUi.getState().drafts.t1).toBeUndefined();
+  expect(useDrafts.getState().files.t1).toBeUndefined();
+
+  act(() => {
+    useThreadSelection.setState({ ids: ["t1"], anchor: "t1" });
+    useStepUp.getState().request("ALICE step-up reason");
+    notify("ALICE notice");
+  });
+  fireEvent.keyDown(document.body, { key: "k", code: "KeyK", ctrlKey: true });
+  expect(await screen.findByRole("dialog", { name: "Command palette" })).toBeInTheDocument();
+
+  act(() => {
+    clearSensitiveAccountState();
+    activateAccountStorage(window.location.origin, "account-b");
+  });
+  expect(undoLatest()).toBe(false);
+  expect(useThreadSelection.getState()).toEqual({ ids: [], anchor: undefined });
+  expect(useStepUp.getState()).toMatchObject({ reason: undefined, done: false });
+  expect(useUi.getState().drafts.t1).toBeUndefined();
+  expect(useDrafts.getState().files.t1).toBeUndefined();
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Command palette" })).not.toBeInTheDocument());
+  expect(screen.queryByText("ALICE step-up reason")).not.toBeInTheDocument();
+  expect(screen.queryByText("ALICE notice")).not.toBeInTheDocument();
 });
 
 test("a row's menu marks it unread; picked rows get the bulk menu", async () => {
