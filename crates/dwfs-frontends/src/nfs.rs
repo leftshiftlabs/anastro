@@ -29,6 +29,7 @@ fn error(e: Error) -> nfsstat3 {
             Errno::TooManyLinks => nfsstat3::NFS3ERR_MLINK,
             Errno::NotSup => nfsstat3::NFS3ERR_NOTSUPP,
             Errno::FileTooBig => nfsstat3::NFS3ERR_FBIG,
+            Errno::NoSpace => nfsstat3::NFS3ERR_NOSPC,
             _ => nfsstat3::NFS3ERR_INVAL,
         },
         _ => nfsstat3::NFS3ERR_IO,

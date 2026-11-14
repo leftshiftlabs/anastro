@@ -17,6 +17,7 @@ pub enum Errno {
     NoAttr,
     Range,
     FileTooBig,
+    NoSpace,
 }
 
 impl Errno {
@@ -41,6 +42,7 @@ impl Errno {
             Errno::NoAttr => libc::ENOATTR,
             Errno::Range => libc::ERANGE,
             Errno::FileTooBig => libc::EFBIG,
+            Errno::NoSpace => libc::ENOSPC,
         }
     }
 }

@@ -235,7 +235,12 @@ impl SnapshotObject {
 
     pub fn open(&self, meta: &MetaKeys) -> Result<SnapshotBody> {
         let pt = meta.open(&body_aad(self.header.parent, self.header.epoch), &self.body)?;
-        Ok(postcard::take_from_bytes(&pt)?.0)
+        let body: SnapshotBody = postcard::take_from_bytes(&pt)?.0;
+        if !(crate::model::ROOT_INO + 1..=crate::model::EXHAUSTED_NEXT_INO).contains(&body.next_ino)
+        {
+            return Err(Error::corrupt("snapshot inode counter is out of range"));
+        }
+        Ok(body)
     }
 }
 
@@ -286,5 +291,35 @@ mod tests {
         let mut tampered = bytes.clone();
         tampered[at + 8] = b'8';
         assert!(SnapshotObject::parse(&tampered).is_err());
+    }
+
+    #[test]
+    fn open_rejects_inode_counter_above_the_exhausted_sentinel() {
+        let meta = MetaKeys::new(&Key32::from_bytes([3; 32]));
+        let mut body = SnapshotBody {
+            root: RootRef {
+                id: NodeId([1; 32]),
+                loc: None,
+            },
+            next_ino: crate::model::EXHAUSTED_NEXT_INO,
+            sealed_at_ns: 5,
+            org: Uuid::nil(),
+            lineage: Uuid::nil(),
+            branch: None,
+            prefetch: Vec::new(),
+        };
+        let (_, exhausted) = build(&meta, None, 1, &RefManifest::default(), &body);
+        SnapshotObject::parse(&exhausted)
+            .unwrap()
+            .open(&meta)
+            .unwrap();
+
+        body.next_ino = u64::MAX;
+        let (_, overflowed) = build(&meta, None, 1, &RefManifest::default(), &body);
+        let error = SnapshotObject::parse(&overflowed)
+            .unwrap()
+            .open(&meta)
+            .unwrap_err();
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
     }
 }

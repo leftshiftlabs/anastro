@@ -315,7 +315,7 @@ impl PutBatchSize {
 fn validate_put(local: bool, key: &[u8], val: Option<&[u8]>) -> Result<()> {
     key::validate(key)?;
     let ino = key::checked_ino(key)?;
-    if !(crate::model::ROOT_INO..u64::MAX).contains(&ino) {
+    if !(crate::model::ROOT_INO..=crate::model::MAX_INO).contains(&ino) {
         return Err(Error::corrupt("metadata key has an invalid inode number"));
     }
     if let Some(val) = val {
@@ -406,7 +406,7 @@ fn validate_entry(local: bool, key: &[u8], entry: &Entry) -> Result<()> {
                     return Err(Error::corrupt("invalid root inode metadata"));
                 }
             } else if inode.kind == Kind::Dir {
-                if inode.parent < ROOT_INO || inode.parent == u64::MAX {
+                if !(ROOT_INO..=crate::model::MAX_INO).contains(&inode.parent) {
                     return Err(Error::corrupt("directory has an invalid parent"));
                 }
                 crate::names::validate(&inode.name)
@@ -416,7 +416,8 @@ fn validate_entry(local: bool, key: &[u8], entry: &Entry) -> Result<()> {
             }
         }
         Entry::Dirent(dirent)
-            if dirent.ino < ROOT_INO || dirent.ino == u64::MAX || key::ino(key) < ROOT_INO =>
+            if !(ROOT_INO..=crate::model::MAX_INO).contains(&dirent.ino)
+                || key::ino(key) < ROOT_INO =>
         {
             return Err(Error::corrupt("invalid directory entry inode"));
         }
@@ -522,7 +523,7 @@ impl Rec {
 
 fn validate_data_position(ino: u64, block: u64, end: bool, what: &str) -> Result<()> {
     let max_blocks = crate::volume::MAX_FILE_SIZE.div_ceil(crate::model::BLOCK_SIZE);
-    if !(crate::model::ROOT_INO..u64::MAX).contains(&ino)
+    if !(crate::model::ROOT_INO..=crate::model::MAX_INO).contains(&ino)
         || block > max_blocks
         || (!end && block == max_blocks)
     {
@@ -2153,6 +2154,11 @@ mod tests {
         let records = vec![
             put_entry(
                 false,
+                key::inode(crate::model::MAX_INO),
+                test_inode(Kind::File, 0, Data::Inline(Vec::new())),
+            ),
+            put_entry(
+                false,
                 key::inode(2),
                 test_inode(Kind::File, crate::volume::MAX_FILE_SIZE, Data::External),
             ),
@@ -2232,6 +2238,24 @@ mod tests {
         inode.layer = Layer::Ephemeral;
 
         let invalid = vec![
+            put_entry(
+                false,
+                key::inode(crate::model::EXHAUSTED_NEXT_INO),
+                test_inode(Kind::File, 0, Data::Inline(Vec::new())),
+            ),
+            put_entry(
+                false,
+                key::inode(u64::MAX),
+                test_inode(Kind::File, 0, Data::Inline(Vec::new())),
+            ),
+            put_entry(
+                false,
+                key::dirent(1, b"reserved-target"),
+                Entry::Dirent(crate::model::Dirent {
+                    ino: crate::model::EXHAUSTED_NEXT_INO,
+                    kind: Kind::File,
+                }),
+            ),
             put_entry(false, key::inode(2), bad_mode),
             put_entry(false, key::inode(2), ephemeral),
             put_entry(
@@ -2323,6 +2347,7 @@ mod tests {
             key::xattrs(1),
             key::blocks(1),
             key::block(1, 0)[..16].to_vec(),
+            key::inode(crate::model::EXHAUSTED_NEXT_INO),
             key::inode(u64::MAX),
             vec![b'?'; 9],
         ];

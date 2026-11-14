@@ -42,8 +42,8 @@ use crate::error::{Errno, Error, Result};
 use crate::ids::{BlockId, EntryId, NodeId, SnapshotId};
 use crate::journal::{Journal, JournalPut, PutBatchSize, Rec, validate_replay};
 use crate::model::{
-    BLOCK_SIZE, BlockRef, Data, Dirent, Entry, INLINE_MAX, Ino, Inode, Kind, Layer, NAME_MAX,
-    ROOT_INO, XATTR_VALUE_MAX, key, now_ns,
+    BLOCK_SIZE, BlockRef, Data, Dirent, EXHAUSTED_NEXT_INO, Entry, INLINE_MAX, Ino, Inode, Kind,
+    Layer, MAX_INO, NAME_MAX, ROOT_INO, XATTR_VALUE_MAX, key, now_ns,
 };
 use crate::names;
 use crate::pack::PackSize;
@@ -847,10 +847,17 @@ impl State {
         self.set(key::inode(ino), Entry::Inode(Box::new(i)), &l);
     }
 
-    fn alloc(&mut self) -> Ino {
-        let i = self.next_ino;
-        self.next_ino += 1;
-        i
+    fn alloc(&mut self) -> Result<Ino> {
+        let ino = self.next_ino;
+        if ino > MAX_INO {
+            return Err(Errno::NoSpace.into());
+        }
+        let next_ino = ino
+            .checked_add(1)
+            .filter(|next| *next <= EXHAUSTED_NEXT_INO)
+            .ok_or(Errno::NoSpace)?;
+        self.next_ino = next_ino;
+        Ok(ino)
     }
 
     fn touched(&mut self, ino: Ino) {
@@ -1683,6 +1690,7 @@ impl State {
                 .checked_add(1)
                 .ok_or_else(|| Error::corrupt("journal inode counter overflow"))?,
         );
+        self.validate_snapshot_allocator(c)?;
         self.validate_replay_state(c)?;
         Ok(())
     }
@@ -1753,7 +1761,7 @@ impl State {
         if body.org != c.org
             || body.lineage != c.lineage
             || expected_branch.is_some_and(|branch| body.branch != Some(branch))
-            || !(ROOT_INO + 1..u64::MAX).contains(&body.next_ino)
+            || !(ROOT_INO + 1..=EXHAUSTED_NEXT_INO).contains(&body.next_ino)
         {
             return Err(Error::corrupt(
                 "journal snapshot does not match the mounted lineage",
@@ -1762,6 +1770,33 @@ impl State {
         self.root = body.root.to_child();
         self.next_ino = body.next_ino;
         Ok(())
+    }
+
+    /// Checks the snapshot base without allocating from inode values. Journal
+    /// replay separately raises `next_ino` past every inode record it saw,
+    /// including records for inodes that were later deleted.
+    fn validate_snapshot_allocator(&self, c: &Ctx) -> Result<()> {
+        if !(ROOT_INO + 1..=EXHAUSTED_NEXT_INO).contains(&self.next_ino) {
+            return Err(Error::corrupt("snapshot inode counter is out of range"));
+        }
+        if self.root == EMPTY_ROOT {
+            return Ok(());
+        }
+        tree::range(c, &self.root, &[key::INODE], |key_bytes, value| {
+            if key_bytes.first() != Some(&key::INODE) {
+                return Ok(false);
+            }
+            let ino = key::checked_ino(key_bytes)?;
+            if !(ROOT_INO..=MAX_INO).contains(&ino) || ino >= self.next_ino {
+                return Err(Error::corrupt(
+                    "snapshot inode is outside its allocator range",
+                ));
+            }
+            if !matches!(Entry::decode(key_bytes, value)?, Entry::Inode(_)) {
+                return Err(Error::corrupt("snapshot inode key has another record"));
+            }
+            Ok(true)
+        })
     }
 
     fn validate_replay_state(&self, c: &Ctx) -> Result<()> {
@@ -2092,6 +2127,9 @@ impl Volume {
                 }
                 st.root = body.root.to_child();
                 st.next_ino = body.next_ino;
+                if branch.is_some() {
+                    st.validate_snapshot_allocator(c)?;
+                }
                 *prefetch = body.prefetch;
             }
             Ok(st)
@@ -2825,7 +2863,7 @@ impl Volume {
         }
         st.name_free(c, parent, name, None)?;
         let layer = st.layer_for(c, parent, &dir, name, kind)?;
-        let ino = st.alloc();
+        let ino = st.alloc()?;
         let mut i = Self::new_inode(&st, kind, mode, layer, parent, name);
         if let Some(t) = target {
             i.size = t.len() as u64;
@@ -3760,6 +3798,23 @@ mod tests {
                 cache: CacheLimits::default(),
                 owner: Owner::default(),
                 compact_journal_at,
+            })
+        }
+
+        fn try_mount_branch(&self, branch: Uuid, base: SnapshotId) -> Result<Volume> {
+            Volume::mount(VolumeOptions {
+                state_dir: self.dir.path().to_owned(),
+                org: self.org,
+                lineage: self.lineage,
+                mode: Mode::ReadWrite { branch, epoch: 1 },
+                base: Some(base),
+                keys: VolumeKeys::new(&self.lmk, Some(&self.ock)),
+                remote: None,
+                locations: None,
+                pack_size: PackSize::default(),
+                cache: CacheLimits::default(),
+                owner: Owner::default(),
+                compact_journal_at: DEFAULT_COMPACT_AT,
             })
         }
 
@@ -5159,6 +5214,82 @@ mod tests {
                 .to_string()
                 .contains("1048576-byte configuration limit")
         );
+    }
+
+    #[test]
+    fn inode_allocator_exhaustion_is_atomic_and_survives_seal_and_replay() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.state.write().next_ino = MAX_INO;
+
+        let highest = volume
+            .create(ROOT_INO, b"highest", Kind::File, 0o600)
+            .unwrap();
+        assert_eq!(highest.ino, MAX_INO);
+        assert_eq!(volume.state.read().next_ino, EXHAUSTED_NEXT_INO);
+
+        let before = journaled_state(&volume);
+        let touched_before = volume.state.read().touch.clone();
+        let journal_before = journal_len(&volume);
+        for name in [b"first-failure".as_slice(), b"second-failure".as_slice()] {
+            assert!(matches!(
+                volume.create(ROOT_INO, name, Kind::File, 0o600),
+                Err(Error::Fs(Errno::NoSpace))
+            ));
+            assert_eq!(journaled_state(&volume), before);
+            assert_eq!(volume.state.read().touch, touched_before);
+            assert_eq!(journal_len(&volume), journal_before);
+            assert!(matches!(
+                volume.lookup(ROOT_INO, name),
+                Err(Error::Fs(Errno::NoEnt))
+            ));
+        }
+
+        let sealed = volume.checkpoint().unwrap();
+        volume.sync().unwrap();
+        drop(volume);
+
+        let replayed = mount.mount_with_base_and_compact_at(Some(sealed.snapshot_id), 0);
+        assert_eq!(replayed.lookup(ROOT_INO, b"highest").unwrap().ino, MAX_INO);
+        assert_eq!(replayed.state.read().next_ino, EXHAUSTED_NEXT_INO);
+        let replayed_before = journaled_state(&replayed);
+        assert!(matches!(
+            replayed.create(ROOT_INO, b"after-replay", Kind::File, 0o600),
+            Err(Error::Fs(Errno::NoSpace))
+        ));
+        assert_eq!(journaled_state(&replayed), replayed_before);
+    }
+
+    #[test]
+    fn snapshot_restore_rejects_counter_that_can_reuse_an_inode() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"existing", Kind::File, 0o600)
+            .unwrap();
+        let sealed = volume.checkpoint().unwrap();
+        let object = volume.c.store.read_snapshot(&sealed.snapshot_id).unwrap();
+        let mut body = object.open(&volume.c.keys.meta).unwrap();
+        body.next_ino = file.ino;
+        let (malicious_id, malicious_bytes) = crate::snapshot::build(
+            &volume.c.keys.meta,
+            object.header.parent,
+            object.header.epoch,
+            &object.manifest,
+            &body,
+        );
+        volume
+            .c
+            .store
+            .write_snapshot(&malicious_id, &malicious_bytes)
+            .unwrap();
+        drop(volume);
+
+        let error = mount
+            .try_mount_branch(Uuid::new_v4(), malicious_id)
+            .err()
+            .expect("snapshot with a reusable inode counter mounted");
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
     }
 
     #[test]

@@ -22,6 +22,10 @@ use crate::ids::{BlockId, PackId};
 pub type Ino = u64;
 
 pub const ROOT_INO: Ino = 1;
+/// Highest inode identity a volume may allocate or persist. The next value is
+/// the exhausted allocator sentinel; `u64::MAX` stays outside both domains.
+pub const MAX_INO: Ino = u64::MAX - 2;
+pub(crate) const EXHAUSTED_NEXT_INO: Ino = MAX_INO + 1;
 /// Fixed 64 KiB blocks aligned to file offsets (§13.3).
 pub const BLOCK_SIZE: u64 = 64 << 10;
 /// Files up to this size are stored in their inode record.
