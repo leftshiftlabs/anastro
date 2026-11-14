@@ -41,6 +41,8 @@ struct Call<'a> {
     access: Option<&'a str>,
     client: Option<SocketAddr>,
     forwarded_for: Option<&'a str>,
+    account_binding: Option<&'a str>,
+    browser: bool,
 }
 
 impl Api {
@@ -81,6 +83,12 @@ impl Api {
         }
         if let Some(forwarded_for) = c.forwarded_for {
             req = req.header("x-forwarded-for", forwarded_for);
+        }
+        if let Some(binding) = c.account_binding {
+            req = req.header("x-anastro-account-binding", binding);
+        }
+        if c.browser {
+            req = req.header("sec-fetch-site", "same-origin");
         }
         let mut req = req
             .body(c.body.map_or(Body::empty(), |b| Body::from(b.to_string())))
@@ -163,6 +171,173 @@ impl Api {
         .await
         .2
     }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn browser_requests_are_bound_to_the_session_that_loaded_the_ui(pool: PgPool) {
+    let (device, _) = admin(&pool).await;
+    let api = Api::new(pool.clone(), WebAuth::default());
+    let stale_cookie = api.device_code_session(device).await;
+    let stale_binding = api.whoami(&stale_cookie).await["device"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cookie = api.device_code_session(device).await;
+    let binding = api.whoami(&cookie).await["device"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(stale_binding, binding);
+    let forged = "session:00000000-0000-0000-0000-000000000000";
+
+    // Public bootstrap calls must work before the UI knows its binding.
+    let (status, _, me) = api
+        .call(
+            Method::GET,
+            "/v1/auth/whoami",
+            Call {
+                cookie: Some(&cookie),
+                browser: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["device"], binding);
+
+    for account_binding in [None, Some(stale_binding.as_str()), Some(forged)] {
+        let (status, _, problem) = api
+            .call(
+                Method::GET,
+                "/v1/auth/sessions",
+                Call {
+                    cookie: Some(&cookie),
+                    account_binding,
+                    browser: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["type"], "urn:anastro:problem:account-changed");
+    }
+
+    let (status, ..) = api
+        .call(
+            Method::GET,
+            "/v1/auth/sessions",
+            Call {
+                cookie: Some(&cookie),
+                account_binding: Some(&binding),
+                browser: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stale_path = format!("/v1/auth/sessions?anastro_account_binding={stale_binding}");
+    let (status, _, problem) = api
+        .call(
+            Method::GET,
+            &stale_path,
+            Call {
+                cookie: Some(&cookie),
+                browser: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+
+    let correct_path = format!("/v1/auth/sessions?anastro_account_binding={binding}");
+    let (status, ..) = api
+        .call(
+            Method::GET,
+            &correct_path,
+            Call {
+                cookie: Some(&cookie),
+                browser: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (name, account_binding) in [
+        ("missing-binding", None),
+        ("stale-binding", Some(stale_binding.as_str())),
+        ("forged-binding", Some(forged)),
+    ] {
+        let (status, _, problem) = api
+            .call(
+                Method::POST,
+                "/v1/orgs",
+                Call {
+                    cookie: Some(&cookie),
+                    account_binding,
+                    browser: true,
+                    body: Some(json!({ "name": name })),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["type"], "urn:anastro:problem:account-changed");
+    }
+    let rejected: i64 = sqlx::query_scalar(
+        "select count(*) from auth.orgs where name in ('missing-binding', 'stale-binding', 'forged-binding')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rejected, 0);
+
+    let (status, _, problem) = api
+        .call(
+            Method::POST,
+            "/v1/auth/sign-out",
+            Call {
+                cookie: Some(&cookie),
+                account_binding: Some(&stale_binding),
+                browser: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(api.whoami(&cookie).await["device"], binding);
+
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            "/v1/orgs",
+            Call {
+                cookie: Some(&cookie),
+                account_binding: Some(&binding),
+                browser: true,
+                body: Some(json!({ "name": "correct-binding" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // A programmatic client can keep using a session cookie by omitting both
+    // browser-only headers. Stronger bearer and peer credentials bypass this
+    // branch before it is reached as well.
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            "/v1/orgs",
+            Call {
+                cookie: Some(&cookie),
+                body: Some(json!({ "name": "non-browser-client" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
 }
 
 /// `anastro_session=…` from a response's `Set-Cookie`s.

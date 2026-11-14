@@ -51,7 +51,17 @@ type Context = { queryClient: QueryClient };
 
 const rootRoute = createRootRouteWithContext<Context>()({ component: Outlet });
 
-const mcpConsentRoute = createRoute({ getParentRoute: () => rootRoute, path: "/mcp/consent", validateSearch: (s: Record<string, unknown>): { request?: string } => ({ request: typeof s.request === "string" ? s.request : undefined }), component: McpConsentPage });
+const mcpConsentRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/mcp/consent",
+  validateSearch: (s: Record<string, unknown>): { request?: string } => ({ request: typeof s.request === "string" ? s.request : undefined }),
+  component: McpConsentPage,
+  beforeLoad: async ({ context }) => {
+    const me = await context.queryClient.ensureQueryData(whoamiQuery);
+    if (me.kind === "user") activateAccountStorage(me.cluster_id?.trim() || window.location.origin, me.id, me.device);
+    else clearSensitiveAccountStateForSignIn();
+  },
+});
 
 const signInRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -95,7 +105,7 @@ const appRoute = createRoute({
     // Old servers omit cluster_id during a rolling upgrade. Their origin is
     // still a safe temporary boundary; production servers return the
     // immutable configured ID, including through the desktop proxy.
-    activateAccountStorage(me.cluster_id?.trim() || window.location.origin, me.id);
+    activateAccountStorage(me.cluster_id?.trim() || window.location.origin, me.id, me.device);
   },
 });
 

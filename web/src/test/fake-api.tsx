@@ -7,7 +7,7 @@ import { vi } from "vitest";
 import type { Machine, Org, Project, ThreadDetail } from "@/api/types";
 import { createApp } from "@/router";
 
-export type Call = { method: string; path: string; query: URLSearchParams; body: unknown };
+export type Call = { method: string; path: string; query: URLSearchParams; body: unknown; headers: Headers };
 type Reply = unknown | ((call: Call, params: Record<string, string>) => unknown);
 
 /**
@@ -32,7 +32,13 @@ export function fakeApi(routes: Record<string, Reply>) {
     vi.fn(async (req: Request) => {
       const url = new URL(req.url);
       const text = await req.text();
-      const call: Call = { method: req.method, path: url.pathname, query: url.searchParams, body: text ? JSON.parse(text) : undefined };
+      const call: Call = {
+        method: req.method,
+        path: url.pathname,
+        query: url.searchParams,
+        body: text ? JSON.parse(text) : undefined,
+        headers: req.headers,
+      };
       calls.push(call);
       for (const r of table) {
         const m = r.method === req.method && url.pathname.match(r.re);
@@ -57,8 +63,8 @@ export function fakeApi(routes: Record<string, Reply>) {
   };
 }
 
-export function problem(status: number, detail: string) {
-  return new Response(JSON.stringify({ title: "error", status, detail }), {
+export function problem(status: number, detail: string, type = "about:blank") {
+  return new Response(JSON.stringify({ type, title: "error", status, detail }), {
     status,
     headers: { "content-type": "application/problem+json" },
   });

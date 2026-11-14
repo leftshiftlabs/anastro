@@ -1,5 +1,6 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import { bindSensitiveAccountUrl } from "@/lib/account-generation";
 import type { Live } from "@/lib/entries";
 import { api, call } from "./client";
 import type { ThreadDetail, ThreadEntries, ThreadEntry } from "./types";
@@ -48,7 +49,7 @@ export function useThreadEvents(id: string, after: number | undefined, enabled: 
     if (!enabled) return;
     setLive(undefined);
     const url = `/v1/threads/${id}/events${after !== undefined ? `?after=${after}` : ""}`;
-    const events = new EventSource(url);
+    const events = new EventSource(bindSensitiveAccountUrl(url));
     events.addEventListener("entry", (e) => {
       mergeEntries(qc, id, [JSON.parse((e as MessageEvent).data) as ThreadEntry]);
     });

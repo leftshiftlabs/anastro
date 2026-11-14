@@ -1,6 +1,7 @@
 import { expect, test, vi } from "vitest";
-import { sensitiveStateLease } from "./account-generation";
+import { bindSensitiveAccountUrl, sensitiveAccountQueryParameters, sensitiveStateLease } from "./account-generation";
 import {
+  ACCOUNT_CHANGE_CHANNEL,
   ACCOUNT_CHANGE_SIGNAL_KEY,
   accountStorageKey,
   activateAccountStorage,
@@ -86,6 +87,18 @@ test("separates one user across clusters", () => {
   activateAccountStorage(CLUSTER_B, USER_A);
   expect(useUi.getState().drafts).toEqual({});
   expect(localStorage.getItem(old)).toBeNull();
+});
+
+test("binds headerless browser transports to the loaded session", () => {
+  activateAccountStorage(CLUSTER_A, USER_A, "session:loaded");
+
+  expect(bindSensitiveAccountUrl("/v1/threads/t1/events?after=4")).toBe(
+    "/v1/threads/t1/events?after=4&anastro_account_binding=session%3Aloaded",
+  );
+  expect(bindSensitiveAccountUrl("wss://cluster.example/v1/machines/m1/terminal?rows=24")).toBe(
+    "wss://cluster.example/v1/machines/m1/terminal?rows=24&anastro_account_binding=session%3Aloaded",
+  );
+  expect(sensitiveAccountQueryParameters()).toEqual({ anastro_account_binding: "session:loaded" });
 });
 
 test("an account replacement finishes at every throwing storage call position", () => {
@@ -205,6 +218,47 @@ test("repeated account invalidations always write a new signal", () => {
 
   expect(first).not.toBeNull();
   expect(second).not.toBe(first);
+});
+
+test("BroadcastChannel carries invalidation when localStorage writes throw", async () => {
+  const peer = new BroadcastChannel(ACCOUNT_CHANGE_CHANNEL);
+  const received = new Promise<unknown>((resolve) => peer.addEventListener("message", (event) => resolve(event.data), { once: true }));
+  const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation((key) => {
+    if (key === ACCOUNT_CHANGE_SIGNAL_KEY) throw new DOMException("blocked", "SecurityError");
+  });
+
+  try {
+    clearSensitiveAccountState();
+    await expect(received).resolves.toMatchObject({ version: 2 });
+  } finally {
+    setItem.mockRestore();
+    peer.close();
+  }
+});
+
+test("duplicate transport delivery invalidates only once", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  const invalidated = vi.fn();
+  const dispose = registerAccountInvalidationHandler(invalidated);
+  const value = JSON.stringify({ version: 2, nonce: "same-message-on-both-transports" });
+
+  window.dispatchEvent(new StorageEvent("storage", { key: ACCOUNT_CHANGE_SIGNAL_KEY, newValue: value, storageArea: localStorage }));
+  window.dispatchEvent(new StorageEvent("storage", { key: ACCOUNT_CHANGE_SIGNAL_KEY, newValue: value, storageArea: localStorage }));
+
+  expect(invalidated).toHaveBeenCalledTimes(1);
+  dispose();
+});
+
+test("accepts a version-one signal from an older loaded tab", () => {
+  activateAccountStorage(CLUSTER_A, USER_A);
+  const invalidated = vi.fn();
+  const dispose = registerAccountInvalidationHandler(invalidated);
+  const value = JSON.stringify({ version: 1, source: "older-tab", sequence: 7 });
+
+  window.dispatchEvent(new StorageEvent("storage", { key: ACCOUNT_CHANGE_SIGNAL_KEY, newValue: value, storageArea: localStorage }));
+
+  expect(invalidated).toHaveBeenCalledTimes(1);
+  dispose();
 });
 
 test("a crash or reload restores drafts only for the same identity", () => {

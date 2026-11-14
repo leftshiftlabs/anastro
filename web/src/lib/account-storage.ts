@@ -1,10 +1,17 @@
 import { useFileDrafts } from "./file-drafts";
 import { MAX_STASH, PERSISTED_FILE_CHARS, type DraftFile, type StashEntry, useDrafts, withinFileBudget } from "./drafts";
-import { invalidateSensitiveStateLeases } from "./account-generation";
+import {
+  clearSensitiveAccountBinding,
+  invalidateSensitiveAccount,
+  invalidateSensitiveStateLeases,
+  notifySensitiveAccountInvalidated,
+  registerSensitiveStateResetter,
+  setSensitiveAccountBinding,
+} from "./account-generation";
 import { useUi } from "./store";
 import { closeTerminals } from "./terminals";
 
-export { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "./account-generation";
+export { registerAccountInvalidationHandler, sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "./account-generation";
 
 /** Account-owned browser state is discarded after this long without a change. */
 export const DRAFT_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
@@ -15,6 +22,7 @@ export const PERSISTED_TEXT_CHARS = 1_000_000;
 const PREFIX = "anastro.account-drafts.v1";
 /** Cross-tab account changes must not depend on an account having a draft. */
 export const ACCOUNT_CHANGE_SIGNAL_KEY = "anastro.account-change.v1";
+export const ACCOUNT_CHANGE_CHANNEL = "anastro.account-change.v1";
 const LEGACY_LOCAL_KEYS = ["anastro.drafts"];
 const LEGACY_DATABASES = ["anastro.drafts", "anastro.attachments", "anastro.uploads"];
 
@@ -31,18 +39,13 @@ type AccountRecord = {
 let active: Scope | undefined;
 let touched: Record<string, number> = {};
 let changing = false;
-let accountInvalidationHandler: (() => void) | undefined;
 let previousDrafts = useUi.getState().drafts;
 let previousFiles = useDrafts.getState().files;
 let previousStash = useDrafts.getState().stash;
 let accountChangeSequence = 0;
-const accountChangeSource = (() => {
-  try {
-    return crypto.randomUUID();
-  } catch {
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-  }
-})();
+let accountChangeChannel: BroadcastChannel | undefined;
+const seenAccountChanges = new Set<string>();
+const MAX_SEEN_ACCOUNT_CHANGES = 256;
 
 const storage = () => {
   try {
@@ -84,26 +87,63 @@ function removeStoredValue(key: string) {
 /** The exact localStorage key for one cluster and authenticated user UUID. */
 export const accountStorageKey = (cluster: string, user: string) => `${PREFIX}:${encodeURIComponent(cluster)}:${encodeURIComponent(user)}`;
 
-/**
- * Storage events do not fire when setItem writes the current value. Include a
- * per-tab source and sequence so every account change reaches the other tabs.
- */
-function signalAccountChange() {
-  storeValue(
-    ACCOUNT_CHANGE_SIGNAL_KEY,
-    JSON.stringify({ version: 1, source: accountChangeSource, sequence: ++accountChangeSequence }),
-  );
+function accountChangeNonce() {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    accountChangeSequence++;
+    return `${Date.now().toString(36)}-${accountChangeSequence.toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
 }
 
-/**
- * Install the one app-level handler for this browser tab. A later createApp
- * replaces an earlier test or app instance; stale disposers cannot remove it.
- */
-export function registerAccountInvalidationHandler(handler: () => void) {
-  accountInvalidationHandler = handler;
-  return () => {
-    if (accountInvalidationHandler === handler) accountInvalidationHandler = undefined;
-  };
+function rememberAccountChange(nonce: string) {
+  if (seenAccountChanges.has(nonce)) return false;
+  seenAccountChanges.add(nonce);
+  if (seenAccountChanges.size > MAX_SEEN_ACCOUNT_CHANGES) seenAccountChanges.delete(seenAccountChanges.values().next().value!);
+  return true;
+}
+
+function receiveAccountChange(value: unknown) {
+  if (!value || typeof value !== "object") return;
+  const message = value as { version?: unknown; nonce?: unknown; source?: unknown; sequence?: unknown };
+  let nonce: string;
+  if (message.version === 2 && typeof message.nonce === "string" && message.nonce.length > 0 && message.nonce.length <= 128) {
+    nonce = message.nonce;
+  } else if (
+    message.version === 1 &&
+    typeof message.source === "string" &&
+    message.source.length > 0 &&
+    message.source.length <= 128 &&
+    typeof message.sequence === "number" &&
+    Number.isSafeInteger(message.sequence)
+  ) {
+    nonce = `v1:${message.source}:${message.sequence}`;
+  } else {
+    return;
+  }
+  if (!rememberAccountChange(nonce)) return;
+  invalidateSensitiveAccount();
+}
+
+function parseAccountChange(raw: string | null) {
+  if (!raw) return;
+  try {
+    receiveAccountChange(JSON.parse(raw));
+  } catch {
+    // Cross-tab messages are untrusted invalidation hints.
+  }
+}
+
+/** Send the same data-free invalidation hint over every available transport. */
+function signalAccountChange() {
+  const message = { version: 2, nonce: accountChangeNonce() };
+  rememberAccountChange(message.nonce);
+  storeValue(ACCOUNT_CHANGE_SIGNAL_KEY, JSON.stringify(message));
+  try {
+    accountChangeChannel?.postMessage(message);
+  } catch {
+    // The server rejects requests whose cookie no longer matches this tab.
+  }
 }
 
 function changedKeys<T>(before: Record<string, T>, after: Record<string, T>): string[] {
@@ -263,10 +303,14 @@ function replaceMemory(record?: AccountRecord) {
  * Load account-owned state after `whoami` identifies both the cluster and
  * user. Switching either deletes the old account's local copy first.
  */
-export function activateAccountStorage(cluster: string, user: string) {
+export function activateAccountStorage(cluster: string, user: string, binding?: string) {
   const key = accountStorageKey(cluster, user);
-  if (active?.key === key) return;
+  if (active?.key === key) {
+    setSensitiveAccountBinding(binding);
+    return;
+  }
   invalidateSensitiveStateLeases();
+  clearSensitiveAccountBinding();
   const previous = active;
   active = undefined;
   touched = {};
@@ -277,12 +321,14 @@ export function activateAccountStorage(cluster: string, user: string) {
   }
   active = { cluster, user, key };
   const result = readRecord(key);
-  if (!result.available) return;
-  const record = result.record;
-  touched = record?.touched ?? {};
-  replaceMemory(record);
-  if (record && hasContent(record)) storeValue(key, JSON.stringify(record));
-  else if (record) removeStoredValue(key);
+  if (result.available) {
+    const record = result.record;
+    touched = record?.touched ?? {};
+    replaceMemory(record);
+    if (record && hasContent(record)) storeValue(key, JSON.stringify(record));
+    else if (record) removeStoredValue(key);
+  }
+  setSensitiveAccountBinding(binding);
 }
 
 /**
@@ -291,6 +337,7 @@ export function activateAccountStorage(cluster: string, user: string) {
  */
 function resetSensitiveAccountState(deletePersisted: boolean, notifyOtherTabs: boolean) {
   invalidateSensitiveStateLeases();
+  clearSensitiveAccountBinding();
   const previous = active;
   active = undefined;
   touched = {};
@@ -299,6 +346,15 @@ function resetSensitiveAccountState(deletePersisted: boolean, notifyOtherTabs: b
   if (deletePersisted && previous) removeStoredValue(previous.key);
   void clearLegacyBrowserContainers();
 }
+
+function resetSensitiveAccountStateFromAnotherContext() {
+  active = undefined;
+  touched = {};
+  replaceMemory();
+  void clearLegacyBrowserContainers();
+}
+
+registerSensitiveStateResetter(resetSensitiveAccountStateFromAnotherContext);
 
 export function clearSensitiveAccountState(deletePersisted = true) {
   resetSensitiveAccountState(deletePersisted, true);
@@ -355,6 +411,23 @@ export async function clearLegacyBrowserContainers() {
   await Promise.allSettled(jobs);
 }
 
+export function installAccountChangeBroadcastChannel() {
+  if (accountChangeChannel || typeof BroadcastChannel === "undefined") return () => {};
+  try {
+    const channel = new BroadcastChannel(ACCOUNT_CHANGE_CHANNEL);
+    channel.addEventListener("message", (event) => receiveAccountChange(event.data));
+    accountChangeChannel = channel;
+    return () => {
+      if (accountChangeChannel !== channel) return;
+      channel.close();
+      accountChangeChannel = undefined;
+    };
+  } catch {
+    accountChangeChannel = undefined;
+    return () => {};
+  }
+}
+
 if (typeof window !== "undefined") {
   purgeLegacySensitiveStorage();
   void clearLegacyBrowserContainers();
@@ -362,24 +435,24 @@ if (typeof window !== "undefined") {
     const local = storage();
     if (event.storageArea && local && event.storageArea !== local) return;
     if (event.key === ACCOUNT_CHANGE_SIGNAL_KEY) {
-      resetSensitiveAccountState(false, false);
-      accountInvalidationHandler?.();
+      parseAccountChange(event.newValue);
       return;
     }
     if (!active) return;
     if (event.key !== null && event.key !== active.key) return;
     if (event.key === null || event.newValue === null) {
       resetSensitiveAccountState(false, false);
-      accountInvalidationHandler?.();
+      notifySensitiveAccountInvalidated();
       return;
     }
     const record = parseRecord(event.newValue);
     if (!record) {
       resetSensitiveAccountState(true, false);
-      accountInvalidationHandler?.();
+      notifySensitiveAccountInvalidated();
       return;
     }
     touched = record.touched;
     replaceMemory(record);
   });
+  installAccountChangeBroadcastChannel();
 }

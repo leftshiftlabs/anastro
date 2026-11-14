@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { fakeApi, renderApp, signedIn } from "@/test/fake-api";
+import { fakeApi, me, renderApp, signedIn } from "@/test/fake-api";
 afterEach(() => vi.unstubAllGlobals());
 
 test("MCP consent discloses the client destination and grants only selected projects and tools", async () => {
@@ -44,4 +44,10 @@ test("MCP consent discloses the client destination and grants only selected proj
       }
     ).projects,
   ).toHaveLength(1);
+  expect(fake.find("GET", "/v1/mcp/consent/request-1")[0]?.headers.get("x-anastro-account-binding")).toBe(
+    me.device,
+  );
+  expect(fake.find("POST", "/v1/mcp/consent/request-1")[0]?.headers.get("x-anastro-account-binding")).toBe(
+    me.device,
+  );
 });

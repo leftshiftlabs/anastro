@@ -87,7 +87,7 @@ export const useSettings = create<Settings & { update(patch: Partial<Settings>):
   persist(
     (set) => ({
       ...DEFAULT_SETTINGS,
-      appearance: typeof localStorage === "undefined" ? "system" : chosenBefore(),
+      appearance: chosenBefore(),
       update: (patch) => set(patch),
     }),
     {

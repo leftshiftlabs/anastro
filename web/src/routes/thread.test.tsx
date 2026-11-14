@@ -143,7 +143,7 @@ test("follows the event stream from the newest entry", async () => {
   await screen.findByText("The auth test fails ~1 in 10");
   await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
   const events = FakeEventSource.instances[0];
-  expect(events.url).toBe("/v1/threads/t1/events?after=4");
+  expect(events.url).toBe("/v1/threads/t1/events?after=4&anastro_account_binding=session%3As1");
 
   act(() => events.emit("entry", { conversation_id: 1, entry: { id: 5, kind: "pi.user", model: [{ role: "user", content: "try again" }] } }));
   expect(await screen.findByText("try again")).toBeInTheDocument();

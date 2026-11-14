@@ -354,6 +354,7 @@ async fn authorize(
             "a web session works only at the configured HTTPS UI origin",
         ));
     }
+    let web_cookie = cookie.is_some();
     let (principal, freshness) = if req.extensions().get::<AgentsSocket>().is_some() {
         (Principal::Agents, policy::Freshness::now("agents_socket"))
     } else {
@@ -387,6 +388,38 @@ async fn authorize(
             StatusCode::UNAUTHORIZED,
             "sign in to use this operation",
         ));
+    }
+    // Cross-tab messages only speed up invalidation. For every protected UI
+    // request, the server is the hard boundary: the tab must name the exact
+    // web session that populated its state, and that session must still own
+    // the shared cookie. Bearer, peer, and other non-browser callers keep
+    // their existing credential paths and do not depend on this UI header.
+    let query_binding = req.uri().query().and_then(|query| {
+        url_pairs(query)
+            .find(|(key, _)| key == "anastro_account_binding")
+            .map(|(_, value)| value)
+    });
+    let browser_request = req.headers().contains_key("sec-fetch-site")
+        || req.headers().contains_key("x-anastro-account-binding")
+        || query_binding.is_some();
+    // Sign-out is public so an expired or missing cookie can still be cleared,
+    // but a live cookie makes it account-changing and therefore bound.
+    let session_bound_operation = !public || op.id == "sign_out";
+    if web_cookie && session_bound_operation && principal.web_session().is_some() && browser_request
+    {
+        let expected = match &principal {
+            Principal::User { device, .. } => device.as_str(),
+            _ => return Err(ApiError::account_changed()),
+        };
+        let header_binding = req.headers().get("x-anastro-account-binding");
+        let binding_matches = match header_binding {
+            Some(value) => value.to_str().ok() == Some(expected),
+            None => query_binding.as_deref() == Some(expected),
+        };
+        if !binding_matches {
+            tracing::info!(operation = op.id, "denied stale browser session");
+            return Err(ApiError::account_changed());
+        }
     }
     if let Some(t) = principal.api_token().filter(|_| !public) {
         let upgrade = req.headers().contains_key(header::UPGRADE);

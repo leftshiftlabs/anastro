@@ -1,11 +1,22 @@
 import createClient from "openapi-fetch";
-import { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "../lib/account-generation";
+import {
+  invalidateSensitiveAccount,
+  sensitiveAccountBinding,
+  sensitiveStateLease,
+  sensitiveStateLeaseIsCurrent,
+} from "../lib/account-generation";
 import type { paths } from "./cluster";
 
 // Same-origin with apid (§15.1), signed in by its session cookie; in dev, Vite proxies to it.
 export const api = createClient<paths>({
   baseUrl: window.location.origin,
-  fetch: (req) => globalThis.fetch(req),
+  fetch: (req) => {
+    const binding = sensitiveAccountBinding();
+    if (!binding) return globalThis.fetch(req);
+    const headers = new Headers(req.headers);
+    headers.set("x-anastro-account-binding", binding);
+    return globalThis.fetch(new Request(req, { headers }));
+  },
 });
 
 /** An RFC 9457 problem from apid, or a failure to reach it. */
@@ -21,6 +32,7 @@ export class ApiError extends Error {
 
 /** The problem type of a sensitive action that wants a fresh passkey or OIDC sign-in (§18.2). */
 export const STEP_UP_REQUIRED = "urn:anastro:problem:step-up-required";
+export const ACCOUNT_CHANGED = "urn:anastro:problem:account-changed";
 
 export const isStepUp = (e: unknown) => e instanceof ApiError && e.type === STEP_UP_REQUIRED;
 
@@ -89,6 +101,10 @@ export function waitWithSensitiveStateLease<T>(lease: number, work: () => Promis
 function resultValue<T>({ data, error, response }: Result<T>): T {
   if (response.ok) return data as T;
   const problem = (error ?? {}) as { type?: string; title?: string; detail?: string };
+  if (problem.type === ACCOUNT_CHANGED) {
+    invalidateSensitiveAccount();
+    throw new AccountChangedError();
+  }
   throw new ApiError(
     problem.detail ?? problem.title ?? response.statusText ?? "request failed",
     response.status,

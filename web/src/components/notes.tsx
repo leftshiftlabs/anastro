@@ -18,6 +18,7 @@ import { WebsocketProvider } from "y-websocket";
 import * as Y from "yjs";
 import { api, call, errorMessage } from "@/api/client";
 import { projectNotesQuery, projectsQuery, whoamiQuery } from "@/api/queries";
+import { sensitiveAccountQueryParameters } from "@/lib/account-generation";
 import { useUi } from "@/lib/store";
 import { notify } from "./notices";
 import { Switch } from "./ui/switch";
@@ -51,7 +52,7 @@ function useLive(project: string) {
   const [live] = useState(() => {
     const doc = new Y.Doc();
     const base = `${window.location.origin.replace(/^http/, "ws")}/v1/projects/${project}/notes`;
-    const provider = new WebsocketProvider(base, "live", doc);
+    const provider = new WebsocketProvider(base, "live", doc, { params: sensitiveAccountQueryParameters() });
     return { doc, provider };
   });
   const [connection, setConnection] = useState<Connection>("connecting");

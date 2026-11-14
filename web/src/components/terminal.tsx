@@ -4,6 +4,7 @@ import { TerminalMetadata } from "@/terminal/metadata";
 import { Plus, RotateCw, Square, SquareSplitHorizontal, SquareSplitVertical, TerminalSquare, Trash2 } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { addToDraft, codeContext } from "@/lib/chat-context";
+import { bindSensitiveAccountUrl } from "@/lib/account-generation";
 import { useUi } from "@/lib/store";
 import {
   activateTerminal,
@@ -33,7 +34,7 @@ type Status = "connecting" | "open" | "closed" | "exited";
 /** `ws(s)://` for the machine's terminal on the page's own origin, where the session cookie goes. */
 export function terminalUrl(machine: string, rows: number, cols: number, loc: Location = window.location): string {
   const proto = loc.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${loc.host}/v1/machines/${machine}/terminal?rows=${rows}&cols=${cols}`;
+  return bindSensitiveAccountUrl(`${proto}//${loc.host}/v1/machines/${machine}/terminal?rows=${rows}&cols=${cols}`);
 }
 
 // T3 Code's terminal palettes (MIT; see THIRD_PARTY_NOTICES.md), VS Code's ANSI colors.
