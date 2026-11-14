@@ -7,6 +7,7 @@ import { type Call, choose, fakeApi, ios, me, problem, renderApp, signedIn } fro
 const native = vi.hoisted(() => ({
   enabled: false,
   createGithubApp: vi.fn(),
+  openExternal: vi.fn(),
   notify: vi.fn(),
   setWaiting: vi.fn(),
   onReconnect: () => () => {},
@@ -17,6 +18,7 @@ vi.mock("@/lib/desktop", () => ({ get desktop() { return native.enabled ? native
 beforeEach(() => {
   native.enabled = false;
   native.createGithubApp.mockReset();
+  native.openExternal.mockReset();
   useUi.setState({ org: "o2" });
   sessionStorage.clear();
 });
@@ -62,6 +64,31 @@ test("shows the app, the org's installations and each project's repositories", a
   expect(repos).toHaveTextContent("Read-write");
   // Your own account is on Settings → Account.
   expect(screen.queryByRole("button", { name: "Link GitHub account" })).toBeNull();
+});
+
+test("the desktop and phone apps open links to other sites in the system browser", async () => {
+  native.enabled = true;
+  fakeApi(configured);
+  renderApp("/settings/github");
+  const link = (await screen.findByText("On GitHub")).closest("a")!;
+  expect(fireEvent.click(link)).toBe(false);
+  expect(native.openExternal).toHaveBeenCalledWith(app.html_url);
+  expect(window.open("https://example.com/docs")).toBeNull();
+  expect(native.openExternal).toHaveBeenLastCalledWith("https://example.com/docs");
+
+  // The UI's own pages stay in the app.
+  native.openExternal.mockReset();
+  fireEvent.click(screen.getByRole("link", { name: "Account" }));
+  expect(native.openExternal).not.toHaveBeenCalled();
+});
+
+test("a browser opens links to other sites itself", async () => {
+  fakeApi(configured);
+  renderApp("/settings/github");
+  const link = (await screen.findByText("On GitHub")).closest("a")!;
+  link.addEventListener("click", (e) => e.preventDefault());
+  fireEvent.click(link);
+  expect(native.openExternal).not.toHaveBeenCalled();
 });
 
 test("a cluster admin creates the app through GitHub's manifest flow", async () => {

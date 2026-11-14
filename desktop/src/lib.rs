@@ -86,7 +86,8 @@ pub fn run() {
             set_background,
             sign_in,
             cancel_sign_in,
-            github_app::create_github_app
+            github_app::create_github_app,
+            open_external
         ])
         .setup(|app| {
             setup(app.handle())?;
@@ -162,7 +163,8 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
             .permission("allow-notify")
             .permission("allow-set-waiting")
             .permission("allow-set-background")
-            .permission("allow-create-github-app"),
+            .permission("allow-create-github-app")
+            .permission("allow-open-external"),
     )?;
     // The start page's camera, to scan a sign-in code.
     #[cfg(target_os = "ios")]
@@ -284,6 +286,19 @@ pub fn navigate(window: &tauri::WebviewWindow, mut url: Url) -> tauri::Result<()
     #[cfg(not(target_os = "ios"))]
     let _ = &mut url;
     window.navigate(url)
+}
+
+/// Open a link from the UI in the system browser. A link with
+/// `target="_blank"` doesn't reliably reach `on_new_window`, and on iOS wry
+/// drops new-window requests altogether, so the UI sends its links here.
+#[tauri::command]
+fn open_external(app: AppHandle, url: String) -> Result<(), String> {
+    let url = Url::parse(&url).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return Err("only web and mail links open in the browser".into());
+    }
+    open_outside(&app, &url);
+    Ok(())
 }
 
 fn open_outside(app: &AppHandle, url: &Url) {

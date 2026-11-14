@@ -16,6 +16,10 @@ export const desktop = internals
       createGithubApp(request: components["schemas"]["AppManifestRequest"]) {
         return internals.invoke("create_github_app", { request }) as Promise<GithubApp>;
       },
+      /** Open a link in the system browser: the app's window doesn't open new ones. */
+      openExternal(url: string) {
+        void internals.invoke("open_external", { url }).catch(() => {});
+      },
       /** A system notification; clicking it shows the app at `path`. */
       notify(title: string, body: string, path?: string) {
         void internals.invoke("notify", { title, body, path }).catch(() => {});

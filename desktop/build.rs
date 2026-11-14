@@ -14,6 +14,7 @@ fn main() {
         "sign_in",
         "cancel_sign_in",
         "create_github_app",
+        "open_external",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()
