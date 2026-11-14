@@ -340,6 +340,18 @@ fn release_partition_name(name: &str, version: &str, kind: &str) -> bool {
 const RELEASE_SIGNATURE_FILE: &str = "SHA256SUMS.sig";
 #[cfg(unix)]
 const RELEASE_SIGNATURE_TEMP_PREFIX: &str = ".SHA256SUMS.sig.";
+#[cfg(unix)]
+const RELEASE_SIGNATURE_STAGED_FILE: &str = "signature";
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleasePublicationPoint {
+    TemporaryCreated,
+    FileSynced,
+    IdentityChecked,
+    Published,
+    DirectorySynced,
+}
 
 /// A release directory held open across validation and signature publication.
 /// All output mutations are relative to this descriptor, so replacing `path`
@@ -454,13 +466,43 @@ impl ReleaseDirectory {
     where
         F: FnOnce() -> anyhow::Result<()>,
     {
+        self.install_signature_checkpointed(contents, before_commit, |_, _| Ok(()))
+    }
+
+    #[cfg(unix)]
+    fn install_signature_checkpointed<F, C>(
+        &self,
+        contents: &[u8],
+        before_commit: F,
+        mut checkpoint: C,
+    ) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> anyhow::Result<()>,
+        C: FnMut(ReleasePublicationPoint, &Path) -> anyhow::Result<()>,
+    {
         use std::io::Write as _;
 
         use rustix::fs::{AtFlags, FileType, Mode};
 
-        let (temporary, file) = self.create_temporary()?;
-        let mut published = false;
-        let result = (|| {
+        let staging = self.create_staging()?;
+        let temporary_path = self
+            .path
+            .join(&staging.name)
+            .join(RELEASE_SIGNATURE_STAGED_FILE);
+        let file = rustix::fs::openat(
+            &staging.directory,
+            RELEASE_SIGNATURE_STAGED_FILE,
+            rustix::fs::OFlags::RDWR
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .context("creating staged release signature")?;
+        checkpoint(ReleasePublicationPoint::TemporaryCreated, &temporary_path)?;
+
+        (|| {
             rustix::fs::fchmod(&file, Mode::RUSR | Mode::WUSR)
                 .context("setting release signature temporary file permissions")?;
             let mut file = std::fs::File::from(file);
@@ -483,56 +525,78 @@ impl ReleaseDirectory {
                 opened.st_nlink == 1,
                 "release signature temporary file has hard links"
             );
+            checkpoint(ReleasePublicationPoint::FileSynced, &temporary_path)?;
 
             before_commit()?;
             self.ensure_current()?;
 
             let entry = rustix::fs::statat(
-                &self.directory,
-                temporary.as_str(),
+                &staging.directory,
+                RELEASE_SIGNATURE_STAGED_FILE,
                 AtFlags::SYMLINK_NOFOLLOW,
             )
             .context("checking release signature temporary path")?;
+            ensure_same_file_state(&opened, &entry, "release signature temporary path")?;
             anyhow::ensure!(
-                FileType::from_raw_mode(entry.st_mode) == FileType::RegularFile
-                    && entry.st_dev == opened.st_dev
-                    && entry.st_ino == opened.st_ino
-                    && entry.st_nlink == 1,
-                "release signature temporary path was replaced"
+                entry.st_nlink == 1,
+                "release signature temporary file has hard links"
             );
+            checkpoint(ReleasePublicationPoint::IdentityChecked, &temporary_path)?;
 
-            match rustix::fs::statat(
+            let prior = match rustix::fs::statat(
                 &self.directory,
                 RELEASE_SIGNATURE_FILE,
                 AtFlags::SYMLINK_NOFOLLOW,
             ) {
-                Ok(existing) => anyhow::ensure!(
-                    FileType::from_raw_mode(existing.st_mode).is_file()
-                        || FileType::from_raw_mode(existing.st_mode).is_symlink(),
-                    "existing release signature path is neither a regular file nor a symlink"
-                ),
-                Err(error) if error == rustix::io::Errno::NOENT => {}
+                Ok(existing) => {
+                    anyhow::ensure!(
+                        FileType::from_raw_mode(existing.st_mode).is_file()
+                            || FileType::from_raw_mode(existing.st_mode).is_symlink(),
+                        "existing release signature path is neither a regular file nor a symlink"
+                    );
+                    Some(existing)
+                }
+                Err(error) if error == rustix::io::Errno::NOENT => None,
                 Err(error) => {
                     return Err(error).context("checking existing release signature path");
                 }
-            }
+            };
 
-            rustix::fs::renameat(
-                &self.directory,
-                temporary.as_str(),
-                &self.directory,
-                RELEASE_SIGNATURE_FILE,
-            )
-            .context("publishing release signature")?;
-            published = true;
+            let exchanged = self.publish_staged_signature(&staging, prior.is_some())?;
+            if exchanged {
+                let displaced = rustix::fs::statat(
+                    &staging.directory,
+                    RELEASE_SIGNATURE_STAGED_FILE,
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .context("checking displaced release signature")?;
+                if let Err(error) = ensure_same_entry_identity(
+                    prior.as_ref().expect("exchange requires a destination"),
+                    &displaced,
+                    "displaced release signature",
+                ) {
+                    self.rollback_signature(&staging, exchanged, prior.as_ref())?;
+                    return Err(error);
+                }
+            }
+            let signature_path = self.path.join(RELEASE_SIGNATURE_FILE);
+            checkpoint(ReleasePublicationPoint::Published, &signature_path)?;
+            if let Err(error) = self.ensure_published_signature(&file, &opened, contents) {
+                self.rollback_signature(&staging, exchanged, prior.as_ref())?;
+                return Err(error);
+            }
             self.sync().context("syncing release directory")?;
-            self.ensure_current()?;
+            checkpoint(ReleasePublicationPoint::DirectorySynced, &signature_path)?;
+            if let Err(error) = self.ensure_published_signature(&file, &opened, contents) {
+                self.rollback_signature(&staging, exchanged, prior.as_ref())?;
+                return Err(error);
+            }
+            staging.remove_file();
+            staging.remove_directory();
+            self.sync()
+                .context("syncing release directory after temporary cleanup")?;
             Ok(())
-        })();
-        if result.is_err() && !published {
-            let _ = rustix::fs::unlinkat(&self.directory, temporary.as_str(), AtFlags::empty());
-        }
-        result
+        })()
     }
 
     #[cfg(not(unix))]
@@ -545,28 +609,199 @@ impl ReleaseDirectory {
     }
 
     #[cfg(unix)]
-    fn create_temporary(&self) -> anyhow::Result<(String, std::os::fd::OwnedFd)> {
-        use rustix::fs::{Mode, OFlags};
+    fn create_staging(&self) -> anyhow::Result<ReleaseSignatureStaging<'_>> {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
         for _ in 0..32 {
             let name = format!(
                 "{RELEASE_SIGNATURE_TEMP_PREFIX}{}.tmp",
                 uuid::Uuid::now_v7().simple()
             );
-            match rustix::fs::openat(
+            match rustix::fs::mkdirat(
                 &self.directory,
                 name.as_str(),
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
+                Mode::RUSR | Mode::WUSR | Mode::XUSR,
             ) {
-                Ok(file) => return Ok((name, file)),
-                Err(error) if error == rustix::io::Errno::EXIST => {}
+                Ok(()) => {}
+                Err(error) if error == rustix::io::Errno::EXIST => continue,
                 Err(error) => {
-                    return Err(error).context("creating release signature temporary file");
+                    return Err(error).context("creating release signature staging directory");
                 }
             }
+            let directory = rustix::fs::openat(
+                &self.directory,
+                name.as_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .context("opening release signature staging directory")?;
+            let opened = rustix::fs::fstat(&directory)
+                .context("checking release signature staging directory")?;
+            let entry =
+                rustix::fs::statat(&self.directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                    .context("checking release signature staging path")?;
+            anyhow::ensure!(
+                FileType::from_raw_mode(opened.st_mode) == FileType::Directory
+                    && opened.st_dev == entry.st_dev
+                    && opened.st_ino == entry.st_ino
+                    && opened.st_uid == rustix::process::geteuid().as_raw()
+                    && opened.st_mode & 0o7777 == 0o700,
+                "release signature staging directory was replaced or is unsafe"
+            );
+            // Publication uses this descriptor, not the visible staging path.
+            // A writer in the release directory can rename the staging entry,
+            // but cannot redirect operations inside this mode-0700 directory.
+            return Ok(ReleaseSignatureStaging {
+                release: self,
+                name,
+                directory,
+                opened,
+            });
         }
-        bail!("could not create a unique release signature temporary file")
+        bail!("could not create a unique release signature staging directory")
+    }
+
+    #[cfg(unix)]
+    fn publish_staged_signature(
+        &self,
+        staging: &ReleaseSignatureStaging<'_>,
+        destination_exists: bool,
+    ) -> anyhow::Result<bool> {
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        if destination_exists {
+            // Keep the prior output in protected staging until the replacement
+            // has passed descriptor, byte, and directory-durability checks.
+            rustix::fs::renameat_with(
+                &staging.directory,
+                RELEASE_SIGNATURE_STAGED_FILE,
+                &self.directory,
+                RELEASE_SIGNATURE_FILE,
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+            .context("publishing release signature by exchange")?;
+            return Ok(true);
+        }
+
+        let _ = destination_exists;
+        rustix::fs::renameat(
+            &staging.directory,
+            RELEASE_SIGNATURE_STAGED_FILE,
+            &self.directory,
+            RELEASE_SIGNATURE_FILE,
+        )
+        .context("publishing release signature")?;
+        Ok(false)
+    }
+
+    #[cfg(unix)]
+    fn ensure_published_signature(
+        &self,
+        file: &std::fs::File,
+        opened: &rustix::fs::Stat,
+        contents: &[u8],
+    ) -> anyhow::Result<()> {
+        use std::io::{Read as _, Seek as _};
+
+        use rustix::fs::AtFlags;
+
+        let descriptor = rustix::fs::fstat(file)?;
+        ensure_same_written_file(opened, &descriptor, "release signature descriptor")?;
+        anyhow::ensure!(
+            descriptor.st_nlink == 1,
+            "published release signature has hard links"
+        );
+        let mut reader = file
+            .try_clone()
+            .context("duplicating published release signature descriptor")?;
+        reader
+            .rewind()
+            .context("seeking published release signature")?;
+        let limit = u64::try_from(contents.len())?
+            .checked_add(1)
+            .context("published release signature size overflow")?;
+        let mut actual = Vec::with_capacity(contents.len());
+        reader
+            .take(limit)
+            .read_to_end(&mut actual)
+            .context("reading published release signature")?;
+        anyhow::ensure!(
+            actual == contents,
+            "published release signature bytes changed during release signing"
+        );
+        let descriptor = rustix::fs::fstat(file)?;
+        ensure_same_written_file(opened, &descriptor, "release signature descriptor")?;
+        anyhow::ensure!(
+            descriptor.st_nlink == 1,
+            "published release signature has hard links"
+        );
+        let published = rustix::fs::statat(
+            &self.directory,
+            RELEASE_SIGNATURE_FILE,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .context("checking published release signature")?;
+        ensure_same_written_file(opened, &published, "published release signature")?;
+        anyhow::ensure!(
+            published.st_nlink == 1,
+            "published release signature has hard links"
+        );
+        self.ensure_current()
+    }
+
+    #[cfg(unix)]
+    fn rollback_signature(
+        &self,
+        staging: &ReleaseSignatureStaging<'_>,
+        exchanged: bool,
+        prior: Option<&rustix::fs::Stat>,
+    ) -> anyhow::Result<()> {
+        use rustix::fs::AtFlags;
+
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        if exchanged {
+            match rustix::fs::statat(
+                &self.directory,
+                RELEASE_SIGNATURE_FILE,
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(_) => rustix::fs::renameat_with(
+                    &staging.directory,
+                    RELEASE_SIGNATURE_STAGED_FILE,
+                    &self.directory,
+                    RELEASE_SIGNATURE_FILE,
+                    rustix::fs::RenameFlags::EXCHANGE,
+                )
+                .context("restoring previous release signature")?,
+                Err(error) if error == rustix::io::Errno::NOENT => rustix::fs::renameat(
+                    &staging.directory,
+                    RELEASE_SIGNATURE_STAGED_FILE,
+                    &self.directory,
+                    RELEASE_SIGNATURE_FILE,
+                )
+                .context("restoring unlinked previous release signature")?,
+                Err(error) => return Err(error).context("checking failed release signature"),
+            }
+            let restored = rustix::fs::statat(
+                &self.directory,
+                RELEASE_SIGNATURE_FILE,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )?;
+            ensure_same_entry_identity(
+                prior.expect("exchange requires a previous signature"),
+                &restored,
+                "restored release signature",
+            )?;
+            self.sync().context("syncing release signature rollback")?;
+            return Ok(());
+        }
+
+        let _ = (staging, exchanged, prior);
+        match rustix::fs::unlinkat(&self.directory, RELEASE_SIGNATURE_FILE, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(error) if error == rustix::io::Errno::NOENT => {}
+            Err(error) => return Err(error).context("removing failed release signature"),
+        }
+        self.sync().context("syncing release signature rollback")
     }
 
     #[cfg(unix)]
@@ -598,6 +833,52 @@ impl ReleaseDirectory {
     fn sync(&self) -> std::io::Result<()> {
         let duplicate = rustix::io::fcntl_dupfd_cloexec(&self.directory, 0)?;
         std::fs::File::from(duplicate).sync_all()
+    }
+}
+
+#[cfg(unix)]
+struct ReleaseSignatureStaging<'a> {
+    release: &'a ReleaseDirectory,
+    name: String,
+    directory: std::os::fd::OwnedFd,
+    opened: rustix::fs::Stat,
+}
+
+#[cfg(unix)]
+impl ReleaseSignatureStaging<'_> {
+    fn remove_file(&self) {
+        let _ = rustix::fs::unlinkat(
+            &self.directory,
+            RELEASE_SIGNATURE_STAGED_FILE,
+            rustix::fs::AtFlags::empty(),
+        );
+    }
+
+    fn remove_directory(&self) {
+        let entry = rustix::fs::statat(
+            &self.release.directory,
+            self.name.as_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        );
+        if entry.is_ok_and(|entry| {
+            rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::Directory
+                && entry.st_dev == self.opened.st_dev
+                && entry.st_ino == self.opened.st_ino
+        }) {
+            let _ = rustix::fs::unlinkat(
+                &self.release.directory,
+                self.name.as_str(),
+                rustix::fs::AtFlags::REMOVEDIR,
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReleaseSignatureStaging<'_> {
+    fn drop(&mut self) {
+        self.remove_file();
+        self.remove_directory();
     }
 }
 
@@ -808,6 +1089,43 @@ fn ensure_same_file_state(
             && actual.st_mtime_nsec == expected.st_mtime_nsec
             && actual.st_ctime == expected.st_ctime
             && actual.st_ctime_nsec == expected.st_ctime_nsec,
+        "{what} changed during release signing"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_same_entry_identity(
+    expected: &rustix::fs::Stat,
+    actual: &rustix::fs::Stat,
+    what: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        actual.st_dev == expected.st_dev
+            && actual.st_ino == expected.st_ino
+            && actual.st_mode == expected.st_mode
+            && actual.st_nlink == expected.st_nlink,
+        "{what} changed during release signing"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_same_written_file(
+    expected: &rustix::fs::Stat,
+    actual: &rustix::fs::Stat,
+    what: &str,
+) -> anyhow::Result<()> {
+    use rustix::fs::FileType;
+
+    anyhow::ensure!(
+        FileType::from_raw_mode(actual.st_mode) == FileType::RegularFile
+            && actual.st_dev == expected.st_dev
+            && actual.st_ino == expected.st_ino
+            && actual.st_mode == expected.st_mode
+            && actual.st_size == expected.st_size
+            && actual.st_mtime == expected.st_mtime
+            && actual.st_mtime_nsec == expected.st_mtime_nsec,
         "{what} changed during release signing"
     );
     Ok(())
@@ -1422,6 +1740,112 @@ mod tests {
             names.is_empty(),
             "temporary signature files remain: {names:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum PublicationAttack {
+        Swap,
+        Unlink,
+        Symlink,
+        HardLink,
+        Replace,
+    }
+
+    #[cfg(unix)]
+    fn attack_publication_entry(
+        attack: PublicationAttack,
+        path: &Path,
+        root: &Path,
+    ) -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let displaced = root.join("displaced");
+        let malicious = root.join("malicious");
+        std::fs::write(&malicious, b"attacker bytes")?;
+        match attack {
+            PublicationAttack::Swap => {
+                std::fs::rename(path, &displaced)?;
+                std::fs::rename(&malicious, path)?;
+            }
+            PublicationAttack::Unlink => std::fs::remove_file(path)?,
+            PublicationAttack::Symlink => {
+                std::fs::remove_file(path)?;
+                symlink(&malicious, path)?;
+            }
+            PublicationAttack::HardLink => {
+                std::fs::hard_link(path, &displaced)?;
+                std::fs::write(&displaced, b"attacker bytes")?;
+            }
+            PublicationAttack::Replace => std::fs::rename(&malicious, path)?,
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_publication_rejects_entry_attacks_at_every_boundary() {
+        const SIGNED: &[u8] = b"exact signed bytes";
+        const OLD: &[u8] = b"previous signature";
+
+        for had_previous_signature in [false, true] {
+            for point in [
+                ReleasePublicationPoint::TemporaryCreated,
+                ReleasePublicationPoint::FileSynced,
+                ReleasePublicationPoint::IdentityChecked,
+                ReleasePublicationPoint::Published,
+                ReleasePublicationPoint::DirectorySynced,
+            ] {
+                for attack in [
+                    PublicationAttack::Swap,
+                    PublicationAttack::Unlink,
+                    PublicationAttack::Symlink,
+                    PublicationAttack::HardLink,
+                    PublicationAttack::Replace,
+                ] {
+                    let root = tempfile::tempdir().unwrap();
+                    let release = root.path().join("release");
+                    std::fs::create_dir(&release).unwrap();
+                    let signature = release.join(RELEASE_SIGNATURE_FILE);
+                    if had_previous_signature {
+                        std::fs::write(&signature, OLD).unwrap();
+                    }
+                    let directory = ReleaseDirectory::open(&release).unwrap();
+                    let mut attacked = false;
+
+                    let result = directory.install_signature_checkpointed(
+                        SIGNED,
+                        || Ok(()),
+                        |seen, path| {
+                            if seen == point {
+                                attack_publication_entry(attack, path, root.path())?;
+                                attacked = true;
+                            }
+                            Ok(())
+                        },
+                    );
+
+                    assert!(attacked, "checkpoint {point:?} was not reached");
+                    assert!(
+                        result.is_err(),
+                        "{attack:?} at {point:?} unexpectedly succeeded"
+                    );
+                    if had_previous_signature {
+                        assert_eq!(
+                            std::fs::read(&signature).unwrap(),
+                            OLD,
+                            "{attack:?} at {point:?} did not preserve the prior signature"
+                        );
+                    } else {
+                        assert!(
+                            !signature.exists(),
+                            "{attack:?} at {point:?} left a published entry"
+                        );
+                    }
+                    assert_no_signature_temporaries(&release);
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
