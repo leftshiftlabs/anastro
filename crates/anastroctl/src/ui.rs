@@ -1120,11 +1120,17 @@ pub fn page(status: StatusCode, text: &str) -> Response<Body> {
 /// A page that loads `uri` again, now as a navigation from this origin, which
 /// carries the cookie. It shows nothing of the UI.
 fn again_from_here(uri: &hyper::Uri) -> Response<Body> {
-    let to = uri.path_and_query().map_or("/", |p| p.as_str());
-    let to = SameOriginPath::parse(to)
-        .unwrap_or_else(|| SameOriginPath::parse("/").expect("static root path is same-origin"));
+    // Only the path decides where the browser goes. The query stays as the
+    // browser sent it: GitHub's `iss=https%3A%2F%2F...` has encoded slashes
+    // that `SameOriginPath` refuses anywhere in its input.
+    let to = match SameOriginPath::parse(uri.path()) {
+        Some(path) => match uri.query() {
+            Some(query) => format!("{}?{query}", path.as_str()),
+            None => path.into_string(),
+        },
+        None => "/".to_owned(),
+    };
     let to = to
-        .as_str()
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
@@ -2300,6 +2306,22 @@ mod tests {
             body.contains(r#"content="0; url=/settings/github?code=c0de&amp;state=st%22%3E%3Cx">"#),
             "{body}"
         );
+        // GitHub's OAuth return names its issuer, with encoded slashes.
+        let (_, _, body) = s
+            .get(
+                "/settings?code=c0de&iss=https%3A%2F%2Fgithub.com%2Flogin%2Foauth&state=st",
+                &navigate,
+            )
+            .await;
+        assert!(
+            body.contains(
+                r#"url=/settings?code=c0de&amp;iss=https%3A%2F%2Fgithub.com%2Flogin%2Foauth&amp;state=st">"#
+            ),
+            "{body}"
+        );
+        // A path another parser would read as an authority still goes home.
+        let (_, _, body) = s.get("/%2F%2Fattacker.example?x=1", &navigate).await;
+        assert!(body.contains(r#"content="0; url=/">"#), "{body}");
 
         // Not the API, not a fetch, and only on its own address.
         let (status, ..) = s
