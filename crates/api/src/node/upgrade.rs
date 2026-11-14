@@ -103,7 +103,7 @@ impl StagingControl {
     fn force_copy(&self) -> bool {
         #[cfg(test)]
         {
-            return self.hook.as_ref().is_some_and(|hook| hook.force_copy);
+            self.hook.as_ref().is_some_and(|hook| hook.force_copy)
         }
         #[cfg(not(test))]
         {
