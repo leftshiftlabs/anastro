@@ -1,6 +1,7 @@
 //! Signed config delivery over the node API (§4.4, §4.5).
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::Path;
 
 use anastro_api_types::{
@@ -12,6 +13,7 @@ use anastro_config::Repo;
 use anastro_config::apply::{
     RELEASE_SECURITY_FILE, release_message, signed_message, validate_release_security,
 };
+use anastro_config::release::{MAX_UKI_BYTES, parse_release_manifest};
 use anastro_iroh_transport::{Method, NODE_ALPN, SecretKey, parse_ticket};
 use anyhow::{Context as _, bail};
 
@@ -80,18 +82,54 @@ pub fn sign_node(
 }
 
 /// Sign `dir/SHA256SUMS` into `dir/SHA256SUMS.sig` (§9.3).
-pub fn sign_release(key: &SecretKey, dir: &Path) -> anyhow::Result<()> {
+pub fn sign_release(
+    key: &SecretKey,
+    dir: &Path,
+    secure_boot_certificate: &Path,
+    pcr_public_key: &Path,
+) -> anyhow::Result<()> {
     let sums_path = dir.join("SHA256SUMS");
-    let sums =
-        std::fs::read(&sums_path).with_context(|| format!("reading {}", sums_path.display()))?;
+    let sums = read_bounded(&sums_path, 1 << 20)?;
     let security_path = dir.join(RELEASE_SECURITY_FILE);
-    let security = std::fs::read(&security_path).with_context(|| {
+    let security = read_bounded(&security_path, 1 << 20).with_context(|| {
         format!(
             "reading {}; run the external Secure Boot signer before the operator release signer",
             security_path.display()
         )
     })?;
-    validate_release_security(&sums, &security, None).map_err(anyhow::Error::msg)?;
+    let manifest = parse_release_manifest(&sums).map_err(anyhow::Error::msg)?;
+    let ukis: Vec<_> = manifest
+        .entries()
+        .filter_map(|(name, _)| name.ends_with(".efi").then_some(name))
+        .collect();
+    let [uki_name] = ukis.as_slice() else {
+        bail!("SHA256SUMS must contain exactly one UKI");
+    };
+    for (name, wanted) in manifest.entries() {
+        let path = dir.join(name);
+        let metadata = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("checking {}", path.display()))?;
+        if !metadata.file_type().is_file() {
+            bail!("release artifact {} is not a regular file", path.display());
+        }
+        let actual = sha256_file(&path)?;
+        if actual != wanted {
+            bail!("release artifact {name} does not match SHA256SUMS");
+        }
+    }
+    let uki = read_bounded(&dir.join(uki_name), MAX_UKI_BYTES)?;
+    let secure_boot_certificate = read_bounded(secure_boot_certificate, 1 << 20)?;
+    let pcr_public_key = read_bounded(pcr_public_key, 1 << 20)?;
+    validate_release_security(
+        &sums,
+        &security,
+        &uki,
+        &secure_boot_certificate,
+        &pcr_public_key,
+        None,
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
     let sig = ReleaseSignature {
         signer: key.public().to_string(),
         signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(&sums)).to_bytes()),
@@ -101,6 +139,45 @@ pub fn sign_release(key: &SecretKey, dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("writing {}", out.display()))?;
     println!("signed {} with {}", sums_path.display(), sig.signer);
     Ok(())
+}
+
+fn read_bounded(path: &Path, max: usize) -> anyhow::Result<Vec<u8>> {
+    let metadata =
+        std::fs::symlink_metadata(path).with_context(|| format!("checking {}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    if metadata.len() > max as u64 {
+        bail!("{} exceeds its {max}-byte limit", path.display());
+    }
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() > max {
+        bail!("{} exceeds its {max}-byte limit", path.display());
+    }
+    Ok(bytes)
+}
+
+fn sha256_file(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest as _, Sha256};
+
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 << 10];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(data_encoding::HEXLOWER.encode(&digest.finalize()))
 }
 
 fn sign(
@@ -520,6 +597,74 @@ pub async fn apply_maintenance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_test_release(dir: &Path, uki: &[u8]) {
+        use sha2::{Digest as _, Sha256};
+
+        let uki_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(uki));
+        let security = format!(
+            r#"{{"format":2,"version":"1","secure_boot":true,"pcrs":[7,11],"epoch":1,"policy_refs":["anastro-epoch-1"],"uki":"anastro_1.efi","uki_sha256":"{uki_hash}","architecture":"x86_64","secure_boot_certificate_sha256":"0062eb4bce2d3b852916020d71087c22611b27394e60927ff5fbfaa9660ed482","pcr_public_key_sha256":"bf934d16de703a06e50a36850868c3d2e9f2940c2c6d15fe5924143ca1d6edf9"}}"#
+        );
+        let files: [(&str, &[u8]); 4] = [
+            ("anastro_1.efi", uki),
+            (
+                "anastro_1_00000000-0000-0000-0000-000000000001.store.raw",
+                b"store",
+            ),
+            (
+                "anastro_1_00000000-0000-0000-0000-000000000001.verity.raw",
+                b"verity",
+            ),
+            (RELEASE_SECURITY_FILE, security.as_bytes()),
+        ];
+        let mut sums = String::new();
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            sums.push_str(&format!(
+                "{}  {name}\n",
+                data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
+            ));
+        }
+        std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+    }
+
+    #[test]
+    fn release_signer_verifies_real_uki_before_operator_signature() {
+        let release = tempfile::tempdir().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let certificate = root.join("nix/dev/secureboot/public/db.crt");
+        let pcr_key = root.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem");
+        write_test_release(
+            release.path(),
+            include_bytes!("../../config/tests/signed-uki-x86_64.efi"),
+        );
+
+        sign_release(
+            &SecretKey::generate(),
+            release.path(),
+            &certificate,
+            &pcr_key,
+        )
+        .unwrap();
+        assert!(release.path().join("SHA256SUMS.sig").is_file());
+    }
+
+    #[test]
+    fn release_signer_refuses_operator_signed_arbitrary_bytes() {
+        let release = tempfile::tempdir().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write_test_release(release.path(), b"uki");
+
+        let error = sign_release(
+            &SecretKey::generate(),
+            release.path(),
+            &root.join("nix/dev/secureboot/public/db.crt"),
+            &root.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("PE/COFF"), "{error:#}");
+        assert!(!release.path().join("SHA256SUMS.sig").exists());
+    }
 
     #[test]
     fn published_private_operator_key_is_refused() {

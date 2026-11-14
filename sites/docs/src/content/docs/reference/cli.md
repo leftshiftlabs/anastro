@@ -2711,6 +2711,11 @@ anastroctl cluster release sign [OPTIONS] <RELEASE_DIR>
 | --- | --- |
 | `<RELEASE_DIR>` |  |
 
+| Option | Description |
+| --- | --- |
+| `--secure-boot-certificate <SECURE_BOOT_CERTIFICATE>` | Configured production Secure Boot db certificate. May also be set with `ANASTRO_SECURE_BOOT_CERTIFICATE`. |
+| `--pcr-public-key <PCR_PUBLIC_KEY>` | Configured production TPM PCR policy public key. May also be set with `ANASTRO_PCR_PUBLIC_KEY`. |
+
 ## anastroctl cluster recover
 
 A recovery link for a cluster admin who lost every passkey and device.

@@ -57,8 +57,10 @@ Nodes take configs and OS releases only when signed by an **operator key** (Ed25
 - A config is signed for one node, with the time it was issued, and pinned to that node's
   endpoint ID: every other node refuses it, and a node refuses one older than the config it runs.
 - Rotating operator keys is an ordinary `anastroctl cluster apply`, signed by an old key.
-- `anastroctl cluster release sign <dir>` signs a release's `SHA256SUMS`. A node checks the signature and
-  every file's hash before writing the release to its inactive slot.
+- `anastroctl cluster release sign <dir>` requires the configured Secure Boot db certificate and PCR
+  public key. It verifies the UKI's PE architecture, Authenticode signature, `.pcrsig`, and every
+  manifest hash before signing `SHA256SUMS`. A node repeats those checks against the trust material
+  built into its production image before writing the release to its inactive slot.
 - Operator keys are also admins of the node API (`anastroctl --as-operator`), without the
   database. On the cluster API they may only list and drain nodes and hosts.
 

@@ -104,6 +104,8 @@ to_path=$(configuration "{ publicKeys = builtins.toPath $(nix_string "$public_so
 # output hash. The sanitizer build below has no dependency on the Rust package.
 nix eval --impure --json --expr "{
   public_key_context = builtins.getContext $safe.config.image.repart.partitions.\"00-esp\".contents.\"/loader/keys/auto/PK.auth\".source;
+  admission_cert = $safe.config.systemd.services.anastro-machined.environment.ANASTRO_SECURE_BOOT_CERTIFICATE;
+  admission_pcr_key = $safe.config.systemd.services.anastro-machined.environment.ANASTRO_PCR_PUBLIC_KEY;
   old_accepted = (builtins.tryEval $old.config.system.build.image.drvPath).success;
   unsafe_accepted = (builtins.tryEval $unsafe.config.system.build.image.drvPath).success;
   production_accepted = (builtins.tryEval $production.config.system.build.release.drvPath).success;
@@ -125,6 +127,14 @@ nix eval --impure --json --expr "{
 }" >"$tmp/evaluation.json"
 
 module_public_drv=$(jq -r '.public_key_context | keys[0]' "$tmp/evaluation.json")
+case "$(jq -r .admission_cert "$tmp/evaluation.json")" in
+  */db.crt) ;;
+  *) echo "node admission certificate is not configured" >&2; exit 1 ;;
+esac
+case "$(jq -r .admission_pcr_key "$tmp/evaluation.json")" in
+  */tpm2-pcr-public-key.pem) ;;
+  *) echo "node admission PCR key is not configured" >&2; exit 1 ;;
+esac
 for refused in \
   old_accepted unsafe_accepted production_accepted incomplete_accepted renamed_accepted nested_accepted \
   hidden_accepted arbitrary_accepted hardlink_accepted nested_symlink_accepted \

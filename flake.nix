@@ -161,6 +161,7 @@
         );
 
         devShells.default = pkgs.mkShell {
+          ANASTRO_FIXTURE_CLANG = lib.getExe pkgs.llvmPackages.clang-unwrapped;
           packages = [
             pkgs.rustup
             pkgs.cargo-nextest
@@ -174,6 +175,9 @@
             pkgs.bazelisk # docs/bazel.md
             pkgs.zig
             pkgs.llvm # llvm-objcopy: the dev cluster's binaries, stripped
+            pkgs.llvmPackages.clang-unwrapped # deterministic signed-UKI test fixture
+            pkgs.lld
+            pkgs.osslsigncode
             postgresql
           ];
           shellHook = ''

@@ -6,8 +6,8 @@
 //! it's healthy (the image's `anastro-healthy` unit); otherwise systemd-boot
 //! falls back on its own.
 
-use std::io;
-use std::os::fd::OwnedFd;
+use std::io::{self, Read as _};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,7 @@ use std::time::Duration;
 use anastro_api_types::{Problem, ReleaseSignature, UpgradeRequest, UpgradeResult};
 use anastro_config::ReleaseDownload;
 use anastro_config::apply::{RELEASE_SECURITY_FILE, release_message, validate_release_security};
+use anastro_config::release::{MAX_UKI_BYTES, expected_architecture, parse_release_manifest};
 use anyhow::Context as _;
 use axum::Json;
 use axum::extract::State;
@@ -99,15 +100,29 @@ async fn upgrade(
     })?;
     let config = state.config.config().unwrap_or_default();
     let trusted = config.cluster.operator_keys;
+    let secure_boot_certificate = read_image_trust("ANASTRO_SECURE_BOOT_CERTIFICATE")?;
+    let pcr_public_key = read_image_trust("ANASTRO_PCR_PUBLIC_KEY")?;
+    let architecture = expected_architecture().map_err(internal)?;
+    let trust = ReleaseTrust {
+        operator_keys: &trusted,
+        secure_boot_certificate: &secure_boot_certificate,
+        pcr_public_key: &pcr_public_key,
+        architecture,
+    };
     let limits = DownloadLimits::from(&config.upgrade.download);
     let release = ReleaseDirectory::create(&layout.downloads, &version).map_err(internal)?;
     tracing::info!(from = ?from, to = req.version, url = req.url, "upgrading");
-    let written = async {
-        fetch(&req.url, &version, &release, &trusted, &limits).await?;
-        write(layout, &release, &disk, version.as_str()).await
-    }
-    .await;
-    let cleaned = release.cleanup();
+    let verified = match fetch(&req.url, &version, &release, &limits, &trust).await {
+        Ok(verified) => verified,
+        Err(error) => {
+            if let Err(cleanup_error) = release.cleanup() {
+                tracing::error!(error = %cleanup_error, version = req.version, "cleaning up a failed upgrade download");
+            }
+            return Err(error);
+        }
+    };
+    let (written, cleaned) =
+        write(layout, release, verified, &limits, &disk, version.as_str()).await;
     if let Err(error) = &cleaned {
         tracing::error!(error = %error, version = req.version, "cleaning up an upgrade release");
     }
@@ -129,6 +144,26 @@ async fn upgrade(
         actions,
         rebooting: true,
     }))
+}
+
+fn read_image_trust(variable: &str) -> Result<Vec<u8>, ApiError> {
+    let path = std::env::var_os(variable)
+        .ok_or_else(|| internal(format!("{variable} is not configured for this image")))?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(internal)?;
+    if !metadata.file_type().is_file() || metadata.len() > 1 << 20 {
+        return Err(internal(format!(
+            "{variable} must name a regular file no larger than 1 MiB"
+        )));
+    }
+    let file = std::fs::File::open(path).map_err(internal)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take((1 << 20) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(internal)?;
+    if bytes.len() > 1 << 20 {
+        return Err(internal(format!("{variable} exceeds its 1 MiB limit")));
+    }
+    Ok(bytes)
 }
 
 /// The partition systemd-boot booted from: its ESP.
@@ -212,7 +247,21 @@ fn parse_persisted_release_version(raw: &str) -> anyhow::Result<ReleaseVersion> 
 
 const PARTIAL_PREFIX: &str = ".anastro-download-";
 const PARTIAL_SUFFIX: &str = ".partial";
-const SYSUPDATE_RELEASE_SOURCE: &str = "/proc/self/fd/0";
+const SYSUPDATE_STAGING_ROOT: &str = ".anastro-sysupdate";
+const SYSUPDATE_STAGING_PREFIX: &str = "release-";
+const SYSUPDATE_STAGING_PARTIAL_SUFFIX: &str = ".partial";
+
+#[derive(Clone, Debug)]
+struct VerifiedArtifact {
+    name: String,
+    hash: String,
+    max_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedRelease {
+    artifacts: Vec<VerifiedArtifact>,
+}
 
 /// An opened release directory and its opened downloads parent. All mutation
 /// stays relative to these descriptors, even if their pathnames are replaced.
@@ -310,6 +359,572 @@ impl ReleaseDirectory {
     }
 }
 
+/// A verified copy in a root-owned tree that is outside the attacker-writable
+/// download directory. systemd 262 canonicalizes a source path and reopens it
+/// later, including from systemd-import, so an fd or procfd pathname alone is
+/// not a security boundary.
+struct StagedRelease {
+    root: OwnedFd,
+    directory: OwnedFd,
+    path: PathBuf,
+    name: String,
+    live: bool,
+}
+
+impl StagedRelease {
+    fn create(
+        downloads_path: &Path,
+        release: &ReleaseDirectory,
+        verified: &VerifiedRelease,
+        limits: &DownloadLimits,
+    ) -> anyhow::Result<Self> {
+        use rustix::fs::{FlockOperation, Mode, OFlags};
+
+        anyhow::ensure!(
+            verified.artifacts.len() == 3,
+            "verified release has the wrong artifact count"
+        );
+        let parent_path = downloads_path
+            .parent()
+            .context("downloads directory has no parent for private staging")?;
+        let parent = open_secure_directory(parent_path)?;
+        match rustix::fs::mkdirat(&parent, SYSUPDATE_STAGING_ROOT, Mode::from(0o700)) {
+            Ok(()) => sync_directory(&parent)?,
+            Err(error) if error == rustix::io::Errno::EXIST => {}
+            Err(error) => return Err(error).context("creating private sysupdate staging root"),
+        }
+        let root = rustix::fs::openat(
+            &parent,
+            SYSUPDATE_STAGING_ROOT,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("opening private sysupdate staging root")?;
+        refuse_mount(&parent, SYSUPDATE_STAGING_ROOT, &root)?;
+        verify_private_directory_mode(&root, &[0o500, 0o700], "sysupdate staging root")?;
+        rustix::fs::flock(&root, FlockOperation::LockExclusive)
+            .context("locking private sysupdate staging root")?;
+        // Lock before making the root writable. Otherwise a concurrent
+        // upgrade could change it to 0700 while sysupdate is still reopening
+        // paths from the first upgrade.
+        rustix::fs::fchmod(&root, Mode::from(0o700))?;
+        remove_stale_sysupdate_stages(&root, &release.version)?;
+
+        let id = uuid::Uuid::new_v4();
+        let final_name = format!("{SYSUPDATE_STAGING_PREFIX}{id}");
+        let partial_name = format!("{final_name}{SYSUPDATE_STAGING_PARTIAL_SUFFIX}");
+        rustix::fs::mkdirat(&root, partial_name.as_str(), Mode::from(0o700))
+            .context("creating private sysupdate staging directory")?;
+        let directory = rustix::fs::openat(
+            &root,
+            partial_name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("opening private sysupdate staging directory")?;
+        refuse_mount(&root, partial_name.as_str(), &directory)?;
+        verify_private_directory(&directory, 0o700, "sysupdate staging directory")?;
+
+        let root_path = parent_path.join(SYSUPDATE_STAGING_ROOT);
+        let mut staged = Self {
+            root,
+            directory,
+            path: root_path.join(&partial_name),
+            name: partial_name,
+            live: true,
+        };
+        for artifact in &verified.artifacts {
+            staged.copy_artifact(release, artifact, limits.min_free_bytes)?;
+        }
+        sync_directory(&staged.directory)?;
+        rustix::fs::fchmod(&staged.directory, Mode::from(0o500))?;
+        sync_directory(&staged.directory)?;
+        staged.verify(verified)?;
+        rustix::fs::renameat(
+            &staged.root,
+            staged.name.as_str(),
+            &staged.root,
+            final_name.as_str(),
+        )
+        .context("publishing private sysupdate staging directory")?;
+        sync_directory(&staged.root)?;
+        staged.name = final_name;
+        staged.path = root_path.join(&staged.name);
+        same_directory_entry(&staged.root, &staged.name, &staged.directory)?;
+        rustix::fs::fchmod(&staged.root, Mode::from(0o500))?;
+        sync_directory(&staged.root)?;
+        Ok(staged)
+    }
+
+    fn copy_artifact(
+        &self,
+        release: &ReleaseDirectory,
+        artifact: &VerifiedArtifact,
+        min_free_bytes: u64,
+    ) -> anyhow::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+
+        anyhow::ensure!(
+            matches!(
+                expected_release_file(&release.version, &artifact.name),
+                Some(ReleaseFile::Uki | ReleaseFile::Store | ReleaseFile::Verity)
+            ),
+            "unexpected sysupdate artifact {:?}",
+            artifact.name
+        );
+        let source = rustix::fs::openat(
+            &release.directory,
+            artifact.name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening verified artifact {}", artifact.name))?;
+        verify_release_artifact(&source, artifact)?;
+        let destination = rustix::fs::openat(
+            &self.directory,
+            artifact.name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from(0o600),
+        )
+        .with_context(|| format!("creating staged artifact {}", artifact.name))?;
+
+        let reflinked = reflink(&destination, &source)?;
+        if !reflinked {
+            let source_stat = rustix::fs::fstat(&source)?;
+            let source_size = u64::try_from(source_stat.st_size)
+                .context("verified artifact has a negative size")?;
+            reserve_staging_space(&self.root, source_size, min_free_bytes, &artifact.name)?;
+            copy_sparse(&source, &destination, source_size)?;
+        }
+        let destination_file = std::fs::File::from(destination);
+        destination_file.sync_all()?;
+        rustix::fs::fchmod(&destination_file, Mode::from(0o400))?;
+        destination_file.sync_all()?;
+        verify_staged_artifact(destination_file.as_fd(), artifact)?;
+        Ok(())
+    }
+
+    fn verify(&self, verified: &VerifiedRelease) -> anyhow::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+
+        verify_private_directory_mode(&self.root, &[0o500, 0o700], "sysupdate staging root")?;
+        same_directory_entry(&self.root, &self.name, &self.directory)?;
+        verify_private_directory(
+            &self.directory,
+            0o500,
+            "published sysupdate staging directory",
+        )?;
+        validate_release_layout_subset(&self.directory, verified)?;
+        for artifact in &verified.artifacts {
+            let file = rustix::fs::openat(
+                &self.directory,
+                artifact.name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            verify_staged_artifact(file.as_fd(), artifact)?;
+        }
+        Ok(())
+    }
+
+    fn cleanup(mut self) -> anyhow::Result<()> {
+        let result = self.remove();
+        if result.is_ok() {
+            self.live = false;
+        }
+        result
+    }
+
+    fn remove(&mut self) -> anyhow::Result<()> {
+        rustix::fs::fchmod(&self.root, rustix::fs::Mode::from(0o700))?;
+        remove_sysupdate_stage(&self.root, &self.name, Some(&self.directory))?;
+        Ok(sync_directory(&self.root)?)
+    }
+}
+
+impl Drop for StagedRelease {
+    fn drop(&mut self) {
+        if self.live {
+            let _ = self.remove();
+        }
+    }
+}
+
+fn open_secure_directory(path: &Path) -> anyhow::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+
+    anyhow::ensure!(path.is_absolute(), "private staging path must be absolute");
+    let mut directory = rustix::fs::open(
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    verify_secure_ancestor(&directory, Path::new("/"))?;
+    for component in path.components() {
+        let name = match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => name,
+            Component::ParentDir | Component::Prefix(_) => {
+                anyhow::bail!("private staging path must not contain parent or platform prefixes")
+            }
+        };
+        directory = rustix::fs::openat(
+            &directory,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening secure staging ancestor {}", path.display()))?;
+        verify_secure_ancestor(&directory, path)?;
+    }
+    Ok(directory)
+}
+
+fn owner_is_trusted(uid: u32) -> bool {
+    if cfg!(test) {
+        uid == 0 || uid == rustix::process::geteuid().as_raw()
+    } else {
+        uid == 0 && rustix::process::geteuid().is_root()
+    }
+}
+
+fn verify_secure_ancestor(directory: &OwnedFd, path: &Path) -> anyhow::Result<()> {
+    use rustix::fs::FileType;
+
+    let stat = rustix::fs::fstat(directory)?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+        "secure staging ancestor {} is not a directory",
+        path.display()
+    );
+    anyhow::ensure!(
+        owner_is_trusted(stat.st_uid),
+        "secure staging ancestor {} has an untrusted owner",
+        path.display()
+    );
+    anyhow::ensure!(
+        stat.st_mode & 0o022 == 0,
+        "secure staging ancestor {} is group- or world-writable",
+        path.display()
+    );
+    Ok(())
+}
+
+fn verify_private_directory(directory: &OwnedFd, mode: u32, what: &str) -> anyhow::Result<()> {
+    verify_private_directory_mode(directory, &[mode], what)
+}
+
+fn verify_private_directory_mode(
+    directory: &OwnedFd,
+    modes: &[u32],
+    what: &str,
+) -> anyhow::Result<()> {
+    use rustix::fs::FileType;
+
+    let stat = rustix::fs::fstat(directory)?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+        "{what} is not a directory"
+    );
+    anyhow::ensure!(
+        owner_is_trusted(stat.st_uid),
+        "{what} has an untrusted owner"
+    );
+    anyhow::ensure!(
+        modes.contains(&(u32::from(stat.st_mode) & 0o7777)),
+        "{what} has an unsafe mode {:o}",
+        stat.st_mode & 0o7777,
+    );
+    anyhow::ensure!(stat.st_nlink >= 2, "{what} has an invalid link count");
+    Ok(())
+}
+
+fn verify_release_artifact(file: &OwnedFd, artifact: &VerifiedArtifact) -> anyhow::Result<()> {
+    use rustix::fs::FileType;
+
+    let stat = rustix::fs::fstat(file)?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+        "{} is not a regular file",
+        artifact.name
+    );
+    anyhow::ensure!(
+        owner_is_trusted(stat.st_uid),
+        "{} has an untrusted owner",
+        artifact.name
+    );
+    anyhow::ensure!(
+        stat.st_mode & 0o022 == 0,
+        "{} is group- or world-writable",
+        artifact.name
+    );
+    anyhow::ensure!(stat.st_nlink == 1, "{} has hard links", artifact.name);
+    anyhow::ensure!(
+        u64::try_from(stat.st_size).is_ok_and(|size| size <= artifact.max_bytes),
+        "{} exceeds its {}-byte limit",
+        artifact.name,
+        artifact.max_bytes
+    );
+    Ok(())
+}
+
+fn verify_staged_artifact(
+    file: std::os::fd::BorrowedFd<'_>,
+    artifact: &VerifiedArtifact,
+) -> anyhow::Result<()> {
+    use rustix::fs::FileType;
+    use std::io::{Read as _, Seek as _};
+
+    let before = rustix::fs::fstat(file)?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(before.st_mode) == FileType::RegularFile,
+        "staged {} is not a regular file",
+        artifact.name
+    );
+    anyhow::ensure!(
+        owner_is_trusted(before.st_uid),
+        "staged {} has an untrusted owner",
+        artifact.name
+    );
+    anyhow::ensure!(
+        before.st_mode & 0o7777 == 0o400,
+        "staged {} is not mode 0400",
+        artifact.name
+    );
+    anyhow::ensure!(
+        before.st_nlink == 1,
+        "staged {} has hard links",
+        artifact.name
+    );
+    anyhow::ensure!(
+        u64::try_from(before.st_size).is_ok_and(|size| size <= artifact.max_bytes),
+        "staged {} exceeds its {}-byte limit",
+        artifact.name,
+        artifact.max_bytes
+    );
+    let mut reader = std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(file, 0)?);
+    reader.rewind()?;
+    let mut hash = Sha256::new();
+    let mut bytes = 0_u64;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(read as u64)
+            .context("staged artifact size overflow")?;
+        anyhow::ensure!(
+            bytes <= artifact.max_bytes,
+            "staged {} exceeds its {}-byte limit",
+            artifact.name,
+            artifact.max_bytes
+        );
+        hash.update(&buffer[..read]);
+    }
+    let after = rustix::fs::fstat(file)?;
+    anyhow::ensure!(
+        before.st_dev == after.st_dev
+            && before.st_ino == after.st_ino
+            && before.st_size == after.st_size
+            && before.st_mtime == after.st_mtime
+            && before.st_mtime_nsec == after.st_mtime_nsec,
+        "staged {} changed while it was hashed",
+        artifact.name
+    );
+    let actual = data_encoding::HEXLOWER.encode(&hash.finalize());
+    anyhow::ensure!(
+        actual == artifact.hash,
+        "staged {} does not match signed SHA256SUMS",
+        artifact.name
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn reflink(destination: &OwnedFd, source: &OwnedFd) -> anyhow::Result<bool> {
+    match rustix::fs::ioctl_ficlone(destination, source) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                error,
+                rustix::io::Errno::XDEV
+                    | rustix::io::Errno::NOTSUP
+                    | rustix::io::Errno::INVAL
+                    | rustix::io::Errno::NOSYS
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error).context("reflinking a sysupdate artifact"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reflink(_destination: &OwnedFd, _source: &OwnedFd) -> anyhow::Result<bool> {
+    Ok(false)
+}
+
+fn reserve_staging_space(
+    directory: &OwnedFd,
+    bytes: u64,
+    min_free_bytes: u64,
+    name: &str,
+) -> anyhow::Result<()> {
+    let stats = rustix::fs::fstatvfs(directory)?;
+    let available = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let required = min_free_bytes
+        .checked_add(bytes)
+        .context("staging reservation overflow")?;
+    anyhow::ensure!(
+        available >= required,
+        "staging {name} needs {bytes} bytes plus the {min_free_bytes}-byte free-space reserve, but only {available} bytes are available"
+    );
+    Ok(())
+}
+
+fn copy_sparse(source: &OwnedFd, destination: &OwnedFd, size: u64) -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+    let mut source = std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(source, 0)?);
+    let mut destination = std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(destination, 0)?);
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        copied = copied
+            .checked_add(read as u64)
+            .context("artifact size overflow while copying")?;
+        anyhow::ensure!(copied <= size, "artifact grew while it was copied");
+        if buffer[..read].iter().all(|byte| *byte == 0) {
+            destination.seek(SeekFrom::Current(read as i64))?;
+        } else {
+            destination.write_all(&buffer[..read])?;
+        }
+    }
+    anyhow::ensure!(copied == size, "artifact changed size while it was copied");
+    destination.set_len(size)?;
+    Ok(())
+}
+
+fn validate_release_layout_subset(
+    directory: &OwnedFd,
+    verified: &VerifiedRelease,
+) -> anyhow::Result<()> {
+    use rustix::fs::{AtFlags, FileType};
+
+    let mut seen = vec![false; verified.artifacts.len()];
+    for entry in rustix::fs::Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let text = name.to_str().context("staged artifact name is not UTF-8")?;
+        let index = verified
+            .artifacts
+            .iter()
+            .position(|artifact| artifact.name == text)
+            .with_context(|| format!("unexpected staged artifact {text:?}"))?;
+        anyhow::ensure!(!seen[index], "duplicate staged artifact {text:?}");
+        seen[index] = true;
+        let stat = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        anyhow::ensure!(
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+            "staged artifact {text:?} is not a regular file"
+        );
+    }
+    anyhow::ensure!(
+        seen.into_iter().all(|value| value),
+        "private sysupdate stage is incomplete"
+    );
+    Ok(())
+}
+
+fn remove_stale_sysupdate_stages(root: &OwnedFd, version: &ReleaseVersion) -> anyhow::Result<()> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let name = name
+            .to_str()
+            .context("sysupdate staging entry name is not UTF-8")?;
+        anyhow::ensure!(
+            valid_sysupdate_stage_name(name),
+            "unexpected entry in private sysupdate staging root"
+        );
+        names.push(name.to_owned());
+    }
+    for name in names {
+        remove_sysupdate_stage(root, &name, None)
+            .with_context(|| format!("removing stale sysupdate stage for {}", version.as_str()))?;
+    }
+    Ok(())
+}
+
+fn valid_sysupdate_stage_name(name: &str) -> bool {
+    let id = name
+        .strip_prefix(SYSUPDATE_STAGING_PREFIX)
+        .and_then(|name| {
+            name.strip_suffix(SYSUPDATE_STAGING_PARTIAL_SUFFIX)
+                .or(Some(name))
+        });
+    id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+fn remove_sysupdate_stage(
+    root: &OwnedFd,
+    name: &str,
+    expected: Option<&OwnedFd>,
+) -> anyhow::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
+    anyhow::ensure!(
+        valid_sysupdate_stage_name(name),
+        "invalid sysupdate staging name"
+    );
+    let directory = match rustix::fs::openat(
+        root,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(directory) => directory,
+        Err(error) if error == rustix::io::Errno::NOENT => return Ok(()),
+        Err(error) => return Err(error).context("opening sysupdate stage for cleanup"),
+    };
+    refuse_mount(root, name, &directory)?;
+    if let Some(expected) = expected {
+        same_directory(expected, &directory)?;
+    }
+    verify_secure_ancestor(&directory, Path::new(name))?;
+    rustix::fs::fchmod(&directory, Mode::from(0o700))?;
+    for entry in rustix::fs::Dir::read_from(&directory)? {
+        let entry = entry?;
+        let entry_name = entry.file_name();
+        if entry_name.to_bytes() == b"." || entry_name.to_bytes() == b".." {
+            continue;
+        }
+        let stat = rustix::fs::statat(&directory, entry_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        anyhow::ensure!(
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+            "unexpected non-file in sysupdate stage"
+        );
+        anyhow::ensure!(stat.st_nlink == 1, "hard-linked file in sysupdate stage");
+        rustix::fs::unlinkat(&directory, entry_name, AtFlags::empty())?;
+    }
+    same_directory_entry(root, name, &directory)?;
+    rustix::fs::unlinkat(root, name, AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct PartialFile {
     directory: OwnedFd,
@@ -345,6 +960,17 @@ impl StagedDownload {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+
+    fn read_limited(&self, max: usize) -> io::Result<Vec<u8>> {
+        let length = self.file.metadata()?.len();
+        if length > max as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("artifact exceeds its {max}-byte verification limit"),
+            ));
+        }
+        self.read()
     }
 
     fn publish(mut self, release: &ReleaseDirectory, name: &str) -> Result<(), ApiError> {
@@ -796,18 +1422,25 @@ impl Drop for DiskReservation {
 
 /// Download the release into `release` and verify its signature, artifact
 /// hashes, and signed-image policy before publishing any staged file.
+struct ReleaseTrust<'a> {
+    operator_keys: &'a [String],
+    secure_boot_certificate: &'a [u8],
+    pcr_public_key: &'a [u8],
+    architecture: &'a str,
+}
+
 async fn fetch(
     url: &str,
     version: &ReleaseVersion,
     release: &ReleaseDirectory,
-    trusted: &[String],
     limits: &DownloadLimits,
-) -> Result<(), ApiError> {
+    trust: &ReleaseTrust<'_>,
+) -> Result<VerifiedRelease, ApiError> {
     remove_stale_partials(&release.directory).map_err(internal)?;
     let base = release_url(url)?;
     let http = release_client(&base, limits)?;
     let context = DownloadContext::new(Arc::new(FilesystemFreeSpace));
-    let operation = fetch_bounded(&http, &base, version, release, trusted, limits, context);
+    let operation = fetch_bounded(&http, &base, version, release, limits, context, trust);
     tokio::time::timeout(limits.total_timeout, operation)
         .await
         .map_err(|_| bad_gateway("release download exceeded its total time limit"))?
@@ -818,10 +1451,10 @@ async fn fetch_bounded(
     base: &reqwest::Url,
     version: &ReleaseVersion,
     release: &ReleaseDirectory,
-    trusted: &[String],
     limits: &DownloadLimits,
     context: Arc<DownloadContext>,
-) -> Result<(), ApiError> {
+    trust: &ReleaseTrust<'_>,
+) -> Result<VerifiedRelease, ApiError> {
     let sums_file = download(
         http,
         base,
@@ -856,37 +1489,26 @@ async fn fetch_bounded(
             ApiError::new(StatusCode::FORBIDDEN, format!("SHA256SUMS.sig: {error}"))
         })?;
     verify_signature(
-        trusted,
+        trust.operator_keys,
         &sig.signer,
         &sig.signature,
         &release_message(&sums),
         "release's SHA256SUMS",
     )?;
 
-    let sums_text = String::from_utf8_lossy(&sums);
-    let entries: Vec<(String, &str)> = sums_text
-        .lines()
-        .filter_map(|line| {
-            let (hash, file) = line.split_once(char::is_whitespace)?;
-            (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| {
-                (
-                    hash.to_ascii_lowercase(),
-                    file.trim_start().trim_start_matches('*'),
-                )
-            })
-        })
-        .collect();
+    let entries = parse_release_manifest(&sums)
+        .map_err(|error| bad_gateway(format!("release SHA256SUMS: {error}")))?;
     let prefix = format!("anastro_{}_", version.as_str());
     let image = |kind: &str| {
         let suffix = format!(".{kind}.raw");
         entries
-            .iter()
-            .find(|(_, file)| {
+            .entries()
+            .find(|(file, _)| {
                 file.strip_prefix(&prefix)
                     .and_then(|rest| rest.strip_suffix(&suffix))
                     .is_some_and(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
             })
-            .map(|(_, file)| file.to_string())
+            .map(|(file, _)| file.to_string())
             .unwrap_or_else(|| format!("{prefix}<uuid>{suffix}"))
     };
     let names = [
@@ -899,8 +1521,8 @@ async fn fetch_bounded(
         .into_iter()
         .map(|name| {
             let hash = entries
-                .iter()
-                .find_map(|(hash, file)| (*file == name).then(|| hash.clone()))
+                .get(&name)
+                .map(str::to_owned)
                 .ok_or_else(|| bad_gateway(format!("{name} isn't in the release's SHA256SUMS")))?;
             let max_bytes = if name == RELEASE_SECURITY_FILE {
                 limits.max_manifest_bytes
@@ -911,6 +1533,17 @@ async fn fetch_bounded(
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
 
+    let verified = VerifiedRelease {
+        artifacts: wanted
+            .iter()
+            .filter(|(name, _, _)| name != RELEASE_SECURITY_FILE)
+            .map(|(name, hash, max_bytes)| VerifiedArtifact {
+                name: name.clone(),
+                hash: hash.clone(),
+                max_bytes: *max_bytes,
+            })
+            .collect(),
+    };
     let downloads = stream::iter(wanted.into_iter().map(|(name, wanted_hash, max_bytes)| {
         let context = Arc::clone(&context);
         async move {
@@ -937,15 +1570,30 @@ async fn fetch_bounded(
         .1
         .read()
         .map_err(internal)?;
-    validate_release_security(&sums, &security, Some(version.as_str()))
-        .map_err(|error| bad_gateway(format!("release image security: {error}")))?;
+    let uki = artifacts
+        .iter()
+        .find(|(name, _)| name == &format!("anastro_{}.efi", version.as_str()))
+        .expect("required UKI was downloaded")
+        .1
+        .read_limited(MAX_UKI_BYTES)
+        .map_err(|error| bad_gateway(format!("release UKI: {error}")))?;
+    validate_release_security(
+        &sums,
+        &security,
+        &uki,
+        trust.secure_boot_certificate,
+        trust.pcr_public_key,
+        Some(version.as_str()),
+        Some(trust.architecture),
+    )
+    .map_err(|error| bad_gateway(format!("release image security: {error}")))?;
 
     sums_file.publish(release, "SHA256SUMS")?;
     sig_file.publish(release, "SHA256SUMS.sig")?;
     for (name, staged) in artifacts {
         staged.publish(release, &name)?;
     }
-    Ok(())
+    Ok(verified)
 }
 
 async fn download(
@@ -1117,75 +1765,110 @@ fn check_headers(
     Ok(())
 }
 
-#[cfg(test)]
-mod release_security_tests {
-    use super::*;
-
-    #[test]
-    fn release_admission_rejects_unsigned_or_incomplete_images() {
-        let hash = "a".repeat(64);
-        let sums = format!(
-            "{hash}  anastro_4.efi\n{}  {RELEASE_SECURITY_FILE}\n",
-            "b".repeat(64)
-        );
-        let valid = format!(
-            r#"{{"format":1,"version":"4","secure_boot":true,"pcrs":[7,11],"epoch":2,"policy_refs":["anastro-epoch-1","anastro-epoch-2"],"uki":"anastro_4.efi","uki_sha256":"{hash}"}}"#
-        );
-        assert!(validate_release_security(sums.as_bytes(), valid.as_bytes(), Some("4")).is_ok());
-        assert!(
-            validate_release_security(
-                format!("{sums}{}  UNSIGNED-SIGNING-INPUT\n", "c".repeat(64)).as_bytes(),
-                valid.as_bytes(),
-                Some("4")
-            )
-            .is_err()
-        );
-        assert!(
-            validate_release_security(
-                sums.as_bytes(),
-                valid.replace("[7,11]", "[7]").as_bytes(),
-                Some("4")
-            )
-            .is_err()
-        );
-    }
-}
-
 /// Write the checked release with systemd-sysupdate.
 async fn write(
     layout: &Layout,
-    release: &ReleaseDirectory,
+    release: ReleaseDirectory,
+    verified: VerifiedRelease,
+    limits: &DownloadLimits,
     disk: &Path,
     version: &str,
-) -> Result<(), ApiError> {
-    let dir = layout.run_dir.join("sysupdate.d");
-    run_sysupdate(&layout.sysupdate, &dir, release, disk, version).await
+) -> (Result<(), ApiError>, anyhow::Result<()>) {
+    let sysupdate = layout.sysupdate.clone();
+    let definitions = layout.run_dir.join("sysupdate.d");
+    let downloads = layout.downloads.clone();
+    let disk = disk.to_owned();
+    let version = version.to_owned();
+    let limits = *limits;
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let written = match StagedRelease::create(&downloads, &release, &verified, &limits) {
+            Ok(staged) => {
+                let result = run_sysupdate(
+                    &sysupdate,
+                    &definitions,
+                    &staged,
+                    &verified,
+                    &disk,
+                    &version,
+                    &mut sender,
+                )
+                .await;
+                let cleanup = staged.cleanup();
+                result.and_then(|()| cleanup.map_err(internal))
+            }
+            Err(error) => Err(internal(format!("staging the verified release: {error:#}"))),
+        };
+        let cleaned = release.cleanup();
+        let _ = sender.send((written, cleaned));
+    });
+    receiver.await.unwrap_or_else(|_| {
+        (
+            Err(internal("the sysupdate supervisor stopped unexpectedly")),
+            Err(anyhow::anyhow!("release cleanup result was lost")),
+        )
+    })
 }
 
 async fn run_sysupdate(
     sysupdate: &Path,
     definitions: &Path,
-    release: &ReleaseDirectory,
+    release: &StagedRelease,
+    verified: &VerifiedRelease,
     disk: &Path,
     version: &str,
+    completion: &mut tokio::sync::oneshot::Sender<(Result<(), ApiError>, anyhow::Result<()>)>,
 ) -> Result<(), ApiError> {
-    // Keep the checked directory behind fd 0 in sysupdate. `Stdio` performs
-    // the child-only remapping across exec, while both the original and this
-    // duplicate remain close-on-exec in this multithreaded parent.
-    let inherited = rustix::io::fcntl_dupfd_cloexec(&release.directory, 0).map_err(internal)?;
-    write_transfers(definitions, Path::new(SYSUPDATE_RELEASE_SOURCE), disk).map_err(internal)?;
-    let out = Command::new(sysupdate)
+    use rustix::process::{Pid, Signal};
+
+    verify_private_directory(&release.root, 0o500, "locked sysupdate staging root")
+        .map_err(internal)?;
+    release.verify(verified).map_err(internal)?;
+    write_transfers(definitions, &release.path, disk).map_err(internal)?;
+    if completion.is_closed() {
+        return Err(internal("systemd-sysupdate was cancelled before spawn"));
+    }
+    let child = Command::new(sysupdate)
         .arg(format!("--definitions={}", definitions.display()))
         .args(["update", version])
-        .stdin(std::process::Stdio::from(inherited))
-        .output()
-        .await
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0)
+        .spawn()
         .map_err(|e| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("systemd-sysupdate: {e}"),
             )
         })?;
+    let pid = child
+        .id()
+        .and_then(|pid| Pid::from_raw(pid as i32))
+        .ok_or_else(|| internal("systemd-sysupdate has no process id"))?;
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    let out = tokio::select! {
+        out = &mut output => out.map_err(internal)?,
+        () = completion.closed() => {
+            let _ = rustix::process::kill_process_group(pid, Signal::TERM);
+            match tokio::time::timeout(Duration::from_secs(5), &mut output).await {
+                Ok(out) => { let _ = out; }
+                Err(_) => {
+                    let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+                    let _ = output.await;
+                }
+            }
+            wait_for_process_group(pid).await.map_err(internal)?;
+            return Err(internal("systemd-sysupdate was cancelled"));
+        }
+    };
+    if rustix::process::test_kill_process_group(pid).is_ok() {
+        let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+        wait_for_process_group(pid).await.map_err(internal)?;
+        return Err(internal("systemd-sysupdate left a helper running"));
+    }
     if !out.status.success() {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -1196,6 +1879,22 @@ async fn run_sysupdate(
         ));
     }
     Ok(())
+}
+
+async fn wait_for_process_group(pid: rustix::process::Pid) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match rustix::process::test_kill_process_group(pid) {
+            Err(error) if error == rustix::io::Errno::SRCH => return Ok(()),
+            Ok(()) | Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(()) => anyhow::bail!("systemd-sysupdate process group {pid} did not exit"),
+            Err(error) => {
+                return Err(error).context("checking the systemd-sysupdate process group");
+            }
+        }
+    }
 }
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
@@ -1248,8 +1947,7 @@ fn write_transfers(dir: &Path, release: &Path, disk: &Path) -> anyhow::Result<()
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read as _, Write as _};
-    use std::os::fd::AsFd as _;
+    use std::io::Write as _;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
@@ -1279,6 +1977,40 @@ mod tests {
                 .unwrap()
                 .write_all(b"release")
                 .unwrap();
+        }
+    }
+
+    fn verified_artifacts(release: &ReleaseDirectory) -> VerifiedRelease {
+        VerifiedRelease {
+            artifacts: [
+                format!("anastro_{}.efi", release.version.as_str()),
+                artifact(&release.version, "store"),
+                artifact(&release.version, "verity"),
+            ]
+            .into_iter()
+            .map(|name| VerifiedArtifact {
+                name,
+                hash: data_encoding::HEXLOWER.encode(&Sha256::digest(b"release")),
+                max_bytes: 1024,
+            })
+            .collect(),
+        }
+    }
+
+    fn staging_limits() -> DownloadLimits {
+        DownloadLimits {
+            max_artifact_bytes: 1024,
+            max_release_bytes: 4096,
+            max_manifest_bytes: 1024,
+            min_free_bytes: 1,
+            connect_timeout: Duration::from_secs(1),
+            first_byte_timeout: Duration::from_secs(1),
+            idle_timeout: Duration::from_secs(1),
+            total_timeout: Duration::from_secs(1),
+            max_redirects: 0,
+            max_concurrent: 1,
+            max_headers: 16,
+            max_header_bytes: 1024,
         }
     }
 
@@ -1492,33 +2224,23 @@ mod tests {
             return;
         };
         let definitions = PathBuf::from(definitions);
+        let mut source = None;
         for transfer in ["10-uki.transfer", "15-verity.transfer", "20-store.transfer"] {
             let text = std::fs::read_to_string(definitions.join(transfer)).unwrap();
-            assert!(text.contains(&format!(
-                "[Source]\nType=regular-file\nPath={SYSUPDATE_RELEASE_SOURCE}\n"
-            )));
+            let path = text
+                .lines()
+                .find_map(|line| line.strip_prefix("Path="))
+                .unwrap();
+            assert_eq!(source.get_or_insert_with(|| path.to_owned()), path);
         }
 
-        let stdin = std::io::stdin();
-        let flags = rustix::io::fcntl_getfd(&stdin).unwrap();
-        assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
+        let source = PathBuf::from(source.unwrap());
         for name in [
             format!("anastro_{}.efi", version().as_str()),
             artifact(&version(), "store"),
             artifact(&version(), "verity"),
         ] {
-            let fd = rustix::fs::openat(
-                stdin.as_fd(),
-                name,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .unwrap();
-            let mut bytes = Vec::new();
-            std::fs::File::from(fd).read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes, b"release");
+            assert_eq!(std::fs::read(source.join(name)).unwrap(), b"release");
         }
         std::fs::write(definitions.join("observed"), b"verified release").unwrap();
     }
@@ -1531,11 +2253,9 @@ mod tests {
         let moved = root.join("moved-downloads");
         let release = ReleaseDirectory::create(&downloads, &version()).unwrap();
         write_artifacts(&release);
-        assert!(
-            rustix::io::fcntl_getfd(&release.directory)
-                .unwrap()
-                .contains(rustix::io::FdFlags::CLOEXEC)
-        );
+        let verified = verified_artifacts(&release);
+        let staged =
+            StagedRelease::create(&downloads, &release, &verified, &staging_limits()).unwrap();
 
         std::fs::rename(&downloads, &moved).unwrap();
         let replacement = downloads.join(version().as_str());
@@ -1547,6 +2267,16 @@ mod tests {
         ] {
             std::fs::write(replacement.join(name), b"unverified replacement").unwrap();
         }
+        let parked = root.join("parked-attacker-downloads");
+        let parked_release = parked.join(version().as_str());
+        std::fs::create_dir_all(&parked_release).unwrap();
+        for name in [
+            format!("anastro_{}.efi", version().as_str()),
+            artifact(&version(), "store"),
+            artifact(&version(), "verity"),
+        ] {
+            std::fs::write(parked_release.join(name), b"other unverified replacement").unwrap();
+        }
 
         let helper = root.join("test-helper");
         symlink(std::env::current_exe().unwrap(), &helper).unwrap();
@@ -1556,6 +2286,7 @@ mod tests {
             "#!/bin/sh\n\
              set -eu\n\
              test \"$2\" = update\n\
+             sleep 0.05\n\
              export ANASTRO_FAKE_SYSUPDATE_DEFINITIONS=\"${1#--definitions=}\"\n\
              exec \"$(dirname \"$0\")/test-helper\" --exact \
              node::upgrade::tests::fake_sysupdate_child --nocapture\n",
@@ -1563,33 +2294,109 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&sysupdate, std::fs::Permissions::from_mode(0o700)).unwrap();
         let definitions = root.join("run/sysupdate.d");
+        let swapping = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let swap_flag = Arc::clone(&swapping);
+        let swap_downloads = downloads.clone();
+        let mut parked_path = parked;
+        let mut scratch_path = root.join("attacker-swap-scratch");
+        let swapper = std::thread::spawn(move || {
+            while swap_flag.load(Ordering::Relaxed) {
+                std::fs::rename(&swap_downloads, &scratch_path).unwrap();
+                std::fs::rename(&parked_path, &swap_downloads).unwrap();
+                std::mem::swap(&mut parked_path, &mut scratch_path);
+            }
+            parked_path
+        });
 
+        let (mut completion, receiver) = tokio::sync::oneshot::channel();
         run_sysupdate(
             &sysupdate,
             &definitions,
-            &release,
+            &staged,
+            &verified,
             Path::new("/dev/fake-disk"),
             version().as_str(),
+            &mut completion,
         )
         .await
         .unwrap();
+        drop(receiver);
+        swapping.store(false, Ordering::Relaxed);
+        let parked = swapper.join().unwrap();
 
         assert_eq!(
             std::fs::read_to_string(definitions.join("observed")).unwrap(),
             "verified release"
         );
-        assert!(
-            rustix::io::fcntl_getfd(&release.directory)
-                .unwrap()
-                .contains(rustix::io::FdFlags::CLOEXEC)
-        );
+        staged.cleanup().unwrap();
+        std::fs::remove_dir_all(&downloads).unwrap();
+        std::fs::remove_dir_all(parked).unwrap();
+        std::fs::rename(&moved, &downloads).unwrap();
+        release.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_sysupdate_kills_and_waits_for_its_helper_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp_root(&temp);
+        let downloads = root.join("downloads");
+        let release = ReleaseDirectory::create(&downloads, &version()).unwrap();
+        write_artifacts(&release);
+        let verified = verified_artifacts(&release);
+        let staged =
+            StagedRelease::create(&downloads, &release, &verified, &staging_limits()).unwrap();
+        let sysupdate = root.join("fake-sysupdate");
+        std::fs::write(
+            &sysupdate,
+            "#!/bin/sh\n\
+             set -eu\n\
+             definitions=${1#--definitions=}\n\
+             (sleep 1; printf escaped > \"$definitions/helper-escaped\") &\n\
+             printf started > \"$definitions/started\"\n\
+             wait\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sysupdate, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let definitions = root.join("run/sysupdate.d");
+        let started = definitions.join("started");
+        let escaped = definitions.join("helper-escaped");
+        let (mut completion, receiver) = tokio::sync::oneshot::channel();
+        let release_version = version();
+        let error = {
+            let operation = run_sysupdate(
+                &sysupdate,
+                &definitions,
+                &staged,
+                &verified,
+                Path::new("/dev/fake-disk"),
+                release_version.as_str(),
+                &mut completion,
+            );
+            tokio::pin!(operation);
+            loop {
+                tokio::select! {
+                    result = &mut operation => panic!("sysupdate exited before cancellation: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if started.exists() { break; }
+                    }
+                }
+            }
+            drop(receiver);
+            operation.as_mut().await.unwrap_err()
+        };
+        assert!(error.detail.unwrap().contains("cancelled"));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!escaped.exists());
+        assert!(staged.path.exists());
+        staged.cleanup().unwrap();
+        release.cleanup().unwrap();
     }
 }
 
 #[cfg(test)]
 mod download_tests {
     use std::collections::HashMap;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use anastro_iroh_transport::SecretKey;
     use axum::body::Body;
@@ -1930,13 +2737,19 @@ mod download_tests {
         let mut limits = limits();
         limits.idle_timeout = Duration::from_secs(10);
         limits.total_timeout = Duration::from_millis(30);
+        let trust = ReleaseTrust {
+            operator_keys: &[],
+            secure_boot_certificate: b"",
+            pcr_public_key: b"",
+            architecture: "x86_64",
+        };
 
         let error = fetch(
             base.as_str(),
             &ReleaseVersion::parse("7").unwrap(),
             &release,
-            &[],
             &limits,
+            &trust,
         )
         .await
         .unwrap_err();
@@ -2052,10 +2865,10 @@ mod download_tests {
     ) -> (HashMap<String, Vec<u8>>, String) {
         let version = "7";
         let uuid = "00000000-0000-0000-0000-000000000001";
-        let uki = b"uki".to_vec();
+        let uki = include_bytes!("../../../config/tests/signed-uki-x86_64.efi").to_vec();
         let uki_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&uki));
         let mut security = format!(
-            r#"{{"format":1,"version":"{version}","secure_boot":true,"pcrs":[7,11],"epoch":2,"policy_refs":["anastro-epoch-1","anastro-epoch-2"],"uki":"anastro_{version}.efi","uki_sha256":"{uki_hash}"}}"#
+            r#"{{"format":2,"version":"{version}","secure_boot":true,"pcrs":[7,11],"epoch":1,"policy_refs":["anastro-epoch-1"],"uki":"anastro_{version}.efi","uki_sha256":"{uki_hash}","architecture":"x86_64","secure_boot_certificate_sha256":"0062eb4bce2d3b852916020d71087c22611b27394e60927ff5fbfaa9660ed482","pcr_public_key_sha256":"bf934d16de703a06e50a36850868c3d2e9f2940c2c6d15fe5924143ca1d6edf9"}}"#
         )
         .into_bytes();
         security.extend(std::iter::repeat_n(b' ', security_padding));
@@ -2111,7 +2924,7 @@ mod download_tests {
         signer: String,
         limits: &DownloadLimits,
     ) -> (
-        Result<(), ApiError>,
+        Result<VerifiedRelease, ApiError>,
         ReleaseDirectory,
         JoinHandle<()>,
         tempfile::TempDir,
@@ -2121,14 +2934,23 @@ mod download_tests {
         let release = test_release(&temp);
         let client = release_client(&base, limits).unwrap();
         let context = DownloadContext::new(Arc::new(FixedFree(1 << 20)));
+        let operator_keys = [signer];
+        let trust = ReleaseTrust {
+            operator_keys: &operator_keys,
+            secure_boot_certificate: include_bytes!("../../../../nix/dev/secureboot/public/db.crt"),
+            pcr_public_key: include_bytes!(
+                "../../../../nix/dev/secureboot/public/tpm2-pcr-public-key.pem"
+            ),
+            architecture: "x86_64",
+        };
         let result = fetch_bounded(
             &client,
             &base,
             &ReleaseVersion::parse("7").unwrap(),
             &release,
-            &[signer],
             limits,
             context,
+            &trust,
         )
         .await;
         (result, release, server, temp)
@@ -2142,9 +2964,195 @@ mod download_tests {
         result.unwrap();
         assert_eq!(
             std::fs::read(release.path().join("anastro_7.efi")).unwrap(),
-            b"uki"
+            include_bytes!("../../../config/tests/signed-uki-x86_64.efi")
         );
         assert!(release.path().join(RELEASE_SECURITY_FILE).is_file());
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[test]
+    fn verified_uki_sysupdate_child() {
+        let Some(definitions) = std::env::var_os("ANASTRO_VERIFIED_UKI_SYSUPDATE_DEFINITIONS")
+        else {
+            return;
+        };
+        let definitions = PathBuf::from(definitions);
+        let mut source = None;
+        for transfer in ["10-uki.transfer", "15-verity.transfer", "20-store.transfer"] {
+            let text = std::fs::read_to_string(definitions.join(transfer)).unwrap();
+            let path = text
+                .lines()
+                .find_map(|line| line.strip_prefix("Path="))
+                .unwrap();
+            assert_eq!(source.get_or_insert_with(|| path.to_owned()), path);
+        }
+
+        let source = PathBuf::from(source.unwrap());
+        assert!(
+            source
+                .parent()
+                .is_some_and(|parent| parent.ends_with(SYSUPDATE_STAGING_ROOT)),
+            "sysupdate source escaped the private stage: {}",
+            source.display()
+        );
+        assert!(
+            source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(SYSUPDATE_STAGING_PREFIX)),
+            "sysupdate source is not a published stage: {}",
+            source.display()
+        );
+        assert_eq!(
+            std::fs::read(source.join("anastro_7.efi")).unwrap(),
+            include_bytes!("../../../config/tests/signed-uki-x86_64.efi")
+        );
+        assert_eq!(
+            std::fs::read(source.join("anastro_7_00000000-0000-0000-0000-000000000001.store.raw"))
+                .unwrap(),
+            b"store"
+        );
+        assert_eq!(
+            std::fs::read(source.join("anastro_7_00000000-0000-0000-0000-000000000001.verity.raw"))
+                .unwrap(),
+            b"verity"
+        );
+        std::fs::write(
+            definitions.join("observed-verified-uki"),
+            source.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_uki_bytes_are_pinned_before_sysupdate_reopens_paths() {
+        let (files, signer) = signed_release(true, false, 0);
+        let limits = release_limits();
+        let (result, release, server, temp) = fetch_test_release(files, signer, &limits).await;
+        let verified = result.expect("the real signed UKI must pass M7 admission");
+        let root = temp.path().canonicalize().unwrap();
+        let downloads = root.join("downloads");
+        let moved = root.join("verified-downloads");
+        let staged = StagedRelease::create(&downloads, &release, &verified, &limits)
+            .expect("M8 must stage the admitted descriptors and hashes");
+
+        std::fs::rename(&downloads, &moved).unwrap();
+        let attacker_release = downloads.join("7");
+        std::fs::create_dir_all(&attacker_release).unwrap();
+        for name in [
+            "anastro_7.efi",
+            "anastro_7_00000000-0000-0000-0000-000000000001.store.raw",
+            "anastro_7_00000000-0000-0000-0000-000000000001.verity.raw",
+        ] {
+            std::fs::write(attacker_release.join(name), b"attacker replacement").unwrap();
+        }
+
+        let helper = root.join("verified-uki-test-helper");
+        symlink(std::env::current_exe().unwrap(), &helper).unwrap();
+        let sysupdate = root.join("fake-verified-uki-sysupdate");
+        std::fs::write(
+            &sysupdate,
+            "#!/bin/sh\n\
+             set -eu\n\
+             test \"$2\" = update\n\
+             export ANASTRO_VERIFIED_UKI_SYSUPDATE_DEFINITIONS=\"${1#--definitions=}\"\n\
+             exec \"$(dirname \"$0\")/verified-uki-test-helper\" --exact \
+             node::upgrade::download_tests::verified_uki_sysupdate_child --nocapture\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sysupdate, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let definitions = root.join("run/verified-uki-sysupdate.d");
+        let (mut completion, receiver) = tokio::sync::oneshot::channel();
+
+        run_sysupdate(
+            &sysupdate,
+            &definitions,
+            &staged,
+            &verified,
+            Path::new("/dev/fake-disk"),
+            "7",
+            &mut completion,
+        )
+        .await
+        .unwrap();
+        drop(receiver);
+
+        let observed = std::fs::read_to_string(definitions.join("observed-verified-uki")).unwrap();
+        assert_eq!(Path::new(&observed), staged.path);
+        assert!(!observed.starts_with(downloads.to_str().unwrap()));
+        staged.cleanup().unwrap();
+        std::fs::remove_dir_all(&downloads).unwrap();
+        std::fs::rename(&moved, &downloads).unwrap();
+        release.cleanup().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn duplicate_manifest_names_are_rejected_consistently() {
+        let (mut files, _) = signed_release(true, false, 0);
+        let mut sums = String::from_utf8(files.remove("SHA256SUMS").unwrap()).unwrap();
+        sums.push_str(&format!("{}  anastro_7.efi\n", "0".repeat(64)));
+        let key = SecretKey::generate();
+        let signature = ReleaseSignature {
+            signer: key.public().to_string(),
+            signature: data_encoding::HEXLOWER
+                .encode(&key.sign(&release_message(sums.as_bytes())).to_bytes()),
+        };
+        files.insert("SHA256SUMS".into(), sums.into_bytes());
+        files.insert(
+            "SHA256SUMS.sig".into(),
+            serde_json::to_vec(&signature).unwrap(),
+        );
+        let (result, release, server, _temp) =
+            fetch_test_release(files, signature.signer, &release_limits()).await;
+        let message = result.unwrap_err().detail.unwrap();
+        assert!(message.contains("duplicate artifact"), "{message}");
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn operator_signature_cannot_authorize_arbitrary_uki_bytes() {
+        let (mut files, _) = signed_release(true, false, 0);
+        let uki = b"uki".to_vec();
+        let uki_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&uki));
+        files.insert("anastro_7.efi".into(), uki);
+        let mut security: serde_json::Value =
+            serde_json::from_slice(&files[RELEASE_SECURITY_FILE]).unwrap();
+        security["uki_sha256"] = serde_json::Value::String(uki_hash);
+        files.insert(
+            RELEASE_SECURITY_FILE.into(),
+            serde_json::to_vec(&security).unwrap(),
+        );
+        let mut sums = String::new();
+        for name in [
+            "anastro_7.efi",
+            "anastro_7_00000000-0000-0000-0000-000000000001.store.raw",
+            "anastro_7_00000000-0000-0000-0000-000000000001.verity.raw",
+            RELEASE_SECURITY_FILE,
+        ] {
+            sums.push_str(&format!(
+                "{}  {name}\n",
+                data_encoding::HEXLOWER.encode(&Sha256::digest(&files[name]))
+            ));
+        }
+        let key = SecretKey::generate();
+        let signature = ReleaseSignature {
+            signer: key.public().to_string(),
+            signature: data_encoding::HEXLOWER
+                .encode(&key.sign(&release_message(sums.as_bytes())).to_bytes()),
+        };
+        files.insert("SHA256SUMS".into(), sums.into_bytes());
+        files.insert(
+            "SHA256SUMS.sig".into(),
+            serde_json::to_vec(&signature).unwrap(),
+        );
+
+        let (result, release, server, _temp) =
+            fetch_test_release(files, signature.signer, &release_limits()).await;
+        let message = result.unwrap_err().detail.unwrap();
+        assert!(message.contains("PE/COFF"), "{message}");
         assert!(partials(&release).is_empty());
         server.abort();
     }

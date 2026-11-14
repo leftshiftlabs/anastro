@@ -161,11 +161,15 @@ signer=$(nix build --no-link --print-out-paths --impure -f node-image.nix \
   --argstr version 2 --arg publicKeys /secure/anastro-keys/public secureBootSign)
 "$signer/bin/anastro-secureboot-sign" /secure/anastro-keys/private \
   release result-unsigned release-2
-anastroctl cluster release sign release-2
+anastroctl cluster release sign release-2 \
+  --secure-boot-certificate /secure/anastro-keys/public/db.crt \
+  --pcr-public-key /secure/anastro-keys/public/tpm2-pcr-public-key.pem
 ```
 
-`release sign` writes `SHA256SUMS.sig` beside `SHA256SUMS`. Nodes take only a release whose
-signature is by one of their operator keys and whose files match the sums.
+`release sign` independently parses the UKI and verifies its architecture, Authenticode signature,
+configured db certificate, and signed PCR policy before it writes `SHA256SUMS.sig`. Nodes repeat
+those checks against the db certificate and PCR key built into their production image before they
+write the inactive slot.
 
 :::note[Not yet]
 Releases aren't published to a registry or signed in CI. You build and sign each one yourself.

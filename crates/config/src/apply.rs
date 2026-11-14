@@ -5,6 +5,8 @@ use std::fmt;
 
 use crate::Config;
 
+pub use crate::release::validate_release_security;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
     /// Applied in place, no disruption.
@@ -165,68 +167,9 @@ pub struct ReleaseSecurity {
     pub policy_refs: Vec<String>,
     pub uki: String,
     pub uki_sha256: String,
-}
-
-/// Refuse an unsigned signing input, a development release, or incomplete PCR
-/// policy metadata before an operator or node accepts a release.
-pub fn validate_release_security(
-    sums: &[u8],
-    security: &[u8],
-    requested_version: Option<&str>,
-) -> Result<ReleaseSecurity, String> {
-    let sums_text = String::from_utf8_lossy(sums);
-    let entries: BTreeMap<&str, &str> = sums_text
-        .lines()
-        .filter_map(|line| {
-            let (hash, file) = line.split_once(char::is_whitespace)?;
-            Some((file.trim_start().trim_start_matches('*'), hash))
-        })
-        .collect();
-    for marker in ["UNSIGNED-SIGNING-INPUT", "DEVELOPMENT-ONLY-UNSIGNED"] {
-        if entries.contains_key(marker) {
-            return Err(format!("release contains refusal marker {marker}"));
-        }
-    }
-    if !entries.contains_key(RELEASE_SECURITY_FILE) {
-        return Err(format!("{RELEASE_SECURITY_FILE} is not in SHA256SUMS"));
-    }
-    let security: ReleaseSecurity = serde_json::from_slice(security)
-        .map_err(|error| format!("{RELEASE_SECURITY_FILE}: {error}"))?;
-    if security.format != 1 || !security.secure_boot {
-        return Err("release does not require Secure Boot".into());
-    }
-    if security.epoch == 0 {
-        return Err("release PCR policy epoch must be positive".into());
-    }
-    if security.pcrs != [7, 11] {
-        return Err("release must bind /var to PCR 7 and signed PCR 11".into());
-    }
-    let expected_refs: Vec<_> = (1..=security.epoch)
-        .map(|epoch| format!("anastro-epoch-{epoch}"))
-        .collect();
-    if security.policy_refs != expected_refs {
-        return Err("release has missing or malformed PCR policy epoch references".into());
-    }
-    if requested_version.is_some_and(|version| version != security.version) {
-        return Err("release security version does not match the requested version".into());
-    }
-    let expected_uki = format!("anastro_{}.efi", security.version);
-    if security.uki != expected_uki {
-        return Err("release security metadata names the wrong UKI".into());
-    }
-    let Some(hash) = entries.get(security.uki.as_str()) else {
-        return Err("release UKI is not in SHA256SUMS".into());
-    };
-    if security.uki_sha256 != *hash
-        || security.uki_sha256.len() != 64
-        || !security
-            .uki_sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("release security metadata does not bind the signed UKI hash".into());
-    }
-    Ok(security)
+    pub architecture: String,
+    pub secure_boot_certificate_sha256: String,
+    pub pcr_public_key_sha256: String,
 }
 
 #[cfg(test)]
@@ -244,33 +187,6 @@ mod tests {
         assert_eq!(
             signed_message(7, &pins, "x"),
             b"anastro-config/2\n7\ncp1=aa\ncp2=bb\n\nx"
-        );
-    }
-
-    #[test]
-    fn release_security_requires_secure_boot_and_complete_epoch_policy() {
-        let uki_hash = "a".repeat(64);
-        let security = format!(
-            r#"{{"format":1,"version":"2","secure_boot":true,"pcrs":[7,11],"epoch":2,"policy_refs":["anastro-epoch-1","anastro-epoch-2"],"uki":"anastro_2.efi","uki_sha256":"{uki_hash}"}}"#
-        );
-        let sums = format!(
-            "{uki_hash}  anastro_2.efi\n{}  {RELEASE_SECURITY_FILE}\n",
-            "b".repeat(64)
-        );
-        assert!(validate_release_security(sums.as_bytes(), security.as_bytes(), Some("2")).is_ok());
-
-        for bad in [
-            security.replace("true", "false"),
-            security.replace("[7,11]", "[7]"),
-            security.replace(",\"anastro-epoch-2\"", ""),
-        ] {
-            assert!(validate_release_security(sums.as_bytes(), bad.as_bytes(), Some("2")).is_err());
-        }
-        let development = format!("{sums}{}  DEVELOPMENT-ONLY-UNSIGNED\n", "c".repeat(64));
-        assert!(
-            validate_release_security(development.as_bytes(), security.as_bytes(), Some("2"))
-                .unwrap_err()
-                .contains("refusal marker")
         );
     }
 

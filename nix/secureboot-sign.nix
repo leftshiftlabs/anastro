@@ -18,6 +18,7 @@
   systemdBoot,
   uki,
   ukiFile,
+  architecture,
   epoch,
   version,
 }:
@@ -248,8 +249,11 @@ writeShellApplication {
       install -m 0644 "$work/${ukiFile}" "$output/${ukiFile}"
       rm -f "$output/UNSIGNED-SIGNING-INPUT" "$output/DEVELOPMENT-ONLY-UNSIGNED"
       uki_sha256=$(sha256sum "$output/${ukiFile}" | cut -d' ' -f1)
+      # The verifier pins the whole certificate, not only its public key.
+      db_sha256=$(openssl x509 -in ${publicKeys}/db.crt -outform DER | sha256sum | cut -d' ' -f1)
+      pcr_sha256=$(sha256sum "$work/pcr-public.pub" | cut -d' ' -f1)
       cat >"$output/ANASTRO-SECURITY.json" <<EOF
-    {"format":1,"version":"${version}","secure_boot":true,"pcrs":[7,11],"epoch":${toString epoch},"policy_refs":[$(seq 1 ${toString epoch} | sed 's/.*/"anastro-epoch-&"/' | paste -sd,)],"uki":"${ukiFile}","uki_sha256":"$uki_sha256"}
+    {"format":2,"version":"${version}","secure_boot":true,"pcrs":[7,11],"epoch":${toString epoch},"policy_refs":[$(seq 1 ${toString epoch} | sed 's/.*/"anastro-epoch-&"/' | paste -sd,)],"uki":"${ukiFile}","uki_sha256":"$uki_sha256","architecture":"${architecture}","secure_boot_certificate_sha256":"$db_sha256","pcr_public_key_sha256":"$pcr_sha256"}
     EOF
       rm -f "$output/SHA256SUMS" "$output/SHA256SUMS.sig"
       (cd "$output" && sha256sum -- * >SHA256SUMS)

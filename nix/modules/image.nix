@@ -467,6 +467,7 @@ in
         imageFile = config.image.filePath;
         isoLabel = "${config.system.build.secureBootMetadata}/iso-label";
         uki = config.system.build.uki;
+        architecture = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
         epoch = cfg.epoch;
         version = cfg.version;
       }
@@ -487,6 +488,11 @@ in
 
     environment.etc."anastro/production-image" = lib.mkIf production {
       text = "secure-boot=pcr7+pcr11\nepoch=${toString cfg.epoch}\n";
+    };
+
+    systemd.services.anastro-machined.environment = lib.mkIf secureBootEnabled {
+      ANASTRO_SECURE_BOOT_CERTIFICATE = "${publicKeys}/db.crt";
+      ANASTRO_PCR_PUBLIC_KEY = pcrPublicKey;
     };
 
     # A production boot is admissible only when firmware enforced Secure Boot,

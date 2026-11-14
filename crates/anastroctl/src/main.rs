@@ -833,7 +833,15 @@ enum ReleaseCmd {
     ///
     /// Into SHA256SUMS.sig. Nodes upgrade only to releases signed by one of
     /// their cluster.operator_keys.
-    Sign { release_dir: PathBuf },
+    Sign {
+        release_dir: PathBuf,
+        /// Configured production Secure Boot db certificate.
+        #[arg(long, env = "ANASTRO_SECURE_BOOT_CERTIFICATE")]
+        secure_boot_certificate: PathBuf,
+        /// Configured production TPM PCR policy public key.
+        #[arg(long, env = "ANASTRO_PCR_PUBLIC_KEY")]
+        pcr_public_key: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -1275,9 +1283,19 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             result.map(|()| ExitCode::SUCCESS)
         }
         ClusterCmd::Release {
-            cmd: ReleaseCmd::Sign { release_dir: dir },
+            cmd:
+                ReleaseCmd::Sign {
+                    release_dir: dir,
+                    secure_boot_certificate,
+                    pcr_public_key,
+                },
         } => {
-            config::sign_release(&config::operator_key(&ctx.operator_key)?, &dir)?;
+            config::sign_release(
+                &config::operator_key(&ctx.operator_key)?,
+                &dir,
+                &secure_boot_certificate,
+                &pcr_public_key,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         ClusterCmd::Recover { secrets, user } => {
@@ -1535,6 +1553,10 @@ mod tests {
                 "release",
                 "sign",
                 "/release",
+                "--secure-boot-certificate",
+                "/db.crt",
+                "--pcr-public-key",
+                "/pcr.pem",
             ],
             vec![
                 "anastroctl",
@@ -1557,13 +1579,17 @@ mod tests {
                 "/repo",
                 "--operator-key",
                 "/key",
+                "--secure-boot-certificate",
+                "/db.crt",
+                "--pcr-public-key",
+                "/pcr.pem",
             ],
         ] {
             let cli = parse(&args);
             assert_eq!(cli.dir, PathBuf::from("/repo"));
             assert_eq!(cli.operator_key, Some(PathBuf::from("/key")));
             assert!(matches!(cli.cmd, Cmd::Cluster { cmd: ClusterCmd::Release {
-                cmd: ReleaseCmd::Sign { release_dir }
+                cmd: ReleaseCmd::Sign { release_dir, .. }
             }} if release_dir.as_path() == std::path::Path::new("/release")));
         }
     }
