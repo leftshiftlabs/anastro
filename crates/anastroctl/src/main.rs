@@ -1568,6 +1568,10 @@ mod tests {
                 "/key",
                 "sign",
                 "/release",
+                "--secure-boot-certificate",
+                "/db.crt",
+                "--pcr-public-key",
+                "/pcr.pem",
             ],
             vec![
                 "anastroctl",
