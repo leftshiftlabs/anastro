@@ -1024,10 +1024,7 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = [
-          "${anastrod} objects-prepare"
-          garageAdminLoopbackCheck
-        ];
+        ExecStart = "${anastrod} objects-prepare";
         # objects_disk: rendered by machined.
         EnvironmentFile = "${runDir}/objects/objects.env";
       };
@@ -1049,6 +1046,7 @@ in
         GARAGE_ALLOW_WORLD_READABLE_SECRETS = "true";
       };
       serviceConfig = hardening // {
+        ExecStartPre = [ garageAdminLoopbackCheck ];
         ExecStart = "${lib.getExe garage} -c ${runDir}/garage/garage.toml server";
         User = "garage";
         Group = "garage";

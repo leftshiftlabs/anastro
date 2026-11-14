@@ -47,14 +47,16 @@ fn tamper_snapshot_part(bytes: &[u8], part: usize) -> Vec<u8> {
 
 #[async_trait]
 impl ObjectStore for FlipStore {
-    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+    async fn get_limited(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>> {
         assert_eq!(key, self.key);
         let n = self.reads.fetch_add(1, Ordering::SeqCst);
-        Ok(Some(if n == 0 {
+        let bytes = if n == 0 {
             self.first.clone()
         } else {
             self.second.clone()
-        }))
+        };
+        anyhow::ensure!(bytes.len() as u64 <= max, "object exceeds read limit");
+        Ok(Some(bytes))
     }
 
     async fn get_range(&self, _: &str, _: u64, _: u64) -> anyhow::Result<Bytes> {
@@ -101,6 +103,8 @@ impl catalog::LinkWriter for Links {
 /// Holds `HEAD` until the test has made a concurrent catalog change.
 struct HeadGate {
     store: Arc<MemoryStore>,
+    blocked_heads: usize,
+    head_calls: AtomicUsize,
     entered: Barrier,
     resume: Barrier,
 }
@@ -109,6 +113,8 @@ impl HeadGate {
     fn new(store: Arc<MemoryStore>, callers: usize) -> Arc<Self> {
         Arc::new(Self {
             store,
+            blocked_heads: callers,
+            head_calls: AtomicUsize::new(0),
             entered: Barrier::new(callers + 1),
             resume: Barrier::new(callers + 1),
         })
@@ -131,8 +137,10 @@ impl ObjectStore for HeadGate {
         let meta = self.store.head(key).await?;
         // The catalog race tests mutate database state after object storage
         // has been observed but before MarkPortable starts its transaction.
-        self.entered.wait().await;
-        self.resume.wait().await;
+        if self.head_calls.fetch_add(1, Ordering::SeqCst) < self.blocked_heads {
+            self.entered.wait().await;
+            self.resume.wait().await;
+        }
         Ok(meta)
     }
 
@@ -249,7 +257,7 @@ async fn mark_portable_rejects_a_lease_fenced_during_object_head(pool: PgPool) {
                 "runner",
                 lease.id,
                 &snapshot,
-                Some(gate.as_ref()),
+                gate.as_ref(),
             )
             .await
         })
@@ -290,7 +298,7 @@ async fn concurrent_mark_portable_calls_emit_one_event(pool: PgPool) {
                 "runner",
                 lease.id,
                 &snapshot,
-                Some(gate.as_ref()),
+                gate.as_ref(),
             )
             .await
         }));
@@ -329,7 +337,7 @@ async fn mark_portable_rejects_snapshot_identity_changed_during_object_head(pool
                 "runner",
                 lease.id,
                 &snapshot,
-                Some(gate.as_ref()),
+                gate.as_ref(),
             )
             .await
         })
@@ -375,7 +383,7 @@ async fn mark_portable_rejects_snapshot_state_changed_during_object_head(pool: P
                 "runner",
                 lease.id,
                 &snapshot,
-                Some(gate.as_ref()),
+                gate.as_ref(),
             )
             .await
         })
@@ -419,7 +427,7 @@ async fn mark_portable_rejects_snapshot_owned_by_another_tenant(pool: PgPool) {
         "runner",
         lease.id,
         &snapshot,
-        None,
+        &store,
     )
     .await;
     assert!(matches!(result, Err(Error::Forbidden(_))));

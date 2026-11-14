@@ -595,7 +595,7 @@
         "operationId": "node_health",
         "responses": {
           "200": {
-            "description": "Every service is active, in HA mode the node's etcd member is healthy and Patroni ready, and with node.boot.secure_boot it booted with Secure Boot",
+            "description": "Every service and role-specific dependency is ready, including Garage and Postgres where assigned",
             "content": {
               "application/json": {
                 "schema": {
@@ -610,6 +610,29 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NodeHealth"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/liveness": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Process liveness. It deliberately does not inspect Garage, Postgres, or peers.",
+        "operationId": "node_liveness",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -1912,7 +1935,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Services that aren't active."
+            "description": "Stable service or dependency reason codes that currently block readiness."
           },
           "node": {
             "type": "string"

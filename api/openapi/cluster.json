@@ -104,6 +104,29 @@
         ]
       }
     },
+    "/livez": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Process liveness for supervisors. Readiness is `/healthz`.",
+        "operationId": "liveness",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "public"
+        ]
+      }
+    },
     "/v1/auth/cloudflare-access/sign-in": {
       "post": {
         "tags": [

@@ -33,6 +33,9 @@ permit (principal in Role::"cluster:admin", action == Action::"migrate_store", r
 @id("node_health:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"node_health", resource);
 
+@id("node_liveness:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"node_liveness", resource);
+
 @id("node_version:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"node_version", resource);
 

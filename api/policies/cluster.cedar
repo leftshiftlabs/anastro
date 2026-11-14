@@ -642,6 +642,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"live_project_notes", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("liveness:public")
+permit (principal, action == Action::"liveness", resource);
+
 @id("machine_browser:project:editor")
 permit (principal, action == Action::"machine_browser", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
