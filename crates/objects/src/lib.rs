@@ -8,12 +8,13 @@
 mod admin;
 mod prepare;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anastro_config::GARAGE_REGION;
@@ -22,10 +23,12 @@ use anastro_objstore::sigv4::{self, Incoming, Refused};
 use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_LENGTH, LOCATION, TRAILER, TRANSFER_ENCODING, UPGRADE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
+use http_body::{Frame, SizeHint};
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::Event;
@@ -40,6 +43,8 @@ pub use admin::LayoutArgs;
 pub use prepare::{PrepareArgs, prepare};
 
 pub const DEFAULT_CONNECTIONS: usize = 128;
+const MAX_UPSTREAM_RESPONSE_HEADERS: usize = 64;
+const MAX_UPSTREAM_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 
 #[derive(clap::Args, Debug)]
 pub struct Args {
@@ -216,14 +221,27 @@ impl Gateway {
             "each body limit must fit in the aggregate body budget"
         );
         prepare_spool(&spool)?;
+        let http = reqwest::Client::builder()
+            // Every request carries Garage's long-lived SigV4 credential. A
+            // redirect, proxy, or retry must not replay it anywhere else.
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .http1_only()
+            .http1_max_headers(MAX_UPSTREAM_RESPONSE_HEADERS)
+            .http1_allow_obsolete_multiline_headers_in_responses(false)
+            .http1_ignore_invalid_headers_in_responses(false)
+            .http1_allow_spaces_after_header_name_in_responses(false)
+            .connect_timeout(limits.upstream_timeout)
+            .build()
+            .context("building the Garage HTTP client")?;
         Ok(Self {
             store: store.into(),
             bucket: anastro_config::garage_bucket(store),
             key,
             upstream,
-            http: reqwest::Client::builder()
-                .connect_timeout(limits.upstream_timeout)
-                .build()?,
+            http,
             connections: Arc::new(Semaphore::new(limits.connections)),
             requests: Arc::new(Semaphore::new(limits.requests)),
             bodies: Arc::new(Semaphore::new(limits.body_budget as usize)),
@@ -802,6 +820,7 @@ async fn forward(
             method.into(),
         )
     })?;
+    let is_head = method == reqwest::Method::HEAD;
     let mut out = gw.http.request(method, url).body(body);
     for (k, v) in headers {
         if PASSED.contains(&k.as_str()) {
@@ -817,14 +836,18 @@ async fn forward(
     let resp = tokio::time::timeout(gw.limits.upstream_timeout, out.send())
         .await
         .map_err(|_| bad_gateway("upstream response header timeout"))?
-        .map_err(bad_gateway)?;
+        .map_err(|error| {
+            tracing::warn!(%error, "Garage rejected an HTTP response");
+            bad_gateway("upstream request failed")
+        })?;
     let mut answer = Response::builder().status(resp.status().as_u16());
-    let h = answer.headers_mut().expect("a fresh builder");
-    copy_headers(resp.headers(), h);
+    let (headers, body_length) =
+        response_headers(resp.status(), is_head, resp.headers()).map_err(bad_gateway)?;
+    *answer.headers_mut().expect("a fresh builder") = headers;
     if let Some(prefix) = list_prefix
         && resp.status().is_success()
     {
-        let body = collect_list_body(resp).await?;
+        let body = collect_list_body(resp, gw.limits.response_idle).await?;
         validate_list_response(&body, prefix)?;
         return answer.body(Body::from(body)).map_err(bad_gateway);
     }
@@ -844,32 +867,237 @@ async fn forward(
             Some((item, (stream, idle)))
         },
     );
-    answer.body(Body::from_stream(stream)).map_err(bad_gateway)
+    let body = Body::from_stream(stream);
+    let body = match body_length {
+        Some(length) => Body::new(KnownLengthBody::new(body, length)),
+        None => body,
+    };
+    answer.body(body).map_err(bad_gateway)
 }
 
-fn copy_headers(from: &reqwest::header::HeaderMap, to: &mut HeaderMap) {
-    for (k, v) in from {
-        if matches!(
-            k.as_str(),
-            "connection" | "keep-alive" | "transfer-encoding" | "upgrade"
-        ) {
-            continue;
-        }
-        if let (Ok(k), Ok(v)) = (
-            HeaderName::from_bytes(k.as_str().as_bytes()),
-            HeaderValue::from_bytes(v.as_bytes()),
-        ) {
-            to.append(k, v);
+/// A streamed body whose validated upstream length becomes an exact size hint.
+/// Hyper uses the hint to choose downstream framing without receiving Garage's
+/// Content-Length header.
+struct KnownLengthBody {
+    inner: Body,
+    remaining: u64,
+}
+
+impl KnownLengthBody {
+    fn new(inner: Body, length: u64) -> Self {
+        Self {
+            inner,
+            remaining: length,
         }
     }
 }
 
+impl http_body::Body for KnownLengthBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let Ok(length) = u64::try_from(data.len()) else {
+                        return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other(
+                            "Garage response body is too large",
+                        )))));
+                    };
+                    let Some(remaining) = self.remaining.checked_sub(length) else {
+                        return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other(
+                            "Garage response exceeded Content-Length",
+                        )))));
+                    };
+                    self.remaining = remaining;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(None) if self.remaining != 0 => {
+                Poll::Ready(Some(Err(axum::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Garage response ended before Content-Length",
+                )))))
+            }
+            other => other,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// Validate Garage's response metadata and return only end-to-end headers plus
+/// an exact body length hint. A HEAD response keeps one canonical
+/// Content-Length because there is no body to frame.
+fn response_headers(
+    status: StatusCode,
+    is_head: bool,
+    from: &reqwest::header::HeaderMap,
+) -> Result<(HeaderMap, Option<u64>), &'static str> {
+    if status.as_u16() / 100 == 3 && status != StatusCode::NOT_MODIFIED {
+        return Err("Garage returned a redirect");
+    }
+    if status == StatusCode::SWITCHING_PROTOCOLS || from.contains_key(UPGRADE) {
+        return Err("Garage returned an unsolicited protocol upgrade");
+    }
+    if from.contains_key(TRAILER) {
+        return Err("Garage returned forbidden trailers");
+    }
+
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for (name, value) in from {
+        count = count
+            .checked_add(1)
+            .ok_or("too many Garage response headers")?;
+        bytes = bytes
+            .checked_add(name.as_str().len() + value.as_bytes().len() + 4)
+            .ok_or("Garage response headers are too large")?;
+        if count > MAX_UPSTREAM_RESPONSE_HEADERS {
+            return Err("too many Garage response headers");
+        }
+        if bytes > MAX_UPSTREAM_RESPONSE_HEADER_BYTES {
+            return Err("Garage response headers are too large");
+        }
+        if value
+            .as_bytes()
+            .iter()
+            .any(|b| *b != b'\t' && !(0x20..=0x7e).contains(b))
+        {
+            return Err("Garage returned invalid header bytes");
+        }
+    }
+
+    let mut nominated = HashSet::new();
+    for value in from.get_all("connection") {
+        let value = value
+            .to_str()
+            .map_err(|_| "Garage returned malformed Connection tokens")?;
+        for token in value.split(',') {
+            let token = token.trim_matches([' ', '\t']);
+            if token.is_empty() {
+                return Err("Garage returned malformed Connection tokens");
+            }
+            let name = HeaderName::from_bytes(token.as_bytes())
+                .map_err(|_| "Garage returned malformed Connection tokens")?;
+            nominated.insert(name);
+        }
+    }
+
+    let content_length = canonical_content_length(from)?;
+    if content_length.is_some() && from.contains_key(TRANSFER_ENCODING) {
+        return Err("Garage returned conflicting response framing");
+    }
+    validate_transfer_encoding(from)?;
+    if (status.is_informational() || status == StatusCode::NO_CONTENT) && content_length.is_some() {
+        return Err("Garage returned Content-Length for a bodyless response");
+    }
+
+    const HOP_BY_HOP: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    let mut to = HeaderMap::new();
+    for (name, value) in from {
+        if HOP_BY_HOP.contains(&name.as_str())
+            || nominated.contains(name)
+            || name == CONTENT_LENGTH
+            || name == LOCATION
+        {
+            continue;
+        }
+        to.append(name.clone(), value.clone());
+    }
+    let content_length = (!nominated.contains(&CONTENT_LENGTH))
+        .then_some(content_length)
+        .flatten();
+    let body_length = if is_head || status == StatusCode::NOT_MODIFIED {
+        None
+    } else {
+        content_length
+    };
+    if body_length.is_none()
+        && let Some(length) = content_length
+    {
+        to.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&length.to_string()).expect("u64 is a header value"),
+        );
+    }
+    Ok((to, body_length))
+}
+
+fn canonical_content_length(
+    headers: &reqwest::header::HeaderMap,
+) -> Result<Option<u64>, &'static str> {
+    let mut length = None;
+    for value in headers.get_all(CONTENT_LENGTH) {
+        let value = value
+            .to_str()
+            .map_err(|_| "Garage returned an invalid Content-Length")?;
+        for item in value.split(',') {
+            let item = item.trim_matches([' ', '\t']);
+            if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Garage returned an invalid Content-Length");
+            }
+            let parsed = item
+                .parse::<u64>()
+                .map_err(|_| "Garage returned an invalid Content-Length")?;
+            if length.is_some_and(|old| old != parsed) {
+                return Err("Garage returned ambiguous Content-Length values");
+            }
+            length = Some(parsed);
+        }
+    }
+    Ok(length)
+}
+
+fn validate_transfer_encoding(headers: &reqwest::header::HeaderMap) -> Result<(), &'static str> {
+    let values: Vec<_> = headers.get_all(TRANSFER_ENCODING).iter().collect();
+    if values.is_empty() {
+        return Ok(());
+    }
+    if values.len() != 1 {
+        return Err("Garage returned unsafe Transfer-Encoding");
+    }
+    let value = values[0]
+        .to_str()
+        .map_err(|_| "Garage returned unsafe Transfer-Encoding")?;
+    if !value
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("chunked")
+    {
+        return Err("Garage returned unsafe Transfer-Encoding");
+    }
+    Ok(())
+}
+
 const MAX_LIST_RESPONSE: usize = 16 << 20;
 
-async fn collect_list_body(resp: reqwest::Response) -> Result<Bytes, S3Error> {
+async fn collect_list_body(resp: reqwest::Response, idle: Duration) -> Result<Bytes, S3Error> {
     let mut stream = resp.bytes_stream();
     let mut body = Vec::new();
-    while let Some(chunk) = stream.try_next().await.map_err(bad_gateway)? {
+    loop {
+        let chunk = tokio::time::timeout(idle, stream.try_next())
+            .await
+            .map_err(|_| bad_gateway("upstream list response idle timeout"))?
+            .map_err(bad_gateway)?;
+        let Some(chunk) = chunk else {
+            break;
+        };
         if body.len().saturating_add(chunk.len()) > MAX_LIST_RESPONSE {
             return Err(bad_gateway("ListObjectsV2 response exceeds 16 MiB"));
         }
@@ -1563,5 +1791,189 @@ mod tests {
                 "accepted {xml}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod response_policy_tests {
+    use super::*;
+
+    fn headers(values: &[(&str, &[u8])]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in values {
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_bytes(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn strips_hop_by_hop_and_connection_nominated_headers() {
+        let upstream = headers(&[
+            ("Connection", b"X-Secret, Keep-Alive"),
+            ("connection", b"x-Other"),
+            ("x-secret", b"one"),
+            ("X-OTHER", b"two"),
+            ("keep-alive", b"timeout=5"),
+            ("proxy-authenticate", b"Basic"),
+            ("proxy-authorization", b"secret"),
+            ("te", b"trailers"),
+            ("transfer-encoding", b"chunked"),
+            ("etag", b"\"safe\""),
+        ]);
+        let (safe, _) = response_headers(StatusCode::OK, false, &upstream).unwrap();
+        assert_eq!(safe.get("etag").unwrap(), "\"safe\"");
+        for removed in [
+            "connection",
+            "x-secret",
+            "x-other",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "transfer-encoding",
+        ] {
+            assert!(!safe.contains_key(removed), "{removed}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_connection_tokens() {
+        for value in [b"x-good,,x-other".as_slice(), b"x good", b"x-good,"] {
+            let upstream = headers(&[("connection", value)]);
+            assert_eq!(
+                response_headers(StatusCode::OK, false, &upstream),
+                Err("Garage returned malformed Connection tokens")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unsafe_framing() {
+        for (values, error) in [
+            (
+                vec![
+                    ("content-length", b"4".as_slice()),
+                    ("content-length", b"5"),
+                ],
+                "Garage returned ambiguous Content-Length values",
+            ),
+            (
+                vec![("content-length", b"4"), ("transfer-encoding", b"chunked")],
+                "Garage returned conflicting response framing",
+            ),
+            (
+                vec![("transfer-encoding", b"gzip")],
+                "Garage returned unsafe Transfer-Encoding",
+            ),
+            (
+                vec![("transfer-encoding", b"gzip, chunked")],
+                "Garage returned unsafe Transfer-Encoding",
+            ),
+            (
+                vec![
+                    ("transfer-encoding", b"chunked"),
+                    ("transfer-encoding", b"chunked"),
+                ],
+                "Garage returned unsafe Transfer-Encoding",
+            ),
+        ] {
+            let upstream = headers(&values);
+            assert_eq!(
+                response_headers(StatusCode::OK, false, &upstream),
+                Err(error)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_trailers_upgrades_and_invalid_header_bytes() {
+        for upstream in [
+            headers(&[("trailer", b"x-checksum")]),
+            headers(&[("upgrade", b"websocket")]),
+            headers(&[("x-bad", b"obsolete\x80byte")]),
+        ] {
+            assert!(response_headers(StatusCode::OK, false, &upstream).is_err());
+        }
+        assert!(
+            response_headers(StatusCode::SWITCHING_PROTOCOLS, false, &HeaderMap::new()).is_err()
+        );
+        assert!(HeaderValue::from_bytes(b"safe\r\nx-injected: yes").is_err());
+        assert!(HeaderValue::from_bytes(b"nul\0byte").is_err());
+        assert!(HeaderValue::from_bytes(b"delete\x7fbyte").is_err());
+    }
+
+    #[test]
+    fn bounds_header_count_and_bytes() {
+        let mut too_many = HeaderMap::new();
+        for n in 0..=MAX_UPSTREAM_RESPONSE_HEADERS {
+            too_many.insert(
+                HeaderName::from_bytes(format!("x-{n}").as_bytes()).unwrap(),
+                HeaderValue::from_static("v"),
+            );
+        }
+        assert_eq!(
+            response_headers(StatusCode::OK, false, &too_many),
+            Err("too many Garage response headers")
+        );
+
+        let too_large = headers(&[(
+            "x-large",
+            &vec![b'a'; MAX_UPSTREAM_RESPONSE_HEADER_BYTES][..],
+        )]);
+        assert_eq!(
+            response_headers(StatusCode::OK, false, &too_large),
+            Err("Garage response headers are too large")
+        );
+    }
+
+    #[test]
+    fn rejects_every_redirect_without_exposing_location() {
+        for location in [
+            "http://garage.internal/other",
+            "https://other.example/steal",
+            "http://public.example/downgrade",
+            "/anastro-workspaces/o/another-org/secret",
+            "/loop",
+            "/object?X-Amz-Credential=secret",
+        ] {
+            let upstream = headers(&[("location", location.as_bytes())]);
+            assert_eq!(
+                response_headers(StatusCode::TEMPORARY_REDIRECT, false, &upstream),
+                Err("Garage returned a redirect")
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_safe_metadata_and_only_head_content_length() {
+        let upstream = headers(&[
+            ("content-length", b"05"),
+            ("content-length", b"5"),
+            ("content-type", b"application/octet-stream"),
+            ("etag", b"\"abc\""),
+        ]);
+        let (get, body_length) = response_headers(StatusCode::OK, false, &upstream).unwrap();
+        assert!(!get.contains_key(CONTENT_LENGTH));
+        assert_eq!(body_length, Some(5));
+        assert_eq!(get.get("content-type").unwrap(), "application/octet-stream");
+        assert_eq!(get.get("etag").unwrap(), "\"abc\"");
+
+        let (head, body_length) = response_headers(StatusCode::OK, true, &upstream).unwrap();
+        assert_eq!(head.get(CONTENT_LENGTH).unwrap(), "5");
+        assert_eq!(head.get_all(CONTENT_LENGTH).iter().count(), 1);
+        assert_eq!(body_length, None);
+
+        let nominated = headers(&[("connection", b"Content-Length"), ("content-length", b"5")]);
+        let (safe, body_length) = response_headers(StatusCode::OK, false, &nominated).unwrap();
+        assert!(!safe.contains_key(CONTENT_LENGTH));
+        assert_eq!(body_length, None);
+
+        let (not_modified, body_length) =
+            response_headers(StatusCode::NOT_MODIFIED, false, &upstream).unwrap();
+        assert_eq!(not_modified.get(CONTENT_LENGTH).unwrap(), "5");
+        assert_eq!(body_length, None);
     }
 }

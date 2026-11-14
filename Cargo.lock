@@ -607,6 +607,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "http-body",
  "quick-xml 0.42.0",
  "reqwest",
  "ring",

@@ -3,6 +3,7 @@
 //! (`just garage-test`), in front of a real one.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::path::Path;
 use time::OffsetDateTime;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 const GARAGE_KEY: &str = "GKgarage";
@@ -452,6 +454,142 @@ async fn unknown_keys_and_regions_are_refused() {
         .await
         .unwrap();
     assert_eq!(unsigned.status(), 403);
+}
+
+#[derive(Default)]
+struct RedirectState {
+    destination: Mutex<String>,
+    hits: AtomicUsize,
+}
+
+async fn redirecting_garage(
+    State(state): State<Arc<RedirectState>>,
+    req: Request,
+) -> axum::response::Response {
+    assert!(req.headers().contains_key("authorization"));
+    state.hits.fetch_add(1, Ordering::SeqCst);
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        [("location", state.destination.lock().unwrap().clone())],
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn signed_redirects_never_leave_the_garage_origin() {
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target = {
+        let target_hits = target_hits.clone();
+        serve(axum::Router::new().fallback(move || {
+            let target_hits = target_hits.clone();
+            async move {
+                target_hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            }
+        }))
+        .await
+    };
+    let redirects = Arc::new(RedirectState {
+        destination: Mutex::new(format!("{target}/steal")),
+        ..RedirectState::default()
+    });
+    let upstream = serve(
+        axum::Router::new()
+            .fallback(redirecting_garage)
+            .with_state(redirects.clone()),
+    )
+    .await;
+    let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
+    let gateway = Arc::new(Gateway::new(
+        "workspaces",
+        key.clone(),
+        Upstream {
+            endpoint: upstream.clone(),
+            access_key_id: GARAGE_KEY.into(),
+            secret_access_key: GARAGE_SECRET.into(),
+        },
+        1 << 20,
+    ));
+    let gateway_url = serve(gateway.router()).await;
+    let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&gateway_url);
+    let minter = Minter::garage(root, key).unwrap();
+    let http = reqwest::Client::new();
+
+    for (n, destination) in [
+        format!("{target}/steal"),
+        format!("{upstream}/anastro-workspaces/loop"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *redirects.destination.lock().unwrap() = destination.clone();
+        let body = Bytes::from(format!("pack {n}"));
+        let id = blake3::hash(&body).to_hex().to_string();
+        let put = minter
+            .presign_put(Uuid::now_v7(), &id, Duration::from_secs(60))
+            .unwrap();
+        let mut request = http.put(&put.url).body(body);
+        for (name, value) in put.headers {
+            request = request.header(name, value);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let error = response.text().await.unwrap();
+        assert!(error.contains("Garage returned a redirect"), "{error}");
+        assert!(!error.contains(&destination), "{error}");
+    }
+    assert_eq!(redirects.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn malformed_upstream_header_lines_fail_closed() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let mut request = vec![0; 16 * 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nX-Safe: yes\rX-Injected: no\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
+    let gateway = Arc::new(Gateway::new(
+        "workspaces",
+        key.clone(),
+        Upstream {
+            endpoint: format!("http://{addr}"),
+            access_key_id: GARAGE_KEY.into(),
+            secret_access_key: GARAGE_SECRET.into(),
+        },
+        1 << 20,
+    ));
+    let gateway_url = serve(gateway.router()).await;
+    let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&gateway_url);
+    let minter = Minter::garage(root, key).unwrap();
+    let body = Bytes::from_static(b"malformed response test");
+    let id = blake3::hash(&body).to_hex().to_string();
+    let put = minter
+        .presign_put(Uuid::now_v7(), &id, Duration::from_secs(60))
+        .unwrap();
+    let mut request = reqwest::Client::new().put(&put.url).body(body);
+    for (name, value) in put.headers {
+        request = request.header(name, value);
+    }
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let error = response.text().await.unwrap();
+    assert!(error.contains("upstream request failed"), "{error}");
+    assert!(!error.contains(&addr.to_string()), "{error}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 impl Setup {
