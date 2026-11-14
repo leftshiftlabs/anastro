@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::error::{Errno, Error, Result};
 use crate::ids::SnapshotId;
+use crate::model::{Entry, key};
 
 const VERSION: u32 = 2;
 const LEGACY_VERSION: u32 = 1;
@@ -160,6 +161,12 @@ pub(crate) struct JournalPut {
     pub val: Option<Vec<u8>>,
 }
 
+impl JournalPut {
+    fn validate(&self) -> Result<()> {
+        validate_put(&self.key, self.val.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PutBatchSize {
     mutations: usize,
@@ -227,6 +234,17 @@ impl PutBatchSize {
     }
 }
 
+fn validate_put(key: &[u8], val: Option<&[u8]>) -> Result<()> {
+    key::validate(key)?;
+    if key.first() == Some(&key::INODE) && key::checked_ino(key)? == u64::MAX {
+        return Err(Error::corrupt("inode key cannot advance the inode counter"));
+    }
+    if let Some(val) = val {
+        Entry::decode(key, val)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Rec {
     Header {
@@ -267,9 +285,59 @@ pub(crate) enum Rec {
     },
 }
 
-fn validate_record(record: &Rec) -> Result<()> {
-    if let Rec::PutBatch { puts } = record {
-        PutBatchSize::from_puts(puts)?;
+impl Rec {
+    /// Applies the admission checks that do not depend on surrounding records.
+    /// Both live appends and replay use this path so their accepted put/key
+    /// shapes and atomic-batch limits cannot drift.
+    fn validate_contents(&self) -> Result<()> {
+        match self {
+            Rec::Header { .. }
+            | Rec::Dirty { .. }
+            | Rec::Truncate { .. }
+            | Rec::Sealed { .. }
+            | Rec::Epoch { .. } => Ok(()),
+            Rec::Put { key, val, .. } => validate_put(key, val.as_deref()),
+            Rec::PutBatch { puts } => {
+                PutBatchSize::from_puts(puts)?;
+                puts.iter().try_for_each(JournalPut::validate)
+            }
+        }
+    }
+}
+
+/// Validates a complete replay stream before any caller applies its records.
+/// A normal journal has exactly one header and it is its first record.
+pub(crate) fn validate_replay(recs: &[Rec]) -> Result<()> {
+    validate_replay_records(recs, false)
+}
+
+fn validate_replay_records(recs: &[Rec], allow_rollback_guard: bool) -> Result<()> {
+    if recs.is_empty() {
+        return Err(Error::corrupt("empty journal"));
+    }
+    for (index, rec) in recs.iter().enumerate() {
+        if index == 0 && !matches!(rec, Rec::Header { .. }) {
+            return Err(Error::corrupt("journal record 0 is not a header"));
+        }
+        let rollback_guard = allow_rollback_guard
+            && index == 1
+            && recs.len() == 2
+            && matches!(
+                rec,
+                Rec::Header {
+                    version: LEGACY_VERSION,
+                    base: Some(ROLLBACK_GUARD_SNAPSHOT),
+                    epoch: u64::MAX,
+                    ..
+                }
+            );
+        if index != 0 && matches!(rec, Rec::Header { .. }) && !rollback_guard {
+            return Err(Error::corrupt(format!(
+                "journal record {index} is an unexpected header"
+            )));
+        }
+        rec.validate_contents()
+            .map_err(|error| Error::corrupt(format!("invalid journal record {index}: {error}")))?;
     }
     Ok(())
 }
@@ -429,7 +497,6 @@ impl Journal {
                     "journal frame at byte {at} has version {found}, expected {version}"
                 )));
             }
-            validate_record(&record)?;
             let operations = record_operations(&record)?;
             usage = usage
                 .add_record(frame_bytes, operations, limits)
@@ -438,15 +505,19 @@ impl Journal {
                 .map_err(|_| Error::Other("cannot allocate bounded journal replay".into()))?;
             recs.push(record);
         }
+        match recs.first() {
+            Some(Rec::Header { version: found, .. }) if *found == version => {}
+            _ => return Err(Error::corrupt("journal header")),
+        }
+        validate_replay_records(
+            &recs,
+            version == LEGACY_VERSION && Self::has_rollback_guard(&recs),
+        )?;
         if usage.bytes < file_len {
             tracing::warn!(path = %path.display(), dropped = file_len - usage.bytes, "journal had an incomplete final frame");
             let f = OpenOptions::new().write(true).open(path)?;
             f.set_len(usage.bytes)?;
             crate::store::sync_file(&f)?;
-        }
-        match recs.first() {
-            Some(Rec::Header { version: found, .. }) if *found == version => {}
-            _ => return Err(Error::corrupt("journal header")),
         }
         let file = OpenOptions::new().append(true).open(path)?;
         Ok((
@@ -677,7 +748,7 @@ impl Journal {
     /// [`Self::commit_pending`].
     pub fn append_pending(&mut self, r: &Rec) -> Result<()> {
         self.status()?;
-        validate_record(r)?;
+        r.validate_contents()?;
         let payload_len = postcard::experimental::serialized_size(r).map_err(Error::from)?;
         let payload_len = u64::try_from(payload_len).map_err(|_| Errno::TooBig)?;
         if payload_len > JOURNAL_LIMITS.frame_payload {
@@ -1025,13 +1096,13 @@ mod tests {
             Journal::with_header_version(std::slice::from_ref(&header), LEGACY_VERSION).unwrap();
         old.push(Rec::Put {
             local: false,
-            key: b"before".to_vec(),
+            key: key::xattr(1, b"before"),
             val: Some(b"exchange".to_vec()),
         });
         old.push(Rec::PutBatch {
             puts: vec![JournalPut {
                 local: false,
-                key: b"after".to_vec(),
+                key: key::xattr(1, b"after"),
                 val: Some(b"exchange".to_vec()),
             }],
         });
@@ -1080,7 +1151,7 @@ mod tests {
             .append(&Rec::PutBatch {
                 puts: vec![JournalPut {
                     local: true,
-                    key: b"restart".to_vec(),
+                    key: key::xattr(1, b"restart"),
                     val: None,
                 }],
             })
@@ -1189,7 +1260,7 @@ mod tests {
         let current = Rec::PutBatch {
             puts: vec![JournalPut {
                 local: true,
-                key: b"v2-only".to_vec(),
+                key: key::xattr(1, b"v2-only"),
                 val: Some(b"current".to_vec()),
             }],
         };
@@ -1302,7 +1373,7 @@ mod tests {
         let encoded = |value_len| Rec::PutBatch {
             puts: vec![JournalPut {
                 local: false,
-                key: Vec::new(),
+                key: key::xattr(1, b"sized"),
                 val: Some(vec![0; value_len]),
             }],
         };
@@ -1320,6 +1391,170 @@ mod tests {
         panic!("no batch encodes to exactly {target} bytes");
     }
 
+    fn raw_record_frame(record: &Rec) -> Vec<u8> {
+        let payload = postcard::to_stdvec(record).unwrap();
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    fn write_raw_records(path: &Path, records: &[Rec]) -> Vec<u8> {
+        let bytes = records
+            .iter()
+            .flat_map(raw_record_frame)
+            .collect::<Vec<_>>();
+        fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn valid_current_and_legacy_replay_cover_every_record_and_key_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.v2");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let records = vec![
+            header.clone(),
+            Rec::Put {
+                local: false,
+                key: key::inode(1),
+                val: None,
+            },
+            Rec::Put {
+                local: false,
+                key: key::dirent(1, b"dirent"),
+                val: None,
+            },
+            Rec::Put {
+                local: false,
+                key: key::norm(1, b"norm"),
+                val: None,
+            },
+            Rec::Put {
+                local: true,
+                key: key::xattr(1, b"xattr"),
+                val: Some(b"value".to_vec()),
+            },
+            Rec::Put {
+                local: false,
+                key: key::block(1, 0),
+                val: None,
+            },
+            Rec::Dirty { ino: 1, idx: 0 },
+            Rec::Truncate { ino: 1, from: 1 },
+            Rec::Sealed {
+                snapshot: SnapshotId([7; 32]),
+            },
+            Rec::Epoch { epoch: 2 },
+            Rec::PutBatch {
+                puts: vec![JournalPut {
+                    local: false,
+                    key: key::xattr(1, b"batch"),
+                    val: Some(b"value".to_vec()),
+                }],
+            },
+        ];
+
+        Journal::replace(&path, &records).unwrap();
+        let (_, current) = Journal::open(&path).unwrap();
+        assert_eq!(current, records);
+
+        let legacy_path = dir.path().join("journal.v1");
+        let legacy = Journal::with_header_version(&records, LEGACY_VERSION).unwrap();
+        Journal::replace(&legacy_path, &legacy).unwrap();
+        let (_, reopened) = Journal::open_version(&legacy_path, LEGACY_VERSION).unwrap();
+        assert_eq!(reopened, legacy);
+    }
+
+    #[test]
+    fn malformed_keys_on_disk_return_corruption_without_panicking_or_rewriting() {
+        let malformed = [
+            Vec::new(),
+            vec![key::INODE],
+            key::dirents(1),
+            key::norm(1, b""),
+            key::xattrs(1),
+            key::blocks(1),
+            key::block(1, 0)[..16].to_vec(),
+            key::inode(u64::MAX),
+            vec![b'?'; 9],
+        ];
+
+        for (case, key) in malformed.into_iter().enumerate() {
+            for batched in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("journal.v2");
+                let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+                let put = JournalPut {
+                    local: false,
+                    key: key.clone(),
+                    val: None,
+                };
+                let record = if batched {
+                    Rec::PutBatch { puts: vec![put] }
+                } else {
+                    Rec::Put {
+                        local: put.local,
+                        key: put.key,
+                        val: put.val,
+                    }
+                };
+                let bytes = write_raw_records(&path, &[header, record]);
+
+                let opened = std::panic::catch_unwind(|| Journal::open(&path));
+                let error = opened
+                    .expect("malformed key must not panic")
+                    .err()
+                    .expect("malformed key must fail replay");
+                assert!(
+                    matches!(error, Error::Corrupt(_)),
+                    "case {case}, batched {batched}: {error}"
+                );
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    bytes,
+                    "case {case}, batched {batched}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_record_sequence_and_oversized_batch_fail_closed() {
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let duplicate = [header.clone(), header.clone()];
+        assert!(matches!(
+            validate_replay(&duplicate),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(validate_replay(&[]), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            validate_replay(&[Rec::Epoch { epoch: 2 }]),
+            Err(Error::Corrupt(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.v2");
+        let puts = (0..=MAX_PUT_BATCH_MUTATIONS)
+            .map(|_| JournalPut {
+                local: false,
+                key: key::xattr(1, b"over-limit"),
+                val: None,
+            })
+            .collect();
+        let bytes = write_raw_records(&path, &[header, Rec::PutBatch { puts }]);
+
+        let opened = std::panic::catch_unwind(|| Journal::open(&path));
+        let error = opened
+            .expect("oversized batch must not panic")
+            .err()
+            .expect("oversized batch must fail replay");
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
+        assert!(error.to_string().contains("TooBig"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
     fn replay_limit_fixture(path: &Path) -> (Vec<Rec>, u64) {
         let records = vec![
             Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1),
@@ -1327,12 +1562,12 @@ mod tests {
                 puts: vec![
                     JournalPut {
                         local: false,
-                        key: b"a".to_vec(),
+                        key: key::xattr(1, b"a"),
                         val: None,
                     },
                     JournalPut {
                         local: true,
-                        key: b"b".to_vec(),
+                        key: key::xattr(1, b"b"),
                         val: Some(b"value".to_vec()),
                     },
                 ],
@@ -1572,12 +1807,12 @@ mod tests {
                 puts: vec![
                     JournalPut {
                         local: false,
-                        key: b"left".to_vec(),
+                        key: key::xattr(1, b"left"),
                         val: Some(b"right".to_vec()),
                     },
                     JournalPut {
                         local: false,
-                        key: b"right".to_vec(),
+                        key: key::xattr(1, b"right"),
                         val: Some(b"left".to_vec()),
                     },
                 ],
@@ -1599,14 +1834,14 @@ mod tests {
         for _ in 0..MAX_PUT_BATCH_MUTATIONS {
             count_boundary.push(JournalPut {
                 local: false,
-                key: Vec::new(),
+                key: key::xattr(1, b"counted"),
                 val: None,
             });
         }
         PutBatchSize::from_puts(&count_boundary).unwrap();
         count_boundary.push(JournalPut {
             local: false,
-            key: Vec::new(),
+            key: key::xattr(1, b"counted"),
             val: None,
         });
         assert!(matches!(
@@ -1696,7 +1931,7 @@ mod tests {
         let control = journal.fail_writes_after(8);
         let record = Rec::Put {
             local: false,
-            key: b"large".to_vec(),
+            key: key::xattr(1, b"large"),
             val: Some(vec![0x5a; FLUSH_AT]),
         };
 

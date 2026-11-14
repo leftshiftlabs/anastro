@@ -35,6 +35,7 @@ const RECORD_VERSION: u8 = 1;
 
 pub mod key {
     use super::Ino;
+    use crate::error::{Error, Result};
 
     pub const BLOCK: u8 = b'B';
     pub const DIRENT: u8 = b'D';
@@ -80,6 +81,36 @@ pub mod key {
 
     pub fn blocks(ino: Ino) -> Vec<u8> {
         with(BLOCK, ino, &[])
+    }
+
+    /// Checks the structural shape shared by every metadata key.
+    ///
+    /// Names have their own operation-specific validation before live writes.
+    /// This check is the lower-level boundary used when keys come from
+    /// persisted data, where every variant must at least contain its complete
+    /// fixed-width fields and named-key variants must have a name.
+    pub fn validate(k: &[u8]) -> Result<()> {
+        let valid = match k.first() {
+            Some(&INODE) => k.len() == 9,
+            Some(&BLOCK) => k.len() == 17,
+            Some(&DIRENT) | Some(&NORM) | Some(&XATTR) => k.len() > 9,
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::corrupt("malformed metadata key"))
+        }
+    }
+
+    /// The inode portion of a structurally valid key.
+    pub fn checked_ino(k: &[u8]) -> Result<Ino> {
+        validate(k)?;
+        Ok(Ino::from_be_bytes(
+            k[1..9]
+                .try_into()
+                .map_err(|_| Error::corrupt("malformed metadata key"))?,
+        ))
     }
 
     /// The inode a key belongs to (the directory, for `D` and `N` keys).
@@ -226,6 +257,7 @@ impl Entry {
     }
 
     pub fn decode(k: &[u8], v: &[u8]) -> Result<Self> {
+        key::validate(k)?;
         Ok(match k.first() {
             Some(&key::INODE) => Entry::Inode(Box::new(dec(v)?)),
             Some(&key::DIRENT) => Entry::Dirent(dec(v)?),
@@ -278,5 +310,34 @@ mod tests {
         assert!(key::block(5, 1) < key::block(5, 256));
         assert_eq!(key::block_index(&key::block(5, 300)), 300);
         assert_eq!(key::ino(&key::xattr(9, b"a")), 9);
+    }
+
+    #[test]
+    fn persisted_key_validation_covers_every_variant_and_short_form() {
+        for valid in [
+            key::inode(1),
+            key::dirent(1, b"name"),
+            key::norm(1, b"name"),
+            key::xattr(1, b"name"),
+            key::block(1, 0),
+        ] {
+            assert!(key::validate(&valid).is_ok(), "{valid:?}");
+            assert_eq!(key::checked_ino(&valid).unwrap(), 1);
+        }
+
+        for malformed in [
+            Vec::new(),
+            vec![key::INODE],
+            key::inode(1).into_iter().chain([0]).collect(),
+            key::dirents(1),
+            key::norm(1, b""),
+            key::xattrs(1),
+            key::blocks(1),
+            key::block(1, 0)[..16].to_vec(),
+            vec![b'?'; 9],
+        ] {
+            assert!(key::validate(&malformed).is_err(), "{malformed:?}");
+            assert!(key::checked_ino(&malformed).is_err(), "{malformed:?}");
+        }
     }
 }

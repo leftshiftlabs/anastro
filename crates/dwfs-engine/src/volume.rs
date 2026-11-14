@@ -40,7 +40,7 @@ use crate::crypto::{VolumeKeys, open_block};
 use crate::data::DataFiles;
 use crate::error::{Errno, Error, Result};
 use crate::ids::{BlockId, EntryId, NodeId, SnapshotId};
-use crate::journal::{Journal, JournalPut, PutBatchSize, Rec};
+use crate::journal::{Journal, JournalPut, PutBatchSize, Rec, validate_replay};
 use crate::model::{
     BLOCK_SIZE, BlockRef, Data, Dirent, Entry, INLINE_MAX, Ino, Inode, Kind, Layer, NAME_MAX,
     ROOT_INO, XATTR_VALUE_MAX, key, now_ns,
@@ -1431,6 +1431,7 @@ impl State {
     }
 
     fn replay(&mut self, c: &Ctx, recs: Vec<Rec>) -> Result<()> {
+        validate_replay(&recs)?;
         let mut max_ino = 0;
         for r in recs {
             match r {
@@ -1470,7 +1471,11 @@ impl State {
             self.root = body.root.to_child();
             self.next_ino = body.next_ino;
         }
-        self.next_ino = self.next_ino.max(max_ino + 1);
+        self.next_ino = self.next_ino.max(
+            max_ino
+                .checked_add(1)
+                .ok_or_else(|| Error::corrupt("journal inode counter overflow"))?,
+        );
         Ok(())
     }
 
@@ -1482,7 +1487,7 @@ impl State {
         max_ino: &mut Ino,
     ) -> Result<()> {
         if key.first() == Some(&key::INODE) {
-            *max_ino = (*max_ino).max(key::ino(&key));
+            *max_ino = (*max_ino).max(key::checked_ino(&key)?);
         }
         let val = val.map(|v| Entry::decode(&key, &v)).transpose()?;
         match (local, val) {
@@ -3250,6 +3255,43 @@ mod tests {
                 .to_string()
                 .contains("1048576-byte configuration limit")
         );
+    }
+
+    #[test]
+    fn replay_validation_rejects_before_publishing_a_valid_prefix() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let header = Journal::header(mount.org, mount.lineage, mount.branch, None, 99);
+        let mut state = State::new(7);
+        let records = vec![
+            header,
+            Rec::Put {
+                local: false,
+                key: key::xattr(ROOT_INO, b"accepted-prefix"),
+                val: Some(b"value".to_vec()),
+            },
+            Rec::Put {
+                local: false,
+                key: vec![key::INODE],
+                val: None,
+            },
+        ];
+
+        let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.replay(&volume.c, records)
+        }));
+
+        let error = replayed
+            .expect("malformed replay must not panic")
+            .unwrap_err();
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
+        assert_eq!(state.epoch, 7, "the header was not partially applied");
+        assert!(
+            state.shared.is_empty(),
+            "the valid prefix was not published"
+        );
+        assert!(state.local.is_empty());
+        assert!(state.dirty.is_empty());
     }
 
     #[test]
