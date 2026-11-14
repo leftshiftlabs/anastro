@@ -2245,7 +2245,7 @@ impl Volume {
 
     #[cfg(test)]
     fn before_next_mutation_lock(&self, hook: impl FnOnce() + Send + 'static) {
-        self.on_next_mutation_phase(MutationAdmissionPhase::Admitted, hook);
+        self.on_next_mutation_phase(MutationAdmissionPhase::BeforeGate, hook);
     }
 
     #[cfg(test)]
@@ -3733,43 +3733,62 @@ mod tests {
         let mount = TestMount::new();
         let volume = Arc::new(mount.mount());
         volume.sync().unwrap();
+        volume
+            .create(ROOT_INO, b"pending", Kind::File, 0o600)
+            .unwrap();
         let control = fail_next_operation(&volume, 0);
         let (blocked, resume) = block_next_mutation_at(&volume, phase);
 
-        let first_volume = Arc::clone(&volume);
-        let first =
-            std::thread::spawn(move || first_volume.create(ROOT_INO, b"first", Kind::File, 0o600));
+        let writer_volume = Arc::clone(&volume);
+        let writer = std::thread::spawn(move || {
+            writer_volume.create(ROOT_INO, b"admitted", Kind::File, 0o600)
+        });
         blocked
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
 
-        let second_volume = Arc::clone(&volume);
-        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
-        let second = std::thread::spawn(move || {
-            let result = second_volume.create(ROOT_INO, b"second", Kind::File, 0o600);
-            second_tx.send(()).unwrap();
-            result
+        let sync_volume = Arc::clone(&volume);
+        let (sync_tx, sync_rx) = std::sync::mpsc::sync_channel(1);
+        let syncing = std::thread::spawn(move || {
+            sync_tx.send(sync_volume.sync()).unwrap();
         });
 
-        if phase == MutationAdmissionPhase::StateHeld {
+        let sync_result = if phase == MutationAdmissionPhase::BeforeGate {
+            sync_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a writer before admission blocked the journal fence")
+        } else {
             assert!(
-                second_rx
+                sync_rx
                     .recv_timeout(std::time::Duration::from_millis(20))
                     .is_err(),
-                "a fence raced past the writer holding state"
+                "{phase:?} did not hold admission through the mutation"
             );
-        }
-        resume.send(()).unwrap();
-
-        let first_result = first.join().unwrap();
-        let second_result = second.join().unwrap();
-        let (fenced, rejected) = if phase == MutationAdmissionPhase::StateHeld {
-            (first_result, second_result)
-        } else {
-            (second_result, first_result)
+            resume.send(()).unwrap();
+            sync_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the journal fence did not run after the writer drained")
         };
-        assert!(matches!(fenced, Err(Error::Io(_))), "{fenced:?}");
-        assert!(rejected.is_err(), "the queued mutation crossed the fence");
+        assert!(matches!(sync_result, Err(Error::Io(_))), "{sync_result:?}");
+        syncing.join().unwrap();
+
+        if phase == MutationAdmissionPhase::BeforeGate {
+            resume.send(()).unwrap();
+        }
+        let writer_result = writer.join().unwrap();
+        if phase == MutationAdmissionPhase::BeforeGate {
+            assert!(
+                writer_result.is_err(),
+                "the queued mutation crossed the fence"
+            );
+            assert!(matches!(
+                volume.lookup(ROOT_INO, b"admitted"),
+                Err(Error::Fs(Errno::NoEnt))
+            ));
+        } else {
+            writer_result.unwrap();
+            assert!(volume.lookup(ROOT_INO, b"admitted").is_ok());
+        }
         assert!(volume.is_read_only());
 
         let fenced_journal_len = journal_len(&volume);

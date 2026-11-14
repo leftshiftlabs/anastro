@@ -186,7 +186,7 @@ impl Volume {
         // volume before this lock. Prove every data file and newly created
         // data-file name durable before publishing their journal records.
         c.data()?.sync_all()?;
-        if  let Some(j) = &st.journal
+        if let Some(j) = &st.journal
             && let Err(error) = j.lock().prepare_checkpoint()
         {
             self.journal_fenced.store(true, Ordering::SeqCst);

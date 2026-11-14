@@ -669,10 +669,10 @@ impl Journal {
 
     fn replacement_identity_file(file: &mut File) -> Result<ReplacementIdentity> {
         let len = file.metadata()?.len();
-        if len > JOURNAL_LIMITS.bytes {
+        if len > RECOVERY_JOURNAL_LIMITS.bytes {
             return Err(Error::Other(format!(
                 "staged journal exceeds the {}-byte identity limit",
-                JOURNAL_LIMITS.bytes
+                RECOVERY_JOURNAL_LIMITS.bytes
             )));
         }
         let mut hasher = blake3::Hasher::new();
@@ -687,10 +687,10 @@ impl Journal {
             read = read
                 .checked_add(u64::try_from(n).map_err(|_| Errno::TooBig)?)
                 .ok_or(Errno::TooBig)?;
-            if read > JOURNAL_LIMITS.bytes {
+            if read > RECOVERY_JOURNAL_LIMITS.bytes {
                 return Err(Error::Other(format!(
                     "staged journal exceeds the {}-byte identity limit",
-                    JOURNAL_LIMITS.bytes
+                    RECOVERY_JOURNAL_LIMITS.bytes
                 )));
             }
             hasher.update(&buf[..n]);
@@ -752,7 +752,13 @@ impl Journal {
         I: IntoIterator,
         I::Item: Borrow<Rec>,
     {
-        self.status()?;
+        if let Some(failure) = &self.publication_failed {
+            return Err(failure.error());
+        }
+        // A rewrite is the recovery path for a journal that reached its
+        // normal ceiling. Preserve I/O fences, but do not reject the rewrite
+        // merely because ordinary appends have exhausted their allowance.
+        self.io_status()?;
         let (mut journal, tmp, intended) = Self::stage_replacement(&self.path, recs)?;
         if let Err(error) = crate::store::durable_rename(&tmp, &self.path) {
             drop(journal);
@@ -1117,10 +1123,10 @@ impl Journal {
     /// Queues a checkpoint commit from the capacity normal mutations cannot
     /// consume. Callers must compact immediately after committing it.
     pub(crate) fn append_recovery_pending(&mut self, r: &Rec) -> Result<()> {
+        self.io_status()?;
         if let Some(kind) = self.exhausted {
             return Err(kind.error(NORMAL_JOURNAL_LIMITS));
         }
-        self.io_status()?;
         self.append_pending_with_limits(r, RECOVERY_JOURNAL_LIMITS, false)
     }
 
@@ -1182,11 +1188,12 @@ impl Journal {
     }
 
     pub(crate) fn commit_pending_recovery(&mut self) -> Result<()> {
+        self.io_status()?;
         if let Some(kind) = self.exhausted {
             return Err(kind.error(NORMAL_JOURNAL_LIMITS));
         }
         self.committed = self.buf.len();
-        self.io_status()
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -1240,13 +1247,14 @@ impl Journal {
         if let Some(failure) = &self.publication_failed {
             return Err(failure.error());
         }
+        self.io_status()?;
         if let Some(kind) = self.exhausted {
             return Err(kind.error(NORMAL_JOURNAL_LIMITS));
         }
         if let Some(kind) = self.usage.exceeded(NORMAL_JOURNAL_LIMITS) {
             return Err(kind.error(NORMAL_JOURNAL_LIMITS));
         }
-        self.io_status()
+        Ok(())
     }
 
     fn io_status(&self) -> Result<()> {
@@ -1259,8 +1267,7 @@ impl Journal {
         }
     }
 
-    pub fn sync(&mut self) -> Result<()> {
-        self.retry_publication()?;
+    fn sync_file_data(&mut self) -> Result<()> {
         if self.sync_failed.is_some() {
             return match self.file.sync_data() {
                 Ok(()) => {
@@ -1274,17 +1281,6 @@ impl Journal {
                     .error()),
             };
         }
-        // A volume operation normally commits at its return boundary. If an
-        // unrelated error interrupted it after individual live mutations,
-        // their adjacent pending records still describe those exact changes.
-        // An explicit sync is also a valid commit/retry boundary for them. Do
-        // not call commit_pending here: a prior partial write must stay fenced
-        // from new mutations while sync can still resume its unwritten suffix.
-        if let Some(kind) = self.exhausted {
-            return Err(kind.error(JOURNAL_LIMITS));
-        }
-        self.committed = self.buf.len();
-        self.flush()?;
         if let Err(error) = self.file.sync_data() {
             self.sync_failed = Some(SyncFailure::new(&error));
             return Err(error.into());
@@ -1292,11 +1288,34 @@ impl Journal {
         Ok(())
     }
 
+    pub fn sync(&mut self) -> Result<()> {
+        self.retry_publication()?;
+        if self.sync_failed.is_some() {
+            return self.sync_file_data();
+        }
+        // A volume operation normally commits at its return boundary. If an
+        // unrelated error interrupted it after individual live mutations,
+        // their adjacent pending records still describe those exact changes.
+        // An explicit sync is also a valid commit/retry boundary for them. Do
+        // not call commit_pending here: a prior partial write must stay fenced
+        // from new mutations while sync can still resume its unwritten suffix.
+        if let Some(kind) = self.exhausted {
+            return Err(kind.error(NORMAL_JOURNAL_LIMITS));
+        }
+        self.committed = self.buf.len();
+        self.flush()?;
+        self.sync_file_data()
+    }
+
     /// Checks the journal before a checkpoint. A normal admission rejection
     /// may have left an incomplete logical operation in the buffer. Do not
     /// publish that prefix; the checkpoint will replace the journal from the
     /// complete live state instead.
     pub(crate) fn prepare_checkpoint(&mut self) -> Result<()> {
+        self.retry_publication()?;
+        if self.sync_failed.is_some() {
+            return self.sync_file_data();
+        }
         if self.exhausted.is_some() {
             return self.io_status();
         }
@@ -1307,10 +1326,13 @@ impl Journal {
     }
 
     pub(crate) fn sync_recovery(&mut self) -> Result<()> {
+        self.retry_publication()?;
+        if self.sync_failed.is_some() {
+            return self.sync_file_data();
+        }
         self.commit_pending_recovery()?;
         self.flush()?;
-        self.file.sync_data()?;
-        Ok(())
+        self.sync_file_data()
     }
 
     pub(crate) fn rejected_normal_append(&self) -> bool {
@@ -2501,7 +2523,7 @@ mod tests {
 
     fn put_with_frame_bytes(frame_bytes: u64) -> Option<Rec> {
         let payload_bytes = usize::try_from(frame_bytes.checked_sub(8)?).ok()?;
-        let key = key::xattr(1, b"capacity");
+        let key = key::xattr(crate::model::ROOT_INO, b"capacity");
         let empty = Rec::Put {
             local: true,
             key: key.clone(),
@@ -2528,7 +2550,7 @@ mod tests {
         let path = dir.path().join("journal");
         let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
         let mut journal = Journal::create(&path, &header).unwrap();
-        let nominal_frame = 1 << 20;
+        let nominal_frame = 32 << 10;
         let nominal_record = put_with_frame_bytes(nominal_frame).unwrap();
 
         while NORMAL_JOURNAL_LIMITS.bytes - journal.len() > 2 * nominal_frame {
@@ -2995,6 +3017,63 @@ mod tests {
 
         let (_, replayed) = Journal::open(&path).unwrap();
         assert_eq!(replayed, [header, published, rejected]);
+    }
+
+    #[test]
+    fn recovery_sync_failure_at_normal_ceiling_is_sticky_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let sealed = Rec::Sealed {
+            snapshot: SnapshotId([9; 32]),
+        };
+        let mut journal = Journal::create(&path, &header).unwrap();
+        journal.exhaust_bytes_on_next_append();
+        journal.append_recovery_pending(&sealed).unwrap();
+        let control = journal.fail_sync_data();
+
+        let first = journal.sync_recovery().unwrap_err();
+        assert_eq!(
+            first.to_string(),
+            "injected journal sync failure on attempt 1"
+        );
+        assert_eq!(journal.status().unwrap_err().to_string(), first.to_string());
+        assert_eq!(
+            journal
+                .append_recovery_pending(&Rec::Epoch { epoch: 2 })
+                .unwrap_err()
+                .to_string(),
+            first.to_string()
+        );
+        assert_eq!(
+            journal
+                .rewrite(std::slice::from_ref(&header))
+                .unwrap_err()
+                .to_string(),
+            first.to_string()
+        );
+
+        assert_eq!(
+            journal.sync_recovery().unwrap_err().to_string(),
+            first.to_string()
+        );
+        assert_eq!(control.sync_attempts(), 2);
+        control.recover();
+        journal.sync_recovery().unwrap();
+        assert_eq!(control.sync_attempts(), 3);
+        assert!(
+            journal
+                .status()
+                .unwrap_err()
+                .to_string()
+                .contains("resource limit")
+        );
+
+        journal.rewrite(std::slice::from_ref(&header)).unwrap();
+        assert!(journal.status().is_ok());
+        drop(journal);
+        let (_, replayed) = Journal::open(&path).unwrap();
+        assert_eq!(replayed, [header]);
     }
 
     #[test]

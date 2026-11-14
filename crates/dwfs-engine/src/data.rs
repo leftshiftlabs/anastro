@@ -309,7 +309,7 @@ mod tests {
 
     fn data_files() -> (tempfile::TempDir, DataFiles) {
         let temp = tempfile::tempdir().unwrap();
-        let data = DataFiles::new(temp.path().join("data")).unwrap();
+        let data = DataFiles::new(temp.path(), temp.path().join("data")).unwrap();
         (temp, data)
     }
 
@@ -326,18 +326,18 @@ mod tests {
 
         for _ in 0..2 {
             let boundary = DurabilityFault::after(0);
-            assert!(matches!(data.sync(ino), Err(Error::Io(_))));
+            assert!(matches!(data.sync_all(), Err(Error::Io(_))));
             assert_eq!(boundary.operations(), vec![FileSync]);
             drop(boundary);
         }
 
         let success = DurabilityFault::after(usize::MAX);
-        data.sync(ino).unwrap();
+        data.sync_all().unwrap();
         assert_eq!(success.operations(), vec![FileSync, DirectorySync]);
         drop(success);
 
         let clean = DurabilityFault::after(0);
-        data.sync(ino).unwrap();
+        data.sync_all().unwrap();
         assert!(clean.operations().is_empty());
     }
 
@@ -346,7 +346,7 @@ mod tests {
         let (_temp, data) = data_files();
         let ino = 8;
         data.write(ino, 0, b"abcdef").unwrap();
-        data.sync(ino).unwrap();
+        data.sync_all().unwrap();
 
         let fault = SetLenFault::after_mutation();
         assert!(matches!(data.shrink(ino, 3), Err(Error::Io(_))));
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(fs::read(data.path(ino)).unwrap(), b"abc");
 
         let boundary = DurabilityFault::after(0);
-        assert!(matches!(data.sync(ino), Err(Error::Io(_))));
+        assert!(matches!(data.sync_all(), Err(Error::Io(_))));
         assert_eq!(boundary.operations(), vec![DurabilityOp::FileSync]);
     }
 
@@ -367,12 +367,12 @@ mod tests {
         assert!(data.unsynced.lock().is_empty());
 
         data.write(10, 0, b"abc").unwrap();
-        data.sync(10).unwrap();
+        data.sync_all().unwrap();
         data.write(10, 1, b"").unwrap();
         data.zero(10, 1, 0).unwrap();
 
         let boundary = DurabilityFault::after(0);
-        data.sync(10).unwrap();
+        data.sync_all().unwrap();
         assert!(boundary.operations().is_empty());
     }
 
@@ -382,7 +382,7 @@ mod tests {
         let data = Arc::new(data);
         let ino = 11;
         data.write(ino, 0, b"old").unwrap();
-        data.sync(ino).unwrap();
+        data.sync_all().unwrap();
         let file = data.file(ino, false).unwrap().unwrap();
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -402,13 +402,13 @@ mod tests {
             });
 
             entered.wait();
-            data.sync(ino).unwrap();
+            data.sync_all().unwrap();
             release.wait();
         });
         assert_eq!(fs::read(data.path(ino)).unwrap(), b"new");
 
         let boundary = DurabilityFault::after(0);
-        assert!(matches!(data.sync(ino), Err(Error::Io(_))));
+        assert!(matches!(data.sync_all(), Err(Error::Io(_))));
         assert_eq!(boundary.operations(), vec![DurabilityOp::FileSync]);
     }
 }
