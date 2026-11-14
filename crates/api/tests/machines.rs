@@ -3919,7 +3919,7 @@ async fn host_removal_waits_for_leases_then_detaches_durable_stopped_machines(po
         !c.machine(&m["id"]).await["host"].is_null(),
         "the only checkpoint copy stays attached to its host"
     );
-    sqlx::query("update dwfs.snapshots set portable_at = now(), state = 'portable' where id = $1")
+    sqlx::query("update dwfs.snapshots set verified_at = now(), verified_object_size = 0, verified_object_digest = repeat('0', 64), verified_manifest_digest = repeat('0', 64), verified_body_digest = repeat('0', 64), portable_at = now(), state = 'portable' where id = $1")
         .bind(&snapshot)
         .execute(&c.pool)
         .await
@@ -4465,7 +4465,7 @@ async fn workstation_takeover_fences_hosts_and_revoked_users(pool: PgPool) {
         .await
         .is_err()
     );
-    sqlx::query("update dwfs.snapshots set portable_at=now(),state='portable' where id=$1")
+    sqlx::query("update dwfs.snapshots set verified_at=now(),verified_object_size=0,verified_object_digest=repeat('0',64),verified_manifest_digest=repeat('0',64),verified_body_digest=repeat('0',64),portable_at=now(),state='portable' where id=$1")
         .bind(&sealed)
         .execute(&mut *conn)
         .await

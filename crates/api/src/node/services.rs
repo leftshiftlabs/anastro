@@ -3356,7 +3356,7 @@ mod tests {
     }
 
     #[test]
-    fn single_postgres_admits_a_remote_storage_gateway() {
+    fn single_postgres_rejects_a_remote_storage_gateway() {
         let secrets = garage_secrets();
         std::fs::create_dir_all(secrets.join("dwfs")).unwrap();
         std::fs::write(secrets.join("dwfs/lease_signing_key"), "k").unwrap();
@@ -3381,13 +3381,11 @@ mod tests {
 
         let mut storage = cfg(r#""cp1""#, "s1", GARAGE_STORE);
         storage.node.as_mut().unwrap().roles = vec![Role::Storage];
-        let plan = plan(&storage, &layout).unwrap();
-        let objects = creds(&plan, OBJECTS);
-        assert!(
-            objects.contains("ANASTRO_DATABASE_URL=postgres://anastro@10.0.0.1:5432/anastro"),
-            "{objects}"
+        let error = plan(&storage, &layout).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "a storage-only node needs postgres.mode = \"ha\" for quota accounting"
         );
-        assert!(objects.contains("LoadCredential=db-password:"), "{objects}");
         std::fs::remove_dir_all(secrets).ok();
     }
 
