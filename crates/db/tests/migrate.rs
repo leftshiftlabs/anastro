@@ -201,3 +201,86 @@ async fn dwfs_grant_fence_migration_invalidates_existing_ro_leases(pool: PgPool)
         "the trigger fences renewal from an older apid"
     );
 }
+
+#[sqlx::test(migrations = false)]
+async fn garage_security_migrations_upgrade_current_main_without_trusting_legacy_rows(
+    pool: PgPool,
+) {
+    use sqlx::migrate::Migrate;
+
+    let mut conn = pool.acquire().await.unwrap();
+    conn.ensure_migrations_table("_sqlx_migrations")
+        .await
+        .unwrap();
+    for migration in anastro_db::MIGRATOR.iter().filter(|m| m.version < 89) {
+        conn.apply("_sqlx_migrations", migration).await.unwrap();
+    }
+
+    let org = Uuid::now_v7();
+    let lineage = Uuid::now_v7();
+    let workspace = Uuid::now_v7();
+    let snapshot = "a".repeat(64);
+    sqlx::query("insert into auth.orgs (id, name) values ($1, 'garage-upgrade-test')")
+        .bind(org)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("insert into dwfs.orgs (org_id) values ($1)")
+        .bind(org)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("insert into dwfs.lineages (id, org_id) values ($1, $2)")
+        .bind(lineage)
+        .bind(org)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into dwfs.workspaces (id, org_id, lineage_id, name) values ($1, $2, $3, 'old')",
+    )
+    .bind(workspace)
+    .bind(org)
+    .bind(lineage)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into dwfs.snapshots \
+         (id, org_id, lineage_id, workspace_id, epoch, state, format_version, manifest_key, portable_at) \
+         values ($1, $2, $3, $4, 1, 'portable', '1.0', $5, now())",
+    )
+    .bind(&snapshot)
+    .bind(org)
+    .bind(lineage)
+    .bind(workspace)
+    .bind(format!("o/{org}/snap/{snapshot}"))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+
+    anastro_db::MIGRATOR.run(&pool).await.unwrap();
+
+    let (state, portable, verified): (String, bool, bool) = sqlx::query_as(
+        "select state, portable_at is not null, verified_at is not null \
+         from dwfs.snapshots where id = $1",
+    )
+    .bind(&snapshot)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "sealed");
+    assert!(!portable);
+    assert!(!verified);
+
+    let tables: i64 = sqlx::query_scalar(
+        "select count(*) from information_schema.tables \
+         where (table_schema, table_name) in \
+         (('objects', 'garage_put_once'), ('dwfs', 'object_quotas'), ('dwfs', 'object_accounting'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(tables, 3);
+}
