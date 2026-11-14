@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -127,6 +128,16 @@ pub(crate) fn verify(path: &Path) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Elsewhere (iOS, Windows) the frontends mount nothing, so no mount can
+/// pass the policy.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn verify(path: &Path) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "workspace mounts aren't supported on this platform: {}",
+        path.display()
+    )
 }
 
 #[cfg(target_os = "macos")]
