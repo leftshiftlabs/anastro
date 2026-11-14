@@ -1548,8 +1548,9 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Choose the address your commits use: one of your verified GitHub emails,
-         *     checked with GitHub now, or null for the no-reply address.
+         * Choose what your commits use: the address, one of your verified GitHub
+         *     emails checked with GitHub now, or null for the no-reply address; and the
+         *     name, or null for your GitHub profile's. Fields left out stay.
          */
         patch: operations["update_github_user"];
         trace?: never;
@@ -5056,8 +5057,12 @@ export interface components {
             /** Format: date-time */
             linked_at: string;
             login: string;
+            /** @description The name commits use (§19.2): the one chosen, else `profile_name`. */
+            name: string;
             /** @description The account's no-reply address. */
             noreply_email: string;
+            /** @description The GitHub profile's name, else the login. */
+            profile_name: string;
         };
         /** @description One stop in a review guide: a place in the change, and what to see there. */
         GuideStop: {
@@ -6922,13 +6927,15 @@ export interface components {
             /** @description Name or ID; empty to have none. */
             write_vault?: string | null;
         };
-        /** @description Change a linked account. */
+        /** @description Change a linked account. A field left out stays as it is. */
         UpdateGithubUser: {
             /**
              * @description The address commits use: one of the account's verified GitHub emails.
              *     Null, or the no-reply address, means the no-reply address.
              */
             commit_email?: string | null;
+            /** @description The name commits use. Null or blank means the GitHub profile's name. */
+            commit_name?: string | null;
         };
         /** @description Changes apply only to the limit identified by `id`. */
         UpdateLimitRecovery: {

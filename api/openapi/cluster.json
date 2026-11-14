@@ -4215,7 +4215,7 @@
         "tags": [
           "integrations"
         ],
-        "summary": "Choose the address your commits use: one of your verified GitHub emails,\nchecked with GitHub now, or null for the no-reply address.",
+        "summary": "Choose what your commits use: the address, one of your verified GitHub\nemails checked with GitHub now, or null for the no-reply address; and the\nname, or null for your GitHub profile's. Fields left out stay.",
         "operationId": "update_github_user",
         "requestBody": {
           "content": {
@@ -17181,6 +17181,8 @@
           "github_id",
           "email",
           "noreply_email",
+          "name",
+          "profile_name",
           "linked_at"
         ],
         "properties": {
@@ -17199,9 +17201,17 @@
           "login": {
             "type": "string"
           },
+          "name": {
+            "type": "string",
+            "description": "The name commits use (§19.2): the one chosen, else `profile_name`."
+          },
           "noreply_email": {
             "type": "string",
             "description": "The account's no-reply address."
+          },
+          "profile_name": {
+            "type": "string",
+            "description": "The GitHub profile's name, else the login."
           }
         }
       },
@@ -22465,7 +22475,7 @@
       },
       "UpdateGithubUser": {
         "type": "object",
-        "description": "Change a linked account.",
+        "description": "Change a linked account. A field left out stays as it is.",
         "properties": {
           "commit_email": {
             "type": [
@@ -22473,6 +22483,13 @@
               "null"
             ],
             "description": "The address commits use: one of the account's verified GitHub emails.\nNull, or the no-reply address, means the no-reply address."
+          },
+          "commit_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name commits use. Null or blank means the GitHub profile's name."
           }
         }
       },

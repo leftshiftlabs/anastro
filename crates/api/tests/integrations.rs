@@ -1030,6 +1030,119 @@ async fn commit_emails(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn commit_names(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    let me = "/v1/integrations/github/user";
+    assert_eq!(
+        c.call(
+            Method::PATCH,
+            me,
+            c.bob.1,
+            Some(json!({ "commit_name": "Al" }))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    let link = c.link_github().await;
+    assert_eq!(link["name"], "Alice Liddell", "the profile's by default");
+    assert_eq!(link["profile_name"], "Alice Liddell");
+
+    for bad in ["Al <al@example.com>", "Al\nice", &"a".repeat(129)] {
+        let (status, e) = c
+            .call(
+                Method::PATCH,
+                me,
+                c.bob.1,
+                Some(json!({ "commit_name": bad })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {e}");
+    }
+    c.ok(
+        Method::PATCH,
+        me,
+        c.bob.1,
+        Some(json!({ "commit_email": "alice@example.com" })),
+    )
+    .await;
+    let u = c
+        .ok(
+            Method::PATCH,
+            me,
+            c.bob.1,
+            Some(json!({ "commit_name": "  Alice L.  " })),
+        )
+        .await;
+    assert_eq!(u["name"], "Alice L.");
+    assert_eq!(u["profile_name"], "Alice Liddell");
+    assert_eq!(
+        u["email"], "alice@example.com",
+        "a name alone leaves the email"
+    );
+    assert_eq!(
+        c.ok(Method::GET, me, c.bob.1, None).await["name"],
+        "Alice L."
+    );
+    assert_eq!(c.events("user.github_commit_name_set").await, 1);
+    assert_eq!(c.events("user.github_commit_email_set").await, 1);
+
+    // Commits use it, and so does {user.name}.
+    c.ok(
+        Method::PUT,
+        &format!("/v1/orgs/{}/git", c.org),
+        c.alice,
+        Some(
+            json!({ "author": "user", "committer": "author", "branch_prefix": "anastro/",
+                     "trailers": ["Co-authored-by: {user.name} <{user.github_email}>"],
+                     "signing": "verified" }),
+        ),
+    )
+    .await;
+    let boot = Uuid::now_v7();
+    let s = c.secrets(boot, json!([]), None).await;
+    assert_eq!(s["env"]["GIT_AUTHOR_NAME"], "Alice L.");
+    assert_eq!(s["env"]["GIT_COMMITTER_NAME"], "Alice L.");
+    assert_eq!(
+        s["env"]["ANASTRO_GIT_TRAILERS"],
+        "Co-authored-by: Alice L. <alice@example.com>"
+    );
+
+    // It's yours: relinking, even another account, keeps it.
+    assert_eq!(c.link_github().await["name"], "Alice L.");
+    c.github.state.lock().unwrap().user =
+        Some(json!({ "login": "bob-gh", "id": 777, "name": null, "type": "User" }));
+    let link = c.link_github().await;
+    assert_eq!(link["name"], "Alice L.");
+    assert_eq!(
+        link["profile_name"], "bob-gh",
+        "the login without a profile name"
+    );
+
+    // Null or blank goes back to the profile's.
+    for reset in [json!(null), json!("   ")] {
+        c.ok(
+            Method::PATCH,
+            me,
+            c.bob.1,
+            Some(json!({ "commit_name": "X" })),
+        )
+        .await;
+        let u = c
+            .ok(
+                Method::PATCH,
+                me,
+                c.bob.1,
+                Some(json!({ "commit_name": reset })),
+            )
+            .await;
+        assert_eq!(u["name"], "bob-gh", "{reset}");
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn secrets_from_1password(pool: PgPool) {
     let c = Cluster::new(pool).await;
     let conns = format!("/v1/orgs/{}/secrets/connections", c.org);

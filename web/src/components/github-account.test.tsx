@@ -18,7 +18,15 @@ const app: GithubApp = {
 };
 
 const noreply = "1+frank@users.noreply.github.com";
-const link: GithubUserLink = { login: "frank", github_id: 1, email: noreply, noreply_email: noreply, linked_at: "2026-01-03T00:00:00Z" };
+const link: GithubUserLink = {
+  login: "frank",
+  github_id: 1,
+  email: noreply,
+  noreply_email: noreply,
+  name: "Frank",
+  profile_name: "Frank",
+  linked_at: "2026-01-03T00:00:00Z",
+};
 
 const account = {
   ...signedIn,
@@ -94,6 +102,27 @@ test("picks the email your commits use", async () => {
   expect(await screen.findByTestId("github-user")).toHaveTextContent("frank");
   await choose("Commit email", "frank@example.com (primary)");
   await waitFor(() => expect(fake.find("PATCH", "/v1/integrations/github/user")[0]?.body).toEqual({ commit_email: "frank@example.com" }));
+});
+
+test("chooses the name your commits use, and empty goes back to GitHub's", async () => {
+  const fake = fakeApi({
+    ...account,
+    "GET /v1/integrations/github/user": link,
+    "GET /v1/integrations/github/user/emails": [{ email: noreply, noreply: true, primary: false }],
+    "PATCH /v1/integrations/github/user": (req: { body: { commit_name: string | null } }) => ({ ...link, name: req.body.commit_name ?? link.profile_name }),
+  });
+  renderApp("/settings");
+  const input = await screen.findByRole("textbox", { name: "Commit name" });
+  expect(input).toHaveValue("");
+  expect(input).toHaveAttribute("placeholder", "Frank");
+  fireEvent.change(input, { target: { value: "  Frank C.  " } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(fake.find("PATCH", "/v1/integrations/github/user")[0]?.body).toEqual({ commit_name: "Frank C." }));
+  await waitFor(() => expect(input).toHaveValue("Frank C."));
+  expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+  fireEvent.change(input, { target: { value: "" } });
+  fireEvent.submit(input.closest("form")!);
+  await waitFor(() => expect(fake.find("PATCH", "/v1/integrations/github/user")[1]?.body).toEqual({ commit_name: null }));
 });
 
 test("says why when GitHub won't list your emails", async () => {

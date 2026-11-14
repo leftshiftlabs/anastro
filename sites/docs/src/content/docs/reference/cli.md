@@ -2334,8 +2334,9 @@ anastroctl github account [OPTIONS] <COMMAND>
 | Command | Description |
 | --- | --- |
 | [`link`](#anastroctl-github-account-link) | Link your GitHub account through the app, in a browser on this machine. |
-| [`status`](#anastroctl-github-account-status) | The linked account, and the email commits use. |
+| [`status`](#anastroctl-github-account-status) | The linked account, and the name and email commits use. |
 | [`email`](#anastroctl-github-account-email) | The emails commits can use, the current one marked. |
+| [`name`](#anastroctl-github-account-name) | The name commits use. |
 | [`unlink`](#anastroctl-github-account-unlink) | Unlink your GitHub account. |
 
 ## anastroctl github account link
@@ -2348,7 +2349,7 @@ anastroctl github account link [OPTIONS]
 
 ## anastroctl github account status
 
-The linked account, and the email commits use.
+The linked account, and the name and email commits use.
 
 ```sh
 anastroctl github account status [OPTIONS]
@@ -2371,6 +2372,24 @@ anastroctl github account email [OPTIONS] [ADDRESS]
 | Option | Description |
 | --- | --- |
 | `--noreply` | Go back to the account's no-reply address. |
+
+## anastroctl github account name
+
+The name commits use.
+
+With a name, use it instead of your GitHub profile's.
+
+```sh
+anastroctl github account name [OPTIONS] [NAME]
+```
+
+| Argument | Description |
+| --- | --- |
+| `[NAME]` |  |
+
+| Option | Description |
+| --- | --- |
+| `--profile` | Go back to your GitHub profile's name. |
 
 ## anastroctl github account unlink
 
@@ -2704,7 +2723,7 @@ Sign a release directory's SHA256SUMS with the operator key.
 Into SHA256SUMS.sig. Nodes upgrade only to releases signed by one of their cluster.operator\_keys.
 
 ```sh
-anastroctl cluster release sign [OPTIONS] <RELEASE_DIR>
+anastroctl cluster release sign [OPTIONS] --secure-boot-certificate <SECURE_BOOT_CERTIFICATE> --pcr-public-key <PCR_PUBLIC_KEY> <RELEASE_DIR>
 ```
 
 | Argument | Description |
@@ -2713,8 +2732,8 @@ anastroctl cluster release sign [OPTIONS] <RELEASE_DIR>
 
 | Option | Description |
 | --- | --- |
-| `--secure-boot-certificate <SECURE_BOOT_CERTIFICATE>` | Configured production Secure Boot db certificate. May also be set with `ANASTRO_SECURE_BOOT_CERTIFICATE`. |
-| `--pcr-public-key <PCR_PUBLIC_KEY>` | Configured production TPM PCR policy public key. May also be set with `ANASTRO_PCR_PUBLIC_KEY`. |
+| `--secure-boot-certificate <SECURE_BOOT_CERTIFICATE>` | Configured production Secure Boot db certificate. Env: `ANASTRO_SECURE_BOOT_CERTIFICATE`. |
+| `--pcr-public-key <PCR_PUBLIC_KEY>` | Configured production TPM PCR policy public key. Env: `ANASTRO_PCR_PUBLIC_KEY`. |
 
 ## anastroctl cluster recover
 

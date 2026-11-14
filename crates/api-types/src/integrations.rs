@@ -140,6 +140,10 @@ pub struct GithubUserLink {
     pub email: String,
     /// The account's no-reply address.
     pub noreply_email: String,
+    /// The name commits use (§19.2): the one chosen, else `profile_name`.
+    pub name: String,
+    /// The GitHub profile's name, else the login.
+    pub profile_name: String,
     #[serde(with = "time::serde::rfc3339")]
     pub linked_at: OffsetDateTime,
 }
@@ -154,13 +158,31 @@ pub struct GithubCommitEmail {
     pub primary: bool,
 }
 
-/// Change a linked account.
+/// Change a linked account. A field left out stays as it is.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct UpdateGithubUser {
     /// The address commits use: one of the account's verified GitHub emails.
     /// Null, or the no-reply address, means the no-reply address.
-    #[serde(default)]
-    pub commit_email: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schema(value_type = Option<String>)]
+    pub commit_email: Option<Option<String>>,
+    /// The name commits use. Null or blank means the GitHub profile's name.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schema(value_type = Option<String>)]
+    pub commit_name: Option<Option<String>>,
+}
+
+/// A field that's there, even as `null`: `Some`. Left out, `default` makes it `None`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Ok(Some(Option::deserialize(d)?))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]

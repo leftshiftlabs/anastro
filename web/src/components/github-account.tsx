@@ -15,6 +15,7 @@ import { Choice } from "./page";
 import { SettingsLoading, SettingsRow, SettingsSection } from "./settings-layout";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Button } from "./ui/button";
+import { Input } from "./ui/input";
 import { Spinner } from "./ui/spinner";
 
 const PAGE = "/settings";
@@ -108,6 +109,7 @@ export function GithubAccount() {
               </Button>
             }
           />
+          <CommitName linked={linked} />
           <CommitEmail linked={linked} />
         </>
       ) : (
@@ -129,6 +131,45 @@ export function GithubAccount() {
         />
       )}
     </SettingsSection>
+  );
+}
+
+/** The name your commits use: your GitHub profile's, or one you choose. */
+function CommitName({ linked }: { linked: GithubUserLink }) {
+  const qc = useQueryClient();
+  const chosen = linked.name === linked.profile_name ? "" : linked.name;
+  const [name, setName] = useState(chosen);
+  const set = useMutation({
+    mutationFn: (commit_name: string) => call(api.PATCH("/v1/integrations/github/user", { body: { commit_name: commit_name.trim() || null } })),
+    onSuccess: (link) => {
+      qc.setQueryData(githubUserQuery.queryKey, link);
+      setName(link.name === link.profile_name ? "" : link.name);
+    },
+    onError: report("Changing your commit name"),
+  });
+  const dirty = name.trim() !== chosen;
+  return (
+    <SettingsRow
+      title="Commit name"
+      description="Who your commits are by. Empty: your GitHub profile's name."
+      control={
+        <form
+          className="flex items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (dirty) set.mutate(name);
+          }}
+        >
+          <Input aria-label="Commit name" className="w-56" placeholder={linked.profile_name} value={name} disabled={set.isPending} onChange={(e) => setName(e.target.value)} />
+          {dirty && (
+            <Button size="xs" type="submit" disabled={set.isPending}>
+              {set.isPending && <Spinner />}
+              Save
+            </Button>
+          )}
+        </form>
+      }
+    />
   );
 }
 

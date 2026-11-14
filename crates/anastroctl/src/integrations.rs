@@ -107,7 +107,7 @@ pub enum AppCmd {
 pub enum UserCmd {
     /// Link your GitHub account through the app, in a browser on this machine.
     Link,
-    /// The linked account, and the email commits use.
+    /// The linked account, and the name and email commits use.
     Status,
     /// The emails commits can use, the current one marked.
     ///
@@ -117,6 +117,15 @@ pub enum UserCmd {
         /// Go back to the account's no-reply address.
         #[arg(long, conflicts_with = "address")]
         noreply: bool,
+    },
+    /// The name commits use.
+    ///
+    /// With a name, use it instead of your GitHub profile's.
+    Name {
+        name: Option<String>,
+        /// Go back to your GitHub profile's name.
+        #[arg(long, conflicts_with = "name")]
+        profile: bool,
     },
     /// Unlink your GitHub account.
     Unlink,
@@ -598,7 +607,10 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
             let u: GithubUserLink = session
                 .call(None, Method::GET, "/v1/integrations/github/user", None)
                 .await?;
-            println!("{} ({}), commits as {}", u.login, u.github_id, u.email);
+            println!(
+                "{} ({}), commits as {} <{}>",
+                u.login, u.github_id, u.name, u.email
+            );
         }
         GithubCmd::Account {
             cmd: UserCmd::Email { address, noreply },
@@ -643,6 +655,30 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
             }
         }
         GithubCmd::Account {
+            cmd: UserCmd::Name { name, profile },
+        } => {
+            let u: GithubUserLink = if name.is_none() && !profile {
+                session
+                    .call(None, Method::GET, "/v1/integrations/github/user", None)
+                    .await?
+            } else {
+                session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        "/v1/integrations/github/user",
+                        Some(&json!({ "commit_name": name })),
+                    )
+                    .await?
+            };
+            let note = if u.name == u.profile_name {
+                " (GitHub profile)"
+            } else {
+                ""
+            };
+            println!("commits as {}{note}", u.name);
+        }
+        GithubCmd::Account {
             cmd: UserCmd::Unlink,
         } => {
             session
@@ -678,7 +714,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                     Some(&json!({ "code": param(&q, "code")?, "state": a.state })),
                 )
                 .await?;
-            println!("linked {}, commits as {}", u.login, u.email);
+            println!("linked {}, commits as {} <{}>", u.login, u.name, u.email);
         }
     }
     Ok(())

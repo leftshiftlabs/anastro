@@ -475,6 +475,8 @@ pub struct GithubUser {
     /// The address commits use instead, one of the account's verified
     /// emails; None for the no-reply address.
     pub commit_email: Option<String>,
+    /// The name commits use instead of the profile's; None for the profile's.
+    pub commit_name: Option<String>,
     pub wrapped_dek: Vec<u8>,
     pub ciphertext: Vec<u8>,
     pub linked_at: OffsetDateTime,
@@ -485,13 +487,23 @@ impl GithubUser {
     pub fn commit_email(&self) -> &str {
         self.commit_email.as_deref().unwrap_or(&self.email)
     }
+
+    /// The profile's name, else the login: what commits use by default.
+    pub fn profile_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.login)
+    }
+
+    /// The name commits use: the chosen one, else the profile's.
+    pub fn commit_name(&self) -> &str {
+        self.commit_name.as_deref().unwrap_or(self.profile_name())
+    }
 }
 
 pub async fn github_user(db: &Db, user: Uuid) -> Result<Option<GithubUser>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select user_id, github_id, login, name, email, commit_email, wrapped_dek, ciphertext, \
-         linked_at from integrations.github_users where user_id = $1",
+        "select user_id, github_id, login, name, email, commit_email, commit_name, wrapped_dek, \
+         ciphertext, linked_at from integrations.github_users where user_id = $1",
     )
     .bind(user)
     .fetch_optional(&mut *conn)
@@ -500,9 +512,13 @@ pub async fn github_user(db: &Db, user: Uuid) -> Result<Option<GithubUser>, sqlx
 
 /// Link (or relink) a user's GitHub account. Another user holding the same
 /// account loses it. Relinking the same account keeps its commit email;
-/// linking another clears it. Returns the commit email kept (`u.commit_email`
-/// is ignored).
-pub async fn save_github_user(db: &Db, u: &GithubUser) -> Result<Option<String>, sqlx::Error> {
+/// linking another clears it. Any relink keeps the commit name. Returns the
+/// commit email and name kept (`u.commit_email` and `u.commit_name` are
+/// ignored).
+pub async fn save_github_user(
+    db: &Db,
+    u: &GithubUser,
+) -> Result<(Option<String>, Option<String>), sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     sqlx::query("delete from integrations.github_users where github_id = $1 and user_id <> $2")
@@ -510,13 +526,13 @@ pub async fn save_github_user(db: &Db, u: &GithubUser) -> Result<Option<String>,
         .bind(u.user_id)
         .execute(&mut *tx)
         .await?;
-    let commit_email: Option<String> = sqlx::query_scalar(
+    let kept: (Option<String>, Option<String>) = sqlx::query_as(
         "insert into integrations.github_users as g (user_id, github_id, login, name, email, \
          wrapped_dek, ciphertext) values ($1, $2, $3, $4, $5, $6, $7) on conflict (user_id) do \
          update set github_id = $2, login = $3, name = $4, email = $5, wrapped_dek = $6, \
          ciphertext = $7, linked_at = now(), \
          commit_email = case when g.github_id = $2 then g.commit_email end \
-         returning commit_email",
+         returning commit_email, commit_name",
     )
     .bind(u.user_id)
     .bind(u.github_id)
@@ -535,34 +551,55 @@ pub async fn save_github_user(db: &Db, u: &GithubUser) -> Result<Option<String>,
     )
     .await?;
     tx.commit().await?;
-    Ok(commit_email)
+    Ok(kept)
 }
 
-/// Set the address a linked account's commits use; None for the no-reply
-/// address. False when the user has no linked account.
-pub async fn set_github_commit_email(
+/// Set what a linked account's commits use, leaving out what's `None`: the
+/// address (`Some(None)`: the no-reply one) and the name (`Some(None)`: the
+/// profile's). False when the user has no linked account.
+pub async fn set_github_commit(
     db: &Db,
     user: Uuid,
-    email: Option<&str>,
+    email: Option<Option<&str>>,
+    name: Option<Option<&str>>,
 ) -> Result<bool, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let done =
-        sqlx::query("update integrations.github_users set commit_email = $2 where user_id = $1")
-            .bind(user)
-            .bind(email)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            == 1;
+    let done = sqlx::query(
+        "update integrations.github_users set \
+         commit_email = case when $2 then $3 else commit_email end, \
+         commit_name = case when $4 then $5 else commit_name end \
+         where user_id = $1",
+    )
+    .bind(user)
+    .bind(email.is_some())
+    .bind(email.flatten())
+    .bind(name.is_some())
+    .bind(name.flatten())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
     if done {
-        emit_event(
-            &mut *tx,
-            "user.github_commit_email_set",
-            &format!("user:{user}"),
-            json!({ "user": user, "email": email }),
-        )
-        .await?;
+        let subject = format!("user:{user}");
+        if let Some(email) = email {
+            emit_event(
+                &mut *tx,
+                "user.github_commit_email_set",
+                &subject,
+                json!({ "user": user, "email": email }),
+            )
+            .await?;
+        }
+        if let Some(name) = name {
+            emit_event(
+                &mut *tx,
+                "user.github_commit_name_set",
+                &subject,
+                json!({ "user": user, "name": name }),
+            )
+            .await?;
+        }
     }
     tx.commit().await?;
     Ok(done)

@@ -107,16 +107,20 @@ Linking is optional but recommended. **Link GitHub account** in **Settings → A
 
 ```sh
 anastroctl github account link      # opens GitHub in a browser on this computer
-anastroctl github account status    # the linked account and the email commits use
+anastroctl github account status    # the linked account and the name and email commits use
 anastroctl github account email     # the emails commits can use, the current one marked
 anastroctl github account email you@example.com   # use one of your verified GitHub emails
 anastroctl github account email --noreply         # back to the no-reply address
+anastroctl github account name "Your Name"        # a commit name other than your GitHub profile's
+anastroctl github account name --profile          # back to your GitHub profile's name
 anastroctl github account unlink
 ```
 
-With your account linked, commits from your threads' machines carry your GitHub name and its
-no-reply email, or one of your verified GitHub emails if you pick one (in **Settings → Account**
-or with `github account email`), and pull request actions from the UI are done as you, with your own GitHub permissions. If
+With your account linked, commits from your threads' machines carry your GitHub name, or one you
+choose, and its no-reply email, or one of your verified GitHub emails if you pick one (in
+**Settings → Account**, or with `github account name` and `github account email`). Verified
+commits are made by GitHub as your account, so they show your GitHub profile instead. Pull
+request actions from the UI are done as you, with your own GitHub permissions. If
 your operator turned on checking each person's own access, machines acting for you get only what
 your GitHub account can reach.
 

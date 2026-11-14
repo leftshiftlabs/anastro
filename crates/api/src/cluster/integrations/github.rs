@@ -792,6 +792,8 @@ async fn remove_project_repo(
 fn link_body(u: store::GithubUser) -> GithubUserLink {
     GithubUserLink {
         email: u.commit_email().to_owned(),
+        name: u.commit_name().to_owned(),
+        profile_name: u.profile_name().to_owned(),
         login: u.login,
         github_id: u.github_id,
         noreply_email: u.email,
@@ -914,13 +916,15 @@ async fn link_github_user(
         login: gh_user.login,
         name: gh_user.name,
         commit_email: None,
+        commit_name: None,
         wrapped_dek: sealed.wrapped_dek,
         ciphertext: sealed.ciphertext,
         linked_at: now(),
     };
-    let commit_email = store::save_github_user(db, &row).await?;
+    let (commit_email, commit_name) = store::save_github_user(db, &row).await?;
     Ok(Json(link_body(store::GithubUser {
         commit_email,
+        commit_name,
         ..row
     })))
 }
@@ -997,8 +1001,9 @@ async fn list_github_user_emails(
     Ok(Json(out))
 }
 
-/// Choose the address your commits use: one of your verified GitHub emails,
-/// checked with GitHub now, or null for the no-reply address.
+/// Choose what your commits use: the address, one of your verified GitHub
+/// emails checked with GitHub now, or null for the no-reply address; and the
+/// name, or null for your GitHub profile's. Fields left out stay.
 #[utoipa::path(
     patch,
     path = "/v1/integrations/github/user",
@@ -1021,30 +1026,66 @@ async fn update_github_user(
     let (i, db) = integrations(&state)?;
     let me = user(&principal)?;
     let row = store::github_user(db, me).await?.ok_or_else(not_linked)?;
-    let chosen = match req.commit_email.as_deref().map(str::trim) {
+    let email = match req.commit_email {
         None => None,
-        Some(e) if e.eq_ignore_ascii_case(&row.email) => None,
-        Some(e) => Some(
-            verified_emails(i, db, me)
-                .await?
-                .into_iter()
-                .find(|v| v.email.eq_ignore_ascii_case(e))
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        format!("{e} isn't one of your verified GitHub emails"),
-                    )
-                })?
-                .email,
-        ),
+        Some(e) => Some(match e.as_deref().map(str::trim) {
+            None => None,
+            Some(e) if e.eq_ignore_ascii_case(&row.email) => None,
+            Some(e) => Some(
+                verified_emails(i, db, me)
+                    .await?
+                    .into_iter()
+                    .find(|v| v.email.eq_ignore_ascii_case(e))
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            format!("{e} isn't one of your verified GitHub emails"),
+                        )
+                    })?
+                    .email,
+            ),
+        }),
     };
-    if !store::set_github_commit_email(db, me, chosen.as_deref()).await? {
+    let name = req
+        .commit_name
+        .map(|n| commit_name(n.as_deref()))
+        .transpose()?;
+    if !store::set_github_commit(
+        db,
+        me,
+        email.as_ref().map(Option::as_deref),
+        name.as_ref().map(Option::as_deref),
+    )
+    .await?
+    {
         return Err(not_linked());
     }
     Ok(Json(link_body(store::GithubUser {
-        commit_email: chosen,
+        commit_email: email.unwrap_or(row.commit_email),
+        commit_name: name.unwrap_or(row.commit_name),
         ..row
     })))
+}
+
+/// A name for commits: trimmed, None when blank, and one git takes (no angle
+/// brackets, which delimit the email, and no control characters).
+fn commit_name(name: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(None);
+    };
+    if name.chars().count() > 128 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "a commit name is at most 128 characters",
+        ));
+    }
+    if name.chars().any(|c| c.is_control() || c == '<' || c == '>') {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "a commit name can't have angle brackets or control characters",
+        ));
+    }
+    Ok(Some(name.to_owned()))
 }
 
 #[utoipa::path(
@@ -1219,10 +1260,7 @@ pub(super) async fn git_env(
             settings.author_email.clone().unwrap_or_default(),
         ),
         "user" => match &linked {
-            Some(u) => (
-                u.name.clone().unwrap_or_else(|| u.login.clone()),
-                u.commit_email().to_owned(),
-            ),
+            Some(u) => (u.commit_name().to_owned(), u.commit_email().to_owned()),
             None => bot.clone(),
         },
         _ => bot.clone(),
