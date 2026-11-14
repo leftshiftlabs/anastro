@@ -2692,8 +2692,11 @@ impl Volume {
         if self.branch.is_none() {
             return Ok(());
         }
-        self.c.data()?.sync(ino)?;
+        // Mutators hold this lock while writing data and appending metadata.
+        // Keep it through both durability boundaries so no journaled write can
+        // appear after its data-file flush but before the journal flush.
         let mut st = self.state.write();
+        self.c.data()?.sync(ino)?;
         if let Some(j) = &st.journal {
             j.lock().sync()?;
         }
@@ -2706,8 +2709,9 @@ impl Volume {
         if self.branch.is_none() {
             return Ok(());
         }
-        self.c.data()?.sync_all()?;
+        // See fsync(): state is the outer lock for data then journal order.
         let mut st = self.state.write();
+        self.c.data()?.sync_all()?;
         if let Some(j) = &st.journal {
             j.lock().sync()?;
         }
@@ -2861,6 +2865,7 @@ impl Drop for Volume {
 mod tests {
     use super::*;
     use crate::crypto::Key32;
+    use crate::store::{DurabilityFault, DurabilityOp};
 
     struct TestMount {
         dir: tempfile::TempDir,
@@ -3004,6 +3009,84 @@ mod tests {
             .unwrap()
             .lock()
             .fail_writes_after(split)
+    }
+
+    fn assert_local_file(volume: &Volume, name: &[u8], mode: u16, bytes: &[u8]) {
+        let attr = volume.lookup(ROOT_INO, name).unwrap();
+        assert_eq!(attr.perm, mode);
+        assert_eq!(attr.size, bytes.len() as u64);
+        assert_eq!(volume.read(attr.ino, 0, bytes.len() as u32).unwrap(), bytes);
+    }
+
+    #[test]
+    fn fsync_retries_data_after_first_file_sync_failure() {
+        use DurabilityOp::FileSync;
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let file = volume
+            .create(ROOT_INO, b"first", Kind::File, 0o640)
+            .unwrap();
+        let bytes = b"data that must precede its journal metadata";
+        volume.write(file.ino, 0, bytes).unwrap();
+
+        let fault = DurabilityFault::after(0);
+        assert!(matches!(volume.fsync(file.ino), Err(Error::Io(_))));
+        assert_eq!(fault.operations(), vec![FileSync]);
+        drop(fault);
+
+        // A successful retry must cross both the restored data-file boundary
+        // and the journal boundary, in that order.
+        let retry = DurabilityFault::after(usize::MAX);
+        volume.fsync(file.ino).unwrap();
+        assert_eq!(retry.operations(), vec![FileSync, FileSync]);
+        drop(retry);
+
+        std::mem::forget(volume);
+        let reopened = mount.mount();
+        assert_local_file(&reopened, b"first", 0o640, bytes);
+    }
+
+    #[test]
+    fn sync_retries_failed_and_unprocessed_files_after_mid_batch_failure() {
+        use DurabilityOp::FileSync;
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let files: [(&[u8], u16, &[u8]); 4] = [
+            (b"one", 0o600, b"111111"),
+            (b"two", 0o620, b"two-two-two"),
+            (b"three", 0o640, b"333333333333333"),
+            (b"four", 0o660, b"four"),
+        ];
+        for (name, mode, bytes) in files {
+            let file = volume.create(ROOT_INO, name, Kind::File, mode).unwrap();
+            volume.write(file.ino, 0, bytes).unwrap();
+        }
+
+        // HashSet iteration order does not matter: this always lets one data
+        // file finish and fails the next one, leaving three files to retry.
+        let fault = DurabilityFault::after(1);
+        assert!(matches!(volume.sync(), Err(Error::Io(_))));
+        assert_eq!(fault.operations(), vec![FileSync, FileSync]);
+        drop(fault);
+
+        let retry = DurabilityFault::after(usize::MAX);
+        volume.sync().unwrap();
+        assert_eq!(
+            retry.operations(),
+            vec![FileSync, FileSync, FileSync, FileSync],
+            "three pending data files must sync before the journal"
+        );
+        drop(retry);
+
+        std::mem::forget(volume);
+        let reopened = mount.mount();
+        for (name, mode, bytes) in files {
+            assert_local_file(&reopened, name, mode, bytes);
+        }
     }
 
     fn exchange(volume: &Volume, parent: Ino) -> Result<()> {
