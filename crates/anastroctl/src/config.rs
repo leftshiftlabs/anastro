@@ -349,6 +349,7 @@ enum ReleasePublicationPoint {
     TemporaryCreated,
     FileSynced,
     IdentityChecked,
+    DestinationChecked,
     Published,
     DirectorySynced,
 }
@@ -561,6 +562,8 @@ impl ReleaseDirectory {
                     return Err(error).context("checking existing release signature path");
                 }
             };
+            let signature_path = self.path.join(RELEASE_SIGNATURE_FILE);
+            checkpoint(ReleasePublicationPoint::DestinationChecked, &signature_path)?;
 
             let exchanged = self.publish_staged_signature(&staging, prior.is_some())?;
             if exchanged {
@@ -579,15 +582,14 @@ impl ReleaseDirectory {
                     return Err(error);
                 }
             }
-            let signature_path = self.path.join(RELEASE_SIGNATURE_FILE);
-            checkpoint(ReleasePublicationPoint::Published, &signature_path)?;
-            if let Err(error) = self.ensure_published_signature(&file, &opened, contents) {
-                self.rollback_signature(&staging, exchanged, prior.as_ref())?;
-                return Err(error);
-            }
-            self.sync().context("syncing release directory")?;
-            checkpoint(ReleasePublicationPoint::DirectorySynced, &signature_path)?;
-            if let Err(error) = self.ensure_published_signature(&file, &opened, contents) {
+            let publication = (|| {
+                checkpoint(ReleasePublicationPoint::Published, &signature_path)?;
+                self.ensure_published_signature(&file, &opened, contents)?;
+                self.sync().context("syncing release directory")?;
+                checkpoint(ReleasePublicationPoint::DirectorySynced, &signature_path)?;
+                self.ensure_published_signature(&file, &opened, contents)
+            })();
+            if let Err(error) = publication {
                 self.rollback_signature(&staging, exchanged, prior.as_ref())?;
                 return Err(error);
             }
@@ -682,14 +684,36 @@ impl ReleaseDirectory {
             return Ok(true);
         }
 
-        let _ = destination_exists;
-        rustix::fs::renameat(
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        if !destination_exists {
+            rustix::fs::renameat_with(
+                &staging.directory,
+                RELEASE_SIGNATURE_STAGED_FILE,
+                &self.directory,
+                RELEASE_SIGNATURE_FILE,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .context("publishing release signature without replacement")?;
+            return Ok(false);
+        }
+
+        let _ = (staging, destination_exists);
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        rustix::fs::linkat(
             &staging.directory,
             RELEASE_SIGNATURE_STAGED_FILE,
             &self.directory,
             RELEASE_SIGNATURE_FILE,
+            rustix::fs::AtFlags::empty(),
         )
-        .context("publishing release signature")?;
+        .context("publishing release signature without replacement")?;
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        rustix::fs::unlinkat(
+            &staging.directory,
+            RELEASE_SIGNATURE_STAGED_FILE,
+            rustix::fs::AtFlags::empty(),
+        )
+        .context("removing staged release signature link")?;
         Ok(false)
     }
 
@@ -1843,9 +1867,109 @@ mod tests {
                         );
                     }
                     assert_no_signature_temporaries(&release);
+
+                    directory.install_signature(SIGNED).unwrap();
+                    assert_eq!(std::fs::read(&signature).unwrap(), SIGNED);
+                    assert_no_signature_temporaries(&release);
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_failure_boundaries_preserve_previous_output_and_retry() {
+        const SIGNED: &[u8] = b"exact signed bytes";
+        const OLD: &[u8] = b"previous signature";
+
+        for had_previous_signature in [false, true] {
+            for point in [
+                ReleasePublicationPoint::TemporaryCreated,
+                ReleasePublicationPoint::FileSynced,
+                ReleasePublicationPoint::IdentityChecked,
+                ReleasePublicationPoint::DestinationChecked,
+                ReleasePublicationPoint::Published,
+                ReleasePublicationPoint::DirectorySynced,
+            ] {
+                let release = tempfile::tempdir().unwrap();
+                let signature = release.path().join(RELEASE_SIGNATURE_FILE);
+                if had_previous_signature {
+                    std::fs::write(&signature, OLD).unwrap();
+                }
+                let directory = ReleaseDirectory::open(release.path()).unwrap();
+                let mut interrupted = false;
+
+                let error = directory
+                    .install_signature_checkpointed(
+                        SIGNED,
+                        || Ok(()),
+                        |seen, _| {
+                            if seen == point {
+                                interrupted = true;
+                                bail!("simulated publication interruption");
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap_err();
+
+                assert!(interrupted, "checkpoint {point:?} was not reached");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("simulated publication interruption"),
+                    "{error:#}"
+                );
+                if had_previous_signature {
+                    assert_eq!(std::fs::read(&signature).unwrap(), OLD);
+                } else {
+                    assert!(!signature.exists());
+                }
+                assert_no_signature_temporaries(release.path());
+
+                directory.install_signature(SIGNED).unwrap();
+                assert_eq!(std::fs::read(&signature).unwrap(), SIGNED);
+                assert_no_signature_temporaries(release.path());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_no_clobber_race_preserves_winner_and_retries() {
+        const SIGNED: &[u8] = b"exact signed bytes";
+        const RACING: &[u8] = b"concurrent valid signature";
+
+        let release = tempfile::tempdir().unwrap();
+        let signature = release.path().join(RELEASE_SIGNATURE_FILE);
+        let directory = ReleaseDirectory::open(release.path()).unwrap();
+        let mut raced = false;
+
+        let error = directory
+            .install_signature_checkpointed(
+                SIGNED,
+                || Ok(()),
+                |seen, path| {
+                    if seen == ReleasePublicationPoint::DestinationChecked {
+                        std::fs::write(path, RACING)?;
+                        raced = true;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+
+        assert!(raced);
+        assert!(
+            error.to_string().contains("without replacement"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&signature).unwrap(), RACING);
+        assert_no_signature_temporaries(release.path());
+
+        directory.install_signature(SIGNED).unwrap();
+        assert_eq!(std::fs::read(&signature).unwrap(), SIGNED);
+        assert_no_signature_temporaries(release.path());
     }
 
     #[cfg(unix)]
@@ -1983,6 +2107,169 @@ mod tests {
         assert!(!alternate.join(RELEASE_SIGNATURE_FILE).exists());
         assert_no_signature_temporaries(&release);
         assert_no_signature_temporaries(&alternate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signer_rejects_directory_swap_to_oversized_artifact_and_retries() {
+        const OLD: &[u8] = b"previous signature";
+
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release");
+        let replacement = root.path().join("replacement");
+        let pinned = root.path().join("pinned");
+        std::fs::create_dir(&release).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        let uki = include_bytes!("../../config/tests/signed-uki-x86_64.efi");
+        write_test_release(&release, uki);
+        write_test_release(&replacement, uki);
+        std::fs::write(release.join(RELEASE_SIGNATURE_FILE), OLD).unwrap();
+        let oversized =
+            replacement.join("anastro_1_00000000-0000-0000-0000-000000000001.store.raw");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&oversized)
+            .unwrap()
+            .set_len(MAX_RELEASE_STORE_BYTES + 1)
+            .unwrap();
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut swapped = false;
+
+        let error = sign_release_with(
+            &SecretKey::generate(),
+            &release,
+            &project.join("nix/dev/secureboot/public/db.crt"),
+            &project.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+            |point, _| {
+                if matches!(point, ReleaseSignPoint::DirectoryOpened) {
+                    std::fs::rename(&release, &pinned)?;
+                    std::fs::rename(&replacement, &release)?;
+                    swapped = true;
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(swapped);
+        assert!(
+            error.to_string().contains("release directory")
+                && error.to_string().contains("changed during release signing")
+                && !error.to_string().contains("byte limit"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read(pinned.join(RELEASE_SIGNATURE_FILE)).unwrap(),
+            OLD
+        );
+        assert!(!release.join(RELEASE_SIGNATURE_FILE).exists());
+        assert_no_signature_temporaries(&pinned);
+        assert_no_signature_temporaries(&release);
+
+        std::fs::rename(&release, &replacement).unwrap();
+        std::fs::rename(&pinned, &release).unwrap();
+        sign_release(
+            &SecretKey::generate(),
+            &release,
+            &project.join("nix/dev/secureboot/public/db.crt"),
+            &project.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+        )
+        .unwrap();
+        assert_ne!(
+            std::fs::read(release.join(RELEASE_SIGNATURE_FILE)).unwrap(),
+            OLD
+        );
+        assert_eq!(
+            std::fs::metadata(oversized).unwrap().len(),
+            MAX_RELEASE_STORE_BYTES + 1
+        );
+        assert_no_signature_temporaries(&release);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signer_rejects_symlink_hardlink_and_duplicate_artifacts_then_retries() {
+        use std::os::unix::fs::symlink;
+
+        #[derive(Clone, Copy, Debug)]
+        enum ArtifactAttack {
+            Symlink,
+            HardLink,
+            Duplicate,
+        }
+
+        const OLD: &[u8] = b"previous signature";
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for attack in [
+            ArtifactAttack::Symlink,
+            ArtifactAttack::HardLink,
+            ArtifactAttack::Duplicate,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let release = root.path().join("release");
+            std::fs::create_dir(&release).unwrap();
+            write_test_release(
+                &release,
+                include_bytes!("../../config/tests/signed-uki-x86_64.efi"),
+            );
+            let signature = release.join(RELEASE_SIGNATURE_FILE);
+            std::fs::write(&signature, OLD).unwrap();
+            let artifact = release.join("anastro_1_00000000-0000-0000-0000-000000000001.store.raw");
+            let saved_artifact = root.path().join("saved-artifact");
+            let sums = release.join("SHA256SUMS");
+            let saved_sums = std::fs::read(&sums).unwrap();
+
+            match attack {
+                ArtifactAttack::Symlink => {
+                    std::fs::rename(&artifact, &saved_artifact).unwrap();
+                    symlink(&saved_artifact, &artifact).unwrap();
+                }
+                ArtifactAttack::HardLink => {
+                    std::fs::hard_link(&artifact, &saved_artifact).unwrap();
+                }
+                ArtifactAttack::Duplicate => {
+                    let first = saved_sums
+                        .split_inclusive(|byte| *byte == b'\n')
+                        .next()
+                        .unwrap();
+                    let mut duplicate = saved_sums.clone();
+                    duplicate.extend_from_slice(first);
+                    std::fs::write(&sums, duplicate).unwrap();
+                }
+            }
+
+            let error = sign_release(
+                &SecretKey::generate(),
+                &release,
+                &project.join("nix/dev/secureboot/public/db.crt"),
+                &project.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+            )
+            .unwrap_err();
+            assert_eq!(
+                std::fs::read(&signature).unwrap(),
+                OLD,
+                "{attack:?} changed the prior signature after {error:#}"
+            );
+            assert_no_signature_temporaries(&release);
+
+            match attack {
+                ArtifactAttack::Symlink => {
+                    std::fs::remove_file(&artifact).unwrap();
+                    std::fs::rename(&saved_artifact, &artifact).unwrap();
+                }
+                ArtifactAttack::HardLink => std::fs::remove_file(&saved_artifact).unwrap(),
+                ArtifactAttack::Duplicate => std::fs::write(&sums, &saved_sums).unwrap(),
+            }
+            sign_release(
+                &SecretKey::generate(),
+                &release,
+                &project.join("nix/dev/secureboot/public/db.crt"),
+                &project.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+            )
+            .unwrap();
+            assert_ne!(std::fs::read(&signature).unwrap(), OLD);
+            assert_no_signature_temporaries(&release);
+        }
     }
 
     #[cfg(unix)]
