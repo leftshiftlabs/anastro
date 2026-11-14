@@ -15,12 +15,15 @@ pub mod browser;
 pub mod files;
 pub mod gateway;
 pub mod host;
+mod response;
 pub mod session;
 pub mod term;
 pub mod testvm;
 pub mod text;
 #[cfg(unix)]
 pub mod workspace_io;
+#[cfg(unix)]
+pub mod workspace_root;
 
 #[cfg(unix)]
 pub mod agent;

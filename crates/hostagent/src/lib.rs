@@ -298,14 +298,6 @@ mod runtime {
         .context("writing the endpoint ID")?;
         tracing::info!(endpoint_id = %key.public(), "host agent identity");
 
-        #[cfg(target_os = "linux")]
-        storage::prepare(
-            &args.vm_dir,
-            args.vm_disk.as_deref(),
-            args.vm_dir_cap.as_deref(),
-        )
-        .await
-        .context("preparing the machines' storage")?;
         let guest = match &args.guest_image {
             Some(dir) => match GuestImage::load(dir) {
                 Ok(g) => Some(g),
@@ -652,6 +644,37 @@ mod runtime {
             _ = term.recv() => {}
         }
     }
+}
+
+/// Prepare Linux VM storage before the hostagent's multithreaded runtime is
+/// created. The caller must follow this with [`lock_linux_storage`] on the
+/// same thread.
+#[cfg(target_os = "linux")]
+pub async fn prepare_linux_storage(args: &Args) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        args.tart_image.is_none(),
+        "Tart requires an Apple Silicon Mac"
+    );
+    inventory::check_kvm()?;
+    storage::prepare(
+        &args.vm_dir,
+        args.vm_disk.as_deref(),
+        args.vm_dir_cap.as_deref(),
+    )
+    .await
+    .context("preparing the machines' storage")
+}
+
+/// Lock the prepared mount's security flags in a less-privileged mount
+/// namespace. Host root and the system manager remain trusted: they can enter
+/// or replace this namespace. CAP_SYS_ADMIN held inside the namespace cannot
+/// remove the locked flags.
+#[cfg(target_os = "linux")]
+pub fn lock_linux_storage(args: &Args) -> anyhow::Result<()> {
+    if args.vm_disk.is_some() || args.vm_dir_cap.is_some() {
+        storage::lock_prepared_mount(&args.vm_dir)?;
+    }
+    Ok(())
 }
 
 /// `program` as an absolute path, from PATH if it isn't one: the units that

@@ -7,12 +7,15 @@
 //!
 //! Each stream's offset counts the bytes it printed. Buffers are bounded: an
 //! exec keeps its last [`EXEC_BUFFER`] bytes of output, a terminal its last
-//! [`TERMINAL_BUFFER`]. While a host is attached and that far behind, the
+//! [`TERMINAL_BUFFER`], and all sessions share [`RETAINED_OUTPUT_LIMIT`].
+//! Output reserves aggregate capacity before entering a log and returns it
+//! when its chunk leaves. While a host is attached and that far behind, the
 //! command waits to write, as on a pipe; while none is, the oldest output
 //! goes, and a host attaching later is told where what's kept starts.
 //! A session without a host is kept for [`KEEP_DETACHED`]: a command or shell
 //! still running then is killed. One that ended is dropped [`KEEP_ENDED`]
-//! after it ended or its host went, whichever is later.
+//! after it ended or its host went, whichever is later. Lifetime permits cap
+//! each persistent class and stay with the session until its child is reaped.
 //!
 //! Portable, so the host agent's and `apid`'s tests run the same sessions
 //! behind their stand-in guests.
@@ -22,7 +25,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anastro_agent_proto::ExecEvent;
@@ -35,12 +38,28 @@ use anastro_agent_proto::guest::{read_frame, write_request};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
+use crate::response::ResponseWriter;
 use crate::term::{Input, InputFilter};
 
 pub const EXEC_BUFFER: usize = 4 << 20;
 pub const TERMINAL_BUFFER: usize = 1 << 20;
+pub const RETAINED_OUTPUT_LIMIT: usize = 32 << 20;
+pub const EXEC_SESSION_LIMIT: usize = 24;
+pub const TERMINAL_SESSION_LIMIT: usize = 8;
+pub const BROWSER_SESSION_LIMIT: usize = 8;
+pub const CHILD_PROCESS_LIMIT: usize = EXEC_SESSION_LIMIT + TERMINAL_SESSION_LIMIT;
+/// Session children plus the browser's single shared Chromium child.
+pub const DIRECT_CHILD_PROCESS_LIMIT: usize = CHILD_PROCESS_LIMIT + 1;
+pub const PERSISTENT_DESCRIPTOR_LIMIT: usize = 80;
+pub const ENDED_SESSION_LIMIT: usize = 32;
+pub const SESSION_ENTRY_LIMIT: usize = CHILD_PROCESS_LIMIT + ENDED_SESSION_LIMIT;
+pub const SESSION_ID_LIMIT: usize = 64;
 pub const KEEP_DETACHED: Duration = Duration::from_secs(600);
 pub const KEEP_ENDED: Duration = Duration::from_secs(60);
+
+const EXEC_DESCRIPTORS: usize = 2;
+const TERMINAL_DESCRIPTORS: usize = 2;
+const BROWSER_DESCRIPTORS: usize = 1;
 
 pub const STDOUT: usize = 0;
 pub const STDERR: usize = 1;
@@ -89,10 +108,70 @@ pub enum Item {
 /// The sessions in a machine.
 #[derive(Clone)]
 pub struct Sessions {
-    map: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+    inner: Arc<SessionsInner>,
     ids: Arc<AtomicU64>,
     /// Output kept for an exec and for a terminal.
     buffers: (usize, usize),
+}
+
+struct SessionsInner {
+    map: Mutex<HashMap<String, Arc<Session>>>,
+    resources: Arc<Mutex<ResourceUse>>,
+    output: Arc<tokio::sync::Semaphore>,
+    output_limit: usize,
+}
+
+#[derive(Default)]
+struct ResourceUse {
+    execs: usize,
+    terminals: usize,
+    browsers: usize,
+    children: usize,
+    descriptors: usize,
+}
+
+#[derive(Clone, Copy)]
+enum PersistentKind {
+    Exec,
+    Terminal,
+    Browser,
+}
+
+pub struct BrowserPermit {
+    _permit: PersistentPermit,
+}
+
+struct PersistentPermit {
+    resources: Arc<Mutex<ResourceUse>>,
+    kind: PersistentKind,
+    descriptors: usize,
+    child: bool,
+}
+
+impl Drop for PersistentPermit {
+    fn drop(&mut self) {
+        let mut use_ = self.resources.lock().expect("session resources");
+        match self.kind {
+            PersistentKind::Exec => use_.execs -= 1,
+            PersistentKind::Terminal => use_.terminals -= 1,
+            PersistentKind::Browser => use_.browsers -= 1,
+        }
+        if self.child {
+            use_.children -= 1;
+        }
+        use_.descriptors -= self.descriptors;
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= SESSION_ID_LIMIT
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 impl Default for Sessions {
@@ -103,16 +182,75 @@ impl Default for Sessions {
 
 impl Sessions {
     pub fn with_buffers(exec: usize, terminal: usize) -> Self {
+        Self::with_output_limit(exec, terminal, RETAINED_OUTPUT_LIMIT)
+    }
+
+    fn with_output_limit(exec: usize, terminal: usize, output_limit: usize) -> Self {
+        assert!(exec > 0);
+        assert!(terminal > 0);
+        assert!(output_limit > 0 && output_limit <= u32::MAX as usize);
         Self {
-            map: Arc::default(),
+            inner: Arc::new(SessionsInner {
+                map: Mutex::default(),
+                resources: Arc::default(),
+                output: Arc::new(tokio::sync::Semaphore::new(output_limit)),
+                output_limit,
+            }),
             ids: Arc::default(),
             buffers: (exec, terminal),
         }
     }
 
+    #[cfg(test)]
+    fn with_test_limits(exec: usize, terminal: usize, output: usize) -> Self {
+        Self::with_output_limit(exec, terminal, output)
+    }
+
     /// An ID for a request that brought none.
     pub fn new_id(&self) -> String {
         format!("guest-{}", self.ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn acquire(&self, kind: PersistentKind) -> Result<PersistentPermit, String> {
+        let (class, descriptors, child) = match kind {
+            PersistentKind::Exec => (EXEC_SESSION_LIMIT, EXEC_DESCRIPTORS, true),
+            PersistentKind::Terminal => (TERMINAL_SESSION_LIMIT, TERMINAL_DESCRIPTORS, true),
+            PersistentKind::Browser => (BROWSER_SESSION_LIMIT, BROWSER_DESCRIPTORS, false),
+        };
+        let mut use_ = self.inner.resources.lock().expect("session resources");
+        let in_class = match kind {
+            PersistentKind::Exec => use_.execs,
+            PersistentKind::Terminal => use_.terminals,
+            PersistentKind::Browser => use_.browsers,
+        };
+        if in_class >= class
+            || (child && use_.children >= CHILD_PROCESS_LIMIT)
+            || use_.descriptors + descriptors > PERSISTENT_DESCRIPTOR_LIMIT
+        {
+            return Err("guest persistent session limit reached; retry later".into());
+        }
+        match kind {
+            PersistentKind::Exec => use_.execs += 1,
+            PersistentKind::Terminal => use_.terminals += 1,
+            PersistentKind::Browser => use_.browsers += 1,
+        }
+        if child {
+            use_.children += 1;
+        }
+        use_.descriptors += descriptors;
+        drop(use_);
+        Ok(PersistentPermit {
+            resources: self.inner.resources.clone(),
+            kind,
+            descriptors,
+            child,
+        })
+    }
+
+    /// Reserve one persistent browser connection before opening its socket.
+    pub fn acquire_browser(&self) -> Result<BrowserPermit, String> {
+        self.acquire(PersistentKind::Browser)
+            .map(|permit| BrowserPermit { _permit: permit })
     }
 
     /// Start session `id` with what `spawn` starts, unless there's one by
@@ -123,26 +261,47 @@ impl Sessions {
         kind: Kind,
         spawn: impl FnOnce() -> Result<(Arc<dyn Control>, T), String>,
     ) -> Result<(Arc<Session>, T), String> {
-        let mut map = self.map.lock().expect("sessions");
-        if map.contains_key(id) {
-            return Err(format!("session {id} exists, and isn't started again"));
+        if !valid_id(id) {
+            return Err("invalid session identifier".into());
         }
-        let (control, t) = spawn()?;
+        let mut map = self.inner.map.lock().expect("sessions");
+        if map.contains_key(id) {
+            return Err("session already exists and is not started again".into());
+        }
+        if map.len() >= SESSION_ENTRY_LIMIT {
+            return Err("guest session table limit reached; retry later".into());
+        }
+        let persistent_kind = match kind {
+            Kind::Exec => PersistentKind::Exec,
+            Kind::Terminal => PersistentKind::Terminal,
+        };
+        let permit = self.acquire(persistent_kind)?;
+        let (control, t) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(spawn))
+            .map_err(|_| "session spawn failed".to_owned())??;
         let cap = match kind {
             Kind::Exec => self.buffers.0,
             Kind::Terminal => self.buffers.1,
         };
-        let session = Arc::new(Session::new(id.to_owned(), kind, control, cap));
+        let session = Arc::new(Session::new(
+            id.to_owned(),
+            kind,
+            control,
+            cap,
+            permit,
+            Arc::downgrade(&self.inner),
+        ));
         map.insert(id.to_owned(), session.clone());
         Ok((session, t))
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Session>> {
-        self.map.lock().expect("sessions").get(id).cloned()
+        valid_id(id)
+            .then(|| self.inner.map.lock().expect("sessions").get(id).cloned())
+            .flatten()
     }
 
     pub fn len(&self) -> usize {
-        self.map.lock().expect("sessions").len()
+        self.inner.map.lock().expect("sessions").len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -152,6 +311,7 @@ impl Sessions {
     /// To every running exec's process group.
     pub fn signal_execs(&self, signal: i32) -> Result<(), String> {
         let execs: Vec<_> = self
+            .inner
             .map
             .lock()
             .expect("sessions")
@@ -173,16 +333,32 @@ impl Sessions {
         let Some(s) = self.get(id) else {
             return false;
         };
-        s.control.close();
+        s.clear_output();
+        s.close();
         true
+    }
+
+    pub fn close_all(&self) {
+        let sessions: Vec<_> = self
+            .inner
+            .map
+            .lock()
+            .expect("sessions")
+            .values()
+            .cloned()
+            .collect();
+        for session in sessions {
+            session.clear_output();
+            session.close();
+        }
     }
 
     /// Drop the ended sessions no host came back for, and end the running
     /// ones none came back for in time.
     pub fn sweep(&self, now: Instant) {
         let mut close = Vec::new();
-        self.map.lock().expect("sessions").retain(|_, s| {
-            let mut st = s.state.lock().expect("session");
+        self.inner.map.lock().expect("sessions").retain(|_, s| {
+            let st = s.state.lock().expect("session");
             let Some(detached) = st.detached_at.filter(|_| st.attachment == 0) else {
                 return true;
             };
@@ -190,7 +366,6 @@ impl Sessions {
                 Some(ended) => now.saturating_duration_since(detached.max(ended)) < KEEP_ENDED,
                 None => {
                     if now.saturating_duration_since(detached) >= KEEP_DETACHED && !st.closing {
-                        st.closing = true;
                         close.push(s.clone());
                     }
                     true
@@ -198,7 +373,31 @@ impl Sessions {
             }
         });
         for s in close {
-            s.control.close();
+            s.clear_output();
+            s.close();
+        }
+    }
+}
+
+impl SessionsInner {
+    fn ended(&self) {
+        let mut map = self.map.lock().expect("sessions");
+        let mut ended: Vec<_> = map
+            .iter()
+            .filter_map(|(id, session)| {
+                let state = session.state.lock().expect("session");
+                state
+                    .ended_at
+                    .map(|ended| (ended, id.clone(), state.attachment == 0))
+            })
+            .collect();
+        if ended.len() <= ENDED_SESSION_LIMIT {
+            return;
+        }
+        ended.sort_by_key(|(at, _, detached)| (!*detached, *at));
+        let remove = ended.len() - ENDED_SESSION_LIMIT;
+        for (_, id, _) in ended.into_iter().take(remove) {
+            map.remove(&id);
         }
     }
 }
@@ -208,6 +407,8 @@ pub struct Session {
     pub kind: Kind,
     control: Arc<dyn Control>,
     cap: usize,
+    permit: Mutex<Option<PersistentPermit>>,
+    owner: Weak<SessionsInner>,
     state: Mutex<State>,
     /// Bumped on any change: output, an end, an attachment coming or going.
     changed: watch::Sender<()>,
@@ -237,23 +438,38 @@ struct Chunk {
     stream: usize,
     at: u64,
     data: Vec<u8>,
+    _output: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl State {
-    fn append(&mut self, stream: usize, data: Vec<u8>, cap: usize) {
+    fn evict(&mut self, bytes: usize) {
+        let target = self.kept.saturating_sub(bytes);
+        while self.kept > target && !self.log.is_empty() {
+            let c = self.log.pop_front().expect("not empty");
+            self.first += 1;
+            self.kept -= c.data.len();
+            self.kept_from[c.stream] = c.at + c.data.len() as u64;
+        }
+    }
+
+    fn append(
+        &mut self,
+        stream: usize,
+        data: Vec<u8>,
+        output: tokio::sync::OwnedSemaphorePermit,
+        cap: usize,
+    ) {
         let len = data.len();
         self.log.push_back(Chunk {
             stream,
             at: self.end[stream],
             data,
+            _output: output,
         });
         self.end[stream] += len as u64;
         self.kept += len;
-        while self.kept > cap && self.log.len() > 1 {
-            let c = self.log.pop_front().expect("longer than one");
-            self.first += 1;
-            self.kept -= c.data.len();
-            self.kept_from[c.stream] = c.at + c.data.len() as u64;
+        if self.kept > cap {
+            self.evict(self.kept - cap);
         }
     }
 
@@ -262,15 +478,40 @@ impl State {
             .map(|i| self.end[i].saturating_sub(self.sent[i]))
             .sum()
     }
+
+    fn evict_ended_output_sent_to_attachment(&mut self) {
+        if self.ended.is_none() {
+            return;
+        }
+        while self
+            .log
+            .front()
+            .is_some_and(|chunk| chunk.at + chunk.data.len() as u64 <= self.sent[chunk.stream])
+        {
+            let chunk = self.log.pop_front().expect("front exists");
+            self.first += 1;
+            self.kept -= chunk.data.len();
+            self.kept_from[chunk.stream] = chunk.at + chunk.data.len() as u64;
+        }
+    }
 }
 
 impl Session {
-    fn new(id: String, kind: Kind, control: Arc<dyn Control>, cap: usize) -> Self {
+    fn new(
+        id: String,
+        kind: Kind,
+        control: Arc<dyn Control>,
+        cap: usize,
+        permit: PersistentPermit,
+        owner: Weak<SessionsInner>,
+    ) -> Self {
         Self {
             id,
             kind,
             control,
             cap,
+            permit: Mutex::new(Some(permit)),
+            owner,
             state: Mutex::new(State {
                 log: VecDeque::new(),
                 first: 0,
@@ -297,6 +538,24 @@ impl Session {
         self.state.lock().expect("session").ended.is_none()
     }
 
+    /// Starts closing once. The session stays addressable until its normal
+    /// retention expires, so repeated Close requests keep returning Done
+    /// without calling the process or PTY control again.
+    fn close(&self) {
+        let close = {
+            let mut state = self.state.lock().expect("session");
+            if state.closing || state.ended.is_some() {
+                false
+            } else {
+                state.closing = true;
+                true
+            }
+        };
+        if close {
+            self.control.close();
+        }
+    }
+
     /// Bytes each stream has printed.
     pub fn printed(&self) -> [u64; 2] {
         self.state.lock().expect("session").end
@@ -312,29 +571,92 @@ impl Session {
         if data.is_empty() {
             return;
         }
-        let mut data = Some(data);
-        loop {
-            let mut rx = self.changed.subscribe();
-            {
-                let mut s = self.state.lock().expect("session");
-                let len = data.as_ref().expect("not yet pushed").len() as u64;
-                let unsent = s.unsent();
-                if s.attachment == 0 || unsent == 0 || unsent + len <= self.cap as u64 {
-                    s.append(stream, data.take().expect("not yet pushed"), self.cap);
+        let output_limit = self
+            .owner
+            .upgrade()
+            .map_or(RETAINED_OUTPUT_LIMIT, |owner| owner.output_limit);
+        for data in data.chunks(self.cap.min(output_limit)) {
+            let data = data.to_vec();
+            let len = data.len();
+            let mut data = Some(data);
+            loop {
+                let mut rx = self.changed.subscribe();
+                let output = {
+                    let Some(owner) = self.owner.upgrade() else {
+                        return;
+                    };
+                    let blocked = {
+                        let mut s = self.state.lock().expect("session");
+                        let unsent = s.unsent();
+                        let blocked = s.attachment != 0
+                            && unsent != 0
+                            && unsent + len as u64 > self.cap as u64;
+                        if !blocked {
+                            let overflow = (s.kept + len).saturating_sub(self.cap);
+                            if overflow > 0 {
+                                s.evict(overflow);
+                            }
+                        }
+                        blocked
+                    };
+                    if blocked {
+                        let _ = rx.changed().await;
+                        continue;
+                    }
+                    owner
+                        .output
+                        .clone()
+                        .acquire_many_owned(len as u32)
+                        .await
+                        .expect("output budget is never closed")
+                };
+                let appended = {
+                    let mut s = self.state.lock().expect("session");
+                    let unsent = s.unsent();
+                    if s.attachment == 0 || unsent == 0 || unsent + len as u64 <= self.cap as u64 {
+                        s.append(
+                            stream,
+                            data.take().expect("not yet pushed"),
+                            output,
+                            self.cap,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if appended {
                     break;
                 }
+                let _ = rx.changed().await;
             }
-            let _ = rx.changed().await;
+            self.bump();
         }
-        self.bump();
     }
 
     pub fn end(&self, end: End) {
         {
             let mut s = self.state.lock().expect("session");
+            if s.ended.is_some() {
+                return;
+            }
             s.ended = Some(end);
             s.ended_at = Some(Instant::now());
         }
+        // The driver calls `end` only after the child is reaped and its
+        // output pumps and descriptors have been cleaned up.
+        self.permit.lock().expect("session permit").take();
+        self.bump();
+        if let Some(owner) = self.owner.upgrade() {
+            owner.ended();
+        }
+    }
+
+    fn clear_output(&self) {
+        let mut s = self.state.lock().expect("session");
+        let kept = s.kept;
+        s.evict(kept);
+        drop(s);
         self.bump();
     }
 
@@ -365,6 +687,16 @@ impl Session {
             pos,
             next,
             done: false,
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let state = self.state.lock().expect("session");
+        if state.ended.is_none() && !state.closing {
+            drop(state);
+            self.control.close();
         }
     }
 }
@@ -410,6 +742,8 @@ impl Attachment {
                 }
                 if s.sent != self.pos {
                     s.sent = self.pos;
+                    s.evict_ended_output_sent_to_attachment();
+                    self.next = self.next.max(s.first);
                     bump = true;
                 }
                 let lost = [0, 1].map(|i| s.kept_from[i].saturating_sub(self.pos[i]));
@@ -484,10 +818,52 @@ impl Drop for Attachment {
 /// and signals from the host to its process group. `legacy` (an exec that
 /// came without a session): no [`GuestEvent::Attached`], and the host
 /// hanging up kills it.
-pub async fn serve_exec<R, W>(
+enum SessionWriter<W> {
+    Plain(W),
+    Bounded(ResponseWriter<W>),
+}
+
+impl<W: AsyncWrite + Unpin> SessionWriter<W> {
+    async fn write_event(&mut self, event: &GuestEvent) -> io::Result<()> {
+        match self {
+            Self::Plain(writer) => write_frame(writer, event).await,
+            Self::Bounded(writer) => writer.write_event(event).await,
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut W {
+        match self {
+            Self::Plain(writer) => writer,
+            Self::Bounded(writer) => writer.inner_mut(),
+        }
+    }
+}
+
+pub async fn serve_exec<R, W>(att: Attachment, r: R, w: W, legacy: bool) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    serve_exec_with(att, r, SessionWriter::Plain(w), legacy).await
+}
+
+pub(crate) async fn serve_exec_bounded<R, W>(
+    att: Attachment,
+    r: R,
+    w: ResponseWriter<W>,
+    legacy: bool,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    serve_exec_with(att, r, SessionWriter::Bounded(w), legacy).await
+}
+
+async fn serve_exec_with<R, W>(
     mut att: Attachment,
     mut r: R,
-    mut w: W,
+    mut w: SessionWriter<W>,
     legacy: bool,
 ) -> io::Result<()>
 where
@@ -502,7 +878,7 @@ where
             stdout,
             stderr,
         };
-        write_frame(&mut w, &attached).await?;
+        w.write_event(&attached).await?;
     }
     // Frames from the host, read apart from the select below: a frame read
     // can't be cancelled halfway.
@@ -555,14 +931,14 @@ where
                 Some(frame) = frames.recv() => match frame {
                     Ok(Some(GuestRequest::Signal { signal })) => match session.control.signal(signal) {
                         Ok(()) => continue,
-                        Err(message) => (vec![ExecEvent::Error { message }], false),
+                        Err(_) => (vec![ExecEvent::Error { message: "signal failed".into() }], false),
                     },
                     Ok(Some(_)) => continue,
                     // The host went. A live move resets every connection;
                     // its next host attaches again.
                     Ok(None) | Err(_) => {
                         if legacy {
-                            session.control.close();
+                            session.close();
                         }
                         return Ok(());
                     }
@@ -571,7 +947,7 @@ where
             for ev in events {
                 let frame = GuestEvent::Exec(ev);
                 tokio::select! {
-                    written = write_frame(&mut w, &frame) => written?,
+                    written = w.write_event(&frame) => written?,
                     () = &mut evicted => return Ok(()),
                 }
             }
@@ -588,10 +964,31 @@ where
 /// A terminal's attachment on a connection: raw bytes both ways, window
 /// sizes in band ([`crate::term`]). `legacy`: no [`GuestEvent::Attached`],
 /// and the host hanging up ends it.
-pub async fn serve_terminal<R, W>(
+pub async fn serve_terminal<R, W>(att: Attachment, r: R, w: W, legacy: bool) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    serve_terminal_with(att, r, SessionWriter::Plain(w), legacy).await
+}
+
+pub(crate) async fn serve_terminal_bounded<R, W>(
+    att: Attachment,
+    r: R,
+    w: ResponseWriter<W>,
+    legacy: bool,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    serve_terminal_with(att, r, SessionWriter::Bounded(w), legacy).await
+}
+
+async fn serve_terminal_with<R, W>(
     mut att: Attachment,
     mut r: R,
-    mut w: W,
+    mut w: SessionWriter<W>,
     legacy: bool,
 ) -> io::Result<()>
 where
@@ -605,7 +1002,7 @@ where
             stdout: att.start()[STDOUT],
             stderr: 0,
         };
-        write_frame(&mut w, &attached).await?;
+        w.write_event(&attached).await?;
     }
     let control = session.control.clone();
     let input = async move {
@@ -633,8 +1030,8 @@ where
         loop {
             match att.next().await {
                 Some(Item::Output { data, .. }) => {
-                    w.write_all(&data).await?;
-                    w.flush().await?;
+                    w.inner_mut().write_all(&data).await?;
+                    w.inner_mut().flush().await?;
                 }
                 Some(Item::Lost(_)) => {}
                 Some(Item::End(_)) | None => return io::Result::Ok(()),
@@ -644,7 +1041,7 @@ where
     tokio::select! {
         () = input => {
             if legacy {
-                session.control.close();
+                session.close();
             }
         }
         written = output => written?,
@@ -656,6 +1053,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::response::{ResponseWriter, Responses};
+
+    fn response_writer<W>(writer: W, kind: GuestRequestKind) -> ResponseWriter<W> {
+        let mut writer = ResponseWriter::new(writer, Responses::default());
+        writer.configure(kind);
+        writer
+    }
 
     /// A command that records its signals and closes.
     #[derive(Default)]
@@ -687,6 +1091,237 @@ mod tests {
             })
             .unwrap();
         (s, fake)
+    }
+
+    #[test]
+    fn repeated_session_close_calls_the_control_once() {
+        struct CountingClose(AtomicU64);
+
+        impl Control for CountingClose {
+            fn signal(&self, _signal: i32) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn close(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let sessions = Sessions::default();
+        let control = Arc::new(CountingClose(AtomicU64::new(0)));
+        sessions
+            .start("close-once", Kind::Terminal, || {
+                Ok((control.clone() as Arc<dyn Control>, ()))
+            })
+            .unwrap();
+        for _ in 0..5_000 {
+            assert!(sessions.close("close-once"));
+        }
+        sessions.close_all();
+        drop(sessions);
+        assert_eq!(control.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn identifiers_and_persistent_classes_have_exact_fail_fast_limits() {
+        let sessions = Sessions::default();
+        for id in [
+            "",
+            ".",
+            "-leading",
+            "trailing-",
+            "has space",
+            "slash/name",
+            "colon:name",
+        ] {
+            let fake = Arc::new(Fake::default());
+            let error = sessions
+                .start(id, Kind::Exec, || {
+                    Ok((fake.clone() as Arc<dyn Control>, ()))
+                })
+                .err()
+                .expect("malformed identifier is rejected");
+            assert_eq!(error, "invalid session identifier");
+        }
+        let huge = "x".repeat(SESSION_ID_LIMIT + 1);
+        let fake = Arc::new(Fake::default());
+        assert_eq!(
+            sessions
+                .start(&huge, Kind::Exec, || {
+                    Ok((fake.clone() as Arc<dyn Control>, ()))
+                })
+                .err()
+                .expect("long identifier is rejected"),
+            "invalid session identifier"
+        );
+        assert!(sessions.get(&huge).is_none());
+
+        assert_eq!(
+            sessions
+                .start(
+                    "panicking-spawn",
+                    Kind::Exec,
+                    || -> Result<(Arc<dyn Control>, ()), String> { panic!("injected spawn panic") },
+                )
+                .err()
+                .expect("spawn panic is contained"),
+            "session spawn failed"
+        );
+
+        let mut running = Vec::new();
+        for index in 0..EXEC_SESSION_LIMIT {
+            running.push(exec(&sessions, &format!("exec-{index}")).0);
+        }
+        let spawned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempted = spawned.clone();
+        let fake = Arc::new(Fake::default());
+        assert_eq!(
+            sessions
+                .start("one-exec-too-many", Kind::Exec, || {
+                    attempted.store(true, Ordering::SeqCst);
+                    Ok((fake.clone() as Arc<dyn Control>, ()))
+                })
+                .err()
+                .expect("exec quota is full"),
+            "guest persistent session limit reached; retry later"
+        );
+        assert!(!spawned.load(Ordering::SeqCst), "failure precedes spawn");
+
+        for index in 0..TERMINAL_SESSION_LIMIT {
+            let fake = Arc::new(Fake::default());
+            let (session, ()) = sessions
+                .start(&format!("terminal-{index}"), Kind::Terminal, || {
+                    Ok((fake.clone() as Arc<dyn Control>, ()))
+                })
+                .unwrap();
+            running.push(session);
+        }
+        let fake = Arc::new(Fake::default());
+        assert!(
+            sessions
+                .start("one-terminal-too-many", Kind::Terminal, || {
+                    Ok((fake.clone() as Arc<dyn Control>, ()))
+                })
+                .is_err()
+        );
+
+        let browsers: Vec<_> = (0..BROWSER_SESSION_LIMIT)
+            .map(|_| sessions.acquire_browser().unwrap())
+            .collect();
+        assert!(sessions.acquire_browser().is_err());
+        drop(browsers);
+        assert!(sessions.acquire_browser().is_ok());
+
+        for session in running {
+            session.end(End::Exec(vec![]));
+        }
+        let (recovered, _) = exec(&sessions, "recovered");
+        recovered.end(End::Exec(vec![]));
+    }
+
+    #[test]
+    fn simultaneous_duplicate_names_and_quota_edge_spawns_are_atomic() {
+        use std::sync::Barrier;
+
+        let sessions = Sessions::default();
+        let barrier = Arc::new(Barrier::new(16));
+        let spawned = Arc::new(AtomicU64::new(0));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let sessions = sessions.clone();
+                let barrier = barrier.clone();
+                let spawned = spawned.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let fake = Arc::new(Fake::default());
+                    sessions
+                        .start("same-name", Kind::Exec, || {
+                            spawned.fetch_add(1, Ordering::SeqCst);
+                            Ok((fake as Arc<dyn Control>, ()))
+                        })
+                        .map(|(session, ())| session)
+                })
+            })
+            .collect();
+        let winners: Vec<_> = threads
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap().ok())
+            .collect();
+        assert_eq!(winners.len(), 1);
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+
+        let barrier = Arc::new(Barrier::new(32));
+        let spawned = Arc::new(AtomicU64::new(0));
+        let threads: Vec<_> = (0..32)
+            .map(|index| {
+                let sessions = sessions.clone();
+                let barrier = barrier.clone();
+                let spawned = spawned.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let fake = Arc::new(Fake::default());
+                    sessions
+                        .start(&format!("edge-{index}"), Kind::Exec, || {
+                            spawned.fetch_add(1, Ordering::SeqCst);
+                            Ok((fake as Arc<dyn Control>, ()))
+                        })
+                        .map(|(session, ())| session)
+                })
+            })
+            .collect();
+        let admitted: Vec<_> = threads
+            .into_iter()
+            .filter_map(|thread| thread.join().unwrap().ok())
+            .collect();
+        assert_eq!(admitted.len(), EXEC_SESSION_LIMIT - 1);
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            (EXEC_SESSION_LIMIT - 1) as u64
+        );
+        for session in winners.into_iter().chain(admitted) {
+            session.end(End::Exec(vec![]));
+        }
+        assert!(exec(&sessions, "quota-recovered").0.running());
+    }
+
+    #[tokio::test]
+    async fn aggregate_output_is_reserved_once_and_released_on_every_cleanup_path() {
+        let sessions = Sessions::with_test_limits(12, 12, 20);
+        let (first, _) = exec(&sessions, "first");
+        let (second, _) = exec(&sessions, "second");
+        first.push(STDOUT, vec![b'a'; 12]).await;
+        second.push(STDOUT, vec![b'b'; 8]).await;
+        assert_eq!(sessions.inner.output.available_permits(), 0);
+
+        // Ring replacement releases the old reservation before it reserves
+        // the replacement. It never double-charges the same bytes.
+        first.push(STDOUT, vec![b'c'; 12]).await;
+        assert_eq!(sessions.inner.output.available_permits(), 0);
+        assert_eq!(first.state.lock().unwrap().kept, 12);
+        assert_eq!(second.state.lock().unwrap().kept, 8);
+
+        assert!(sessions.close("first"));
+        assert_eq!(sessions.inner.output.available_permits(), 12);
+
+        let mut attachment = second.attach([0, 0]);
+        second.end(End::Exec(vec![]));
+        assert!(matches!(attachment.next().await, Some(Item::Output { .. })));
+        assert!(matches!(attachment.next().await, Some(Item::End(_))));
+        assert_eq!(sessions.inner.output.available_permits(), 20);
+    }
+
+    #[tokio::test]
+    async fn ended_session_retention_is_bounded_and_eviction_releases_output() {
+        let output = (ENDED_SESSION_LIMIT + 8) * 8;
+        let sessions = Sessions::with_test_limits(8, 8, output);
+        for index in 0..(ENDED_SESSION_LIMIT + 8) {
+            let (session, _) = exec(&sessions, &format!("ended-{index}"));
+            session.push(STDOUT, vec![b'x'; 8]).await;
+            session.end(End::Exec(vec![]));
+        }
+        assert_eq!(sessions.len(), ENDED_SESSION_LIMIT);
+        assert!(sessions.len() <= SESSION_ENTRY_LIMIT);
+        assert_eq!(sessions.inner.output.available_permits(), 8 * 8);
     }
 
     async fn drain(att: &mut Attachment) -> (Vec<Item>, String) {
@@ -875,7 +1510,12 @@ mod tests {
         s.push(STDOUT, b"before\n".to_vec()).await;
         let (host, guest) = tokio::io::duplex(1 << 16);
         let (gr, gw) = tokio::io::split(guest);
-        let serving = tokio::spawn(serve_exec(s.attach([0, 0]), gr, gw, false));
+        let serving = tokio::spawn(serve_exec_bounded(
+            s.attach([0, 0]),
+            gr,
+            response_writer(gw, GuestRequestKind::AttachExec),
+            false,
+        ));
         let (mut hr, mut hw) = tokio::io::split(host);
         let ev: GuestEvent = read_frame(&mut hr).await.unwrap().unwrap();
         assert!(
@@ -900,7 +1540,12 @@ mod tests {
         }]));
         let (host, guest) = tokio::io::duplex(1 << 16);
         let (gr, gw) = tokio::io::split(guest);
-        tokio::spawn(serve_exec(s.attach([7, 0]), gr, gw, false));
+        tokio::spawn(serve_exec_bounded(
+            s.attach([7, 0]),
+            gr,
+            response_writer(gw, GuestRequestKind::AttachExec),
+            false,
+        ));
         let (mut hr, _hw) = tokio::io::split(host);
         let mut frames = Vec::new();
         while let Some(ev) = read_frame::<GuestEvent>(&mut hr).await.unwrap() {
@@ -928,7 +1573,12 @@ mod tests {
         s.push(STDOUT, b"$ ".to_vec()).await;
         let (host, guest) = tokio::io::duplex(1 << 16);
         let (gr, gw) = tokio::io::split(guest);
-        let serving = tokio::spawn(serve_terminal(s.attach([0, 0]), gr, gw, false));
+        let serving = tokio::spawn(serve_terminal_bounded(
+            s.attach([0, 0]),
+            gr,
+            response_writer(gw, GuestRequestKind::AttachTerminal),
+            false,
+        ));
         let (mut hr, mut hw) = tokio::io::split(host);
         let ev: GuestEvent = read_frame(&mut hr).await.unwrap().unwrap();
         assert!(matches!(ev, GuestEvent::Attached { stdout: 0, .. }));
@@ -945,7 +1595,12 @@ mod tests {
         s.push(STDOUT, b"file\r\n".to_vec()).await;
         let (host, guest) = tokio::io::duplex(1 << 16);
         let (gr, gw) = tokio::io::split(guest);
-        tokio::spawn(serve_terminal(s.attach([2, 0]), gr, gw, false));
+        tokio::spawn(serve_terminal_bounded(
+            s.attach([2, 0]),
+            gr,
+            response_writer(gw, GuestRequestKind::AttachTerminal),
+            false,
+        ));
         let (mut hr, _hw) = tokio::io::split(host);
         let ev: GuestEvent = read_frame(&mut hr).await.unwrap().unwrap();
         assert!(matches!(ev, GuestEvent::Attached { stdout: 2, .. }));

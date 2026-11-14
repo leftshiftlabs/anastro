@@ -17,11 +17,17 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         ["--listen", path] => Listen::Unix(path.into()),
+        ["--listen", path, "--test-workspace", workspace] => Listen::TestUnix {
+            socket: path.into(),
+            workspace: workspace.into(),
+        },
         #[cfg(target_os = "linux")]
         [] if std::process::id() == 1 => anastro_guest::init::run(),
         #[cfg(target_os = "linux")]
         [] => Listen::Vsock(VSOCK_PORT),
-        _ => anyhow::bail!("usage: anastro-guest [--listen <unix socket>]"),
+        _ => anyhow::bail!(
+            "usage: anastro-guest [--listen <unix socket> [--test-workspace <directory>]]"
+        ),
     };
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

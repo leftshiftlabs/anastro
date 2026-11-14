@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anastro_agent_proto::WORKSPACE_MOUNT_POLICY;
 use anastro_dwfs_engine::model::{BLOCK_SIZE, Ino, Kind};
 use anastro_dwfs_engine::{Attr, Error, RenameFlags, SetAttr, Volume, XattrSet, names};
 use fuser::{
@@ -26,6 +27,8 @@ use fuser::{
     ReplyStatfs, ReplyWrite, ReplyXattr, Request, SessionACL, TimeOrNow, WriteFlags,
 };
 use parking_lot::Mutex;
+
+use crate::mount_policy;
 
 /// Entry and attribute timeout: one writer, and rollbacks remount.
 pub const TTL: Duration = Duration::from_secs(3600);
@@ -90,25 +93,42 @@ pub fn mount(vol: Arc<Volume>, path: &Path, opts: &MountOptions) -> std::io::Res
         MountOption::FSName(opts.fs_name.clone()),
         MountOption::Subtype("dwfs".into()),
         MountOption::DefaultPermissions,
-        MountOption::NoDev,
-        MountOption::NoSuid,
-        MountOption::NoAtime,
-        if vol.is_read_only() {
-            MountOption::RO
-        } else {
-            MountOption::RW
-        },
     ];
+    config.mount_options.extend(security_mount_options());
+    config.mount_options.push(MountOption::NoAtime);
+    config.mount_options.push(if vol.is_read_only() {
+        MountOption::RO
+    } else {
+        MountOption::RW
+    });
     if opts.allow_other {
         config.acl = SessionACL::All;
     }
     config.n_threads = Some(opts.threads.max(1));
     config.clone_fd = true;
     let session = fuser::spawn_mount(Fuse::new(vol), path, &config)?;
+    if let Err(error) = mount_policy::verify(path) {
+        let _ = session.umount_and_join();
+        return Err(std::io::Error::other(format!(
+            "workspace mount policy attestation failed: {error:#}"
+        )));
+    }
     Ok(FuseMount {
         path: path.to_owned(),
         session: Some(session),
     })
+}
+
+fn security_mount_options() -> Vec<MountOption> {
+    WORKSPACE_MOUNT_POLICY
+        .into_iter()
+        .map(|option| match option {
+            "nodev" => MountOption::NoDev,
+            "nosuid" => MountOption::NoSuid,
+            "noexec" => MountOption::NoExec,
+            _ => unreachable!("unknown workspace mount policy option"),
+        })
+        .collect()
 }
 
 /// The `fuser` filesystem over a volume.
@@ -709,5 +729,18 @@ impl Filesystem for Fuse {
             ),
             Err(e) => reply.error(errno(&e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod mount_policy_tests {
+    use super::*;
+
+    #[test]
+    fn requests_every_workspace_security_option() {
+        assert_eq!(
+            security_mount_options(),
+            [MountOption::NoDev, MountOption::NoSuid, MountOption::NoExec,]
+        );
     }
 }

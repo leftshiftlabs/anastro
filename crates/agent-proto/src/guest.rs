@@ -20,6 +20,11 @@ const REQUEST_MAGIC: [u8; 4] = *b"ANRQ";
 /// Extra bound for signal frames sent after an exec request. Initial requests
 /// retain the protocol's existing [`MAX_FRAME`] limit for every operation.
 pub const MAX_CONTROL_REQUEST: usize = 64 << 10;
+/// Session identifiers are opaque routing keys, not response payloads. Keep
+/// them small enough to store and echo in successful attachment frames.
+pub const SESSION_ID_MAX: usize = 256;
+/// Chromium's DevTools path is a small opaque routing value.
+pub const BROWSER_PATH_MAX: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -361,7 +366,8 @@ pub fn hybrid_connect_line(port: u32) -> String {
 
 #[cfg(feature = "tokio")]
 pub use io::{
-    read_frame, read_request, read_request_body, read_request_header, write_frame, write_request,
+    frame_len, read_frame, read_request, read_request_body, read_request_header, write_frame,
+    write_frame_sized, write_request,
 };
 
 #[cfg(feature = "tokio")]
@@ -455,20 +461,61 @@ mod io {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    struct ByteCounter(usize);
+
+    impl io::Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Measure a JSON frame without allocating its serialized body. Callers
+    /// that enforce memory quotas use this before reserving response bytes.
+    pub fn frame_len<T: Serialize>(msg: &T) -> io::Result<usize> {
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, msg)?;
+        Ok(counter.0)
+    }
+
+    /// Write a frame whose measured JSON length has already been admitted.
+    /// The length prefix and JSON body are written separately, so the wire
+    /// frame is not copied into a second allocation.
+    pub async fn write_frame_sized<T: Serialize>(
+        w: &mut (impl AsyncWrite + Unpin),
+        msg: &T,
+        measured_len: usize,
+        max_len: usize,
+    ) -> io::Result<()> {
+        let len = u32::try_from(measured_len)
+            .ok()
+            .filter(|&len| len as usize <= max_len && len as usize <= MAX_FRAME)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
+        let json = serde_json::to_vec(msg)?;
+        if json.len() != measured_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame changed while serializing",
+            ));
+        }
+        w.write_all(&len.to_be_bytes()).await?;
+        w.write_all(&json).await?;
+        w.flush().await
+    }
+
     pub async fn write_frame<T: Serialize>(
         w: &mut (impl AsyncWrite + Unpin),
         msg: &T,
     ) -> io::Result<()> {
-        let json = serde_json::to_vec(msg)?;
-        let len = u32::try_from(json.len())
-            .ok()
-            .filter(|&l| l as usize <= MAX_FRAME)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
-        let mut buf = Vec::with_capacity(4 + json.len());
-        buf.extend_from_slice(&len.to_be_bytes());
-        buf.extend_from_slice(&json);
-        w.write_all(&buf).await?;
-        w.flush().await
+        let len = frame_len(msg)?;
+        write_frame_sized(w, msg, len, MAX_FRAME).await
     }
 }
 

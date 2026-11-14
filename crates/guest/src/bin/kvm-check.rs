@@ -92,12 +92,30 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
     let r = vm
         .exec(cmd(
             "awk '$5 == \"/workspace\" { for (i = 7; i <= NF && $i != \"-\"; i++); \
-             if ($6 ~ /(^|,)nodev(,|$)/ && $(i + 1) == \"virtiofs\" && $(i + 2) == \"workspace\") ok = 1 } \
+             if ($6 ~ /(^|,)nodev(,|$)/ && $6 ~ /(^|,)nosuid(,|$)/ \
+                 && $6 ~ /(^|,)noexec(,|$)/ && $(i + 1) == \"virtiofs\" \
+                 && $(i + 2) == \"workspace\") ok = 1 } \
              END { exit !ok }' /proc/self/mountinfo",
         ))
         .await?;
-    ensure!(r.code == Some(0), "workspace mount is not nodev: {r:?}");
-    println!("ok workspace mount type, source, and nodev flag");
+    ensure!(
+        r.code == Some(0),
+        "workspace mount lacks type, source, or security flags: {r:?}"
+    );
+    println!("ok workspace mount type, source, and security flags");
+
+    let r = vm
+        .exec(cmd(
+            "printf '#!/bin/sh\\necho should-not-run\\n' > /workspace/noexec-test; \
+             chmod 755 /workspace/noexec-test; \
+             /workspace/noexec-test 2>/dev/null; code=$?; test \"$code\" -eq 126 -o \"$code\" -eq 127",
+        ))
+        .await?;
+    ensure!(
+        r.code == Some(0),
+        "workspace script executed despite noexec: {r:?}"
+    );
+    println!("ok workspace blocks direct script execution");
 
     let r = vm.exec(cmd("echo out; echo err >&2; exit 3")).await?;
     ensure!(
@@ -286,6 +304,178 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
     ensure!(host == "theirs\n", "on the host: {host:?}");
     println!("ok writing a file, and refusing a stale write");
 
+    workspace_mount_attacks(vm).await?;
+
+    Ok(())
+}
+
+fn root_cmd(command: &str) -> ExecRequest {
+    let mut request = cmd(command);
+    request.cwd = Some("/".into());
+    request
+}
+
+async fn workspace_write_event(
+    vm: &TestVm,
+    path: &str,
+    content: &str,
+) -> anyhow::Result<GuestEvent> {
+    vm.request(&GuestRequest::WorkspaceWrite {
+        path: path.into(),
+        mode: 0o600,
+        content: content.into(),
+    })
+    .await?
+    .recv()
+    .await?
+    .context("workspace write returned no event")
+}
+
+async fn workspace_mount_attacks(vm: &TestVm) -> anyhow::Result<()> {
+    let r = vm
+        .exec(root_cmd(
+            "rm -rf /tmp/workspace-outside /tmp/workspace-moved; \
+             mkdir -p /tmp/workspace-outside /tmp/workspace-moved; \
+             printf OUTSIDE > /tmp/workspace-outside/sentinel",
+        ))
+        .await?;
+    ensure!(r.code == Some(0), "preparing mount attack fixtures: {r:?}");
+
+    for stack in 1..=2 {
+        let mounts = (0..stack)
+            .map(|_| "mount --bind /tmp/workspace-outside /workspace")
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let r = vm.exec(root_cmd(&mounts)).await?;
+        ensure!(
+            r.code == Some(0),
+            "stacking workspace replacement {stack}: {r:?}"
+        );
+        let name = format!("pinned-after-stack-{stack}");
+        ensure!(
+            matches!(
+                workspace_write_event(vm, &name, "PINNED").await?,
+                GuestEvent::Done
+            ),
+            "pinned write was rejected under stack {stack}"
+        );
+        let unmounts = (0..stack)
+            .map(|_| "umount /workspace")
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let r = vm
+            .exec(root_cmd(&format!(
+                "test \"$(cat /workspace/sentinel)\" = OUTSIDE; \
+                 test ! -e /workspace/{name}; {unmounts}; \
+                 test \"$(cat /workspace/{name})\" = PINNED; \
+                 test \"$(cat /tmp/workspace-outside/sentinel)\" = OUTSIDE"
+            )))
+            .await?;
+        ensure!(
+            r.code == Some(0),
+            "checking pinned root after stack {stack}: {r:?}"
+        );
+    }
+    println!("ok pinned root survives bind and stacked pathname replacement");
+
+    let r = vm
+        .exec(root_cmd(
+            "mkdir -p /workspace/nested; \
+             mount --bind /tmp/workspace-outside /workspace/nested",
+        ))
+        .await?;
+    ensure!(r.code == Some(0), "mounting nested replacement: {r:?}");
+    ensure!(
+        matches!(
+            workspace_write_event(vm, "nested/sentinel", "PWNED").await?,
+            GuestEvent::Error { .. }
+        ),
+        "nested bind mount was accepted"
+    );
+    let r = vm
+        .exec(root_cmd(
+            "test \"$(cat /tmp/workspace-outside/sentinel)\" = OUTSIDE; \
+             umount /workspace/nested; rmdir /workspace/nested; \
+             ln -s /tmp/workspace-outside /workspace/linked",
+        ))
+        .await?;
+    ensure!(r.code == Some(0), "preparing symlink ancestor: {r:?}");
+    ensure!(
+        matches!(
+            workspace_write_event(vm, "linked/sentinel", "PWNED").await?,
+            GuestEvent::Error { .. }
+        ),
+        "symlink ancestor was accepted"
+    );
+    let r = vm
+        .exec(root_cmd(
+            "test \"$(cat /tmp/workspace-outside/sentinel)\" = OUTSIDE; rm /workspace/linked",
+        ))
+        .await?;
+    ensure!(
+        r.code == Some(0),
+        "checking nested and symlink sentinels: {r:?}"
+    );
+    println!("ok nested bind and symlink ancestors leave outside files unchanged");
+
+    let r = vm
+        .exec(root_cmd("mount --move /workspace /tmp/workspace-moved"))
+        .await?;
+    ensure!(r.code == Some(0), "moving workspace mount: {r:?}");
+    ensure!(
+        matches!(
+            workspace_write_event(vm, "moved-attack", "PWNED").await?,
+            GuestEvent::Error { .. }
+        ),
+        "moved mount provenance was accepted"
+    );
+    let r = vm
+        .exec(root_cmd("mount --move /tmp/workspace-moved /workspace"))
+        .await?;
+    ensure!(r.code == Some(0), "restoring moved workspace mount: {r:?}");
+
+    let r = vm
+        .exec(root_cmd("mount -o remount,dev,suid,exec /workspace"))
+        .await?;
+    ensure!(
+        r.code == Some(0),
+        "remounting workspace without security flags: {r:?}"
+    );
+    ensure!(
+        matches!(
+            workspace_write_event(vm, "remount-attack", "PWNED").await?,
+            GuestEvent::Error { .. }
+        ),
+        "insecure remount was accepted"
+    );
+    let r = vm
+        .exec(root_cmd("mount -o remount,nodev,nosuid,noexec /workspace"))
+        .await?;
+    ensure!(
+        r.code == Some(0),
+        "restoring workspace security flags: {r:?}"
+    );
+    println!("ok mount move and insecure remount fail closed");
+
+    let r = vm.exec(root_cmd("umount /workspace")).await?;
+    ensure!(r.code == Some(0), "unmounting workspace: {r:?}");
+    ensure!(
+        matches!(
+            workspace_write_event(vm, "after-unmount", "PWNED").await?,
+            GuestEvent::Error { .. }
+        ),
+        "detached workspace descriptor was accepted"
+    );
+    let r = vm
+        .exec(root_cmd(
+            "test \"$(cat /tmp/workspace-outside/sentinel)\" = OUTSIDE",
+        ))
+        .await?;
+    ensure!(
+        r.code == Some(0),
+        "outside sentinel changed after unmount: {r:?}"
+    );
+    println!("ok unmount and stale mount identity fail closed");
     Ok(())
 }
 

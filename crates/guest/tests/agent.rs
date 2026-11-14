@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anastro_agent_proto::guest::{GuestEvent, GuestRequest, write_request};
+use anastro_agent_proto::guest::{GuestEvent, GuestRequest, SESSION_ID_MAX, write_request};
 use anastro_agent_proto::{ExecEvent, ExecRequest, WriteFile};
+use anastro_guest::session::{EXEC_SESSION_LIMIT, RETAINED_OUTPUT_LIMIT, SESSION_ID_LIMIT};
 use anastro_guest::testvm::{Conn, ExecResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -34,9 +35,13 @@ impl Agent {
         let dir = std::env::temp_dir().join(format!("anastro-guest-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("agent.sock");
+        let workspace = dir.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
         let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_anastro-guest"))
             .arg("--listen")
             .arg(&socket)
+            .arg("--test-workspace")
+            .arg(&workspace)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -72,6 +77,42 @@ impl Agent {
             .unwrap()
             .unwrap()
     }
+
+    async fn shutdown(&mut self) {
+        let mut shutdown = self.request(&GuestRequest::Shutdown).await;
+        assert!(matches!(next(&mut shutdown).await, GuestEvent::Done));
+        let status = timeout(Duration::from_secs(5), self._child.wait())
+            .await
+            .expect("shutdown exits the standalone guest agent")
+            .expect("wait for guest agent");
+        assert!(status.success(), "guest agent exits successfully: {status}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rss_kib(pid: u32) -> Option<u64> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn rss_kib(pid: u32) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn rss_kib(_pid: u32) -> Option<u64> {
+    None
 }
 
 #[tokio::test]
@@ -82,48 +123,221 @@ async fn ping() {
 }
 
 #[tokio::test]
-async fn interactive_saturation_preserves_every_critical_listener_operation() {
-    const INTERACTIVE_LIMIT: usize = 48;
+async fn unread_close_flood_keeps_management_responsive_and_memory_bounded() {
+    const CLIENTS: usize = 64;
+    const RSS_GROWTH_LIMIT_KIB: u64 = 32 << 10;
 
-    let mut a = Agent::start("reserved-operations").await;
-    let mut interactive = Vec::new();
-    for index in 0..INTERACTIVE_LIMIT {
+    let mut a = Agent::start("close-backpressure").await;
+    let pid = a._child.id().expect("guest agent is running");
+    let baseline = rss_kib(pid);
+    let session = "s".repeat(SESSION_ID_MAX);
+    let mut unread = Vec::with_capacity(CLIENTS);
+    for _ in 0..CLIENTS {
+        unread.push(
+            a.request(&GuestRequest::Close {
+                session: session.clone(),
+            })
+            .await,
+        );
+    }
+    sleep(Duration::from_millis(100)).await;
+    let peak = rss_kib(pid);
+    if let (Some(before), Some(after)) = (baseline, peak) {
+        assert!(
+            after.saturating_sub(before) <= RSS_GROWTH_LIMIT_KIB,
+            "unread Close responses grew RSS from {before} KiB to {after} KiB"
+        );
+    }
+
+    let management_started = std::time::Instant::now();
+    let (mut ping, mut signal, mut sync) = tokio::join!(
+        a.request(&GuestRequest::Ping),
+        a.request(&GuestRequest::Signal { signal: 18 }),
+        a.request(&GuestRequest::Sync),
+    );
+    let (ping, signal, sync) = tokio::join!(
+        timeout(Duration::from_secs(1), ping.recv()),
+        timeout(Duration::from_secs(1), signal.recv()),
+        timeout(Duration::from_secs(1), sync.recv()),
+    );
+    assert!(matches!(
+        ping.unwrap().unwrap(),
+        Some(GuestEvent::Ready { .. })
+    ));
+    assert!(matches!(signal.unwrap().unwrap(), Some(GuestEvent::Done)));
+    assert!(matches!(sync.unwrap().unwrap(), Some(GuestEvent::Done)));
+    let management_elapsed = management_started.elapsed();
+    eprintln!(
+        "close flood: RSS {baseline:?} -> {peak:?} KiB; Ping/Signal/Sync in {management_elapsed:?}"
+    );
+
+    drop(unread);
+    let mut recovered = a.request(&GuestRequest::Ping).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(1), recovered.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(GuestEvent::Ready { .. })
+    ));
+
+    let mut shutdown = a.request(&GuestRequest::Shutdown).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(1), shutdown.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(GuestEvent::Done)
+    ));
+    let status = timeout(Duration::from_secs(5), a._child.wait())
+        .await
+        .expect("shutdown exits the guest")
+        .expect("wait for guest");
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn oversized_identifiers_and_paths_are_not_reflected_in_errors() {
+    let a = Agent::start("bounded-errors").await;
+    let secret = "SECRET_DO_NOT_REFLECT";
+    let mut close = a
+        .request(&GuestRequest::Close {
+            session: format!("{}{secret}", "x".repeat(512 << 10)),
+        })
+        .await;
+    let close = next(&mut close).await;
+    assert!(matches!(
+        close,
+        GuestEvent::Error { ref message } if message == "session identifier is too long"
+    ));
+    assert!(!format!("{close:?}").contains(secret));
+
+    let mut path = a
+        .request(&GuestRequest::WorkspaceRemove {
+            path: format!("../../private/{secret}"),
+        })
+        .await;
+    let path = next(&mut path).await;
+    assert!(matches!(path, GuestEvent::Error { .. }));
+    assert!(!format!("{path:?}").contains(secret));
+    assert!(!format!("{path:?}").contains("../../private"));
+}
+
+#[tokio::test]
+async fn detached_output_session_attack_is_bounded_and_management_recovers_capacity() {
+    const ATTEMPTS: usize = 96;
+
+    let mut a = Agent::start("session-limits").await;
+    let agent_pid = a._child.id().expect("guest agent is running");
+    let baseline_rss = rss_kib(agent_pid).expect("read baseline agent RSS");
+    for invalid in [
+        "".to_owned(),
+        "ambiguous/name".to_owned(),
+        "x".repeat(SESSION_ID_LIMIT + 1),
+    ] {
         let mut connection = a
             .request(&GuestRequest::Exec(ExecRequest {
-                command: "parent=$PPID; while kill -0 \"$parent\" 2>/dev/null; do sleep 1; done"
-                    .into(),
+                command: "exit 99".into(),
                 env: BTreeMap::new(),
                 cwd: None,
                 timeout_secs: None,
-                session: Some(format!("held-{index}")),
+                session: Some(invalid),
             }))
             .await;
-        assert!(matches!(
-            next(&mut connection).await,
-            GuestEvent::Attached { .. }
-        ));
-        interactive.push(connection);
+        let event = next(&mut connection).await;
+        assert!(
+            matches!(
+            event,
+            GuestEvent::Exec(ExecEvent::Error { ref message })
+                if message == "invalid session identifier"
+            ),
+            "unexpected invalid-session response: {event:?}"
+        );
     }
-
-    let mut rejected = a
+    let mut oversized = a
         .request(&GuestRequest::Exec(ExecRequest {
             command: "exit 99".into(),
             env: BTreeMap::new(),
             cwd: None,
             timeout_secs: None,
-            session: Some("over-limit".into()),
+            session: Some("x".repeat(SESSION_ID_MAX + 1)),
         }))
         .await;
     assert!(matches!(
-        next(&mut rejected).await,
-        GuestEvent::Error { message }
-            if message == "guest interactive operation limit reached; retry later"
+        next(&mut oversized).await,
+        GuestEvent::Error { message } if message == "session identifier is too long"
     ));
+    assert_eq!(direct_children(agent_pid).await, 0);
+
+    let mut admitted = 0;
+    let mut rejected = 0;
+    for index in 0..ATTEMPTS {
+        let mut connection = a
+            .request(&GuestRequest::Exec(ExecRequest {
+                // More than the 32 MiB aggregate quota across the admitted
+                // sessions, followed by a long-lived direct child.
+                command: "head -c 1572864 /dev/zero | tr '\\0' x; exec sleep 100".into(),
+                env: BTreeMap::new(),
+                cwd: None,
+                timeout_secs: None,
+                session: Some(format!("detached-{index}")),
+            }))
+            .await;
+        match next(&mut connection).await {
+            GuestEvent::Attached { .. } => admitted += 1,
+            GuestEvent::Exec(ExecEvent::Error { message })
+                if message == "guest persistent session limit reached; retry later" =>
+            {
+                rejected += 1
+            }
+            other => panic!("unexpected admission response: {other:?}"),
+        }
+        // Read Attached, then disconnect. The session permit belongs to the
+        // child lifetime, not this connection.
+        drop(connection);
+    }
+    assert_eq!(admitted, EXEC_SESSION_LIMIT);
+    assert_eq!(rejected, ATTEMPTS - EXEC_SESSION_LIMIT);
+
+    let mut duplicate = a
+        .request(&GuestRequest::Exec(ExecRequest {
+            command: "exit 99".into(),
+            env: BTreeMap::new(),
+            cwd: None,
+            timeout_secs: None,
+            session: Some("detached-0".into()),
+        }))
+        .await;
+    assert!(matches!(
+        next(&mut duplicate).await,
+        GuestEvent::Error { message }
+            if message == "command session already exists; a command is never run twice"
+    ));
+
+    sleep(Duration::from_secs(2)).await;
+    let attack_children = direct_children(agent_pid).await;
+    assert_eq!(
+        attack_children, EXEC_SESSION_LIMIT,
+        "no rejected request spawned a direct child"
+    );
+    let attack_rss = rss_kib(agent_pid).expect("read attack agent RSS");
+    assert!(
+        attack_rss.saturating_sub(baseline_rss)
+            <= (RETAINED_OUTPUT_LIMIT / 1024 + 64 * 1024) as u64,
+        "agent RSS grew from {baseline_rss} KiB to {attack_rss} KiB"
+    );
+    eprintln!(
+        "session limit evidence: attempts={ATTEMPTS} admitted={admitted} rejected={rejected} direct_children={attack_children} rss_before_kib={baseline_rss} rss_after_kib={attack_rss} retained_output_limit={RETAINED_OUTPUT_LIMIT}"
+    );
 
     let mut ping = a.request(&GuestRequest::Ping).await;
     assert!(matches!(next(&mut ping).await, GuestEvent::Ready { .. }));
 
-    let mut signal = a.request(&GuestRequest::Signal { signal: 18 }).await;
+    let mut signal = a
+        .request(&GuestRequest::Signal {
+            signal: rustix::process::Signal::CONT.as_raw(),
+        })
+        .await;
     assert!(matches!(next(&mut signal).await, GuestEvent::Done));
 
     let mut sync = a.request(&GuestRequest::Sync).await;
@@ -160,19 +374,16 @@ async fn interactive_saturation_preserves_every_critical_listener_operation() {
 
     let mut close = a
         .request(&GuestRequest::Close {
-            session: "held-0".into(),
+            session: "detached-0".into(),
         })
         .await;
     assert!(matches!(next(&mut close).await, GuestEvent::Done));
-    drop(interactive.remove(0));
 
     let replacement = timeout(Duration::from_secs(5), async {
         for attempt in 0..100 {
             let mut connection = a
                 .request(&GuestRequest::Exec(ExecRequest {
-                    command:
-                        "parent=$PPID; while kill -0 \"$parent\" 2>/dev/null; do sleep 1; done"
-                            .into(),
+                    command: "exec sleep 100".into(),
                     env: BTreeMap::new(),
                     cwd: None,
                     timeout_secs: None,
@@ -181,8 +392,8 @@ async fn interactive_saturation_preserves_every_critical_listener_operation() {
                 .await;
             match next(&mut connection).await {
                 GuestEvent::Attached { .. } => return connection,
-                GuestEvent::Error { message }
-                    if message == "guest interactive operation limit reached; retry later" =>
+                GuestEvent::Exec(ExecEvent::Error { message })
+                    if message == "guest persistent session limit reached; retry later" =>
                 {
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -192,18 +403,31 @@ async fn interactive_saturation_preserves_every_critical_listener_operation() {
         panic!("interactive permit was not released after close and disconnect")
     })
     .await
-    .expect("interactive permit is released");
-    assert_eq!(interactive.len() + 1, INTERACTIVE_LIMIT);
+    .expect("session permit is released after kill, reap, and cleanup");
+    assert_eq!(direct_children(agent_pid).await, EXEC_SESSION_LIMIT);
 
     let mut shutdown = a.request(&GuestRequest::Shutdown).await;
     assert!(matches!(next(&mut shutdown).await, GuestEvent::Done));
     drop(replacement);
-    drop(interactive);
     let status = timeout(Duration::from_secs(5), a._child.wait())
         .await
         .expect("shutdown exits the standalone guest agent")
         .expect("wait for guest agent");
     assert!(status.success(), "guest agent exits successfully: {status}");
+}
+
+async fn direct_children(parent: u32) -> usize {
+    let output = tokio::process::Command::new("ps")
+        .args(["-axo", "ppid="])
+        .output()
+        .await
+        .expect("run ps");
+    assert!(output.status.success(), "ps status: {}", output.status);
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|&ppid| ppid == parent)
+        .count()
 }
 
 #[tokio::test]
@@ -287,6 +511,161 @@ async fn terminal_with_resize_and_env() {
     let out = String::from_utf8_lossy(&out);
     assert!(out.contains("30 90"), "{out}");
     assert!(out.contains("33 101"), "{out}");
+}
+
+#[tokio::test]
+async fn blocked_terminal_writer_has_bounded_repeated_close_work() {
+    const CLOSES: usize = 5_000;
+    const MAX_RSS_GROWTH_KIB: u64 = 16 << 10;
+
+    let mut a = Agent::start("terminal-close-bound").await;
+    let mut terminal = a
+        .request(&GuestRequest::Terminal {
+            rows: 24,
+            cols: 80,
+            env: BTreeMap::new(),
+            session: Some("blocked-writer".into()),
+        })
+        .await;
+    assert!(matches!(
+        next(&mut terminal).await,
+        GuestEvent::Attached { .. }
+    ));
+    terminal.w.write_all(b"sleep 600\r").await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+
+    let mut terminal_output = terminal.r;
+    let mut terminal_input = terminal.w;
+    let flood = tokio::spawn(async move { terminal_input.write_all(&vec![b'x'; 16 << 20]).await });
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        !flood.is_finished(),
+        "the sleeping foreground process leaves PTY input blocked"
+    );
+    let pid = a._child.id().expect("guest agent is running");
+    let rss_before = rss_kib(pid).expect("read baseline agent RSS");
+
+    let started = Instant::now();
+    let mut first_close = None;
+    for _ in 0..CLOSES {
+        let mut close = a
+            .request(&GuestRequest::Close {
+                session: "blocked-writer".into(),
+            })
+            .await;
+        assert!(matches!(next(&mut close).await, GuestEvent::Done));
+        first_close.get_or_insert_with(|| started.elapsed());
+    }
+    let close_elapsed = started.elapsed();
+    assert!(
+        first_close.unwrap() < Duration::from_secs(2),
+        "priority close responds promptly: {:?}",
+        first_close.unwrap()
+    );
+    assert!(
+        close_elapsed < Duration::from_secs(20),
+        "{CLOSES} idempotent closes finish promptly: {close_elapsed:?}"
+    );
+
+    let flood_result = timeout(Duration::from_secs(3), flood)
+        .await
+        .expect("close interrupts the blocked input path")
+        .expect("input task does not panic");
+    assert!(flood_result.is_err(), "the closed terminal rejects input");
+    let mut rest = Vec::new();
+    timeout(
+        Duration::from_secs(3),
+        terminal_output.read_to_end(&mut rest),
+    )
+    .await
+    .expect("terminal output closes")
+    .expect("terminal output ends cleanly");
+
+    let rss_after = rss_kib(pid).expect("read final agent RSS");
+    assert!(
+        rss_after <= rss_before + MAX_RSS_GROWTH_KIB,
+        "repeated closes retain at most {MAX_RSS_GROWTH_KIB} KiB: before={rss_before}, after={rss_after}"
+    );
+    eprintln!(
+        "terminal close stress: first={:?}, all={close_elapsed:?}, rss_delta={} KiB",
+        first_close.unwrap(),
+        rss_after.saturating_sub(rss_before)
+    );
+    let mut ping = a.request(&GuestRequest::Ping).await;
+    assert!(matches!(next(&mut ping).await, GuestEvent::Ready { .. }));
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_terminal_closes_race_to_the_same_done_result() {
+    let mut a = Agent::start("terminal-two-closes").await;
+    let mut terminal = a
+        .request(&GuestRequest::Terminal {
+            rows: 24,
+            cols: 80,
+            env: BTreeMap::new(),
+            session: Some("two-closes".into()),
+        })
+        .await;
+    assert!(matches!(
+        next(&mut terminal).await,
+        GuestEvent::Attached { .. }
+    ));
+    terminal.w.write_all(b"sleep 600\r").await.unwrap();
+
+    let request = GuestRequest::Close {
+        session: "two-closes".into(),
+    };
+    let (mut first, mut second) = tokio::join!(a.request(&request), a.request(&request));
+    let (first, second) = tokio::join!(next(&mut first), next(&mut second));
+    assert!(matches!(first, GuestEvent::Done));
+    assert!(matches!(second, GuestEvent::Done));
+    timeout(
+        Duration::from_secs(3),
+        terminal.r.read_to_end(&mut Vec::new()),
+    )
+    .await
+    .expect("racing close ends the terminal")
+    .expect("terminal output ends cleanly");
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_close_races_process_exit_without_stranding_the_writer() {
+    let mut a = Agent::start("terminal-close-exit").await;
+    for attempt in 0..8 {
+        let session = format!("close-exit-{attempt}");
+        let mut terminal = a
+            .request(&GuestRequest::Terminal {
+                rows: 24,
+                cols: 80,
+                env: BTreeMap::new(),
+                session: Some(session.clone()),
+            })
+            .await;
+        assert!(matches!(
+            next(&mut terminal).await,
+            GuestEvent::Attached { .. }
+        ));
+        terminal.w.write_all(b"sleep 0.01; exit\r").await.unwrap();
+        if attempt % 2 == 0 {
+            tokio::task::yield_now().await;
+        } else {
+            sleep(Duration::from_millis(15)).await;
+        }
+        let mut close = a.request(&GuestRequest::Close { session }).await;
+        assert!(matches!(next(&mut close).await, GuestEvent::Done));
+        timeout(
+            Duration::from_secs(3),
+            terminal.r.read_to_end(&mut Vec::new()),
+        )
+        .await
+        .expect("process exit and close release the terminal")
+        .expect("terminal output ends cleanly");
+    }
+    let mut ping = a.request(&GuestRequest::Ping).await;
+    assert!(matches!(next(&mut ping).await, GuestEvent::Ready { .. }));
+    a.shutdown().await;
 }
 
 #[tokio::test]
@@ -425,6 +804,19 @@ async fn without_a_session_the_host_hanging_up_kills_it() {
     drop(c);
     sleep(Duration::from_millis(1500)).await;
     assert!(!marker.exists(), "killed with the connection");
+}
+
+#[tokio::test]
+async fn a_named_exec_reaps_its_whole_process_group_before_releasing_capacity() {
+    let a = Agent::start("exec-group").await;
+    let marker = a._dir.0.join("background-survived");
+    let command = format!("{{ sleep 1; touch {}; }} & exit 0", marker.display());
+    let result = a
+        .exec(&command, |request| request.session = Some("group-1".into()))
+        .await;
+    assert_eq!(result.code, Some(0));
+    sleep(Duration::from_millis(1500)).await;
+    assert!(!marker.exists(), "the background process group was killed");
 }
 
 #[tokio::test]

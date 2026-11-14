@@ -2,13 +2,14 @@
 //! replaces it in the workspace as an editor would, so the write reaches the
 //! host's mount the way a command's does, and is in the next checkpoint.
 
-use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
 use anastro_agent_proto::{FileWritten, WriteFile};
 use data_encoding::BASE64;
 use sha2::{Digest, Sha256};
+
+use crate::workspace_root::WorkspaceRoot;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
@@ -30,27 +31,15 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// holds what `expected_sha256` says. Writes accept only a regular file reached
 /// without symlinks. The new contents go to a file beside it and are atomically
 /// installed with its mode, so nothing reads half a save.
-pub fn write(root: &Path, req: &WriteFile) -> io::Result<Outcome> {
+pub fn write(root: &WorkspaceRoot, req: &WriteFile) -> io::Result<Outcome> {
     write_with(root, req, crate::workspace_io::write_file_if_hash)
 }
 
-/// Test-fixture entry point for a workspace whose simulated mount contract
-/// includes `nodev`. Only fake-host dev dependencies enable this feature.
-#[cfg(feature = "test-fixtures")]
-#[doc(hidden)]
-pub fn write_on_nodev_fixture(root: &Path, req: &WriteFile) -> io::Result<Outcome> {
-    write_with(
-        root,
-        req,
-        crate::workspace_io::write_file_if_hash_on_nodev_fixture,
-    )
-}
-
 type CompareAndWrite =
-    fn(&Path, &str, &str, &[u8]) -> anyhow::Result<crate::workspace_io::ConditionalWrite>;
+    fn(&WorkspaceRoot, &str, &str, &[u8]) -> anyhow::Result<crate::workspace_io::ConditionalWrite>;
 
 fn write_with(
-    root: &Path,
+    root: &WorkspaceRoot,
     req: &WriteFile,
     compare_and_write: CompareAndWrite,
 ) -> io::Result<Outcome> {
@@ -65,8 +54,7 @@ fn write_with(
         .decode(req.content.as_bytes())
         .map_err(|e| invalid(format!("the contents aren't base64: {e}")))?;
     if let Some(expected) = &req.expected_sha256 {
-        let root = fs::canonicalize(root)?;
-        return match compare_and_write(&root, &req.path, expected, &data) {
+        return match compare_and_write(root, &req.path, expected, &data) {
             Ok(crate::workspace_io::ConditionalWrite::Written) => {
                 Ok(Outcome::Written(FileWritten {
                     sha256: sha256_hex(&data),
@@ -93,11 +81,18 @@ fn anyhow_to_io(error: anyhow::Error) -> io::Error {
     if let Some(source) = error.downcast_ref::<io::Error>() {
         return io::Error::new(source.kind(), error.to_string());
     }
+    if error
+        .downcast_ref::<rustix::io::Errno>()
+        .is_some_and(|errno| matches!(*errno, rustix::io::Errno::LOOP | rustix::io::Errno::XDEV))
+    {
+        return io::Error::new(io::ErrorKind::PermissionDenied, error);
+    }
     io::Error::other(error)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -128,24 +123,28 @@ mod tests {
     }
 
     fn compare_for_test(
-        root: &Path,
+        root: &WorkspaceRoot,
         path: &str,
         expected: &str,
         data: &[u8],
     ) -> anyhow::Result<crate::workspace_io::ConditionalWrite> {
-        crate::workspace_io::write_file_if_hash_for_test(
+        crate::workspace_io::write_file_if_hash_with_root_for_test(
             root,
             path,
             expected,
             data,
             crate::workspace_io::WRITE_HASH_MAX,
-            || {},
-            || {},
         )
     }
 
     fn write_for_test(root: &Path, request: &WriteFile) -> io::Result<Outcome> {
-        write_with(root, request, compare_for_test)
+        let root = WorkspaceRoot::open_fixture(root).map_err(anyhow_to_io)?;
+        write_with(&root, request, compare_for_test)
+    }
+
+    fn write_unconditional_for_test(root: &Path, request: &WriteFile) -> io::Result<Outcome> {
+        let root = WorkspaceRoot::open_fixture(root).map_err(anyhow_to_io)?;
+        write(&root, request)
     }
 
     #[test]
@@ -198,9 +197,9 @@ mod tests {
         );
 
         // Without a hash it's replaced, or made.
-        write(&d.0, &req("src/main.rs", "forced", None)).unwrap();
+        write_unconditional_for_test(&d.0, &req("src/main.rs", "forced", None)).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "forced");
-        write(&d.0, &req("new.txt", "made", None)).unwrap();
+        write_unconditional_for_test(&d.0, &req("new.txt", "made", None)).unwrap();
         assert_eq!(fs::read_to_string(d.0.join("new.txt")).unwrap(), "made");
     }
 
@@ -208,24 +207,30 @@ mod tests {
     fn stays_in_the_workspace() {
         let d = dir("escape");
         for path in ["", "../x", "/etc/passwd", "src/../../x", "./x"] {
-            let e = write(&d.0, &req(path, "x", None)).unwrap_err();
+            let e = write_unconditional_for_test(&d.0, &req(path, "x", None)).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{path}");
         }
         assert_eq!(
-            write(&d.0, &req("src", "x", None)).unwrap_err().kind(),
+            write_unconditional_for_test(&d.0, &req("src", "x", None))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
         let outside = dir("outside");
         fs::write(outside.0.join("f"), "theirs").unwrap();
         std::os::unix::fs::symlink(outside.0.join("f"), d.0.join("link")).unwrap();
         assert_eq!(
-            write(&d.0, &req("link", "x", None)).unwrap_err().kind(),
+            write_unconditional_for_test(&d.0, &req("link", "x", None))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(fs::read_to_string(outside.0.join("f")).unwrap(), "theirs");
         std::os::unix::fs::symlink(outside.0.join("nothing"), d.0.join("dangling")).unwrap();
         assert_eq!(
-            write(&d.0, &req("dangling", "x", None)).unwrap_err().kind(),
+            write_unconditional_for_test(&d.0, &req("dangling", "x", None))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
         assert!(
@@ -236,7 +241,7 @@ mod tests {
         fs::write(d.0.join("src/target"), "before").unwrap();
         std::os::unix::fs::symlink("src/target", d.0.join("inside")).unwrap();
         assert_eq!(
-            write(&d.0, &req("inside", "through", None))
+            write_unconditional_for_test(&d.0, &req("inside", "through", None))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied

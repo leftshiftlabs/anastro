@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anastro-agent-proto.workspace = true
 anastro-dwfs-engine.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
@@ -13,6 +14,7 @@ tokio.workspace = true
 tokio-util = "0.7"
 zerofs_nfsserve = "0.19.1"
 anyhow.workspace = true
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.18", default-features = false }
@@ -24,9 +26,9 @@ tempfile = "3"
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-anastro-guest.workspace = true
+anastro-guest = { workspace = true, features = ["test-fixtures"] }
 anyhow.workspace = true
-rustix = { version = "1", features = ["fs", "mount", "process"] }
+rustix = { version = "1", features = ["mount", "process"] }
 tokio.workspace = true
 
 [lints]

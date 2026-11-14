@@ -7,6 +7,8 @@ use std::sync::Arc;
 use zerofs_nfsserve::nfs::*;
 use zerofs_nfsserve::vfs::*;
 
+use crate::mount_policy;
+
 pub struct Nfs {
     pub volume: Arc<Volume>,
     pub uid: u32,
@@ -413,13 +415,7 @@ pub async fn mount(
         c.args(["-t", "nfs"]);
         c
     };
-    #[cfg(target_os = "macos")]
-    let options = format!(
-        "vers=3,tcp,resvport,port={port},mountport={port},locallocks,rdirplus,nobrowse,nosuid,nodev,actimeo=60"
-    );
-    #[cfg(not(target_os = "macos"))]
-    let options =
-        format!("vers=3,tcp,resvport,port={port},mountport={port},nolock,nosuid,nodev,actimeo=60");
+    let options = nfs_mount_options(port);
     let result = command
         .arg("-o")
         .arg(options)
@@ -440,11 +436,32 @@ pub async fn mount(
             .output()
             .await;
     }
-    Ok(NfsMount {
+    let mut mount = NfsMount {
         path,
         shutdown,
         server: Some(server),
-    })
+    };
+    if let Err(error) = mount_policy::verify(&mount.path) {
+        let detach = mount.unmount().await;
+        return match detach {
+            Ok(()) => Err(error.context("workspace mount policy attestation failed")),
+            Err(detach) => Err(error.context(format!(
+                "workspace mount policy attestation failed; detaching it also failed: {detach:#}"
+            ))),
+        };
+    }
+    Ok(mount)
+}
+
+fn nfs_mount_options(port: u16) -> String {
+    #[cfg(target_os = "macos")]
+    let platform = "locallocks,rdirplus,nobrowse";
+    #[cfg(not(target_os = "macos"))]
+    let platform = "nolock";
+    format!(
+        "vers=3,tcp,resvport,port={port},mountport={port},{platform},{},actimeo=60",
+        mount_policy::options()
+    )
 }
 
 #[cfg(test)]
@@ -480,6 +497,13 @@ mod tests {
             uid: 501,
             gid: 20,
             gids: vec![],
+        }
+    }
+    #[test]
+    fn mount_request_contains_the_workspace_policy() {
+        let options = nfs_mount_options(123);
+        for required in anastro_agent_proto::WORKSPACE_MOUNT_POLICY {
+            assert!(options.split(',').any(|option| option == required));
         }
     }
     #[tokio::test]

@@ -23,6 +23,8 @@ pub mod dwfs_key;
 pub mod dwfsd;
 pub mod guest;
 pub mod lease;
+#[cfg(target_os = "linux")]
+pub mod mountinfo;
 pub mod secrets;
 
 use std::collections::BTreeMap;
@@ -33,6 +35,11 @@ use uuid::Uuid;
 
 pub const AGENT_ALPN: &[u8] = b"anastro/agent/1";
 pub const HOST_ALPN: &[u8] = b"anastro/host/1";
+/// Security options required on every host and guest workspace mount.
+///
+/// These are per-mount restrictions. Callers must verify the effective mount
+/// after mounting or remounting rather than trusting the requested options.
+pub const WORKSPACE_MOUNT_POLICY: [&str; 3] = ["nodev", "nosuid", "noexec"];
 /// Served by host agents to each other: a live move's VM state, disk and
 /// workspace handover (§9.6). Open to any endpoint at the handshake; each
 /// stream is checked against the move `apid` named.

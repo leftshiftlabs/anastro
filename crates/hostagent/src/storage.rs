@@ -5,11 +5,18 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs::File,
     io::Read,
-    os::{fd::AsFd, unix::ffi::OsStrExt},
+    os::fd::{AsFd, AsRawFd},
+    os::unix::ffi::OsStrExt,
+    os::unix::fs::MetadataExt,
     path::Path,
+    process::{Child, ChildStdin, Stdio},
+    thread,
+    time::Duration,
 };
 
+use anastro_agent_proto::WORKSPACE_MOUNT_POLICY;
 use anyhow::{Context, bail, ensure};
 use tokio::process::Command;
 
@@ -26,19 +33,21 @@ pub async fn prepare(
     if vm_disk.is_none() && cap.is_none() {
         return Ok(());
     }
-    if let Some(nodev) = mount_nodev(vm_dir)? {
-        if !nodev {
-            command(
-                Command::new("mount")
-                    .args(["-o", "remount,nodev"])
-                    .arg(vm_dir),
-            )
-            .await
-            .with_context(|| format!("remounting {} nodev", vm_dir.display()))?;
-            anyhow::ensure!(
-                mount_nodev(vm_dir)? == Some(true),
-                "{} remained mounted without nodev",
-                vm_dir.display()
+    if let Some(security) = mount_policy(vm_dir)? {
+        if !security.compliant() {
+            set_mount_security(vm_dir, MountSecurityFlags::REQUIRED).with_context(|| {
+                format!(
+                    "remounting {} with the workspace mount policy",
+                    vm_dir.display()
+                )
+            })?;
+            let remounted = mount_policy(vm_dir)?
+                .with_context(|| format!("{} stopped being a mount point", vm_dir.display()))?;
+            ensure!(
+                remounted.compliant(),
+                "{} remained mounted without {}",
+                vm_dir.display(),
+                remounted.missing().join(",")
             );
         }
         return Ok(());
@@ -74,20 +83,39 @@ pub async fn prepare(
         }
     }
     let mut cmd = Command::new("mount");
+    let policy = WORKSPACE_MOUNT_POLICY.join(",");
     if loop_ {
-        cmd.args(["-o", "loop,nodev"]);
+        cmd.args(["-o", &format!("loop,{policy}")]);
     } else {
-        cmd.args(["-o", "nodev"]);
+        cmd.args(["-o", &policy]);
     }
     command(cmd.arg(&source).arg(vm_dir))
         .await
         .with_context(|| format!("mounting {} at {}", source.display(), vm_dir.display()))?;
-    anyhow::ensure!(
-        mount_nodev(vm_dir)? == Some(true),
-        "{} was mounted without nodev",
-        vm_dir.display()
+    let mounted = mount_policy(vm_dir)?
+        .with_context(|| format!("{} is not a mount point after mounting", vm_dir.display()))?;
+    ensure!(
+        mounted.compliant(),
+        "{} was mounted without {}",
+        vm_dir.display(),
+        mounted.missing().join(",")
     );
     Ok(())
+}
+
+/// Move this single-threaded process into a mount namespace where the kernel
+/// has locked the required flags on the prepared storage mount.
+///
+/// Linux locks security flags while copying mounts into a mount namespace
+/// owned by a less-privileged user namespace. The launcher joins that mount
+/// namespace from the initial user namespace, where the kernel refuses to
+/// clear those flags. The launcher then drops CAP_SYS_ADMIN so it also cannot
+/// replace the attested mount. Call this before creating runtime threads:
+/// `setns(2)` changes only the calling thread's mount namespace.
+pub fn lock_prepared_mount(vm_dir: &Path) -> anyhow::Result<()> {
+    enter_locked_mount_namespace(&[(vm_dir, MountSecurityFlags::REQUIRED)])
+        .with_context(|| format!("locking mount security for {}", vm_dir.display()))?;
+    drop_mount_authority()
 }
 
 async fn mkfs(target: &Path) -> anyhow::Result<()> {
@@ -100,8 +128,19 @@ async fn mkfs(target: &Path) -> anyhow::Result<()> {
     .with_context(|| format!("formatting {}", target.display()))
 }
 
-/// Whether `dir` is a mount point, and if so whether that mount is `nodev`.
-fn mount_nodev(dir: &Path) -> anyhow::Result<Option<bool>> {
+/// The effective per-mount security options when `dir` is a mount point.
+fn mount_policy(dir: &Path) -> anyhow::Result<Option<MountSecurity>> {
+    let (pinned, policy) = pinned_mount_policy(dir)?;
+    drop(pinned);
+    Ok(policy)
+}
+
+fn pinned_exact_mount(dir: &Path) -> anyhow::Result<Option<PinnedDirectory>> {
+    let (pinned, policy) = pinned_mount_policy(dir)?;
+    Ok(policy.map(|_| pinned))
+}
+
+fn pinned_mount_policy(dir: &Path) -> anyhow::Result<(PinnedDirectory, Option<MountSecurity>)> {
     let pinned = PinnedDirectory::open(dir)
         .with_context(|| format!("opening {} for mount verification", dir.display()))?;
     let canonical = dir.canonicalize()?;
@@ -113,20 +152,17 @@ fn mount_nodev(dir: &Path) -> anyhow::Result<Option<bool>> {
     );
 
     let info = read_trusted_mountinfo()?;
-    let nodev = parse_mount_nodev(&info, &canonical, pinned.identity)?;
+    let security = parse_mount_security(&info, &canonical, pinned.identity)?;
 
-    // Catch an overmount or path replacement during the mountinfo read.
-    // mount(8) remains path-based, so no descriptor can make the later
-    // remount atomic with this check. In production the target and its
-    // configuration are root-controlled; changing the mount after this
-    // check also requires CAP_SYS_ADMIN.
+    // Catch an overmount or path replacement during the mountinfo read. The
+    // returned descriptor pins the exact mount selected by the kernel.
     let recheck = PinnedDirectory::open(dir)?;
     ensure!(
         pinned.identity == recheck.identity,
         "{} changed during mount verification",
         dir.display()
     );
-    Ok(nodev)
+    Ok((pinned, security))
 }
 
 const MAX_MOUNTINFO_BYTES: usize = 64 * 1024 * 1024;
@@ -502,6 +538,34 @@ fn identity_from_statx(stat: &rustix::fs::Statx) -> anyhow::Result<FileIdentity>
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MountSecurityFlags(u64);
+
+impl MountSecurityFlags {
+    // Linux ST_* values returned by fstatvfs(2).
+    const RDONLY: Self = Self(0x1);
+    const NOSUID: Self = Self(0x2);
+    const NODEV: Self = Self(0x4);
+    const NOEXEC: Self = Self(0x8);
+    const NOATIME: Self = Self(0x400);
+    const NODIRATIME: Self = Self(0x800);
+    const RELATIME: Self = Self(0x1000);
+    const NOSYMFOLLOW: Self = Self(0x2000);
+    const REQUIRED: Self = Self(Self::NOSUID.0 | Self::NODEV.0 | Self::NOEXEC.0);
+
+    fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl std::ops::BitOr for MountSecurityFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DirectoryIdentity {
     mount_id: u64,
     device_major: u32,
@@ -510,7 +574,7 @@ struct DirectoryIdentity {
 }
 
 struct PinnedDirectory {
-    _fd: std::os::fd::OwnedFd,
+    fd: std::os::fd::OwnedFd,
     identity: DirectoryIdentity,
 }
 
@@ -539,7 +603,7 @@ impl PinnedDirectory {
             "kernel statx response omitted the directory inode"
         );
         Ok(Self {
-            _fd: fd,
+            fd,
             identity: DirectoryIdentity {
                 mount_id: stat.stx_mnt_id,
                 device_major: stat.stx_dev_major,
@@ -547,6 +611,270 @@ impl PinnedDirectory {
                 inode: stat.stx_ino,
             },
         })
+    }
+
+    fn security(&self) -> anyhow::Result<MountSecurityFlags> {
+        let flags = rustix::fs::fstatvfs(&self.fd)?.f_flag;
+        Ok(MountSecurityFlags(flags.bits()))
+    }
+}
+
+fn set_mount_security(path: &Path, required: MountSecurityFlags) -> anyhow::Result<()> {
+    let pinned = pinned_exact_mount(path)?
+        .with_context(|| format!("{} is not a mount point", path.display()))?;
+    set_mount_security_fd(&pinned, required)?;
+    ensure!(
+        pinned.security()?.contains(required),
+        "{} did not retain required mount security flags",
+        path.display()
+    );
+    Ok(())
+}
+
+fn set_mount_security_fd(
+    pinned: &PinnedDirectory,
+    required: MountSecurityFlags,
+) -> anyhow::Result<()> {
+    let security = pinned.security()? | required;
+    let mut flags = rustix::mount::MountFlags::BIND;
+    for (security_flag, mount_flag) in [
+        (
+            MountSecurityFlags::RDONLY,
+            rustix::mount::MountFlags::RDONLY,
+        ),
+        (
+            MountSecurityFlags::NOSUID,
+            rustix::mount::MountFlags::NOSUID,
+        ),
+        (MountSecurityFlags::NODEV, rustix::mount::MountFlags::NODEV),
+        (
+            MountSecurityFlags::NOEXEC,
+            rustix::mount::MountFlags::NOEXEC,
+        ),
+        (
+            MountSecurityFlags::NOATIME,
+            rustix::mount::MountFlags::NOATIME,
+        ),
+        (
+            MountSecurityFlags::NODIRATIME,
+            rustix::mount::MountFlags::NODIRATIME,
+        ),
+        (
+            MountSecurityFlags::RELATIME,
+            rustix::mount::MountFlags::RELATIME,
+        ),
+        (
+            MountSecurityFlags::NOSYMFOLLOW,
+            rustix::mount::MountFlags::NOSYMFOLLOW,
+        ),
+    ] {
+        if security.contains(security_flag) {
+            flags |= mount_flag;
+        }
+    }
+    // Resolving this procfs magic link selects the mount pinned by this
+    // process's O_PATH descriptor, not a pathname an attacker can exchange.
+    let target = format!("/proc/{}/fd/{}", std::process::id(), pinned.fd.as_raw_fd());
+    rustix::mount::mount_remount(target, flags, "")
+        .context("setting mount security flags on pinned mount")
+}
+
+fn enter_locked_mount_namespace(mounts: &[(&Path, MountSecurityFlags)]) -> anyhow::Result<()> {
+    // setns(2) rejects a mount-namespace change while this thread shares its
+    // fs_struct with another thread. Give the launcher thread its own copy;
+    // runtime threads created later inherit the locked namespace from it.
+    nix::sched::unshare(nix::sched::CloneFlags::CLONE_FS)
+        .context("unsharing mount namespace state")?;
+    let original_namespace = File::open("/proc/thread-self/ns/mnt")?;
+    let mut last_error = None;
+
+    // Pin each selected mount once. Flag-only remounts affect these mount
+    // objects but cannot redirect the descriptors to a different pathname.
+    // mountinfo is used only for exact-mount selection, never as the source of
+    // security flags.
+    let mut pinned_mounts = Vec::with_capacity(mounts.len());
+    for (path, required) in mounts {
+        let mut pinned = None;
+        for _ in 0..256 {
+            match pinned_exact_mount(path)
+                .with_context(|| format!("pinning {} before namespace copy", path.display()))
+            {
+                Ok(Some(candidate)) => {
+                    pinned = Some(candidate);
+                    break;
+                }
+                Ok(None) => {
+                    last_error = Some(anyhow::anyhow!("{} is not a mount point", path.display()));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let pinned = pinned.ok_or_else(|| {
+            last_error
+                .take()
+                .unwrap_or_else(|| anyhow::anyhow!("failed to pin {}", path.display()))
+        })?;
+        pinned_mounts.push((*path, *required, pinned));
+    }
+
+    // A concurrent privileged remount can win between the pinned remount and the
+    // namespace copy. The copied view is checked after the kernel locks it;
+    // retry a bounded number of times, then fail closed.
+    for _ in 0..256 {
+        let prepared = pinned_mounts.iter().try_for_each(|(_, required, pinned)| {
+            set_mount_security_fd(pinned, *required)?;
+            ensure!(
+                pinned.security()?.contains(*required),
+                "pinned mount did not retain required security flags"
+            );
+            Ok::<_, anyhow::Error>(())
+        });
+        if let Err(error) = prepared {
+            last_error = Some(error);
+            continue;
+        }
+
+        let namespace = NamespaceChild::spawn()?;
+        let enter = rustix::thread::move_into_link_name_space(
+            namespace.fd.as_fd(),
+            Some(rustix::thread::LinkNameSpaceType::Mount),
+        );
+        namespace.finish()?;
+        enter.context("entering locked mount namespace")?;
+
+        let attestation = pinned_mounts.iter().try_for_each(|(path, required, _)| {
+            let policy = mount_policy(path)
+                .with_context(|| format!("attesting {} after namespace copy", path.display()))?
+                .with_context(|| format!("{} stopped being a mount point", path.display()))?;
+            ensure!(
+                policy.contains(*required),
+                "{} lost required mount options {} during namespace copy",
+                path.display(),
+                policy.missing_required(*required).join(",")
+            );
+            let actual = effective_mount_security(path)
+                .with_context(|| format!("checking kernel mount flags for {}", path.display()))?
+                .with_context(|| format!("{} stopped being a mount point", path.display()))?;
+            ensure!(
+                actual.contains(*required),
+                "{} lost required mount security flags during namespace copy",
+                path.display()
+            );
+            Ok::<_, anyhow::Error>(())
+        });
+        match attestation {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+
+        rustix::thread::move_into_link_name_space(
+            original_namespace.as_fd(),
+            Some(rustix::thread::LinkNameSpaceType::Mount),
+        )
+        .context("restoring original mount namespace after failed attestation")?;
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("mount security attestation failed")))
+}
+
+fn drop_mount_authority() -> anyhow::Result<()> {
+    use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+
+    let capability = CapabilitySet::SYS_ADMIN;
+    if rustix::thread::capability_is_in_bounding_set(capability)? {
+        rustix::thread::remove_capability_from_bounding_set(capability)
+            .context("dropping CAP_SYS_ADMIN from the bounding set")?;
+    }
+    rustix::thread::configure_capability_in_ambient_set(capability, false)
+        .context("dropping ambient CAP_SYS_ADMIN")?;
+
+    let mut sets = capabilities(None)?;
+    sets.effective.remove(capability);
+    sets.permitted.remove(capability);
+    sets.inheritable.remove(capability);
+    set_capabilities(None, sets).context("dropping CAP_SYS_ADMIN")?;
+
+    let sets = capabilities(None)?;
+    ensure!(
+        !sets.effective.contains(capability)
+            && !sets.permitted.contains(capability)
+            && !sets.inheritable.contains(capability)
+            && !rustix::thread::capability_is_in_bounding_set(capability)?,
+        "CAP_SYS_ADMIN remained available after storage preparation"
+    );
+    Ok(())
+}
+
+fn effective_mount_security(path: &Path) -> anyhow::Result<Option<MountSecurityFlags>> {
+    pinned_exact_mount(path)?
+        .map(|pinned| pinned.security())
+        .transpose()
+}
+
+struct NamespaceChild {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    fd: File,
+}
+
+impl NamespaceChild {
+    fn spawn() -> anyhow::Result<Self> {
+        let current = std::fs::metadata("/proc/thread-self/ns/mnt")?;
+        let mut child = std::process::Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "unchanged",
+                "--",
+                "sh",
+                "-c",
+                "IFS= read -r _ || :",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("starting locked mount namespace helper")?;
+        let stdin = child.stdin.take();
+
+        for _ in 0..1000 {
+            if let Some(status) = child.try_wait()? {
+                let output = child.wait_with_output()?;
+                bail!(
+                    "mount namespace helper exited {status}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            let path = format!("/proc/{}/ns/mnt", child.id());
+            if let Ok(fd) = File::open(&path) {
+                let metadata = fd.metadata()?;
+                if (metadata.dev(), metadata.ino()) != (current.dev(), current.ino()) {
+                    return Ok(Self { child, stdin, fd });
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        drop(stdin);
+        let output = child.wait_with_output()?;
+        bail!(
+            "mount namespace helper did not become ready: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+
+    fn finish(mut self) -> anyhow::Result<()> {
+        drop(self.stdin.take());
+        let output = self.child.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "mount namespace helper exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
     }
 }
 
@@ -556,14 +884,49 @@ struct MountRecord {
     device_major: u32,
     device_minor: u32,
     mount_point: Vec<u8>,
-    nodev: bool,
+    security: MountSecurity,
 }
 
-fn parse_mount_nodev(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MountSecurity {
+    effective: [bool; WORKSPACE_MOUNT_POLICY.len()],
+}
+
+impl MountSecurity {
+    fn compliant(self) -> bool {
+        self.effective.into_iter().all(|effective| effective)
+    }
+
+    fn contains(self, required: MountSecurityFlags) -> bool {
+        self.missing_required(required).is_empty()
+    }
+
+    fn missing(self) -> Vec<&'static str> {
+        self.missing_required(MountSecurityFlags::REQUIRED)
+    }
+
+    fn missing_required(self, required: MountSecurityFlags) -> Vec<&'static str> {
+        WORKSPACE_MOUNT_POLICY
+            .into_iter()
+            .zip(self.effective)
+            .filter_map(|(option, effective)| {
+                let flag = match option {
+                    "nodev" => MountSecurityFlags::NODEV,
+                    "nosuid" => MountSecurityFlags::NOSUID,
+                    "noexec" => MountSecurityFlags::NOEXEC,
+                    _ => unreachable!("unknown workspace mount policy option"),
+                };
+                (required.contains(flag) && !effective).then_some(option)
+            })
+            .collect()
+    }
+}
+
+fn parse_mount_security(
     info: &[u8],
     target: &Path,
     target_identity: DirectoryIdentity,
-) -> anyhow::Result<Option<bool>> {
+) -> anyhow::Result<Option<MountSecurity>> {
     ensure!(
         target.is_absolute(),
         "mount verification target must be absolute"
@@ -615,6 +978,7 @@ fn parse_mount_nodev(
             "malformed mountinfo line {line_number}: empty mount option"
         );
 
+        let options: HashSet<_> = options.split(|byte| *byte == b',').collect();
         ensure!(
             mounts
                 .insert(
@@ -624,9 +988,10 @@ fn parse_mount_nodev(
                         device_major,
                         device_minor,
                         mount_point,
-                        nodev: options
-                            .split(|byte| *byte == b',')
-                            .any(|option| option == b"nodev"),
+                        security: MountSecurity {
+                            effective: WORKSPACE_MOUNT_POLICY
+                                .map(|option| options.contains(option.as_bytes())),
+                        },
                     },
                 )
                 .is_none(),
@@ -652,7 +1017,7 @@ fn parse_mount_nodev(
         path_is_at_or_below(target, &resolved.mount_point),
         "mount ID {resolved_mount_id} has mount point inconsistent with the target"
     );
-    Ok((resolved.mount_point == target).then_some(resolved.nodev))
+    Ok((resolved.mount_point == target).then_some(resolved.security))
 }
 
 fn validate_mount_graph(mounts: &HashMap<u64, MountRecord>) -> anyhow::Result<()> {
@@ -774,17 +1139,28 @@ fn decode_mountinfo_path(field: &[u8], line_number: usize) -> anyhow::Result<Vec
 mod tests {
     use std::{
         ffi::OsStr,
-        os::unix::{ffi::OsStrExt, fs::symlink},
-        path::Path,
+        fs::OpenOptions,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{PermissionsExt, symlink},
+            process::CommandExt,
+        },
+        path::{Path, PathBuf},
+        process::{Child, Stdio},
+        thread,
+        time::Duration,
     };
 
-    use super::DirectoryIdentity;
+    use super::{
+        DirectoryIdentity, MountSecurity, MountSecurityFlags, drop_mount_authority,
+        effective_mount_security, enter_locked_mount_namespace,
+    };
 
-    fn parse_mount_nodev(
+    fn parse_mount_security(
         info: &[u8],
         target: &Path,
         mount_id: u64,
-    ) -> anyhow::Result<Option<bool>> {
+    ) -> anyhow::Result<Option<MountSecurity>> {
         let mount_id = mount_id.to_string();
         let device = info
             .split(|byte| *byte == b'\n')
@@ -802,7 +1178,7 @@ mod tests {
                 ))
             })
             .unwrap_or((0, 0));
-        super::parse_mount_nodev(
+        super::parse_mount_security(
             info,
             target,
             DirectoryIdentity {
@@ -813,6 +1189,14 @@ mod tests {
             },
         )
     }
+
+    const SECURE: MountSecurity = MountSecurity {
+        effective: [true, true, true],
+    };
+
+    const INSECURE: MountSecurity = MountSecurity {
+        effective: [false, false, false],
+    };
 
     fn target(bytes: &[u8]) -> &Path {
         Path::new(OsStr::from_bytes(bytes))
@@ -825,20 +1209,20 @@ mod tests {
                      31 30 8:3 / /srv/vms rw,relatime - ext4 /dev/visible rw,nodev\n";
 
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/srv/vms"), 31).unwrap(),
-            Some(false)
+            parse_mount_security(info, Path::new("/srv/vms"), 31).unwrap(),
+            Some(INSECURE)
         );
     }
 
     #[test]
     fn three_layer_exact_stack_uses_kernel_selected_mount() {
-        let info = b"40 1 0:40 / /srv/vms rw - tmpfs tmpfs rw,nodev\n\
-                     41 40 0:41 / /srv/vms rw - tmpfs tmpfs rw,nodev\n\
-                     42 41 0:42 / /srv/vms rw,nodev - tmpfs tmpfs rw\n";
+        let info = b"40 1 0:40 / /srv/vms rw - tmpfs tmpfs rw,nodev,nosuid,noexec\n\
+                     41 40 0:41 / /srv/vms rw - tmpfs tmpfs rw,nodev,nosuid,noexec\n\
+                     42 41 0:42 / /srv/vms rw,nodev,nosuid,noexec - tmpfs tmpfs rw\n";
 
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/srv/vms"), 42).unwrap(),
-            Some(true)
+            parse_mount_security(info, Path::new("/srv/vms"), 42).unwrap(),
+            Some(SECURE)
         );
     }
 
@@ -850,7 +1234,7 @@ mod tests {
                      12 10 0:12 / /srv rw - tmpfs visible rw\n";
 
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/srv/vms"), 12).unwrap(),
+            parse_mount_security(info, Path::new("/srv/vms"), 12).unwrap(),
             None
         );
     }
@@ -861,34 +1245,34 @@ mod tests {
                      10 1 0:10 / /srv rw,nodev - tmpfs tmpfs rw\n";
 
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/srv/vms"), 10).unwrap(),
+            parse_mount_security(info, Path::new("/srv/vms"), 10).unwrap(),
             None
         );
     }
 
     #[test]
     fn accepts_root_self_parent_and_chroot_missing_parent() {
-        let root = b"1 1 8:1 / / rw,nodev - ext4 /dev/root rw\n";
+        let root = b"1 1 8:1 / / rw,nodev,nosuid,noexec - ext4 /dev/root rw\n";
         assert_eq!(
-            parse_mount_nodev(root, Path::new("/"), 1).unwrap(),
-            Some(true)
+            parse_mount_security(root, Path::new("/"), 1).unwrap(),
+            Some(SECURE)
         );
 
         let chroot = b"10 999 8:1 /jail / rw - ext4 /dev/root rw\n\
-                       11 10 0:11 / /vms rw,nodev - tmpfs tmpfs rw\n";
+                       11 10 0:11 / /vms rw,nodev,nosuid,noexec - tmpfs tmpfs rw\n";
         assert_eq!(
-            parse_mount_nodev(chroot, Path::new("/vms"), 11).unwrap(),
-            Some(true)
+            parse_mount_security(chroot, Path::new("/vms"), 11).unwrap(),
+            Some(SECURE)
         );
     }
 
     #[test]
     fn decodes_non_utf8_and_all_mountinfo_path_escapes() {
         let info =
-            b"50 1 0:50 / /vm\\040dir\\011tab\\012line\\134slash\xff rw,nodev - tmpfs tmpfs rw\n";
+            b"50 1 0:50 / /vm\\040dir\\011tab\\012line\\134slash\xff rw,nodev,nosuid,noexec - tmpfs tmpfs rw\n";
         let path = target(b"/vm dir\ttab\nline\\slash\xff");
 
-        assert_eq!(parse_mount_nodev(info, path, 50).unwrap(), Some(true));
+        assert_eq!(parse_mount_security(info, path, 50).unwrap(), Some(SECURE));
     }
 
     #[test]
@@ -908,7 +1292,7 @@ mod tests {
 
         for info in malformed {
             assert!(
-                parse_mount_nodev(info, Path::new("/srv/vms"), 60).is_err(),
+                parse_mount_security(info, Path::new("/srv/vms"), 60).is_err(),
                 "accepted malformed mountinfo: {}",
                 String::from_utf8_lossy(info)
             );
@@ -920,37 +1304,37 @@ mod tests {
         let info = b"70 1 8:1 / /srv/vms rw,nodev - ext4 /dev/sda rw\n\
                      070 1 8:2 / /srv/vms rw - ext4 /dev/sdb rw\n";
 
-        assert!(parse_mount_nodev(info, Path::new("/srv/vms"), 70).is_err());
+        assert!(parse_mount_security(info, Path::new("/srv/vms"), 70).is_err());
     }
 
     #[test]
     fn rejects_missing_overflowed_and_inconsistent_kernel_mount_ids() {
         let info = b"75 75 8:1 / / rw - ext4 /dev/sda rw\n\
                      76 75 8:2 / /srv rw - ext4 /dev/sdb rw\n";
-        assert!(parse_mount_nodev(info, Path::new("/srv/vms"), 77).is_err());
-        assert!(parse_mount_nodev(info, Path::new("/other"), 76).is_err());
+        assert!(parse_mount_security(info, Path::new("/srv/vms"), 77).is_err());
+        assert!(parse_mount_security(info, Path::new("/other"), 76).is_err());
 
         let overflow = b"18446744073709551616 1 8:1 / / rw - ext4 /dev/sda rw\n";
-        assert!(parse_mount_nodev(overflow, Path::new("/"), u64::MAX).is_err());
+        assert!(parse_mount_security(overflow, Path::new("/"), u64::MAX).is_err());
     }
 
     #[test]
     fn rejects_oversized_numbers_and_selected_device_mismatch() {
         let oversized_mount = b"111111111111111111111 1 8:1 / / rw - ext4 /dev/root rw\n";
-        assert!(parse_mount_nodev(oversized_mount, Path::new("/"), 1).is_err());
+        assert!(parse_mount_security(oversized_mount, Path::new("/"), 1).is_err());
 
         let oversized_major = b"1 1 11111111111:1 / / rw - ext4 /dev/root rw\n";
-        assert!(parse_mount_nodev(oversized_major, Path::new("/"), 1).is_err());
+        assert!(parse_mount_security(oversized_major, Path::new("/"), 1).is_err());
 
         let oversized_minor = b"1 1 8:11111111111 / / rw - ext4 /dev/root rw\n";
-        assert!(parse_mount_nodev(oversized_minor, Path::new("/"), 1).is_err());
+        assert!(parse_mount_security(oversized_minor, Path::new("/"), 1).is_err());
 
         let overflowing_device = b"1 1 4294967296:1 / / rw - ext4 /dev/root rw\n";
-        assert!(parse_mount_nodev(overflowing_device, Path::new("/"), 1).is_err());
+        assert!(parse_mount_security(overflowing_device, Path::new("/"), 1).is_err());
 
         let info = b"1 1 8:1 / / rw,nodev - ext4 /dev/root rw\n";
         assert!(
-            super::parse_mount_nodev(
+            super::parse_mount_security(
                 info,
                 Path::new("/"),
                 DirectoryIdentity {
@@ -969,21 +1353,30 @@ mod tests {
         let cycle = b"80 81 0:80 / /a rw - tmpfs tmpfs rw\n\
                       81 80 0:81 / /b rw - tmpfs tmpfs rw\n";
 
-        assert!(parse_mount_nodev(cycle, Path::new("/a"), 80).is_err());
+        assert!(parse_mount_security(cycle, Path::new("/a"), 80).is_err());
     }
 
     #[test]
-    fn reads_nodev_only_from_per_mount_options() {
-        let per_mount = b"90 1 8:1 / /srv/vms rw,nodev - ext4 /dev/sda rw,dev\n";
-        let superblock = b"91 1 8:1 / /srv/vms rw,dev - ext4 /dev/sda rw,nodev\n";
+    fn reads_the_full_policy_only_from_per_mount_options() {
+        let per_mount =
+            b"90 1 8:1 / /srv/vms rw,nodev,nosuid,noexec - ext4 /dev/sda rw,dev,suid,exec\n";
+        let superblock =
+            b"91 1 8:1 / /srv/vms rw,dev,suid,exec - ext4 /dev/sda rw,nodev,nosuid,noexec\n";
+        let partial = b"92 1 8:1 / /srv/vms rw,nodev,nosuid - ext4 /dev/sda rw,noexec\n";
 
         assert_eq!(
-            parse_mount_nodev(per_mount, Path::new("/srv/vms"), 90).unwrap(),
-            Some(true)
+            parse_mount_security(per_mount, Path::new("/srv/vms"), 90).unwrap(),
+            Some(SECURE)
         );
         assert_eq!(
-            parse_mount_nodev(superblock, Path::new("/srv/vms"), 91).unwrap(),
-            Some(false)
+            parse_mount_security(superblock, Path::new("/srv/vms"), 91).unwrap(),
+            Some(INSECURE)
+        );
+        assert_eq!(
+            parse_mount_security(partial, Path::new("/srv/vms"), 92).unwrap(),
+            Some(MountSecurity {
+                effective: [true, true, false],
+            })
         );
     }
 
@@ -994,12 +1387,14 @@ mod tests {
                      52 25 8:17 /var/lib/vms /var/lib/anastro\\040host/vms rw,relatime - ext4 /dev/nvme0n1p1 rw,errors=remount-ro\n";
 
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/run/user/1000"), 36).unwrap(),
-            Some(true)
+            parse_mount_security(info, Path::new("/run/user/1000"), 36).unwrap(),
+            Some(MountSecurity {
+                effective: [true, true, false],
+            })
         );
         assert_eq!(
-            parse_mount_nodev(info, Path::new("/var/lib/anastro host/vms"), 52).unwrap(),
-            Some(false)
+            parse_mount_security(info, Path::new("/var/lib/anastro host/vms"), 52).unwrap(),
+            Some(INSECURE)
         );
     }
 
@@ -1013,16 +1408,24 @@ mod tests {
             std::fs::create_dir_all(&lower).unwrap();
             std::fs::create_dir_all(&upper).unwrap();
             mount(&["-t", "tmpfs", "-o", "dev", "tmpfs"], &lower);
-            assert_eq!(super::mount_nodev(&lower).unwrap(), Some(false));
+            assert!(!super::mount_policy(&lower).unwrap().unwrap().compliant());
             std::fs::create_dir(lower.join("vms")).unwrap();
-            mount(&["-t", "tmpfs", "-o", "nodev", "tmpfs"], &lower.join("vms"));
-            assert_eq!(super::mount_nodev(&lower.join("vms")).unwrap(), Some(true));
+            mount(
+                &["-t", "tmpfs", "-o", "nodev,nosuid,noexec", "tmpfs"],
+                &lower.join("vms"),
+            );
+            assert!(
+                super::mount_policy(&lower.join("vms"))
+                    .unwrap()
+                    .unwrap()
+                    .compliant()
+            );
             mount(&["-t", "tmpfs", "-o", "dev", "tmpfs"], &upper);
             std::fs::create_dir(upper.join("vms")).unwrap();
             mount(&["--bind", upper.to_str().unwrap()], &lower);
 
-            assert_eq!(super::mount_nodev(&lower).unwrap(), Some(false));
-            assert_eq!(super::mount_nodev(&lower.join("vms")).unwrap(), None);
+            assert!(!super::mount_policy(&lower).unwrap().unwrap().compliant());
+            assert_eq!(super::mount_policy(&lower.join("vms")).unwrap(), None);
             return;
         }
 
@@ -1057,6 +1460,461 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    #[ignore = "requires a privileged disposable Linux container"]
+    fn privileged_remount_races_cannot_drop_locked_security_flags() {
+        const CHILD: &str = "ANASTRO_MOUNT_SECURITY_BEHAVIOR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(rustix::process::geteuid().as_raw(), 65534);
+            return;
+        }
+
+        assert_eq!(
+            rustix::process::geteuid().as_raw(),
+            0,
+            "test must run as root"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let nodev = temp.path().join("nodev");
+        let noexec = temp.path().join("noexec");
+        let nosuid = temp.path().join("nosuid");
+        let combined = temp.path().join("combined");
+        for path in [&nodev, &noexec, &nosuid, &combined] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        mount(&["-t", "tmpfs", "-o", "nodev,exec,suid", "tmpfs"], &nodev);
+        mount(&["-t", "tmpfs", "-o", "dev,noexec,suid", "tmpfs"], &noexec);
+        mount(&["-t", "tmpfs", "-o", "dev,exec,nosuid", "tmpfs"], &nosuid);
+        mount(&["-t", "tmpfs", "-o", "dev,exec,suid", "tmpfs"], &combined);
+
+        let identity = super::PinnedDirectory::open(&combined).unwrap().identity;
+        let forged = temp.path().join("forged-mountinfo");
+        std::fs::write(
+            &forged,
+            format!(
+                "{id} {id} {major}:{minor} / {target} rw,nodev,nosuid,noexec - tmpfs tmpfs rw\n",
+                id = identity.mount_id,
+                major = identity.device_major,
+                minor = identity.device_minor,
+                target = combined.display(),
+            ),
+        )
+        .unwrap();
+        let process_mountinfo = PathBuf::from(format!("/proc/{}/mountinfo", std::process::id()));
+        mount(&["--bind", forged.to_str().unwrap()], &process_mountinfo);
+        assert!(
+            !super::mount_policy(&combined).unwrap().unwrap().compliant(),
+            "a forged process-level mountinfo file hid an unsafe live mount"
+        );
+
+        let device = nodev.join("null");
+        let status = std::process::Command::new("mknod")
+            .arg(&device)
+            .args(["c", "1", "3"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "creating device node failed");
+
+        let executable = std::env::current_exe().unwrap();
+        let noexec_binary = noexec.join("test-bin");
+        let nosuid_binary = nosuid.join("test-bin");
+        std::fs::copy(&executable, &noexec_binary).unwrap();
+        std::fs::copy(&executable, &nosuid_binary).unwrap();
+        std::fs::set_permissions(&noexec_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&nosuid_binary, std::fs::Permissions::from_mode(0o4755)).unwrap();
+
+        let stop = temp.path().join("keep-remounting");
+        std::fs::write(&stop, b"").unwrap();
+        mount(&["--make-shared"], &nodev);
+        mount(&["--make-private"], &nodev);
+        let _remounts = RemountLoop::start(&stop, &nodev, &noexec, &nosuid, &combined);
+
+        enter_locked_mount_namespace(&[
+            (&nodev, MountSecurityFlags::NODEV),
+            (&noexec, MountSecurityFlags::NOEXEC),
+            (&nosuid, MountSecurityFlags::NOSUID),
+            (&combined, MountSecurityFlags::REQUIRED),
+        ])
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(200));
+        assert_security(&nodev, MountSecurityFlags::NODEV);
+        assert_security(&noexec, MountSecurityFlags::NOEXEC);
+        assert_security(&nosuid, MountSecurityFlags::NOSUID);
+        assert_security(&combined, MountSecurityFlags::REQUIRED);
+        assert!(super::mount_policy(&combined).unwrap().unwrap().compliant());
+
+        assert!(!remount(&nodev, "remount,bind,dev"));
+        assert!(!remount(&noexec, "remount,bind,exec"));
+        assert!(!remount(&nosuid, "remount,bind,suid"));
+        assert!(!remount(&combined, "remount,bind,dev,suid,exec"));
+
+        let _ = std::process::Command::new("mount")
+            .arg("--make-shared")
+            .arg(&nodev)
+            .status();
+        let _ = std::process::Command::new("mount")
+            .arg("--make-private")
+            .arg(&nodev)
+            .status();
+        assert_security(&nodev, MountSecurityFlags::NODEV);
+
+        let nested = std::process::Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "unchanged",
+                "mount",
+                "-o",
+                "remount,bind,dev",
+            ])
+            .arg(&nodev)
+            .status()
+            .unwrap();
+        assert!(!nested.success(), "nested user namespace removed nodev");
+
+        drop_mount_authority().unwrap();
+        assert!(!remount(&nodev, "remount,bind,dev"));
+        let overmount = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&nodev)
+            .status()
+            .unwrap();
+        assert!(
+            !overmount.success(),
+            "hostagent retained authority to replace the attested mount"
+        );
+
+        let device_error = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&device)
+            .unwrap_err();
+        assert_eq!(device_error.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let noexec_error = std::process::Command::new(&noexec_binary)
+            .args([
+                "--exact",
+                "storage::tests::privileged_remount_races_cannot_drop_locked_security_flags",
+            ])
+            .status()
+            .unwrap_err();
+        assert_eq!(noexec_error.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let output = std::process::Command::new(&nosuid_binary)
+            .args([
+                "--exact",
+                "storage::tests::privileged_remount_races_cannot_drop_locked_security_flags",
+            ])
+            .env(CHILD, "1")
+            .uid(65534)
+            .gid(65534)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "nosuid behavior child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    struct RemountLoop {
+        child: Child,
+        stop: PathBuf,
+    }
+
+    impl RemountLoop {
+        fn start(stop: &Path, nodev: &Path, noexec: &Path, nosuid: &Path, combined: &Path) -> Self {
+            let script = r#"
+while test -e "$1"; do
+    mount -o remount,bind,dev "$2" || exit 10
+    mount -o remount,bind,exec "$3" || exit 11
+    mount -o remount,bind,suid "$4" || exit 12
+    mount -o remount,bind,dev,suid,exec "$5" || exit 13
+    mount -o remount,bind,nodev "$2" || exit 15
+    mount -o remount,bind,noexec "$3" || exit 16
+    mount -o remount,bind,nosuid "$4" || exit 17
+    mount -o remount,bind,nodev,nosuid,noexec "$5" || exit 18
+    sleep 0.01
+done
+"#;
+            let child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("remount-loop")
+                .arg(stop)
+                .arg(nodev)
+                .arg(noexec)
+                .arg(nosuid)
+                .arg(combined)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            Self {
+                child,
+                stop: stop.to_owned(),
+            }
+        }
+    }
+
+    impl Drop for RemountLoop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.stop);
+            let status = self.child.wait().expect("waiting for remount loop");
+            assert!(status.success(), "remount loop failed: {status}");
+        }
+    }
+
+    fn assert_security(path: &Path, required: MountSecurityFlags) {
+        assert!(
+            effective_mount_security(path)
+                .unwrap()
+                .expect("path must remain a mount point")
+                .contains(required),
+            "{} lost {required:?}",
+            path.display()
+        );
+    }
+
+    fn remount(path: &Path, options: &str) -> bool {
+        std::process::Command::new("mount")
+            .args(["-o", options])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn privileged_bind_remount_enforces_workspace_policy_on_one_mount() {
+        const CHILD: &str = "ANASTRO_MOUNT_POLICY_NAMESPACE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            privileged_policy_child();
+            return;
+        }
+        if !running_as_root() {
+            eprintln!("skipping privileged mount policy test: root is required");
+            return;
+        }
+
+        let output = std::process::Command::new("unshare")
+            .args(["--mount", "--propagation", "private"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::tests::privileged_bind_remount_enforces_workspace_policy_on_one_mount",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("starting the disposable mount namespace");
+        assert!(
+            output.status.success(),
+            "namespace child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn privileged_policy_child() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::process::CommandExt;
+
+        assert!(running_as_root(), "namespace child must run as root");
+        // A Colima VM can expose Docker network namespace handles whose
+        // mountinfo roots are `net:[id]`, which the production parser rejects
+        // as malformed. They are unrelated to hostagent storage, so detach
+        // them from this disposable namespace before exercising attestation.
+        if let Ok(entries) = std::fs::read_dir("/run/docker/netns") {
+            for entry in entries.flatten() {
+                let _ = std::process::Command::new("umount")
+                    .arg("--lazy")
+                    .arg(entry.path())
+                    .status();
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        let direct = temp.path().join("direct");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&direct).unwrap();
+        mount(
+            &["-t", "tmpfs", "-o", "mode=0777,dev,suid,exec", "tmpfs"],
+            &source,
+        );
+        mount(
+            &["-t", "tmpfs", "-o", "mode=0777,dev,suid,exec", "tmpfs"],
+            &direct,
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::prepare(
+                &direct,
+                Some(Path::new("/unused-existing-mount-source")),
+                None,
+            ))
+            .unwrap();
+        assert!(super::mount_policy(&direct).unwrap().unwrap().compliant());
+
+        let setuid = source.join("setuid-id");
+        std::fs::copy("/usr/bin/id", &setuid).unwrap();
+        std::fs::set_permissions(&setuid, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let binary = source.join("ordinary-binary");
+        std::fs::copy("/usr/bin/true", &binary).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = source.join("ordinary-script");
+        std::fs::write(&script, b"#!/bin/sh\nprintf script-ran\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let device = source.join("null-device");
+        let status = std::process::Command::new("mknod")
+            .arg(&device)
+            .args(["c", "1", "3"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "creating the character device failed");
+        std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        mount(&["--bind", source.to_str().unwrap()], &target);
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().dev(),
+            std::fs::metadata(&target).unwrap().dev(),
+            "the bind views must use the same superblock"
+        );
+        assert_ne!(
+            super::PinnedDirectory::open(&source)
+                .unwrap()
+                .identity
+                .mount_id,
+            super::PinnedDirectory::open(&target)
+                .unwrap()
+                .identity
+                .mount_id,
+            "the bind target must be a distinct mount"
+        );
+
+        let mut id = std::process::Command::new(&setuid);
+        id.arg("-u").uid(65534).gid(65534);
+        let output = id.output().expect("executing setuid binary on source");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"0\n", "source mount must begin suid+exec");
+        let mut ordinary_binary = std::process::Command::new(&binary);
+        ordinary_binary.uid(65534).gid(65534);
+        assert!(ordinary_binary.status().unwrap().success());
+        let mut ordinary_script = std::process::Command::new(&script);
+        ordinary_script.uid(65534).gid(65534);
+        let output = ordinary_script.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"script-ran");
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::prepare(
+                &target,
+                Some(Path::new("/unused-existing-mount-source")),
+                None,
+            ))
+            .unwrap();
+
+        assert!(super::mount_policy(&target).unwrap().unwrap().compliant());
+        assert!(
+            !super::mount_policy(&source).unwrap().unwrap().compliant(),
+            "the bind remount must not change the source mount"
+        );
+
+        for executable in [
+            target.join("setuid-id"),
+            target.join("ordinary-binary"),
+            target.join("ordinary-script"),
+        ] {
+            let mut command = std::process::Command::new(executable);
+            command.uid(65534).gid(65534);
+            let error = command.output().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        mount(&["-o", "remount,bind,nodev,nosuid,exec"], &target);
+        assert_eq!(
+            super::mount_policy(&target).unwrap(),
+            Some(super::MountSecurity {
+                effective: [true, true, false],
+            })
+        );
+        let mut id = std::process::Command::new(target.join("setuid-id"));
+        id.arg("-u").uid(65534).gid(65534);
+        let output = id.output().expect("executing through nosuid mount");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"65534\n");
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::prepare(
+                &target,
+                Some(Path::new("/unused-existing-mount-source")),
+                None,
+            ))
+            .unwrap();
+        assert!(super::mount_policy(&target).unwrap().unwrap().compliant());
+
+        let mut source_device = std::process::Command::new("head");
+        source_device
+            .args(["-c", "1"])
+            .arg(&device)
+            .uid(65534)
+            .gid(65534);
+        assert!(source_device.status().unwrap().success());
+        let mut target_device = std::process::Command::new("head");
+        target_device
+            .args(["-c", "1"])
+            .arg(target.join("null-device"))
+            .uid(65534)
+            .gid(65534);
+        assert!(!target_device.status().unwrap().success());
+
+        let mut normal_io = std::process::Command::new("/bin/sh");
+        normal_io
+            .args([
+                "-c",
+                "printf normal-io > \"$TARGET/data\" && cat \"$TARGET/data\"",
+            ])
+            .env("TARGET", &target)
+            .uid(65534)
+            .gid(65534);
+        let output = normal_io.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"normal-io");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn running_as_root() -> bool {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("Uid:"))
+                    .and_then(|line| line.split_ascii_whitespace().nth(1))
+                    .and_then(|uid| uid.parse::<u32>().ok())
+            })
+            == Some(0)
     }
 
     #[test]
@@ -1111,7 +1969,7 @@ mod tests {
         let target = temp.path().join("unsafe");
         std::fs::create_dir(&target).unwrap();
         mount(&["-t", "tmpfs", "-o", "dev", "tmpfs"], &target);
-        assert_eq!(super::mount_nodev(&target).unwrap(), Some(false));
+        assert!(!super::mount_policy(&target).unwrap().unwrap().compliant());
 
         let identity = super::PinnedDirectory::open(&target).unwrap().identity;
         let forged = temp.path().join("forged-mountinfo");
@@ -1142,7 +2000,7 @@ mod tests {
             &["--bind", forged.to_str().unwrap()],
             &proc_process_mountinfo,
         );
-        assert_eq!(super::mount_nodev(&target).unwrap(), Some(false));
+        assert!(!super::mount_policy(&target).unwrap().unwrap().compliant());
         unmount(&proc_process_mountinfo);
 
         // The path actually consumed by the new verifier is protected by
@@ -1151,7 +2009,7 @@ mod tests {
             &["--bind", forged.to_str().unwrap()],
             &proc_thread_mountinfo,
         );
-        assert!(super::mount_nodev(&target).is_err());
+        assert!(super::mount_policy(&target).is_err());
         unmount(&proc_thread_mountinfo);
 
         let error = super::read_trusted_mountinfo_from(Path::new("/proc"), || {

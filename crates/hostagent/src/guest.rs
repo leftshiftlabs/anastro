@@ -337,6 +337,9 @@ pub mod fake {
         let on_shutdown: Arc<dyn Fn() + Send + Sync> = Arc::new(on_shutdown);
         let sessions = sessions(socket);
         let workspace = workspace(socket);
+        std::fs::create_dir_all(&workspace).expect("create fake workspace");
+        let workspace_root = anastro_guest::workspace_root::WorkspaceRoot::open_fixture(&workspace)
+            .expect("pin fake workspace");
         let direct = socket.file_name().is_some_and(|n| n == "guest.sock");
         tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
@@ -349,6 +352,7 @@ pub mod fake {
                     s,
                     sessions.clone(),
                     workspace.clone(),
+                    workspace_root.clone(),
                     on_shutdown.clone(),
                     direct,
                 ));
@@ -384,32 +388,11 @@ pub mod fake {
         found
     }
 
-    fn fake_workspace_read(workspace: &Path, path: &str, max: usize) -> anyhow::Result<Vec<u8>> {
-        use std::io::Read;
-        use std::path::Component;
-
-        anyhow::ensure!(
-            Path::new(path)
-                .components()
-                .all(|component| matches!(component, Component::Normal(_))),
-            "path escapes workspace"
-        );
-        let path = workspace.join(path);
-        let metadata = std::fs::symlink_metadata(&path)?;
-        anyhow::ensure!(metadata.is_file(), "workspace input isn't a regular file");
-        anyhow::ensure!(metadata.len() <= max as u64, "workspace input is too large");
-        let mut data = Vec::with_capacity(metadata.len() as usize);
-        std::fs::File::open(path)?
-            .take(max as u64 + 1)
-            .read_to_end(&mut data)?;
-        anyhow::ensure!(data.len() <= max, "workspace input grew too large");
-        Ok(data)
-    }
-
     async fn handle(
         mut s: UnixStream,
         sessions: Sessions,
         workspace: std::path::PathBuf,
+        workspace_root: anastro_guest::workspace_root::WorkspaceRoot,
         on_shutdown: Arc<dyn Fn() + Send + Sync>,
         direct: bool,
     ) {
@@ -574,7 +557,7 @@ pub mod fake {
                             max <= anastro_agent_proto::guest::WORKSPACE_READ_MAX,
                             "workspace read limit is too large"
                         );
-                        fake_workspace_read(&workspace, &path, max)
+                        anastro_guest::workspace_io::read_file(&workspace_root, &path, max)
                     });
                 match answer {
                     Ok(data) => {
@@ -604,7 +587,10 @@ pub mod fake {
                 content,
             } => {
                 let answer = match anastro_guest::workspace_io::write_file(
-                    &workspace, &path, mode, &content,
+                    &workspace_root,
+                    &path,
+                    mode,
+                    &content,
                 ) {
                     Ok(()) => GuestEvent::Done,
                     Err(e) => error(e.to_string()),
@@ -612,18 +598,18 @@ pub mod fake {
                 send(&mut w, &answer).await.ok();
             }
             GuestRequest::WorkspaceRemove { path } => {
-                let answer = match anastro_guest::workspace_io::remove_file(&workspace, &path) {
+                let answer = match anastro_guest::workspace_io::remove_file(&workspace_root, &path)
+                {
                     Ok(()) => GuestEvent::Done,
                     Err(e) => error(e.to_string()),
                 };
                 send(&mut w, &answer).await.ok();
             }
             GuestRequest::WriteFile(req) => {
-                let _ = std::fs::create_dir_all(&workspace);
                 // The real guest receives a workspace from the production
                 // `nodev` mount. Model that contract without creating a
                 // privileged mount on the test host.
-                let answer = match anastro_guest::files::write_on_nodev_fixture(&workspace, &req) {
+                let answer = match anastro_guest::files::write(&workspace_root, &req) {
                     Ok(anastro_guest::files::Outcome::Written(done)) => GuestEvent::Written(done),
                     Ok(anastro_guest::files::Outcome::Conflict(sha256)) => {
                         GuestEvent::Conflict { sha256 }

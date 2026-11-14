@@ -12,13 +12,15 @@
 //! not even that is up.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs;
 use std::io::{self, Read, Seek};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::time::Duration;
 
+use anastro_agent_proto::WORKSPACE_MOUNT_POLICY;
 use anyhow::Context;
 use rustix::io::Errno;
 use rustix::mount::{MountFlags, UnmountFlags, mount, mount_move, mount_remount, unmount};
@@ -129,7 +131,13 @@ fn setup() -> anyhow::Result<()> {
     }
 
     mkdir(WORKSPACE)?;
-    if let Err(e) = mount_fs("workspace", WORKSPACE, "virtiofs", MountFlags::NODEV, "") {
+    if let Err(e) = mount_fs(
+        "workspace",
+        WORKSPACE,
+        "virtiofs",
+        workspace_mount_flags(),
+        "",
+    ) {
         log(format!("init: no workspace: {e:#}"));
     }
     Ok(())
@@ -137,6 +145,20 @@ fn setup() -> anyhow::Result<()> {
 
 fn nodev_noexec() -> MountFlags {
     MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC
+}
+
+fn workspace_mount_flags() -> MountFlags {
+    WORKSPACE_MOUNT_POLICY
+        .into_iter()
+        .fold(MountFlags::empty(), |flags, option| {
+            flags
+                | match option {
+                    "nodev" => MountFlags::NODEV,
+                    "nosuid" => MountFlags::NOSUID,
+                    "noexec" => MountFlags::NOEXEC,
+                    _ => unreachable!("unknown workspace mount policy option"),
+                }
+        })
 }
 
 /// Mounts, accepting an existing mount only when it is the one requested.
@@ -147,57 +169,316 @@ fn mount_fs(
     flags: MountFlags,
     data: &str,
 ) -> anyhow::Result<()> {
-    finish_mount(
-        mnt(src, target, fstype, flags, data),
+    let target =
+        MountTarget::open(target).with_context(|| format!("opening {target} for mount"))?;
+    mount_pinned_fs(&target, src, target.display(), fstype, flags, data)
+}
+
+fn mount_pinned_fs(
+    target: &MountTarget,
+    src: &str,
+    display_target: &str,
+    fstype: &str,
+    flags: MountFlags,
+    data: &str,
+) -> anyhow::Result<()> {
+    let request = MountRequest {
         src,
-        target,
+        display_target,
         fstype,
         flags,
-        || fs::read_to_string("/proc/self/mountinfo"),
-        |remount_flags| remnt(target, remount_flags, data),
+    };
+    finish_mount(
+        target.mnt(src, fstype, flags, data),
+        target,
+        request,
+        || {
+            String::from_utf8(anastro_agent_proto::mountinfo::read()?)
+                .context("procfs mountinfo is not UTF-8")
+        },
+        |remount_flags| target.remnt(remount_flags, data),
     )
+}
+
+#[derive(Clone, Copy)]
+struct MountRequest<'a> {
+    src: &'a str,
+    display_target: &'a str,
+    fstype: &'a str,
+    flags: MountFlags,
 }
 
 fn finish_mount(
     result: rustix::io::Result<()>,
-    src: &str,
-    target: &str,
-    fstype: &str,
-    flags: MountFlags,
-    mut mountinfo: impl FnMut() -> io::Result<String>,
+    target: &MountTarget,
+    request: MountRequest<'_>,
+    mut mountinfo: impl FnMut() -> anyhow::Result<String>,
     remount: impl FnOnce(MountFlags) -> rustix::io::Result<()>,
 ) -> anyhow::Result<()> {
+    let MountRequest {
+        src,
+        display_target,
+        fstype,
+        flags,
+    } = request;
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            let (live_fd, identity) = target
+                .live()
+                .with_context(|| format!("opening the mounted target {display_target}"))?;
+            target
+                .ensure_mount_root_at(&live_fd, identity)
+                .with_context(|| format!("checking the mounted target {display_target}"))?;
+            let info = mountinfo().context("reading /proc/self/mountinfo after mount")?;
+            let (_, rechecked) = target
+                .live()
+                .with_context(|| format!("reopening the mounted target {display_target}"))?;
+            anyhow::ensure!(
+                rechecked == identity,
+                "mounted target {display_target} changed during verification"
+            );
+            verify_existing_mount(&info, src, display_target, fstype, flags, identity)
+                .context("checking the mounted filesystem")
+        }
         Err(Errno::BUSY) => {
+            let identity = target.identity().with_context(|| {
+                format!("identifying the resolved mount target {display_target}")
+            })?;
+            target
+                .ensure_mount_root(identity)
+                .with_context(|| format!("checking the resolved mount target {display_target}"))?;
             let info = mountinfo().context("reading /proc/self/mountinfo")?;
             let mounts = parse_mountinfo(&info)?;
-            let existing = existing_mount(&mounts, src, target, fstype)
+            target.ensure_identity(identity).with_context(|| {
+                format!("rechecking the resolved mount target {display_target}")
+            })?;
+            let existing = existing_mount(&mounts, src, display_target, fstype, identity)
                 .context("checking the existing mount")?;
             if has_security_flags(existing, flags) {
                 return Ok(());
             }
 
             let remount_flags = recorded_mount_flags(existing) | flags;
-            remount(remount_flags)
-                .with_context(|| format!("remounting {target} with its required security flags"))?;
+            remount(remount_flags).with_context(|| {
+                format!("remounting {display_target} with its required security flags")
+            })?;
+            let identity = target
+                .identity()
+                .with_context(|| format!("identifying the remounted target {display_target}"))?;
+            target
+                .ensure_mount_root(identity)
+                .with_context(|| format!("checking the remounted target {display_target}"))?;
             let info = mountinfo().context("rereading /proc/self/mountinfo after remount")?;
-            verify_existing_mount(&info, src, target, fstype, flags)
+            target
+                .ensure_identity(identity)
+                .with_context(|| format!("rechecking the remounted target {display_target}"))?;
+            verify_existing_mount(&info, src, display_target, fstype, flags, identity)
                 .context("checking the remounted filesystem")
         }
-        Err(e) => Err(e).with_context(|| format!("mounting {fstype} on {target}")),
+        Err(e) => Err(e).with_context(|| format!("mounting {fstype} on {display_target}")),
     }
 }
 
-#[derive(Debug)]
-struct MountInfo {
-    id: u64,
-    parent_id: u64,
-    point: String,
-    options: String,
-    fstype: String,
-    source: String,
+#[derive(Clone, Debug)]
+pub(crate) struct MountInfo {
+    pub(crate) id: u64,
+    device_major: u32,
+    device_minor: u32,
+    pub(crate) root: String,
+    pub(crate) point: String,
+    pub(crate) options: String,
+    pub(crate) fstype: String,
+    pub(crate) source: String,
     super_options: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MountIdentity {
+    mount_id: u64,
+    device_major: u32,
+    device_minor: u32,
+    inode: u64,
+}
+
+struct MountTarget {
+    fd: OwnedFd,
+    parent: OwnedFd,
+    name: OsString,
+    identity: MountIdentity,
+    display: String,
+}
+
+impl MountTarget {
+    /// Resolves every symlink once and pins the directory before mount(2).
+    fn open(path: &str) -> anyhow::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            path,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let identity = Self::identity_for(&fd)?;
+        let resolved = if Path::new("/proc/self/fd").is_dir() {
+            fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?
+        } else {
+            // The first procfs mount runs before proc exposes descriptor
+            // links. PID 1 is still single-threaded and the identity check
+            // below rejects a path exchange during this fallback.
+            fs::canonicalize(path)?
+        };
+        let name = resolved
+            .file_name()
+            .map_or_else(|| OsString::from("."), std::ffi::OsStr::to_owned);
+        let parent = rustix::fs::openat(
+            &fd,
+            "..",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let visible = rustix::fs::openat(
+            &parent,
+            &name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        anyhow::ensure!(
+            Self::identity_for(&visible)? == identity,
+            "resolved mount target changed while it was pinned"
+        );
+        Ok(Self {
+            fd,
+            parent,
+            name,
+            identity,
+            display: path.to_owned(),
+        })
+    }
+
+    fn display(&self) -> &str {
+        &self.display
+    }
+
+    fn proc_path(&self) -> String {
+        format!("/proc/self/fd/{}", self.fd.as_raw_fd())
+    }
+
+    fn mnt(
+        &self,
+        src: &str,
+        fstype: &str,
+        flags: MountFlags,
+        data: &str,
+    ) -> rustix::io::Result<()> {
+        self.at_target(|path| mnt(src, path, fstype, flags, data))
+    }
+
+    fn remnt(&self, flags: MountFlags, data: &str) -> rustix::io::Result<()> {
+        self.at_target(|path| remnt(path, flags, data))
+    }
+
+    fn at_target<T>(
+        &self,
+        operation: impl FnOnce(&str) -> rustix::io::Result<T>,
+    ) -> rustix::io::Result<T> {
+        let proc_path = self.proc_path();
+        if Path::new("/proc/self/fd").is_dir() {
+            return operation(&proc_path);
+        }
+
+        // The first procfs mount has no /proc/self/fd yet. PID 1 is still
+        // single-threaded here, so use fchdir to make "." resolve from the
+        // pinned descriptor and restore the old working directory afterward.
+        use rustix::fs::{Mode, OFlags};
+
+        let old_cwd = rustix::fs::open(
+            ".",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        rustix::process::fchdir(&self.fd)?;
+        let result = operation(".");
+        rustix::process::fchdir(old_cwd)?;
+        result
+    }
+
+    fn identity(&self) -> anyhow::Result<MountIdentity> {
+        Self::identity_for(&self.fd)
+    }
+
+    /// Reopen the resolved final component through its pinned parent so a
+    /// mount added after `self.fd` was opened is selected rather than the
+    /// covered mount still referenced by that descriptor.
+    fn live(&self) -> anyhow::Result<(OwnedFd, MountIdentity)> {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::openat(
+            &self.parent,
+            &self.name,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let identity = Self::identity_for(&fd)?;
+        Ok((fd, identity))
+    }
+
+    fn ensure_identity(&self, live: MountIdentity) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.identity == live,
+            "resolved mount target changed from {:?} to {:?}",
+            self.identity,
+            live
+        );
+        Ok(())
+    }
+
+    fn ensure_mount_root(&self, live: MountIdentity) -> anyhow::Result<()> {
+        self.ensure_mount_root_at(&self.fd, live)
+    }
+
+    fn ensure_mount_root_at(&self, fd: &OwnedFd, live: MountIdentity) -> anyhow::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+
+        let parent = rustix::fs::openat(
+            fd,
+            "..",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let parent = Self::identity_for(&parent)?;
+        anyhow::ensure!(
+            live.mount_id != parent.mount_id || live == parent,
+            "resolved target {} is not a mount root",
+            self.display
+        );
+        Ok(())
+    }
+
+    fn identity_for(fd: &OwnedFd) -> anyhow::Result<MountIdentity> {
+        use rustix::fs::{AtFlags, StatxFlags};
+
+        let stat = rustix::fs::statx(
+            fd,
+            "",
+            AtFlags::EMPTY_PATH,
+            StatxFlags::MNT_ID | StatxFlags::BASIC_STATS,
+        )?;
+        let mask = StatxFlags::from_bits_retain(stat.stx_mask);
+        anyhow::ensure!(
+            mask.contains(StatxFlags::MNT_ID),
+            "kernel statx response omitted the mount ID"
+        );
+        anyhow::ensure!(
+            mask.contains(StatxFlags::INO),
+            "kernel statx response omitted the directory inode"
+        );
+        Ok(MountIdentity {
+            mount_id: stat.stx_mnt_id,
+            device_major: stat.stx_dev_major,
+            device_minor: stat.stx_dev_minor,
+            inode: stat.stx_ino,
+        })
+    }
 }
 
 fn verify_existing_mount(
@@ -206,9 +487,10 @@ fn verify_existing_mount(
     target: &str,
     fstype: &str,
     flags: MountFlags,
+    identity: MountIdentity,
 ) -> anyhow::Result<()> {
     let mounts = parse_mountinfo(mountinfo)?;
-    let mount = existing_mount(&mounts, src, target, fstype)?;
+    let mount = existing_mount(&mounts, src, target, fstype, identity)?;
     require_security_flags(mount, flags)
 }
 
@@ -217,30 +499,25 @@ fn existing_mount<'a>(
     src: &str,
     target: &str,
     fstype: &str,
+    identity: MountIdentity,
 ) -> anyhow::Result<&'a MountInfo> {
-    let at_target: Vec<_> = mounts
-        .iter()
-        .filter(|mount| mount.point == target)
-        .collect();
+    let mount_id = identity.mount_id;
+    let matching_id: Vec<_> = mounts.iter().filter(|mount| mount.id == mount_id).collect();
     anyhow::ensure!(
-        !at_target.is_empty(),
-        "mount returned EBUSY, but {target} is not a mount point"
+        matching_id.len() == 1,
+        "resolved target {target} has {} mountinfo records for mount ID {mount_id}",
+        matching_id.len()
     );
+    let mount = matching_id[0];
 
-    // Linux makes a mount stacked at the same point a child of the mount it
-    // hides. Do not rely on mountinfo line or mount-ID order to find the one
-    // visible through `target`.
-    let top: Vec<_> = at_target
-        .iter()
-        .copied()
-        .filter(|mount| !at_target.iter().any(|other| other.parent_id == mount.id))
-        .collect();
     anyhow::ensure!(
-        top.len() == 1,
-        "mount state for {target} has {} topmost exact mounts",
-        top.len()
+        (mount.device_major, mount.device_minor) == (identity.device_major, identity.device_minor),
+        "resolved target {target} has device {}:{}, expected {}:{}",
+        mount.device_major,
+        mount.device_minor,
+        identity.device_major,
+        identity.device_minor
     );
-    let mount = top[0];
 
     anyhow::ensure!(
         mount.fstype == fstype,
@@ -311,6 +588,12 @@ fn recorded_mount_flags(mount: &MountInfo) -> MountFlags {
         })
 }
 
+pub(crate) fn read_mountinfo() -> anyhow::Result<Vec<MountInfo>> {
+    let input =
+        fs::read_to_string("/proc/self/mountinfo").context("reading /proc/self/mountinfo")?;
+    parse_mountinfo(&input)
+}
+
 fn parse_mountinfo(input: &str) -> anyhow::Result<Vec<MountInfo>> {
     let mut mounts = Vec::new();
     let mut ids = HashSet::new();
@@ -328,9 +611,11 @@ fn parse_mountinfo(input: &str) -> anyhow::Result<Vec<MountInfo>> {
         let id: u64 = fields[0]
             .parse()
             .with_context(|| format!("mountinfo line {} has a bad mount ID", line_number + 1))?;
-        let parent_id: u64 = fields[1]
+        let _parent_id: u64 = fields[1]
             .parse()
             .with_context(|| format!("mountinfo line {} has a bad parent ID", line_number + 1))?;
+        let (device_major, device_minor) = parse_mountinfo_device(fields[2])
+            .with_context(|| format!("mountinfo line {} has a bad device", line_number + 1))?;
         anyhow::ensure!(
             ids.insert(id),
             "mountinfo line {} repeats mount ID {id}",
@@ -338,11 +623,13 @@ fn parse_mountinfo(input: &str) -> anyhow::Result<Vec<MountInfo>> {
         );
         // Validate both path fields even though only the mount point is used.
         // A malformed hidden record must not make a lower mount look topmost.
-        let _root = unescape_mountinfo(fields[3])
+        let root = unescape_mountinfo(fields[3])
             .with_context(|| format!("mountinfo line {} has a bad root", line_number + 1))?;
         mounts.push(MountInfo {
             id,
-            parent_id,
+            device_major,
+            device_minor,
+            root,
             point: unescape_mountinfo(fields[4]).with_context(|| {
                 format!("mountinfo line {} has a bad mount point", line_number + 1)
             })?,
@@ -359,6 +646,17 @@ fn parse_mountinfo(input: &str) -> anyhow::Result<Vec<MountInfo>> {
         });
     }
     Ok(mounts)
+}
+
+fn parse_mountinfo_device(field: &str) -> anyhow::Result<(u32, u32)> {
+    let (major, minor) = field
+        .split_once(':')
+        .context("device number has no separator")?;
+    anyhow::ensure!(
+        !minor.contains(':'),
+        "device number has too many components"
+    );
+    Ok((major.parse()?, minor.parse()?))
 }
 
 fn unescape_mountinfo(field: &str) -> anyhow::Result<String> {
@@ -511,6 +809,24 @@ fn is_ext4(dev: &str) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
 
+    const LIVE_ID: &str = "LIVE_ID";
+
+    fn test_target() -> MountTarget {
+        MountTarget::open("/").unwrap()
+    }
+
+    fn live_mountinfo(template: &str, target: &MountTarget) -> String {
+        template
+            .replace(LIVE_ID, &target.identity.mount_id.to_string())
+            .replace(
+                "LIVE_DEVICE",
+                &format!(
+                    "{}:{}",
+                    target.identity.device_major, target.identity.device_minor
+                ),
+            )
+    }
+
     fn busy_mount(
         mountinfo: &str,
         src: &str,
@@ -518,34 +834,74 @@ mod tests {
         fstype: &str,
         flags: MountFlags,
     ) -> anyhow::Result<()> {
-        finish_mount(
-            Err(Errno::BUSY),
+        let target_handle = test_target();
+        let mountinfo = live_mountinfo(mountinfo, &target_handle);
+        let request = MountRequest {
             src,
-            target,
+            display_target: target,
             fstype,
             flags,
+        };
+        finish_mount(
+            Err(Errno::BUSY),
+            &target_handle,
+            request,
             || Ok(mountinfo.to_owned()),
             |_| Ok(()),
         )
     }
 
     #[test]
-    fn fresh_mount_does_not_read_mountinfo() {
+    fn fresh_mount_attests_effective_security_flags() {
+        let target = test_target();
+        let info = live_mountinfo(
+            "LIVE_ID 25 LIVE_DEVICE / /workspace rw,nosuid,nodev,noexec - virtiofs workspace rw\n",
+            &target,
+        );
+        let request = MountRequest {
+            src: "workspace",
+            display_target: "/workspace",
+            fstype: "virtiofs",
+            flags: workspace_mount_flags(),
+        };
         finish_mount(
             Ok(()),
-            "workspace",
-            "/workspace",
-            "virtiofs",
-            MountFlags::NODEV,
-            || panic!("a successful mount must not read mountinfo"),
+            &target,
+            request,
+            || Ok(info.to_owned()),
             |_| panic!("a successful mount must not remount"),
         )
         .unwrap();
     }
 
     #[test]
+    fn fresh_mount_fails_closed_when_noexec_is_not_effective() {
+        let target = test_target();
+        let info = live_mountinfo(
+            "LIVE_ID 25 LIVE_DEVICE / /workspace rw,nosuid,nodev - virtiofs workspace rw\n",
+            &target,
+        );
+        let request = MountRequest {
+            src: "workspace",
+            display_target: "/workspace",
+            fstype: "virtiofs",
+            flags: workspace_mount_flags(),
+        };
+        let error = finish_mount(
+            Ok(()),
+            &target,
+            request,
+            || Ok(info.to_owned()),
+            |_| panic!("a successful mount must not remount"),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("missing required mount option noexec"));
+    }
+
+    #[test]
     fn busy_mount_accepts_requested_security_flags() {
-        let info = "36 25 0:32 / /workspace rw,nosuid,nodev,noexec - virtiofs workspace rw\n";
+        let info =
+            "LIVE_ID 25 LIVE_DEVICE / /workspace rw,nosuid,nodev,noexec - virtiofs workspace rw\n";
         busy_mount(
             info,
             "workspace",
@@ -558,7 +914,7 @@ mod tests {
 
     #[test]
     fn busy_mount_rejects_missing_nodev() {
-        let info = "36 25 0:32 / /workspace rw,nosuid,noexec - virtiofs workspace rw\n";
+        let info = "LIVE_ID 25 LIVE_DEVICE / /workspace rw,nosuid,noexec - virtiofs workspace rw\n";
         let error = busy_mount(
             info,
             "workspace",
@@ -571,18 +927,55 @@ mod tests {
     }
 
     #[test]
+    fn busy_workspace_mount_rejects_missing_nosuid_or_noexec() {
+        for (info, missing) in [
+            (
+                "LIVE_ID 25 LIVE_DEVICE / /workspace rw,nodev,noexec - virtiofs workspace rw\n",
+                "nosuid",
+            ),
+            (
+                "LIVE_ID 25 LIVE_DEVICE / /workspace rw,nodev,nosuid - virtiofs workspace rw\n",
+                "noexec",
+            ),
+        ] {
+            let error = busy_mount(
+                info,
+                "workspace",
+                "/workspace",
+                "virtiofs",
+                workspace_mount_flags(),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(&format!("missing required mount option {missing}"))
+            );
+        }
+    }
+
+    #[test]
     fn busy_devtmpfs_is_remounted_without_losing_existing_flags() {
-        let before = "36 25 0:32 / /dev rw,noexec,relatime - devtmpfs devtmpfs rw,lazytime\n";
-        let after = "36 25 0:32 / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,lazytime\n";
+        let target = test_target();
+        let before = live_mountinfo(
+            "LIVE_ID 25 LIVE_DEVICE / /dev rw,noexec,relatime - devtmpfs devtmpfs rw,lazytime\n",
+            &target,
+        );
+        let after = live_mountinfo(
+            "LIVE_ID 25 LIVE_DEVICE / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw,lazytime\n",
+            &target,
+        );
         let mut mountinfo = [before, after].into_iter();
         let mut remounted_with = None;
+        let request = MountRequest {
+            src: "devtmpfs",
+            display_target: "/dev",
+            fstype: "devtmpfs",
+            flags: MountFlags::NOSUID,
+        };
         finish_mount(
             Err(Errno::BUSY),
-            "devtmpfs",
-            "/dev",
-            "devtmpfs",
-            MountFlags::NOSUID,
-            || Ok(mountinfo.next().unwrap().to_owned()),
+            &target,
+            request,
+            || Ok(mountinfo.next().unwrap()),
             |flags| {
                 remounted_with = Some(flags);
                 Ok(())
@@ -599,7 +992,7 @@ mod tests {
     #[test]
     fn busy_mount_checks_the_top_of_a_stack() {
         let lower_secure = "36 25 0:32 / /workspace rw,nodev - virtiofs workspace rw\n";
-        let top_insecure = "48 36 0:33 / /workspace rw - virtiofs workspace rw\n";
+        let top_insecure = "LIVE_ID 36 LIVE_DEVICE / /workspace rw - virtiofs workspace rw\n";
         let error = busy_mount(
             &format!("{top_insecure}{lower_secure}"),
             "workspace",
@@ -611,7 +1004,7 @@ mod tests {
         assert!(format!("{error:#}").contains("missing required mount option nodev"));
 
         let lower_insecure = "36 25 0:32 / /workspace rw - virtiofs workspace rw\n";
-        let top_secure = "48 36 0:33 / /workspace rw,nodev - virtiofs workspace rw\n";
+        let top_secure = "LIVE_ID 36 LIVE_DEVICE / /workspace rw,nodev - virtiofs workspace rw\n";
         busy_mount(
             &format!("{top_secure}{lower_insecure}"),
             "workspace",
@@ -624,7 +1017,7 @@ mod tests {
 
     #[test]
     fn busy_mount_rejects_malformed_mountinfo() {
-        let info = "36 25 0:32 / /work\\04xspace rw,nodev - virtiofs workspace rw\n";
+        let info = "LIVE_ID 25 LIVE_DEVICE / /work\\04xspace rw,nodev - virtiofs workspace rw\n";
         let error = busy_mount(
             info,
             "workspace",
@@ -638,7 +1031,7 @@ mod tests {
 
     #[test]
     fn busy_mount_decodes_mountinfo_escapes() {
-        let info = "36 25 0:32 / /work\\040space\\134dir rw,nodev - virtiofs host\\040share rw\n";
+        let info = "LIVE_ID 25 LIVE_DEVICE / /work\\040space\\134dir rw,nodev - virtiofs host\\040share rw\n";
         busy_mount(
             info,
             "host share",
@@ -651,7 +1044,8 @@ mod tests {
 
     #[test]
     fn busy_mount_rejects_wrong_filesystem_or_source() {
-        let wrong_filesystem = "36 25 0:32 / /workspace rw,nodev - tmpfs workspace rw\n";
+        let wrong_filesystem =
+            "LIVE_ID 25 LIVE_DEVICE / /workspace rw,nodev - tmpfs workspace rw\n";
         assert!(
             format!(
                 "{:#}",
@@ -667,7 +1061,8 @@ mod tests {
             .contains("has filesystem tmpfs")
         );
 
-        let wrong_source = "36 25 0:32 / /workspace rw,nodev - virtiofs other-share rw\n";
+        let wrong_source =
+            "LIVE_ID 25 LIVE_DEVICE / /workspace rw,nodev - virtiofs other-share rw\n";
         assert!(
             format!(
                 "{:#}",
@@ -681,6 +1076,329 @@ mod tests {
                 .unwrap_err()
             )
             .contains("has source other-share")
+        );
+    }
+
+    #[test]
+    fn busy_mount_rejects_matching_id_with_wrong_device() {
+        let error = busy_mount(
+            "LIVE_ID 25 4294967295:4294967295 / /workspace rw,nodev,nosuid,noexec - virtiofs workspace rw\n",
+            "workspace",
+            "/workspace",
+            "virtiofs",
+            workspace_mount_flags(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("has device"));
+    }
+
+    #[test]
+    fn linux_namespace_attests_the_resolved_mount_target() {
+        const CHILD: &str = "ANASTRO_RESOLVED_MOUNT_NAMESPACE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            resolved_mount_namespace_child();
+            return;
+        }
+
+        let output = match std::process::Command::new("unshare")
+            .args(["--mount", "--fork"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "init::tests::linux_namespace_attests_the_resolved_mount_target",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                eprintln!("skipping mount namespace test: unshare is unavailable");
+                return;
+            }
+            Err(error) => panic!("starting mount namespace: {error}"),
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success()
+            && (stderr.contains("Operation not permitted") || stderr.contains("Permission denied"))
+        {
+            eprintln!("skipping mount namespace test: {stderr}");
+            return;
+        }
+        assert!(
+            output.status.success(),
+            "namespace child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            stderr
+        );
+    }
+
+    fn resolved_mount_namespace_child() {
+        let status = std::process::Command::new("mount")
+            .args(["--make-rprivate", "/"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "making the test namespace private failed");
+
+        // Do not let TempDir recursively walk mounted devtmpfs directories:
+        // every devtmpfs mount shares the kernel's device superblock.
+        let root = tempfile::tempdir().unwrap().keep();
+        let root = root.as_path();
+        let hidden = root.join("hidden");
+        let cover = root.join("cover");
+        let final_destination = root.join("final-destination");
+        let intermediate_destination = root.join("intermediate-destination");
+        for path in [
+            hidden.join("final"),
+            hidden.join("through/request"),
+            cover.clone(),
+            final_destination.clone(),
+            intermediate_destination.join("request"),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+
+        mount_devtmpfs(&hidden.join("final"), nodev_noexec());
+        mount_devtmpfs(&hidden.join("through/request"), nodev_noexec());
+        let hidden_final = mount_target(&hidden.join("final"));
+        let hidden_intermediate = mount_target(&hidden.join("through/request"));
+
+        mount_devtmpfs(&final_destination, MountFlags::empty());
+        mount_devtmpfs(
+            &intermediate_destination.join("request"),
+            MountFlags::empty(),
+        );
+        symlink(&final_destination, cover.join("final")).unwrap();
+        symlink(&intermediate_destination, cover.join("through")).unwrap();
+        rustix::mount::mount_bind(&cover, &hidden).unwrap();
+
+        for (requested, hidden_target) in [
+            (hidden.join("final"), hidden_final),
+            (hidden.join("through/request"), hidden_intermediate),
+        ] {
+            let resolved = mount_target(&requested);
+            assert_ne!(resolved.identity.mount_id, hidden_target.identity.mount_id);
+            assert_eq!(
+                (
+                    resolved.identity.device_major,
+                    resolved.identity.device_minor
+                ),
+                (
+                    hidden_target.identity.device_major,
+                    hidden_target.identity.device_minor
+                ),
+                "the regression must use the same devtmpfs superblock"
+            );
+            mount_pinned_fs(
+                &resolved,
+                "devtmpfs",
+                requested.to_str().unwrap(),
+                "devtmpfs",
+                MountFlags::NODEV,
+                "",
+            )
+            .unwrap();
+            assert_mount_option(&resolved, "nodev");
+        }
+
+        stacked_devtmpfs_uses_the_visible_mount(root);
+        source_and_type_must_match(root);
+        replacement_after_resolution_uses_the_pin(root);
+        attest_virtiofs_if_mounted(root);
+    }
+
+    fn stacked_devtmpfs_uses_the_visible_mount(root: &Path) {
+        let stack = root.join("stack");
+        let insecure = root.join("stack-insecure");
+        fs::create_dir_all(&stack).unwrap();
+        fs::create_dir_all(&insecure).unwrap();
+        mount_devtmpfs(&stack, MountFlags::NODEV);
+        let lower = mount_target(&stack);
+        mount_devtmpfs(&insecure, MountFlags::empty());
+        rustix::mount::mount_bind(&insecure, &stack).unwrap();
+        let top = mount_target(&stack);
+        assert_ne!(lower.identity.mount_id, top.identity.mount_id);
+        assert_mount_lacks_option(&top, "nodev");
+
+        mount_pinned_fs(
+            &top,
+            "devtmpfs",
+            stack.to_str().unwrap(),
+            "devtmpfs",
+            MountFlags::NODEV,
+            "",
+        )
+        .unwrap();
+        assert_mount_option(&top, "nodev");
+    }
+
+    fn source_and_type_must_match(root: &Path) {
+        let secure = root.join("secure-existing");
+        fs::create_dir_all(&secure).unwrap();
+        mount_devtmpfs(&secure, MountFlags::NODEV);
+        let target = mount_target(&secure);
+        let mount_id = target.identity.mount_id;
+        mount_pinned_fs(
+            &target,
+            "devtmpfs",
+            secure.to_str().unwrap(),
+            "devtmpfs",
+            MountFlags::NODEV,
+            "",
+        )
+        .unwrap();
+        assert_eq!(target.identity().unwrap().mount_id, mount_id);
+
+        let error = verify_live_busy_mount(
+            &target,
+            "wrong-source",
+            secure.to_str().unwrap(),
+            "devtmpfs",
+            MountFlags::NODEV,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("has source devtmpfs"));
+
+        let wrong_type = root.join("wrong-type");
+        fs::create_dir_all(&wrong_type).unwrap();
+        mount_tmpfs(&wrong_type, MountFlags::NODEV);
+        let target = mount_target(&wrong_type);
+        let error = verify_live_busy_mount(
+            &target,
+            "devtmpfs",
+            wrong_type.to_str().unwrap(),
+            "devtmpfs",
+            MountFlags::NODEV,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("has filesystem tmpfs"));
+
+        let child = wrong_type.join("child");
+        fs::create_dir(&child).unwrap();
+        let target = mount_target(&child);
+        let error = verify_live_busy_mount(
+            &target,
+            "tmpfs",
+            child.to_str().unwrap(),
+            "tmpfs",
+            MountFlags::NODEV,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("is not a mount root"));
+    }
+
+    fn verify_live_busy_mount(
+        target: &MountTarget,
+        src: &str,
+        display_target: &str,
+        fstype: &str,
+        flags: MountFlags,
+    ) -> anyhow::Result<()> {
+        let request = MountRequest {
+            src,
+            display_target,
+            fstype,
+            flags,
+        };
+        finish_mount(
+            Err(Errno::BUSY),
+            target,
+            request,
+            || Ok(fs::read_to_string("/proc/self/mountinfo")?),
+            |_| panic!("a mismatched live mount must not be remounted"),
+        )
+    }
+
+    fn replacement_after_resolution_uses_the_pin(root: &Path) {
+        let first = root.join("replacement-first");
+        let second = root.join("replacement-second");
+        let requested = root.join("replacement-requested");
+        let replacement = root.join("replacement-new-link");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        mount_devtmpfs(&first, MountFlags::empty());
+        mount_devtmpfs(&second, MountFlags::empty());
+        symlink(&first, &requested).unwrap();
+        let pinned = mount_target(&requested);
+
+        symlink(&second, &replacement).unwrap();
+        let requested_for_thread = requested.clone();
+        let replacement_for_thread = replacement.clone();
+        std::thread::spawn(move || {
+            fs::rename(replacement_for_thread, requested_for_thread).unwrap();
+        })
+        .join()
+        .unwrap();
+
+        mount_pinned_fs(
+            &pinned,
+            "devtmpfs",
+            requested.to_str().unwrap(),
+            "devtmpfs",
+            MountFlags::NODEV,
+            "",
+        )
+        .unwrap();
+        assert_mount_option(&mount_target(&first), "nodev");
+        assert_mount_lacks_option(&mount_target(&second), "nodev");
+    }
+
+    fn attest_virtiofs_if_mounted(root: &Path) {
+        let mounts = parse_mountinfo(&fs::read_to_string("/proc/self/mountinfo").unwrap()).unwrap();
+        let Some(mount) = mounts.into_iter().find(|mount| mount.fstype == "virtiofs") else {
+            eprintln!("no virtiofs mount is available in this namespace");
+            return;
+        };
+        let requested = root.join("virtiofs-link");
+        symlink(&mount.point, &requested).unwrap();
+        let target = mount_target(&requested);
+        mount_pinned_fs(
+            &target,
+            &mount.source,
+            requested.to_str().unwrap(),
+            "virtiofs",
+            MountFlags::NODEV,
+            "",
+        )
+        .unwrap();
+        assert_mount_option(&target, "nodev");
+    }
+
+    fn mount_target(path: &Path) -> MountTarget {
+        MountTarget::open(path.to_str().unwrap()).unwrap()
+    }
+
+    fn mount_devtmpfs(path: &Path, flags: MountFlags) {
+        mnt("devtmpfs", path.to_str().unwrap(), "devtmpfs", flags, "").unwrap();
+    }
+
+    fn mount_tmpfs(path: &Path, flags: MountFlags) {
+        mnt("tmpfs", path.to_str().unwrap(), "tmpfs", flags, "").unwrap();
+    }
+
+    fn live_mount(target: &MountTarget) -> MountInfo {
+        parse_mountinfo(&fs::read_to_string("/proc/self/mountinfo").unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|mount| mount.id == target.identity.mount_id)
+            .unwrap()
+    }
+
+    fn assert_mount_option(target: &MountTarget, option: &str) {
+        let mount = live_mount(target);
+        assert!(
+            mount.options.split(',').any(|value| value == option),
+            "mount {} lacks {option}: {mount:?}",
+            target.display()
+        );
+    }
+
+    fn assert_mount_lacks_option(target: &MountTarget, option: &str) {
+        let mount = live_mount(target);
+        assert!(
+            !mount.options.split(',').any(|value| value == option),
+            "mount {} unexpectedly has {option}: {mount:?}",
+            target.display()
         );
     }
 }

@@ -4,6 +4,7 @@
 //! only, so the agent's tools and the web UI's view are clients of the same
 //! browser.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,6 +12,8 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+
+use anastro_agent_proto::guest::BROWSER_PATH_MAX;
 
 /// The binaries tried, in this order, on the `PATH` it's given.
 const NAMES: &[&str] = &[
@@ -110,11 +113,7 @@ impl Browser {
             .map_err(|e| format!("starting {}: {e}", binary.display()))?;
         let deadline = tokio::time::Instant::now() + START;
         loop {
-            if let Some((port, path)) = std::fs::read_to_string(&port_file)
-                .ok()
-                .as_deref()
-                .and_then(parse_port_file)
-            {
+            if let Some((port, path)) = read_port_file(&port_file) {
                 return Ok(Running { child, port, path });
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -129,6 +128,18 @@ impl Browser {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+fn read_port_file(path: &Path) -> Option<(u16, String)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(BROWSER_PATH_MAX + 1);
+    file.take((BROWSER_PATH_MAX + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > BROWSER_PATH_MAX {
+        return None;
+    }
+    parse_port_file(std::str::from_utf8(&bytes).ok()?)
 }
 
 /// Headless, as root in a VM (which is the sandbox), on the guest's loopback.
@@ -174,7 +185,7 @@ fn parse_port_file(s: &str) -> Option<(u16, String)> {
     let mut lines = s.lines();
     let port = lines.next()?.trim().parse().ok()?;
     let path = lines.next()?.trim();
-    path.starts_with("/devtools/browser/")
+    (path.len() <= BROWSER_PATH_MAX && path.starts_with("/devtools/browser/"))
         .then(|| (port, path.to_owned()))
 }
 
@@ -188,6 +199,11 @@ mod tests {
             parse_port_file("41233\n/devtools/browser/0b1c\n"),
             Some((41233, "/devtools/browser/0b1c".into()))
         );
+        let oversized = format!(
+            "41233\n/devtools/browser/{}\n",
+            "x".repeat(BROWSER_PATH_MAX)
+        );
+        assert_eq!(parse_port_file(&oversized), None);
         // Written but not yet whole.
         assert_eq!(parse_port_file("41233\n"), None);
         assert_eq!(parse_port_file(""), None);

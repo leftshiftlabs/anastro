@@ -150,10 +150,12 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 name = "anastro-agent-proto"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chacha20poly1305 0.10.1",
  "data-encoding",
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "rustix",
  "serde",
  "serde_json",
  "time",
@@ -350,6 +352,7 @@ dependencies = [
 name = "anastro-dwfs-frontends"
 version = "0.1.0"
 dependencies = [
+ "anastro-agent-proto",
  "anastro-dwfs-engine",
  "anastro-guest",
  "anyhow",
@@ -470,6 +473,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nix",
  "rustix",
  "serde",
  "serde_json",

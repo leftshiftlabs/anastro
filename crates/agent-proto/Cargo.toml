@@ -23,5 +23,9 @@ tokio = { workspace = true, optional = true }
 uuid.workspace = true
 zeroize = { version = "1", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+rustix = { version = "1", features = ["fs", "thread"] }
+
 [lints]
 workspace = true

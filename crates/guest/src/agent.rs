@@ -16,22 +16,26 @@ use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_proto::guest::{
-    GuestEvent, GuestRequest, GuestRequestClass, GuestRequestKind, WORKSPACE_READ_MAX,
-    read_request_body, read_request_header, write_frame,
+    GuestEvent, GuestRequest, GuestRequestClass, GuestRequestKind, SESSION_ID_MAX,
+    WORKSPACE_READ_MAX, read_request_body, read_request_header,
 };
 use agent_proto::{ExecEvent, ExecRequest};
 use anastro_agent_proto as agent_proto;
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
 use crate::browser::Browser;
+use crate::response::{ResponseWriter, Responses};
 use crate::session::{self, BoxFuture, Control, End, Kind, STDERR, STDOUT, Session, Sessions};
 use crate::text::Utf8Stream;
+use crate::workspace_root::WorkspaceRoot;
 
 /// Where the host's `virtiofsd` share with the tag `workspace` is mounted.
 #[cfg(target_os = "linux")]
@@ -49,6 +53,13 @@ const SWEEP: Duration = Duration::from_secs(5);
 /// How often a terminal's foreground process is looked at.
 const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 
+/// A terminal has one writer task and at most this many input or resize
+/// commands waiting behind the write in progress. Terminal input arrives in
+/// 16 KiB reads, so the production path retains at most 144 KiB between the
+/// active write and this eight-command queue. Close has a separate priority
+/// path and never waits for queue capacity.
+const PTY_INPUT_QUEUE: usize = 8;
+
 /// At most this many workspace filesystem operations may occupy Tokio
 /// blocking threads. Acquiring a slot never waits, so a stuck filesystem
 /// cannot grow an unbounded queue of more work behind it.
@@ -63,23 +74,26 @@ const INGRESS_BYTE_LIMIT: usize = 64 << 20;
 const INGRESS_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const INGRESS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Operations have a separate lifetime budget after their bounded request
-/// ingress finishes. Interactive operations are Exec, AttachExec, Terminal,
-/// AttachTerminal, and Browser because their connections can legitimately
-/// remain open indefinitely. Every other operation is critical: filesystem
-/// requests and the Ping, Signal, Close, Sync, and Shutdown management path.
-///
-/// Interactive operations consume both budgets, so they can occupy at most
-/// 48 of 64 operation slots. The remaining 16 slots are reserved for critical
-/// operations. All admission is fail-fast; neither budget has a waiter queue.
+/// Operations have separate lifetime pools after bounded ingress. Interactive
+/// requests use the ordinary pool and their 48-slot sublimit. Filesystem and
+/// ordinary control work can use the remaining eight ordinary slots. Close
+/// gets four slots, while Ping, Signal, Sync, and Shutdown get four protected
+/// slots that invalid Close requests cannot consume. The total remains 64 and
+/// every acquisition is fail-fast.
 const OPERATION_LIMIT: usize = 64;
 const CRITICAL_OPERATION_RESERVE: usize = 16;
 const INTERACTIVE_OPERATION_LIMIT: usize = OPERATION_LIMIT - CRITICAL_OPERATION_RESERVE;
+const MANAGEMENT_OPERATION_LIMIT: usize = 4;
+const CLOSE_OPERATION_LIMIT: usize = 4;
+const ORDINARY_OPERATION_LIMIT: usize =
+    OPERATION_LIMIT - MANAGEMENT_OPERATION_LIMIT - CLOSE_OPERATION_LIMIT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OperationClass {
     Interactive,
-    Critical,
+    Ordinary,
+    Close,
+    Management,
 }
 
 impl OperationClass {
@@ -90,82 +104,136 @@ impl OperationClass {
             | GuestRequestKind::Terminal
             | GuestRequestKind::AttachTerminal
             | GuestRequestKind::Browser => Self::Interactive,
-            GuestRequestKind::Ping
-            | GuestRequestKind::WorkspaceRead
+            GuestRequestKind::WorkspaceRead
             | GuestRequestKind::WorkspaceReadBounded
             | GuestRequestKind::WorkspaceWrite
             | GuestRequestKind::WorkspaceRemove
+            | GuestRequestKind::WriteFile => Self::Ordinary,
+            GuestRequestKind::Close => Self::Close,
+            GuestRequestKind::Ping
             | GuestRequestKind::Signal
-            | GuestRequestKind::Close
             | GuestRequestKind::Sync
-            | GuestRequestKind::WriteFile
-            | GuestRequestKind::Shutdown => Self::Critical,
+            | GuestRequestKind::Shutdown => Self::Management,
         }
     }
 }
 
 #[derive(Clone)]
 struct Operations {
-    total: Arc<tokio::sync::Semaphore>,
+    ordinary: Arc<tokio::sync::Semaphore>,
     interactive: Arc<tokio::sync::Semaphore>,
+    close: Arc<tokio::sync::Semaphore>,
+    management: Arc<tokio::sync::Semaphore>,
 }
 
 impl Operations {
-    fn new(total: usize, interactive: usize) -> Self {
-        assert!(total > 0);
+    fn new(ordinary: usize, interactive: usize, close: usize, management: usize) -> Self {
+        assert!(ordinary > 0);
         assert!(interactive > 0);
-        assert!(interactive < total);
+        assert!(interactive < ordinary);
+        assert!(close > 0);
+        assert!(management > 0);
         Self {
-            total: Arc::new(tokio::sync::Semaphore::new(total)),
+            ordinary: Arc::new(tokio::sync::Semaphore::new(ordinary)),
             interactive: Arc::new(tokio::sync::Semaphore::new(interactive)),
+            close: Arc::new(tokio::sync::Semaphore::new(close)),
+            management: Arc::new(tokio::sync::Semaphore::new(management)),
         }
     }
 
     fn try_acquire(&self, class: OperationClass) -> Result<OperationPermit, OperationError> {
-        let total = self
-            .total
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| OperationError::Total)?;
-        let interactive = match class {
-            OperationClass::Interactive => Some(
-                self.interactive
+        let (ordinary, interactive, dedicated) = match class {
+            OperationClass::Interactive => {
+                let ordinary = self
+                    .ordinary
                     .clone()
                     .try_acquire_owned()
-                    .map_err(|_| OperationError::Interactive)?,
+                    .map_err(|_| OperationError::Ordinary)?;
+                let interactive = self
+                    .interactive
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| OperationError::Interactive)?;
+                (Some(ordinary), Some(interactive), None)
+            }
+            OperationClass::Ordinary => (
+                Some(
+                    self.ordinary
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| OperationError::Ordinary)?,
+                ),
+                None,
+                None,
             ),
-            OperationClass::Critical => None,
+            OperationClass::Close => (
+                None,
+                None,
+                Some(
+                    self.close
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| OperationError::Close)?,
+                ),
+            ),
+            OperationClass::Management => (
+                None,
+                None,
+                Some(
+                    self.management
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| OperationError::Management)?,
+                ),
+            ),
         };
         Ok(OperationPermit {
-            _total: total,
+            _ordinary: ordinary,
             _interactive: interactive,
+            _dedicated: dedicated,
         })
     }
 }
 
 impl Default for Operations {
     fn default() -> Self {
-        Self::new(OPERATION_LIMIT, INTERACTIVE_OPERATION_LIMIT)
+        Self::new(
+            ORDINARY_OPERATION_LIMIT,
+            INTERACTIVE_OPERATION_LIMIT,
+            CLOSE_OPERATION_LIMIT,
+            MANAGEMENT_OPERATION_LIMIT,
+        )
     }
 }
 
 struct OperationPermit {
-    _total: tokio::sync::OwnedSemaphorePermit,
+    _ordinary: Option<tokio::sync::OwnedSemaphorePermit>,
     _interactive: Option<tokio::sync::OwnedSemaphorePermit>,
+    _dedicated: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum OperationError {
-    Total,
+    Ordinary,
     Interactive,
+    Close,
+    Management,
 }
 
 impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Total => "guest operation limit reached; retry later",
+        f.write_str(self.message())
+    }
+}
+
+impl OperationError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Ordinary => "guest operation limit reached; retry later",
             Self::Interactive => "guest interactive operation limit reached; retry later",
-        })
+            Self::Close => "guest close operation limit reached; retry later",
+            Self::Management => "guest management operation limit reached; retry later",
+        }
     }
 }
 
@@ -244,11 +312,17 @@ enum IngressError {
 
 impl std::fmt::Display for IngressError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+        f.write_str(self.message())
+    }
+}
+
+impl IngressError {
+    fn message(&self) -> &'static str {
+        match self {
             Self::Connections => "guest connection limit reached; retry later",
             Self::Requests => "guest request limit reached; retry later",
             Self::Bytes => "guest request byte limit reached; retry later",
-        })
+        }
     }
 }
 
@@ -424,6 +498,9 @@ pub enum Listen {
     Vsock(u32),
     /// For tests outside a VM.
     Unix(PathBuf),
+    /// A standalone test agent with a descriptor-pinned ordinary directory.
+    /// Production launchers never use this variant.
+    TestUnix { socket: PathBuf, workspace: PathBuf },
 }
 
 /// The browser's profile, on the machine's disk.
@@ -437,9 +514,11 @@ struct HandlerState {
     sessions: Sessions,
     browser: Arc<Browser>,
     workspace_filesystem: WorkspaceFilesystem,
+    workspace_root: WorkspaceRoot,
     workspace_read_responses: WorkspaceReadResponses,
     ingress: Ingress,
     operations: Operations,
+    responses: Responses,
     in_vm: bool,
 }
 
@@ -447,8 +526,18 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
     let browser = Arc::new(Browser::new(BROWSER_PROFILE, browser_env()));
     let workspace_filesystem = WorkspaceFilesystem::default();
+    // This is the only production pathname lookup. Every request receives a
+    // close-on-exec duplicate of this attested descriptor.
+    let workspace_root = match &listen {
+        Listen::TestUnix { workspace, .. } => WorkspaceRoot::open_fixture(workspace)?,
+        #[cfg(target_os = "linux")]
+        Listen::Vsock(_) | Listen::Unix(_) => WorkspaceRoot::open_production(Path::new(WORKSPACE))?,
+        #[cfg(not(target_os = "linux"))]
+        Listen::Unix(_) => WorkspaceRoot::open_production(Path::new(WORKSPACE))?,
+    };
     let ingress = Ingress::default();
     let operations = Operations::default();
+    let responses = Responses::default();
     let workspace_read_responses = WorkspaceReadResponses::default();
     #[cfg(target_os = "macos")]
     tokio::spawn(crate::gateway::run());
@@ -469,9 +558,11 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
         sessions,
         browser,
         workspace_filesystem,
+        workspace_root,
         workspace_read_responses,
         ingress,
         operations,
+        responses,
         in_vm,
     };
     match listen {
@@ -510,6 +601,20 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                 });
             }
         }
+        Listen::TestUnix { socket, .. } => {
+            let _ = std::fs::remove_file(&socket);
+            let listener = tokio::net::UnixListener::bind(&socket)?;
+            loop {
+                let (stream, _) = listener.accept().await?;
+                let Ok(connection) = handler.ingress.try_connection() else {
+                    continue;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    handle(stream, connection, handler).await;
+                });
+            }
+        }
     }
 }
 
@@ -526,16 +631,19 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
         sessions,
         browser,
         workspace_filesystem,
+        workspace_root,
         workspace_read_responses,
         ingress,
         operations,
+        responses,
         in_vm,
     } = state;
-    let (mut r, mut w) = tokio::io::split(stream);
+    let (mut r, w) = tokio::io::split(stream);
+    let mut w = ResponseWriter::new(w, responses);
     let request_slot = match ingress.try_request() {
         Ok(permit) => permit,
         Err(error) => {
-            let _ = reply_error(&mut w, error).await;
+            let _ = reply_error(&mut w, error.message()).await;
             return;
         }
     };
@@ -543,8 +651,8 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
         match tokio::time::timeout(ingress.header_timeout, read_request_header(&mut r)).await {
             Ok(Ok(Some(header))) => header,
             Ok(Ok(None)) => return,
-            Ok(Err(error)) => {
-                let _ = reply_error(&mut w, format!("bad request: {error}")).await;
+            Ok(Err(_)) => {
+                let _ = reply_error(&mut w, "bad request").await;
                 return;
             }
             Err(_) => {
@@ -555,8 +663,8 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     let mut filesystem_permit = if header.class() == GuestRequestClass::Filesystem {
         match workspace_filesystem.try_acquire() {
             Ok(permit) => Some(permit),
-            Err(error) => {
-                let _ = reply_error(&mut w, error).await;
+            Err(_) => {
+                let _ = reply_error(&mut w, "workspace filesystem is busy; retry later").await;
                 return;
             }
         }
@@ -566,15 +674,15 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     let body_bytes = match ingress.try_body(header.body_len()) {
         Ok(permit) => permit,
         Err(error) => {
-            let _ = reply_error(&mut w, error).await;
+            let _ = reply_error(&mut w, error.message()).await;
             return;
         }
     };
     let req =
         match tokio::time::timeout(ingress.body_timeout, read_request_body(&mut r, header)).await {
             Ok(Ok(req)) => req,
-            Ok(Err(error)) => {
-                let _ = reply_error(&mut w, format!("bad request: {error}")).await;
+            Ok(Err(_)) => {
+                let _ = reply_error(&mut w, "bad request").await;
                 return;
             }
             Err(_) => {
@@ -582,12 +690,17 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 return;
             }
         };
+    w.configure(header.kind());
     drop(request_slot);
     drop(ingress_connection);
+    if !valid_request_identifiers(&req) {
+        let _ = reply_error(&mut w, "session identifier is too long").await;
+        return;
+    }
     let _operation = match operations.try_acquire(OperationClass::for_kind(header.kind())) {
         Ok(permit) => permit,
         Err(error) => {
-            let _ = reply_error(&mut w, error).await;
+            let _ = reply_error(&mut w, error.message()).await;
             return;
         }
     };
@@ -601,13 +714,10 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     let result: io::Result<()> = async move {
         match req {
             GuestRequest::Ping => {
-                write_frame(
-                    &mut w,
-                    &GuestEvent::Ready {
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        sessions: true,
-                    },
-                )
+                w.write_event(&GuestEvent::Ready {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    sessions: true,
+                })
                 .await
             }
             GuestRequest::Exec(req) => exec(req, r, w, &sessions).await,
@@ -616,12 +726,14 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 stdout,
                 stderr,
             } => match sessions.get(&session).filter(|s| s.kind == Kind::Exec) {
-                Some(s) => session::serve_exec(s.attach([stdout, stderr]), r, w, false).await,
-                None => reply_error(&mut w, format!("no command with session {session}")).await,
+                Some(s) => {
+                    session::serve_exec_bounded(s.attach([stdout, stderr]), r, w, false).await
+                }
+                None => reply_error(&mut w, "command session not found").await,
             },
             GuestRequest::Signal { signal } => match sessions.signal_execs(signal) {
-                Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
-                Err(e) => reply_error(&mut w, e).await,
+                Ok(()) => w.write_event(&GuestEvent::Done).await,
+                Err(_) => reply_error(&mut w, "signal failed").await,
             },
             GuestRequest::Terminal {
                 rows,
@@ -631,17 +743,17 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
             } => terminal(rows, cols, &env, session, r, w, &sessions).await,
             GuestRequest::AttachTerminal { session, offset } => {
                 match sessions.get(&session).filter(|s| s.kind == Kind::Terminal) {
-                    Some(s) => session::serve_terminal(s.attach([offset, 0]), r, w, false).await,
-                    None => {
-                        reply_error(&mut w, format!("no terminal with session {session}")).await
+                    Some(s) => {
+                        session::serve_terminal_bounded(s.attach([offset, 0]), r, w, false).await
                     }
+                    None => reply_error(&mut w, "terminal session not found").await,
                 }
             }
             GuestRequest::Close { session } => {
                 if sessions.close(&session) {
-                    write_frame(&mut w, &GuestEvent::Done).await
+                    w.write_event(&GuestEvent::Done).await
                 } else {
-                    reply_error(&mut w, format!("no session {session}")).await
+                    reply_error(&mut w, "session not found").await
                 }
             }
             GuestRequest::Sync => {
@@ -649,9 +761,10 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                     .take()
                     .expect("filesystem header acquired a permit");
                 let body_bytes = body_bytes.take().expect("filesystem body is reserved");
+                let workspace_root = workspace_root.clone();
                 sync_workspace(&mut w, permit, move || {
                     let _body_bytes = body_bytes;
-                    sync_all()
+                    sync_all(&workspace_root)
                 })
                 .await
             }
@@ -660,36 +773,38 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                     .take()
                     .expect("filesystem header acquired a permit");
                 let body_bytes = body_bytes.take().expect("filesystem body is reserved");
-                let path = req.path.clone();
+                let workspace_root = workspace_root.clone();
                 match permit
                     .run(move || {
                         let _body_bytes = body_bytes;
-                        crate::files::write(Path::new(WORKSPACE), &req).map_err(anyhow::Error::from)
+                        crate::files::write(&workspace_root, &req).map_err(anyhow::Error::from)
                     })
                     .await
                 {
                     Ok(crate::files::Outcome::Written(done)) => {
-                        write_frame(&mut w, &GuestEvent::Written(done)).await
+                        w.write_event(&GuestEvent::Written(done)).await
                     }
                     Ok(crate::files::Outcome::Conflict(sha256)) => {
-                        write_frame(&mut w, &GuestEvent::Conflict { sha256 }).await
+                        w.write_event(&GuestEvent::Conflict { sha256 }).await
                     }
-                    Err(WorkspaceFilesystemError::Operation(error)) => {
-                        reply_error(&mut w, format!("writing {path}: {error}")).await
+                    Err(WorkspaceFilesystemError::Operation(_)) => {
+                        reply_error(&mut w, "workspace write failed").await
                     }
-                    Err(error) => reply_error(&mut w, error).await,
+                    Err(_) => reply_error(&mut w, "workspace write failed").await,
                 }
             }
-            GuestRequest::Browser => match browser.connect().await {
-                Ok((mut devtools, path)) => {
-                    write_frame(&mut w, &GuestEvent::Browser { path }).await?;
-                    // Until either side hangs up; a reset is how they do.
-                    let _ =
-                        tokio::io::copy_bidirectional(&mut tokio::io::join(r, w), &mut devtools)
-                            .await;
-                    Ok(())
-                }
-                Err(e) => reply_error(&mut w, e).await,
+            GuestRequest::Browser => match sessions.acquire_browser() {
+                Err(error) => reply_error(&mut w, &error).await,
+                Ok(_browser_permit) => match browser.connect().await {
+                    Ok((mut devtools, path)) => {
+                        w.write_event(&GuestEvent::Browser { path }).await?;
+                        // Until either side hangs up; a reset is how they do.
+                        let mut stream = tokio::io::join(r, w.into_inner());
+                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut devtools).await;
+                        Ok(())
+                    }
+                    Err(_) => reply_error(&mut w, "browser unavailable").await,
+                },
             },
             GuestRequest::WorkspaceRead { .. } => {
                 drop(filesystem_permit.take());
@@ -709,17 +824,24 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 };
                 let response = match workspace_read_responses.try_reserve(max) {
                     Ok(response) => response,
-                    Err(error) => return reply_error(&mut w, error).await,
+                    Err(_) => {
+                        return reply_error(
+                            &mut w,
+                            "workspace read response capacity is busy; retry later",
+                        )
+                        .await;
+                    }
                 };
                 let permit = filesystem_permit
                     .take()
                     .expect("filesystem header acquired a permit");
                 let body_bytes = body_bytes.take().expect("filesystem body is reserved");
+                let workspace_root = workspace_root.clone();
                 read_workspace_bounded(&mut w, permit, response, move || {
                     let _body_bytes = body_bytes;
                     // Keep parent traversal, descriptor pinning, open, and
                     // read in one admitted operation.
-                    crate::workspace_io::read_file(Path::new(WORKSPACE), &path, max)
+                    crate::workspace_io::read_file(&workspace_root, &path, max)
                 })
                 .await
             }
@@ -732,15 +854,16 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                     .take()
                     .expect("filesystem header acquired a permit");
                 let body_bytes = body_bytes.take().expect("filesystem body is reserved");
+                let workspace_root = workspace_root.clone();
                 match permit
                     .run(move || {
                         let _body_bytes = body_bytes;
-                        crate::workspace_io::write_file(Path::new(WORKSPACE), &path, mode, &content)
+                        crate::workspace_io::write_file(&workspace_root, &path, mode, &content)
                     })
                     .await
                 {
-                    Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
-                    Err(e) => reply_error(&mut w, e).await,
+                    Ok(()) => w.write_event(&GuestEvent::Done).await,
+                    Err(_) => reply_error(&mut w, "workspace write failed").await,
                 }
             }
             GuestRequest::WorkspaceRemove { path } => {
@@ -748,19 +871,21 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                     .take()
                     .expect("filesystem header acquired a permit");
                 let body_bytes = body_bytes.take().expect("filesystem body is reserved");
+                let workspace_root = workspace_root.clone();
                 match permit
                     .run(move || {
                         let _body_bytes = body_bytes;
-                        crate::workspace_io::remove_file(Path::new(WORKSPACE), &path)
+                        crate::workspace_io::remove_file(&workspace_root, &path)
                     })
                     .await
                 {
-                    Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
-                    Err(e) => reply_error(&mut w, e).await,
+                    Ok(()) => w.write_event(&GuestEvent::Done).await,
+                    Err(_) => reply_error(&mut w, "workspace remove failed").await,
                 }
             }
             GuestRequest::Shutdown => {
-                let _ = write_frame(&mut w, &GuestEvent::Done).await;
+                sessions.close_all();
+                let _ = w.write_event(&GuestEvent::Done).await;
                 let _ = w.shutdown().await;
                 if !in_vm {
                     std::process::exit(0);
@@ -778,18 +903,27 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     }
 }
 
-async fn reply_error(w: &mut (impl AsyncWrite + Unpin), message: impl ToString) -> io::Result<()> {
-    write_frame(
-        w,
-        &GuestEvent::Error {
-            message: message.to_string(),
-        },
-    )
-    .await
+fn valid_request_identifiers(request: &GuestRequest) -> bool {
+    let session = match request {
+        GuestRequest::Exec(request) => request.session.as_deref(),
+        GuestRequest::AttachExec { session, .. }
+        | GuestRequest::AttachTerminal { session, .. }
+        | GuestRequest::Close { session } => Some(session.as_str()),
+        GuestRequest::Terminal { session, .. } => session.as_deref(),
+        _ => None,
+    };
+    session.is_none_or(|session| session.len() <= SESSION_ID_MAX)
+}
+
+async fn reply_error<W: AsyncWrite + Unpin>(
+    w: &mut ResponseWriter<W>,
+    message: &str,
+) -> io::Result<()> {
+    w.write_error(message).await
 }
 
 async fn sync_workspace(
-    w: &mut (impl AsyncWrite + Unpin),
+    w: &mut ResponseWriter<impl AsyncWrite + Unpin>,
     permit: WorkspaceFilesystemPermit,
     operation: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
@@ -797,16 +931,13 @@ async fn sync_workspace(
         .run(move || operation().map_err(anyhow::Error::from))
         .await
     {
-        Ok(()) => write_frame(w, &GuestEvent::Done).await,
-        Err(WorkspaceFilesystemError::Operation(error)) => {
-            reply_error(w, format!("syncfs: {error}")).await
-        }
-        Err(error) => reply_error(w, error).await,
+        Ok(()) => w.write_event(&GuestEvent::Done).await,
+        Err(_) => reply_error(w, "workspace sync failed").await,
     }
 }
 
 async fn read_workspace_bounded(
-    w: &mut (impl AsyncWrite + Unpin),
+    w: &mut ResponseWriter<impl AsyncWrite + Unpin>,
     permit: WorkspaceFilesystemPermit,
     response: WorkspaceReadResponsePermit,
     operation: impl FnOnce() -> anyhow::Result<Vec<u8>> + Send + 'static,
@@ -820,23 +951,20 @@ async fn read_workspace_bounded(
         // the response reservation until all source bytes and the terminal
         // frame have been transmitted.
         Ok((data, _response)) => write_workspace_data(w, &data).await,
-        Err(error) => reply_error(w, error).await,
+        Err(_) => reply_error(w, "workspace read failed").await,
     }
 }
 
-async fn write_workspace_data(w: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
+async fn write_workspace_data(
+    w: &mut ResponseWriter<impl AsyncWrite + Unpin>,
+    data: &[u8],
+) -> io::Result<()> {
     // Base64 keeps binary compact in JSON. Keep each frame well below the
     // protocol's 16 MiB ceiling.
     for data in data.chunks(anastro_agent_proto::guest::WORKSPACE_READ_CHUNK) {
-        write_frame(
-            w,
-            &GuestEvent::WorkspaceDataChunk {
-                data: data_encoding::BASE64.encode(data),
-            },
-        )
-        .await?;
+        w.write_workspace_chunk(data).await?;
     }
-    write_frame(w, &GuestEvent::WorkspaceDataEnd).await
+    w.write_event(&GuestEvent::WorkspaceDataEnd).await
 }
 
 fn parse_signal(signal: i32) -> Result<Signal, String> {
@@ -914,7 +1042,7 @@ fn resolve_cwd(cwd: Option<&str>) -> PathBuf {
 async fn exec(
     req: ExecRequest,
     r: impl AsyncRead + Unpin + Send + 'static,
-    mut w: impl AsyncWrite + Unpin,
+    mut w: ResponseWriter<impl AsyncWrite + Unpin>,
     sessions: &Sessions,
 ) -> io::Result<()> {
     let legacy = req.session.is_none();
@@ -922,7 +1050,7 @@ async fn exec(
     if sessions.get(&id).is_some() {
         return reply_error(
             &mut w,
-            format!("session {id} exists: a command is never run twice"),
+            "command session already exists; a command is never run twice",
         )
         .await;
     }
@@ -938,8 +1066,9 @@ async fn exec(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
+            .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("starting bash: {e}"))?;
+            .map_err(|_| "command start failed".to_owned())?;
         let pgid = child
             .id()
             .and_then(|id| Pid::from_raw(id as i32))
@@ -956,7 +1085,9 @@ async fn exec(
     let (session, (child, pgid, (stdout, stderr))) = match started {
         Ok(started) => started,
         Err(message) => {
-            return write_frame(&mut w, &GuestEvent::Exec(ExecEvent::Error { message })).await;
+            return w
+                .write_event(&GuestEvent::Exec(ExecEvent::Error { message }))
+                .await;
         }
     };
     let att = session.attach([0, 0]);
@@ -968,7 +1099,7 @@ async fn exec(
         stderr,
         req.timeout_secs,
     ));
-    session::serve_exec(att, r, w, legacy).await
+    session::serve_exec_bounded(att, r, w, legacy).await
 }
 
 /// A command from its start to its end, whoever is attached.
@@ -995,6 +1126,10 @@ async fn run_exec(
             }
         }
     };
+    // The shell may exit while jobs it started still hold its pipes. The
+    // lifetime permit covers the whole process group, so end every remaining
+    // member before draining and releasing it.
+    let _ = kill_process_group(pgid, Signal::KILL);
     let _ = tokio::time::timeout(DRAIN, async {
         for p in &mut pumps {
             let _ = p.await;
@@ -1003,6 +1138,9 @@ async fn run_exec(
     .await;
     for p in pumps {
         p.abort();
+    }
+    while test_kill_process_group(pgid).is_ok() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let mut events = Vec::new();
     if timed_out {
@@ -1014,8 +1152,8 @@ async fn run_exec(
             code: status.code(),
             signal: status.signal(),
         }),
-        Err(e) => events.push(ExecEvent::Error {
-            message: format!("waiting for the command: {e}"),
+        Err(_) => events.push(ExecEvent::Error {
+            message: "waiting for command failed".into(),
         }),
     }
     session.end(End::Exec(events));
@@ -1040,8 +1178,104 @@ async fn pump(mut out: impl AsyncRead + Unpin, stream: usize, session: Arc<Sessi
 /// shell's session.
 struct Pty {
     leader: Pid,
-    writer: Arc<tokio::sync::Mutex<Option<pty_process::OwnedWritePty>>>,
+    input: mpsc::Sender<PtyCommand>,
+    closing: watch::Sender<bool>,
+    closed: AtomicBool,
     output: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+enum PtyCommand {
+    Write(Vec<u8>, oneshot::Sender<io::Result<()>>),
+    Resize(u16, u16),
+}
+
+trait TerminalWriter: AsyncWrite + Unpin + Send + 'static {
+    fn resize(&self, rows: u16, cols: u16);
+}
+
+impl TerminalWriter for pty_process::OwnedWritePty {
+    fn resize(&self, rows: u16, cols: u16) {
+        let _ = self.resize(pty_process::Size::new(rows, cols));
+    }
+}
+
+impl Pty {
+    fn new(
+        leader: Pid,
+        writer: pty_process::OwnedWritePty,
+    ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
+        let (input, commands) = mpsc::channel(PTY_INPUT_QUEUE);
+        let (closing, close) = watch::channel(false);
+        let writer = tokio::spawn(run_pty_writer(writer, commands, close));
+        (
+            Arc::new(Self {
+                leader,
+                input,
+                closing,
+                closed: AtomicBool::new(false),
+                output: Mutex::new(None),
+            }),
+            writer,
+        )
+    }
+
+    /// Starts the one close transition. Later calls perform only the atomic
+    /// check: they allocate nothing, queue nothing and spawn no task.
+    fn begin_close(&self) -> bool {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if let Some(output) = self.output.lock().expect("output").take() {
+            output.abort();
+        }
+        self.closing.send_replace(true);
+        true
+    }
+}
+
+/// Owns the PTY writer for its whole lifetime. Close is selected before new
+/// commands and before progress on a possibly blocked write. Dropping a
+/// cancelled write future followed by `writer` closes the writer half without
+/// waiting for the PTY to become writable.
+async fn run_pty_writer<W: TerminalWriter>(
+    mut writer: W,
+    mut commands: mpsc::Receiver<PtyCommand>,
+    mut closing: watch::Receiver<bool>,
+) {
+    loop {
+        if *closing.borrow() {
+            return;
+        }
+        let command = tokio::select! {
+            biased;
+            changed = closing.changed() => {
+                let _ = changed;
+                return;
+            }
+            command = commands.recv() => match command {
+                Some(command) => command,
+                None => return,
+            },
+        };
+        match command {
+            PtyCommand::Write(bytes, done) => {
+                let result = tokio::select! {
+                    biased;
+                    changed = closing.changed() => {
+                        let _ = changed;
+                        return;
+                    }
+                    result = writer.write_all(&bytes) => result,
+                };
+                let failed = result.is_err();
+                let _ = done.send(result);
+                if failed {
+                    return;
+                }
+            }
+            PtyCommand::Resize(rows, cols) => writer.resize(rows, cols),
+        }
+    }
 }
 
 impl Control for Pty {
@@ -1051,27 +1285,36 @@ impl Control for Pty {
     }
 
     fn close(&self) {
-        if let Some(output) = self.output.lock().expect("output").take() {
-            output.abort();
-        }
-        let writer = self.writer.clone();
-        tokio::spawn(async move { writer.lock().await.take() });
+        self.begin_close();
     }
 
     fn write<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            match self.writer.lock().await.as_mut() {
-                Some(w) => w.write_all(bytes).await,
-                None => Err(io::ErrorKind::BrokenPipe.into()),
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
+            let (done, result) = oneshot::channel();
+            self.input
+                .try_send(PtyCommand::Write(bytes.to_vec(), done))
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => {
+                        io::Error::new(io::ErrorKind::WouldBlock, "terminal input queue is full")
+                    }
+                    mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe.into(),
+                })?;
+            result
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into()))
         })
     }
 
     fn resize(&self, rows: u16, cols: u16) {
-        if let Ok(w) = self.writer.try_lock()
-            && let Some(w) = w.as_ref()
-        {
-            let _ = w.resize(pty_process::Size::new(rows, cols));
+        if !self.closed.load(Ordering::Acquire) {
+            // Resize was opportunistic before the writer actor too: a resize
+            // racing a busy writer could be skipped. The bounded actor keeps
+            // accepted resizes ordered with accepted input and still skips
+            // one rather than waiting or growing work when the ring is full.
+            let _ = self.input.try_send(PtyCommand::Resize(rows, cols));
         }
     }
 }
@@ -1085,7 +1328,7 @@ async fn terminal(
     env: &BTreeMap<String, String>,
     session: Option<String>,
     r: impl AsyncRead + Unpin,
-    mut w: impl AsyncWrite + Unpin,
+    mut w: ResponseWriter<impl AsyncWrite + Unpin>,
     sessions: &Sessions,
 ) -> io::Result<()> {
     let legacy = session.is_none();
@@ -1101,39 +1344,39 @@ async fn terminal(
                 .env("TERM", "xterm-256color")
                 .envs(env)
                 .current_dir(resolve_cwd(None))
+                .kill_on_drop(true)
                 .spawn(pts)?;
             Ok::<_, pty_process::Error>((pty, child))
         })();
-        let (pty, child) = spawned.map_err(|e| format!("starting a terminal: {e}"))?;
+        let (pty, child) = spawned.map_err(|_| "terminal start failed".to_owned())?;
         let leader = child
             .id()
             .and_then(|id| Pid::from_raw(id as i32))
             .expect("a running child has a pid");
         let (pr, pw) = pty.into_split();
-        let pty = Arc::new(Pty {
-            leader,
-            writer: Arc::new(tokio::sync::Mutex::new(Some(pw))),
-            output: Mutex::new(None),
-        });
-        Ok((pty.clone() as Arc<dyn Control>, (pty, pr, child)))
+        let (pty, writer) = Pty::new(leader, pw);
+        Ok((pty.clone() as Arc<dyn Control>, (pty, writer, pr, child)))
     });
-    let (session, (pty, pr, child)) = match started {
+    let (session, (pty, writer, pr, child)) = match started {
         Ok(started) => started,
-        Err(e) if legacy => {
-            let msg = format!("anastro-guest: {e}\r\n");
-            return w.write_all(msg.as_bytes()).await;
+        Err(_) if legacy => {
+            return w
+                .inner_mut()
+                .write_all(b"anastro-guest: terminal start failed\r\n")
+                .await;
         }
-        Err(e) => return reply_error(&mut w, e).await,
+        Err(error) => return reply_error(&mut w, &error).await,
     };
     let att = session.attach([0, 0]);
-    tokio::spawn(run_terminal(session, pty, pr, child));
-    session::serve_terminal(att, r, w, legacy).await
+    tokio::spawn(run_terminal(session, pty, writer, pr, child));
+    session::serve_terminal_bounded(att, r, w, legacy).await
 }
 
 /// A terminal from its start to its end, whoever is attached.
 async fn run_terminal(
     session: Arc<Session>,
     pty: Arc<Pty>,
+    mut writer: tokio::task::JoinHandle<()>,
     mut pr: pty_process::OwnedReadPty,
     mut child: tokio::process::Child,
 ) {
@@ -1152,21 +1395,35 @@ async fn run_terminal(
     });
     *pty.output.lock().expect("output") = Some(output.abort_handle());
     let foreground = tokio::spawn(watch_foreground(session.clone(), pty.leader));
+    let mut writer_done = false;
     tokio::select! {
         _ = &mut output => {}
         _ = child.wait() => {
             let _ = tokio::time::timeout(DRAIN, &mut output).await;
         }
+        result = &mut writer => {
+            writer_done = true;
+            if let Err(error) = result {
+                log(format!("terminal writer: {error}"));
+            }
+        }
     }
     foreground.abort();
     output.abort();
-    pty.writer.lock().await.take();
+    pty.begin_close();
+    if !writer_done && let Err(error) = writer.await {
+        log(format!("terminal writer: {error}"));
+    }
     if tokio::time::timeout(Duration::from_secs(2), child.wait())
         .await
         .is_err()
     {
         let _ = kill_process_group(pty.leader, Signal::KILL);
         let _ = child.wait().await;
+    }
+    let _ = kill_process_group(pty.leader, Signal::KILL);
+    while test_kill_process_group(pty.leader).is_ok() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     session.end(End::Terminal);
 }
@@ -1230,20 +1487,18 @@ async fn foreground(leader: Pid) -> Option<String> {
 /// The checkpoint barrier's guest half (§13.7, §13.15): dirty pages in the
 /// guest reach the host's FUSE mount only through `syncfs()` on virtiofs.
 #[cfg(target_os = "linux")]
-fn sync_all() -> io::Result<()> {
-    for dir in [WORKSPACE, "/"] {
-        match std::fs::File::open(dir) {
-            Ok(f) => rustix::fs::syncfs(&f)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
+fn sync_all(workspace: &WorkspaceRoot) -> io::Result<()> {
+    let workspace = workspace.duplicate().map_err(io::Error::other)?;
+    rustix::fs::syncfs(&workspace)?;
+    let root = std::fs::File::open("/")?;
+    rustix::fs::syncfs(&root)?;
     Ok(())
 }
 
 /// The Mac checkpoint barrier flushes the whole dedicated Tart VM (§13.15).
 #[cfg(target_os = "macos")]
-fn sync_all() -> io::Result<()> {
+fn sync_all(workspace: &WorkspaceRoot) -> io::Result<()> {
+    workspace.duplicate().map_err(io::Error::other)?;
     let status = std::process::Command::new("/bin/sync").status()?;
     if status.success() {
         Ok(())
@@ -1273,8 +1528,10 @@ fn power_off() { /* Tart owns the VM's power state. */
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
+    use std::task::{Context, Poll};
     use std::time::Duration;
 
     use anastro_agent_proto::WriteFile;
@@ -1283,16 +1540,19 @@ mod tests {
         MAX_FRAME, WORKSPACE_READ_CHUNK, WORKSPACE_READ_MAX, read_frame, read_request_body,
         read_request_header, write_frame, write_request,
     };
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+    use tokio::sync::{mpsc, oneshot, watch};
     use tokio::time::timeout;
 
     use super::{
         HandlerState, INGRESS_BYTE_LIMIT, Ingress, IngressError, OperationClass, Operations,
-        WORKSPACE_FILESYSTEM_LIMIT, WORKSPACE_READ_RESPONSE_BYTES, WORKSPACE_READ_RESPONSE_LIMIT,
-        WorkspaceFilesystem, WorkspaceFilesystemError, WorkspaceReadResponseError,
-        WorkspaceReadResponses, handle, read_workspace_bounded, sync_workspace,
+        PTY_INPUT_QUEUE, Pty, PtyCommand, TerminalWriter, WORKSPACE_FILESYSTEM_LIMIT,
+        WORKSPACE_READ_RESPONSE_BYTES, WORKSPACE_READ_RESPONSE_LIMIT, WorkspaceFilesystem,
+        WorkspaceFilesystemError, WorkspaceReadResponseError, WorkspaceReadResponses,
+        WorkspaceRoot, handle, read_workspace_bounded, run_pty_writer, sync_workspace,
     };
     use crate::browser::Browser;
+    use crate::response::{ResponseWriter, Responses};
     use crate::session::Sessions;
 
     #[derive(Clone)]
@@ -1325,6 +1585,201 @@ mod tests {
         }
     }
 
+    struct PendingWriter {
+        writes: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl TerminalWriter for PendingWriter {
+        fn resize(&self, _rows: u16, _cols: u16) {}
+    }
+
+    impl Drop for PendingWriter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordingWriter(Arc<Mutex<Vec<String>>>);
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0
+                .lock()
+                .expect("recording")
+                .push(format!("write:{}", String::from_utf8_lossy(buf)));
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl TerminalWriter for RecordingWriter {
+        fn resize(&self, rows: u16, cols: u16) {
+            self.0
+                .lock()
+                .expect("recording")
+                .push(format!("resize:{rows}x{cols}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn pty_writer_close_supersedes_a_full_eight_command_queue() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (input, commands) = mpsc::channel(PTY_INPUT_QUEUE);
+        let (closing, close) = watch::channel(false);
+        let writer = tokio::spawn(run_pty_writer(
+            PendingWriter {
+                writes: writes.clone(),
+                drops: drops.clone(),
+            },
+            commands,
+            close,
+        ));
+
+        let (done, first) = oneshot::channel();
+        input
+            .try_send(PtyCommand::Write(vec![0], done))
+            .expect("the active write is accepted");
+        timeout(Duration::from_secs(1), async {
+            while writes.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first write is polled");
+
+        let mut queued = Vec::new();
+        for byte in 0..PTY_INPUT_QUEUE {
+            let (done, result) = oneshot::channel();
+            input
+                .try_send(PtyCommand::Write(vec![byte as u8], done))
+                .expect("the exact queue bound is accepted");
+            queued.push(result);
+        }
+        assert_eq!(input.capacity(), 0);
+        let (done, _result) = oneshot::channel();
+        assert!(matches!(
+            input.try_send(PtyCommand::Write(vec![0xff], done)),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+
+        closing.send_replace(true);
+        timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("priority close cancels the blocked write")
+            .expect("writer task does not panic");
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "one owned writer");
+        assert!(first.await.is_err(), "the active write is cancelled");
+        for result in queued {
+            assert!(result.await.is_err(), "queued input is superseded");
+        }
+    }
+
+    #[tokio::test]
+    async fn pty_writer_preserves_accepted_write_and_resize_order() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (input, commands) = mpsc::channel(PTY_INPUT_QUEUE);
+        let (closing, close) = watch::channel(false);
+        let writer = tokio::spawn(run_pty_writer(
+            RecordingWriter(events.clone()),
+            commands,
+            close,
+        ));
+
+        let (first_done, first) = oneshot::channel();
+        input
+            .try_send(PtyCommand::Write(b"one".to_vec(), first_done))
+            .unwrap();
+        input.try_send(PtyCommand::Resize(33, 101)).unwrap();
+        let (second_done, second) = oneshot::channel();
+        input
+            .try_send(PtyCommand::Write(b"two".to_vec(), second_done))
+            .unwrap();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        closing.send_replace(true);
+        writer.await.unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["write:one", "resize:33x101", "write:two"]
+        );
+    }
+
+    #[tokio::test]
+    async fn pty_close_has_one_state_transition_under_racing_and_repeated_calls() {
+        let (input, _commands) = mpsc::channel(PTY_INPUT_QUEUE);
+        let (closing, mut close) = watch::channel(false);
+        let pty = Arc::new(Pty {
+            leader: rustix::process::Pid::INIT,
+            input,
+            closing,
+            closed: AtomicBool::new(false),
+            output: Mutex::new(None),
+        });
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let first = {
+            let pty = pty.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                pty.begin_close()
+            })
+        };
+        let second = {
+            let pty = pty.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                pty.begin_close()
+            })
+        };
+        barrier.wait().await;
+        let (first, second) = tokio::join!(first, second);
+        assert_ne!(first.unwrap(), second.unwrap(), "exactly one close wins");
+        close.changed().await.expect("the close state changes once");
+        assert!(*close.borrow_and_update());
+        for _ in 0..5_000 {
+            assert!(!pty.begin_close());
+        }
+        assert!(
+            !close.has_changed().unwrap(),
+            "repeated closes add no watched states"
+        );
+    }
+
     async fn test_handle<S>(stream: S, filesystem: WorkspaceFilesystem, ingress: Ingress)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
@@ -1332,6 +1787,8 @@ mod tests {
         let connection = ingress
             .try_connection()
             .expect("test connection is admitted");
+        let workspace = tempfile::tempdir().expect("test workspace");
+        let workspace_root = WorkspaceRoot::open_fixture(workspace.path()).expect("pin workspace");
         handle(
             stream,
             connection,
@@ -1339,13 +1796,21 @@ mod tests {
                 sessions: Sessions::default(),
                 browser: Arc::new(Browser::new("/unused", Vec::new())),
                 workspace_filesystem: filesystem,
+                workspace_root,
                 workspace_read_responses: WorkspaceReadResponses::default(),
                 ingress,
                 operations: Operations::default(),
+                responses: Responses::default(),
                 in_vm: false,
             },
         )
         .await;
+    }
+
+    fn response_writer<W>(writer: W, kind: GuestRequestKind) -> ResponseWriter<W> {
+        let mut writer = ResponseWriter::new(writer, Responses::default());
+        writer.configure(kind);
+        writer
     }
 
     struct RetainedPayload {
@@ -1484,7 +1949,8 @@ mod tests {
         let gate = BlockingGate::new();
         let worker_gate = gate.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (_reader, mut writer) = tokio::io::duplex(4096);
+        let (_reader, writer) = tokio::io::duplex(4096);
+        let mut writer = response_writer(writer, GuestRequestKind::Sync);
         let permit = filesystem.try_acquire().expect("sync is admitted");
         let task = tokio::spawn(async move {
             sync_workspace(&mut writer, permit, move || {
@@ -1758,7 +2224,8 @@ mod tests {
         let response_permit = responses
             .try_reserve(data.len())
             .expect("response is admitted");
-        let (mut reader, mut writer) = tokio::io::duplex(4096);
+        let (mut reader, writer) = tokio::io::duplex(4096);
+        let mut writer = response_writer(writer, GuestRequestKind::WorkspaceReadBounded);
         let sender = tokio::spawn(async move {
             read_workspace_bounded(&mut writer, permit, response_permit, move || Ok(data)).await
         });
@@ -1810,7 +2277,8 @@ mod tests {
             .try_reserve(WORKSPACE_READ_CHUNK)
             .expect("response is admitted");
         let data = vec![b'x'; WORKSPACE_READ_CHUNK];
-        let (reader, mut writer) = tokio::io::duplex(1);
+        let (reader, writer) = tokio::io::duplex(1);
+        let mut writer = response_writer(writer, GuestRequestKind::WorkspaceReadBounded);
         let response = tokio::spawn(async move {
             read_workspace_bounded(&mut writer, permit, response_permit, move || Ok(data)).await
         });
@@ -1860,7 +2328,8 @@ mod tests {
             .try_reserve(WORKSPACE_READ_CHUNK * 2)
             .expect("response is admitted");
         let data = vec![b'x'; WORKSPACE_READ_CHUNK * 2];
-        let (mut reader, mut writer) = tokio::io::duplex(4096);
+        let (mut reader, writer) = tokio::io::duplex(4096);
+        let mut writer = response_writer(writer, GuestRequestKind::WorkspaceReadBounded);
         let response = tokio::spawn(async move {
             let permit = filesystem.try_acquire().expect("read is admitted");
             read_workspace_bounded(&mut writer, permit, response_permit, move || Ok(data)).await
@@ -1894,7 +2363,8 @@ mod tests {
             .try_reserve(WORKSPACE_READ_CHUNK)
             .expect("response is admitted");
         let data = vec![b'x'; WORKSPACE_READ_CHUNK];
-        let (_reader, mut writer) = tokio::io::duplex(1);
+        let (_reader, writer) = tokio::io::duplex(1);
+        let mut writer = response_writer(writer, GuestRequestKind::WorkspaceReadBounded);
         let permit = filesystem.try_acquire().expect("read is admitted");
 
         timeout(
@@ -1915,7 +2385,8 @@ mod tests {
         let gate = BlockingGate::new();
         let worker_gate = gate.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (_reader, mut writer) = tokio::io::duplex(1);
+        let (_reader, writer) = tokio::io::duplex(1);
+        let mut writer = response_writer(writer, GuestRequestKind::WorkspaceReadBounded);
         let permit = filesystem.try_acquire().expect("read is admitted");
         let response = tokio::spawn(async move {
             read_workspace_bounded(&mut writer, permit, response_permit, move || {
@@ -1953,7 +2424,8 @@ mod tests {
             let filesystem = WorkspaceFilesystem::new(1);
             let responses = WorkspaceReadResponses::with_limits(1, 32);
             let response_permit = responses.try_reserve(32).expect("response is admitted");
-            let (mut reader, mut writer) = tokio::io::duplex(4096);
+            let (mut reader, writer) = tokio::io::duplex(4096);
+            let mut writer = response_writer(writer, GuestRequestKind::WorkspaceReadBounded);
             let permit = filesystem.try_acquire().expect("read is admitted");
             read_workspace_bounded(&mut writer, permit, response_permit, move || {
                 if panic {
@@ -1976,10 +2448,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_operation_errors_keep_the_syncfs_frame_prefix() {
+    async fn sync_operation_errors_do_not_leak_filesystem_details() {
         let filesystem = WorkspaceFilesystem::new(1);
         let permit = filesystem.try_acquire().expect("sync is admitted");
-        let (mut reader, mut writer) = tokio::io::duplex(4096);
+        let (mut reader, writer) = tokio::io::duplex(4096);
+        let mut writer = response_writer(writer, GuestRequestKind::Sync);
         sync_workspace(&mut writer, permit, || {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
         })
@@ -1991,7 +2464,7 @@ mod tests {
                 .await
                 .expect("valid frame")
                 .expect("response frame"),
-            GuestEvent::Error { message } if message == "syncfs: denied"
+            GuestEvent::Error { message } if message == "workspace sync failed"
         ));
     }
 
@@ -2059,6 +2532,9 @@ mod tests {
 
     #[test]
     fn operation_classes_and_reserved_capacity_are_explicit_and_fail_fast() {
+        assert_eq!(super::OPERATION_LIMIT, 64);
+        assert_eq!(super::CRITICAL_OPERATION_RESERVE, 16);
+        assert_eq!(super::INTERACTIVE_OPERATION_LIMIT, 48);
         for kind in [
             GuestRequestKind::Exec,
             GuestRequestKind::AttachExec,
@@ -2069,51 +2545,71 @@ mod tests {
             assert_eq!(OperationClass::for_kind(kind), OperationClass::Interactive);
         }
         for kind in [
-            GuestRequestKind::Ping,
             GuestRequestKind::WorkspaceRead,
             GuestRequestKind::WorkspaceReadBounded,
             GuestRequestKind::WorkspaceWrite,
             GuestRequestKind::WorkspaceRemove,
-            GuestRequestKind::Signal,
-            GuestRequestKind::Close,
-            GuestRequestKind::Sync,
             GuestRequestKind::WriteFile,
+        ] {
+            assert_eq!(OperationClass::for_kind(kind), OperationClass::Ordinary);
+        }
+        assert_eq!(
+            OperationClass::for_kind(GuestRequestKind::Close),
+            OperationClass::Close
+        );
+        for kind in [
+            GuestRequestKind::Ping,
+            GuestRequestKind::Signal,
+            GuestRequestKind::Sync,
             GuestRequestKind::Shutdown,
         ] {
-            assert_eq!(OperationClass::for_kind(kind), OperationClass::Critical);
+            assert_eq!(OperationClass::for_kind(kind), OperationClass::Management);
         }
 
-        let operations = Operations::new(4, 2);
+        let operations = Operations::new(4, 2, 1, 1);
         let interactive = [
             operations.try_acquire(OperationClass::Interactive).unwrap(),
             operations.try_acquire(OperationClass::Interactive).unwrap(),
         ];
-        assert_eq!(operations.total.available_permits(), 2);
+        assert_eq!(operations.ordinary.available_permits(), 2);
         assert_eq!(operations.interactive.available_permits(), 0);
         assert!(matches!(
             operations.try_acquire(OperationClass::Interactive),
             Err(super::OperationError::Interactive)
         ));
         assert_eq!(
-            operations.total.available_permits(),
+            operations.ordinary.available_permits(),
             2,
-            "failed interactive admission returns its total slot"
+            "failed interactive admission returns its ordinary slot"
         );
 
-        let critical = [
-            operations.try_acquire(OperationClass::Critical).unwrap(),
-            operations.try_acquire(OperationClass::Critical).unwrap(),
+        let ordinary = [
+            operations.try_acquire(OperationClass::Ordinary).unwrap(),
+            operations.try_acquire(OperationClass::Ordinary).unwrap(),
         ];
-        assert_eq!(operations.total.available_permits(), 0);
+        assert_eq!(operations.ordinary.available_permits(), 0);
         assert!(matches!(
-            operations.try_acquire(OperationClass::Critical),
-            Err(super::OperationError::Total)
+            operations.try_acquire(OperationClass::Ordinary),
+            Err(super::OperationError::Ordinary)
+        ));
+
+        let close = operations.try_acquire(OperationClass::Close).unwrap();
+        assert!(matches!(
+            operations.try_acquire(OperationClass::Close),
+            Err(super::OperationError::Close)
+        ));
+        let management = operations.try_acquire(OperationClass::Management).unwrap();
+        assert!(matches!(
+            operations.try_acquire(OperationClass::Management),
+            Err(super::OperationError::Management)
         ));
 
         drop(interactive);
-        drop(critical);
-        assert_eq!(operations.total.available_permits(), 4);
+        drop((ordinary, close, management));
+        assert_eq!(operations.ordinary.available_permits(), 4);
         assert_eq!(operations.interactive.available_permits(), 2);
+        assert_eq!(operations.close.available_permits(), 1);
+        assert_eq!(operations.management.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -2317,7 +2813,8 @@ mod tests {
         let gate = BlockingGate::new();
         let worker_gate = gate.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (_reader, mut writer) = tokio::io::duplex(1);
+        let (_reader, writer) = tokio::io::duplex(1);
+        let mut writer = response_writer(writer, GuestRequestKind::WorkspaceReadBounded);
         let response = tokio::spawn(async move {
             let _connection = connection;
             read_workspace_bounded(&mut writer, filesystem_permit, response_permit, move || {

@@ -1,13 +1,23 @@
 use std::io::{self, Read, Seek, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
+#[cfg(any(test, feature = "test-fixtures", target_os = "macos"))]
 use std::path::Path;
 
 use anyhow::Context;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use sha2::{Digest, Sha256};
 
+use crate::workspace_root::WorkspaceRoot;
+
 /// A file secret, inside the workspace, with its mode from the start.
-pub fn write_file(workspace: &Path, rel: &str, mode: u32, value: &str) -> anyhow::Result<()> {
+pub fn write_file(
+    workspace: &WorkspaceRoot,
+    rel: &str,
+    mode: u32,
+    value: &str,
+) -> anyhow::Result<()> {
     with_secret_parent(workspace, rel, true, |parent, name| {
         write_file_at(parent, name, mode, value)
     })
@@ -15,7 +25,7 @@ pub fn write_file(workspace: &Path, rel: &str, mode: u32, value: &str) -> anyhow
 
 /// Remove a file secret without resolving any part of its recorded path through
 /// a symlink.
-pub fn remove_file(workspace: &Path, rel: &str) -> anyhow::Result<()> {
+pub fn remove_file(workspace: &WorkspaceRoot, rel: &str) -> anyhow::Result<()> {
     with_secret_parent(workspace, rel, false, remove_file_at)
 }
 
@@ -23,13 +33,13 @@ pub fn remove_file(workspace: &Path, rel: &str) -> anyhow::Result<()> {
 /// directory remains the operation's parent even if the machine renames it and
 /// puts a symlink in its old place.
 fn with_secret_parent<T>(
-    workspace: &Path,
+    workspace: &WorkspaceRoot,
     rel: &str,
     create: bool,
     operation: impl FnOnce(&std::os::fd::OwnedFd, &str) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     use anyhow::Context;
-    use rustix::fs::{Mode, OFlags};
+    use rustix::fs::Mode;
 
     let parts: Vec<_> = rel.split('/').collect();
     anyhow::ensure!(
@@ -41,27 +51,62 @@ fn with_secret_parent<T>(
     );
     let (&name, parents) = parts.split_last().expect("a valid path has a file name");
 
-    let directory_flags =
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut parent = rustix::fs::open(workspace, directory_flags, Mode::empty())
-        .with_context(|| format!("opening workspace {}", workspace.display()))?;
+    let mut parent = workspace.duplicate()?;
     for component in parents {
-        match rustix::fs::openat(&parent, *component, directory_flags, Mode::empty()) {
+        match open_directory_component(workspace, &parent, component) {
             Ok(next) => parent = next,
-            Err(e) if create && e == rustix::io::Errno::NOENT => {
+            Err(e)
+                if create
+                    && e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+            {
                 match rustix::fs::mkdirat(&parent, *component, Mode::from(0o777)) {
                     Ok(()) => {}
                     // The machine may have created the entry after openat.
                     Err(e) if e == rustix::io::Errno::EXIST => {}
                     Err(e) => return Err(e).context("creating a secret file directory"),
                 }
-                parent = rustix::fs::openat(&parent, *component, directory_flags, Mode::empty())
+                parent = open_directory_component(workspace, &parent, component)
                     .context("opening a newly created secret file directory")?;
             }
             Err(e) => return Err(e).context("opening a secret file directory"),
         }
     }
     operation(&parent, name)
+}
+
+#[cfg(target_os = "linux")]
+fn open_directory_component(
+    _workspace: &WorkspaceRoot,
+    parent: &OwnedFd,
+    component: &str,
+) -> anyhow::Result<OwnedFd> {
+    use rustix::fs::ResolveFlags;
+
+    rustix::fs::openat2(
+        parent,
+        component,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+    )
+    .context("opening a workspace directory")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_directory_component(
+    workspace: &WorkspaceRoot,
+    parent: &OwnedFd,
+    component: &str,
+) -> anyhow::Result<OwnedFd> {
+    let fd = rustix::fs::openat(
+        parent,
+        component,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .context("opening a workspace directory")?;
+    workspace.attest_descriptor(&fd)?;
+    Ok(fd)
 }
 
 /// Atomically put a new regular file at `name`. `renameat` replaces the final
@@ -114,9 +159,9 @@ fn remove_file_at(parent: &std::os::fd::OwnedFd, name: &str) -> anyhow::Result<(
 
 /// Read a bounded regular file through opened directories, never through a
 /// symlink out of the workspace.
-pub fn read_file(workspace: &Path, rel: &str, max: usize) -> anyhow::Result<Vec<u8>> {
+pub fn read_file(workspace: &WorkspaceRoot, rel: &str, max: usize) -> anyhow::Result<Vec<u8>> {
     with_secret_parent(workspace, rel, false, |parent, name| {
-        let (fd, stat) = open_regular_at(parent, name)?;
+        let (fd, stat) = open_regular_at(workspace, parent, name)?;
         read_bounded(fd, &stat, max)
     })
 }
@@ -133,8 +178,22 @@ pub enum ConditionalWrite {
 /// Atomically replace or create an editor-written regular file. Every lookup
 /// and mutation after opening `workspace` is relative to pinned directory
 /// descriptors. Symlinks and nested mounts are rejected rather than resolved.
-pub fn write_file_unconditionally(workspace: &Path, rel: &str, data: &[u8]) -> anyhow::Result<()> {
+pub fn write_file_unconditionally(
+    workspace: &WorkspaceRoot,
+    rel: &str,
+    data: &[u8],
+) -> anyhow::Result<()> {
     write_file_unconditionally_inner(workspace, rel, data, || {}, || {})
+}
+
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn write_file_unconditionally_on_fixture(
+    workspace: &Path,
+    rel: &str,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    write_file_unconditionally(&WorkspaceRoot::open_fixture(workspace)?, rel, data)
 }
 
 #[cfg(test)]
@@ -145,20 +204,21 @@ fn write_file_unconditionally_for_test(
     after_lookup: impl FnOnce(),
     after_commit: impl FnOnce(),
 ) -> anyhow::Result<()> {
-    write_file_unconditionally_inner(workspace, rel, data, after_lookup, after_commit)
+    let workspace = WorkspaceRoot::open_fixture(workspace)?;
+    write_file_unconditionally_inner(&workspace, rel, data, after_lookup, after_commit)
 }
 
 fn write_file_unconditionally_inner<AfterLookup: FnOnce(), AfterCommit: FnOnce()>(
-    workspace: &Path,
+    workspace: &WorkspaceRoot,
     rel: &str,
     data: &[u8],
     after_lookup: AfterLookup,
     after_commit: AfterCommit,
 ) -> anyhow::Result<()> {
-    let workspace = open_workspace(workspace)?;
-    let (parent, name) = open_parent_beneath(&workspace, rel)?;
+    let workspace_fd = workspace.duplicate()?;
+    let (parent, name) = open_parent_beneath(workspace, &workspace_fd, rel)?;
     let parent_stat = rustix::fs::fstat(&parent)?;
-    let initial = match stat_regular_at(&parent, &name, rel) {
+    let initial = match stat_regular_at(workspace, &parent, &name, rel) {
         Ok(stat) => Some(stat),
         Err(error)
             if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
@@ -194,7 +254,7 @@ fn write_file_unconditionally_inner<AfterLookup: FnOnce(), AfterCommit: FnOnce()
             same_file(initial, &displaced)
                 .context("editor write target changed before the atomic replacement")?;
         }
-        ensure_path_points_to_fd(&workspace, rel, &parent_stat, &replacement)?;
+        ensure_path_points_to_fd(workspace, &workspace_fd, rel, &parent_stat, &replacement)?;
         Ok(())
     })();
 
@@ -213,13 +273,6 @@ fn write_file_unconditionally_inner<AfterLookup: FnOnce(), AfterCommit: FnOnce()
     Ok(())
 }
 
-fn open_workspace(workspace: &Path) -> anyhow::Result<OwnedFd> {
-    let flags =
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    rustix::fs::open(workspace, flags, Mode::empty())
-        .with_context(|| format!("opening workspace {}", workspace.display()))
-}
-
 fn split_relative(rel: &str) -> anyhow::Result<(String, &str)> {
     let parts: Vec<_> = rel.split('/').collect();
     anyhow::ensure!(
@@ -233,14 +286,22 @@ fn split_relative(rel: &str) -> anyhow::Result<(String, &str)> {
     Ok((parents.join("/"), name))
 }
 
-fn open_parent_beneath(workspace: &OwnedFd, rel: &str) -> anyhow::Result<(OwnedFd, String)> {
+fn open_parent_beneath(
+    root: &WorkspaceRoot,
+    workspace: &OwnedFd,
+    rel: &str,
+) -> anyhow::Result<(OwnedFd, String)> {
     let (parents, name) = split_relative(rel)?;
-    let parent = open_directory_beneath(workspace, &parents)?;
+    let parent = open_directory_beneath(root, workspace, &parents)?;
     Ok((parent, name.to_owned()))
 }
 
 #[cfg(target_os = "linux")]
-fn open_directory_beneath(workspace: &OwnedFd, rel: &str) -> anyhow::Result<OwnedFd> {
+fn open_directory_beneath(
+    _root: &WorkspaceRoot,
+    workspace: &OwnedFd,
+    rel: &str,
+) -> anyhow::Result<OwnedFd> {
     use rustix::fs::ResolveFlags;
 
     if rel.is_empty() {
@@ -258,8 +319,11 @@ fn open_directory_beneath(workspace: &OwnedFd, rel: &str) -> anyhow::Result<Owne
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_directory_beneath(workspace: &OwnedFd, rel: &str) -> anyhow::Result<OwnedFd> {
-    let root = rustix::fs::fstat(workspace)?;
+fn open_directory_beneath(
+    root: &WorkspaceRoot,
+    workspace: &OwnedFd,
+    rel: &str,
+) -> anyhow::Result<OwnedFd> {
     let mut current = rustix::io::fcntl_dupfd_cloexec(workspace, 0)?;
     if rel.is_empty() {
         return Ok(current);
@@ -269,17 +333,18 @@ fn open_directory_beneath(workspace: &OwnedFd, rel: &str) -> anyhow::Result<Owne
     for component in rel.split('/') {
         let next = rustix::fs::openat(&current, component, flags, Mode::empty())
             .context("opening editor write parent beneath the workspace")?;
-        let stat = rustix::fs::fstat(&next)?;
-        anyhow::ensure!(
-            stat.st_dev == root.st_dev,
-            "editor write parent crosses a workspace mount boundary"
-        );
+        root.attest_descriptor(&next)?;
         current = next;
     }
     Ok(current)
 }
 
-fn stat_regular_at(parent: &OwnedFd, name: &str, rel: &str) -> anyhow::Result<Stat> {
+fn stat_regular_at(
+    _workspace: &WorkspaceRoot,
+    parent: &OwnedFd,
+    name: &str,
+    rel: &str,
+) -> anyhow::Result<Stat> {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::ResolveFlags;
@@ -299,12 +364,19 @@ fn stat_regular_at(parent: &OwnedFd, name: &str, rel: &str) -> anyhow::Result<St
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        const O_EVTONLY: u32 = 0x0000_8000;
+        let pinned = rustix::fs::openat(
+            parent,
+            name,
+            OFlags::from_bits_retain(O_EVTONLY)
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        _workspace.attest_descriptor(&pinned)?;
+        let stat = rustix::fs::fstat(&pinned)?;
         ensure_editor_target_regular(&stat, rel)?;
-        anyhow::ensure!(
-            stat.st_dev == rustix::fs::fstat(parent)?.st_dev,
-            "editor write target crosses a workspace mount boundary"
-        );
         Ok(stat)
     }
 }
@@ -393,12 +465,13 @@ fn create_without_replacing(
 }
 
 fn ensure_path_points_to_fd(
+    root: &WorkspaceRoot,
     workspace: &OwnedFd,
     rel: &str,
     expected_parent: &Stat,
     expected_target: &Stat,
 ) -> anyhow::Result<()> {
-    let (parent, name) = open_parent_beneath(workspace, rel)?;
+    let (parent, name) = open_parent_beneath(root, workspace, rel)?;
     same_object(expected_parent, &rustix::fs::fstat(&parent)?)
         .context("editor write target parent changed while committing")?;
     let target = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -426,7 +499,7 @@ fn rollback_editor_exchange(parent: &OwnedFd, name: &str, temporary: &str, repla
 /// pinned descriptors. An atomic exchange makes the object displaced at the
 /// commit point available for a second identity and content check.
 pub fn write_file_if_hash(
-    workspace: &Path,
+    workspace: &WorkspaceRoot,
     rel: &str,
     expected: &str,
     data: &[u8],
@@ -438,7 +511,6 @@ pub fn write_file_if_hash(
         data,
         ConditionalWriteOptions {
             max: WRITE_HASH_MAX,
-            mount_attestation: attest_nodev_mount,
             after_hash: || {},
             after_exchange: || {},
         },
@@ -446,20 +518,20 @@ pub fn write_file_if_hash(
 }
 
 #[cfg(feature = "test-fixtures")]
-pub(crate) fn write_file_if_hash_on_nodev_fixture(
+#[doc(hidden)]
+pub fn write_file_if_hash_on_fixture(
     workspace: &Path,
     rel: &str,
     expected: &str,
     data: &[u8],
 ) -> anyhow::Result<ConditionalWrite> {
     write_file_if_hash_inner(
-        workspace,
+        &WorkspaceRoot::open_fixture(workspace)?,
         rel,
         expected,
         data,
         ConditionalWriteOptions {
             max: WRITE_HASH_MAX,
-            mount_attestation: accept_fixture_mount,
             after_hash: || {},
             after_exchange: || {},
         },
@@ -476,6 +548,28 @@ pub(crate) fn write_file_if_hash_for_test(
     after_hash: impl FnOnce(),
     after_exchange: impl FnOnce(),
 ) -> anyhow::Result<ConditionalWrite> {
+    let workspace = WorkspaceRoot::open_fixture(workspace)?;
+    write_file_if_hash_inner(
+        &workspace,
+        rel,
+        expected,
+        data,
+        ConditionalWriteOptions {
+            max,
+            after_hash,
+            after_exchange,
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn write_file_if_hash_with_root_for_test(
+    workspace: &WorkspaceRoot,
+    rel: &str,
+    expected: &str,
+    data: &[u8],
+    max: usize,
+) -> anyhow::Result<ConditionalWrite> {
     write_file_if_hash_inner(
         workspace,
         rel,
@@ -483,45 +577,20 @@ pub(crate) fn write_file_if_hash_for_test(
         data,
         ConditionalWriteOptions {
             max,
-            mount_attestation: accept_fixture_mount,
-            after_hash,
-            after_exchange,
+            after_hash: || {},
+            after_exchange: || {},
         },
     )
 }
 
 struct ConditionalWriteOptions<AfterHash, AfterExchange> {
     max: usize,
-    mount_attestation: MountAttestation,
     after_hash: AfterHash,
     after_exchange: AfterExchange,
 }
 
-type MountAttestation = fn(&OwnedFd) -> anyhow::Result<()>;
-
-#[cfg(target_os = "macos")]
-fn attest_nodev_mount(fd: &OwnedFd) -> anyhow::Result<()> {
-    const MNT_NODEV: u32 = 0x0000_0010;
-    let filesystem = rustix::fs::fstatfs(fd)?;
-    anyhow::ensure!(
-        filesystem.f_flags as u32 & MNT_NODEV != 0,
-        "workspace filesystem isn't mounted nodev"
-    );
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn attest_nodev_mount(_: &OwnedFd) -> anyhow::Result<()> {
-    Ok(())
-}
-
-#[cfg(any(test, feature = "test-fixtures"))]
-fn accept_fixture_mount(_: &OwnedFd) -> anyhow::Result<()> {
-    Ok(())
-}
-
 fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
-    workspace: &Path,
+    workspace: &WorkspaceRoot,
     rel: &str,
     expected: &str,
     data: &[u8],
@@ -529,13 +598,12 @@ fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
 ) -> anyhow::Result<ConditionalWrite> {
     let ConditionalWriteOptions {
         max,
-        mount_attestation,
         after_hash,
         after_exchange,
     } = options;
     with_secret_parent(workspace, rel, false, |parent, name| {
         let parent_stat = rustix::fs::fstat(parent)?;
-        let (fd, initial) = match open_regular_at_for_write(parent, name, mount_attestation) {
+        let (fd, initial) = match open_regular_at_for_write(workspace, parent, name) {
             Ok(opened) => opened,
             Err(error)
                 if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
@@ -586,16 +654,15 @@ fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
 }
 
 fn open_regular_at_for_write(
+    workspace: &WorkspaceRoot,
     parent: &OwnedFd,
     name: &str,
-    mount_attestation: MountAttestation,
 ) -> anyhow::Result<(OwnedFd, Stat)> {
     #[cfg(target_os = "macos")]
-    return open_regular_at_darwin(parent, name, mount_attestation);
+    return open_regular_at_darwin(workspace, parent, name);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = mount_attestation;
-        open_regular_at(parent, name)
+        open_regular_at(workspace, parent, name)
     }
 }
 
@@ -719,7 +786,7 @@ fn exchange(_parent: &OwnedFd, _left: &str, _right: &str) -> anyhow::Result<()> 
 }
 
 fn ensure_path_points_to(
-    workspace: &Path,
+    workspace: &WorkspaceRoot,
     rel: &str,
     expected_parent: &Stat,
     expected_target: &Stat,
@@ -778,36 +845,39 @@ fn read_bounded(fd: OwnedFd, stat: &Stat, max: usize) -> anyhow::Result<Vec<u8>>
 }
 
 #[cfg(target_os = "linux")]
-fn open_regular_at(parent: &OwnedFd, name: &str) -> anyhow::Result<(OwnedFd, Stat)> {
-    let pinned = rustix::fs::openat(
+fn open_regular_at(
+    _workspace: &WorkspaceRoot,
+    parent: &OwnedFd,
+    name: &str,
+) -> anyhow::Result<(OwnedFd, Stat)> {
+    use rustix::fs::ResolveFlags;
+
+    let readable = rustix::fs::openat2(
         parent,
         name,
-        OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
     )?;
-    let stat = rustix::fs::fstat(&pinned)?;
+    let stat = rustix::fs::fstat(&readable)?;
     ensure_regular(&stat)?;
-    let path = Path::new("/proc/self/fd").join(pinned.as_raw_fd().to_string());
-    let readable = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .context("reopening pinned workspace input")?;
-    same_file(&stat, &rustix::fs::fstat(&readable)?)?;
     Ok((readable, stat))
 }
 
 #[cfg(target_os = "macos")]
-fn open_regular_at(parent: &OwnedFd, name: &str) -> anyhow::Result<(OwnedFd, Stat)> {
-    open_regular_at_darwin(parent, name, attest_nodev_mount)
+fn open_regular_at(
+    workspace: &WorkspaceRoot,
+    parent: &OwnedFd,
+    name: &str,
+) -> anyhow::Result<(OwnedFd, Stat)> {
+    open_regular_at_darwin(workspace, parent, name)
 }
 
 #[cfg(target_os = "macos")]
 fn open_regular_at_darwin(
+    workspace: &WorkspaceRoot,
     parent: &OwnedFd,
     name: &str,
-    mount_attestation: MountAttestation,
 ) -> anyhow::Result<(OwnedFd, Stat)> {
     // Darwin has no O_PATH. Check the pinned parent mount before touching the
     // final entry. XNU's MNT_NODEV check then rejects a device node before its
@@ -815,7 +885,7 @@ fn open_regular_at_darwin(
     // O_NONBLOCK keeps FIFO lookup from waiting for a peer. /dev/fd reopens
     // that pinned vnode, not the mutable directory entry.
     const O_EVTONLY: u32 = 0x0000_8000;
-    mount_attestation(parent)?;
+    workspace.attest_descriptor(parent)?;
     let pinned = rustix::fs::openat(
         parent,
         name,
@@ -824,7 +894,7 @@ fn open_regular_at_darwin(
     )?;
     let stat = rustix::fs::fstat(&pinned)?;
     ensure_regular(&stat)?;
-    mount_attestation(&pinned)?;
+    workspace.attest_descriptor(&pinned)?;
     let path = Path::new("/dev/fd").join(pinned.as_raw_fd().to_string());
     let readable = rustix::fs::open(
         path,
@@ -838,17 +908,22 @@ fn open_regular_at_darwin(
 
 #[cfg(test)]
 fn read_file_for_test(workspace: &Path, rel: &str, max: usize) -> anyhow::Result<Vec<u8>> {
+    let workspace = WorkspaceRoot::open_fixture(workspace)?;
     #[cfg(target_os = "macos")]
-    return with_secret_parent(workspace, rel, false, |parent, name| {
-        let (fd, stat) = open_regular_at_darwin(parent, name, accept_fixture_mount)?;
+    return with_secret_parent(&workspace, rel, false, |parent, name| {
+        let (fd, stat) = open_regular_at_darwin(&workspace, parent, name)?;
         read_bounded(fd, &stat, max)
     });
     #[cfg(not(target_os = "macos"))]
-    read_file(workspace, rel, max)
+    read_file(&workspace, rel, max)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn open_regular_at(parent: &OwnedFd, name: &str) -> anyhow::Result<(OwnedFd, Stat)> {
+fn open_regular_at(
+    _workspace: &WorkspaceRoot,
+    parent: &OwnedFd,
+    name: &str,
+) -> anyhow::Result<(OwnedFd, Stat)> {
     let readable = rustix::fs::openat(
         parent,
         name,
@@ -889,6 +964,18 @@ fn same_object(expected: &Stat, actual: &Stat) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn fixture(path: &Path) -> WorkspaceRoot {
+        WorkspaceRoot::open_fixture(path).unwrap()
+    }
+
+    fn write_file_unconditionally_for_fixture(
+        path: &Path,
+        rel: &str,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        write_file_unconditionally(&fixture(path), rel, data)
+    }
+
     #[test]
     fn file_secrets_never_follow_symlinks_or_parent_traversal() {
         let root = std::env::temp_dir().join(format!("anastro-guest-io-{}", std::process::id()));
@@ -896,15 +983,16 @@ mod tests {
         std::fs::create_dir_all(root.join("workspace")).unwrap();
         std::fs::create_dir_all(root.join("outside")).unwrap();
         let ws = root.join("workspace");
+        let workspace = fixture(&ws);
         std::fs::write(root.join("outside/secret"), "outside").unwrap();
         std::os::unix::fs::symlink(root.join("outside"), ws.join("linked")).unwrap();
-        assert!(write_file(&ws, "linked/secret", 0o600, "no").is_err());
-        assert!(read_file(&ws, "linked/secret", 1024).is_err());
-        assert!(write_file(&ws, "../outside/secret", 0o600, "no").is_err());
+        assert!(write_file(&workspace, "linked/secret", 0o600, "no").is_err());
+        assert!(read_file(&workspace, "linked/secret", 1024).is_err());
+        assert!(write_file(&workspace, "../outside/secret", 0o600, "no").is_err());
         std::os::unix::fs::symlink(root.join("outside/secret"), ws.join("secret")).unwrap();
-        write_file(&ws, "secret", 0o640, "inside").unwrap();
+        write_file(&workspace, "secret", 0o640, "inside").unwrap();
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(read_file(&ws, "secret", 1024).unwrap(), b"inside");
+        assert_eq!(read_file(&workspace, "secret", 1024).unwrap(), b"inside");
         assert_eq!(
             std::fs::read(root.join("outside/secret")).unwrap(),
             b"outside"
@@ -918,8 +1006,68 @@ mod tests {
                 & 0o777,
             0o640
         );
-        remove_file(&ws, "secret").unwrap();
+        remove_file(&workspace, "secret").unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_operation_stays_on_the_pinned_root_after_path_replacement() {
+        let parent = tempfile::tempdir().unwrap();
+        let workspace_path = parent.path().join("workspace");
+        let original_path = parent.path().join("original-workspace");
+        std::fs::create_dir_all(workspace_path.join("dir")).unwrap();
+        std::fs::write(workspace_path.join("read"), b"original").unwrap();
+        std::fs::write(workspace_path.join("remove"), b"original").unwrap();
+        std::fs::write(workspace_path.join("conditional"), b"old").unwrap();
+        std::fs::write(workspace_path.join("editor"), b"old").unwrap();
+        let workspace = fixture(&workspace_path);
+
+        std::fs::rename(&workspace_path, &original_path).unwrap();
+        std::fs::create_dir_all(workspace_path.join("dir")).unwrap();
+        for name in ["read", "remove", "conditional", "editor"] {
+            std::fs::write(workspace_path.join(name), b"OUTSIDE").unwrap();
+        }
+        std::fs::write(workspace_path.join("dir/secret"), b"OUTSIDE").unwrap();
+
+        assert_eq!(read_file(&workspace, "read", 64).unwrap(), b"original");
+        write_file(&workspace, "dir/secret", 0o600, "pinned").unwrap();
+        remove_file(&workspace, "remove").unwrap();
+        write_file_unconditionally(&workspace, "editor", b"pinned").unwrap();
+        assert_eq!(
+            write_file_if_hash_with_root_for_test(
+                &workspace,
+                "conditional",
+                &crate::files::sha256_hex(b"old"),
+                b"pinned",
+                64,
+            )
+            .unwrap(),
+            ConditionalWrite::Written
+        );
+
+        assert_eq!(
+            std::fs::read(original_path.join("dir/secret")).unwrap(),
+            b"pinned"
+        );
+        assert!(!original_path.join("remove").exists());
+        assert_eq!(
+            std::fs::read(original_path.join("editor")).unwrap(),
+            b"pinned"
+        );
+        assert_eq!(
+            std::fs::read(original_path.join("conditional")).unwrap(),
+            b"pinned"
+        );
+        for name in ["read", "remove", "conditional", "editor"] {
+            assert_eq!(
+                std::fs::read(workspace_path.join(name)).unwrap(),
+                b"OUTSIDE"
+            );
+        }
+        assert_eq!(
+            std::fs::read(workspace_path.join("dir/secret")).unwrap(),
+            b"OUTSIDE"
+        );
     }
 
     #[test]
@@ -953,11 +1101,9 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let path = workspace.path().join("input");
         std::fs::write(&path, vec![b'x'; 1024]).unwrap();
-        with_secret_parent(workspace.path(), "input", false, |parent, name| {
-            #[cfg(target_os = "macos")]
-            let (fd, stat) = open_regular_at_darwin(parent, name, accept_fixture_mount)?;
-            #[cfg(not(target_os = "macos"))]
-            let (fd, stat) = open_regular_at(parent, name)?;
+        let root = fixture(workspace.path());
+        with_secret_parent(&root, "input", false, |parent, name| {
+            let (fd, stat) = open_regular_at(&root, parent, name)?;
             std::fs::OpenOptions::new()
                 .append(true)
                 .open(&path)?
@@ -1015,10 +1161,10 @@ mod tests {
         let error = ensure_regular(&rustix::fs::stat("/dev/null").unwrap()).unwrap_err();
         assert_eq!(error.to_string(), "workspace input isn't a regular file");
         assert_eq!(
-            read_file(Path::new("/dev"), "null", 1)
+            read_file(&fixture(Path::new("/dev")), "null", 1)
                 .unwrap_err()
                 .to_string(),
-            "workspace filesystem isn't mounted nodev"
+            "workspace input isn't a regular file"
         );
     }
 
@@ -1029,9 +1175,10 @@ mod tests {
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(workspace.join("parent")).unwrap();
         std::fs::write(workspace.join("parent/input"), b"original").unwrap();
+        let root = fixture(&workspace);
 
-        with_secret_parent(&workspace, "parent/input", false, |parent, name| {
-            let (fd, stat) = open_regular_at_darwin(parent, name, accept_fixture_mount)?;
+        with_secret_parent(&root, "parent/input", false, |parent, name| {
+            let (fd, stat) = open_regular_at_darwin(&root, parent, name)?;
             std::fs::rename(workspace.join("parent"), workspace.join("old-parent"))?;
             std::fs::create_dir(workspace.join("parent"))?;
             std::fs::write(workspace.join("parent/input"), b"replacement")?;
@@ -1050,8 +1197,9 @@ mod tests {
     fn darwin_readable_descriptor_is_close_on_exec_and_mount_policy_fails_closed() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("input"), b"contents").unwrap();
-        with_secret_parent(workspace.path(), "input", false, |parent, name| {
-            let (fd, _) = open_regular_at_darwin(parent, name, accept_fixture_mount)?;
+        let root = fixture(workspace.path());
+        with_secret_parent(&root, "input", false, |parent, name| {
+            let (fd, _) = open_regular_at_darwin(&root, parent, name)?;
             let flags = rustix::io::fcntl_getfd(&fd)?;
             anyhow::ensure!(flags.contains(rustix::io::FdFlags::CLOEXEC));
             Ok(())
@@ -1060,11 +1208,11 @@ mod tests {
 
         let filesystem = rustix::fs::statfs(workspace.path()).unwrap();
         if filesystem.f_flags as u32 & 0x10 == 0 {
-            assert_eq!(
-                read_file(workspace.path(), "input", 1024)
-                    .unwrap_err()
-                    .to_string(),
-                "workspace filesystem isn't mounted nodev"
+            let error = WorkspaceRoot::open_production(workspace.path()).unwrap_err();
+            assert!(
+                error.to_string().contains("workspace mount is missing")
+                    || error.to_string().contains("workspace filesystem"),
+                "{error}"
             );
         }
     }
@@ -1082,11 +1230,11 @@ mod tests {
             return;
         }
 
-        let expected = data_encoding::HEXLOWER.encode(&Sha256::digest(b"old"));
-        let error = write_file_if_hash(workspace.path(), "input", &expected, b"new").unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "workspace filesystem isn't mounted nodev"
+        let error = WorkspaceRoot::open_production(workspace.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("workspace mount is missing")
+                || error.to_string().contains("workspace filesystem"),
+            "{error}"
         );
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
     }
@@ -1342,7 +1490,7 @@ mod tests {
         std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o751)).unwrap();
         std::fs::hard_link(&outside_file, &workspace_file).unwrap();
 
-        write_file_unconditionally(&workspace, "file", b"PWNED").unwrap();
+        write_file_unconditionally_for_fixture(&workspace, "file", b"PWNED").unwrap();
 
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE");
         assert_eq!(std::fs::read(&workspace_file).unwrap(), b"PWNED");
@@ -1443,15 +1591,19 @@ mod tests {
 
         let started = Instant::now();
         for _ in 0..100 {
-            assert!(write_file_unconditionally(workspace.path(), "fifo", b"PWNED").is_err());
+            assert!(
+                write_file_unconditionally_for_fixture(workspace.path(), "fifo", b"PWNED").is_err()
+            );
         }
         for name in ["socket", "directory", "symlink"] {
             assert!(
-                write_file_unconditionally(workspace.path(), name, b"PWNED").is_err(),
+                write_file_unconditionally_for_fixture(workspace.path(), name, b"PWNED").is_err(),
                 "{name}"
             );
         }
-        assert!(write_file_unconditionally(Path::new("/dev"), "null", b"PWNED").is_err());
+        assert!(
+            write_file_unconditionally_for_fixture(Path::new("/dev"), "null", b"PWNED").is_err()
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(
             std::fs::read(workspace.path().join("regular")).unwrap(),
@@ -1544,7 +1696,7 @@ mod tests {
         });
 
         for _ in 0..4096 {
-            let _ = write_file_unconditionally(&workspace, "parent/file", b"PWNED");
+            let _ = write_file_unconditionally_for_fixture(&workspace, "parent/file", b"PWNED");
         }
         stop.store(true, Ordering::Relaxed);
         attacker.join().unwrap();

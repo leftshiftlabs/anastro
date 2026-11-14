@@ -357,7 +357,7 @@ fn guest_existing_target_writes_work_through_the_dwfs_mount() {
     fs::write(&target, b"before").unwrap();
     let original = fs::metadata(&target).unwrap().ino();
 
-    anastro_guest::workspace_io::write_file_unconditionally(
+    anastro_guest::workspace_io::write_file_unconditionally_on_fixture(
         &root,
         "existing.txt",
         b"after editor save",
@@ -367,7 +367,7 @@ fn guest_existing_target_writes_work_through_the_dwfs_mount() {
     assert_ne!(fs::metadata(&target).unwrap().ino(), original);
 
     fs::write(&target, b"abc").unwrap();
-    let result = anastro_guest::workspace_io::write_file_if_hash(
+    let result = anastro_guest::workspace_io::write_file_if_hash_on_fixture(
         &root,
         "existing.txt",
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",

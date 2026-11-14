@@ -44,15 +44,32 @@ enum Role {
     Dwfsd(Box<anastro_dwfsd::Args>),
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    #[cfg(target_os = "linux")]
+    if let Role::Hostagent(args) = &cli.role {
+        let preparation = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        preparation.block_on(anastro_hostagent::prepare_linux_storage(args))?;
+        drop(preparation);
+        anastro_hostagent::lock_linux_storage(args)?;
+    }
+
     anastro_telemetry::init(cli.log_json);
     // reqwest is built with `rustls-no-provider` (anastroctl picks ring), and
     // features are shared across the workspace: every client needs a provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    match cli.role {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli.role))
+}
+
+async fn run(role: Role) -> anyhow::Result<()> {
+    match role {
         Role::Apid(args) => apid::run(*args).await,
         Role::Relay(args) => relay::run(args).await,
         Role::Machined(args) => machined::run(*args).await,

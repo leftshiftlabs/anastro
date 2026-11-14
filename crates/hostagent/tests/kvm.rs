@@ -311,10 +311,12 @@ async fn machines_on_kvm() {
         })
         .next()
         .expect("the capped VM filesystem mount");
-    assert!(
-        vm_options.split(',').any(|option| option == "nodev"),
-        "VM storage isn't mounted nodev: {vm_options}"
-    );
+    for required in anastro_agent_proto::WORKSPACE_MOUNT_POLICY {
+        assert!(
+            vm_options.split(',').any(|option| option == required),
+            "VM storage is missing {required}: {vm_options}"
+        );
+    }
 
     // A machine.
     let m = Uuid::new_v4();
@@ -362,16 +364,21 @@ async fn machines_on_kvm() {
     let (out, _, _) = sh(&client, m, "grep -E ' /(rw|workspace) ' /proc/mounts").await;
     assert!(out.contains("/dev/vdb /rw ext4"), "{out}");
     assert!(out.contains("workspace /workspace virtiofs"), "{out}");
-    assert!(
-        out.lines().any(|line| {
+    let workspace_options = out
+        .lines()
+        .find_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
-            fields.get(1) == Some(&"/workspace")
-                && fields
-                    .get(3)
-                    .is_some_and(|options| options.split(',').any(|option| option == "nodev"))
-        }),
-        "workspace isn't mounted nodev: {out}"
-    );
+            (fields.get(1) == Some(&"/workspace")).then(|| *fields.get(3).unwrap())
+        })
+        .expect("workspace mount options");
+    for required in anastro_agent_proto::WORKSPACE_MOUNT_POLICY {
+        assert!(
+            workspace_options
+                .split(',')
+                .any(|option| option == required),
+            "workspace is missing {required}: {out}"
+        );
+    }
     sh(
         &client,
         m,
