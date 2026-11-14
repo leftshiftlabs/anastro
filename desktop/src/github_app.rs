@@ -272,11 +272,6 @@ mod tests {
             assert!(completed.lock().unwrap().is_none());
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     fn back(s: &str) -> Option<String> {
         link_return(&Url::parse(s).unwrap())
