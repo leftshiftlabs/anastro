@@ -545,15 +545,26 @@ pub fn bless_release(
     floor_path: &Path,
     booted_uki: &Path,
 ) -> anyhow::Result<()> {
-    bless_release_inner(current_metadata, floor_path, booted_uki, false)
+    let mut sync_parent = sync_directory;
+    bless_release_inner(
+        current_metadata,
+        floor_path,
+        booted_uki,
+        false,
+        &mut sync_parent,
+    )
 }
 
-fn bless_release_inner(
+fn bless_release_inner<F>(
     current_metadata: &Path,
     floor_path: &Path,
     booted_uki: &Path,
     simulate_storage_full: bool,
-) -> anyhow::Result<()> {
+    sync_parent: &mut F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(&OwnedFd) -> io::Result<()>,
+{
     use rustix::fs::{FileType, FlockOperation, Mode, OFlags};
     use std::io::Write as _;
 
@@ -618,6 +629,7 @@ fn bless_release_inner(
                 next.epoch,
                 next.generation
             );
+            sync_parent(&parent).context("syncing release floor directory")?;
             return Ok(());
         }
     }
@@ -653,7 +665,7 @@ fn bless_release_inner(
         anyhow::ensure!(stat.st_nlink == 1, "new release floor has hard links");
         rustix::fs::renameat(&parent, temporary.as_str(), &parent, RELEASE_FLOOR_FILE)
             .context("publishing release floor")?;
-        sync_directory(&parent).context("syncing release floor directory")?;
+        sync_parent(&parent).context("syncing release floor directory")?;
         Ok(())
     })();
     if result.is_err() {
@@ -2643,6 +2655,7 @@ fn remove_secure_test_contents(directory: &OwnedFd) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Write as _;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
@@ -2844,6 +2857,114 @@ mod tests {
     }
 
     #[test]
+    fn retry_syncs_a_visible_equal_floor_after_post_rename_sync_failure() {
+        use rustix::fs::FlockOperation;
+
+        let root = SecureTestDirectory::create().unwrap();
+        let (current, floor, booted) = blessing_fixture(&root, "2", 3, 8, b"booted-uki");
+        let attempts = Cell::new(0);
+        let failures_remaining = Cell::new(1);
+        let mut sync_parent = |directory: &OwnedFd| {
+            attempts.set(attempts.get() + 1);
+
+            // The exclusive lock must cover the durability proof on both the
+            // publishing attempt and the equal-floor retry.
+            let contender = open_release_floor_parent(&floor).unwrap();
+            assert!(
+                rustix::fs::flock(&contender, FlockOperation::NonBlockingLockExclusive).is_err()
+            );
+
+            if failures_remaining.get() > 0 {
+                failures_remaining.set(failures_remaining.get() - 1);
+                Err(io::Error::from_raw_os_error(
+                    rustix::io::Errno::IO.raw_os_error(),
+                ))
+            } else {
+                sync_directory(directory)
+            }
+        };
+
+        let error =
+            bless_release_inner(&current, &floor, &booted, false, &mut sync_parent).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("syncing release floor directory"),
+            "{error:#}"
+        );
+        assert_eq!(attempts.get(), 1);
+        let visible = read_blessed_release_floor(&floor).unwrap().unwrap();
+        assert_eq!(visible.order(), order(3, 8));
+
+        // This models reopening after the failed call or a crash. The visible
+        // equal floor is not success until the parent directory sync succeeds.
+        bless_release_inner(&current, &floor, &booted, false, &mut sync_parent).unwrap();
+        assert_eq!(attempts.get(), 2);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
+    fn repeated_equal_floor_sync_failures_remain_errors() {
+        let root = SecureTestDirectory::create().unwrap();
+        let (current, floor, booted) = blessing_fixture(&root, "2", 3, 8, b"booted-uki");
+        let attempts = Cell::new(0);
+        let failures_remaining = Cell::new(2);
+        let mut sync_parent = |directory: &OwnedFd| {
+            attempts.set(attempts.get() + 1);
+            if failures_remaining.get() > 0 {
+                failures_remaining.set(failures_remaining.get() - 1);
+                Err(io::Error::from_raw_os_error(
+                    rustix::io::Errno::IO.raw_os_error(),
+                ))
+            } else {
+                sync_directory(directory)
+            }
+        };
+
+        for expected_attempts in 1..=2 {
+            let error = bless_release_inner(&current, &floor, &booted, false, &mut sync_parent)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("syncing release floor directory"),
+                "{error:#}"
+            );
+            assert_eq!(attempts.get(), expected_attempts);
+            assert!(read_blessed_release_floor(&floor).unwrap().is_some());
+        }
+
+        bless_release_inner(&current, &floor, &booted, false, &mut sync_parent).unwrap();
+        assert_eq!(attempts.get(), 3);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
+    fn conflicting_equal_floor_fails_before_directory_sync() {
+        let root = SecureTestDirectory::create().unwrap();
+        let (current, floor, booted) = blessing_fixture(&root, "2", 3, 8, b"booted-uki");
+        let conflicting = BlessedReleaseFloor {
+            format: 1,
+            version: "different".into(),
+            epoch: 3,
+            generation: 8,
+            uki_sha256: "f".repeat(64),
+        };
+        write_floor(&root.directory, &conflicting);
+        let attempts = Cell::new(0);
+        let mut sync_parent = |_directory: &OwnedFd| {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        };
+
+        let error =
+            bless_release_inner(&current, &floor, &booted, false, &mut sync_parent).unwrap_err();
+        assert!(error.to_string().contains("different boot artifacts"));
+        assert_eq!(attempts.get(), 0);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
     fn floor_symlinks_and_torn_state_fail_closed() {
         let root = SecureTestDirectory::create().unwrap();
         let (current, floor, booted) = blessing_fixture(&root, "2", 2, 2, b"uki");
@@ -2878,7 +2999,9 @@ mod tests {
         write_floor(&root.directory, &previous);
         let before = std::fs::read(&floor).unwrap();
 
-        let error = bless_release_inner(&current, &floor, &booted, true).unwrap_err();
+        let mut sync_parent = sync_directory;
+        let error =
+            bless_release_inner(&current, &floor, &booted, true, &mut sync_parent).unwrap_err();
         assert_eq!(
             error
                 .root_cause()
