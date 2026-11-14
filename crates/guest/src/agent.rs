@@ -46,17 +46,17 @@ const SWEEP: Duration = Duration::from_secs(5);
 /// How often a terminal's foreground process is looked at.
 const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 
-/// At most this many workspace mutations may occupy Tokio blocking threads.
-/// Acquiring a slot never waits, so a stuck filesystem cannot grow an
-/// unbounded queue of more work behind it.
-const WORKSPACE_MUTATION_LIMIT: usize = 4;
+/// At most this many workspace filesystem operations may occupy Tokio
+/// blocking threads. Acquiring a slot never waits, so a stuck filesystem
+/// cannot grow an unbounded queue of more work behind it.
+const WORKSPACE_FILESYSTEM_LIMIT: usize = 4;
 
 #[derive(Clone)]
-struct WorkspaceMutations {
+struct WorkspaceFilesystem {
     slots: Arc<tokio::sync::Semaphore>,
 }
 
-impl WorkspaceMutations {
+impl WorkspaceFilesystem {
     fn new(limit: usize) -> Self {
         assert!(limit > 0);
         Self {
@@ -64,43 +64,53 @@ impl WorkspaceMutations {
         }
     }
 
-    async fn run<T: Send + 'static>(
-        &self,
-        operation: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-    ) -> Result<T, WorkspaceMutationError> {
-        let permit = self
-            .slots
+    fn try_acquire(&self) -> Result<WorkspaceFilesystemPermit, WorkspaceFilesystemError> {
+        self.slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| WorkspaceMutationError::Busy)?;
+            .map(|permit| WorkspaceFilesystemPermit { permit })
+            .map_err(|_| WorkspaceFilesystemError::Busy)
+    }
+}
+
+struct WorkspaceFilesystemPermit {
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl WorkspaceFilesystemPermit {
+    async fn run<T: Send + 'static>(
+        self,
+        operation: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, WorkspaceFilesystemError> {
         match tokio::task::spawn_blocking(move || {
-            // A timed-out host request drops its JoinHandle, not the blocking
-            // syscall. Keep the slot until the syscall itself returns.
-            let _permit = permit;
+            // A cancelled, timed-out, or disconnected request drops its
+            // JoinHandle, not the blocking syscall. Keep the slot until the
+            // syscall itself returns.
+            let _permit = self.permit;
             operation()
         })
         .await
         {
-            Ok(result) => result.map_err(WorkspaceMutationError::Operation),
-            Err(error) => Err(WorkspaceMutationError::Join(error)),
+            Ok(result) => result.map_err(WorkspaceFilesystemError::Operation),
+            Err(error) => Err(WorkspaceFilesystemError::Join(error)),
         }
     }
 }
 
-impl Default for WorkspaceMutations {
+impl Default for WorkspaceFilesystem {
     fn default() -> Self {
-        Self::new(WORKSPACE_MUTATION_LIMIT)
+        Self::new(WORKSPACE_FILESYSTEM_LIMIT)
     }
 }
 
 #[derive(Debug)]
-enum WorkspaceMutationError {
+enum WorkspaceFilesystemError {
     Busy,
     Operation(anyhow::Error),
     Join(tokio::task::JoinError),
 }
 
-impl std::fmt::Display for WorkspaceMutationError {
+impl std::fmt::Display for WorkspaceFilesystemError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Busy => f.write_str("workspace filesystem is busy; retry later"),
@@ -126,7 +136,7 @@ const BROWSER_PROFILE: &str = "/Users/anastro/Library/Caches/anastro/browser";
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
     let browser = Arc::new(Browser::new(BROWSER_PROFILE, browser_env()));
-    let workspace_mutations = WorkspaceMutations::default();
+    let workspace_filesystem = WorkspaceFilesystem::default();
     #[cfg(target_os = "macos")]
     tokio::spawn(crate::gateway::run());
     tokio::spawn({
@@ -159,7 +169,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                     stream,
                     sessions.clone(),
                     browser.clone(),
-                    workspace_mutations.clone(),
+                    workspace_filesystem.clone(),
                     in_vm,
                 ));
             }
@@ -173,7 +183,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                     stream,
                     sessions.clone(),
                     browser.clone(),
-                    workspace_mutations.clone(),
+                    workspace_filesystem.clone(),
                     in_vm,
                 ));
             }
@@ -189,7 +199,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
     sessions: Sessions,
     browser: Arc<Browser>,
-    workspace_mutations: WorkspaceMutations,
+    workspace_filesystem: WorkspaceFilesystem,
     in_vm: bool,
 ) {
     let (mut r, mut w) = tokio::io::split(stream);
@@ -252,19 +262,27 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 Err(e) => reply_error(&mut w, format!("syncfs: {e}")).await,
             },
             GuestRequest::WriteFile(req) => {
+                let permit = match workspace_filesystem.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(error) => return reply_error(&mut w, error).await,
+                };
                 let path = req.path.clone();
-                let out = tokio::task::spawn_blocking(move || {
-                    crate::files::write(Path::new(WORKSPACE), &req)
-                })
-                .await?;
-                match out {
+                match permit
+                    .run(move || {
+                        crate::files::write(Path::new(WORKSPACE), &req).map_err(anyhow::Error::from)
+                    })
+                    .await
+                {
                     Ok(crate::files::Outcome::Written(done)) => {
                         write_frame(&mut w, &GuestEvent::Written(done)).await
                     }
                     Ok(crate::files::Outcome::Conflict(sha256)) => {
                         write_frame(&mut w, &GuestEvent::Conflict { sha256 }).await
                     }
-                    Err(e) => reply_error(&mut w, format!("writing {path}: {e}")).await,
+                    Err(WorkspaceFilesystemError::Operation(error)) => {
+                        reply_error(&mut w, format!("writing {path}: {error}")).await
+                    }
+                    Err(error) => reply_error(&mut w, error).await,
                 }
             }
             GuestRequest::Browser => match browser.connect().await {
@@ -306,7 +324,11 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 mode,
                 content,
             } => {
-                match workspace_mutations
+                let permit = match workspace_filesystem.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(error) => return reply_error(&mut w, error).await,
+                };
+                match permit
                     .run(move || {
                         crate::workspace_io::write_file(Path::new(WORKSPACE), &path, mode, &content)
                     })
@@ -317,7 +339,11 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 }
             }
             GuestRequest::WorkspaceRemove { path } => {
-                match workspace_mutations
+                let permit = match workspace_filesystem.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(error) => return reply_error(&mut w, error).await,
+                };
+                match permit
                     .run(move || crate::workspace_io::remove_file(Path::new(WORKSPACE), &path))
                     .await
                 {
@@ -806,9 +832,15 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
+    use anastro_agent_proto::WriteFile;
+    use anastro_agent_proto::guest::{GuestEvent, GuestRequest, read_frame, write_frame};
     use tokio::time::timeout;
 
-    use super::{WORKSPACE_MUTATION_LIMIT, WorkspaceMutationError, WorkspaceMutations};
+    use super::{
+        WORKSPACE_FILESYSTEM_LIMIT, WorkspaceFilesystem, WorkspaceFilesystemError, handle,
+    };
+    use crate::browser::Browser;
+    use crate::session::Sessions;
 
     #[derive(Clone)]
     struct BlockingGate(Arc<(Mutex<bool>, Condvar)>);
@@ -840,16 +872,53 @@ mod tests {
         }
     }
 
+    struct RetainedPayload {
+        bytes: Vec<u8>,
+        retained: Arc<AtomicUsize>,
+    }
+
+    impl RetainedPayload {
+        fn new(bytes: Vec<u8>, retained: Arc<AtomicUsize>, maximum: Arc<AtomicUsize>) -> Self {
+            let now = retained.fetch_add(1, Ordering::SeqCst) + 1;
+            maximum.fetch_max(now, Ordering::SeqCst);
+            Self { bytes, retained }
+        }
+    }
+
+    impl Drop for RetainedPayload {
+        fn drop(&mut self) {
+            self.retained.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn logical_write(
+        filesystem: &WorkspaceFilesystem,
+        payload: RetainedPayload,
+        ran: Arc<AtomicBool>,
+    ) -> Result<(), WorkspaceFilesystemError> {
+        // This mirrors the request handlers: admission happens before the
+        // payload is captured by a closure that can enter Tokio's blocking
+        // pool. A rejected request drops its payload on return.
+        let permit = filesystem.try_acquire()?;
+        permit
+            .run(move || {
+                std::hint::black_box(payload.bytes.len());
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn blocked_mutation_does_not_block_runtime_and_keeps_its_slot_when_cancelled() {
-        let mutations = WorkspaceMutations::new(1);
+    async fn blocked_write_does_not_block_runtime_and_keeps_its_slot_when_cancelled() {
+        let filesystem = WorkspaceFilesystem::new(1);
         let gate = BlockingGate::new();
         let worker_gate = gate.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let permit = filesystem.try_acquire().expect("write is admitted");
         let task = tokio::spawn({
-            let mutations = mutations.clone();
             async move {
-                mutations
+                permit
                     .run(move || {
                         started_tx.send(()).expect("test is listening");
                         worker_gate.wait();
@@ -870,17 +939,23 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(matches!(
-            mutations.run(|| Ok(())).await,
-            Err(WorkspaceMutationError::Busy)
+            filesystem.try_acquire(),
+            Err(WorkspaceFilesystemError::Busy)
         ));
 
         gate.open();
         timeout(Duration::from_secs(1), async {
             loop {
-                match mutations.run(|| Ok(())).await {
-                    Ok(()) => break,
-                    Err(WorkspaceMutationError::Busy) => tokio::task::yield_now().await,
-                    Err(error) => panic!("unexpected workspace mutation error: {error}"),
+                match filesystem.try_acquire() {
+                    Ok(permit) => {
+                        permit
+                            .run(|| Ok(()))
+                            .await
+                            .expect("released slot accepts a write");
+                        break;
+                    }
+                    Err(WorkspaceFilesystemError::Busy) => tokio::task::yield_now().await,
+                    Err(error) => panic!("unexpected workspace filesystem error: {error}"),
                 }
             }
         })
@@ -889,26 +964,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mutation_limit_rejects_overload_without_exceeding_the_bound() {
-        const OVERLOAD: usize = 32;
+    async fn write_overload_above_tokios_pool_limit_is_bounded_without_retaining_payloads() {
+        const LOGICAL_REQUESTS: usize = 1024;
+        const PAYLOAD_BYTES: usize = 64 << 10;
 
-        let mutations = WorkspaceMutations::default();
+        let filesystem = WorkspaceFilesystem::default();
         let gate = BlockingGate::new();
         let active = Arc::new(AtomicUsize::new(0));
-        let maximum = Arc::new(AtomicUsize::new(0));
+        let maximum_active = Arc::new(AtomicUsize::new(0));
+        let retained = Arc::new(AtomicUsize::new(0));
+        let maximum_retained = Arc::new(AtomicUsize::new(0));
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut admitted = Vec::new();
-        for _ in 0..WORKSPACE_MUTATION_LIMIT {
-            let mutations = mutations.clone();
+        for _ in 0..WORKSPACE_FILESYSTEM_LIMIT {
+            let permit = filesystem.try_acquire().expect("write is admitted");
             let gate = gate.clone();
             let active = active.clone();
-            let maximum = maximum.clone();
+            let maximum_active = maximum_active.clone();
             let started_tx = started_tx.clone();
+            let payload = RetainedPayload::new(
+                vec![0xa5; PAYLOAD_BYTES],
+                retained.clone(),
+                maximum_retained.clone(),
+            );
             admitted.push(tokio::spawn(async move {
-                mutations
+                permit
                     .run(move || {
+                        std::hint::black_box(payload.bytes.len());
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        maximum.fetch_max(now, Ordering::SeqCst);
+                        maximum_active.fetch_max(now, Ordering::SeqCst);
                         started_tx.send(()).expect("test is listening");
                         gate.wait();
                         active.fetch_sub(1, Ordering::SeqCst);
@@ -917,62 +1001,144 @@ mod tests {
                     .await
             }));
         }
-        for _ in 0..WORKSPACE_MUTATION_LIMIT {
+        for _ in 0..WORKSPACE_FILESYSTEM_LIMIT {
             started_rx.recv().await.expect("admitted operation started");
         }
 
         let overload_ran = Arc::new(AtomicBool::new(false));
-        let rejected = (0..OVERLOAD)
-            .map(|_| {
-                let mutations = mutations.clone();
-                let overload_ran = overload_ran.clone();
-                tokio::spawn(async move {
-                    mutations
-                        .run(move || {
-                            overload_ran.store(true, Ordering::SeqCst);
-                            Ok(())
-                        })
-                        .await
-                })
-            })
-            .collect::<Vec<_>>();
         timeout(Duration::from_secs(1), async {
-            for task in rejected {
+            for _ in 0..LOGICAL_REQUESTS {
+                let payload = RetainedPayload::new(
+                    vec![0x5a; PAYLOAD_BYTES],
+                    retained.clone(),
+                    maximum_retained.clone(),
+                );
                 assert!(matches!(
-                    task.await.expect("overload request task"),
-                    Err(WorkspaceMutationError::Busy)
+                    logical_write(&filesystem, payload, overload_ran.clone()).await,
+                    Err(WorkspaceFilesystemError::Busy)
                 ));
             }
         })
         .await
         .expect("overload is rejected promptly");
         assert!(!overload_ran.load(Ordering::SeqCst));
-        assert_eq!(active.load(Ordering::SeqCst), WORKSPACE_MUTATION_LIMIT);
-        assert_eq!(maximum.load(Ordering::SeqCst), WORKSPACE_MUTATION_LIMIT);
+        assert_eq!(active.load(Ordering::SeqCst), WORKSPACE_FILESYSTEM_LIMIT);
+        assert_eq!(
+            maximum_active.load(Ordering::SeqCst),
+            WORKSPACE_FILESYSTEM_LIMIT
+        );
+        assert_eq!(retained.load(Ordering::SeqCst), WORKSPACE_FILESYSTEM_LIMIT);
+        assert_eq!(
+            maximum_retained.load(Ordering::SeqCst),
+            WORKSPACE_FILESYSTEM_LIMIT + 1,
+            "only the four admitted payloads and the current rejected request coexist"
+        );
 
         gate.open();
         for task in admitted {
             task.await
                 .expect("admitted request task")
-                .expect("admitted mutation succeeds");
+                .expect("admitted write succeeds");
         }
         assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(retained.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn blocking_worker_panic_is_reported_and_releases_its_slot() {
-        let mutations = WorkspaceMutations::new(1);
-        let error = mutations
+        let filesystem = WorkspaceFilesystem::new(1);
+        let error = filesystem
+            .try_acquire()
+            .expect("write is admitted")
             .run(|| -> anyhow::Result<()> { panic!("simulated filesystem worker panic") })
             .await
             .unwrap_err();
         assert!(matches!(
             error,
-            WorkspaceMutationError::Join(ref error) if error.is_panic()
+            WorkspaceFilesystemError::Join(ref error) if error.is_panic()
         ));
-        mutations
+        filesystem
+            .try_acquire()
+            .expect("panic released the filesystem slot")
             .run(|| Ok(()))
             .await
-            .expect("panic released the mutation slot");
+            .expect("the next write succeeds");
+    }
+
+    async fn request(filesystem: WorkspaceFilesystem, request: GuestRequest) -> GuestEvent {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(handle(
+            server,
+            Sessions::default(),
+            Arc::new(Browser::new("/unused", Vec::new())),
+            filesystem,
+            false,
+        ));
+        write_frame(&mut client, &request)
+            .await
+            .expect("write request");
+        let event = timeout(
+            Duration::from_secs(1),
+            read_frame::<GuestEvent>(&mut client),
+        )
+        .await
+        .expect("request is rejected promptly")
+        .expect("read response")
+        .expect("response frame");
+        drop(client);
+        server.await.expect("request handler");
+        event
+    }
+
+    fn assert_busy(event: GuestEvent) {
+        assert!(matches!(
+            event,
+            GuestEvent::Error { message }
+                if message == "workspace filesystem is busy; retry later"
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_file_shares_busy_frames_and_capacity_with_write_and_remove() {
+        let filesystem = WorkspaceFilesystem::default();
+        let held = (0..WORKSPACE_FILESYSTEM_LIMIT)
+            .map(|_| filesystem.try_acquire().expect("slot is available"))
+            .collect::<Vec<_>>();
+
+        let write_file = request(
+            filesystem.clone(),
+            GuestRequest::WriteFile(WriteFile {
+                path: "never-written".into(),
+                content: "eA==".into(),
+                expected_sha256: None,
+            }),
+        );
+        let workspace_write = request(
+            filesystem.clone(),
+            GuestRequest::WorkspaceWrite {
+                path: "never-written".into(),
+                mode: 0o600,
+                content: "unused".into(),
+            },
+        );
+        let workspace_remove = request(
+            filesystem.clone(),
+            GuestRequest::WorkspaceRemove {
+                path: "never-removed".into(),
+            },
+        );
+        let (write_file, workspace_write, workspace_remove) =
+            tokio::join!(write_file, workspace_write, workspace_remove);
+        assert_busy(write_file);
+        assert_busy(workspace_write);
+        assert_busy(workspace_remove);
+
+        drop(held);
+        filesystem
+            .try_acquire()
+            .expect("shared capacity returns after permit release")
+            .run(|| Ok(()))
+            .await
+            .expect("filesystem operation succeeds");
     }
 }
