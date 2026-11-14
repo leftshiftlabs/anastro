@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -237,6 +237,11 @@ impl Store {
         let path = self.pack_path(&p.id);
         if !path.exists() {
             write_durably(&self.dir.join("tmp"), &path, &p.bytes)?;
+        } else {
+            // A prior write can have made the rename visible and then failed
+            // its directory fsync. Do not turn that failure into success on
+            // retry without proving the file and its name are durable.
+            prove_durable_file(&path)?;
         }
         let mut local = self.local.write();
         for e in &p.index {
@@ -356,18 +361,150 @@ fn read_local_index(path: &Path) -> Result<Vec<IndexEntry>> {
 
 pub(crate) fn write_durably(tmp_dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = tmp_dir.join(format!("{}.tmp", Uuid::new_v4()));
-    let mut f = File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)?;
-    sync_dir(path.parent().unwrap());
+    let staged = (|| {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        sync_file(&file)
+    })();
+    if let Err(error) = staged {
+        return Err(discard_temporary(&tmp, error));
+    }
+    if let Err(error) = durable_rename(&tmp, path) {
+        return Err(discard_temporary(&tmp, error));
+    }
+
+    let destination_dir = path.parent().unwrap();
+    sync_dir(destination_dir)?;
+    if tmp_dir != destination_dir {
+        // The destination is already durable. Syncing the source directory
+        // makes the removal of the temporary name durable too.
+        sync_dir(tmp_dir)?;
+    }
     Ok(())
 }
 
-pub(crate) fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
+pub(crate) fn discard_temporary(path: &Path, original: Error) -> Error {
+    match fs::remove_file(path) {
+        Ok(()) => original,
+        Err(error) if error.kind() == ErrorKind::NotFound => original,
+        Err(error) => Error::Other(format!(
+            "{original}; removing temporary file {} also failed: {error}",
+            path.display()
+        )),
     }
+}
+
+pub(crate) fn sync_file(file: &File) -> Result<()> {
+    durability_boundary(DurabilityOp::FileSync)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn sync_file_data(file: &File) -> io::Result<()> {
+    durability_boundary(DurabilityOp::FileSync)?;
+    file.sync_data()
+}
+
+fn prove_durable_file(path: &Path) -> Result<()> {
+    sync_file(&File::open(path)?)?;
+    sync_dir(path.parent().unwrap())
+}
+
+pub(crate) fn durable_rename(from: &Path, to: &Path) -> Result<()> {
+    durability_boundary(DurabilityOp::Rename)?;
+    fs::rename(from, to)?;
+    Ok(())
+}
+
+/// Proves directory-entry changes have reached stable storage.
+///
+/// Supported DWFS deployments require directory fsync. A filesystem that
+/// rejects it is unsafe for durable replacement, so return that error instead
+/// of treating the replacement as committed.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    durability_boundary(DurabilityOp::DirectorySync)?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DurabilityOp {
+    FileSync,
+    Rename,
+    DirectorySync,
+}
+
+#[cfg(not(test))]
+fn durability_boundary(_operation: DurabilityOp) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static DURABILITY_FAULT: std::cell::RefCell<Option<std::rc::Rc<DurabilityFaultState>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct DurabilityFaultState {
+    remaining: std::cell::Cell<usize>,
+    failed: std::cell::Cell<bool>,
+    operations: std::cell::RefCell<Vec<DurabilityOp>>,
+}
+
+#[cfg(test)]
+pub(crate) struct DurabilityFault {
+    state: std::rc::Rc<DurabilityFaultState>,
+}
+
+#[cfg(test)]
+impl DurabilityFault {
+    pub(crate) fn after(boundaries: usize) -> Self {
+        let state = std::rc::Rc::new(DurabilityFaultState {
+            remaining: std::cell::Cell::new(boundaries),
+            ..DurabilityFaultState::default()
+        });
+        DURABILITY_FAULT.with(|active| {
+            assert!(
+                active.borrow_mut().replace(state.clone()).is_none(),
+                "a durability fault is already active on this thread"
+            );
+        });
+        Self { state }
+    }
+
+    pub(crate) fn operations(&self) -> Vec<DurabilityOp> {
+        self.state.operations.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+impl Drop for DurabilityFault {
+    fn drop(&mut self) {
+        DURABILITY_FAULT.with(|active| {
+            active.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn durability_boundary(operation: DurabilityOp) -> io::Result<()> {
+    DURABILITY_FAULT.with(|active| {
+        let active = active.borrow();
+        let Some(state) = active.as_ref() else {
+            return Ok(());
+        };
+        state.operations.borrow_mut().push(operation);
+        if !state.failed.get() && state.remaining.get() == 0 {
+            state.failed.set(true);
+            return Err(io::Error::other(format!("injected {operation:?} failure")));
+        }
+        if !state.failed.get() {
+            state.remaining.set(state.remaining.get() - 1);
+        }
+        Ok(())
+    })
 }
 
 /// Ciphertexts by entry ID, LRU by total size. A file holds a flag byte, the
@@ -485,4 +622,43 @@ fn parse_cache_name(name: &str) -> Option<EntryId> {
     let mut id = [0u8; 32];
     hex::decode_to_slice(name.get(1..)?, &mut id).ok()?;
     Some(EntryId { kind, id })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_write_propagates_every_boundary_and_cleans_its_temporary() {
+        use DurabilityOp::{DirectorySync, FileSync, Rename};
+
+        let expected = [FileSync, Rename, DirectorySync, DirectorySync];
+        for fail_at in 0..=expected.len() {
+            let root = tempfile::tempdir().unwrap();
+            let temporary = root.path().join("tmp");
+            let destination = root.path().join("objects");
+            fs::create_dir(&temporary).unwrap();
+            fs::create_dir(&destination).unwrap();
+            let path = destination.join("object");
+            fs::write(&path, b"old").unwrap();
+
+            let fault = DurabilityFault::after(fail_at);
+            let written = write_durably(&temporary, &path, b"new");
+            let operations = fault.operations();
+            drop(fault);
+
+            if fail_at < expected.len() {
+                let error = written.expect_err("the selected boundary must fail");
+                assert!(error.to_string().contains("injected"), "{error}");
+                assert_eq!(operations, expected[..=fail_at]);
+            } else {
+                written.unwrap();
+                assert_eq!(operations, expected);
+            }
+
+            let expected_bytes = if fail_at < 2 { b"old" } else { b"new" };
+            assert_eq!(fs::read(&path).unwrap(), expected_bytes);
+            assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
+        }
+    }
 }

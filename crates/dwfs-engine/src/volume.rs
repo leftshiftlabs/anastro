@@ -341,6 +341,9 @@ pub(crate) struct State {
     pub local: BTreeMap<Vec<u8>, Entry>,
     pub eph: BTreeMap<Vec<u8>, Entry>,
     pub dirty: HashMap<Ino, BTreeSet<u64>>,
+    /// Data files made obsolete by a live `Sealed` commit. They stay until
+    /// that record is durable so a crash can still replay the pre-seal tree.
+    pub(crate) pending_data_removals: Vec<Ino>,
     /// First write since the last seal, for pack locality (§13.8).
     pub touch: HashMap<Ino, u64>,
     seq: u64,
@@ -605,6 +608,7 @@ impl State {
             local: BTreeMap::new(),
             eph: BTreeMap::new(),
             dirty: HashMap::new(),
+            pending_data_removals: Vec::new(),
             touch: HashMap::new(),
             seq: 0,
             open: HashMap::new(),
@@ -655,17 +659,25 @@ impl State {
             return;
         }
         if let Some(j) = &self.journal {
-            // Keep collecting every record for this in-memory operation after
-            // an auto-flush failure. The operation boundary reports the
-            // journal's sticky error, and sync retries only its unwritten
-            // suffix.
-            let _ = j.lock().append(&r);
+            // Records stay ineligible for automatic flushing until the
+            // operation has finished changing the live state.
+            let _ = j.lock().append_pending(&r);
         }
     }
 
     fn journal_status(&self) -> Result<()> {
         match &self.journal {
             Some(journal) => journal.lock().status(),
+            None => Ok(()),
+        }
+    }
+
+    /// Commits the journal records after their matching live mutations.
+    /// Automatic flushing can fail here, but any resumable bytes then describe
+    /// state already present exactly once in this `State`.
+    fn commit_journal(&self) -> Result<()> {
+        match &self.journal {
+            Some(journal) => journal.lock().commit_pending(),
             None => Ok(()),
         }
     }
@@ -699,7 +711,7 @@ impl State {
         if !puts.is_empty()
             && let Some(j) = &self.journal
         {
-            let _ = j.lock().append(&Rec::PutBatch { puts });
+            let _ = j.lock().append_pending(&Rec::PutBatch { puts });
         }
     }
 
@@ -1610,9 +1622,11 @@ impl Volume {
                 if s.epoch != epoch {
                     s.log(Rec::Epoch { epoch });
                     s.epoch = epoch;
+                    s.commit_journal()?;
                 }
                 if header_only && s.base.is_none() {
                     s.init_root();
+                    s.commit_journal()?;
                 }
                 st = Some(s);
             } else {
@@ -1633,6 +1647,7 @@ impl Volume {
                     )?));
                     if o.base.is_none() {
                         s.init_root();
+                        s.commit_journal()?;
                     }
                     s
                 }
@@ -1996,7 +2011,7 @@ impl Volume {
         i.ctime = now;
         st.put_inode(ino, i);
         st.touched(ino);
-        let journal_status = st.journal_status();
+        let journal_status = st.commit_journal();
         drop(st);
         self.touched.lock().insert(ino);
         journal_status?;
@@ -2040,7 +2055,7 @@ impl Volume {
         i.ctime = now;
         st.put_inode(ino, i.clone());
         let attr = self.attr(&st, ino, &i);
-        st.journal_status()?;
+        st.commit_journal()?;
         Ok(attr)
     }
 
@@ -2110,7 +2125,7 @@ impl Volume {
         st.put_inode(parent, dir);
         st.touched(ino);
         let attr = self.attr(&st, ino, &i);
-        st.journal_status()?;
+        st.commit_journal()?;
         Ok(attr)
     }
 
@@ -2183,7 +2198,7 @@ impl Volume {
         dir.ctime = now;
         st.put_inode(parent, dir);
         let attr = self.attr(&st, ino, &i);
-        st.journal_status()?;
+        st.commit_journal()?;
         Ok(attr)
     }
 
@@ -2212,7 +2227,7 @@ impl Volume {
         st.remove_dirent(c, parent, name)?;
         st.drop_link(c, d.ino, i)?;
         Self::touch_dir(&mut st, c, parent, 0)?;
-        st.journal_status()
+        st.commit_journal()
     }
 
     pub fn rmdir(&self, parent: Ino, name: &[u8]) -> Result<()> {
@@ -2231,7 +2246,7 @@ impl Volume {
         st.remove_dirent(c, parent, name)?;
         st.purge(c, d.ino)?;
         Self::touch_dir(&mut st, c, parent, -(counted(&dir.layer, &i.layer) as i32))?;
-        st.journal_status()
+        st.commit_journal()
     }
 
     /// Renaming between layers moves the inode (and a directory's subtree)
@@ -2349,7 +2364,7 @@ impl Volume {
                 Self::touch_dir(&mut st, c, p2, 0)?;
             }
         }
-        st.journal_status()
+        st.commit_journal()
     }
 
     /// Atomically swaps two existing directory entries. All lookups and
@@ -2535,7 +2550,7 @@ impl Volume {
             st.put_inode(p2, dir2);
         }
         st.commit_journal_batch();
-        st.journal_status()
+        st.commit_journal()
     }
 
     fn parent_is_inside(st: &State, c: &Ctx, mut parent: Ino, dir: Ino) -> Result<bool> {
@@ -2625,7 +2640,7 @@ impl Volume {
         st.set(k, Entry::Xattr(value.to_vec()), &layer);
         i.ctime = now_ns();
         st.put_inode(ino, i);
-        st.journal_status()
+        st.commit_journal()
     }
 
     pub fn removexattr(&self, ino: Ino, name: &[u8]) -> Result<()> {
@@ -2640,7 +2655,7 @@ impl Volume {
         st.del(&k);
         i.ctime = now_ns();
         st.put_inode(ino, i);
-        st.journal_status()
+        st.commit_journal()
     }
 
     /// Counts an open file handle: an unlinked file stays readable until
@@ -2655,6 +2670,7 @@ impl Volume {
     pub fn release(&self, ino: Ino) -> Result<()> {
         let c = &self.c;
         let mut st = self.state.write();
+        st.journal_status()?;
         let Some(n) = st.open.get_mut(&ino) else {
             return Ok(());
         };
@@ -2667,7 +2683,7 @@ impl Volume {
                 st.purge(c, ino)?;
             }
         }
-        st.journal_status()
+        st.commit_journal()
     }
 
     /// `fsync` means locally durable (§13.6): the file's data, then the
@@ -2677,9 +2693,11 @@ impl Volume {
             return Ok(());
         }
         self.c.data()?.sync(ino)?;
-        if let Some(j) = &self.state.read().journal {
+        let mut st = self.state.write();
+        if let Some(j) = &st.journal {
             j.lock().sync()?;
         }
+        self.finish_data_removals(&mut st);
         Ok(())
     }
 
@@ -2689,10 +2707,22 @@ impl Volume {
             return Ok(());
         }
         self.c.data()?.sync_all()?;
-        if let Some(j) = &self.state.read().journal {
+        let mut st = self.state.write();
+        if let Some(j) = &st.journal {
             j.lock().sync()?;
         }
+        self.finish_data_removals(&mut st);
         Ok(())
+    }
+
+    pub(crate) fn finish_data_removals(&self, st: &mut State) {
+        let Some(data) = &self.c.data else {
+            st.pending_data_removals.clear();
+            return;
+        };
+        for ino in st.pending_data_removals.drain(..) {
+            data.remove(ino);
+        }
     }
 
     pub fn statfs(&self) -> StatFs {
@@ -2811,10 +2841,18 @@ impl Drop for Volume {
         {
             tracing::error!(%e, "syncing data files at unmount");
         }
-        if let Some(j) = &self.state.get_mut().journal
-            && let Err(e) = j.lock().sync()
-        {
-            tracing::error!(%e, "syncing the journal at unmount");
+        let st = self.state.get_mut();
+        if let Some(j) = &st.journal {
+            match j.lock().sync() {
+                Ok(()) => {
+                    if let Some(data) = &self.c.data {
+                        for ino in st.pending_data_removals.drain(..) {
+                            data.remove(ino);
+                        }
+                    }
+                }
+                Err(e) => tracing::error!(%e, "syncing the journal at unmount"),
+            }
         }
     }
 }
@@ -2846,6 +2884,18 @@ mod tests {
         }
 
         fn mount(&self) -> Volume {
+            self.mount_with_compact_at(DEFAULT_COMPACT_AT)
+        }
+
+        fn mount_with_compact_at(&self, compact_journal_at: u64) -> Volume {
+            self.mount_with_base_and_compact_at(None, compact_journal_at)
+        }
+
+        fn mount_with_base_and_compact_at(
+            &self,
+            base: Option<SnapshotId>,
+            compact_journal_at: u64,
+        ) -> Volume {
             Volume::mount(VolumeOptions {
                 state_dir: self.dir.path().to_owned(),
                 org: self.org,
@@ -2854,14 +2904,14 @@ mod tests {
                     branch: self.branch,
                     epoch: 1,
                 },
-                base: None,
+                base,
                 keys: VolumeKeys::new(&self.lmk, Some(&self.ock)),
                 remote: None,
                 locations: None,
                 pack_size: PackSize::default(),
                 cache: CacheLimits::default(),
                 owner: Owner::default(),
-                compact_journal_at: DEFAULT_COMPACT_AT,
+                compact_journal_at,
             })
             .unwrap()
         }
@@ -2922,6 +2972,40 @@ mod tests {
         (state.shared.clone(), state.local.clone(), state.eph.clone())
     }
 
+    type JournaledState = (
+        Option<SnapshotId>,
+        crate::tree::ChildRef,
+        u64,
+        Ino,
+        Metadata,
+        HashMap<Ino, BTreeSet<u64>>,
+    );
+
+    fn journaled_state(volume: &Volume) -> JournaledState {
+        let state = volume.state.read();
+        (
+            state.base,
+            state.root,
+            state.epoch,
+            state.next_ino,
+            (state.shared.clone(), state.local.clone(), state.eph.clone()),
+            state.dirty.clone(),
+        )
+    }
+
+    const FRAME_REGION_SPLITS: [usize; 8] = [0, 1, 3, 4, 5, 7, 8, 9];
+
+    fn fail_next_operation(volume: &Volume, split: usize) -> crate::journal::FailControl {
+        volume
+            .state
+            .read()
+            .journal
+            .as_ref()
+            .unwrap()
+            .lock()
+            .fail_writes_after(split)
+    }
+
     fn exchange(volume: &Volume, parent: Ino) -> Result<()> {
         volume.rename(
             ROOT_INO,
@@ -2946,76 +3030,100 @@ mod tests {
     }
 
     #[test]
-    fn auto_flush_failure_reaches_the_volume_operation_and_replays_after_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("state");
-        let org = Uuid::new_v4();
-        let lineage = Uuid::new_v4();
-        let branch = Uuid::new_v4();
-        let lmk = Key32::generate();
-        let ock = Key32::generate();
-        let options = || VolumeOptions {
-            state_dir: state_dir.clone(),
-            org,
-            lineage,
-            mode: Mode::ReadWrite { branch, epoch: 1 },
-            base: None,
-            keys: VolumeKeys::new(&lmk, Some(&ock)),
-            remote: None,
-            locations: None,
-            pack_size: PackSize::default(),
-            cache: CacheLimits {
-                memory_bytes: 4 << 20,
-                disk_bytes: 64 << 20,
-            },
-            owner: Owner { uid: 501, gid: 20 },
-            compact_journal_at: DEFAULT_COMPACT_AT,
-        };
-        let volume = Volume::mount(options()).unwrap();
-        let control = volume
-            .state
-            .read()
-            .journal
-            .as_ref()
-            .unwrap()
-            .lock()
-            .fail_writes_after(8);
-        let value = vec![0x5a; XATTR_VALUE_MAX];
-        let mut failed_name = None;
-        for index in 0..32 {
-            let name = format!("security.partial-{index}");
-            match volume.setxattr(ROOT_INO, name.as_bytes(), &value, XattrSet::Any) {
-                Ok(()) => {}
-                Err(Error::Io(_)) => {
-                    failed_name = Some(name);
-                    break;
-                }
-                Err(error) => panic!("unexpected volume error: {error}"),
-            }
+    fn put_auto_flush_failures_only_resume_committed_live_state() {
+        for split in FRAME_REGION_SPLITS {
+            let mount = TestMount::new();
+            let volume = mount.mount();
+            volume.sync().unwrap();
+            let control = fail_next_operation(&volume, split);
+
+            assert!(
+                matches!(
+                    volume.create(ROOT_INO, b"accepted", Kind::File, 0o600),
+                    Err(Error::Io(_))
+                ),
+                "split at byte {split}"
+            );
+            assert!(volume.lookup(ROOT_INO, b"accepted").is_ok());
+            assert!(matches!(volume.sync(), Err(Error::Io(_))));
+            assert!(matches!(volume.checkpoint(), Err(Error::Io(_))));
+
+            control.recover();
+            volume.sync().unwrap();
+            let live = journaled_state(&volume);
+            std::mem::forget(volume);
+            let replayed = mount.mount();
+            assert_eq!(journaled_state(&replayed), live, "split at byte {split}");
+            assert!(replayed.lookup(ROOT_INO, b"accepted").is_ok());
         }
-        let failed_name = failed_name.expect("the test must cross the auto-flush threshold");
-        assert!(matches!(
-            volume.create(ROOT_INO, b"blocked", Kind::File, 0o600),
-            Err(Error::Io(_))
-        ));
+    }
 
-        control.recover();
-        volume.sync().unwrap();
-        assert_eq!(
-            volume.getxattr(ROOT_INO, failed_name.as_bytes()).unwrap(),
-            value
-        );
-        drop(volume);
+    #[test]
+    fn put_batch_exchange_auto_flush_failures_replay_the_live_exchange() {
+        for split in FRAME_REGION_SPLITS {
+            let mount = TestMount::new();
+            let volume = mount.mount();
+            let tree = exchange_tree(&volume);
+            volume.sync().unwrap();
+            let control = fail_next_operation(&volume, split);
 
-        let reopened = Volume::mount(options()).unwrap();
-        assert_eq!(
-            reopened.getxattr(ROOT_INO, failed_name.as_bytes()).unwrap(),
-            value
-        );
-        assert!(matches!(
-            reopened.lookup(ROOT_INO, b"blocked"),
-            Err(Error::Fs(Errno::NoEnt))
-        ));
+            assert!(matches!(exchange(&volume, tree.parent), Err(Error::Io(_))));
+            assert_eq!(
+                volume.lookup(ROOT_INO, b"left").unwrap().ino,
+                tree.right,
+                "split at byte {split}"
+            );
+            assert_eq!(
+                volume.lookup(tree.parent, b"right").unwrap().ino,
+                tree.left,
+                "split at byte {split}"
+            );
+            assert!(matches!(volume.sync(), Err(Error::Io(_))));
+            assert!(matches!(volume.checkpoint(), Err(Error::Io(_))));
+
+            control.recover();
+            volume.sync().unwrap();
+            let live = journaled_state(&volume);
+            std::mem::forget(volume);
+            let replayed = mount.mount();
+            assert_eq!(journaled_state(&replayed), live, "split at byte {split}");
+        }
+    }
+
+    #[test]
+    fn sealed_auto_flush_failures_resume_before_compaction() {
+        for split in FRAME_REGION_SPLITS {
+            let mount = TestMount::new();
+            let volume = mount.mount_with_compact_at(0);
+            volume
+                .create(ROOT_INO, b"checkpointed", Kind::File, 0o600)
+                .unwrap();
+            volume.sync().unwrap();
+            let control = fail_next_operation(&volume, split);
+
+            assert!(matches!(volume.checkpoint(), Err(Error::Io(_))));
+            let committed_base = volume.base().expect("the live seal committed");
+            assert!(matches!(volume.sync(), Err(Error::Io(_))));
+
+            control.recover();
+            let retried = volume.checkpoint().unwrap();
+            assert!(retried.unchanged);
+            assert_eq!(retried.snapshot_id, committed_base);
+            let (_, compacted) = Journal::open(&mount.journal_path()).unwrap();
+            assert!(matches!(
+                compacted.as_slice(),
+                [Rec::Header {
+                    base: Some(base),
+                    ..
+                }] if *base == committed_base
+            ));
+
+            let live = journaled_state(&volume);
+            std::mem::forget(volume);
+            let replayed = mount.mount_with_base_and_compact_at(Some(committed_base), 0);
+            assert_eq!(journaled_state(&replayed), live, "split at byte {split}");
+            assert!(replayed.lookup(ROOT_INO, b"checkpointed").is_ok());
+        }
     }
     #[test]
     fn relayer_budget_uses_checked_counters() {

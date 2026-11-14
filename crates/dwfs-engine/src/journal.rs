@@ -45,7 +45,7 @@ trait JournalFile: Write + Send {
 }
 impl JournalFile for File {
     fn sync_data(&self) -> io::Result<()> {
-        File::sync_data(self)
+        crate::store::sync_file_data(self)
     }
 }
 struct WriteFailure {
@@ -178,8 +178,11 @@ pub(crate) struct Journal {
     path: PathBuf,
     file: Box<dyn JournalFile>,
     buf: Vec<u8>,
+    /// Prefix of `buf` whose corresponding live mutation has committed.
+    committed: usize,
     written: usize,
     failed: Option<WriteFailure>,
+    flush_at: usize,
     len: u64,
 }
 
@@ -193,22 +196,33 @@ impl Journal {
             "{}.tmp",
             path.file_name().unwrap().to_string_lossy()
         ));
-        let mut j = Self {
+        let mut journal = Self {
             path: path.to_owned(),
             file: Box::new(File::create(&tmp)?),
             buf: Vec::new(),
+            committed: 0,
             written: 0,
             failed: None,
+            flush_at: FLUSH_AT,
             len: 0,
         };
-        for rec in recs {
-            j.append(rec)?;
+        let staged = (|| {
+            for rec in recs {
+                journal.append(rec)?;
+            }
+            journal.sync()
+        })();
+        if let Err(error) = staged {
+            drop(journal);
+            return Err(crate::store::discard_temporary(&tmp, error));
         }
-        j.sync()?;
-        fs::rename(&tmp, path)?;
-        crate::store::sync_dir(path.parent().unwrap());
-        j.file = Box::new(OpenOptions::new().append(true).open(path)?);
-        Ok(j)
+        if let Err(error) = crate::store::durable_rename(&tmp, path) {
+            drop(journal);
+            return Err(crate::store::discard_temporary(&tmp, error));
+        }
+        crate::store::sync_dir(path.parent().unwrap())?;
+        journal.file = Box::new(OpenOptions::new().append(true).open(path)?);
+        Ok(journal)
     }
 
     /// Reads every intact record and truncates a torn tail.
@@ -240,7 +254,7 @@ impl Journal {
             tracing::warn!(path = %path.display(), dropped = bytes.len() - at, "journal had a torn tail");
             let f = OpenOptions::new().write(true).open(path)?;
             f.set_len(at as u64)?;
-            f.sync_all()?;
+            crate::store::sync_file(&f)?;
         }
         match recs.first() {
             Some(Rec::Header { version: found, .. }) if *found == version => {}
@@ -252,8 +266,10 @@ impl Journal {
                 path: path.to_owned(),
                 file: Box::new(file),
                 buf: Vec::new(),
+                committed: 0,
                 written: 0,
                 failed: None,
+                flush_at: FLUSH_AT,
                 len: at as u64,
             },
             recs,
@@ -270,12 +286,7 @@ impl Journal {
         if legacy_path.exists() {
             let (_, legacy) = Self::open_version(&legacy_path, LEGACY_VERSION)?;
             if Self::has_rollback_guard(&legacy) {
-                if !archive_path.exists() {
-                    return Err(Error::Format(format!(
-                        "DWFS journal migration is incomplete: {} is missing",
-                        archive_path.display()
-                    )));
-                }
+                Self::prove_rollback_barrier(dir, &legacy, &archive_path)?;
                 return Self::open(&path).map_err(|e| {
                     Error::Format(format!(
                         "DWFS journal v2 is required after migration; refusing rollback: {e}"
@@ -339,6 +350,23 @@ impl Journal {
         Ok(())
     }
 
+    /// Re-proves a barrier observed after restart. This covers a crash after
+    /// the guard rename became visible but before its directory fsync finished.
+    fn prove_rollback_barrier(dir: &Path, guarded: &[Rec], archive_path: &Path) -> Result<()> {
+        Self::open_version(archive_path, LEGACY_VERSION).map_err(|error| {
+            Error::Format(format!(
+                "DWFS journal migration is incomplete: {} is unavailable: {error}",
+                archive_path.display()
+            ))
+        })?;
+        let header = guarded
+            .first()
+            .ok_or_else(|| Error::corrupt("empty guarded journal"))?;
+        Self::install_rollback_tombstone(dir, header)?;
+        crate::store::sync_dir(dir)?;
+        Ok(())
+    }
+
     fn install_rollback_tombstone(dir: &Path, header: &Rec) -> Result<()> {
         let Rec::Header { org, .. } = header else {
             return Err(Error::corrupt("journal header"));
@@ -354,9 +382,15 @@ impl Journal {
             .join(ROLLBACK_GUARD_SNAPSHOT.to_string());
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
-                file.write_all(ROLLBACK_TOMBSTONE)?;
-                file.sync_all()?;
-                crate::store::sync_dir(path.parent().unwrap());
+                let written = file
+                    .write_all(ROLLBACK_TOMBSTONE)
+                    .map_err(Error::from)
+                    .and_then(|()| crate::store::sync_file(&file));
+                if let Err(error) = written {
+                    drop(file);
+                    return Err(Self::discard_incomplete_tombstone(&path, error));
+                }
+                crate::store::sync_dir(path.parent().unwrap())?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if fs::read(&path)? != ROLLBACK_TOMBSTONE {
@@ -365,10 +399,25 @@ impl Journal {
                         path.display()
                     )));
                 }
+                // A prior attempt may have returned after this entry became
+                // visible but before either fsync completed. Prove both again.
+                crate::store::sync_file(&File::open(&path)?)?;
+                crate::store::sync_dir(path.parent().unwrap())?;
             }
             Err(e) => return Err(e.into()),
         }
         Ok(())
+    }
+
+    fn discard_incomplete_tombstone(path: &Path, original: Error) -> Error {
+        match fs::remove_file(path) {
+            Ok(()) => original,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => original,
+            Err(error) => Error::Other(format!(
+                "{original}; removing incomplete rollback tombstone {} also failed: {error}",
+                path.display()
+            )),
+        }
     }
 
     fn with_header_version(recs: &[Rec], version: u32) -> Result<Vec<Rec>> {
@@ -430,6 +479,15 @@ impl Journal {
     }
 
     pub fn append(&mut self, r: &Rec) -> Result<()> {
+        self.append_pending(r)?;
+        self.commit_pending()
+    }
+
+    /// Queues a record without making it eligible for automatic flushing.
+    /// The caller must first commit the matching live mutation, then call
+    /// [`Self::commit_pending`].
+    pub fn append_pending(&mut self, r: &Rec) -> Result<()> {
+        self.status()?;
         if let Rec::PutBatch { puts } = r {
             PutBatchSize::from_puts(puts)?;
         }
@@ -442,15 +500,23 @@ impl Journal {
         self.buf
             .extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
         self.buf.extend_from_slice(&payload);
-        if self.buf.len() >= FLUSH_AT {
+        Ok(())
+    }
+
+    /// Marks every queued record as belonging to committed live state. Once
+    /// this returns, a write error may leave a resumable prefix, but replaying
+    /// the completed frame cannot introduce a mutation the live tree skipped.
+    pub fn commit_pending(&mut self) -> Result<()> {
+        self.committed = self.buf.len();
+        if self.committed >= self.flush_at {
             self.flush()?;
         }
         self.status()
     }
 
     fn flush(&mut self) -> Result<()> {
-        while self.written < self.buf.len() {
-            match self.file.write(&self.buf[self.written..]) {
+        while self.written < self.committed {
+            match self.file.write(&self.buf[self.written..self.committed]) {
                 Ok(0) => {
                     let error = io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -476,9 +542,10 @@ impl Journal {
                 }
             }
         }
-        if !self.buf.is_empty() {
-            self.len += self.buf.len() as u64;
-            self.buf.clear();
+        if self.committed != 0 {
+            self.len += self.committed as u64;
+            self.buf.drain(..self.committed);
+            self.committed = 0;
             self.written = 0;
             self.failed = None;
         }
@@ -490,7 +557,7 @@ impl Journal {
             self.failed = Some(WriteFailure {
                 kind: error.kind(),
                 message: error.to_string(),
-                through: self.buf.len(),
+                through: self.committed,
             });
         }
     }
@@ -503,6 +570,11 @@ impl Journal {
     }
 
     pub fn sync(&mut self) -> Result<()> {
+        // A volume operation normally commits at its return boundary. If an
+        // unrelated error interrupted it after individual live mutations,
+        // their adjacent pending records still describe those exact changes.
+        // An explicit sync is also a valid commit/retry boundary for them.
+        self.commit_pending()?;
         self.flush()?;
         self.file.sync_data()?;
         Ok(())
@@ -514,14 +586,28 @@ impl Journal {
 
     /// Replaces the journal with `recs` (a header and a dump of live state).
     pub fn rewrite(&mut self, recs: &[Rec]) -> Result<()> {
-        let j = Journal::replace(&self.path, recs)?;
-        *self = j;
-        Ok(())
+        match Journal::replace(&self.path, recs) {
+            Ok(journal) => {
+                *self = journal;
+                Ok(())
+            }
+            Err(error) => {
+                // A directory fsync can fail after rename changed the live
+                // pathname. Keep writing through a descriptor for whichever
+                // complete journal the pathname now names, but still report
+                // that its directory entry was not proven durable.
+                if let Ok((journal, _)) = Journal::open(&self.path) {
+                    *self = journal;
+                }
+                Err(error)
+            }
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn fail_writes_after(&mut self, bytes: usize) -> FailControl {
         assert_eq!(self.written, 0);
+        self.flush_at = 0;
         let control = FailControl::new(bytes);
         self.file = Box::new(FailingFile {
             inner: OpenOptions::new().append(true).open(&self.path).unwrap(),
@@ -595,13 +681,14 @@ impl Write for FailingFile {
 #[cfg(test)]
 impl JournalFile for FailingFile {
     fn sync_data(&self) -> io::Result<()> {
-        self.inner.sync_data()
+        crate::store::sync_file_data(&self.inner)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{DurabilityFault, DurabilityOp};
 
     #[allow(dead_code)]
     #[derive(Debug, Deserialize)]
@@ -786,6 +873,192 @@ mod tests {
         let (_, restarted) = Journal::open_volume(&dir, &header).unwrap();
         assert!(matches!(restarted.last(), Some(Rec::PutBatch { .. })));
         assert_guarded_for_old_reader(root.path(), &dir, org);
+    }
+
+    #[test]
+    fn migration_fails_at_every_durability_boundary_and_recovers() {
+        use DurabilityOp::{DirectorySync, FileSync, Rename};
+
+        let expected = [
+            FileSync,
+            Rename,
+            DirectorySync, // journal.v2
+            FileSync,
+            Rename,
+            DirectorySync, // journal.v1
+            FileSync,
+            DirectorySync, // rollback tombstone
+            FileSync,
+            Rename,
+            DirectorySync, // guarded journal
+        ];
+
+        for fail_at in 0..=expected.len() {
+            let root = tempfile::tempdir().unwrap();
+            let org = Uuid::new_v4();
+            let branch = Uuid::new_v4();
+            let dir = volume_dir(root.path(), org, branch);
+            let header = Journal::header(org, Uuid::new_v4(), branch, None, 1);
+            let mut legacy =
+                Journal::with_header_version(std::slice::from_ref(&header), LEGACY_VERSION)
+                    .unwrap();
+            legacy.push(Rec::Dirty { ino: 41, idx: 9 });
+            Journal::replace(&dir.join(LEGACY_JOURNAL), &legacy).unwrap();
+
+            let fault = DurabilityFault::after(fail_at);
+            let migrated = Journal::open_volume(&dir, &header);
+            let operations = fault.operations();
+            drop(fault);
+
+            if fail_at < expected.len() {
+                let error = migrated.err().expect("the selected boundary must fail");
+                assert!(error.to_string().contains("injected"), "{error}");
+                assert_eq!(operations, expected[..=fail_at]);
+            } else {
+                assert!(migrated.is_ok());
+                assert_eq!(operations, expected);
+            }
+
+            assert!(
+                fs::read_dir(&dir).unwrap().all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")),
+                "failed boundary {fail_at} left a journal temporary file"
+            );
+
+            // Restart must either repeat a precommit migration or re-prove a
+            // visible post-rename guard before it reports success.
+            let (_, restarted) = Journal::open_volume(&dir, &header).unwrap();
+            assert_eq!(restarted.last(), Some(&Rec::Dirty { ino: 41, idx: 9 }));
+            assert_guarded_for_old_reader(root.path(), &dir, org);
+        }
+    }
+
+    #[test]
+    fn guard_loss_is_repaired_but_archive_loss_stays_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let org = Uuid::new_v4();
+        let branch = Uuid::new_v4();
+        let dir = volume_dir(root.path(), org, branch);
+        let header = Journal::header(org, Uuid::new_v4(), branch, None, 1);
+        let (mut journal, _) = Journal::open_volume(&dir, &header).unwrap();
+        journal.append(&Rec::Dirty { ino: 7, idx: 3 }).unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+
+        fs::remove_file(dir.join(LEGACY_JOURNAL)).unwrap();
+        let (_, restarted) = Journal::open_volume(&dir, &header).unwrap();
+        assert_eq!(restarted.last(), Some(&Rec::Dirty { ino: 7, idx: 3 }));
+        assert_guarded_for_old_reader(root.path(), &dir, org);
+
+        fs::remove_file(dir.join(LEGACY_ARCHIVE)).unwrap();
+        let error = Journal::open_volume(&dir, &header)
+            .err()
+            .expect("a committed migration needs its rollback archive");
+        assert!(matches!(error, Error::Format(_)));
+        assert!(error.to_string().contains("journal.v1"));
+    }
+
+    #[test]
+    fn repeated_postcommit_restarts_preserve_v2_and_block_old_readers() {
+        let root = tempfile::tempdir().unwrap();
+        let org = Uuid::new_v4();
+        let branch = Uuid::new_v4();
+        let dir = volume_dir(root.path(), org, branch);
+        let header = Journal::header(org, Uuid::new_v4(), branch, None, 1);
+        let (mut journal, _) = Journal::open_volume(&dir, &header).unwrap();
+        let current = Rec::PutBatch {
+            puts: vec![JournalPut {
+                local: true,
+                key: b"v2-only".to_vec(),
+                val: Some(b"current".to_vec()),
+            }],
+        };
+        journal.append(&current).unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+
+        for _ in 0..3 {
+            let (_, records) = Journal::open_volume(&dir, &header).unwrap();
+            assert_eq!(records.last(), Some(&current));
+            assert_guarded_for_old_reader(root.path(), &dir, org);
+        }
+    }
+
+    #[test]
+    fn postcommit_restart_reproves_every_barrier_sync() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let expected = [FileSync, DirectorySync, DirectorySync];
+        for fail_at in 0..=expected.len() {
+            let root = tempfile::tempdir().unwrap();
+            let org = Uuid::new_v4();
+            let branch = Uuid::new_v4();
+            let dir = volume_dir(root.path(), org, branch);
+            let header = Journal::header(org, Uuid::new_v4(), branch, None, 1);
+            drop(Journal::open_volume(&dir, &header).unwrap());
+
+            let fault = DurabilityFault::after(fail_at);
+            let restarted = Journal::open_volume(&dir, &header);
+            let operations = fault.operations();
+            drop(fault);
+
+            if fail_at < expected.len() {
+                let error = restarted.err().expect("the selected boundary must fail");
+                assert!(error.to_string().contains("injected"), "{error}");
+                assert_eq!(operations, expected[..=fail_at]);
+                drop(Journal::open_volume(&dir, &header).unwrap());
+            } else {
+                restarted.unwrap();
+                assert_eq!(operations, expected);
+            }
+            assert_guarded_for_old_reader(root.path(), &dir, org);
+        }
+    }
+
+    #[test]
+    fn compaction_is_atomic_and_keeps_the_live_descriptor_after_each_failure() {
+        use DurabilityOp::{DirectorySync, FileSync, Rename};
+
+        let expected = [FileSync, Rename, DirectorySync];
+        for fail_at in 0..=expected.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(JOURNAL);
+            let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+            let old = vec![header.clone(), Rec::Dirty { ino: 2, idx: 4 }];
+            let compacted = vec![header.clone(), Rec::Epoch { epoch: 8 }];
+            let mut journal = Journal::replace(&path, &old).unwrap();
+
+            let fault = DurabilityFault::after(fail_at);
+            let rewritten = journal.rewrite(&compacted);
+            let operations = fault.operations();
+            drop(fault);
+
+            if fail_at < expected.len() {
+                let error = rewritten.expect_err("the selected boundary must fail");
+                assert!(error.to_string().contains("injected"), "{error}");
+                assert_eq!(operations, expected[..=fail_at]);
+            } else {
+                rewritten.unwrap();
+                assert_eq!(operations, expected);
+            }
+
+            let tail = Rec::Dirty { ino: 99, idx: 1 };
+            journal.append(&tail).unwrap();
+            journal.sync().unwrap();
+            drop(journal);
+
+            let (_, records) = Journal::open(&path).unwrap();
+            assert_eq!(records.last(), Some(&tail));
+            if fail_at < 2 {
+                assert_eq!(&records[..records.len() - 1], old);
+            } else {
+                assert_eq!(&records[..records.len() - 1], compacted);
+            }
+            assert!(!path.with_file_name("journal.v2.tmp").exists());
+        }
     }
 
     #[test]
@@ -1000,6 +1273,28 @@ mod tests {
         journal.sync().unwrap();
         drop(journal);
 
+        let (_, replayed) = Journal::open(&path).unwrap();
+        assert_eq!(replayed, [header, record]);
+    }
+
+    #[test]
+    fn pending_frame_cannot_auto_flush_before_the_live_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut journal = Journal::create(&path, &header).unwrap();
+        let durable_len = fs::metadata(&path).unwrap().len();
+        let control = journal.fail_writes_after(0);
+        let record = Rec::Dirty { ino: 3, idx: 5 };
+
+        journal.append_pending(&record).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), durable_len);
+        assert!(journal.status().is_ok());
+        assert!(journal.commit_pending().is_err());
+
+        control.recover();
+        journal.sync().unwrap();
+        drop(journal);
         let (_, replayed) = Journal::open(&path).unwrap();
         assert_eq!(replayed, [header, record]);
     }

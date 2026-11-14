@@ -771,7 +771,7 @@ fn rename_exchange_rejects_an_oversized_journal_batch_before_mutation() {
         .state(state_name)
         .join("volumes")
         .join(branch.to_string())
-        .join("journal");
+        .join("journal.v2");
     let journal_len = std::fs::metadata(&journal_path).unwrap().len();
     assert_eq!(
         errno(v.rename(

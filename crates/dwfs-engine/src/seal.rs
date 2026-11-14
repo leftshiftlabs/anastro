@@ -173,6 +173,7 @@ impl Volume {
         if let Some(j) = &st.journal {
             j.lock().sync()?;
         }
+        self.finish_data_removals(&mut st);
         let flush = t0.elapsed();
         let t1 = Instant::now();
 
@@ -188,6 +189,7 @@ impl Volume {
             && sealed_inos.is_empty()
             && let Some(base) = st.base
         {
+            self.compact_journal_if_needed(&st, base, st.epoch)?;
             return Ok(Sealed {
                 snapshot_id: base,
                 parent: Some(base),
@@ -414,15 +416,16 @@ impl Volume {
         let (id, bytes) = snapshot::build(&c.keys.meta, parent, epoch, &manifest, &body);
         c.store.write_snapshot(&id, &bytes)?;
 
-        // Commit.
+        // Queue the replay commit point, then update the live tree before the
+        // frame becomes eligible for automatic flushing. A partial write can
+        // therefore be resumed only for this already-committed live seal.
         {
             let mut j = st
                 .journal
                 .as_ref()
                 .expect("read-write volumes have a journal")
                 .lock();
-            j.append(&Rec::Sealed { snapshot: id })?;
-            j.sync()?;
+            j.append_pending(&Rec::Sealed { snapshot: id })?;
         }
         st.base = Some(id);
         st.root = root;
@@ -430,18 +433,20 @@ impl Volume {
         st.touch.clear();
         for ino in &sealed_inos {
             st.dirty.remove(ino);
-            data.remove(*ino);
         }
+        st.pending_data_removals.extend(sealed_inos.iter().copied());
         self.touched.lock().clear();
-        if st
-            .journal
-            .as_ref()
-            .is_some_and(|j| j.lock().len() > self.compact_at)
         {
-            let header = Journal::header(c.org, c.lineage, self.branch.unwrap(), Some(id), epoch);
-            let recs = st.dump(header);
-            st.journal.as_ref().unwrap().lock().rewrite(&recs)?;
+            let mut j = st
+                .journal
+                .as_ref()
+                .expect("read-write volumes have a journal")
+                .lock();
+            j.commit_pending()?;
+            j.sync()?;
         }
+        self.finish_data_removals(&mut st);
+        self.compact_journal_if_needed(&st, id, epoch)?;
         let mut packs_written = packs.written.clone();
         packs_written.extend(sink.seq.written.iter().copied());
         Ok(Sealed {
@@ -455,5 +460,33 @@ impl Volume {
             flush,
             seal: t1.elapsed(),
         })
+    }
+
+    fn compact_journal_if_needed(
+        &self,
+        st: &crate::volume::State,
+        base: SnapshotId,
+        epoch: u64,
+    ) -> Result<()> {
+        if st
+            .journal
+            .as_ref()
+            .is_none_or(|journal| journal.lock().len() <= self.compact_at)
+        {
+            return Ok(());
+        }
+        let header = Journal::header(
+            self.c.org,
+            self.c.lineage,
+            self.branch.expect("read-write volumes have a branch"),
+            Some(base),
+            epoch,
+        );
+        let records = st.dump(header);
+        st.journal
+            .as_ref()
+            .expect("read-write volumes have a journal")
+            .lock()
+            .rewrite(&records)
     }
 }
