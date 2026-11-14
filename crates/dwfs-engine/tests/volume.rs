@@ -493,6 +493,250 @@ fn posix_edge_cases() {
 }
 
 #[test]
+fn rename_exchange_swaps_existing_files() {
+    let env = Env::new();
+    let branch = Uuid::new_v4();
+    let v = env.rw("exchange", branch, 1, None);
+    let left = v.create(ROOT_INO, b"left", Kind::File, 0o644).unwrap();
+    let right = v.create(ROOT_INO, b"right", Kind::File, 0o600).unwrap();
+    v.write(left.ino, 0, b"left contents").unwrap();
+    v.write(right.ino, 0, b"right contents").unwrap();
+    v.link(left.ino, ROOT_INO, b"left-link").unwrap();
+    v.open(left.ino).unwrap();
+
+    v.rename(
+        ROOT_INO,
+        b"left",
+        ROOT_INO,
+        b"right",
+        RenameFlags {
+            noreplace: false,
+            exchange: true,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(v.lookup(ROOT_INO, b"left").unwrap().ino, right.ino);
+    assert_eq!(v.lookup(ROOT_INO, b"right").unwrap().ino, left.ino);
+    assert_eq!(read_all(&v, left.ino), b"left contents");
+    assert_eq!(read_all(&v, right.ino), b"right contents");
+    assert_eq!(v.getattr(left.ino).unwrap().perm, 0o644);
+    assert_eq!(v.getattr(right.ino).unwrap().perm, 0o600);
+    assert_eq!(v.getattr(left.ino).unwrap().nlink, 2);
+    assert_eq!(v.lookup(ROOT_INO, b"left-link").unwrap().ino, left.ino);
+    v.release(left.ino).unwrap();
+
+    // Exchanging two aliases of one inode and exchanging a path with itself
+    // are both successful no-ops.
+    v.rename(
+        ROOT_INO,
+        b"right",
+        ROOT_INO,
+        b"left-link",
+        RenameFlags {
+            noreplace: false,
+            exchange: true,
+        },
+    )
+    .unwrap();
+    v.rename(
+        ROOT_INO,
+        b"left",
+        ROOT_INO,
+        b"left",
+        RenameFlags {
+            noreplace: false,
+            exchange: true,
+        },
+    )
+    .unwrap();
+
+    // Syncing the exchange persists one complete batch. A fresh volume sees
+    // the same inode identities and entries after journal replay.
+    v.sync().unwrap();
+    let before_restart = dump(&v);
+    drop(v);
+    let v = env.rw("exchange", branch, 2, None);
+    assert_eq!(dump(&v), before_restart);
+    assert_eq!(v.lookup(ROOT_INO, b"left").unwrap().ino, right.ino);
+    assert_eq!(v.lookup(ROOT_INO, b"right").unwrap().ino, left.ino);
+}
+
+#[test]
+fn rename_exchange_handles_directories_types_and_parent_link_counts() {
+    let env = Env::new();
+    let v = env.rw("exchange-dirs", Uuid::new_v4(), 1, None);
+    let left = v.create(ROOT_INO, b"left", Kind::Dir, 0o755).unwrap();
+    let child = v.create(left.ino, b"child", Kind::File, 0o644).unwrap();
+    v.write(child.ino, 0, b"inside").unwrap();
+    let parent = v.create(ROOT_INO, b"parent", Kind::Dir, 0o755).unwrap();
+    let right = v.create(parent.ino, b"right", Kind::File, 0o600).unwrap();
+    v.write(right.ino, 0, b"outside").unwrap();
+    assert_eq!(v.getattr(ROOT_INO).unwrap().nlink, 4);
+    assert_eq!(v.getattr(parent.ino).unwrap().nlink, 2);
+
+    v.rename(
+        ROOT_INO,
+        b"left",
+        parent.ino,
+        b"right",
+        RenameFlags {
+            noreplace: false,
+            exchange: true,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(v.lookup(ROOT_INO, b"left").unwrap().ino, right.ino);
+    assert_eq!(v.lookup(parent.ino, b"right").unwrap().ino, left.ino);
+    assert_eq!(v.parent(left.ino).unwrap(), parent.ino);
+    assert_eq!(v.lookup(left.ino, b"child").unwrap().ino, child.ino);
+    assert_eq!(read_all(&v, child.ino), b"inside");
+    assert_eq!(read_all(&v, right.ino), b"outside");
+    assert_eq!(v.getattr(ROOT_INO).unwrap().nlink, 3);
+    assert_eq!(v.getattr(parent.ino).unwrap().nlink, 3);
+
+    // Either direction that would put a directory below itself is rejected
+    // before the tree changes.
+    assert_eq!(
+        errno(v.rename(
+            parent.ino,
+            b"right",
+            left.ino,
+            b"child",
+            RenameFlags {
+                noreplace: false,
+                exchange: true,
+            },
+        )),
+        Errno::Inval
+    );
+    assert_eq!(
+        errno(v.rename(
+            left.ino,
+            b"child",
+            parent.ino,
+            b"right",
+            RenameFlags {
+                noreplace: false,
+                exchange: true,
+            },
+        )),
+        Errno::Inval
+    );
+    assert_eq!(v.lookup(parent.ino, b"right").unwrap().ino, left.ino);
+    assert_eq!(v.lookup(left.ino, b"child").unwrap().ino, child.ino);
+}
+
+#[test]
+fn rename_exchange_validates_flags_and_requires_both_entries() {
+    let env = Env::new();
+    let v = env.rw("exchange-errors", Uuid::new_v4(), 1, None);
+    let left = v.create(ROOT_INO, b"left", Kind::File, 0o644).unwrap();
+    let right = v.create(ROOT_INO, b"right", Kind::File, 0o644).unwrap();
+    assert_eq!(
+        errno(v.rename(
+            ROOT_INO,
+            b"left",
+            ROOT_INO,
+            b"right",
+            RenameFlags {
+                noreplace: true,
+                exchange: true,
+            },
+        )),
+        Errno::Inval
+    );
+    assert_eq!(
+        errno(v.rename(
+            ROOT_INO,
+            b"left",
+            ROOT_INO,
+            b"missing",
+            RenameFlags {
+                noreplace: false,
+                exchange: true,
+            },
+        )),
+        Errno::NoEnt
+    );
+    assert_eq!(v.lookup(ROOT_INO, b"left").unwrap().ino, left.ino);
+    assert_eq!(v.lookup(ROOT_INO, b"right").unwrap().ino, right.ino);
+}
+
+#[test]
+fn rename_exchange_relayers_both_sides_and_refuses_cross_layer_hardlinks() {
+    let env = Env::new();
+    let branch = Uuid::new_v4();
+    let v = env.rw("exchange-layers", branch, 1, None);
+    let config = v
+        .create(ROOT_INO, b".dwfs.toml", Kind::File, 0o644)
+        .unwrap();
+    v.write(
+        config.ino,
+        0,
+        b"format = 1\n[exclude]\nadd = [\"*.local\"]\n",
+    )
+    .unwrap();
+    let shared = v
+        .create(ROOT_INO, b"shared.txt", Kind::File, 0o644)
+        .unwrap();
+    let local = v
+        .create(ROOT_INO, b"private.local", Kind::File, 0o600)
+        .unwrap();
+    v.write(shared.ino, 0, b"shared inode").unwrap();
+    v.write(local.ino, 0, b"local inode").unwrap();
+
+    v.rename(
+        ROOT_INO,
+        b"shared.txt",
+        ROOT_INO,
+        b"private.local",
+        RenameFlags {
+            noreplace: false,
+            exchange: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(v.getattr(shared.ino).unwrap().layer, Layer::Local);
+    assert_eq!(v.getattr(local.ino).unwrap().layer, Layer::Shared);
+    assert_eq!(read_all(&v, shared.ino), b"shared inode");
+    assert_eq!(read_all(&v, local.ino), b"local inode");
+
+    let snapshot = v.checkpoint().unwrap();
+    env.upload(&v, &snapshot.snapshot_id);
+    let ro = env.ro("exchange-layers-ro", snapshot.snapshot_id);
+    assert_eq!(
+        read_all(&ro, resolve(&ro, b"shared.txt").unwrap()),
+        b"local inode"
+    );
+    assert!(resolve(&ro, b"private.local").is_none());
+
+    let linked = v
+        .create(ROOT_INO, b"linked.txt", Kind::File, 0o644)
+        .unwrap();
+    v.link(linked.ino, ROOT_INO, b"linked-again.txt").unwrap();
+    let local2 = v
+        .create(ROOT_INO, b"second.local", Kind::File, 0o600)
+        .unwrap();
+    assert_eq!(
+        errno(v.rename(
+            ROOT_INO,
+            b"linked.txt",
+            ROOT_INO,
+            b"second.local",
+            RenameFlags {
+                noreplace: false,
+                exchange: true,
+            },
+        )),
+        Errno::CrossDev
+    );
+    assert_eq!(v.lookup(ROOT_INO, b"linked.txt").unwrap().ino, linked.ino);
+    assert_eq!(v.lookup(ROOT_INO, b"second.local").unwrap().ino, local2.ino);
+}
+
+#[test]
 fn unlinked_open_files_stay_readable_and_are_never_sealed() {
     let env = Env::new();
     let v = env.rw("a", Uuid::new_v4(), 1, None);

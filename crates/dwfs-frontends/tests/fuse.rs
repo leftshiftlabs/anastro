@@ -337,3 +337,54 @@ fn many_small_files_and_directory_listings() {
     assert!(!vol.checkpoint().unwrap().unchanged);
     m.unmount().unwrap();
 }
+
+#[test]
+fn guest_existing_target_writes_work_through_the_dwfs_mount() {
+    let Some(env) = env() else { return };
+    let vol = env.volume(
+        "guest-writes",
+        Mode::ReadWrite {
+            branch: env.branch,
+            epoch: 1,
+        },
+        None,
+    );
+    let Some(m) = env.mount(vol, "guest-writes-mnt") else {
+        return;
+    };
+    let root = m.path().to_owned();
+    let target = root.join("existing.txt");
+    fs::write(&target, b"before").unwrap();
+    let original = fs::metadata(&target).unwrap().ino();
+
+    anastro_guest::workspace_io::write_file_unconditionally(
+        &root,
+        "existing.txt",
+        b"after editor save",
+    )
+    .unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"after editor save");
+    assert_ne!(fs::metadata(&target).unwrap().ino(), original);
+
+    fs::write(&target, b"abc").unwrap();
+    let result = anastro_guest::workspace_io::write_file_if_hash(
+        &root,
+        "existing.txt",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        b"after conditional save",
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        anastro_guest::workspace_io::ConditionalWrite::Written
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"after conditional save");
+    assert!(fs::read_dir(&root).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp")
+    }));
+    m.unmount().unwrap();
+}

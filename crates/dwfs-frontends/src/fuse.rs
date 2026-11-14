@@ -420,11 +420,21 @@ impl Filesystem for Fuse {
         flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
+        let supported =
+            (fuser::RenameFlags::RENAME_NOREPLACE | fuser::RenameFlags::RENAME_EXCHANGE).bits();
+        let noreplace = flags.contains(fuser::RenameFlags::RENAME_NOREPLACE);
+        let exchange = flags.contains(fuser::RenameFlags::RENAME_EXCHANGE);
+        if flags.bits() & !supported != 0 || (noreplace && exchange) {
+            reply.error(Errno::EINVAL);
+            return;
+        }
         let flags = RenameFlags {
-            noreplace: flags.contains(fuser::RenameFlags::RENAME_NOREPLACE),
-            exchange: flags.contains(fuser::RenameFlags::RENAME_EXCHANGE),
+            noreplace,
+            exchange,
         };
-        let replaced = self.removing(newparent, newname);
+        let replaced = (!exchange)
+            .then(|| self.removing(newparent, newname))
+            .flatten();
         let r = self.vol.rename(
             parent.0,
             name.as_bytes(),

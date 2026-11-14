@@ -23,6 +23,13 @@ const VERSION: u32 = 1;
 const FLUSH_AT: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct JournalPut {
+    pub local: bool,
+    pub key: Vec<u8>,
+    pub val: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Rec {
     Header {
         version: u32,
@@ -53,6 +60,12 @@ pub(crate) enum Rec {
     },
     Epoch {
         epoch: u64,
+    },
+    /// A metadata change that replay must apply wholly or not at all. The
+    /// enclosing journal frame has one checksum, so a torn tail cannot expose
+    /// a partial multi-key operation such as `RENAME_EXCHANGE`.
+    PutBatch {
+        puts: Vec<JournalPut>,
     },
 }
 
@@ -211,5 +224,35 @@ mod tests {
         drop(j);
         let (_, recs) = Journal::open(&path).unwrap();
         assert_eq!(recs.last(), Some(&Rec::Epoch { epoch: 2 }));
+    }
+
+    #[test]
+    fn a_torn_put_batch_replays_none_of_its_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut journal = Journal::create(&path, &header).unwrap();
+        journal.append(&Rec::PutBatch {
+            puts: vec![
+                JournalPut {
+                    local: false,
+                    key: b"left".to_vec(),
+                    val: Some(b"right".to_vec()),
+                },
+                JournalPut {
+                    local: false,
+                    key: b"right".to_vec(),
+                    val: Some(b"left".to_vec()),
+                },
+            ],
+        });
+        journal.sync().unwrap();
+        drop(journal);
+
+        let len = fs::metadata(&path).unwrap().len();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(len - 3).unwrap();
+        let (_, records) = Journal::open(&path).unwrap();
+        assert_eq!(records, [header]);
     }
 }

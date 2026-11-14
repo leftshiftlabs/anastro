@@ -40,7 +40,7 @@ use crate::crypto::{VolumeKeys, open_block};
 use crate::data::DataFiles;
 use crate::error::{Errno, Error, Result};
 use crate::ids::{BlockId, EntryId, NodeId, SnapshotId};
-use crate::journal::{Journal, Rec};
+use crate::journal::{Journal, JournalPut, Rec};
 use crate::model::{
     BLOCK_SIZE, BlockRef, Data, Dirent, Entry, INLINE_MAX, Ino, Inode, Kind, Layer, NAME_MAX,
     ROOT_INO, XATTR_VALUE_MAX, key, now_ns,
@@ -173,7 +173,6 @@ pub enum XattrSet {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenameFlags {
     pub noreplace: bool,
-    /// `RENAME_EXCHANGE`: not supported (`ENOTSUP`).
     pub exchange: bool,
 }
 
@@ -340,7 +339,62 @@ pub(crate) struct State {
     open: HashMap<Ino, u32>,
     /// Its own lock, so `fsync` waits only for writers, not readers.
     pub journal: Option<Mutex<Journal>>,
+    /// Multi-key metadata changes collect their journal writes here and emit
+    /// one checksummed frame at the commit point.
+    journal_batch: Option<Vec<JournalPut>>,
     rules: Option<((Ino, u64, i64), Arc<Rules>)>,
+}
+
+struct RelayerDirentPlan {
+    dir: Ino,
+    name: Vec<u8>,
+    dirent: Dirent,
+    layer: Layer,
+}
+
+struct RelayerNodePlan {
+    ino: Ino,
+    old_layer: Layer,
+    old_nlink: u32,
+    inode: Inode,
+    own_keys: Vec<(Vec<u8>, Entry)>,
+    dirents: Vec<RelayerDirentPlan>,
+}
+
+struct RelayerPlan {
+    nodes: Vec<RelayerNodePlan>,
+}
+
+impl RelayerPlan {
+    fn top_inode(&self) -> &Inode {
+        &self.nodes[0].inode
+    }
+
+    fn apply(self, st: &mut State) {
+        for node in self.nodes {
+            let layer_changed = node.old_layer != node.inode.layer;
+            if layer_changed {
+                for (key, entry) in node.own_keys {
+                    st.del(&key);
+                    st.set(key, entry, &node.inode.layer);
+                }
+                st.del(&key::inode(node.ino));
+            }
+            if layer_changed || node.old_nlink != node.inode.nlink {
+                st.put_inode(node.ino, node.inode);
+            }
+            for entry in node.dirents {
+                let key = key::dirent(entry.dir, &entry.name);
+                st.del(&key);
+                st.set(key, Entry::Dirent(entry.dirent), &entry.layer);
+                if let Some(normalized) = names::nfc(&entry.name) {
+                    let key = key::norm(entry.dir, &normalized);
+                    st.del(&key);
+                    st.set(key, Entry::Norm(entry.name), &entry.layer);
+                }
+            }
+        }
+    }
 }
 
 impl State {
@@ -358,6 +412,7 @@ impl State {
             seq: 0,
             open: HashMap::new(),
             journal: None,
+            journal_batch: None,
             rules: None,
         }
     }
@@ -374,8 +429,31 @@ impl State {
     }
 
     pub fn log(&mut self, r: Rec) {
+        if let Some(batch) = &mut self.journal_batch {
+            let Rec::Put { local, key, val } = r else {
+                panic!("only metadata puts may be journaled in a batch");
+            };
+            batch.push(JournalPut { local, key, val });
+            return;
+        }
         if let Some(j) = &self.journal {
             j.lock().append(&r);
+        }
+    }
+
+    fn begin_journal_batch(&mut self) {
+        assert!(self.journal_batch.replace(Vec::new()).is_none());
+    }
+
+    fn commit_journal_batch(&mut self) {
+        let puts = self
+            .journal_batch
+            .take()
+            .expect("a journal batch must be active");
+        if !puts.is_empty()
+            && let Some(j) = &self.journal
+        {
+            j.lock().append(&Rec::PutBatch { puts });
         }
     }
 
@@ -897,69 +975,97 @@ impl State {
     /// Moves an inode (and, for a directory, its subtree, re-evaluating the
     /// rules below it) to another layer (§13.5).
     fn relayer(&mut self, c: &Ctx, ino: Ino, target: Layer, path: Vec<u8>) -> Result<()> {
+        self.plan_relayer(c, ino, target, path)?.apply(self);
+        Ok(())
+    }
+
+    /// Preloads every record needed to relayer a subtree. Applying the plan
+    /// performs no reads and cannot fail, which lets exchange commit all of
+    /// its directory and inode updates under one lock and one journal frame.
+    fn plan_relayer(
+        &mut self,
+        c: &Ctx,
+        ino: Ino,
+        target: Layer,
+        path: Vec<u8>,
+    ) -> Result<RelayerPlan> {
         let mut stack = vec![(ino, target, path, true)];
+        let mut nodes = Vec::new();
         while let Some((ino, target, path, top)) = stack.pop() {
-            let mut i = self.inode(c, ino)?;
-            let keep = i.layer == Layer::Ephemeral || (!top && !i.is_dir() && i.nlink > 1);
-            if !keep && i.layer != target {
-                for (k, e) in self.own_keys(c, ino)? {
-                    if k[0] == key::XATTR && names::xattr_stripped_from_snapshots(key::rest(&k)) {
-                        continue;
-                    }
-                    self.del(&k);
-                    self.set(k, e, &target);
-                }
-                self.del(&key::inode(ino));
-                i.layer = target.clone();
-                self.put_inode(ino, i.clone());
-            }
-            if !i.is_dir() {
-                continue;
-            }
-            let rules = if i.layer.is_shared() {
-                Some(self.rules(c)?)
+            let mut inode = self.inode(c, ino)?;
+            let old_layer = inode.layer.clone();
+            let old_nlink = inode.nlink;
+            let keep =
+                inode.layer == Layer::Ephemeral || (!top && !inode.is_dir() && inode.nlink > 1);
+            let own_keys = if !keep && inode.layer != target {
+                self.own_keys(c, ino)?
+                    .into_iter()
+                    .filter(|(key, _)| {
+                        key[0] != key::XATTR
+                            || !names::xattr_stripped_from_snapshots(key::rest(key))
+                    })
+                    .collect()
             } else {
-                None
+                Vec::new()
             };
-            let mut subdirs = 0;
-            for (k, e) in self.scan(c, &key::dirents(ino), None, usize::MAX)? {
-                let Entry::Dirent(d) = e else { continue };
-                let name = key::rest(&k).to_vec();
-                let child = self.inode(c, d.ino)?;
-                let mut child_path = path.clone();
-                child_path.push(b'/');
-                child_path.extend_from_slice(&name);
-                let child_target = match (&rules, child.kind) {
-                    (_, Kind::Fifo | Kind::Socket) => Layer::Ephemeral,
-                    (Some(r), kind) if !r.is_local(&child_path, kind == Kind::Dir) => Layer::Shared,
-                    _ => Layer::Local,
+            if !keep {
+                inode.layer = target;
+            }
+
+            let mut dirents = Vec::new();
+            if inode.is_dir() {
+                let rules = if inode.layer.is_shared() {
+                    Some(self.rules(c)?)
+                } else {
+                    None
                 };
-                let final_layer =
-                    if child.layer == Layer::Ephemeral || (!child.is_dir() && child.nlink > 1) {
+                let mut subdirs = 0;
+                for (key, entry) in self.scan(c, &key::dirents(ino), None, usize::MAX)? {
+                    let Entry::Dirent(dirent) = entry else {
+                        continue;
+                    };
+                    let name = key::rest(&key).to_vec();
+                    let child = self.inode(c, dirent.ino)?;
+                    let mut child_path = path.clone();
+                    child_path.push(b'/');
+                    child_path.extend_from_slice(&name);
+                    let child_target = match (&rules, child.kind) {
+                        (_, Kind::Fifo | Kind::Socket) => Layer::Ephemeral,
+                        (Some(rules), kind) if !rules.is_local(&child_path, kind == Kind::Dir) => {
+                            Layer::Shared
+                        }
+                        _ => Layer::Local,
+                    };
+                    let child_layer = if child.layer == Layer::Ephemeral
+                        || (!child.is_dir() && child.nlink > 1)
+                    {
                         child.layer.clone()
                     } else {
                         child_target.clone()
                     };
-                let dl = dirent_layer(&i.layer, &final_layer);
-                if child.is_dir() && counted(&i.layer, &final_layer) {
-                    subdirs += 1;
+                    if child.is_dir() && counted(&inode.layer, &child_layer) {
+                        subdirs += 1;
+                    }
+                    dirents.push(RelayerDirentPlan {
+                        dir: ino,
+                        name,
+                        dirent,
+                        layer: dirent_layer(&inode.layer, &child_layer),
+                    });
+                    stack.push((dirent.ino, child_target, child_path, false));
                 }
-                self.del(&k);
-                self.set(k.clone(), Entry::Dirent(d), &dl);
-                if let Some(n) = names::nfc(&name) {
-                    let nk = key::norm(ino, &n);
-                    self.del(&nk);
-                    self.set(nk, Entry::Norm(name), &dl);
-                }
-                stack.push((d.ino, child_target, child_path, false));
+                inode.nlink = 2 + subdirs;
             }
-            let mut i = self.inode(c, ino)?;
-            if i.nlink != 2 + subdirs {
-                i.nlink = 2 + subdirs;
-                self.put_inode(ino, i);
-            }
+            nodes.push(RelayerNodePlan {
+                ino,
+                old_layer,
+                old_nlink,
+                inode,
+                own_keys,
+                dirents,
+            });
         }
-        Ok(())
+        Ok(RelayerPlan { nodes })
     }
 
     fn uncounted_subdirs(&self, ino: Ino, i: &Inode) -> u32 {
@@ -985,21 +1091,7 @@ impl State {
                     self.epoch = epoch;
                 }
                 Rec::Put { local, key, val } => {
-                    if key.first() == Some(&key::INODE) {
-                        max_ino = max_ino.max(key::ino(&key));
-                    }
-                    let val = val.map(|v| Entry::decode(&key, &v)).transpose()?;
-                    match (local, val) {
-                        (true, Some(v)) => {
-                            self.local.insert(key, v);
-                        }
-                        (true, None) => {
-                            self.local.remove(&key);
-                        }
-                        (false, v) => {
-                            self.shared.insert(key, v);
-                        }
-                    }
+                    self.replay_put(local, key, val, &mut max_ino)?;
                 }
                 Rec::Dirty { ino, idx } => {
                     self.dirty.entry(ino).or_default().insert(idx);
@@ -1017,6 +1109,11 @@ impl State {
                         .retain(|ino, _| local.contains_key(&key::inode(*ino)));
                 }
                 Rec::Epoch { epoch } => self.epoch = epoch,
+                Rec::PutBatch { puts } => {
+                    for put in puts {
+                        self.replay_put(put.local, put.key, put.val, &mut max_ino)?;
+                    }
+                }
             }
         }
         self.dirty.retain(|_, d| !d.is_empty());
@@ -1026,6 +1123,31 @@ impl State {
             self.next_ino = body.next_ino;
         }
         self.next_ino = self.next_ino.max(max_ino + 1);
+        Ok(())
+    }
+
+    fn replay_put(
+        &mut self,
+        local: bool,
+        key: Vec<u8>,
+        val: Option<Vec<u8>>,
+        max_ino: &mut Ino,
+    ) -> Result<()> {
+        if key.first() == Some(&key::INODE) {
+            *max_ino = (*max_ino).max(key::ino(&key));
+        }
+        let val = val.map(|v| Entry::decode(&key, &v)).transpose()?;
+        match (local, val) {
+            (true, Some(v)) => {
+                self.local.insert(key, v);
+            }
+            (true, None) => {
+                self.local.remove(&key);
+            }
+            (false, v) => {
+                self.shared.insert(key, v);
+            }
+        }
         Ok(())
     }
 
@@ -1793,10 +1915,14 @@ impl Volume {
     /// to the new path's layer (§13.5).
     pub fn rename(&self, p1: Ino, n1: &[u8], p2: Ino, n2: &[u8], flags: RenameFlags) -> Result<()> {
         self.check_rw()?;
-        if flags.exchange {
-            return Err(Errno::NotSup.into());
-        }
+        names::validate(n1)?;
         names::validate(n2)?;
+        if flags.exchange && flags.noreplace {
+            return Err(Errno::Inval.into());
+        }
+        if flags.exchange {
+            return self.rename_exchange(p1, n1, p2, n2);
+        }
         let c = &self.c;
         let mut st = self.state.write();
         let d = st.dirent(c, p1, n1)?.ok_or(Errno::NoEnt)?;
@@ -1899,6 +2025,172 @@ impl Volume {
             }
         }
         Ok(())
+    }
+
+    /// Atomically swaps two existing directory entries. All lookups and
+    /// relayer planning finish before the first mutation. The state write lock
+    /// is the in-memory commit boundary, and one journal frame is the replay
+    /// commit boundary.
+    fn rename_exchange(&self, p1: Ino, n1: &[u8], p2: Ino, n2: &[u8]) -> Result<()> {
+        let c = &self.c;
+        let mut st = self.state.write();
+        let mut dir1 = st.inode(c, p1)?;
+        if !dir1.is_dir() {
+            return Err(Errno::NotDir.into());
+        }
+        let mut dir2 = if p1 == p2 {
+            dir1.clone()
+        } else {
+            let dir = st.inode(c, p2)?;
+            if !dir.is_dir() {
+                return Err(Errno::NotDir.into());
+            }
+            dir
+        };
+        let left = st.dirent(c, p1, n1)?.ok_or(Errno::NoEnt)?;
+        let right = st.dirent(c, p2, n2)?.ok_or(Errno::NoEnt)?;
+        if (p1 == p2 && n1 == n2) || left.ino == right.ino {
+            return Ok(());
+        }
+
+        let src = st.inode(c, left.ino)?;
+        let dst = st.inode(c, right.ino)?;
+        if src.is_dir() && Self::parent_is_inside(&st, c, p2, left.ino)? {
+            return Err(Errno::Inval.into());
+        }
+        if dst.is_dir() && Self::parent_is_inside(&st, c, p1, right.ino)? {
+            return Err(Errno::Inval.into());
+        }
+
+        let src_target = if src.layer == Layer::Ephemeral {
+            Layer::Ephemeral
+        } else {
+            st.layer_for(c, p2, &dir2, n2, src.kind)?
+        };
+        let dst_target = if dst.layer == Layer::Ephemeral {
+            Layer::Ephemeral
+        } else {
+            st.layer_for(c, p1, &dir1, n1, dst.kind)?
+        };
+        if (src_target != src.layer && !src.is_dir() && src.nlink > 1)
+            || (dst_target != dst.layer && !dst.is_dir() && dst.nlink > 1)
+        {
+            return Err(Errno::CrossDev.into());
+        }
+
+        let src_path = Self::child_path(&st, c, p2, n2)?;
+        let dst_path = Self::child_path(&st, c, p1, n1)?;
+        let src_plan = st.plan_relayer(c, left.ino, src_target, src_path)?;
+        let dst_plan = st.plan_relayer(c, right.ino, dst_target, dst_path)?;
+        let mut src_after = src_plan.top_inode().clone();
+        let mut dst_after = dst_plan.top_inode().clone();
+        let left_norm = Self::matching_norm_key(&st, c, p1, n1)?;
+        let right_norm = Self::matching_norm_key(&st, c, p2, n2)?;
+
+        let now = now_ns();
+        if src_after.is_dir() {
+            src_after.parent = p2;
+            src_after.name = n2.to_vec();
+        }
+        if dst_after.is_dir() {
+            dst_after.parent = p1;
+            dst_after.name = n1.to_vec();
+        }
+        src_after.ctime = now;
+        dst_after.ctime = now;
+
+        let before_left = i32::from(src.is_dir() && counted(&dir1.layer, &src.layer));
+        let after_left = i32::from(dst_after.is_dir() && counted(&dir1.layer, &dst_after.layer));
+        let before_right = i32::from(dst.is_dir() && counted(&dir2.layer, &dst.layer));
+        let after_right = i32::from(src_after.is_dir() && counted(&dir2.layer, &src_after.layer));
+        let left_delta = after_left - before_left;
+        let right_delta = after_right - before_right;
+        if p1 == p2 {
+            dir1.nlink = Self::adjust_nlink(dir1.nlink, left_delta + right_delta);
+            dir1.mtime = now;
+            dir1.ctime = now;
+        } else {
+            dir1.nlink = Self::adjust_nlink(dir1.nlink, left_delta);
+            dir1.mtime = now;
+            dir1.ctime = now;
+            dir2.nlink = Self::adjust_nlink(dir2.nlink, right_delta);
+            dir2.mtime = now;
+            dir2.ctime = now;
+        }
+
+        st.begin_journal_batch();
+        st.del(&key::dirent(p1, n1));
+        if let Some(key) = left_norm {
+            st.del(&key);
+        }
+        st.del(&key::dirent(p2, n2));
+        if let Some(key) = right_norm {
+            st.del(&key);
+        }
+        src_plan.apply(&mut st);
+        dst_plan.apply(&mut st);
+        st.put_inode(left.ino, src_after.clone());
+        st.put_inode(right.ino, dst_after.clone());
+        st.add_dirent(
+            p1,
+            &dir1.layer,
+            n1,
+            Dirent {
+                ino: right.ino,
+                kind: dst_after.kind,
+            },
+            &dst_after.layer,
+        );
+        st.add_dirent(
+            p2,
+            &dir2.layer,
+            n2,
+            Dirent {
+                ino: left.ino,
+                kind: src_after.kind,
+            },
+            &src_after.layer,
+        );
+        st.put_inode(p1, dir1);
+        if p1 != p2 {
+            st.put_inode(p2, dir2);
+        }
+        st.commit_journal_batch();
+        Ok(())
+    }
+
+    fn parent_is_inside(st: &State, c: &Ctx, mut parent: Ino, dir: Ino) -> Result<bool> {
+        for _ in 0..4096 {
+            if parent == dir {
+                return Ok(true);
+            }
+            if parent == ROOT_INO {
+                return Ok(false);
+            }
+            parent = st.inode(c, parent)?.parent;
+        }
+        Err(Error::corrupt("directory parents loop"))
+    }
+
+    fn child_path(st: &State, c: &Ctx, parent: Ino, name: &[u8]) -> Result<Vec<u8>> {
+        let mut path = st.path_of(c, parent)?;
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+        Ok(path)
+    }
+
+    fn matching_norm_key(st: &State, c: &Ctx, dir: Ino, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(normalized) = names::nfc(name) else {
+            return Ok(None);
+        };
+        let key = key::norm(dir, &normalized);
+        Ok(matches!(st.get(c, &key)?, Some(Entry::Norm(canon)) if canon == name).then_some(key))
+    }
+
+    fn adjust_nlink(nlink: u32, delta: i32) -> u32 {
+        (i64::from(nlink) + i64::from(delta)).max(0) as u32
     }
 
     pub fn getxattr(&self, ino: Ino, name: &[u8]) -> Result<Vec<u8>> {
