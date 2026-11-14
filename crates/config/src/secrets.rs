@@ -71,10 +71,22 @@ pub const GARAGE_STORAGE_ONLY: [&str; 4] = [
     "garage_admin_token",
 ];
 
-/// The `garage` store `filesystem.store` names, if it is one.
+/// The cluster's `garage` store (§12.5): the one `filesystem.store` names,
+/// or, before workspaces move onto it, the one that isn't `read_only`.
+/// Storage nodes run Garage for it either way.
 pub fn garage_store(cfg: &Config) -> Option<&str> {
-    let name = cfg.filesystem.store.as_deref()?;
-    (cfg.storage.get(name)?.provider == crate::StoreProvider::Garage).then_some(name)
+    let garage = |name: &str| {
+        cfg.storage
+            .get(name)
+            .is_some_and(|s| s.provider == crate::StoreProvider::Garage)
+    };
+    if let Some(name) = cfg.filesystem.store.as_deref().filter(|n| garage(n)) {
+        return Some(name);
+    }
+    cfg.storage
+        .iter()
+        .find(|(_, s)| s.provider == crate::StoreProvider::Garage && !s.read_only)
+        .map(|(name, _)| name.as_str())
 }
 
 /// What of a `garage` store's secrets this node needs.

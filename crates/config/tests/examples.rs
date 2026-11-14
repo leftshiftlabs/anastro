@@ -615,6 +615,21 @@ fn garage_store_rules() {
         ),
         ["storage.w.replication"]
     );
+    // One at a time; an unused one, before workspaces move onto it, is fine.
+    assert_eq!(
+        issues(
+            "\"a\"",
+            "[storage.g1]\nprovider = \"garage\"\n[storage.g2]\nprovider = \"garage\""
+        ),
+        ["storage"]
+    );
+    let unused = "[storage.g]\nprovider = \"garage\"\n[storage.r]\nprovider = \"r2\"\naccount_id = \"x\"\nbucket = \"b\"";
+    assert!(issues("\"a\"", unused).is_empty());
+    let cfg: Config = toml::from_str(&format!(
+        "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n{unused}\n[filesystem]\nenabled = true\nstore = \"r\""
+    ))
+    .unwrap();
+    assert_eq!(anastro_config::garage_store(&cfg), Some("g"));
     // Workspaces only: backups can't live in the cluster they'd restore.
     assert_eq!(
         issues(
@@ -662,9 +677,7 @@ fn garage_store_rules() {
 #[test]
 fn garage_replication_needs_as_many_storage_nodes() {
     let node = |name: &str, roles: &str, zone: Option<&str>, replication: u8| -> Config {
-        let zone = zone
-            .map(|z| format!("zone = \"{z}\""))
-            .unwrap_or_default();
+        let zone = zone.map(|z| format!("zone = \"{z}\"")).unwrap_or_default();
         toml::from_str(&format!(
             "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"cp1\"]\n\
              [storage.w]\nprovider = \"garage\"\nreplication = {replication}\n\

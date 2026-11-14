@@ -246,6 +246,20 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    // §12.5: one Garage, for one store.
+    if cfg
+        .storage
+        .values()
+        .filter(|s| s.provider == StoreProvider::Garage && !s.read_only)
+        .count()
+        > 1
+    {
+        err(
+            "storage",
+            "more than one garage store: storage nodes run Garage for one".into(),
+        );
+    }
+
     // §12.1: two stores never share objects.
     let stores: Vec<_> = cfg.storage.iter().collect();
     for (i, (a_name, a)) in stores.iter().enumerate() {
