@@ -22,10 +22,14 @@ use anastro_objstore::sigv4::{self, Incoming, Refused};
 use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
+use quick_xml::Reader;
+use quick_xml::XmlVersion;
+use quick_xml::events::Event;
+use quick_xml::name::QName;
 use tempfile::TempPath;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -311,7 +315,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let router = gateway.router();
     let listener = bind_socket(&args.socket)?;
     tracing::info!(store = %args.store, socket = %args.socket.display(), "serving the garage gateway");
-    anastro_iroh_transport::serve_forwarded_admitted(listener, router, admission).await;
+    anastro_iroh_transport::serve_forwarded_admitted_checked(
+        listener,
+        router,
+        admission,
+        canonical_http_head,
+    )
+    .await;
     Ok(())
 }
 
@@ -408,7 +418,7 @@ impl IntoResponse for S3Error {
 fn refused(r: Refused) -> S3Error {
     let code = match r {
         Refused::Unsigned => "AccessDenied",
-        Refused::Malformed(_) => "AuthorizationHeaderMalformed",
+        Refused::Malformed(_) | Refused::NonCanonical(_) => "AuthorizationHeaderMalformed",
         Refused::Streaming => "NotImplemented",
         Refused::Skewed => "RequestTimeTooSkewed",
         Refused::Expired => "AccessDenied",
@@ -416,7 +426,7 @@ fn refused(r: Refused) -> S3Error {
     };
     let status = match r {
         Refused::Streaming => StatusCode::NOT_IMPLEMENTED,
-        Refused::Malformed(_) => StatusCode::BAD_REQUEST,
+        Refused::Malformed(_) | Refused::NonCanonical(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::FORBIDDEN,
     };
     S3Error(status, code, r.to_string())
@@ -453,21 +463,27 @@ const RESIGNED: &[&str] = &["x-amz-date", "x-amz-content-sha256", "x-amz-securit
 
 async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
     let (parts, body) = req.into_parts();
+    validate_request_target(&parts.uri)?;
     let headers: Vec<(String, String)> = parts
         .headers
         .iter()
-        .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
-        .collect();
+        .map(|(k, v)| {
+            v.to_str()
+                .map(|v| (k.as_str().to_owned(), v.to_owned()))
+                .map_err(|_| refused(Refused::NonCanonical("header bytes")))
+        })
+        .collect::<Result<_, _>>()?;
     let method = parts.method.as_str();
     let path = parts.uri.path();
     let query = parts.uri.query().unwrap_or("");
-    let incoming = Incoming {
+    let canonical = sigv4::canonicalize(Incoming {
         method,
         path,
         query,
         headers: &headers,
-    };
-    let signer = sigv4::parse(&incoming).map_err(refused)?;
+    })
+    .map_err(refused)?;
+    let signer = sigv4::parse(&canonical).map_err(refused)?;
     if signer.service != "s3" || signer.region != GARAGE_REGION {
         return Err(S3Error(
             StatusCode::BAD_REQUEST,
@@ -483,16 +499,33 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
             "unknown or expired access key".into(),
         ));
     };
-    sigv4::verify(&incoming, &signer, &secret, now).map_err(refused)?;
-    let pairs = incoming.query_pairs();
-    let access = garage::authorize(grant, signer.presigned, &gw.bucket, method, path, &pairs)
-        .map_err(|why| S3Error(StatusCode::FORBIDDEN, "AccessDenied", why.into()))?;
+    sigv4::verify(&canonical, &signer, &secret, now).map_err(refused)?;
+    let forwarded_headers: Vec<(String, String)> = canonical
+        .headers()
+        .iter()
+        .filter(|(name, _)| {
+            let forwarded = PASSED.contains(&name.as_str())
+                || (name.starts_with("x-amz-") && !RESIGNED.contains(&name.as_str()));
+            !forwarded || signer.signs(name)
+        })
+        .cloned()
+        .collect();
+    let access = garage::authorize_canonical(
+        grant,
+        signer.presigned,
+        &gw.bucket,
+        canonical.method(),
+        canonical.bucket(),
+        canonical.key(),
+        canonical.query_pairs(),
+    )
+    .map_err(|why| S3Error(StatusCode::FORBIDDEN, "AccessDenied", why.into()))?;
     match access {
-        Access::Forward => {
+        Access::Forward { list_prefix } => {
             let limit = body_limit(gw, path);
             let length = content_length(&parts.headers, false, limit)?;
             let permit = reserve_body(gw, length)?;
-            let payload = headers
+            let payload = forwarded_headers
                 .iter()
                 .find(|(k, _)| k == "x-amz-content-sha256")
                 .map(|(_, v)| v.clone())
@@ -503,7 +536,17 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
                 permit,
                 gw.limits.body_idle,
             ));
-            forward(gw, method, path, &pairs, &headers, &payload, body).await
+            forward(
+                gw,
+                canonical.method(),
+                canonical.path(),
+                canonical.query(),
+                &forwarded_headers,
+                &payload,
+                body,
+                list_prefix.as_deref(),
+            )
+            .await
         }
         Access::PutOnce { key, pack } => {
             let limit = if pack.is_some() {
@@ -512,7 +555,16 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
                 gw.limits.max_snapshot_put
             };
             let length = content_length(&parts.headers, true, limit)?;
-            put_once(gw, path, &key, pack, &headers, body, length).await
+            put_once(
+                gw,
+                canonical.path(),
+                &key,
+                pack,
+                &forwarded_headers,
+                body,
+                length,
+            )
+            .await
         }
     }
 }
@@ -630,19 +682,91 @@ fn admitted_body(
     )
 }
 
+fn validate_request_target(uri: &Uri) -> Result<(), S3Error> {
+    let raw = uri.to_string();
+    if uri.scheme().is_some() || uri.authority().is_some() {
+        return Err(refused(Refused::NonCanonical("absolute-form target")));
+    }
+    if !uri.path().starts_with('/')
+        || uri.path().starts_with("//")
+        || uri.path().contains('#')
+        || uri.query().is_some_and(str::is_empty)
+        || uri.query().is_some_and(|q| q.contains('#'))
+        || raw.contains('#')
+    {
+        return Err(refused(Refused::NonCanonical("request target")));
+    }
+    Ok(())
+}
+
+fn canonical_http_head(head: &[u8]) -> bool {
+    let Some(lines) = head.strip_suffix(b"\r\n\r\n") else {
+        return false;
+    };
+    let mut lines = lines.split(|byte| *byte == b'\n');
+    let Some(request) = lines.next().and_then(|line| line.strip_suffix(b"\r")) else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = request.split(|byte| *byte == b' ').collect();
+    let [method, target, version] = parts.as_slice() else {
+        return false;
+    };
+    if method.is_empty()
+        || !method.iter().all(u8::is_ascii_uppercase)
+        || !target.starts_with(b"/")
+        || target.starts_with(b"//")
+        || target.ends_with(b"?")
+        || target.contains(&b'#')
+        || !matches!(*version, b"HTTP/1.0" | b"HTTP/1.1")
+    {
+        return false;
+    }
+    let mut names = std::collections::HashSet::new();
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            return false;
+        };
+        let name = &line[..colon];
+        if name.is_empty()
+            || !name
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+            || !names.insert(name)
+        {
+            return false;
+        }
+        let value = &line[colon + 1..];
+        let Some(value) = value.strip_prefix(b" ") else {
+            return false;
+        };
+        if value.is_empty()
+            || value.first() == Some(&b' ')
+            || value.last() == Some(&b' ')
+            || value.windows(2).any(|pair| pair == b"  ")
+            || value
+                .iter()
+                .any(|byte| byte.is_ascii_control() || *byte == 0x7f)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// `req` to Garage with Garage's signature, and its answer as it comes.
 #[allow(clippy::too_many_arguments)]
 async fn forward(
     gw: &Gateway,
     method: &str,
     path: &str,
-    pairs: &[(String, String)],
+    query: &str,
     headers: &[(String, String)],
     payload: &str,
     body: reqwest::Body,
+    list_prefix: Option<&str>,
 ) -> Result<Response, S3Error> {
     let up = &gw.upstream;
-    let query = sigv4::canonical_query(pairs);
     let amz: Vec<(&str, &str)> = headers
         .iter()
         .filter(|(k, _)| k.starts_with("x-amz-") && !RESIGNED.contains(&k.as_str()))
@@ -661,7 +785,7 @@ async fn forward(
         method,
         up.host(),
         path,
-        &query,
+        query,
         &amz,
         payload,
         OffsetDateTime::now_utc(),
@@ -697,6 +821,13 @@ async fn forward(
     let mut answer = Response::builder().status(resp.status().as_u16());
     let h = answer.headers_mut().expect("a fresh builder");
     copy_headers(resp.headers(), h);
+    if let Some(prefix) = list_prefix
+        && resp.status().is_success()
+    {
+        let body = collect_list_body(resp).await?;
+        validate_list_response(&body, prefix)?;
+        return answer.body(Body::from(body)).map_err(bad_gateway);
+    }
     let idle = gw.limits.response_idle;
     let stream = futures::stream::unfold(
         (Box::pin(resp.bytes_stream()), idle),
@@ -731,6 +862,139 @@ fn copy_headers(from: &reqwest::header::HeaderMap, to: &mut HeaderMap) {
             to.append(k, v);
         }
     }
+}
+
+const MAX_LIST_RESPONSE: usize = 16 << 20;
+
+async fn collect_list_body(resp: reqwest::Response) -> Result<Bytes, S3Error> {
+    let mut stream = resp.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.try_next().await.map_err(bad_gateway)? {
+        if body.len().saturating_add(chunk.len()) > MAX_LIST_RESPONSE {
+            return Err(bad_gateway("ListObjectsV2 response exceeds 16 MiB"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
+}
+
+fn validate_list_response(body: &[u8], scope: &str) -> Result<(), S3Error> {
+    let xml = std::str::from_utf8(body).map_err(|_| bad_gateway("non-UTF-8 list response"))?;
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut root = false;
+    let mut encoding = None;
+    let mut names = Vec::new();
+    let mut truncated = None;
+    let mut next = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(tag)) => {
+                let name = tag.name();
+                if !root {
+                    if name != QName("ListBucketResult") {
+                        return Err(bad_gateway("list response has the wrong root element"));
+                    }
+                    root = true;
+                    continue;
+                }
+                if matches!(
+                    name.as_ref(),
+                    "EncodingType" | "Key" | "Prefix" | "NextContinuationToken" | "IsTruncated"
+                ) {
+                    let value = reader
+                        .read_text(name)
+                        .map_err(|e| bad_gateway(format!("malformed list response: {e}")))?
+                        .xml_content(XmlVersion::Implicit1_0)
+                        .into_owned();
+                    let value = quick_xml::escape::unescape(&value)
+                        .map_err(|e| bad_gateway(format!("malformed list response text: {e}")))?
+                        .into_owned();
+                    match name.as_ref() {
+                        "EncodingType" => set_xml_once(&mut encoding, value, "EncodingType")?,
+                        "Key" => names.push((false, value)),
+                        "Prefix" => names.push((true, value)),
+                        "NextContinuationToken" => {
+                            set_xml_once(&mut next, value, "NextContinuationToken")?;
+                        }
+                        "IsTruncated" => set_xml_once(&mut truncated, value, "IsTruncated")?,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(bad_gateway("DOCTYPE in list response"));
+            }
+            Ok(Event::Empty(tag))
+                if matches!(
+                    tag.name().as_ref(),
+                    "ListBucketResult"
+                        | "EncodingType"
+                        | "Key"
+                        | "Prefix"
+                        | "NextContinuationToken"
+                        | "IsTruncated"
+                ) =>
+            {
+                return Err(bad_gateway("empty security field in list response"));
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(bad_gateway(format!("malformed list response: {e}"))),
+            _ => {}
+        }
+    }
+    if !root {
+        return Err(bad_gateway("empty list response"));
+    }
+    let encoded = match encoding.as_deref() {
+        None => false,
+        Some("url") => true,
+        Some(_) => return Err(bad_gateway("unknown list response encoding")),
+    };
+    for (is_prefix, name) in names {
+        let name = if encoded {
+            sigv4::decode_canonical(&name)
+                .map_err(|e| bad_gateway(format!("non-canonical listed key: {e}")))?
+        } else {
+            name
+        };
+        sigv4::validate_key_path(&name, is_prefix)
+            .map_err(|e| bad_gateway(format!("non-canonical listed key: {e}")))?;
+        if !name.starts_with(scope) {
+            return Err(bad_gateway(
+                "Garage returned a key outside the reader's org",
+            ));
+        }
+    }
+    match truncated.as_deref() {
+        Some("true") => {
+            let token = next
+                .as_deref()
+                .ok_or_else(|| bad_gateway("truncated list response has no valid token"))?;
+            sigv4::validate_continuation_token(token)
+                .map_err(|e| bad_gateway(format!("non-canonical list continuation token: {e}")))?;
+        }
+        Some("false") if next.is_some() => {
+            return Err(bad_gateway(
+                "untruncated list response has a continuation token",
+            ));
+        }
+        Some("false") => {}
+        _ => return Err(bad_gateway("invalid IsTruncated in list response")),
+    }
+    Ok(())
+}
+
+fn set_xml_once(
+    slot: &mut Option<String>,
+    value: String,
+    field: &'static str,
+) -> Result<(), S3Error> {
+    if slot.replace(value).is_some() {
+        return Err(bad_gateway(format!("duplicate {field} in list response")));
+    }
+    Ok(())
 }
 
 /// Store `key` only if Garage doesn't have it, and a pack only if `body` is
@@ -771,10 +1035,11 @@ async fn put_once(
             gw,
             "HEAD",
             path,
-            &[],
+            "",
             &[],
             sigv4::EMPTY_SHA256,
             reqwest::Body::from(Bytes::new()),
+            None,
         )
         .await?;
         match head.status() {
@@ -795,7 +1060,17 @@ async fn put_once(
             .chain([("content-length".to_owned(), spool.len.to_string())])
             .collect();
         let sha256 = spool.sha256.clone();
-        forward(gw, "PUT", path, &[], &passed, &sha256, spool.into_body()).await
+        forward(
+            gw,
+            "PUT",
+            path,
+            "",
+            &passed,
+            &sha256,
+            spool.into_body(),
+            None,
+        )
+        .await
     }
     .await
 }
@@ -898,7 +1173,6 @@ async fn spool_body(
     }
     file.flush().await.map_err(bad_gateway)?;
     file.seek(std::io::SeekFrom::Start(0))
-        .await
         .map_err(bad_gateway)?;
     Ok(Spool {
         file,
@@ -962,7 +1236,6 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with("upload-"))
             .count()
     }
-
     #[cfg(unix)]
     #[test]
     fn restart_cleanup_does_not_follow_symlinks() {
@@ -1174,10 +1447,11 @@ mod tests {
                 &gateway,
                 "GET",
                 "/slow-header",
-                &[],
+                "",
                 &[],
                 sigv4::EMPTY_SHA256,
                 reqwest::Body::default(),
+                None,
             )
             .await;
             assert!(slow_header.is_err());
@@ -1186,10 +1460,11 @@ mod tests {
                 &gateway,
                 "GET",
                 "/slow-body",
-                &[],
+                "",
                 &[],
                 sigv4::EMPTY_SHA256,
                 reqwest::Body::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1200,5 +1475,93 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[test]
+    fn accepts_only_origin_form_request_targets() {
+        validate_request_target(&"/bucket/key?list-type=2".parse().unwrap()).unwrap();
+        for raw in [
+            "http://garage.example/bucket/key",
+            "http://user@garage.example/bucket/key",
+            "//garage.example/bucket/key",
+            "/bucket/key?",
+        ] {
+            if let Ok(uri) = raw.parse::<Uri>() {
+                assert!(validate_request_target(&uri).is_err(), "accepted {raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_raw_request_lines_and_headers() {
+        assert!(canonical_http_head(
+            b"GET /bucket/key?list-type=2 HTTP/1.1\r\nhost: garage.example\r\nx-amz-date: 20261114T120000Z\r\n\r\n"
+        ));
+        for head in [
+            &b"GET http://garage.example/bucket/key HTTP/1.1\r\nhost: garage.example\r\n\r\n"[..],
+            &b"GET http://user@garage.example/bucket/key HTTP/1.1\r\nhost: garage.example\r\n\r\n"
+                [..],
+            &b"GET //garage.example/bucket/key HTTP/1.1\r\nhost: garage.example\r\n\r\n"[..],
+            &b"GET /bucket/key? HTTP/1.1\r\nhost: garage.example\r\n\r\n"[..],
+            &b"GET /bucket/key#fragment HTTP/1.1\r\nhost: garage.example\r\n\r\n"[..],
+            &b"GET /bucket/key HTTP/1.1\r\nHost: garage.example\r\n\r\n"[..],
+            &b"GET /bucket/key HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n"[..],
+            &b"GET /bucket/key HTTP/1.1\r\nhost: a\r\n folded: b\r\n\r\n"[..],
+            &b"GET /bucket/key HTTP/1.1\r\nhost:garage.example\r\n\r\n"[..],
+            &b"GET /bucket/key HTTP/1.1\r\nhost:  garage.example\r\n\r\n"[..],
+            &b"GET /bucket/key HTTP/1.1\r\nhost: garage.example \r\n\r\n"[..],
+            &b"GET /bucket/key HTTP/1.1\r\nhost: garage\texample\r\n\r\n"[..],
+        ] {
+            assert!(!canonical_http_head(head));
+        }
+    }
+
+    #[test]
+    fn validates_each_page_of_an_org_scoped_list() {
+        let scope = "o/01234567-89ab-cdef-0123-456789abcdef/";
+        let encoded_scope = sigv4::encode(scope, true);
+        let first = format!(
+            "<ListBucketResult><EncodingType>url</EncodingType><Prefix>{encoded_scope}</Prefix><IsTruncated>true</IsTruncated><Contents><Key>{encoded_scope}packs%2Fa</Key></Contents><NextContinuationToken>page-2</NextContinuationToken></ListBucketResult>"
+        );
+        let second = format!(
+            "<ListBucketResult><EncodingType>url</EncodingType><Prefix>{encoded_scope}</Prefix><IsTruncated>false</IsTruncated><Contents><Key>{encoded_scope}packs%2Fb</Key></Contents><CommonPrefixes><Prefix>{encoded_scope}snap%2F</Prefix></CommonPrefixes></ListBucketResult>"
+        );
+        validate_list_response(first.as_bytes(), scope).unwrap();
+        validate_list_response(second.as_bytes(), scope).unwrap();
+    }
+
+    #[test]
+    fn rejects_list_prefix_escape_and_noncanonical_keys() {
+        let scope = "o/01234567-89ab-cdef-0123-456789abcdef/";
+        for xml in [
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>o/another/key</Key></Contents></ListBucketResult>",
+            "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated><Contents><Key>o%2fanother%2Fkey</Key></Contents></ListBucketResult>",
+            "<!DOCTYPE x><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+        ] {
+            assert!(
+                validate_list_response(xml.as_bytes(), scope).is_err(),
+                "accepted {xml}"
+            );
+        }
+        let repeated = format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{scope}packs//key</Key></Contents></ListBucketResult>"
+        );
+        assert!(validate_list_response(repeated.as_bytes(), scope).is_err());
+    }
+
+    #[test]
+    fn rejects_malicious_or_inconsistent_continuation_tokens() {
+        let scope = "o/01234567-89ab-cdef-0123-456789abcdef/";
+        for xml in [
+            "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+            "<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken>surprise</NextContinuationToken></ListBucketResult>",
+            "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>a</NextContinuationToken><NextContinuationToken>b</NextContinuationToken></ListBucketResult>",
+            "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>e&#x301;</NextContinuationToken></ListBucketResult>",
+        ] {
+            assert!(
+                validate_list_response(xml.as_bytes(), scope).is_err(),
+                "accepted {xml}"
+            );
+        }
     }
 }

@@ -15,7 +15,7 @@ use ring::hmac;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::sigv4::{decode, hex};
+use crate::sigv4::hex;
 
 /// Where a store's gateway key is in the node's secrets.
 pub fn gateway_key_ref(store: &str) -> anastro_config::SecretRef {
@@ -108,7 +108,11 @@ pub enum Grant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
     /// Re-sign and pass it on.
-    Forward,
+    Forward {
+        /// A reader's canonical org prefix. The gateway checks every key in a
+        /// ListObjectsV2 answer against it before returning the XML.
+        list_prefix: Option<String>,
+    },
     /// Store `key` only if nothing is there, and for a pack only bytes whose
     /// BLAKE3 is `pack`.
     PutOnce { key: String, pack: Option<[u8; 32]> },
@@ -126,32 +130,27 @@ const LIST_PARAMS: &[&str] = &[
     "fetch-owner",
 ];
 
-/// Whether `grant` may make this request to `bucket` (path-style: `path` is
-/// `/<bucket>` or `/<bucket>/<key>`, still encoded).
-pub fn authorize(
+/// Whether `grant` may make this request to `expected_bucket`. `bucket`, `key`,
+/// and `query` have already passed SigV4 canonicalization.
+pub fn authorize_canonical(
     grant: Grant,
     presigned: bool,
-    bucket: &str,
+    expected_bucket: &str,
     method: &str,
-    path: &str,
+    bucket: Option<&str>,
+    key: Option<&str>,
     query: &[(String, String)],
 ) -> Result<Access, &'static str> {
-    let rest = path.strip_prefix('/').ok_or("not a path")?;
-    let (b, key) = match rest.split_once('/') {
-        Some((b, k)) => (b, Some(decode(k))),
-        None => (rest, None),
-    };
-    if decode(b) != bucket {
+    if bucket != Some(expected_bucket) {
         return Err("no such bucket");
     }
-    let key = key.filter(|k| !k.is_empty());
     let params = || query.iter().filter(|(k, _)| !k.starts_with("X-Amz-"));
     if presigned {
         // Only `Minter::presign_object`'s URLs: one DWFS object, stored once.
         if grant != Grant::Root || method != "PUT" || params().next().is_some() {
             return Err("a presigned URL may only store a DWFS object");
         }
-        let key = key.ok_or("no key")?;
+        let key = key.ok_or("no key")?.to_owned();
         let pack = match key.split('/').collect::<Vec<_>>()[..] {
             ["o", org, kind @ ("packs" | "snap"), id]
                 if org.parse::<Uuid>().is_ok() && is_id(id) =>
@@ -163,13 +162,13 @@ pub fn authorize(
         return Ok(Access::PutOnce { key, pack });
     }
     match grant {
-        Grant::Root => Ok(Access::Forward),
+        Grant::Root => Ok(Access::Forward { list_prefix: None }),
         Grant::Reader { org } => {
             let prefix = crate::org_prefix(org);
             match (method, key) {
                 ("GET" | "HEAD", Some(key)) if params().next().is_none() => {
                     if key.starts_with(&prefix) {
-                        Ok(Access::Forward)
+                        Ok(Access::Forward { list_prefix: None })
                     } else {
                         Err("outside the org's prefix")
                     }
@@ -183,11 +182,47 @@ pub fn authorize(
                     let listed = params()
                         .find(|(k, _)| k == "prefix")
                         .map(|(_, v)| v.as_str());
-                    if listed.is_some_and(|p| p.starts_with(&prefix)) {
-                        Ok(Access::Forward)
-                    } else {
-                        Err("outside the org's prefix")
+                    if !listed.is_some_and(|p| p.starts_with(&prefix)) {
+                        return Err("outside the org's prefix");
                     }
+                    let param = |name: &str| {
+                        params()
+                            .find(|(key, _)| key == name)
+                            .map(|(_, value)| value.as_str())
+                    };
+                    if param("delimiter").is_some_and(|value| value != "/") {
+                        return Err("the list delimiter isn't canonical");
+                    }
+                    if param("start-after").is_some_and(|value| !value.starts_with(&prefix)) {
+                        return Err("start-after is outside the org's prefix");
+                    }
+                    if param("start-after").is_some() && param("continuation-token").is_some() {
+                        return Err("start-after conflicts with continuation-token");
+                    }
+                    if param("continuation-token").is_some_and(|value| {
+                        crate::sigv4::validate_continuation_token(value).is_err()
+                    }) {
+                        return Err("invalid continuation-token");
+                    }
+                    if param("max-keys").is_some_and(|value| {
+                        value
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|n| *n <= 1000 && n.to_string() == value)
+                            .is_none()
+                    }) {
+                        return Err("invalid max-keys");
+                    }
+                    if param("encoding-type").is_some_and(|value| value != "url") {
+                        return Err("invalid encoding-type");
+                    }
+                    if param("fetch-owner").is_some_and(|value| !matches!(value, "true" | "false"))
+                    {
+                        return Err("invalid fetch-owner");
+                    }
+                    Ok(Access::Forward {
+                        list_prefix: Some(prefix),
+                    })
                 }
                 _ => Err("read-only credentials"),
             }
@@ -219,6 +254,31 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    fn authorize(
+        grant: Grant,
+        presigned: bool,
+        expected_bucket: &str,
+        method: &str,
+        path: &str,
+        query: &[(String, String)],
+    ) -> Result<Access, &'static str> {
+        let rest = path.strip_prefix('/').ok_or("not a path")?;
+        let (bucket, key) = rest
+            .split_once('/')
+            .map_or((Some(rest), None), |(bucket, key)| {
+                (Some(bucket), Some(key))
+            });
+        authorize_canonical(
+            grant,
+            presigned,
+            expected_bucket,
+            method,
+            bucket,
+            key,
+            query,
+        )
     }
 
     #[test]
@@ -258,11 +318,11 @@ mod tests {
         let theirs = format!("/{B}/o/{}/packs/{ID}", Uuid::new_v4());
         assert_eq!(
             authorize(r, false, B, "GET", &own, &[]),
-            Ok(Access::Forward)
+            Ok(Access::Forward { list_prefix: None })
         );
         assert_eq!(
             authorize(r, false, B, "HEAD", &own, &[]),
-            Ok(Access::Forward)
+            Ok(Access::Forward { list_prefix: None })
         );
         assert!(authorize(r, false, B, "GET", &theirs, &[]).is_err());
         assert!(authorize(r, false, B, "PUT", &own, &[]).is_err());
@@ -270,10 +330,7 @@ mod tests {
         assert!(authorize(r, false, B, "GET", &own, &q(&[("uploads", "")])).is_err());
         assert!(authorize(r, false, B, "GET", &format!("/other/o/{org}/x"), &[]).is_err());
         let enc = format!("/{B}/o%2F{org}%2Fpacks%2F{ID}");
-        assert_eq!(
-            authorize(r, false, B, "GET", &enc, &[]),
-            Ok(Access::Forward)
-        );
+        assert!(authorize(r, false, B, "GET", &enc, &[]).is_err());
 
         let list = |prefix: &str| q(&[("list-type", "2"), ("prefix", prefix)]);
         let bucket = format!("/{B}");
@@ -286,7 +343,9 @@ mod tests {
                 &bucket,
                 &list(&format!("o/{org}/packs/"))
             ),
-            Ok(Access::Forward)
+            Ok(Access::Forward {
+                list_prefix: Some(format!("o/{org}/")),
+            })
         );
         assert!(authorize(r, false, B, "GET", &bucket, &list("o/")).is_err());
         assert!(authorize(r, false, B, "GET", &bucket, &q(&[("list-type", "2")])).is_err());
@@ -304,6 +363,39 @@ mod tests {
         assert!(authorize(r, false, B, "GET", "/", &[]).is_err());
         // A reader's URL is no more than its headers.
         assert!(authorize(r, true, B, "PUT", &own, &[]).is_err());
+    }
+
+    #[test]
+    fn reader_list_state_stays_in_its_canonical_org_scope() {
+        let org = Uuid::new_v4();
+        let r = Grant::Reader { org };
+        let bucket = format!("/{B}");
+        let prefix = format!("o/{org}/");
+        let list = |extra: &[(&str, &str)]| {
+            let mut query = vec![("list-type", "2"), ("prefix", prefix.as_str())];
+            query.extend_from_slice(extra);
+            q(&query)
+        };
+        assert!(authorize(r, false, B, "GET", &bucket, &list(&[("delimiter", "/")])).is_ok());
+        for query in [
+            list(&[("delimiter", "\\")]),
+            list(&[("start-after", "o/another/key")]),
+            list(&[("continuation-token", "")]),
+            list(&[("continuation-token", &"x".repeat(4097))]),
+            list(&[
+                ("start-after", &format!("{prefix}a")),
+                ("continuation-token", "t"),
+            ]),
+            list(&[("max-keys", "010")]),
+            list(&[("max-keys", "1001")]),
+            list(&[("encoding-type", "xml")]),
+            list(&[("fetch-owner", "yes")]),
+        ] {
+            assert!(
+                authorize(r, false, B, "GET", &bucket, &query).is_err(),
+                "accepted {query:?}"
+            );
+        }
     }
 
     #[test]
@@ -334,7 +426,7 @@ mod tests {
         // With the root's header signature, anything in the bucket.
         assert_eq!(
             authorize(root, false, B, "DELETE", &pack, &[]),
-            Ok(Access::Forward)
+            Ok(Access::Forward { list_prefix: None })
         );
         assert!(authorize(root, false, B, "GET", "/another", &[]).is_err());
     }

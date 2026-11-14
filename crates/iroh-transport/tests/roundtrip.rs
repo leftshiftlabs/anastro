@@ -5,9 +5,10 @@ use std::time::Duration;
 use anastro_iroh_transport::{
     API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, Handler, NODE_ALPN, OBJECTS_ALPN, Options,
     Peer, Relay, RelayUrl, SecretKey, bind, bind_vouched, load_or_create_key, serve,
-    serve_forwarded,
+    serve_forwarded, serve_forwarded_checked,
 };
 use axum::{Extension, Router, routing::get};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn app() -> Router {
     Router::new().route(
@@ -200,6 +201,41 @@ async fn forwarded_streams_carry_the_peer() {
         );
     }
     router.shutdown().await.unwrap();
+    forwarded.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn checked_forwarding_reads_the_raw_head_before_hyper() {
+    let dir = tempdir();
+    let socket = dir.join("checked.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let forwarded = tokio::spawn(serve_forwarded_checked(listener, app(), |head| {
+        !head.contains(&b'#')
+    }));
+    let peer = SecretKey::generate().public();
+
+    let mut invalid = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    invalid
+        .write_all(
+            format!("{peer}\nGET /whoami#fragment HTTP/1.1\r\nhost: local\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    invalid.read_to_end(&mut response).await.unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+
+    let mut valid = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    valid
+        .write_all(format!("{peer}\nGET /whoami HTTP/1.1\r\nhost: local\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    valid.read_to_end(&mut response).await.unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(response.ends_with(peer.to_string().as_bytes()));
+
     forwarded.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }

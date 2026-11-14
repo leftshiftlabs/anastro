@@ -4,8 +4,11 @@
 //! `object_store`'s signer signs no headers but `host`. [`verify`] checks a
 //! request's signature, as the `garage` store's gateway does (§12.5).
 
+use std::collections::HashSet;
+
 use ring::{digest, hmac};
 use time::OffsetDateTime;
+use unicode_normalization::UnicodeNormalization;
 
 /// SHA-256 of nothing, a body-less request's payload hash.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -138,10 +141,7 @@ fn canonical_request(
     names: &str,
     payload: &str,
 ) -> String {
-    let headers: String = headers
-        .iter()
-        .map(|(k, v)| format!("{k}:{}\n", v.trim()))
-        .collect();
+    let headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
     format!("{method}\n{path}\n{query}\n{headers}\n{names}\n{payload}")
 }
 
@@ -165,8 +165,8 @@ fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// A request as it arrived, to check its signature: `path` and `query` as
-/// sent (still percent-encoded), header names lowercase.
+/// A request as it arrived after HTTP parsing. `path` and `query` are still
+/// percent-encoded. The HTTP server lowercases header names before this point.
 pub struct Incoming<'a> {
     pub method: &'a str,
     pub path: &'a str,
@@ -181,18 +181,140 @@ impl Incoming<'_> {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     }
+}
 
-    /// The query's pairs, decoded.
-    pub fn query_pairs(&self) -> Vec<(String, String)> {
-        self.query
-            .split('&')
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                (decode(k), decode(v))
-            })
-            .collect()
+/// The one wire representation the Garage gateway admits. Validation rejects
+/// every spelling that would change if SigV4, policy code, `reqwest`, or Garage
+/// decoded and encoded it again.
+pub struct Canonical<'a> {
+    incoming: Incoming<'a>,
+    signed_query: String,
+    forward_query: String,
+    query_pairs: Vec<(String, String)>,
+    bucket: Option<String>,
+    key: Option<String>,
+}
+
+impl Canonical<'_> {
+    pub fn method(&self) -> &str {
+        self.incoming.method
     }
+
+    pub fn path(&self) -> &str {
+        self.incoming.path
+    }
+
+    /// The canonical query target to forward. These are the same bytes used
+    /// in the signed canonical request. Presigned requests retain their
+    /// signature pair, but this gateway never forwards them as-is.
+    pub fn query(&self) -> &str {
+        &self.forward_query
+    }
+
+    pub fn query_pairs(&self) -> &[(String, String)] {
+        &self.query_pairs
+    }
+
+    pub fn headers(&self) -> &[(String, String)] {
+        self.incoming.headers
+    }
+
+    pub fn bucket(&self) -> Option<&str> {
+        self.bucket.as_deref()
+    }
+
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.incoming.header(name)
+    }
+}
+
+/// Validate the request target and headers before reading credentials or
+/// making an authorization decision.
+pub fn canonicalize(req: Incoming<'_>) -> Result<Canonical<'_>, Refused> {
+    if req.method.is_empty()
+        || !req
+            .method
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() && b.is_ascii_alphabetic())
+    {
+        return Err(Refused::NonCanonical("method"));
+    }
+
+    let mut header_names = HashSet::new();
+    for (name, value) in req.headers {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(Refused::NonCanonical("header name"));
+        }
+        if !header_names.insert(name.as_str()) {
+            return Err(Refused::NonCanonical("duplicate header"));
+        }
+        if value.is_empty()
+            || value.trim() != value
+            || value.contains("  ")
+            || value.bytes().any(|b| b < b' ' || b == 0x7f)
+        {
+            return Err(Refused::NonCanonical("header value"));
+        }
+    }
+    let host = req
+        .header("host")
+        .ok_or(Refused::NonCanonical("one Host header is required"))?;
+    if host != host.to_ascii_lowercase()
+        || host.bytes().any(|b| !b.is_ascii_graphic())
+        || host.contains(['@', '/', '\\', '?', '#'])
+        || host.ends_with('.')
+    {
+        return Err(Refused::NonCanonical("Host authority"));
+    }
+
+    let (bucket, key) = canonical_path(req.path)?;
+    let query_pairs = canonical_query_pairs(req.query)?;
+    let signature = query_pairs
+        .iter()
+        .position(|(name, _)| name == "X-Amz-Signature");
+    if req.header("authorization").is_some() && signature.is_some() {
+        return Err(Refused::NonCanonical("two authentication forms"));
+    }
+    let (signed_query, forward_query) = if let Some(index) = signature {
+        if index + 1 != query_pairs.len() {
+            return Err(Refused::NonCanonical("presigned query order"));
+        }
+        let pairs = &query_pairs[..index];
+        let base = canonical_query(pairs);
+        let (_, value) = &query_pairs[index];
+        let expected = if base.is_empty() {
+            format!("X-Amz-Signature={value}")
+        } else {
+            format!("{base}&X-Amz-Signature={value}")
+        };
+        if req.query != expected {
+            return Err(Refused::NonCanonical("presigned query"));
+        }
+        (base, req.query.to_owned())
+    } else {
+        let expected = canonical_query(&query_pairs);
+        if req.query != canonical_wire_query(&query_pairs) {
+            return Err(Refused::NonCanonical("query"));
+        }
+        (expected.clone(), expected)
+    };
+
+    Ok(Canonical {
+        incoming: req,
+        signed_query,
+        forward_query,
+        query_pairs,
+        bucket,
+        key,
+    })
 }
 
 /// Who signed a request, and how: what [`parse`] reads before the secret is
@@ -212,12 +334,20 @@ pub struct Signer {
     expires: Option<OffsetDateTime>,
 }
 
+impl Signer {
+    pub fn signs(&self, name: &str) -> bool {
+        self.signed_headers.split(';').any(|signed| signed == name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     #[error("the request isn't signed with AWS4-HMAC-SHA256")]
     Unsigned,
     #[error("malformed signature: {0}")]
     Malformed(&'static str),
+    #[error("non-canonical request: {0}")]
+    NonCanonical(&'static str),
     #[error("streaming (aws-chunked) payloads aren't accepted")]
     Streaming,
     #[error("the request's time is too far from the server's")]
@@ -232,32 +362,27 @@ pub enum Refused {
 const SKEW: time::Duration = time::Duration::minutes(15);
 
 /// Who signed `req`, from its `Authorization` header or presigned query.
-pub fn parse(req: &Incoming) -> Result<Signer, Refused> {
+pub fn parse(req: &Canonical) -> Result<Signer, Refused> {
     if let Some(auth) = req.header("authorization") {
         let rest = auth
             .strip_prefix("AWS4-HMAC-SHA256 ")
             .ok_or(Refused::Unsigned)?;
-        let mut credential = None;
-        let mut names = None;
-        let mut sig = None;
-        for part in rest.split(',') {
-            match part.trim().split_once('=') {
-                Some(("Credential", v)) => credential = Some(v),
-                Some(("SignedHeaders", v)) => names = Some(v),
-                Some(("Signature", v)) => sig = Some(v),
-                _ => {}
-            }
-        }
+        let [credential, names, sig] = rest.split(", ").collect::<Vec<_>>()[..] else {
+            return Err(Refused::Malformed("Authorization fields"));
+        };
+        let credential = credential
+            .strip_prefix("Credential=")
+            .ok_or(Refused::Malformed("Credential"))?;
+        let names = names
+            .strip_prefix("SignedHeaders=")
+            .ok_or(Refused::Malformed("SignedHeaders"))?;
+        let sig = sig
+            .strip_prefix("Signature=")
+            .ok_or(Refused::Malformed("Signature"))?;
         let stamp = req
             .header("x-amz-date")
             .ok_or(Refused::Malformed("no x-amz-date"))?;
-        return signer(
-            credential.ok_or(Refused::Malformed("no Credential"))?,
-            names.ok_or(Refused::Malformed("no SignedHeaders"))?,
-            sig.ok_or(Refused::Malformed("no Signature"))?,
-            stamp,
-            None,
-        );
+        return signer(credential, names, sig, stamp, None);
     }
     let q = req.query_pairs();
     let get = |name: &str| q.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
@@ -268,6 +393,20 @@ pub fn parse(req: &Incoming) -> Result<Signer, Refused> {
         .and_then(|e| e.parse().ok())
         .filter(|e| (1..=604_800).contains(e))
         .ok_or(Refused::Malformed("X-Amz-Expires"))?;
+    const PRESIGNED: &[&str] = &[
+        "X-Amz-Algorithm",
+        "X-Amz-Credential",
+        "X-Amz-Date",
+        "X-Amz-Expires",
+        "X-Amz-Security-Token",
+        "X-Amz-Signature",
+        "X-Amz-SignedHeaders",
+    ];
+    if q.iter()
+        .any(|(name, _)| name.starts_with("X-Amz-") && !PRESIGNED.contains(&name.as_str()))
+    {
+        return Err(Refused::Malformed("unknown X-Amz query parameter"));
+    }
     signer(
         get("X-Amz-Credential").ok_or(Refused::Malformed("no X-Amz-Credential"))?,
         get("X-Amz-SignedHeaders").ok_or(Refused::Malformed("no X-Amz-SignedHeaders"))?,
@@ -284,6 +423,13 @@ fn signer(
     stamp: &str,
     expires: Option<i64>,
 ) -> Result<Signer, Refused> {
+    if signature.len() != 64
+        || !signature
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(Refused::Malformed("Signature"));
+    }
     let [key, date, region, service, "aws4_request"] =
         credential.split('/').collect::<Vec<_>>()[..]
     else {
@@ -295,7 +441,19 @@ fn signer(
             "the credential's date isn't the request's",
         ));
     }
-    if !names.split(';').any(|n| n == "host") {
+    let split: Vec<&str> = names.split(';').collect();
+    if split.is_empty()
+        || split.iter().any(|name| {
+            name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        || split.windows(2).any(|names| names[0] >= names[1])
+    {
+        return Err(Refused::Malformed("SignedHeaders isn't canonical"));
+    }
+    if !split.contains(&"host") {
         return Err(Refused::Malformed("host isn't signed"));
     }
     Ok(Signer {
@@ -313,7 +471,7 @@ fn signer(
 
 /// Whether `secret` signed `req` as `signer` says, at `now`.
 pub fn verify(
-    req: &Incoming,
+    req: &Canonical,
     signer: &Signer,
     secret: &str,
     now: OffsetDateTime,
@@ -328,10 +486,10 @@ pub fn verify(
     let mut headers = Vec::new();
     for name in signer.signed_headers.split(';') {
         let values: Vec<&str> = req
-            .headers
+            .headers()
             .iter()
             .filter(|(k, _)| k == name)
-            .map(|(_, v)| v.trim())
+            .map(|(_, v)| v.as_str())
             .collect();
         if values.is_empty() {
             return Err(Refused::Malformed("a signed header is missing"));
@@ -339,12 +497,9 @@ pub fn verify(
         headers.push((name.to_owned(), values.join(",")));
     }
     let (query, payload) = if signer.presigned {
-        let pairs: Vec<_> = req
-            .query_pairs()
-            .into_iter()
-            .filter(|(k, _)| k != "X-Amz-Signature")
-            .collect();
-        (canonical_query(&pairs), "UNSIGNED-PAYLOAD".to_owned())
+        let pairs = &req.query_pairs()[..req.query_pairs().len() - 1];
+        debug_assert_eq!(canonical_query(pairs), req.signed_query);
+        (req.signed_query.clone(), "UNSIGNED-PAYLOAD".to_owned())
     } else {
         let payload = req
             .header("x-amz-content-sha256")
@@ -352,11 +507,11 @@ pub fn verify(
         if payload.starts_with("STREAMING-") {
             return Err(Refused::Streaming);
         }
-        (canonical_query(&req.query_pairs()), payload.to_owned())
+        (req.signed_query.clone(), payload.to_owned())
     };
     let request = canonical_request(
-        req.method,
-        req.path,
+        req.method(),
+        req.path(),
         &query,
         &headers,
         &signer.signed_headers,
@@ -397,24 +552,200 @@ fn parse_stamp(s: &str) -> Option<OffsetDateTime> {
     Some(time::PrimitiveDateTime::new(date, t).assume_utc())
 }
 
-/// Percent-decoding, leaving malformed escapes as they are.
-pub fn decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
+fn canonical_path(path: &str) -> Result<(Option<String>, Option<String>), Refused> {
+    let rest = path
+        .strip_prefix('/')
+        .ok_or(Refused::NonCanonical("path"))?;
+    if rest.is_empty() {
+        return Ok((None, None));
+    }
+    let mut segments = Vec::new();
+    for raw in rest.split('/') {
+        if raw.is_empty() {
+            return Err(Refused::NonCanonical("empty path segment"));
+        }
+        let decoded = decode_component(raw)?;
+        if matches!(decoded.as_str(), "." | "..") {
+            return Err(Refused::NonCanonical("dot path segment"));
+        }
+        if decoded.contains(['/', '\\']) {
+            return Err(Refused::NonCanonical("encoded path separator"));
+        }
+        if encode(&decoded, true) != raw {
+            return Err(Refused::NonCanonical("path encoding"));
+        }
+        segments.push(decoded);
+    }
+    let bucket = segments.remove(0);
+    let key = (!segments.is_empty()).then(|| segments.join("/"));
+    Ok((Some(bucket), key))
+}
+
+fn canonical_query_pairs(query: &str) -> Result<Vec<(String, String)>, Refused> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let mut pairs = Vec::new();
+    for pair in query.split('&') {
+        let (raw_name, raw_value, has_equals) = pair
+            .split_once('=')
+            .map_or((pair, "", false), |(name, value)| (name, value, true));
+        if raw_name.is_empty() {
+            return Err(Refused::NonCanonical("empty query name"));
+        }
+        let name = decode_component(raw_name)?;
+        let value = decode_component(raw_value)?;
+        if !has_equals && !VALUELESS_SUBRESOURCES.contains(&name.as_str()) {
+            return Err(Refused::NonCanonical("query pair"));
+        }
+        if has_equals && value.is_empty() && VALUELESS_SUBRESOURCES.contains(&name.as_str()) {
+            return Err(Refused::NonCanonical("valueless subresource"));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(Refused::NonCanonical("duplicate query name"));
+        }
+        if encode(&name, true) != raw_name || encode(&value, true) != raw_value {
+            return Err(Refused::NonCanonical("query encoding"));
+        }
+        pairs.push((name, value));
+    }
+    Ok(pairs)
+}
+
+/// AWS clients put these empty S3 subresources on the wire without `=`, but
+/// SigV4 represents them with `=`. Only the valueless wire spelling is
+/// admitted, and the signed spelling is the one forwarded to Garage.
+const VALUELESS_SUBRESOURCES: &[&str] = &[
+    "acl",
+    "analytics",
+    "cors",
+    "delete",
+    "inventory",
+    "legal-hold",
+    "lifecycle",
+    "location",
+    "logging",
+    "metrics",
+    "notification",
+    "object-lock",
+    "policy",
+    "replication",
+    "requestPayment",
+    "restore",
+    "select",
+    "tagging",
+    "torrent",
+    "uploads",
+    "versioning",
+    "versions",
+    "website",
+];
+
+fn canonical_wire_query(pairs: &[(String, String)]) -> String {
+    let mut pairs: Vec<_> = pairs
+        .iter()
+        .map(|(name, value)| {
+            (
+                encode(name, true),
+                encode(value, true),
+                value.is_empty() && VALUELESS_SUBRESOURCES.contains(&name.as_str()),
+            )
+        })
+        .collect();
+    pairs.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    pairs
+        .into_iter()
+        .map(|(name, value, valueless)| {
+            if valueless {
+                name
+            } else {
+                format!("{name}={value}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn decode_component(raw: &str) -> Result<String, Refused> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && let Some(h) = s.get(i + 1..i + 3)
-            && let Ok(v) = u8::from_str_radix(h, 16)
-        {
-            out.push(v);
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = raw
+                .get(i + 1..i + 3)
+                .ok_or(Refused::NonCanonical("percent escape"))?;
+            if !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F'))
+            {
+                return Err(Refused::NonCanonical("percent escape"));
+            }
+            decoded.push(
+                u8::from_str_radix(hex, 16).map_err(|_| Refused::NonCanonical("percent escape"))?,
+            );
             i += 3;
         } else {
-            out.push(b[i]);
+            if !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b'.' | b'~'))
+            {
+                return Err(Refused::NonCanonical("unescaped component byte"));
+            }
+            decoded.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let decoded = String::from_utf8(decoded).map_err(|_| Refused::NonCanonical("UTF-8"))?;
+    if decoded.chars().any(char::is_control) || decoded.nfc().ne(decoded.chars()) {
+        return Err(Refused::NonCanonical("Unicode"));
+    }
+    Ok(decoded)
+}
+
+/// Decode a value whose URL spelling must be the canonical SigV4 spelling.
+/// This is also used for `encoding-type=url` fields in ListObjectsV2 XML.
+pub fn decode_canonical(raw: &str) -> Result<String, Refused> {
+    let decoded = decode_component(raw)?;
+    if encode(&decoded, true) != raw {
+        return Err(Refused::NonCanonical("URI encoding"));
+    }
+    Ok(decoded)
+}
+
+/// Validate a decoded S3 key or list prefix under the same segment rules as a
+/// canonical request path. A prefix may end in `/`; a complete key may not.
+pub fn validate_key_path(value: &str, prefix: bool) -> Result<(), Refused> {
+    let value = if prefix {
+        value.strip_suffix('/').unwrap_or(value)
+    } else {
+        value
+    };
+    if value.is_empty() {
+        return Err(Refused::NonCanonical("empty key"));
+    }
+    for segment in value.split('/') {
+        if segment.is_empty() {
+            return Err(Refused::NonCanonical("empty key segment"));
+        }
+        if matches!(segment, "." | "..") || segment.contains('\\') {
+            return Err(Refused::NonCanonical("key segment"));
+        }
+        if segment.chars().any(char::is_control) || segment.nfc().ne(segment.chars()) {
+            return Err(Refused::NonCanonical("key Unicode"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the decoded, opaque state carried between ListObjectsV2 pages.
+pub fn validate_continuation_token(value: &str) -> Result<(), Refused> {
+    if value.is_empty() || value.len() > 4096 {
+        return Err(Refused::NonCanonical("continuation token length"));
+    }
+    if value.chars().any(char::is_control) || value.nfc().ne(value.chars()) {
+        return Err(Refused::NonCanonical("continuation token Unicode"));
+    }
+    Ok(())
 }
 
 fn stamps(now: OffsetDateTime) -> (String, String) {
@@ -517,16 +848,164 @@ mod tests {
         method: &'a str,
         url: &'a str,
         headers: &'a [(String, String)],
-    ) -> Incoming<'a> {
+    ) -> Canonical<'a> {
         let rest = url.split_once("://").map_or(url, |(_, r)| r);
         let path_query = &rest[rest.find('/').unwrap()..];
         let (path, query) = path_query.split_once('?').unwrap_or((path_query, ""));
-        Incoming {
+        canonicalize(Incoming {
             method,
             path,
             query,
             headers,
+        })
+        .unwrap()
+    }
+
+    fn raw<'a>(
+        method: &'a str,
+        url: &'a str,
+        headers: &'a [(String, String)],
+    ) -> Result<Canonical<'a>, Refused> {
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        canonicalize(Incoming {
+            method,
+            path,
+            query,
+            headers,
+        })
+    }
+
+    #[test]
+    fn canonical_request_representation_is_unique() {
+        let host = vec![("host".to_owned(), "garage.example:7448".to_owned())];
+        let canonical = raw(
+            "GET",
+            "/bucket/%C3%A9?delimiter=%2F&list-type=2&prefix=o%2F",
+            &host,
+        )
+        .unwrap();
+        assert_eq!(canonical.bucket(), Some("bucket"));
+        assert_eq!(canonical.key(), Some("é"));
+        assert_eq!(canonical.query_pairs()[0], ("delimiter".into(), "/".into()));
+        let delete = raw("POST", "/bucket?delete", &host).unwrap();
+        assert_eq!(delete.query(), "delete=");
+        assert_eq!(delete.query_pairs(), &[("delete".into(), String::new())]);
+
+        for path in [
+            "/bucket//key",
+            "/bucket/key/",
+            "/bucket/./key",
+            "/bucket/../key",
+            "/bucket/key\\other",
+            "/bucket/key%2Fother",
+            "/bucket/key%5Cother",
+            "/bucket/%65",
+            "/bucket/%c3%A9",
+            "/bucket/%FF",
+            "/bucket/%00",
+            "/bucket/e%CC%81",
+            "/bucket/key#fragment",
+        ] {
+            assert!(
+                matches!(raw("GET", path, &host), Err(Refused::NonCanonical(_))),
+                "accepted path {path:?}"
+            );
         }
+        for query in [
+            "a=1&a=2",
+            "b=2&a=1",
+            "a=+",
+            "a=%2b",
+            "a=%41",
+            "a=%FF",
+            "a=%00",
+            "a=e%CC%81",
+            "a",
+            "delete=",
+            "a=1&&b=2",
+        ] {
+            let url = format!("/bucket/key?{query}");
+            assert!(
+                matches!(raw("GET", &url, &host), Err(Refused::NonCanonical(_))),
+                "accepted query {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_folded_and_mixed_case_headers_are_rejected() {
+        let cases = [
+            vec![
+                ("host".to_owned(), "h".to_owned()),
+                ("host".to_owned(), "other".to_owned()),
+            ],
+            vec![("Host".to_owned(), "h".to_owned())],
+            vec![("host".to_owned(), "Garage.Example".to_owned())],
+            vec![("host".to_owned(), "user@garage.example".to_owned())],
+            vec![
+                ("host".to_owned(), "h".to_owned()),
+                ("x-test".to_owned(), " folded".to_owned()),
+            ],
+            vec![
+                ("host".to_owned(), "h".to_owned()),
+                ("x-test".to_owned(), "a\tb".to_owned()),
+            ],
+            vec![
+                ("host".to_owned(), "h".to_owned()),
+                ("x-test".to_owned(), "a  b".to_owned()),
+            ],
+        ];
+        for headers in cases {
+            assert!(matches!(
+                raw("GET", "/bucket/key", &headers),
+                Err(Refused::NonCanonical(_))
+            ));
+        }
+        let host = vec![("host".to_owned(), "h".to_owned())];
+        assert!(matches!(
+            raw("get", "/bucket/key", &host),
+            Err(Refused::NonCanonical("method"))
+        ));
+    }
+
+    #[test]
+    fn signature_confusion_spellings_fail_before_verification() {
+        let now = OffsetDateTime::now_utc();
+        let mut headers = sign_headers(
+            &AWS,
+            &S3,
+            "GET",
+            "h",
+            "/bucket/a%2Bb",
+            "list-type=2&prefix=o%2F",
+            &[],
+            b"",
+            now,
+        );
+        headers.push(("host".into(), "h".into()));
+        let canonical = raw("GET", "/bucket/a%2Bb?list-type=2&prefix=o%2F", &headers).unwrap();
+        let signer = parse(&canonical).unwrap();
+        verify(&canonical, &signer, AWS.secret_access_key, now).unwrap();
+
+        for url in [
+            "/bucket/a+b?list-type=2&prefix=o%2F",
+            "/bucket/a%2bb?list-type=2&prefix=o%2F",
+            "/bucket/a%2Bb?prefix=o%2F&list-type=2",
+            "/bucket/a%2Bb?list-type=2&prefix=o/",
+            "/bucket/a%2Bb?list-type=2&prefix=o%2F&prefix=o%2Fother",
+        ] {
+            assert!(
+                matches!(raw("GET", url, &headers), Err(Refused::NonCanonical(_))),
+                "accepted collision {url:?}"
+            );
+        }
+
+        let mut delete_headers =
+            sign_headers(&AWS, &S3, "POST", "h", "/bucket", "delete=", &[], b"", now);
+        delete_headers.push(("host".into(), "h".into()));
+        let delete = raw("POST", "/bucket?delete", &delete_headers).unwrap();
+        let delete_signer = parse(&delete).unwrap();
+        verify(&delete, &delete_signer, AWS.secret_access_key, now).unwrap();
     }
 
     #[test]
@@ -546,7 +1025,7 @@ mod tests {
         let mut headers: Vec<(String, String)> = signed.clone();
         headers.push(("host".into(), "127.0.0.1:7448".into()));
         headers.push(("range".into(), "bytes=0-9".into()));
-        let req = incoming("GET", "/b/o/a%20b?prefix=o%2F&list-type=2", &headers);
+        let req = incoming("GET", "/b/o/a%20b?list-type=2&prefix=o%2F", &headers);
         let who = parse(&req).unwrap();
         assert_eq!(who.access_key_id, "AKIAIOSFODNN7EXAMPLE");
         assert!(!who.presigned);
@@ -555,7 +1034,7 @@ mod tests {
             verify(&req, &who, "another secret", now),
             Err(Refused::Mismatch)
         );
-        let other = incoming("GET", "/b/o/a%20b?prefix=o%2Fx&list-type=2", &headers);
+        let other = incoming("GET", "/b/o/a%20b?list-type=2&prefix=o%2Fx", &headers);
         assert_eq!(
             verify(&other, &who, AWS.secret_access_key, now),
             Err(Refused::Mismatch)
@@ -568,7 +1047,7 @@ mod tests {
         let mut ranged = headers.clone();
         ranged.retain(|(k, _)| k != "range");
         ranged.push(("range".into(), "bytes=0-99".into()));
-        let req = incoming("GET", "/b/o/a%20b?prefix=o%2F&list-type=2", &ranged);
+        let req = incoming("GET", "/b/o/a%20b?list-type=2&prefix=o%2F", &ranged);
         assert_eq!(
             verify(&req, &who, AWS.secret_access_key, now),
             Err(Refused::Mismatch)

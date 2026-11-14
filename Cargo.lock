@@ -607,6 +607,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "quick-xml 0.42.0",
  "reqwest",
  "ring",
  "rustls",
@@ -645,6 +646,7 @@ dependencies = [
  "tokio",
  "toml 1.1.8+spec-1.1.0",
  "tracing",
+ "unicode-normalization",
  "uuid",
 ]
 

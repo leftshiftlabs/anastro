@@ -15,6 +15,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use bytes::Bytes;
+use futures::TryStreamExt;
 use object_store::path::Path;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -22,7 +23,12 @@ use uuid::Uuid;
 const GARAGE_KEY: &str = "GKgarage";
 const GARAGE_SECRET: &str = "garage-secret";
 
-type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
+#[derive(Default)]
+struct GarageData {
+    objects: HashMap<String, Bytes>,
+}
+
+type Objects = Arc<Mutex<GarageData>>;
 
 /// What the stand-in Garage answers: only requests the gateway signed.
 async fn garage(State(objects): State<Objects>, req: Request) -> axum::response::Response {
@@ -32,11 +38,13 @@ async fn garage(State(objects): State<Objects>, req: Request) -> axum::response:
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
         .collect();
-    let incoming = Incoming {
+    let Ok(incoming) = sigv4::canonicalize(Incoming {
         method: parts.method.as_str(),
         path: parts.uri.path(),
         query: parts.uri.query().unwrap_or(""),
         headers: &headers,
+    }) else {
+        return StatusCode::FORBIDDEN.into_response();
     };
     let Ok(signer) = sigv4::parse(&incoming) else {
         return StatusCode::FORBIDDEN.into_response();
@@ -46,16 +54,67 @@ async fn garage(State(objects): State<Objects>, req: Request) -> axum::response:
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let key = sigv4::decode(parts.uri.path());
+    if parts.method == "GET" && incoming.key().is_none() {
+        let get = |name: &str| {
+            incoming
+                .query_pairs()
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        if get("list-type") == Some("2") {
+            let prefix = get("prefix").unwrap_or("");
+            let token = get("continuation-token");
+            let bucket = incoming.bucket().unwrap();
+            let base = format!("/{bucket}/");
+            let objects = objects.lock().unwrap();
+            let mut keys: Vec<_> = objects
+                .objects
+                .keys()
+                .filter_map(|key| key.strip_prefix(&base))
+                .filter(|key| key.starts_with(prefix))
+                .map(ToOwned::to_owned)
+                .collect();
+            keys.sort();
+            if token == Some("escape") {
+                keys = vec!["o/another-org/packs/secret".into()];
+            }
+            let start = usize::from(token == Some("page-2"));
+            let page = keys.get(start);
+            let more = start + usize::from(page.is_some()) < keys.len();
+            let contents = page.map_or_else(String::new, |key| {
+                format!(
+                    "<Contents><Key>{key}</Key><LastModified>2015-10-21T07:28:00Z</LastModified><ETag>\"etag\"</ETag><Size>1</Size></Contents>"
+                )
+            });
+            let next = if more {
+                "<NextContinuationToken>page-2</NextContinuationToken>"
+            } else {
+                ""
+            };
+            return (
+                [("content-type", "application/xml")],
+                format!(
+                    "<ListBucketResult><Name>{bucket}</Name><Prefix>{prefix}</Prefix><IsTruncated>{more}</IsTruncated>{contents}{next}</ListBucketResult>"
+                ),
+            )
+                .into_response();
+        }
+    }
+    let key = match (incoming.bucket(), incoming.key()) {
+        (Some(bucket), Some(key)) => format!("/{bucket}/{key}"),
+        (Some(bucket), None) => format!("/{bucket}"),
+        _ => "/".to_owned(),
+    };
     let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
     let mut objects = objects.lock().unwrap();
     match parts.method.as_str() {
         "PUT" => {
             let tag = etag(&body);
-            objects.insert(key, body);
+            objects.objects.insert(key, body);
             [("etag", tag)].into_response()
         }
-        "GET" | "HEAD" => match objects.get(&key) {
+        "GET" | "HEAD" => match objects.objects.get(&key) {
             Some(b) if parts.method == "GET" => ([("etag", etag(b))], b.clone()).into_response(),
             Some(b) => [
                 ("etag", etag(b)),
@@ -66,7 +125,7 @@ async fn garage(State(objects): State<Objects>, req: Request) -> axum::response:
             None => StatusCode::NOT_FOUND.into_response(),
         },
         "DELETE" => {
-            objects.remove(&key);
+            objects.objects.remove(&key);
             StatusCode::NO_CONTENT.into_response()
         }
         _ => StatusCode::NOT_IMPLEMENTED.into_response(),
@@ -140,6 +199,7 @@ fn stored(objects: &Objects, key: &str) -> Option<Bytes> {
     objects
         .lock()
         .unwrap()
+        .objects
         .get(&format!("/anastro-workspaces/{key}"))
         .cloned()
 }
@@ -175,6 +235,13 @@ async fn readers_read_their_org_only() {
             .await
             .unwrap();
     }
+    store
+        .put(
+            &Path::from(format!("o/{org}/packs/q")),
+            Bytes::from_static(b"second").into(),
+        )
+        .await
+        .unwrap();
     let until = OffsetDateTime::now_utc() + Duration::from_secs(60);
     let creds = s.minter.mint(org, until).await.unwrap();
     let TempCredentials::S3 {
@@ -196,6 +263,15 @@ async fn readers_read_their_org_only() {
         .await
         .unwrap();
     assert_eq!(got, Bytes::from(org.to_string()));
+    let mut listed = reader.list(None).try_collect::<Vec<_>>().await.unwrap();
+    listed.sort_by(|a, b| a.location.cmp(&b.location));
+    assert_eq!(
+        listed
+            .iter()
+            .map(|object| object.location.as_ref())
+            .collect::<Vec<_>>(),
+        ["packs/p", "packs/q"]
+    );
 
     // The same credentials straight at the bucket: no writes, no other org.
     let TempCredentials::S3 {
@@ -224,12 +300,65 @@ async fn readers_read_their_org_only() {
             .is_err()
     );
     assert!(
-        raw.put(&Path::from(format!("o/{org}/packs/q")), Bytes::new().into())
+        raw.put(&Path::from(format!("o/{org}/packs/r")), Bytes::new().into())
             .await
             .is_err()
     );
     assert!(stored(&s.objects, &format!("o/{org}/packs/p")).is_some());
-    assert!(stored(&s.objects, &format!("o/{org}/packs/q")).is_none());
+    assert!(stored(&s.objects, &format!("o/{org}/packs/r")).is_none());
+
+    // A continuation token is opaque, so the gateway checks every returned
+    // key on every page. This stand-in token makes Garage try to escape.
+    let TempCredentials::S3 {
+        region,
+        bucket,
+        prefix,
+        endpoint,
+        access_key_id,
+        secret_access_key,
+        ..
+    } = &creds
+    else {
+        unreachable!()
+    };
+    let query = sigv4::canonical_query(&[
+        ("continuation-token".into(), "escape".into()),
+        ("list-type".into(), "2".into()),
+        ("prefix".into(), prefix.clone()),
+    ]);
+    let path = format!("/{bucket}");
+    let host = endpoint.split_once("://").unwrap().1;
+    let signed = sigv4::sign_headers(
+        &sigv4::Credentials {
+            access_key_id,
+            secret_access_key,
+            session_token: None,
+        },
+        &sigv4::Scope {
+            region,
+            service: "s3",
+        },
+        "GET",
+        host,
+        &path,
+        &query,
+        &[],
+        b"",
+        OffsetDateTime::now_utc(),
+    );
+    let mut request = reqwest::Client::new().get(format!("{endpoint}{path}?{query}"));
+    for (name, value) in signed {
+        request = request.header(name, value);
+    }
+    let escaped = request.send().await.unwrap();
+    assert_eq!(escaped.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        escaped
+            .text()
+            .await
+            .unwrap()
+            .contains("outside the reader's org")
+    );
 }
 
 #[tokio::test]

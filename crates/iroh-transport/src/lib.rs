@@ -577,6 +577,209 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TimeoutWrite<S>
     }
 }
 
+/// [`serve_forwarded`] for a protocol that must inspect the original HTTP/1.1
+/// head before Hyper parses it. Each accepted connection serves one request,
+/// so every request passes `check` and no pipelined request can bypass it.
+#[cfg(unix)]
+pub async fn serve_forwarded_checked<F>(listener: UnixListener, router: axum::Router, check: F)
+where
+    F: Fn(&[u8]) -> bool + Clone + Send + Sync + 'static,
+{
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting forwarded stream");
+                continue;
+            }
+        };
+        let router = router.clone();
+        let check = check.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let peer = read_peer(&mut stream).await?;
+                let head = read_http_head(&mut stream).await?;
+                if !check(&head) {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await?;
+                    return Ok::<_, anyhow::Error>(());
+                }
+                let io = PrefixedIo {
+                    prefix: std::io::Cursor::new(head),
+                    io: stream,
+                };
+                serve_http_once(io, peer, router).await;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = result {
+                tracing::warn!(error = %e, "checked forwarded HTTP stream");
+            }
+        });
+    }
+}
+
+/// [`serve_forwarded_checked`] with connection, peer, header, and write
+/// admission applied before Hyper parses a request.
+#[cfg(unix)]
+pub async fn serve_forwarded_admitted_checked<F>(
+    listener: UnixListener,
+    router: axum::Router,
+    admission: HttpAdmission,
+    check: F,
+) where
+    F: Fn(&[u8]) -> bool + Clone + Send + Sync + 'static,
+{
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                tracing::warn!(%error, "accepting forwarded stream");
+                continue;
+            }
+        };
+        let Some(connection) = admission.permit() else {
+            tracing::debug!("objects connection budget exhausted");
+            continue;
+        };
+        let router = router.clone();
+        let admission = admission.clone();
+        let check = check.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(admission.header_timeout, async {
+                let peer = read_peer(&mut stream).await?;
+                anyhow::ensure!((admission.admit_peer)(peer), "objects peer is not admitted");
+                let head = read_http_head(&mut stream).await?;
+                if !check(&head) {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await?;
+                    return Ok::<_, anyhow::Error>(());
+                }
+                let io = PrefixedIo {
+                    prefix: std::io::Cursor::new(head),
+                    io: stream,
+                };
+                serve_http_once_admitted(io, peer, router, &admission, connection).await;
+                Ok(())
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "checked forwarded HTTP stream"),
+                Err(_) => tracing::warn!("timed out reading checked forwarded HTTP stream"),
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+struct PrefixedIo<S> {
+    prefix: std::io::Cursor<Vec<u8>>,
+    io: S,
+}
+
+#[cfg(unix)]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedIo<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match std::pin::Pin::new(&mut self.prefix).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+            }
+            result => result,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedIo<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(unix)]
+async fn read_http_head(stream: &mut UnixStream) -> anyhow::Result<Vec<u8>> {
+    const MAX_HEAD: usize = 64 << 10;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        anyhow::ensure!(head.len() < MAX_HEAD, "HTTP head exceeds 64 KiB");
+        head.push(stream.read_u8().await?);
+    }
+    Ok(head)
+}
+
+#[cfg(unix)]
+async fn serve_http_once<S>(io: S, peer: Peer, router: axum::Router)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+        req.extensions_mut().insert(peer);
+        router.clone().oneshot(req)
+    });
+    if let Err(e) = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(io), service)
+        .await
+    {
+        tracing::debug!(error = %e, "checked HTTP connection");
+    }
+}
+
+#[cfg(unix)]
+async fn serve_http_once_admitted<S>(
+    io: S,
+    peer: Peer,
+    router: axum::Router,
+    admission: &HttpAdmission,
+    connection: OwnedSemaphorePermit,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+        req.extensions_mut().insert(peer);
+        router.clone().oneshot(req)
+    });
+    let _connection = connection;
+    let io = TimeoutWrite::new(io, Some(admission.write_timeout));
+    if let Err(error) = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(io), service)
+        .await
+    {
+        tracing::debug!(%error, "checked admitted HTTP connection");
+    }
+}
+
 /// The `<endpoint id>\n` line in front of a forwarded stream. Read a byte at a
 /// time so nothing after it is consumed.
 #[cfg(unix)]
