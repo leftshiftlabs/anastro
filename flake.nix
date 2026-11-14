@@ -108,6 +108,12 @@
         postgresql = pkgs.postgresql_17;
 
         vmTests = import ./nix/tests { inherit pkgs; };
+        vmChecks = lib.mapAttrs' (n: t: lib.nameValuePair "vm-${n}" t) vmTests;
+        linuxChecks = vmChecks // {
+          sysupdate-path-swap = pkgs.callPackage ./nix/tests/sysupdate-path-swap.nix { };
+        };
+        requiredLinuxChecks = [ "sysupdate-path-swap" ];
+        missingLinuxChecks = lib.filter (name: !(builtins.hasAttr name linuxChecks)) requiredLinuxChecks;
         guest = import ./nix/guest { inherit pkgs; };
 
         # Every config repo in nix/clusters/ becomes a bootable dev cluster:
@@ -155,9 +161,12 @@
           kvmE2e = import ./nix/kvm-e2e { inherit pkgs; };
         };
 
-        # On Linux the VM tests are ordinary checks; on macOS run them with `just vm-test`.
-        checks = lib.optionalAttrs pkgs.stdenv.isLinux (
-          lib.mapAttrs' (n: t: lib.nameValuePair "vm-${n}" t) vmTests
+        # Linux runs the VM tests plus standalone regressions as ordinary checks;
+        # on macOS, run VM tests with `just vm-test` and skip Linux-only checks.
+        checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+          assert lib.assertMsg (missingLinuxChecks == [ ])
+            "required Linux flake checks missing: ${lib.concatStringsSep ", " missingLinuxChecks}";
+          linuxChecks
         );
 
         devShells.default = pkgs.mkShell {

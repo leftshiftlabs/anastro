@@ -1,6 +1,11 @@
-{ pkgs, systemd }:
+{ pkgs }:
 
 let
+  systemd =
+    assert pkgs.lib.assertMsg (
+      pkgs.systemd.version == "262"
+    ) "sysupdate path-swap regression requires pinned systemd 262, got ${pkgs.systemd.version}";
+    pkgs.systemd;
   swapOpendir = pkgs.writeText "swap-opendir.c" ''
     #define _GNU_SOURCE
     #include <dirent.h>
