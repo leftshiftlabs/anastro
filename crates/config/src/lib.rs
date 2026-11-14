@@ -13,10 +13,12 @@ use serde::Deserialize;
 
 pub use schedule::Schedule;
 pub use secrets::{
-    DWFS_LEASE_SIGNING_KEY, DWFS_PREVIOUS_ROOT_KEY, DWFS_ROOT_KEY, GARAGE_GATEWAY_KEY,
-    GARAGE_STORAGE_ONLY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK, POSTGRES_HA, RECOVERY_KEY,
-    RECOVERY_PUBLIC_KEY, SECRETS_KEK, SECRETS_PREVIOUS_KEK, garage_store, postgres_ha,
-    required_secrets, valid_secret_path, wanted_secrets,
+    DWFS_LEASE_SIGNING_KEY, DWFS_PREVIOUS_ROOT_KEY, DWFS_ROOT_KEY, GARAGE_CREDENTIAL_GENERATION,
+    GARAGE_GATEWAY_KEY, GARAGE_KEY_OVERLAP_SECS, GARAGE_PREVIOUS_GATEWAY_KEY,
+    GARAGE_PREVIOUS_GATEWAY_UNTIL, GARAGE_STORAGE_ONLY, INFERENCE, INTEGRATIONS_KEK,
+    ONEPASSWORD_KEK, POSTGRES_HA, RECOVERY_KEY, RECOVERY_PUBLIC_KEY, SECRETS_KEK,
+    SECRETS_PREVIOUS_KEK, garage_store, optional_secrets, postgres_ha, required_secrets,
+    valid_secret_path, wanted_secrets,
 };
 
 /// Where `local` stores (§12.1) live: a directory the image lets Postgres write.

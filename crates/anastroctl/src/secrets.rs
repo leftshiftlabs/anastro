@@ -11,9 +11,11 @@ use std::str::FromStr;
 use age::secrecy::ExposeSecret;
 use anastro_api_types::{SecretValues, SecretsStatus};
 use anastro_config::{
-    DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK,
-    POSTGRES_HA, RECOVERY_KEY, RECOVERY_PUBLIC_KEY, Repo, SECRETS_KEK, required_secrets,
-    valid_secret_path, wanted_secrets,
+    DWFS_LEASE_SIGNING_KEY, DWFS_ROOT_KEY, GARAGE_CREDENTIAL_GENERATION, GARAGE_GATEWAY_KEY,
+    GARAGE_KEY_OVERLAP_SECS, GARAGE_PREVIOUS_GATEWAY_KEY, GARAGE_PREVIOUS_GATEWAY_UNTIL,
+    GARAGE_STORAGE_ONLY, INFERENCE, INTEGRATIONS_KEK, ONEPASSWORD_KEK, POSTGRES_HA, RECOVERY_KEY,
+    RECOVERY_PUBLIC_KEY, Repo, SECRETS_KEK, optional_secrets, required_secrets, valid_secret_path,
+    wanted_secrets,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -194,11 +196,12 @@ pub fn init_garage(repo: &Repo, bundle: &mut Bundle) -> anyhow::Result<Vec<Strin
     };
     let mut added = Vec::new();
     for (name, value) in [
-        (anastro_config::GARAGE_GATEWAY_KEY, hex(32)?),
+        (GARAGE_GATEWAY_KEY, hex(32)?),
         ("garage_access_key_id", format!("GK{}", hex(12)?)),
         ("garage_secret_access_key", hex(32)?),
         ("garage_rpc_secret", hex(32)?),
         ("garage_admin_token", hex(32)?),
+        (GARAGE_CREDENTIAL_GENERATION, "0".to_owned()),
     ] {
         let path = format!("storage/{store}/{name}");
         if !bundle.contains_key(&path) {
@@ -207,6 +210,54 @@ pub fn init_garage(repo: &Repo, bundle: &mut Bundle) -> anyhow::Result<Vec<Strin
         }
     }
     Ok(added)
+}
+
+/// Replace every credential a storage node has for Garage and advance the
+/// generation which fences stale S3 identities. The caller saves the bundle;
+/// nodes receive it through the ordinary unseal path.
+pub fn rotate_garage(repo: &Repo, bundle: &mut Bundle) -> anyhow::Result<Vec<String>> {
+    let cfg = repo.cluster_config()?;
+    let store = anastro_config::garage_store(&cfg).context("the cluster has no garage store")?;
+    let path = |name: &str| format!("storage/{store}/{name}");
+    let old = bundle
+        .get(&path(GARAGE_CREDENTIAL_GENERATION))
+        .map_or(Ok(0), |v| {
+            v.parse::<u64>().context("garage credential generation")
+        })?;
+    let now = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap_or(0);
+    let generation = old
+        .checked_add(1)
+        .context("garage credential generation overflow")?
+        .max(now);
+    let previous = bundle
+        .get(&path(GARAGE_GATEWAY_KEY))
+        .cloned()
+        .context("the bundle has no Garage gateway key; initialize it first")?;
+    let previous_until = now
+        .checked_add(GARAGE_KEY_OVERLAP_SECS)
+        .context("Garage gateway overlap overflow")?;
+    let hex = |n: usize| -> anyhow::Result<String> {
+        let mut bytes = vec![0u8; n];
+        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random: {e}"))?;
+        Ok(data_encoding::HEXLOWER.encode(&bytes))
+    };
+    let values = [
+        (GARAGE_GATEWAY_KEY, hex(32)?),
+        (GARAGE_PREVIOUS_GATEWAY_KEY, previous),
+        (GARAGE_PREVIOUS_GATEWAY_UNTIL, previous_until.to_string()),
+        (GARAGE_STORAGE_ONLY[0], format!("GK{}", hex(12)?)),
+        (GARAGE_STORAGE_ONLY[1], hex(32)?),
+        (GARAGE_STORAGE_ONLY[2], hex(32)?),
+        (GARAGE_STORAGE_ONLY[3], hex(32)?),
+        (GARAGE_CREDENTIAL_GENERATION, generation.to_string()),
+    ];
+    let mut changed = Vec::new();
+    for (name, value) in values {
+        let path = path(name);
+        bundle.insert(path.clone(), value);
+        changed.push(path);
+    }
+    Ok(changed)
 }
 
 /// The bundle's `auth/recovery_key` (§18.3).
@@ -262,19 +313,35 @@ pub fn values(repo: &Repo, bundle: &Bundle, node: &str) -> anyhow::Result<Secret
         )),
         _ => None,
     };
-    let values = required
+    let optional = optional_secrets(&cfg);
+    let values: BTreeMap<String, String> = required
         .into_iter()
         .chain(wanted.into_iter().filter(|p| bundle.contains_key(p)))
+        .chain(optional.into_iter().filter(|p| bundle.contains_key(p)))
         .map(|p| {
             let v = bundle[&p].clone();
             (p, v)
         })
         .chain(recovery)
         .collect();
-    Ok(SecretValues {
-        values,
-        remove: Vec::new(),
-    })
+    let mut remove = Vec::new();
+    if let Some(store) = anastro_config::garage_store(&repo.cluster_config()?) {
+        for name in [GARAGE_GATEWAY_KEY]
+            .into_iter()
+            .chain(GARAGE_STORAGE_ONLY)
+            .chain([
+                GARAGE_CREDENTIAL_GENERATION,
+                GARAGE_PREVIOUS_GATEWAY_KEY,
+                GARAGE_PREVIOUS_GATEWAY_UNTIL,
+            ])
+        {
+            let path = format!("storage/{store}/{name}");
+            if !values.contains_key(&path) {
+                remove.push(path);
+            }
+        }
+    }
+    Ok(SecretValues { values, remove })
 }
 
 /// Send each node the secrets its config (from the repo) needs.
@@ -341,5 +408,47 @@ mod tests {
         assert!(key.public().verify(b"m", &sig).is_ok());
         assert!(init(&mut bundle).unwrap().is_empty(), "kept");
         assert!(recovery_key("abcd").is_err());
+    }
+
+    #[test]
+    fn demoted_node_is_told_to_forget_every_garage_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("nodes")).unwrap();
+        std::fs::write(
+            dir.path().join("anastro.toml"),
+            "[cluster]\nname='t'\nid='c_1'\ncontrol_plane=['cp']\n\
+             [storage.w]\nprovider='garage'\nreplication=1\n\
+             [filesystem]\nenabled=true\nstore='w'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("nodes/s.toml"),
+            "[node]\nname='s'\nroles=['storage']\ninstall_disk='/dev/vda'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("nodes/w.toml"),
+            "[node]\nname='w'\nroles=['worker']\ninstall_disk='/dev/vda'\n",
+        )
+        .unwrap();
+        let repo = Repo::load(dir.path()).unwrap();
+        let mut bundle = Bundle::new();
+        init_garage(&repo, &mut bundle).unwrap();
+        rotate_garage(&repo, &mut bundle).unwrap();
+        let storage = values(&repo, &bundle, "s").unwrap();
+        assert!(storage.remove.is_empty());
+        assert!(
+            storage
+                .values
+                .contains_key("storage/w/garage_credential_generation")
+        );
+        let demoted = values(&repo, &bundle, "w").unwrap();
+        assert!(demoted.values.is_empty());
+        assert_eq!(demoted.remove.len(), 8);
+        assert!(
+            demoted
+                .remove
+                .contains(&"storage/w/garage_admin_token".into())
+        );
     }
 }

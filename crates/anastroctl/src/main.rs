@@ -802,6 +802,12 @@ enum BundleCmd {
         #[arg(value_parser = ["prepare", "activate", "finish"])]
         phase: String,
     },
+    /// Rotate every Garage credential and advance its anti-replay generation.
+    ///
+    /// Commit the bundle, then unseal all storage nodes promptly. Garage S3
+    /// keys overlap for at most five minutes; RPC rotation can briefly pause
+    /// replicated writes until a quorum has the new secret.
+    RotateGarage,
     /// Set a secret, from stdin or a prompt.
     Set { path: String },
     /// Secret paths in the bundle. Never values.
@@ -1366,6 +1372,11 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                 }
                 BundleCmd::EtcdCa { phase } => {
                     etcd_pki::rotate_ca(&repo, &mut bundle, &phase)?;
+                }
+                BundleCmd::RotateGarage => {
+                    for path in secrets::rotate_garage(&repo, &mut bundle)? {
+                        println!("rotated {path}");
+                    }
                 }
                 BundleCmd::Set { path } => {
                     secrets::check_path(&path)?;

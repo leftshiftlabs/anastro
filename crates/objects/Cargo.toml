@@ -26,7 +26,7 @@ serde_json.workspace = true
 ring = "0.17"
 tempfile = "3"
 sqlx.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["formatting", "parsing"] }
 tokio.workspace = true
 tracing.workspace = true
 object_store = { version = "0.14", default-features = false, features = ["aws-base", "ring", "reqwest"] }

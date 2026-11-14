@@ -9,7 +9,7 @@ use anastro_api_types::{
     ActiveConfig, ChangeMode, ConfigApplied, ConfigChange, ConfigPlan, Problem, SignedConfig,
 };
 use anastro_config::apply::{Change, Mode, diff, signed_message};
-use anastro_config::{Config, SyncMode};
+use anastro_config::{Config, SyncMode, optional_secrets, required_secrets};
 use anastro_iroh_transport::{EndpointId, EndpointSet, Signature, write_atomic};
 use axum::Json;
 use axum::extract::{Query, State};
@@ -274,6 +274,46 @@ async fn apply_config(
     {
         return Err(ApiError::new(StatusCode::CONFLICT, why));
     }
+    let old = state.config.config().ok_or_else(no_config)?;
+    let demoting_storage = storage_demotion(&old, &checked.config);
+    if demoting_storage {
+        let layout = state.layout.as_ref().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "machined cannot remove this node's Garage runtime authority",
+            )
+        })?;
+        let approved = state
+            .secrets
+            .as_ref()
+            .is_some_and(|secrets| secrets.storage_retirement_approved());
+        if !approved {
+            services::storage_retirement_ready(&old, layout)
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        StatusCode::CONFLICT,
+                        format!("storage role retirement is not ready: {e:#}"),
+                    )
+                })?;
+            state
+                .secrets
+                .as_ref()
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::CONFLICT,
+                        "this node cannot retire stored secrets",
+                    )
+                })?
+                .approve_storage_retirement()
+                .map_err(|e| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("recording Garage retirement approval: {e:#}"),
+                    )
+                })?;
+        }
+    }
     tracing::info!(
         signer = signed.signer,
         issued_at = signed.issued_at,
@@ -281,7 +321,7 @@ async fn apply_config(
         "applying config"
     );
     let rebooting = checked.changes.iter().any(|c| c.mode == Mode::Reboot);
-    let actions = if sealed(&state) {
+    let actions = if sealed(&state) && !demoting_storage {
         // Nothing runs to take it into effect: the node starts with it once
         // it's unsealed.
         vec!["stored: the node is sealed, and starts with this config once unsealed".into()]
@@ -309,6 +349,17 @@ async fn apply_config(
         .operators
         .send_replace(operator_set(active.as_ref()));
     drop(active);
+    if demoting_storage
+        && let Some(secrets) = &state.secrets
+        && let Err(error) = secrets.finish_storage_retirement()
+    {
+        // The config and cleanup are committed. A leftover marker contains
+        // only the retired key ID and cannot restore authority.
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "clearing Garage retirement approval"
+        );
+    }
     if rebooting {
         tracing::warn!("rebooting into the new config");
         reboot_soon();
@@ -575,6 +626,8 @@ async fn take_effect(
     new: &Config,
 ) -> Result<Vec<String>, ApiError> {
     let mut actions = Vec::new();
+    let old = state.config.config();
+    let demoting_storage = old.as_ref().is_some_and(|old| storage_demotion(old, new));
     // Keep what the node renders in step, so a reboot runs this config.
     if let Some(layout) = &state.layout {
         let plan = super::services::plan(new, layout)
@@ -617,10 +670,43 @@ async fn take_effect(
                 actions.push(format!("restarted {unit} with its new settings"));
             }
         }
-        for &unit in before.iter().filter(|u| !after.contains(u)) {
-            if RESTARTED.contains(&unit) {
-                run(Command::new("systemctl").args(["stop", "--no-block", unit])).await?;
-                actions.push(format!("stopped {unit}"));
+        // Reverse start order. The gateway stops before Garage, so no request
+        // can retain its copied systemd credentials while Garage is retired.
+        for unit in dropped_services(&before, &after) {
+            run(Command::new("systemctl").args(["stop", unit])).await?;
+            actions.push(format!("stopped {unit}"));
+        }
+        if demoting_storage {
+            let removed = services::remove_storage_runtime(layout).map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("removing Garage runtime authority: {e:#}"),
+                )
+            })?;
+            if removed.iter().any(|p| p.starts_with(&layout.unit_dir)) {
+                run(Command::new("systemctl").arg("daemon-reload")).await?;
+            }
+            if let (Some(secrets), Some(old)) = (&state.secrets, state.config.config()) {
+                let old = required_secrets(&old)
+                    .into_iter()
+                    .chain(optional_secrets(&old));
+                let keep: std::collections::BTreeSet<_> = required_secrets(new)
+                    .into_iter()
+                    .chain(optional_secrets(new))
+                    .collect();
+                let obsolete: Vec<_> = old.filter(|path| !keep.contains(path)).collect();
+                let forgotten = secrets.forget_all(&obsolete).await.map_err(|e| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("forgetting obsolete Garage secrets: {e:#}"),
+                    )
+                })?;
+                if !forgotten.is_empty() {
+                    actions.push(format!(
+                        "forgot obsolete Garage secrets: {}",
+                        forgotten.join(", ")
+                    ));
+                }
             }
         }
         if before != after {
@@ -680,19 +766,40 @@ async fn take_effect(
     Ok(actions)
 }
 
+fn storage_demotion(old: &Config, new: &Config) -> bool {
+    let storage = |cfg: &Config| {
+        cfg.node
+            .as_ref()
+            .is_some_and(|node| node.roles.contains(&anastro_config::Role::Storage))
+    };
+    storage(old) && !storage(new)
+}
+
 /// Services an apply restarts when their rendered settings change, and stops
 /// when the config drops them. Not Postgres, etcd or `dwfsd`, whose restarts
 /// would cost the cluster its database or the machines their workspaces
 /// (their changes take effect their own ways, or at a reboot), nor the relay,
-/// which the reply may go out through.
-const RESTARTED: [&str; 6] = [
+/// which the reply may go out through. Garage and its gateway are included:
+/// their credential files must not outlive a rotation or storage demotion.
+const RESTARTED: [&str; 8] = [
     services::APID,
     services::SCHEDD,
     services::AGENTS,
     services::KEYD,
     services::SECRETD,
     services::OPD,
+    services::GARAGE,
+    services::OBJECTS,
 ];
+
+fn dropped_services<'a>(before: &[&'a str], after: &[&str]) -> Vec<&'a str> {
+    before
+        .iter()
+        .rev()
+        .copied()
+        .filter(|unit| !after.contains(unit) && RESTARTED.contains(unit))
+        .collect()
+}
 
 async fn active(unit: &str) -> bool {
     Command::new("systemctl")
@@ -922,5 +1029,15 @@ mod tests {
             Some("this config is for cp1 at endpoint aa; this node is bb")
         );
         assert!(pinned(&signed, "cp2", Some("aa")).is_err());
+    }
+
+    #[test]
+    fn storage_demotion_stops_gateway_before_garage() {
+        let before = [services::HOSTAGENT, services::GARAGE, services::OBJECTS];
+        let after = [services::HOSTAGENT];
+        assert_eq!(
+            dropped_services(&before, &after),
+            [services::OBJECTS, services::GARAGE]
+        );
     }
 }

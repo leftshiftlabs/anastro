@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use anastro_api_types::{Problem, SecretValues, SecretsStatus};
-use anastro_config::{Config, required_secrets, valid_secret_path};
+use anastro_config::{Config, Role, required_secrets, valid_secret_path};
 use anyhow::{Context, bail};
 use axum::Json;
 use axum::extract::{Query, State};
@@ -23,6 +23,25 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::NodeState;
 use crate::ApiError;
+
+const GARAGE_ROTATION_PENDING: &str = ".garage-rotation-pending";
+const GARAGE_RETIREMENT_APPROVED: &str = ".garage-retirement-approved";
+const GARAGE_CREDENTIAL_MEMBERS: [&str; 8] = [
+    "gateway_key",
+    "gateway_key_previous",
+    "gateway_key_previous_until",
+    "garage_access_key_id",
+    "garage_secret_access_key",
+    "garage_rpc_secret",
+    "garage_admin_token",
+    "garage_credential_generation",
+];
+
+fn garage_credential(path: &str) -> bool {
+    GARAGE_CREDENTIAL_MEMBERS
+        .iter()
+        .any(|name| path.ends_with(&format!("/{name}")))
+}
 
 pub struct Secrets {
     /// Plaintext, one file per path, for `machined` to render from (tmpfs).
@@ -51,6 +70,7 @@ impl Secrets {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e).context(format!("reading {}", self.sealed.display())),
         };
+        let rotation_pending = self.sealed.join(GARAGE_ROTATION_PENDING).exists();
         let mut n = 0;
         for entry in entries {
             let file = entry?.path();
@@ -61,6 +81,18 @@ impl Secrets {
             else {
                 continue;
             };
+            let path = name.replace('.', "/");
+            if rotation_pending && garage_credential(&path) {
+                // A process or machine died between durable replacements. Do
+                // not restore a mixed Garage authority set: remain sealed
+                // until the complete generation is sent again.
+                match std::fs::remove_file(self.dir.join(&path)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context(format!("removing stale {path}")),
+                }
+                continue;
+            }
             let out = Command::new("systemd-creds")
                 .args(["decrypt", &format!("--name={name}")])
                 .arg(&file)
@@ -76,7 +108,7 @@ impl Secrets {
                 );
                 continue;
             }
-            self.write_plain(&name.replace('.', "/"), &out.stdout)?;
+            self.write_plain(&path, &out.stdout)?;
             n += 1;
         }
         Ok(n)
@@ -155,7 +187,7 @@ impl Secrets {
     }
 
     /// Forget `path`: its sealed copy and its plaintext.
-    fn forget(&self, path: &str) -> anyhow::Result<bool> {
+    pub(super) fn forget(&self, path: &str) -> anyhow::Result<bool> {
         let mut gone = false;
         for file in [
             self.sealed.join(format!("{}.cred", path.replace('/', "."))),
@@ -168,6 +200,18 @@ impl Secrets {
             }
         }
         Ok(gone)
+    }
+
+    /// Forget a related set atomically with respect to unseal/rotation writes.
+    pub(super) async fn forget_all(&self, paths: &[String]) -> anyhow::Result<Vec<String>> {
+        let _storing = self.storing.lock().await;
+        let mut forgotten = Vec::new();
+        for path in paths {
+            if self.forget(path)? {
+                forgotten.push(path.clone());
+            }
+        }
+        Ok(forgotten)
     }
 
     fn write_plain(&self, path: &str, value: &[u8]) -> anyhow::Result<()> {
@@ -191,6 +235,73 @@ impl Secrets {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    fn begin_garage_rotation(&self) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.sealed)?;
+        std::fs::set_permissions(&self.sealed, std::fs::Permissions::from_mode(0o700))?;
+        let marker = self.sealed.join(GARAGE_ROTATION_PENDING);
+        let tmp = marker.with_extension("tmp");
+        std::fs::write(&tmp, b"pending\n")?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, &marker)?;
+        std::fs::File::open(&self.sealed)?.sync_all()?;
+        Ok(())
+    }
+
+    fn finish_garage_rotation(&self) -> anyhow::Result<()> {
+        let marker = self.sealed.join(GARAGE_ROTATION_PENDING);
+        match std::fs::remove_file(&marker) {
+            Ok(()) => std::fs::File::open(&self.sealed)?.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context(format!("removing {}", marker.display())),
+        }
+        self.finish_storage_retirement()
+    }
+
+    pub(super) fn storage_retirement_approved(&self) -> bool {
+        let marker = self.sealed.join(GARAGE_RETIREMENT_APPROVED);
+        let Ok(approved) = std::fs::read_to_string(marker) else {
+            return false;
+        };
+        let current = std::fs::read_dir(self.dir.join("storage"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .find_map(|store| {
+                std::fs::read_to_string(store.path().join("garage_access_key_id")).ok()
+            });
+        current.is_none_or(|current| current.trim() == approved.trim())
+    }
+
+    pub(super) fn approve_storage_retirement(&self) -> anyhow::Result<()> {
+        let key_id = std::fs::read_dir(self.dir.join("storage"))?
+            .filter_map(Result::ok)
+            .find_map(|store| {
+                std::fs::read_to_string(store.path().join("garage_access_key_id")).ok()
+            })
+            .context("reading the current Garage access key ID")?;
+        std::fs::create_dir_all(&self.sealed)?;
+        let marker = self.sealed.join(GARAGE_RETIREMENT_APPROVED);
+        let tmp = marker.with_extension("tmp");
+        std::fs::write(&tmp, key_id.trim().as_bytes())?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, &marker)?;
+        std::fs::File::open(&self.sealed)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn finish_storage_retirement(&self) -> anyhow::Result<()> {
+        let marker = self.sealed.join(GARAGE_RETIREMENT_APPROVED);
+        match std::fs::remove_file(&marker) {
+            Ok(()) => std::fs::File::open(&self.sealed)?.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context(format!("removing {}", marker.display())),
+        }
+        Ok(())
     }
 }
 
@@ -286,6 +397,13 @@ async fn put_secrets(
             format!("the node's config needs {needed}"),
         ));
     }
+    validate_garage_rotation(
+        secrets,
+        &body.values,
+        cfg.node
+            .as_ref()
+            .is_none_or(|node| node.roles.contains(&Role::Storage)),
+    )?;
     // Keep convergence from rendering a new certificate with the previous key.
     let _applying = state.config.applying.lock().await;
     let rotating_etcd = anastro_config::postgres_ha(&cfg)
@@ -352,8 +470,118 @@ async fn put_secrets(
 }
 
 async fn store_all(secrets: &Secrets, values: &BTreeMap<String, String>) -> anyhow::Result<()> {
-    for (path, value) in values {
+    let garage_rotation = values
+        .keys()
+        .any(|path| path.ends_with("/garage_credential_generation"));
+    if garage_rotation {
+        secrets.begin_garage_rotation()?;
+    }
+    // The generation commits a Garage rotation. Store it last, so a failed
+    // request never advertises a generation whose credential files were not
+    // all durably replaced.
+    for (path, value) in values
+        .iter()
+        .filter(|(path, _)| !path.ends_with("/garage_credential_generation"))
+        .chain(
+            values
+                .iter()
+                .filter(|(path, _)| path.ends_with("/garage_credential_generation")),
+        )
+    {
         secrets.store(path, value).await?;
+    }
+    if garage_rotation {
+        secrets.finish_garage_rotation()?;
+    }
+    Ok(())
+}
+
+fn validate_garage_rotation(
+    secrets: &Secrets,
+    values: &BTreeMap<String, String>,
+    storage: bool,
+) -> Result<(), ApiError> {
+    let Some((generation_path, generation_value)) = values
+        .iter()
+        .find(|(path, _)| path.ends_with("/garage_credential_generation"))
+    else {
+        // Compatibility for the first unseal after upgrading. Once a node has
+        // a generation, individual Garage values can no longer be replayed.
+        if let Some(path) = values.keys().find(|path| {
+            GARAGE_CREDENTIAL_MEMBERS[..7]
+                .iter()
+                .any(|name| path.ends_with(&format!("/{name}")))
+                && secrets
+                    .read(&format!(
+                        "{}/garage_credential_generation",
+                        path.rsplit_once('/').map_or("", |(parent, _)| parent)
+                    ))
+                    .is_some()
+        }) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "{path}: a Garage rotation must include its generation and all credentials"
+                ),
+            ));
+        }
+        return Ok(());
+    };
+    let parent = generation_path.rsplit_once('/').map_or("", |(p, _)| p);
+    let generation = generation_value.parse::<u64>().map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{generation_path}: expected an unsigned integer"),
+        )
+    })?;
+    let accepted = secrets
+        .read(generation_path)
+        .map(|value| value.trim().parse::<u64>())
+        .transpose()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("stored {generation_path} is not an unsigned integer"),
+            )
+        })?
+        .unwrap_or(0);
+    if generation < accepted {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("Garage credential generation {generation} is older than accepted {accepted}"),
+        ));
+    }
+    let members: Vec<&str> = if storage {
+        GARAGE_CREDENTIAL_MEMBERS.to_vec()
+    } else {
+        vec![
+            "gateway_key",
+            "gateway_key_previous",
+            "gateway_key_previous_until",
+            "garage_credential_generation",
+        ]
+    };
+    let paths: Vec<String> = members
+        .into_iter()
+        .map(|name| format!("{parent}/{name}"))
+        .collect();
+    if generation > accepted {
+        if let Some(missing) = paths.iter().find(|path| !values.contains_key(*path)) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Garage credential rotation is incomplete: missing {missing}"),
+            ));
+        }
+    } else if let Some(changed) = paths.iter().find(|path| {
+        values
+            .get(*path)
+            .zip(secrets.read(path))
+            .is_some_and(|(new, old)| *new != old)
+    }) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("{changed}: generation {generation} is already committed with another value"),
+        ));
     }
     Ok(())
 }
@@ -361,6 +589,25 @@ async fn store_all(secrets: &Secrets, values: &BTreeMap<String, String>) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn garage_values(generation: u64, suffix: &str) -> BTreeMap<String, String> {
+        [
+            "gateway_key",
+            "gateway_key_previous",
+            "gateway_key_previous_until",
+            "garage_access_key_id",
+            "garage_secret_access_key",
+            "garage_rpc_secret",
+            "garage_admin_token",
+        ]
+        .into_iter()
+        .map(|name| (format!("storage/w/{name}"), format!("{name}-{suffix}")))
+        .chain([(
+            "storage/w/garage_credential_generation".into(),
+            generation.to_string(),
+        )])
+        .collect()
+    }
 
     #[test]
     fn forgets_a_secret_sealed_and_plain() {
@@ -377,6 +624,71 @@ mod tests {
             !secrets.forget("secrets/kek_previous").unwrap(),
             "already gone"
         );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn retirement_approval_survives_cleanup_but_not_a_new_identity() {
+        let root = std::env::temp_dir().join(format!("anastro-secrets-{}", uuid::Uuid::now_v7()));
+        let secrets = Secrets::new(root.join("plain"), root.join("sealed"));
+        let path = "storage/w/garage_access_key_id";
+        secrets.write_plain(path, b"old-id").unwrap();
+        secrets.approve_storage_retirement().unwrap();
+        assert!(secrets.storage_retirement_approved());
+        secrets.forget(path).unwrap();
+        assert!(secrets.storage_retirement_approved(), "retry after cleanup");
+        secrets.write_plain(path, b"new-id").unwrap();
+        assert!(!secrets.storage_retirement_approved());
+        secrets.finish_storage_retirement().unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn garage_rotation_is_complete_monotonic_and_replay_safe() {
+        let root = std::env::temp_dir().join(format!("anastro-secrets-{}", uuid::Uuid::now_v7()));
+        let secrets = Secrets::new(root.join("plain"), root.join("sealed"));
+        let first = garage_values(7, "old");
+        for (path, value) in &first {
+            secrets.write_plain(path, value.as_bytes()).unwrap();
+        }
+
+        assert!(
+            validate_garage_rotation(&secrets, &first, true).is_ok(),
+            "idempotent retry"
+        );
+        let mut replay = garage_values(7, "replayed");
+        assert!(validate_garage_rotation(&secrets, &replay, true).is_err());
+        replay.insert("storage/w/garage_credential_generation".into(), "6".into());
+        assert!(validate_garage_rotation(&secrets, &replay, true).is_err());
+        let next = garage_values(8, "new");
+        assert!(validate_garage_rotation(&secrets, &next, true).is_ok());
+        let mut partial = next;
+        partial.remove("storage/w/garage_admin_token");
+        assert!(validate_garage_rotation(&secrets, &partial, true).is_err());
+        let mut unversioned = BTreeMap::new();
+        unversioned.insert("storage/w/garage_rpc_secret".into(), "old".into());
+        assert!(validate_garage_rotation(&secrets, &unversioned, true).is_err());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn interrupted_rotation_restores_no_mixed_garage_authority() {
+        let root = std::env::temp_dir().join(format!("anastro-secrets-{}", uuid::Uuid::now_v7()));
+        let secrets = Secrets::new(root.join("plain"), root.join("sealed"));
+        secrets
+            .write_plain("storage/w/garage_admin_token", b"partly-new")
+            .unwrap();
+        std::fs::create_dir_all(root.join("sealed")).unwrap();
+        std::fs::write(
+            root.join("sealed/storage.w.garage_admin_token.cred"),
+            "partial sealed value is deliberately not decrypted",
+        )
+        .unwrap();
+        std::fs::write(root.join("sealed/.garage-rotation-pending"), "pending\n").unwrap();
+
+        assert_eq!(secrets.restore().await.unwrap(), 0);
+        assert!(secrets.read("storage/w/garage_admin_token").is_none());
+        assert!(root.join("sealed/.garage-rotation-pending").exists());
         std::fs::remove_dir_all(root).ok();
     }
 }

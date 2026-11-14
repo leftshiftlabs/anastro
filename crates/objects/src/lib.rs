@@ -168,6 +168,10 @@ pub struct Upstream {
     pub endpoint: String,
     pub access_key_id: String,
     pub secret_access_key: String,
+    /// Monotonic bundle generation. Garage stores the accepted generation in
+    /// the managed key's name, so stale rendered credentials cannot recreate
+    /// an identity deleted by a newer rollout.
+    pub generation: u64,
 }
 
 impl Upstream {
@@ -183,6 +187,7 @@ pub struct Gateway {
     store: String,
     bucket: String,
     key: GatewayKey,
+    previous_key: Option<(GatewayKey, OffsetDateTime)>,
     upstream: Upstream,
     http: reqwest::Client,
     db: anastro_db::Db,
@@ -279,6 +284,7 @@ impl Gateway {
             store: store.into(),
             bucket: anastro_config::garage_bucket(store),
             key,
+            previous_key: None,
             upstream,
             http,
             db,
@@ -319,6 +325,11 @@ impl Gateway {
             });
             gateway
         })
+    }
+
+    pub fn with_previous_key(mut self, key: GatewayKey, until: OffsetDateTime) -> Self {
+        self.previous_key = Some((key, until));
+        self
     }
 
     pub fn router(self: Arc<Self>) -> axum::Router {
@@ -421,12 +432,46 @@ async fn reconcile(db: &Db, upstream: &Upstream, store: &str, quota: u64) -> any
     result
 }
 
+fn optional_secret(dir: &std::path::Path, store: &str, name: &str) -> Option<String> {
+    secret(dir, store, name).ok()
+}
+
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let key = GatewayKey::load(&args.secrets, &args.store)?;
+    let previous = optional_secret(
+        &args.secrets,
+        &args.store,
+        anastro_config::GARAGE_PREVIOUS_GATEWAY_KEY,
+    )
+    .zip(optional_secret(
+        &args.secrets,
+        &args.store,
+        anastro_config::GARAGE_PREVIOUS_GATEWAY_UNTIL,
+    ))
+    .map(|(key, until)| {
+        let until = until
+            .parse::<i64>()
+            .context("previous Garage gateway key deadline")?;
+        Ok::<_, anyhow::Error>((
+            GatewayKey::new(key.as_bytes()),
+            OffsetDateTime::from_unix_timestamp(until)
+                .context("previous Garage gateway key deadline")?,
+        ))
+    })
+    .transpose()?;
     let upstream = Upstream {
         endpoint: args.garage.trim_end_matches('/').into(),
         access_key_id: secret(&args.secrets, &args.store, "garage_access_key_id")?,
         secret_access_key: secret(&args.secrets, &args.store, "garage_secret_access_key")?,
+        generation: optional_secret(
+            &args.secrets,
+            &args.store,
+            anastro_config::GARAGE_CREDENTIAL_GENERATION,
+        )
+        .as_deref()
+        .unwrap_or("0")
+        .parse()
+        .context("garage credential generation")?,
     };
     let limits = Limits {
         max_pack_put: args.max_pack_put,
@@ -468,7 +513,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
-    let gateway = Arc::new(Gateway::new_accounted(
+    let mut gateway = Gateway::new_accounted(
         &args.store,
         key,
         upstream.clone(),
@@ -477,7 +522,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         args.spool.clone(),
         Duration::from_secs(args.put_once_timeout_secs),
         args.org_quota_bytes,
-    )?);
+    )?;
+    if let Some((key, until)) = previous {
+        gateway = gateway.with_previous_key(key, until);
+    }
+    let gateway = Arc::new(gateway);
     let admin_router = admin.router(args.layout.storage_nodes.clone());
     let admin_listener = bind_socket(&args.layout.admin_socket)?;
     tokio::spawn(async move {
@@ -763,7 +812,17 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
             "unknown or expired access key".into(),
         ));
     };
-    sigv4::verify(&canonical, &signer, &secret, now).map_err(refused)?;
+    if let Err(current) = sigv4::verify(&canonical, &signer, &secret, now) {
+        let accepted_previous = gw
+            .previous_key
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .and_then(|(key, _)| key.grant(&gw.store, &signer.access_key_id, now))
+            .is_some_and(|(_, secret)| sigv4::verify(&canonical, &signer, &secret, now).is_ok());
+        if !accepted_previous {
+            return Err(refused(current));
+        }
+    }
     let forwarded_headers: Vec<(String, String)> = canonical
         .headers()
         .iter()
@@ -1935,6 +1994,7 @@ mod tests {
                 endpoint: upstream,
                 access_key_id: "garage".into(),
                 secret_access_key: "secret".into(),
+                generation: 0,
             },
             pool.into(),
             limits,

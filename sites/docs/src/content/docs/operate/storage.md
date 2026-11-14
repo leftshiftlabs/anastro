@@ -121,6 +121,48 @@ node says `garage is ready` when it has. Then test it like any store:
 anastroctl cluster storage test workspaces
 ```
 
+#### Rotate Garage credentials or remove a storage role
+
+Upgrade every node to a release that understands Garage credential generations before the first
+rotation. `cluster bundle init` adds generation zero without changing an existing credential, so
+it is safe to run and unseal during a rolling software upgrade.
+
+For a routine rotation:
+
+```sh
+anastroctl cluster bundle rotate-garage
+git add secrets.age && git commit -m 'Rotate Garage credentials'
+anastroctl cluster unseal -n <each-storage-node>
+anastroctl cluster unseal
+anastroctl cluster storage test workspaces
+```
+
+`unseal` sends the role's complete credential set as one generation. A node refuses a partial set, an older generation,
+or different values replayed at the same generation. Each storage node restarts Garage and its
+gateway with the new systemd credentials. The new Garage S3 key is imported and granted before the
+old key is retired. Garage enforces a five-minute expiration even if reconciliation stops, and the
+gateway accepts credentials derived from its previous key only to the matching deadline. After that,
+both old paths fail. Unseal the storage nodes before the control-plane clients so new client credentials
+never reach an old gateway. RPC uses one cluster-wide secret, so replicated writes can pause while
+fewer than a Garage quorum have restarted; unseal all storage nodes in one maintenance window.
+
+To remove `storage` from a node without giving that node the replacement credentials:
+
+1. Edit its node file to remove the role and run `bundle rotate-garage`.
+2. Unseal the nodes that will remain storage nodes, naming them with `-n`. Do not unseal the node
+   being removed yet.
+3. Apply the removed node's config within the five-minute overlap. The node first verifies that
+   Garage has bounded (or already removed) its old S3 identity; otherwise the apply is refused. It then stops `anastro-objects` before
+   Garage, removes their rendered files and systemd credential drop-ins, and deletes sealed and
+   plaintext Garage secrets its remaining roles do not need.
+4. Apply the other configs, then unseal the removed node. The second unseal is idempotent cleanup.
+5. Wait for `revoking the superseded garage key` in `anastro-objects` logs and run `storage test`.
+
+If any step fails, rerun it. Garage keeps the accepted generation in the managed key name, and each
+Garage data directory keeps a generation floor. Restoring a stale rendered file, sealed secret, or
+process environment cannot lower either one. Disaster recovery must restore the current
+`secrets.age`; restoring an older bundle is intentionally refused after a newer generation has run.
+
 To move existing workspaces onto it, see [Move to another store](#move-to-another-store).
 
 ### Who gets which credentials

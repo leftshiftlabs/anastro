@@ -23,6 +23,49 @@ use anastro_iroh_transport::{EndpointAddr, EndpointId, Peer, TransportAddr};
 
 use crate::{Args, Upstream};
 
+const GATEWAY_KEY_PREFIX: &str = "anastro-gateway";
+/// Enough time to restart the gateways on the other storage nodes. The old
+/// identity is removed after this even when a rollout stops halfway.
+const KEY_OVERLAP: Duration = Duration::from_secs(anastro_config::GARAGE_KEY_OVERLAP_SECS);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManagedKey {
+    id: String,
+    generation: u64,
+    activated_at: i64,
+}
+
+fn managed_name(generation: u64, activated_at: i64) -> String {
+    format!("{GATEWAY_KEY_PREFIX}:v1:{generation}:{activated_at}")
+}
+
+fn managed_key(value: &Value) -> Option<ManagedKey> {
+    let id = value["id"]
+        .as_str()
+        .or_else(|| value["accessKeyId"].as_str())?
+        .to_owned();
+    let name = value["name"].as_str()?;
+    if name == GATEWAY_KEY_PREFIX {
+        return Some(ManagedKey {
+            id,
+            generation: 0,
+            activated_at: 0,
+        });
+    }
+    let [prefix, version, generation, activated_at] = name.split(':').collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    if prefix != GATEWAY_KEY_PREFIX || version != "v1" {
+        return None;
+    }
+    Some(ManagedKey {
+        id,
+        generation: generation.parse().ok()?,
+        activated_at: activated_at.parse().ok()?,
+    })
+}
+
 #[derive(clap::Args, Debug, Clone)]
 pub struct LayoutArgs {
     /// The local Garage's admin API.
@@ -373,8 +416,11 @@ impl Admin {
         Ok(version > 0)
     }
 
-    /// The store's bucket, and Garage's key the gateway signs with, allowed
-    /// on it.
+    /// The store's bucket and the one current Garage key the gateway signs
+    /// with. A rotation imports and grants the new key first. It retains the
+    /// prior key for at most [`KEY_OVERLAP`], then deletes it at Garage. The
+    /// generation lives in Garage, so an old node cannot import a deleted key
+    /// after a restart or partial rollback.
     async fn bucket(&self) -> anyhow::Result<()> {
         let alias = &self.bucket;
         let (status, mut info) = self
@@ -402,26 +448,48 @@ impl Admin {
             .context("a bucket has an id")?
             .to_owned();
         let key_id = &self.key.access_key_id;
-        let (status, _) = self
-            .call(
-                &self.args.garage_admin,
-                reqwest::Method::GET,
-                &format!("/v2/GetKeyInfo?id={key_id}"),
-                None,
-            )
-            .await?;
-        if !status.is_success() {
-            tracing::info!(key = %key_id, "importing the gateway's garage key");
+        let listed = self.ok(reqwest::Method::GET, "/v2/ListKeys", None).await?;
+        let mut managed: Vec<ManagedKey> = listed
+            .as_array()
+            .context("ListKeys answered without an array")?
+            .iter()
+            .filter_map(managed_key)
+            .collect();
+        let highest = managed.iter().map(|k| k.generation).max().unwrap_or(0);
+        if self.key.generation < highest {
+            self.retire_older(&managed).await?;
+            bail!(
+                "garage credential generation {} is older than Garage's {highest}; refusing stale local state",
+                self.key.generation
+            );
+        }
+        if managed
+            .iter()
+            .any(|k| k.generation == self.key.generation && k.id != *key_id)
+        {
+            bail!(
+                "garage credential generation {} already belongs to another key",
+                self.key.generation
+            );
+        }
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if !managed.iter().any(|k| k.id == *key_id) {
+            tracing::info!(key = %key_id, generation = self.key.generation, "importing the gateway's garage key");
             self.ok(
                 reqwest::Method::POST,
                 "/v2/ImportKey",
                 Some(json!({
                     "accessKeyId": key_id,
                     "secretAccessKey": self.key.secret_access_key,
-                    "name": "anastro-gateway",
+                    "name": managed_name(self.key.generation, now),
                 })),
             )
             .await?;
+            managed.push(ManagedKey {
+                id: key_id.clone(),
+                generation: self.key.generation,
+                activated_at: now,
+            });
         }
         let allowed = info["keys"].as_array().into_iter().flatten().any(|k| {
             k["accessKeyId"] == key_id.as_str()
@@ -440,6 +508,53 @@ impl Admin {
                 })),
             )
             .await?;
+        }
+        self.retire_older(&managed).await?;
+        Ok(())
+    }
+
+    async fn retire_older(&self, managed: &[ManagedKey]) -> anyhow::Result<()> {
+        let Some(current) = managed.iter().max_by_key(|k| k.generation) else {
+            return Ok(());
+        };
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let overlap = i64::try_from(KEY_OVERLAP.as_secs()).unwrap_or(i64::MAX);
+        let deadline = current.activated_at.saturating_add(overlap);
+        let expiration = time::OffsetDateTime::from_unix_timestamp(deadline)?
+            .format(&time::format_description::well_known::Rfc3339)?;
+        let previous_generation = managed
+            .iter()
+            .filter(|key| key.generation < current.generation)
+            .map(|key| key.generation)
+            .max();
+        for old in managed.iter().filter(|k| k.generation < current.generation) {
+            if Some(old.generation) == previous_generation {
+                // Garage enforces this deadline even if every reconciler
+                // stops after this request. Delete is cleanup, not the fence.
+                self.ok(
+                    reqwest::Method::POST,
+                    &format!("/v2/UpdateKey?id={}", old.id),
+                    Some(json!({ "expiration": expiration })),
+                )
+                .await?;
+                if now < deadline {
+                    continue;
+                }
+            }
+            // A second rotation never extends an earlier generation's
+            // authority: only the immediately superseded generation overlaps.
+            tracing::info!(key = %old.id, generation = old.generation, "revoking the superseded garage key");
+            let (status, value) = self
+                .call(
+                    &self.args.garage_admin,
+                    reqwest::Method::POST,
+                    &format!("/v2/DeleteKey?id={}", old.id),
+                    None,
+                )
+                .await?;
+            if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
+                bail!("DeleteKey: {status}: {value}");
+            }
         }
         Ok(())
     }
@@ -670,15 +785,19 @@ fn share(total: u64, s: &str) -> anyhow::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
     use anastro_iroh_transport::{Peer, SecretKey};
     use axum::body::Body;
+    use axum::extract::State;
     use axum::http::{Method, Request, StatusCode};
+    use axum::response::IntoResponse;
+    use serde_json::json;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
-    use super::{Admin, LayoutArgs, StorageNode};
+    use super::{Admin, LayoutArgs, StorageNode, managed_key, managed_name};
     use crate::Upstream;
 
     const GARAGE_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -703,6 +822,7 @@ mod tests {
                 endpoint: "http://127.0.0.1:3900".into(),
                 access_key_id: "key".into(),
                 secret_access_key: "secret".into(),
+                generation: 0,
             },
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_millis(100))
@@ -979,5 +1099,277 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn managed_key_names_are_strict_and_legacy_is_generation_zero() {
+        assert_eq!(
+            managed_key(&json!({"id": "old", "name": "anastro-gateway"}))
+                .unwrap()
+                .generation,
+            0
+        );
+        let key = managed_key(&json!({
+            "id": "new",
+            "name": managed_name(42, 1234),
+        }))
+        .unwrap();
+        assert_eq!(
+            (key.id.as_str(), key.generation, key.activated_at),
+            ("new", 42, 1234)
+        );
+        assert!(managed_key(&json!({"id": "x", "name": "someone-else"})).is_none());
+        assert!(managed_key(&json!({"id": "x", "name": "anastro-gateway:v1:no:1"})).is_none());
+    }
+
+    #[derive(Clone)]
+    struct Key {
+        secret: String,
+        name: String,
+        allowed: bool,
+        expiration: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct Garage {
+        keys: BTreeMap<String, Key>,
+        fail_allow_once: bool,
+        imports: usize,
+    }
+
+    type GarageState = Arc<Mutex<Garage>>;
+
+    async fn fake_garage(
+        State(state): State<GarageState>,
+        req: Request<Body>,
+    ) -> axum::response::Response {
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+        let query = req.uri().query().unwrap_or_default().to_owned();
+        let id = query.strip_prefix("id=").unwrap_or_default();
+        let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut state = state.lock().unwrap();
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v2/GetBucketInfo") => {
+                let keys: Vec<_> = state
+                    .keys
+                    .iter()
+                    .map(|(id, key)| {
+                        json!({
+                            "accessKeyId": id,
+                            "permissions": {
+                                "read": key.allowed,
+                                "write": key.allowed,
+                                "owner": key.allowed,
+                            }
+                        })
+                    })
+                    .collect();
+                axum::Json(json!({"id": "bucket", "keys": keys})).into_response()
+            }
+            ("GET", "/v2/ListKeys") => {
+                let keys: Vec<_> = state
+                    .keys
+                    .iter()
+                    .map(|(id, key)| json!({"id": id, "name": key.name}))
+                    .collect();
+                axum::Json(json!(keys)).into_response()
+            }
+            ("POST", "/v2/ImportKey") => {
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let id = value["accessKeyId"].as_str().unwrap().to_owned();
+                if state.keys.contains_key(&id) {
+                    return StatusCode::CONFLICT.into_response();
+                }
+                state.imports += 1;
+                state.keys.insert(
+                    id,
+                    Key {
+                        secret: value["secretAccessKey"].as_str().unwrap().to_owned(),
+                        name: value["name"].as_str().unwrap().to_owned(),
+                        allowed: false,
+                        expiration: None,
+                    },
+                );
+                axum::Json(json!({})).into_response()
+            }
+            ("POST", "/v2/AllowBucketKey") => {
+                if std::mem::take(&mut state.fail_allow_once) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let id = value["accessKeyId"].as_str().unwrap();
+                state.keys.get_mut(id).unwrap().allowed = true;
+                axum::Json(json!({})).into_response()
+            }
+            ("POST", "/v2/UpdateKey") => {
+                let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                state.keys.get_mut(id).unwrap().expiration =
+                    value["expiration"].as_str().map(str::to_owned);
+                axum::Json(json!({})).into_response()
+            }
+            ("POST", "/v2/DeleteKey") => {
+                if state.keys.remove(id).is_some() {
+                    axum::Json(json!({})).into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn fake(state: GarageState) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(fake_garage).with_state(state),
+            )
+            .await
+            .unwrap();
+        });
+        format!("http://{address}")
+    }
+
+    fn rotation_admin(base: String, id: &str, secret: &str, generation: u64) -> Admin {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Admin {
+            args: LayoutArgs {
+                garage_admin: base,
+                zone: None,
+                node: "node".into(),
+                capacity: "1G".into(),
+                data_dir: std::env::temp_dir(),
+                storage_nodes: std::env::temp_dir().join("unused-storage-nodes"),
+                admin_socket: std::env::temp_dir().join("unused-admin.sock"),
+                admin_dial_socket: std::env::temp_dir().join("unused-dial.sock"),
+                rpc_port: 3901,
+            },
+            token: "not-logged".into(),
+            bucket: "anastro-workspaces".into(),
+            key: Upstream {
+                endpoint: "http://127.0.0.1:3900".into(),
+                access_key_id: id.into(),
+                secret_access_key: secret.into(),
+                generation,
+            },
+            http: reqwest::Client::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_recovers_from_each_admin_failure_and_stale_state_cannot_restore_old_key() {
+        let state = Arc::new(Mutex::new(Garage::default()));
+        state.lock().unwrap().keys.insert(
+            "old".into(),
+            Key {
+                secret: "old-secret".into(),
+                name: managed_name(1, 0),
+                allowed: true,
+                expiration: None,
+            },
+        );
+        state.lock().unwrap().fail_allow_once = true;
+        let base = fake(state.clone()).await;
+        let new = rotation_admin(base.clone(), "new", "new-secret", 2);
+
+        assert!(
+            new.bucket().await.is_err(),
+            "import committed before allow failed"
+        );
+        {
+            let state = state.lock().unwrap();
+            assert!(state.keys.contains_key("old") && state.keys.contains_key("new"));
+            assert!(!state.keys["new"].allowed);
+        }
+        // Make the persisted activation old enough to expire the overlap,
+        // exactly as a retry after a process or node restart observes it.
+        state.lock().unwrap().keys.get_mut("new").unwrap().name = managed_name(2, 0);
+        new.bucket().await.unwrap();
+        {
+            let state = state.lock().unwrap();
+            assert!(
+                !state.keys.contains_key("old"),
+                "old credential still works at Garage"
+            );
+            assert!(state.keys["new"].allowed);
+            assert_eq!(state.imports, 1, "retry imported the same identity twice");
+        }
+
+        let stale = rotation_admin(base, "old", "old-secret", 1);
+        assert!(stale.bucket().await.is_err());
+        let state = state.lock().unwrap();
+        assert!(
+            !state.keys.contains_key("old"),
+            "stale local replay resurrected a revoked key"
+        );
+        assert_eq!(state.imports, 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_rotation_passes_converge_without_duplicate_identities() {
+        let state = Arc::new(Mutex::new(Garage::default()));
+        let base = fake(state.clone()).await;
+        let desired = rotation_admin(base.clone(), "only", "secret", 7);
+        let concurrent = rotation_admin(base, "only", "secret", 7);
+        let (first, second) = tokio::join!(desired.bucket(), concurrent.bucket());
+        assert!(first.is_ok() || second.is_ok());
+        for _ in 0..20 {
+            desired.bucket().await.unwrap();
+        }
+        let state = state.lock().unwrap();
+        assert_eq!(state.imports, 1);
+        assert_eq!(state.keys.len(), 1);
+        assert!(state.keys["only"].allowed);
+        assert_eq!(state.keys["only"].secret, "secret");
+    }
+
+    #[tokio::test]
+    async fn old_identity_gets_a_garage_enforced_overlap_deadline() {
+        let state = Arc::new(Mutex::new(Garage::default()));
+        state.lock().unwrap().keys.insert(
+            "ancient".into(),
+            Key {
+                secret: "ancient-secret".into(),
+                name: managed_name(0, 0),
+                allowed: true,
+                expiration: None,
+            },
+        );
+        state.lock().unwrap().keys.insert(
+            "old".into(),
+            Key {
+                secret: "old-secret".into(),
+                name: managed_name(1, time::OffsetDateTime::now_utc().unix_timestamp()),
+                allowed: true,
+                expiration: None,
+            },
+        );
+        let base = fake(state.clone()).await;
+        rotation_admin(base, "new", "new-secret", 2)
+            .bucket()
+            .await
+            .unwrap();
+
+        let expiration = state.lock().unwrap().keys["old"]
+            .expiration
+            .clone()
+            .expect("old key has an expiration");
+        let expiration = time::OffsetDateTime::parse(
+            &expiration,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let remaining = expiration - time::OffsetDateTime::now_utc();
+        assert!(remaining.is_positive());
+        assert!(remaining <= time::Duration::seconds(301));
+        assert!(
+            !state.lock().unwrap().keys.contains_key("ancient"),
+            "a repeated rotation must not extend an older overlap"
+        );
     }
 }

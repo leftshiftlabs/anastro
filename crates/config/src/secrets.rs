@@ -64,12 +64,41 @@ pub const RECOVERY_PUBLIC_KEY: &str = "auth/recovery_public_key";
 /// storage nodes), and Garage's own key, RPC secret and admin token (storage
 /// nodes only).
 pub const GARAGE_GATEWAY_KEY: &str = "gateway_key";
+pub const GARAGE_PREVIOUS_GATEWAY_KEY: &str = "gateway_key_previous";
+pub const GARAGE_PREVIOUS_GATEWAY_UNTIL: &str = "gateway_key_previous_until";
+/// Monotonic generation for all Garage authority in the bundle. Older
+/// binaries ignore it. Newer gateways use it to keep a deleted S3 identity
+/// from being imported again by a node that restarted with stale secrets.
+pub const GARAGE_CREDENTIAL_GENERATION: &str = "garage_credential_generation";
+/// Garage-enforced maximum time that a superseded gateway identity remains
+/// valid while the gateways restart onto its replacement.
+pub const GARAGE_KEY_OVERLAP_SECS: u64 = 5 * 60;
 pub const GARAGE_STORAGE_ONLY: [&str; 4] = [
     "garage_access_key_id",
     "garage_secret_access_key",
     "garage_rpc_secret",
     "garage_admin_token",
 ];
+
+/// Optional secrets sent during a rolling upgrade when the bundle has them.
+/// They deliberately are not part of [`required_secrets`]: a node running an
+/// older bundle must remain bootable long enough to receive the generation.
+pub fn optional_secrets(cfg: &Config) -> BTreeSet<String> {
+    let Some(store) = garage_store(cfg) else {
+        return BTreeSet::new();
+    };
+    if garage_secrets(cfg).is_empty() {
+        return BTreeSet::new();
+    }
+    [
+        GARAGE_CREDENTIAL_GENERATION,
+        GARAGE_PREVIOUS_GATEWAY_KEY,
+        GARAGE_PREVIOUS_GATEWAY_UNTIL,
+    ]
+    .map(|name| format!("storage/{store}/{name}"))
+    .into_iter()
+    .collect()
+}
 
 /// The cluster's `garage` store (§12.5): the one `filesystem.store` names,
 /// or, before workspaces move onto it, the one that isn't `read_only`.

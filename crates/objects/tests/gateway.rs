@@ -208,6 +208,7 @@ async fn setup(pool: anastro_db::PgPool) -> Setup {
                 endpoint: upstream.clone(),
                 access_key_id: GARAGE_KEY.into(),
                 secret_access_key: GARAGE_SECRET.into(),
+                generation: 0,
             },
             pool.clone().into(),
             Limits {
@@ -243,6 +244,7 @@ async fn gateway(s: &Setup, timeout: Duration) -> Minter {
                 endpoint: s.upstream.clone(),
                 access_key_id: GARAGE_KEY.into(),
                 secret_access_key: GARAGE_SECRET.into(),
+                generation: 0,
             },
             s.pool.clone().into(),
             Limits {
@@ -327,6 +329,57 @@ async fn root_credentials_reach_garage_with_its_own_key(pool: anastro_db::PgPool
     );
     let got = store.get(&path).await.unwrap().bytes().await.unwrap();
     assert_eq!(&got[..], b"hello");
+}
+
+#[tokio::test]
+async fn previous_gateway_credential_stops_at_its_deadline() {
+    async fn rotated(until: OffsetDateTime) -> Root {
+        let objects = Objects::default();
+        let upstream = serve(axum::Router::new().fallback(garage).with_state(objects)).await;
+        let old = GatewayKey::new(b"the old gateway key is at least 32 bytes");
+        let current = GatewayKey::new(b"the new gateway key is at least 32 bytes");
+        let gateway = Arc::new(
+            Gateway::new(
+                "workspaces",
+                current,
+                Upstream {
+                    endpoint: upstream,
+                    access_key_id: GARAGE_KEY.into(),
+                    secret_access_key: GARAGE_SECRET.into(),
+                    generation: 2,
+                },
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://localhost/anastro")
+                    .unwrap()
+                    .into(),
+                Limits::default(),
+                tempfile::tempdir().unwrap().keep(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_previous_key(old.clone(), until),
+        );
+        let url = serve(gateway.router()).await;
+        Root::garage("workspaces", &garage_store(), &old).with_gateway(&url)
+    }
+
+    let live = rotated(OffsetDateTime::now_utc() + Duration::from_secs(60)).await;
+    assert!(
+        live.object_store()
+            .unwrap()
+            .put(&Path::from("old-live"), Bytes::new().into())
+            .await
+            .is_ok()
+    );
+    let expired = rotated(OffsetDateTime::now_utc() - Duration::from_secs(1)).await;
+    assert!(
+        expired
+            .object_store()
+            .unwrap()
+            .put(&Path::from("old-expired"), Bytes::new().into())
+            .await
+            .is_err()
+    );
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
@@ -551,6 +604,7 @@ async fn presigned_puts_authenticate_snapshot_identity(pool: anastro_db::PgPool)
                 endpoint: s.upstream.clone(),
                 access_key_id: GARAGE_KEY.into(),
                 secret_access_key: GARAGE_SECRET.into(),
+                generation: 0,
             },
             s.pool.clone().into(),
             Limits {
@@ -956,6 +1010,7 @@ async fn signed_redirects_never_leave_the_garage_origin(pool: anastro_db::PgPool
                 endpoint: upstream.clone(),
                 access_key_id: GARAGE_KEY.into(),
                 secret_access_key: GARAGE_SECRET.into(),
+                generation: 0,
             },
             pool.into(),
             Limits {
@@ -1028,6 +1083,7 @@ async fn malformed_upstream_header_lines_fail_closed(pool: anastro_db::PgPool) {
                 endpoint: format!("http://{addr}"),
                 access_key_id: GARAGE_KEY.into(),
                 secret_access_key: GARAGE_SECRET.into(),
+                generation: 0,
             },
             pool.into(),
             Limits {

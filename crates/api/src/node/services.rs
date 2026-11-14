@@ -1362,6 +1362,15 @@ fn storage(
     let mut creds = Credentials::new(GARAGE);
     creds.add(layout, "rpc-secret", &secret("garage_rpc_secret"), None)?;
     creds.add(layout, "admin-token", &secret("garage_admin_token"), None)?;
+    let generation = secret(anastro_config::GARAGE_CREDENTIAL_GENERATION);
+    if layout.secrets_dir.join(&generation).exists() {
+        creds.add(
+            layout,
+            "credential-generation",
+            &generation,
+            Some("ANASTRO_GARAGE_CREDENTIAL_GENERATION"),
+        )?;
+    }
     files.push(creds.file(layout, CREDENTIALS_CONF));
 
     let st = &node.storage;
@@ -1415,6 +1424,19 @@ fn storage(
     {
         let path = secret(name);
         creds.add(layout, &path.replace('/', "."), &path, None)?;
+    }
+    for name in [
+        anastro_config::GARAGE_PREVIOUS_GATEWAY_KEY,
+        anastro_config::GARAGE_PREVIOUS_GATEWAY_UNTIL,
+    ] {
+        let path = secret(name);
+        if layout.secrets_dir.join(&path).exists() {
+            creds.add(layout, &path.replace('/', "."), &path, None)?;
+        }
+    }
+    let generation = secret(anastro_config::GARAGE_CREDENTIAL_GENERATION);
+    if layout.secrets_dir.join(&generation).exists() {
+        creds.add(layout, &generation.replace('/', "."), &generation, None)?;
     }
     if ha(cfg) {
         let private = cfg
@@ -1774,6 +1796,77 @@ pub fn write(files: &[File]) -> anyhow::Result<Vec<&File>> {
     Ok(changed)
 }
 
+/// Remove the generated settings and credential sources for Garage after a
+/// node loses its storage role. The Garage data directory is retained for a
+/// later, explicit drain or re-promotion; none of these runtime files survive
+/// the demotion or a reboot.
+pub(super) fn remove_storage_runtime(layout: &Layout) -> anyhow::Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for path in [
+        layout.run_dir.join("garage/garage.toml"),
+        layout.run_dir.join("objects/objects.env"),
+        layout
+            .unit_dir
+            .join(format!("{GARAGE}.d/{CREDENTIALS_CONF}")),
+        layout
+            .unit_dir
+            .join(format!("{OBJECTS}.d/{CREDENTIALS_CONF}")),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed.push(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    Ok(removed)
+}
+
+/// Refuse a storage-role removal until Garage itself records a bounded end
+/// for the key this node currently holds. This is the observable handoff from
+/// the staged replacement generation: local process/file cleanup alone cannot
+/// revoke a copied key against another Garage node.
+pub(super) async fn storage_retirement_ready(cfg: &Config, layout: &Layout) -> anyhow::Result<()> {
+    let store = anastro_config::garage_store(cfg).context("no Garage store to retire")?;
+    let secret = |name: &str| layout.secrets_dir.join(format!("storage/{store}/{name}"));
+    let key_id = std::fs::read_to_string(secret("garage_access_key_id"))
+        .context("reading the current Garage access key ID")?;
+    let token = std::fs::read_to_string(secret("garage_admin_token"))
+        .context("reading the current Garage admin token")?;
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?
+        .get("http://127.0.0.1:3903/v2/GetKeyInfo")
+        .query(&[("id", key_id.trim())])
+        .bearer_auth(token.trim())
+        .send()
+        .await
+        .context("verifying Garage key retirement")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        response.status().is_success(),
+        "Garage GetKeyInfo returned {}",
+        response.status()
+    );
+    let value: serde_json::Value = response.json().await?;
+    let expiration = value["expiration"]
+        .as_str()
+        .context("the current Garage key has no expiration; rotate Garage credentials first")?;
+    let expiration =
+        time::OffsetDateTime::parse(expiration, &time::format_description::well_known::Rfc3339)
+            .context("Garage returned an invalid key expiration")?;
+    let now = time::OffsetDateTime::now_utc();
+    let latest = now
+        + Duration::from_secs(anastro_config::GARAGE_KEY_OVERLAP_SECS)
+        + Duration::from_secs(30);
+    anyhow::ensure!(
+        expiration <= latest,
+        "the current Garage key remains valid beyond the five-minute retirement bound"
+    );
+    Ok(())
+}
+
 /// Write everything, load the firewall table, and start (or, where its files
 /// changed while it ran, restart) each unit.
 pub async fn reconcile(plan: &Plan, layout: &Layout) -> anyhow::Result<()> {
@@ -2127,6 +2220,36 @@ mod tests {
         assert!(!image_security_ok_at(&required, &passed));
         std::fs::write(&passed, "").unwrap();
         assert!(image_security_ok_at(&required, &passed));
+    }
+
+    #[test]
+    fn storage_demotion_removes_only_generated_runtime_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layout = layout(&dir.path().join("secrets"));
+        layout.run_dir = dir.path().join("run");
+        layout.unit_dir = dir.path().join("units");
+        let paths = [
+            layout.run_dir.join("garage/garage.toml"),
+            layout.run_dir.join("objects/objects.env"),
+            layout
+                .unit_dir
+                .join(format!("{GARAGE}.d/{CREDENTIALS_CONF}")),
+            layout
+                .unit_dir
+                .join(format!("{OBJECTS}.d/{CREDENTIALS_CONF}")),
+        ];
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "secret source").unwrap();
+        }
+        let unrelated = layout
+            .unit_dir
+            .join("anastro-objects.service.d/operator.conf");
+        std::fs::write(&unrelated, "keep").unwrap();
+        assert_eq!(remove_storage_runtime(&layout).unwrap().len(), 4);
+        assert!(paths.iter().all(|path| !path.exists()));
+        assert!(unrelated.exists());
+        assert!(remove_storage_runtime(&layout).unwrap().is_empty());
     }
 
     fn layout(secrets: &Path) -> Layout {
@@ -2906,6 +3029,7 @@ mod tests {
             "garage_secret_access_key",
             "garage_rpc_secret",
             "garage_admin_token",
+            "garage_credential_generation",
         ] {
             std::fs::write(dir.join("storage/w").join(name), name).unwrap();
         }
@@ -2949,6 +3073,21 @@ mod tests {
             ),
             "{garage}"
         );
+        let garage_creds = &plan
+            .files
+            .iter()
+            .find(|f| {
+                f.path
+                    .ends_with("anastro-garage.service.d/50-anastro-credentials.conf")
+            })
+            .unwrap()
+            .content;
+        assert!(
+            garage_creds.contains(
+                "Environment=\"ANASTRO_GARAGE_CREDENTIAL_GENERATION=%d/credential-generation\""
+            ),
+            "{garage_creds}"
+        );
         // No secret in a rendered file but the credentials drop-ins.
         for f in &plan.files {
             if !f.content.starts_with(CREDENTIALS_HEADER) {
@@ -2987,6 +3126,10 @@ mod tests {
         );
         assert!(
             creds.contains("LoadCredential=storage.w.garage_admin_token:"),
+            "{creds}"
+        );
+        assert!(
+            creds.contains("LoadCredential=storage.w.garage_credential_generation:"),
             "{creds}"
         );
         assert!(creds.contains("LoadCredential=db-password:"), "{creds}");
