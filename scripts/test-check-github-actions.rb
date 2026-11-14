@@ -29,7 +29,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_accepts_quoted_keys_and_preceding_version_annotation
     errors = check(<<~YAML)
       name: secure
-      "on": { "push": null }
+      "on": { "push": { "branches": ["main"] } }
       "permissions": { "contents": "read" }
       jobs:
         test:
@@ -48,7 +48,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_accepts_inline_annotations_in_block_flow_and_folded_yaml
     errors = check(<<~YAML)
       name: secure
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -82,10 +82,147 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_error errors, "action reference must be a full commit SHA"
   end
 
-  def test_rejects_flow_style_risky_triggers
-    %w[pull_request_target workflow_run].each do |trigger|
-      errors = check(base_workflow(on: %({ "#{trigger}": {} })))
-      assert_error errors, "uses #{trigger}"
+  def test_accepts_only_the_exact_trusted_pull_request_target_trigger
+    errors = check_trusted_workflow(
+      '{ pull_request_target: { types: [opened, reopened, synchronize], branches: [main] } }'
+    )
+
+    assert_empty errors
+  end
+
+  def test_rejects_every_named_non_policy_event_for_ordinary_workflows
+    events = %w[
+      pull_request pull_request_target workflow_run pull_request_review
+      pull_request_review_comment merge_group issue_comment workflow_call
+      workflow_dispatch repository_dispatch schedule
+    ]
+
+    events.each do |event|
+      errors = check(base_workflow(on: %({ "#{event}": {} })))
+      assert_error errors, "uses #{event}"
+      assert_error errors, "workflow trigger must be exactly push with branches: [main]"
+    end
+
+    trusted_shape = "{ pull_request_target: { branches: [main], types: [opened, reopened, synchronize] } }"
+    assert_error check(base_workflow(on: trusted_shape)), "workflow trigger must be exactly push with branches: [main]"
+  end
+
+  def test_rejects_unknown_workflow_events_table
+    events = %w[
+      branch_protection_rule check_run check_suite create delete deployment
+      deployment_status discussion fork gollum issues label milestone page_build
+      public push_event registry_package release status watch
+    ] + Array.new(24) { |index| "unknown_event_#{index}" }
+
+    events.each do |event|
+      errors = check(base_workflow(on: %({ "#{event}": {} })))
+      assert_error errors, "workflow trigger must be exactly push with branches: [main]"
+    end
+  end
+
+  def test_rejects_malformed_ordinary_trigger_shapes
+    shapes = [
+      "",
+      "{}",
+      "push",
+      "[push]",
+      "true",
+      "false",
+      "yes",
+      "no",
+      '"${{ github.event_name }}"',
+      "{ push: null }",
+      "{ push: {} }",
+      "{ push: { branches: main } }",
+      "{ push: { branches: [] } }",
+      "{ push: { branches: [main, release] } }",
+      "{ push: { branches: [true] } }",
+      %q({ push: { branches: ["${{ github.ref_name }}"] } }),
+      "{ push: { branches: [main], tags: ['*'] } }",
+      "{ push: { branches: [main] }, workflow_dispatch: {} }"
+    ]
+
+    shapes.each do |shape|
+      errors = check(base_workflow(on: shape))
+      assert_error errors, "workflow trigger must be exactly push with branches: [main]"
+    end
+
+    errors = check("name: missing trigger\npermissions: { contents: read }\njobs: {}\n")
+    assert_error errors, "workflow trigger must be exactly push with branches: [main]"
+  end
+
+  def test_rejects_yaml_11_boolean_key_substitution_for_on
+    errors = check(<<~YAML)
+      name: boolean key
+      true:
+        push:
+          branches: [main]
+      permissions: { contents: read }
+      jobs: {}
+    YAML
+
+    assert_error errors, "workflow trigger must be exactly push with branches: [main]"
+  end
+
+  def test_rejects_aliased_merged_duplicated_and_tagged_trigger_shapes
+    cases = {
+      "duplicate mapping key \"on\"" => <<~YAML,
+        name: duplicate root trigger
+        on: { push: { branches: [main] } }
+        on: { workflow_dispatch: {} }
+        permissions: { contents: read }
+        jobs: {}
+      YAML
+      "duplicate mapping key \"push\"" => base_workflow(on: "{ push: { branches: [main] }, push: { branches: [main] } }"),
+      "YAML anchors are not supported" => <<~YAML,
+        name: anchored trigger
+        trigger: &trigger { push: { branches: [main] } }
+        on: *trigger
+        permissions: { contents: read }
+        jobs: {}
+      YAML
+      "YAML merge keys are not supported" => <<~YAML,
+        name: merged trigger
+        trigger: &trigger { push: { branches: [main] } }
+        on:
+          <<: *trigger
+        permissions: { contents: read }
+        jobs: {}
+      YAML
+      "explicit YAML tags are not supported" => <<~YAML
+        name: tagged trigger
+        on: !!map { push: { branches: [main] } }
+        permissions: { contents: read }
+        jobs: {}
+      YAML
+    }
+
+    cases.each do |expected, workflow|
+      assert_error check(workflow), expected
+    end
+  end
+
+  def test_rejects_every_near_miss_of_the_trusted_trigger_policy
+    shapes = [
+      "{ push: { branches: [main] } }",
+      "pull_request_target",
+      "{ pull_request_target: null }",
+      "{ pull_request_target: {} }",
+      "{ pull_request_target: { branches: [main] } }",
+      "{ pull_request_target: { types: [opened, reopened, synchronize] } }",
+      "{ pull_request_target: { branches: main, types: [opened, reopened, synchronize] } }",
+      "{ pull_request_target: { branches: [main], types: opened } }",
+      "{ pull_request_target: { branches: [main, release], types: [opened, reopened, synchronize] } }",
+      "{ pull_request_target: { branches: [main], types: [opened, synchronize] } }",
+      "{ pull_request_target: { branches: [main], types: [synchronize, reopened, opened] } }",
+      %q({ pull_request_target: { branches: [main], types: [opened, reopened, "${{ github.event.action }}"] } }),
+      "{ pull_request_target: { branches: [main], types: [opened, reopened, synchronize], paths: ['**'] } }",
+      "{ pull_request_target: { branches: [main], types: [opened, reopened, synchronize] }, push: { branches: [main] } }"
+    ]
+
+    shapes.each do |shape|
+      errors = check_trusted_workflow(shape)
+      assert_error errors, "workflow trigger must be exactly pull_request_target"
     end
   end
 
@@ -93,7 +230,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ["{ contents: read }", "{ contents: none }", "{}"].each do |job_permissions|
       errors = check(<<~YAML)
         name: permissions
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -131,7 +268,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     %w[read none].each do |value|
       errors = check(<<~YAML)
         name: permissions
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -148,7 +285,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     %w[read-all write-all].each do |permission|
       errors = check(<<~YAML)
         name: permissions
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -172,7 +309,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     cases.each do |message, permissions|
       errors = check(<<~YAML)
         name: permissions
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -188,7 +325,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_expression_derived_job_permission_scope
     errors = check(<<~'YAML')
       name: permissions
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -203,7 +340,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_duplicate_job_permission_keys_even_when_one_is_safe
     errors = check(<<~YAML)
       name: permissions
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -241,7 +378,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_requires_a_real_adjacent_version_comment
     errors = check(<<~YAML)
       name: annotation
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -267,7 +404,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     invalid_annotations.each do |annotation|
       errors = check(<<~YAML)
         name: annotation
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -283,7 +420,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_does_not_borrow_comments_from_another_yaml_element
     errors = check(<<~YAML)
       name: annotation
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -301,7 +438,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_does_not_treat_a_hash_inside_the_value_as_a_version_comment
     errors = check(<<~YAML)
       name: annotation
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -316,7 +453,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_a_mutable_folded_action_reference
     errors = check(<<~YAML)
       name: folded
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -332,7 +469,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_checks_flow_containers_and_docker_pull_semantically
     errors = check(<<~YAML)
       name: containers
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -349,7 +486,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_unreviewed_shell_from_digest_pinned_job_container
     errors = check(<<~YAML)
       name: containers
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -365,7 +502,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_explicit_bash_does_not_trust_a_job_container_shell_binary
     errors = check(<<~YAML)
       name: containers
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -382,7 +519,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_checks_exact_runtime_versions_in_the_same_step
     errors = check(<<~YAML)
       name: runtimes
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -400,7 +537,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_runtime_policies_canonicalize_ascii_owner_and_repository_case
     errors = check(<<~YAML)
       name: runtimes
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -421,7 +558,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_case_varied_runtime_actions_accept_exact_pinned_versions
     errors = check(<<~YAML)
       name: runtimes
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -441,7 +578,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_action_allowlist_does_not_spill_into_other_uses_namespaces
     errors = check(<<~YAML)
     name: identity boundaries
-    on: push
+    on: { push: { branches: [main] } }
     permissions: { contents: read }
     jobs:
       test:
@@ -478,7 +615,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     steps = references.map { |reference| %Q{      - uses: #{reference.dump}\n} }.join
     errors = check(<<~YAML)
       name: ambiguous identities
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -516,7 +653,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     steps = references.map { |reference| %Q{      - uses: #{reference.dump}\n} }.join
     errors = check(<<~YAML)
       name: ambiguous subpaths
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -541,7 +678,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end.join
     errors = check(<<~YAML)
       name: ambiguous reusable workflows
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
       #{jobs}
@@ -554,7 +691,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_strict_portable_paths_do_not_bypass_closed_action_and_reusable_workflow_policies
     errors = check(<<~YAML)
     name: portable nested paths
-    on: push
+    on: { push: { branches: [main] } }
     permissions: { contents: read }
     jobs:
       reusable:
@@ -576,7 +713,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_checkout_path_local_action_bypass_reproducer
     errors = check(<<~YAML)
       name: checkout bypass
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -600,7 +737,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_checkout_allows_only_the_exact_live_input_set
     errors = check(<<~YAML)
       name: checkout
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -617,7 +754,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_accepts_only_the_five_live_action_invocations
     errors = check(<<~YAML)
       name: live actions
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -640,7 +777,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_attacker_actions_and_unapproved_shas_despite_plausible_comments
     errors = check(<<~YAML)
       name: action identities
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -659,7 +796,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_stale_and_conflicting_version_annotations
     stale = check(<<~YAML)
       name: stale annotation
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -672,7 +809,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     conflicting = check(<<~YAML)
       name: conflicting annotations
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -699,7 +836,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     inputs.each do |name, value|
       errors = check(<<~YAML)
         name: pnpm input
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -730,7 +867,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     inputs.each do |name, value|
       errors = check(<<~YAML)
         name: setup node input
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -756,7 +893,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     expressions.each do |expression|
       errors = check(<<~YAML)
         name: action expression
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -771,7 +908,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     errors = check(<<~YAML)
       name: action step keys
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -795,7 +932,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ["true", "null", "[12.9.0]", "{ value: 12.9.0 }"].each do |value|
       errors = check(<<~YAML)
         name: typed input
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -810,7 +947,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     duplicate = check(<<~YAML)
       name: duplicate input
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -827,7 +964,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_unapproved_docker_actions_and_images_even_at_digests
     errors = check(<<~YAML)
       name: docker allowlists
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         action:
@@ -877,7 +1014,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     inputs.each do |name, value|
       errors = check(<<~YAML)
         name: checkout input
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -896,7 +1033,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_missing_enabled_or_dynamic_checkout_credentials
     missing = check(<<~YAML)
       name: checkout credentials
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -909,7 +1046,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ["true", "${{ false }}", "FALSE"].each do |value|
       errors = check(<<~YAML)
         name: checkout credentials
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -926,7 +1063,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_checkout_step_controls_and_multiple_or_late_checkouts
     errors = check(<<~YAML)
       name: checkout order
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -950,7 +1087,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     accepted.each do |reference|
       errors = check(<<~YAML)
         name: self action
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -980,7 +1117,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     rejected.each do |reference|
       errors = check(<<~YAML)
         name: self action alias
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -997,7 +1134,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ["./actions/fixture", ".\\actions\\fixture"].each do |reference|
       errors = check(<<~YAML)
         name: workspace action
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           test:
@@ -1034,7 +1171,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_runtime_policy_does_not_canonicalize_input_names
     errors = check(<<~YAML)
       name: input names
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -1053,7 +1190,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_case_varied_runtime_policies_apply_to_yaml_scalar_styles
     errors = check(<<~YAML)
       name: scalar styles
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -1074,7 +1211,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_curl_and_wget_in_quoted_and_multiline_run_values
     errors = check(<<~YAML)
       name: downloads
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -1392,7 +1529,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_environment_redirects_for_container_executables_and_helpers
     errors = check(<<~YAML)
       name: environment redirects
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       env:
         Path: ./payload
@@ -1925,7 +2062,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_unmodeled_environment_on_uses_only_steps
     errors = check(<<~YAML)
       name: action environment
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -2039,7 +2176,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_validates_runner_for_uses_only_and_empty_step_jobs
     accepted = check(<<~YAML)
       name: no run steps
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         uses-only:
@@ -2057,7 +2194,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     errors = check(<<~YAML)
       name: accepted reproducer
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         exploit:
@@ -2088,7 +2225,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     runners.each do |runs_on|
       errors = check(<<~YAML)
         name: runner forms
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           exploit:
@@ -2104,7 +2241,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_validates_runner_for_service_and_container_only_jobs
     errors = check(<<~YAML)
       name: non-step execution
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         service-only:
@@ -2123,7 +2260,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_aliased_merged_and_duplicate_runner_declarations
     errors = check(<<~YAML)
       name: ambiguous runners
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       runner: &runner ubuntu-latest
       job-template: &job-template
@@ -2151,7 +2288,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_accepts_only_an_explicitly_modeled_reusable_workflow_call
     errors = check_with_reusable_workflows(<<~YAML, approved_reusable_workflows)
       name: reusable workflow
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         release:
@@ -2179,7 +2316,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     cases.each do |label, body|
       errors = check_with_reusable_workflows(<<~YAML, approved_reusable_workflows)
         name: reusable workflow policy
-        on: push
+        on: { push: { branches: [main] } }
         permissions: { contents: read }
         jobs:
           release:
@@ -2192,7 +2329,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_mixed_and_malformed_reusable_workflow_jobs
     errors = check_with_reusable_workflows(<<~YAML, approved_reusable_workflows)
       name: reusable workflow shapes
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         mixed:
@@ -2297,7 +2434,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_rejects_local_actions_whose_metadata_is_outside_the_scan
     errors = check(<<~YAML)
       name: local action
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -2351,7 +2488,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_checks_literal_and_folded_yaml_run_scalars
     errors = check(<<~YAML)
       name: scalar styles
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -2806,7 +2943,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def test_repeated_local_action_references_are_counted_before_deduplication
     workflow = <<~YAML
       name: repeated local actions
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -2832,7 +2969,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end.join
     errors = check(<<~YAML + steps)
       name: many errors
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -3237,7 +3374,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def workflow_with_run(runs_on: "ubuntu-latest", workflow_lines: [], job_lines: [], step_lines: [], run: "ruby scripts/test-check-github-actions.rb")
     lines = [
       "name: run context",
-      "on: push",
+      "on: { push: { branches: [main] } }",
       "permissions: { contents: read }",
       *workflow_lines,
       "jobs:",
@@ -3251,7 +3388,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     "#{lines.join("\n")}\n"
   end
 
-  def base_workflow(on: "push", permissions: "{ contents: read }")
+  def base_workflow(on: "{ push: { branches: [main] } }", permissions: "{ contents: read }")
     <<~YAML
       name: fixture
       on: #{on}
@@ -3263,7 +3400,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def workflow_with_local_action(path = "actions/fixture")
     <<~YAML
       name: local action
-      on: push
+      on: { push: { branches: [main] } }
       permissions: { contents: read }
       jobs:
         test:
@@ -3298,6 +3435,17 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
   def check(workflow)
     check_tree { |root| write_yaml(root, ".github/workflows/fixture.yml", workflow) }
+  end
+
+  def check_trusted_workflow(on)
+    check_tree do |root|
+      write_yaml(root, WorkflowSecurityChecker::TRUSTED_PR_WORKFLOW, <<~YAML)
+        name: trusted PR policy
+        on: #{on}
+        permissions: { contents: read }
+        jobs: {}
+      YAML
+    end
   end
 
   def check_with_reusable_workflows(workflow, policies)

@@ -1278,6 +1278,15 @@ end
 
 class WorkflowSecurityChecker
   TRUSTED_PR_WORKFLOW = ".github/workflows/pr-workflow-security.yml"
+  ORDINARY_TRIGGER_POLICY = {
+    "push" => { "branches" => ["main"].freeze }.freeze
+  }.freeze
+  TRUSTED_PR_TRIGGER_POLICY = {
+    "pull_request_target" => {
+      "branches" => ["main"].freeze,
+      "types" => %w[opened reopened synchronize].freeze
+    }.freeze
+  }.freeze
   YAML_EXTENSIONS = %w[.yaml .yml].freeze
   MAX_SOURCE_BYTES = 1024 * 1024
   MAX_AST_NODES = 10_000
@@ -1973,17 +1982,7 @@ class WorkflowSecurityChecker
 
   def check_workflow(parsed)
     root = parsed.root
-    triggers = workflow_triggers(root)
-    risky = triggers & %w[pull_request pull_request_target workflow_run]
-    if parsed.label == TRUSTED_PR_WORKFLOW
-      unless triggers == ["pull_request_target"]
-        add_error("#{parsed.label} must use only pull_request_target")
-      end
-      risky -= ["pull_request_target"]
-    end
-    unless risky.empty?
-      add_error("#{parsed.label} uses #{risky.join(' or ')}; candidate-controlled pull-request execution is not allowed")
-    end
+    check_workflow_trigger_policy(parsed, root)
 
     permissions = mapping_value(root, "permissions")
     if permissions.nil?
@@ -2347,19 +2346,62 @@ class WorkflowSecurityChecker
     end
   end
 
-  def workflow_triggers(root)
-    value = mapping_value(root, "on")
-    case value
+  def check_workflow_trigger_policy(parsed, root)
+    on_pairs = mapping_pairs(root).select do |key, _value|
+      key.is_a?(Psych::Nodes::Scalar) && key.value == "on"
+    end
+    trigger = on_pairs.one? ? on_pairs.first.last : nil
+    trusted = parsed.label == TRUSTED_PR_WORKFLOW
+    policy = trusted ? TRUSTED_PR_TRIGGER_POLICY : ORDINARY_TRIGGER_POLICY
+    return if on_pairs.one? && yaml_node_matches_policy?(trigger, policy)
+
+    expected = if trusted
+                 "pull_request_target with branches: [main] and types: [opened, reopened, synchronize]"
+               else
+                 "push with branches: [main]"
+               end
+    names = workflow_trigger_names(trigger)
+    diagnostic = names.empty? ? "" : "uses #{names.join(' or ')}; "
+    add_error("#{parsed.label} #{diagnostic}workflow trigger must be exactly #{expected}")
+  end
+
+  def yaml_node_matches_policy?(node, policy)
+    case policy
+    when Hash
+      return false unless node.is_a?(Psych::Nodes::Mapping)
+
+      pairs = mapping_pairs(node).to_a
+      return false unless pairs.length == policy.length
+
+      policy.all? do |name, expected|
+        matches = pairs.select do |key, _value|
+          key.is_a?(Psych::Nodes::Scalar) && key.value == name
+        end
+        matches.one? && yaml_node_matches_policy?(matches.first.last, expected)
+      end
+    when Array
+      node.is_a?(Psych::Nodes::Sequence) &&
+        node.children.length == policy.length &&
+        node.children.zip(policy).all? { |child, expected| yaml_node_matches_policy?(child, expected) }
+    when String
+      node.is_a?(Psych::Nodes::Scalar) && node.value == policy
+    else
+      false
+    end
+  end
+
+  def workflow_trigger_names(node)
+    case node
     when Psych::Nodes::Mapping
-      mapping_pairs(value).each_with_object([]) do |(key, _), names|
+      mapping_pairs(node).each_with_object([]) do |(key, _value), names|
         names << key.value if key.is_a?(Psych::Nodes::Scalar)
       end
     when Psych::Nodes::Sequence
-      value.children.each_with_object([]) do |item, names|
+      node.children.each_with_object([]) do |item, names|
         names << item.value.strip if item.is_a?(Psych::Nodes::Scalar)
       end
     when Psych::Nodes::Scalar
-      [value.value.strip]
+      [node.value.strip].reject(&:empty?)
     else
       []
     end

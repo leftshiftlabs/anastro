@@ -30,6 +30,15 @@ empty because no checked-in workflow needs them. Any future workflow feature
 must add a narrow policy and rejection tests before the workflow starts using
 it.
 
+Workflow triggers are also closed. Ordinary workflows must use exactly `push`
+with `branches: [main]`. The protected
+`.github/workflows/pr-workflow-security.yml` file is the only exception and
+must use exactly `pull_request_target` with `branches: [main]` and
+`types: [opened, reopened, synchronize]`. The checker rejects every other
+event and every shorthand, expression, alias, merge, or extra trigger key.
+Local actions cannot declare workflow events, and reusable workflows remain
+disabled because `workflow_call` is outside both trigger policies.
+
 ## Required GitHub ruleset
 
 Create an active branch ruleset for the repository's default branch with
