@@ -10,11 +10,13 @@
 # node1's control plane once test.sh applies configs pinned to both nodes.
 # test.sh drives them with anastroctl from inside node1. The workspaces store
 # is S3 (RustFS on node1, at its lane address, with its credentials from
-# secrets.age), or with --local-store a directory both nodes mount.
+# secrets.age), or with --local-store a directory both nodes mount, or with
+# --garage-store Garage on node1, a storage node (§12.5), which node2's dwfsd
+# reaches through its machined's forwarder over iroh.
 #
-#   e2e.sh [--dev] [--local-store] [--keep]
+#   e2e.sh [--dev] [--local-store|--garage-store] [--keep]
 #                                boot the nodes, run test.sh, remove the nodes
-#   e2e.sh up [--dev] [--local-store]
+#   e2e.sh up [--dev] [--local-store|--garage-store]
 #                                boot the nodes and leave them running
 #   e2e.sh test                  run test.sh against the running nodes (once per up)
 #   e2e.sh shell [-n node] [cmd...]  a root shell (or a command) in node1 (or node)
@@ -141,11 +143,16 @@ seed() {
   cp -R "$here/repo" "$share/repo"
   sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$public/" "$share/repo/anastro.toml"
   rm "$share/repo/anastro.toml.bak"
-  if [ "$store" = local ]; then
-    sed -i.bak 's/^store   = "workspaces"$/store   = "local-workspaces"/' "$share/repo/anastro.toml"
+  if [ "$store" != s3 ]; then
+    sed -i.bak "s/^store   = \"workspaces\"\$/store   = \"$store-workspaces\"/" "$share/repo/anastro.toml"
     rm "$share/repo/anastro.toml.bak"
-    grep -q '^store   = "local-workspaces"$' "$share/repo/anastro.toml" ||
-      die "couldn't point filesystem.store at the local store"
+    grep -q "^store   = \"$store-workspaces\"\$" "$share/repo/anastro.toml" ||
+      die "couldn't point filesystem.store at the $store store"
+  fi
+  # The garage store's gateway key and Garage's secrets (§12.5), in this
+  # copy's bundle only.
+  if [ "$store" = garage ]; then
+    host_ctl --identity "$root/nix/dev/age.key" -C "$share/repo" cluster bundle init >/dev/null
   fi
   echo "$store" >"$share/store"
   for node in "${nodes[@]}"; do
@@ -228,6 +235,7 @@ up() {
     case "$a" in
     --dev) dev=1 ;;
     --local-store) store=local ;;
+    --garage-store) store=garage ;;
     *) die "unknown option $a" ;;
     esac
   done

@@ -41,6 +41,14 @@ access_key_id     = "secret:storage/workspaces/access_key_id"
 secret_access_key = "secret:storage/workspaces/secret_access_key"
 sts_role_arn      = "arn:aws:iam::000000000000:role/runners"
 
+# `e2e.sh --garage-store` points filesystem.store here instead: Garage on
+# node1, its one storage node, behind the gateway (§12.5); node2's dwfsd
+# reaches it through its machined's forwarder, over iroh. Its secrets are
+# made by `cluster bundle init` in the lane's copy of the repo.
+[storage.garage-workspaces]
+provider    = "garage"
+replication = 1
+
 # `e2e.sh --local-store` points filesystem.store here instead. One
 # control-plane node may keep its workspaces in a directory; e2e.sh then
 # mounts the same volume at /var/lib/anastro-objects on every node, as a

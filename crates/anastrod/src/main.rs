@@ -4,6 +4,7 @@ mod apid;
 mod enrollment;
 mod hostagent;
 mod machined;
+mod objects;
 mod relay;
 mod schedd;
 

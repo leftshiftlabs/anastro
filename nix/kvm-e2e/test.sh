@@ -72,7 +72,8 @@ leases() {
     "select count(*) from dwfs.leases where workspace_id = '$1' and released_at is null"
 }
 vm_units() { on systemctl list-units --plain --no-legend 'anastro-vm-*' | awk '{ print $1 }'; }
-# The workspaces store e2e.sh chose: s3 (RustFS on the node) or local.
+# The workspaces store e2e.sh chose: s3 (RustFS on the node), local, or
+# garage (Garage on node1, read here with its own key, past the gateway).
 store_kind=$(on cat /anastro-e2e/store 2>/dev/null || echo s3)
 local_store=/var/lib/anastro-objects/workspaces
 # `store_keys <prefix>`: the keys of the workspaces store's objects under a
@@ -85,6 +86,12 @@ store_keys() {
       s5cmd --json --endpoint-url http://127.0.0.1:9000 ls "s3://workspaces/$1*" 2>/dev/null |
       jq -r '.key | sub("^s3://workspaces/"; "")' || true
     ;;
+  garage)
+    on sh -c 's=/run/anastro-secrets/storage/garage-workspaces
+      AWS_ACCESS_KEY_ID=$(cat $s/garage_access_key_id) AWS_SECRET_ACCESS_KEY=$(cat $s/garage_secret_access_key) \
+        AWS_REGION=garage s5cmd --json --endpoint-url http://127.0.0.1:3900 ls "s3://anastro-garage-workspaces/$1*"' sh "$1" 2>/dev/null |
+      jq -r '.key | sub("^s3://anastro-garage-workspaces/"; "")' || true
+    ;;
   esac
 }
 
@@ -92,6 +99,13 @@ step "machined starts the converged node's services from its config"
 for unit in postgresql anastro-apid anastro-schedd anastro-hostagent; do
   wait_for 180 "$unit" active "$unit.service"
 done
+if [ "$store_kind" = garage ]; then
+  step "the storage node runs Garage and its gateway, which lays Garage out (§12.5)"
+  for unit in anastro-garage anastro-objects; do
+    wait_for 180 "$unit" active "$unit.service"
+  done
+  wait_for 120 "garage ready" sh -c "docker exec $c journalctl -u anastro-objects.service | grep -q 'garage is ready'"
+fi
 wait_for 60 "apid's health" on sh -c "curl -sf http://127.0.0.1:7443/healthz | jq -e '.database == \"ok\"'"
 
 step "the operator enrolls as the first admin (§18.3)"
@@ -338,7 +352,7 @@ local)
     on runuser -u anastro -- test -w "$d" || fail "$d isn't writable by schedd's user: $(on ls -ld "$d")"
   done
   ;;
-s3) on test ! -e "$local_store/o" || fail "objects in $local_store with an S3 store" ;;
+s3 | garage) on test ! -e "$local_store/o" || fail "objects in $local_store with an $store_kind store" ;;
 esac
 
 step "machine history lists the snapshots, newest first"

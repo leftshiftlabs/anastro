@@ -47,6 +47,20 @@ pub const HOSTAGENT: &str = "anastro-hostagent.service";
 /// The DWFS runner beside the host agent, on a worker with the filesystem on
 /// (§13.2).
 pub const DWFSD: &str = "anastro-dwfsd.service";
+/// Garage, and its gateway, on a storage node (§12.5).
+pub const GARAGE: &str = "anastro-garage.service";
+pub const OBJECTS: &str = "anastro-objects.service";
+/// Under `run_dir`: the endpoints the gateway admits, the nodes the signed
+/// config names, which `machined` keeps (§12.5).
+pub const OBJECTS_NODES: &str = "objects-nodes";
+/// The gateway's socket, which `machined` hands `anastro/objects/1` streams
+/// and its own forwarder's to.
+pub const OBJECTS_SOCKET: &str = "/run/anastro-objects/gateway.sock";
+/// Garage's metadata and data, on `node.storage.objects_disk` if set.
+pub const GARAGE_DIR: &str = "/var/lib/anastro-garage";
+/// Garage's RPC, between storage nodes, and admin API, which each storage
+/// node's gateway asks the others' for their node IDs (§11.1).
+const GARAGE_PORTS: &str = "3901, 3903";
 /// Where machines run, capped by `node.worker.max_cpu`/`max_memory` (§2.3).
 pub const WORKLOADS: &str = "workloads.slice";
 /// Without `node.worker.vm_disk`, what machines may take of the node's own
@@ -913,12 +927,14 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     if node.roles.contains(&Role::Worker) {
         worker(cfg, node, layout, true, &mut files, &mut services)?;
     }
+    let storage = storage(cfg, node, ip, layout, &mut files, &mut services)?;
 
-    let firewall = cidr.map(|cidr| {
-        format!(
-            "table inet anastro\ndelete table inet anastro\ntable inet anastro {{\n  chain private {{\n    type filter hook input priority -10; policy accept;\n    ip saddr {cidr} tcp dport {{ {PRIVATE_PORTS} }} meta mark set {PRIVATE_MARK}\n  }}\n}}\n"
-        )
-    });
+    let ports = if storage {
+        format!("{PRIVATE_PORTS}, {GARAGE_PORTS}")
+    } else {
+        PRIVATE_PORTS.to_owned()
+    };
+    let firewall = cidr.map(|cidr| private_firewall(cidr, &ports));
 
     Ok(Plan {
         node: node.name.clone(),
@@ -1002,24 +1018,41 @@ pub fn keyd_missing(cfg: &Config, layout: &Layout) -> Vec<&'static str> {
         .collect()
 }
 
-/// A worker-only node (§2.3, §4.3): no Postgres, etcd, `apid`, `schedd` or
-/// relay, just the host agent and `dwfsd`. Its host agent registers with
-/// the control-plane nodes its signed config names, like a converged node's.
+/// The rules that let `cidr` reach `ports` (§11.1).
+fn private_firewall(cidr: &str, ports: &str) -> String {
+    format!(
+        "table inet anastro\ndelete table inet anastro\ntable inet anastro {{\n  chain private {{\n    type filter hook input priority -10; policy accept;\n    ip saddr {cidr} tcp dport {{ {ports} }} meta mark set {PRIVATE_MARK}\n  }}\n}}\n"
+    )
+}
+
+/// A node without the control plane (§2.3, §4.3): no Postgres, etcd,
+/// `apid`, `schedd` or relay. A worker runs the host agent and `dwfsd`,
+/// which registers with the control-plane nodes its signed config names,
+/// like a converged node's; a storage node, Garage and its gateway.
 fn worker_only(
     cfg: &Config,
     node: &anastro_config::Node,
     ip: Option<IpAddr>,
     layout: &Layout,
 ) -> anyhow::Result<Plan> {
-    if !node.roles.contains(&Role::Worker) {
+    if !node.roles.contains(&Role::Worker) && !node.roles.contains(&Role::Storage) {
         bail!(
-            "{} has neither the controlplane nor the worker role",
+            "{} has none of the controlplane, worker and storage roles",
             node.name
         );
     }
     let mut files = Vec::new();
     let mut services = Vec::new();
-    worker(cfg, node, layout, false, &mut files, &mut services)?;
+    if node.roles.contains(&Role::Worker) {
+        worker(cfg, node, layout, false, &mut files, &mut services)?;
+    }
+    let storage = storage(cfg, node, ip, layout, &mut files, &mut services)?;
+    let firewall = cfg
+        .network
+        .private
+        .as_ref()
+        .filter(|_| storage)
+        .map(|p| private_firewall(&p.cidr, GARAGE_PORTS));
     let major = layout.default_major();
     Ok(Plan {
         node: node.name.clone(),
@@ -1027,7 +1060,7 @@ fn worker_only(
         ip,
         services,
         files,
-        firewall: None,
+        firewall,
         secure_boot: node.boot.secure_boot,
         peers: Vec::new(),
         major,
@@ -1233,6 +1266,120 @@ fn worker(
     }
     services.push(("hostagent".into(), HOSTAGENT.into()));
     Ok(())
+}
+
+/// Garage and its gateway on a storage node with a `garage` store (§12.5);
+/// whether it runs them.
+fn storage(
+    cfg: &Config,
+    node: &anastro_config::Node,
+    ip: Option<IpAddr>,
+    layout: &Layout,
+    files: &mut Vec<File>,
+    services: &mut Vec<(String, String)>,
+) -> anyhow::Result<bool> {
+    let Some(store) = anastro_config::garage_store(cfg) else {
+        return Ok(false);
+    };
+    if !node.roles.contains(&Role::Storage) {
+        return Ok(false);
+    }
+    let replication = cfg.storage[store].replication();
+    let peers: Vec<&str> = cfg
+        .storage_nodes
+        .iter()
+        .filter(|(n, _)| **n != node.name)
+        .filter_map(|(_, s)| s.address.as_deref())
+        .collect();
+    // With peers Garage's RPC and admin API listen on the node's address,
+    // which only `network.private.cidr` reaches (§11.1); alone, on loopback.
+    let (public, admin) = match ip {
+        Some(ip) if !peers.is_empty() => (ip.to_string(), "[::]".to_owned()),
+        _ => ("127.0.0.1".to_owned(), "127.0.0.1".to_owned()),
+    };
+    let creds_dir = format!("/run/credentials/{GARAGE}");
+    let garage = format!(
+        "# Rendered by machined (§12.5).\n\
+         metadata_dir = \"{GARAGE_DIR}/meta\"\n\
+         data_dir = \"{GARAGE_DIR}/data\"\n\
+         db_engine = \"lmdb\"\n\
+         metadata_auto_snapshot_interval = \"6h\"\n\
+         replication_factor = {replication}\n\
+         rpc_bind_addr = \"[::]:3901\"\n\
+         rpc_public_addr = \"{}\"\n\
+         rpc_secret_file = \"{creds_dir}/rpc-secret\"\n\
+         \n[s3_api]\n\
+         s3_region = \"{}\"\n\
+         api_bind_addr = \"127.0.0.1:3900\"\n\
+         \n[admin]\n\
+         api_bind_addr = \"{admin}:3903\"\n\
+         admin_token_file = \"{creds_dir}/admin-token\"\n",
+        if public.contains(':') {
+            format!("[{public}]:3901")
+        } else {
+            format!("{public}:3901")
+        },
+        anastro_config::GARAGE_REGION,
+    );
+    let dir = layout.run_dir.join("garage");
+    files.push(File {
+        path: dir.join("garage.toml"),
+        content: garage,
+        mode: 0o644,
+        group: None,
+        unit: Some(GARAGE),
+    });
+    let secret = |name: &str| format!("storage/{store}/{name}");
+    let mut creds = Credentials::new(GARAGE);
+    creds.add(layout, "rpc-secret", &secret("garage_rpc_secret"), None)?;
+    creds.add(layout, "admin-token", &secret("garage_admin_token"), None)?;
+    files.push(creds.file(layout, CREDENTIALS_CONF));
+
+    let st = &node.storage;
+    let mut env = vec![
+        ("ANASTRO_OBJECTS_STORE", store.to_owned()),
+        ("ANASTRO_OBJECTS_SOCKET", OBJECTS_SOCKET.to_owned()),
+        (
+            "ANASTRO_OBJECTS_NODES",
+            layout.run_dir.join(OBJECTS_NODES).display().to_string(),
+        ),
+        ("ANASTRO_OBJECTS_DATA", GARAGE_DIR.to_owned()),
+        ("ANASTRO_OBJECTS_NODE", node.name.clone()),
+        (
+            "ANASTRO_OBJECTS_ZONE",
+            st.zone.clone().unwrap_or_else(|| node.name.clone()),
+        ),
+        (
+            "ANASTRO_OBJECTS_CAPACITY",
+            st.capacity.clone().unwrap_or_else(|| "90%".into()),
+        ),
+        ("ANASTRO_OBJECTS_PEERS", peers.join(",")),
+    ];
+    if let Some(disk) = &st.objects_disk {
+        env.push(("ANASTRO_OBJECTS_DISK", disk.clone()));
+    }
+    let dir = layout.run_dir.join("objects");
+    files.push(File {
+        path: dir.join("objects.env"),
+        content: env_file(&env),
+        mode: 0o644,
+        group: None,
+        unit: Some(OBJECTS),
+    });
+    let mut creds = Credentials::new(OBJECTS);
+    for name in [anastro_config::GARAGE_GATEWAY_KEY]
+        .into_iter()
+        .chain(anastro_config::GARAGE_STORAGE_ONLY)
+        .filter(|n| *n != "garage_rpc_secret")
+    {
+        let path = secret(name);
+        creds.add(layout, &path.replace('/', "."), &path, None)?;
+    }
+    creds.env("ANASTRO_OBJECTS_SECRETS", "%d");
+    files.push(creds.file(layout, CREDENTIALS_CONF));
+    services.push(("garage".into(), GARAGE.into()));
+    services.push(("objects".into(), OBJECTS.into()));
+    Ok(true)
 }
 
 /// `apid`'s DSN in HA mode: whichever node's Postgres takes writes (§6.2).
@@ -2617,7 +2764,131 @@ mod tests {
 
         c.node.as_mut().unwrap().roles.clear();
         let e = format!("{:#}", super::plan(&c, &layout).unwrap_err());
-        assert!(e.contains("neither"), "{e}");
+        assert!(e.contains("none of"), "{e}");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The secrets a `garage` store's storage node gets.
+    fn garage_secrets() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("storage/w")).unwrap();
+        for name in [
+            "gateway_key",
+            "garage_access_key_id",
+            "garage_secret_access_key",
+            "garage_rpc_secret",
+            "garage_admin_token",
+        ] {
+            std::fs::write(dir.join("storage/w").join(name), name).unwrap();
+        }
+        dir
+    }
+
+    const GARAGE_STORE: &str = "[storage.w]\nprovider = \"garage\"\nreplication = 2\n[filesystem]\nenabled = true\nstore = \"w\"\n\
+        [storage_nodes.s1]\naddress = \"10.0.0.2\"\nzone = \"rack-a\"\n\
+        [storage_nodes.s2]\naddress = \"10.0.0.7\"\nzone = \"rack-b\"";
+
+    #[test]
+    fn storage_only_node_runs_garage_and_its_gateway() {
+        let secrets = garage_secrets();
+        let layout = layout(&secrets);
+        let mut c = cfg(r#""cp1", "cp2", "cp3""#, "s1", GARAGE_STORE);
+        let node = c.node.as_mut().unwrap();
+        node.roles = vec![Role::Storage];
+        node.storage.objects_disk = Some("/dev/vdc".into());
+        node.storage.zone = Some("rack-a".into());
+        let plan = plan(&c, &layout).unwrap();
+        let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["garage", "objects"]);
+        let garage = &file(&plan, "garage.toml").content;
+        assert!(garage.contains("replication_factor = 2\n"), "{garage}");
+        assert!(
+            garage.contains("rpc_public_addr = \"10.0.0.2:3901\"\n"),
+            "{garage}"
+        );
+        assert!(
+            garage.contains("api_bind_addr = \"127.0.0.1:3900\"\n"),
+            "{garage}"
+        );
+        assert!(
+            garage.contains("api_bind_addr = \"[::]:3903\"\n"),
+            "{garage}"
+        );
+        assert!(
+            garage.contains(
+                "rpc_secret_file = \"/run/credentials/anastro-garage.service/rpc-secret\""
+            ),
+            "{garage}"
+        );
+        // No secret in a rendered file but the credentials drop-ins.
+        for f in &plan.files {
+            if !f.content.starts_with(CREDENTIALS_HEADER) {
+                assert!(
+                    !f.content.contains("garage_rpc_secret"),
+                    "{}",
+                    f.path.display()
+                );
+            }
+        }
+        let env = &file(&plan, "objects.env").content;
+        for line in [
+            "ANASTRO_OBJECTS_STORE=\"w\"",
+            "ANASTRO_OBJECTS_ZONE=\"rack-a\"",
+            "ANASTRO_OBJECTS_PEERS=\"10.0.0.7\"",
+            "ANASTRO_OBJECTS_DISK=\"/dev/vdc\"",
+            "ANASTRO_OBJECTS_NODES=\"/run/anastro/objects-nodes\"",
+        ] {
+            assert!(env.contains(line), "{line}: {env}");
+        }
+        let creds = &plan
+            .files
+            .iter()
+            .find(|f| {
+                f.path
+                    .ends_with("anastro-objects.service.d/50-anastro-credentials.conf")
+            })
+            .unwrap()
+            .content;
+        assert!(
+            creds.contains("LoadCredential=storage.w.gateway_key:"),
+            "{creds}"
+        );
+        assert!(
+            creds.contains("LoadCredential=storage.w.garage_admin_token:"),
+            "{creds}"
+        );
+        assert!(!creds.contains("garage_rpc_secret"), "{creds}");
+        let fw = plan.firewall.as_deref().unwrap();
+        assert!(
+            fw.contains("ip saddr 10.0.0.0/24 tcp dport { 3901, 3903 }"),
+            "{fw}"
+        );
+
+        // Without a garage store, a storage node runs nothing.
+        let mut s3 = cfg(
+            r#""cp1", "cp2", "cp3""#,
+            "s1",
+            "[storage.w]\nprovider = \"s3\"\nbucket = \"w\"",
+        );
+        s3.node.as_mut().unwrap().roles = vec![Role::Storage];
+        let plan = super::plan(&s3, &layout).unwrap();
+        assert!(plan.services.is_empty());
+        std::fs::remove_dir_all(secrets).ok();
+    }
+
+    #[test]
+    fn converged_storage_opens_garage_ports_beside_the_control_planes() {
+        let secrets = garage_secrets();
+        std::fs::create_dir_all(secrets.join("dwfs")).unwrap();
+        std::fs::write(secrets.join("dwfs/lease_signing_key"), "k").unwrap();
+        let layout = layout(&secrets);
+        let mut c = cfg(r#""cp2""#, "cp2", GARAGE_STORE);
+        c.node.as_mut().unwrap().roles.push(Role::Storage);
+        let plan = plan(&c, &layout).unwrap();
+        let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.ends_with(&["garage", "objects"]), "{names:?}");
+        let fw = plan.firewall.as_deref().unwrap();
+        assert!(fw.contains(&format!("{PRIVATE_PORTS}, 3901, 3903")), "{fw}");
+        std::fs::remove_dir_all(secrets).ok();
     }
 }

@@ -74,11 +74,14 @@ pub fn sign_node(
     // The control plane: peers that hold the cluster's secrets, and where a
     // worker's host agent registers. The node itself, which pins the config
     // to it. And on control-plane nodes the workers too: `apid` checks a
-    // host agent's proof against its node's endpoint here (§2.3).
+    // host agent's proof against its node's endpoint here (§2.3). Storage
+    // nodes, whose gateways every node may use, and on them every node,
+    // which the gateway admits (§12.5).
     let cp = |n: &str| cfg.cluster.control_plane.iter().any(|c| c == n);
+    let storage = |n: &str| cfg.storage_nodes.contains_key(n);
     let endpoints = endpoints
         .iter()
-        .filter(|(n, _)| cp(node) || cp(n) || *n == node)
+        .filter(|(n, _)| cp(node) || storage(node) || cp(n) || storage(n) || *n == node)
         .map(|(n, id)| (n.clone(), id.clone()))
         .collect();
     Ok(sign(key, toml::to_string(&cfg)?, issued_at, endpoints))

@@ -1,6 +1,7 @@
 [node]
 name         = "node1"
-roles        = ["controlplane", "worker"]
+# storage: Garage, with `e2e.sh --garage-store` (§12.5); otherwise nothing.
+roles        = ["controlplane", "worker", "storage"]
 install_disk = "/dev/vda"
 
 [node.boot]

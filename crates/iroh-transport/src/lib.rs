@@ -35,7 +35,7 @@ use tower::ServiceExt;
 pub use bytes::Bytes;
 pub use denied::{Denied, render_denied};
 #[cfg(unix)]
-pub use dial::{Allowed, dial, dial_addr, serve_dial};
+pub use dial::{Allowed, Streams, dial, dial_addr, serve_dial};
 pub use enrolled::{EndpointSet, Enrolled, render as render_enrolled};
 pub use http_body_util::Full;
 pub use hyper::body::Incoming;
@@ -69,9 +69,18 @@ pub const HOST_ALPN: &[u8] = b"anastro/host/1";
 /// the source its move names.
 pub const MIGRATE_ALPN: &[u8] = b"anastro/migrate/1";
 
+/// A `garage` store's gateway on a storage node (§12.5): S3 over HTTP/1.1.
+/// Open: the gateway admits the nodes the signed config names, and checks
+/// every request's signature besides.
+pub const OBJECTS_ALPN: &[u8] = b"anastro/objects/1";
+
 /// ALPNs unenrolled peers may reach: each checks its callers itself.
 fn open_alpn(alpn: &[u8]) -> bool {
-    alpn == PEER_ALPN || alpn == UNSEAL_ALPN || alpn == AGENT_ALPN || alpn == MIGRATE_ALPN
+    alpn == PEER_ALPN
+        || alpn == UNSEAL_ALPN
+        || alpn == AGENT_ALPN
+        || alpn == MIGRATE_ALPN
+        || alpn == OBJECTS_ALPN
 }
 
 /// The authenticated iroh peer of a request.

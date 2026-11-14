@@ -74,6 +74,10 @@ let
   # `local` stores (§12.1) live here: Postgres archives into the backups one;
   # apid and schedd (group anastro) create and use the workspaces one.
   objectsDir = "/var/lib/anastro-objects";
+  # A `garage` workspaces store's metadata and data, on a storage node's
+  # objects_disk if it has one (§12.5).
+  garageDir = "/var/lib/anastro-garage";
+  garage = pkgs.garage_2;
 
   anastrod = lib.getExe' cfg.package "anastrod";
 
@@ -389,6 +393,16 @@ in
       group = "anastro-nix-eval";
     };
     users.groups.anastro-nix-eval = { };
+    users.users.garage = {
+      isSystemUser = true;
+      group = "garage";
+    };
+    users.groups.garage = { };
+    users.users.anastro-objects = {
+      isSystemUser = true;
+      group = "anastro-objects";
+    };
+    users.groups.anastro-objects = { };
 
     systemd.tmpfiles.rules = [
       "d ${cfg.stateDir} 0750 anastro anastro -"
@@ -398,6 +412,7 @@ in
       # a `local` workspaces store's packs, which schedd's GC deletes.
       "A+ ${objectsDir} - - - - group:anastro:rwx,default:group:anastro:rwx"
       "d ${agentsApiDir} 0750 anastro anastro-agents -"
+      "d ${garageDir} 0750 garage garage -"
       # Machines' memory is shared memory (virtio-fs needs it): with huge
       # pages it's mapped in 2 MiB rather than 4 KiB, which Cloud Hypervisor
       # asks for and the default `never` refuses. In 4 KiB pages a guest's
@@ -474,6 +489,7 @@ in
             # Machines' disks (§2.3), and the capped image without vm_disk.
             "/var/lib/anastro-vms"
             "/var/lib/anastro-vms.img"
+            garageDir
           ]
           ++ lib.optional (lib.hasPrefix "/var/" cfg.bootstrapAdminFile) cfg.bootstrapAdminFile
         );
@@ -961,6 +977,65 @@ in
         # Starting waits for quorum, which needs the other members up.
         TimeoutStartSec = "infinity";
         LimitNOFILE = 40000;
+      };
+    };
+
+    # §12.5: a `garage` workspaces store on storage nodes: Garage, and the
+    # gateway in front of it, which keeps the node's part of Garage in step.
+    systemd.services.anastro-garage = {
+      description = "Garage (the in-cluster workspaces store)";
+      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      # objects-prepare: mount objects_disk, formatted if empty.
+      path = [
+        pkgs.util-linux
+        pkgs.e2fsprogs
+        pkgs.coreutils
+      ];
+      environment.RUST_LOG = "garage=info";
+      serviceConfig = hardening // {
+        ExecStartPre = "+${anastrod} objects-prepare";
+        ExecStart = "${lib.getExe garage} -c ${runDir}/garage/garage.toml server";
+        # objects_disk, for objects-prepare; rendered by machined.
+        EnvironmentFile = "${runDir}/objects/objects.env";
+        User = "garage";
+        Group = "garage";
+        ReadWritePaths = [ garageDir ];
+        Restart = "always";
+        RestartSec = 2;
+        LimitNOFILE = 42000;
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+      };
+    };
+    systemd.services.anastro-objects = {
+      description = "Anastro gateway to Garage (objects)";
+      wants = [ "anastro-garage.service" ];
+      after = [ "anastro-garage.service" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      # df, for the node's capacity in Garage's layout.
+      path = [ pkgs.coreutils ];
+      environment.RUST_LOG = "info";
+      serviceConfig = hardening // {
+        ExecStart = "${anastrod} objects";
+        EnvironmentFile = "${runDir}/objects/objects.env";
+        User = "anastro-objects";
+        Group = "anastro-objects";
+        # Its socket, which only machined (root) reaches: whoever does can
+        # claim any peer.
+        RuntimeDirectory = "anastro-objects";
+        RuntimeDirectoryMode = "0700";
+        Restart = "always";
+        RestartSec = 2;
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
       };
     };
 

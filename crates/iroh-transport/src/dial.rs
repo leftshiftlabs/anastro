@@ -74,6 +74,38 @@ pub async fn serve_dial(
     }
 }
 
+/// Streams to peers on one ALPN, one connection per peer reused across
+/// them.
+#[derive(Clone)]
+pub struct Streams {
+    endpoint: Endpoint,
+    alpn: &'static [u8],
+    conns: Arc<Mutex<HashMap<EndpointId, Connection>>>,
+}
+
+impl Streams {
+    pub fn new(endpoint: Endpoint, alpn: &'static [u8]) -> Self {
+        Self {
+            endpoint,
+            alpn,
+            conns: Arc::default(),
+        }
+    }
+
+    pub fn id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    /// A fresh bidirectional stream to `addr`.
+    pub async fn open(
+        &self,
+        addr: EndpointAddr,
+    ) -> anyhow::Result<tokio::io::Join<RecvStream, SendStream>> {
+        let (send, recv) = open(&self.endpoint, &self.conns, addr, self.alpn).await?;
+        Ok(tokio::io::join(recv, send))
+    }
+}
+
 async fn open(
     endpoint: &Endpoint,
     conns: &Mutex<HashMap<EndpointId, Connection>>,
