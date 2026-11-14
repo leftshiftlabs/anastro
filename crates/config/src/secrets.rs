@@ -102,6 +102,10 @@ fn garage_secrets(cfg: &Config) -> Vec<String> {
     let mut paths = Vec::new();
     if controlplane(cfg) || storage {
         paths.push(path(GARAGE_GATEWAY_KEY));
+        // Gateways coordinate immutable writes in Postgres. A single,
+        // converged node uses peer auth, but sending the existing database
+        // password there too keeps the secret set uniform.
+        paths.push("postgres/anastro".into());
     }
     if storage {
         paths.extend(GARAGE_STORAGE_ONLY.map(path));

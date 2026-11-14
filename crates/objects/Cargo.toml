@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 anastro-config.workspace = true
 anastro-dwfs-engine.workspace = true
+anastro-db.workspace = true
 anastro-iroh-transport.workspace = true
 anastro-objstore.workspace = true
 anyhow.workspace = true
@@ -23,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 ring = "0.17"
 tempfile = "3"
+sqlx.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true

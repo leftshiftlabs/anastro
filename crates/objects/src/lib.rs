@@ -8,12 +8,12 @@
 mod admin;
 mod prepare;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -33,10 +33,11 @@ use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 use quick_xml::name::QName;
+use sqlx::Row;
 use tempfile::TempPath;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 pub use admin::LayoutArgs;
@@ -131,6 +132,19 @@ pub struct Args {
     pub response_idle_secs: u64,
     #[arg(long, env = "ANASTRO_OBJECTS_WRITE_TIMEOUT_SECS", default_value_t = 15)]
     pub write_timeout_secs: u64,
+    /// Postgres, which serializes put-once writes across every gateway.
+    #[arg(long, env = "ANASTRO_DATABASE_URL")]
+    pub database_url: String,
+    /// The `anastro` database role's password, on an HA cluster.
+    #[arg(long, env = "ANASTRO_DATABASE_PASSWORD_FILE")]
+    pub database_password_file: Option<PathBuf>,
+    /// Bound a Garage operation while its Postgres reservation is held.
+    #[arg(
+        long,
+        env = "ANASTRO_OBJECTS_PUT_ONCE_TIMEOUT_SECS",
+        default_value_t = 600
+    )]
+    pub put_once_timeout_secs: u64,
     #[command(flatten)]
     pub layout: admin::LayoutArgs,
 }
@@ -158,14 +172,13 @@ pub struct Gateway {
     key: GatewayKey,
     upstream: Upstream,
     http: reqwest::Client,
+    db: anastro_db::Db,
+    put_once_timeout: Duration,
     limits: Limits,
     spool: PathBuf,
     connections: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     bodies: Arc<Semaphore>,
-    /// Keys a presigned PUT is checking and storing, so two can't both find
-    /// one absent.
-    storing: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -208,8 +221,10 @@ impl Gateway {
         store: &str,
         key: GatewayKey,
         upstream: Upstream,
+        db: anastro_db::Db,
         limits: Limits,
         spool: PathBuf,
+        put_once_timeout: Duration,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(limits.connections > 0, "connections must be nonzero");
         anyhow::ensure!(limits.requests > 0, "requests must be nonzero");
@@ -242,12 +257,13 @@ impl Gateway {
             key,
             upstream,
             http,
+            db,
+            put_once_timeout,
             connections: Arc::new(Semaphore::new(limits.connections)),
             requests: Arc::new(Semaphore::new(limits.requests)),
             bodies: Arc::new(Semaphore::new(limits.body_budget as usize)),
             limits,
             spool,
-            storing: Arc::default(),
         })
     }
 
@@ -300,12 +316,26 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         response_idle: Duration::from_secs(args.response_idle_secs),
         write_timeout: Duration::from_secs(args.write_timeout_secs),
     };
+    let database_password = args
+        .database_password_file
+        .as_deref()
+        .map(std::fs::read_to_string)
+        .transpose()
+        .context("reading the database password")?;
+    let db = anastro_db::connect(
+        &args.database_url,
+        database_password.as_deref().map(str::trim_end),
+    )
+    .await
+    .context("connecting the Garage gateway to Postgres")?;
     let gateway = Arc::new(Gateway::new(
         &args.store,
         key,
         upstream.clone(),
+        db,
         limits,
         args.spool.clone(),
+        Duration::from_secs(args.put_once_timeout_secs),
     )?);
     let admin = admin::Admin::new(&args, &upstream)?;
     tokio::spawn(admin.run());
@@ -1224,8 +1254,11 @@ fn set_xml_once(
     Ok(())
 }
 
-/// Store `key` only if Garage doesn't have it and `body` is the object its
-/// content-addressed key names (§12.5).
+/// Store `key` only once across every gateway, and a pack only if `body` is
+/// what its ID says (§12.5). Garage has no conditional PutObject, so a
+/// committed database row reserves the first digest and a row lock serializes
+/// inspection and upload. If the process dies in between, an identical retry
+/// hashes any object Garage accepted and finishes the commit.
 async fn put_once(
     gw: &Gateway,
     path: &str,
@@ -1235,17 +1268,6 @@ async fn put_once(
     body: Body,
     length: u32,
 ) -> Result<Response, S3Error> {
-    let lock = {
-        let mut storing = gw.storing.lock().expect("not poisoned");
-        storing.entry(key.to_owned()).or_default().clone()
-    };
-    let held = lock.clone().lock_owned().await;
-    let _key = KeyGuard {
-        storing: gw.storing.clone(),
-        key: key.to_owned(),
-        lock,
-        held: Some(held),
-    };
     let permit = reserve_body(gw, length)?;
     let mut spool = spool_body(gw, body, length, permit).await?;
     match object {
@@ -1276,36 +1298,113 @@ async fn put_once(
         }
         PutObject::Pack(_) => {}
     }
-    async {
-        let head = forward(
-            gw,
-            "HEAD",
-            path,
-            "",
-            &[],
-            sigv4::EMPTY_SHA256,
-            reqwest::Body::from(Bytes::new()),
-            None,
-        )
-        .await?;
-        match head.status() {
-            StatusCode::NOT_FOUND => {}
-            s if s.is_success() => {
-                return Err(S3Error(
-                    StatusCode::PRECONDITION_FAILED,
-                    "PreconditionFailed",
-                    "the object is already stored".into(),
-                ));
-            }
-            s => return Err(bad_gateway(format!("HEAD answered {s}"))),
+    let digest = *spool.blake3.as_bytes();
+    let size = i64::from(spool.len);
+    let mut conn = gw
+        .db
+        .write()
+        .await
+        .map_err(|e| put_once_db("acquiring a connection", e))?;
+    // INSERT is the atomic race point. Commit this reservation before Garage
+    // sees a byte: a connection failure after PutObject can be ambiguous, and
+    // must never free the key for a different digest.
+    let inserted = sqlx::query(
+        "insert into objects.garage_put_once (store, object_key, digest, size, committed_at) \
+         values ($1, $2, $3, $4, null) on conflict do nothing",
+    )
+    .bind(&gw.store)
+    .bind(key)
+    .bind(digest.as_slice())
+    .bind(size)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| put_once_db("reserving the key", e))?
+    .rows_affected()
+        == 1;
+    let mut tx = conn
+        .begin()
+        .await
+        .map_err(|e| put_once_db("beginning the object commit", e))?;
+    // If a gateway freezes without dropping its connection, Postgres releases
+    // the row lock after both bounded Garage calls plus a grace period. The
+    // upload future times out first, so another process never runs beside it.
+    let stale_after_ms = gw
+        .put_once_timeout
+        .as_millis()
+        .saturating_mul(2)
+        .saturating_add(30_000);
+    sqlx::query("select set_config('idle_in_transaction_session_timeout', $1, true)")
+        .bind(format!("{stale_after_ms}ms"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| put_once_db("bounding the reservation", e))?;
+    let row = sqlx::query(
+        "select digest, size from objects.garage_put_once \
+         where store=$1 and object_key=$2 for update",
+    )
+    .bind(&gw.store)
+    .bind(key)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| put_once_db("locking the key", e))?;
+    let recorded: Vec<u8> = row.get("digest");
+    let recorded_size: i64 = row.get("size");
+    if !inserted && (recorded.as_slice() != digest || recorded_size != size) {
+        return Err(conflicting_put());
+    }
+
+    let stored = tokio::time::timeout(gw.put_once_timeout, inspect_object(gw, path))
+        .await
+        .map_err(|_| bad_gateway("the Garage integrity check timed out"))??;
+    if let Some((stored_digest, stored_size)) = stored {
+        if inserted {
+            sqlx::query(
+                "update objects.garage_put_once set digest=$3, size=$4, committed_at=now() \
+                 where store=$1 and object_key=$2",
+            )
+            .bind(&gw.store)
+            .bind(key)
+            .bind(stored_digest.as_slice())
+            .bind(stored_size)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| put_once_db("recovering an uploaded object", e))?;
+        } else if recorded.as_slice() != stored_digest || recorded_size != stored_size {
+            return Err(S3Error(
+                StatusCode::BAD_GATEWAY,
+                "InternalError",
+                "Garage's bytes differ from the committed put-once digest".into(),
+            ));
         }
-        let passed: Vec<(String, String)> = headers
-            .iter()
-            .filter(|(k, _)| k == "content-type" || k == "content-md5")
-            .cloned()
-            .chain([("content-length".to_owned(), spool.len.to_string())])
-            .collect();
-        let sha256 = spool.sha256.clone();
+        if !inserted {
+            sqlx::query(
+                "update objects.garage_put_once set committed_at=coalesce(committed_at, now()) \
+                 where store=$1 and object_key=$2",
+            )
+            .bind(&gw.store)
+            .bind(key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| put_once_db("committing recovered bytes", e))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| put_once_db("committing recovered bytes", e))?;
+        if stored_digest == digest && stored_size == size {
+            return Ok(StatusCode::OK.into_response());
+        }
+        return Err(conflicting_put());
+    }
+
+    let sha256 = spool.sha256.clone();
+    let passed: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, _)| k == "content-type" || k == "content-md5")
+        .cloned()
+        .chain([("content-length".to_owned(), spool.len.to_string())])
+        .collect();
+    let response = tokio::time::timeout(
+        gw.put_once_timeout,
         forward(
             gw,
             "PUT",
@@ -1315,30 +1414,75 @@ async fn put_once(
             &sha256,
             spool.into_body(),
             None,
-        )
-        .await
-    }
+        ),
+    )
     .await
-}
-
-struct KeyGuard {
-    storing: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    key: String,
-    lock: Arc<tokio::sync::Mutex<()>>,
-    held: Option<OwnedMutexGuard<()>>,
-}
-
-impl Drop for KeyGuard {
-    fn drop(&mut self) {
-        self.held.take();
-        let mut storing = self.storing.lock().expect("not poisoned");
-        if storing
-            .get(&self.key)
-            .is_some_and(|lock| Arc::ptr_eq(lock, &self.lock) && Arc::strong_count(lock) == 2)
-        {
-            storing.remove(&self.key);
-        }
+    .map_err(|_| bad_gateway("the Garage PutObject timed out"))??;
+    if !response.status().is_success() {
+        return Ok(response);
     }
+    sqlx::query(
+        "update objects.garage_put_once set committed_at=coalesce(committed_at, now()) \
+         where store=$1 and object_key=$2",
+    )
+    .bind(&gw.store)
+    .bind(key)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| put_once_db("recording the stored object", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| put_once_db("committing the stored object", e))?;
+    Ok(response)
+}
+
+async fn inspect_object(gw: &Gateway, path: &str) -> Result<Option<([u8; 32], i64)>, S3Error> {
+    let response = forward(
+        gw,
+        "GET",
+        path,
+        "",
+        &[],
+        sigv4::EMPTY_SHA256,
+        reqwest::Body::from(Bytes::new()),
+        None,
+    )
+    .await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        return Err(bad_gateway(format!(
+            "the Garage integrity check answered {}",
+            response.status()
+        )));
+    }
+    let mut body = response.into_body().into_data_stream();
+    let mut hasher = blake3::Hasher::new();
+    let mut size = 0i64;
+    while let Some(chunk) = body.try_next().await.map_err(bad_gateway)? {
+        size = size
+            .checked_add(i64::try_from(chunk.len()).expect("a chunk fits in i64"))
+            .ok_or_else(|| bad_gateway("Garage returned an object larger than i64"))?;
+        hasher.update(&chunk);
+    }
+    Ok(Some((*hasher.finalize().as_bytes(), size)))
+}
+
+fn conflicting_put() -> S3Error {
+    S3Error(
+        StatusCode::PRECONDITION_FAILED,
+        "PreconditionFailed",
+        "different bytes are already stored for this object key".into(),
+    )
+}
+
+fn put_once_db(action: &str, error: sqlx::Error) -> S3Error {
+    S3Error(
+        StatusCode::BAD_GATEWAY,
+        "InternalError",
+        format!("{action} in the put-once database: {error}"),
+    )
 }
 
 struct Spool {
@@ -1427,6 +1571,7 @@ async fn spool_body(
     }
     file.flush().await.map_err(bad_gateway)?;
     file.seek(std::io::SeekFrom::Start(0))
+        .await
         .map_err(bad_gateway)?;
     Ok(Spool {
         file,
@@ -1469,6 +1614,9 @@ mod tests {
         limits.max_pack_put = limits.max_pack_put.min(limits.body_budget);
         limits.max_snapshot_put = limits.max_snapshot_put.min(limits.body_budget);
         limits.max_other_body = limits.max_other_body.min(limits.body_budget);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/anastro")
+            .unwrap();
         Gateway::new(
             "workspaces",
             GatewayKey::new(b"a gateway key of at least 32 bytes"),
@@ -1477,8 +1625,10 @@ mod tests {
                 access_key_id: "garage".into(),
                 secret_access_key: "secret".into(),
             },
+            pool.into(),
             limits,
             spool.to_owned(),
+            Duration::from_secs(5),
         )
         .unwrap()
     }

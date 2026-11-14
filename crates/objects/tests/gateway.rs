@@ -3,7 +3,7 @@
 //! (`just garage-test`), in front of a real one.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,11 +28,21 @@ const GARAGE_KEY: &str = "GKgarage";
 const GARAGE_SECRET: &str = "garage-secret";
 
 #[derive(Default)]
-struct GarageData {
-    objects: HashMap<String, Bytes>,
+struct GarageState {
+    objects: Mutex<HashMap<String, Bytes>>,
+    gate_first_put: Mutex<Option<Arc<PutGate>>>,
+    fail_next_put: AtomicBool,
+    gets: AtomicUsize,
+    puts: AtomicUsize,
 }
 
-type Objects = Arc<Mutex<GarageData>>;
+#[derive(Default)]
+struct PutGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+type Objects = Arc<GarageState>;
 
 /// What the stand-in Garage answers: only requests the gateway signed.
 async fn garage(State(objects): State<Objects>, req: Request) -> axum::response::Response {
@@ -71,9 +81,8 @@ async fn garage(State(objects): State<Objects>, req: Request) -> axum::response:
             let token = get("continuation-token");
             let bucket = incoming.bucket().unwrap();
             let base = format!("/{bucket}/");
-            let objects = objects.lock().unwrap();
+            let objects = objects.objects.lock().unwrap();
             let mut keys: Vec<_> = objects
-                .objects
                 .keys()
                 .filter_map(|key| key.strip_prefix(&base))
                 .filter(|key| key.starts_with(prefix))
@@ -110,26 +119,44 @@ async fn garage(State(objects): State<Objects>, req: Request) -> axum::response:
         (Some(bucket), None) => format!("/{bucket}"),
         _ => "/".to_owned(),
     };
-    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    let mut objects = objects.lock().unwrap();
     match parts.method.as_str() {
         "PUT" => {
+            let put = objects.puts.fetch_add(1, Ordering::SeqCst);
+            let gate = objects.gate_first_put.lock().unwrap().clone();
+            if put == 0
+                && let Some(gate) = gate
+            {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            if objects.fail_next_put.swap(false, Ordering::SeqCst) {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
             let tag = etag(&body);
-            objects.objects.insert(key, body);
+            objects.objects.lock().unwrap().insert(key, body);
             [("etag", tag)].into_response()
         }
-        "GET" | "HEAD" => match objects.objects.get(&key) {
-            Some(b) if parts.method == "GET" => ([("etag", etag(b))], b.clone()).into_response(),
-            Some(b) => [
-                ("etag", etag(b)),
-                ("content-length", b.len().to_string()),
-                ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT".into()),
-            ]
-            .into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        },
+        "GET" | "HEAD" => {
+            objects.gets.fetch_add(1, Ordering::SeqCst);
+            let objects = objects.objects.lock().unwrap();
+            match objects.get(&key) {
+                Some(b) if parts.method == "GET" => {
+                    ([("etag", etag(b))], b.clone()).into_response()
+                }
+                Some(b) => [
+                    ("etag", etag(b)),
+                    ("content-length", b.len().to_string()),
+                    ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT".into()),
+                ]
+                .into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
         "DELETE" => {
-            objects.objects.remove(&key);
+            objects.objects.lock().unwrap().remove(&key);
             StatusCode::NO_CONTENT.into_response()
         }
         _ => StatusCode::NOT_IMPLEMENTED.into_response(),
@@ -158,10 +185,11 @@ struct Setup {
     objects: Objects,
     _spool: tempfile::TempDir,
     upstream: String,
-    gateway_key: GatewayKey,
+    key: GatewayKey,
+    pool: anastro_db::PgPool,
 }
 
-async fn setup() -> Setup {
+async fn setup(pool: anastro_db::PgPool) -> Setup {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let objects = Objects::default();
     let upstream = serve(
@@ -181,12 +209,14 @@ async fn setup() -> Setup {
                 access_key_id: GARAGE_KEY.into(),
                 secret_access_key: GARAGE_SECRET.into(),
             },
+            pool.clone().into(),
             Limits {
                 max_pack_put: 1 << 20,
                 max_snapshot_put: 1 << 20,
                 ..Limits::default()
             },
             spool.path().to_owned(),
+            Duration::from_secs(5),
         )
         .unwrap(),
     );
@@ -199,15 +229,58 @@ async fn setup() -> Setup {
         objects,
         _spool: spool,
         upstream,
-        gateway_key: key,
+        key,
+        pool,
     }
+}
+
+async fn gateway(s: &Setup, timeout: Duration) -> Minter {
+    let gateway = Arc::new(
+        Gateway::new(
+            "workspaces",
+            s.key.clone(),
+            Upstream {
+                endpoint: s.upstream.clone(),
+                access_key_id: GARAGE_KEY.into(),
+                secret_access_key: GARAGE_SECRET.into(),
+            },
+            s.pool.clone().into(),
+            Limits {
+                max_pack_put: 1 << 20,
+                max_snapshot_put: 1 << 20,
+                ..Limits::default()
+            },
+            s._spool.path().to_owned(),
+            timeout,
+        )
+        .unwrap(),
+    );
+    let url = serve(gateway.router()).await;
+    let root = Root::garage("workspaces", &garage_store(), &s.key).with_gateway(&url);
+    Minter::garage(root, s.key.clone()).unwrap()
+}
+
+async fn put(
+    http: &reqwest::Client,
+    put: &anastro_objstore::PresignedPut,
+    body: Bytes,
+) -> reqwest::Response {
+    let mut request = http.put(&put.url).body(body);
+    for (name, value) in &put.headers {
+        request = request.header(name, value);
+    }
+    request.send().await.unwrap()
+}
+
+fn snapshot_path(org: Uuid, id: &str) -> String {
+    format!("o/{org}/snap/{id}")
 }
 
 fn stored(objects: &Objects, key: &str) -> Option<Bytes> {
     objects
+        .objects
         .lock()
         .unwrap()
-        .objects
         .get(&format!("/anastro-workspaces/{key}"))
         .cloned()
 }
@@ -239,9 +312,9 @@ fn snapshot() -> (String, Bytes) {
     (id.to_hex(), Bytes::from(bytes))
 }
 
-#[tokio::test]
-async fn root_credentials_reach_garage_with_its_own_key() {
-    let s = setup().await;
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn root_credentials_reach_garage_with_its_own_key(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
     let store = s.root.object_store().unwrap();
     let path = Path::from("o/x/some object");
     store
@@ -256,9 +329,9 @@ async fn root_credentials_reach_garage_with_its_own_key() {
     assert_eq!(&got[..], b"hello");
 }
 
-#[tokio::test]
-async fn readers_read_their_org_only() {
-    let s = setup().await;
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn readers_read_their_org_only(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
     let store = s.root.object_store().unwrap();
     let (org, other) = (Uuid::now_v7(), Uuid::now_v7());
     for o in [org, other] {
@@ -396,9 +469,9 @@ async fn readers_read_their_org_only() {
     );
 }
 
-#[tokio::test]
-async fn presigned_puts_store_a_matching_pack_once() {
-    let s = setup().await;
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn presigned_puts_store_a_matching_pack_once(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
     let http = reqwest::Client::new();
     let org = Uuid::now_v7();
     let pack = Bytes::from_static(b"the pack's bytes");
@@ -413,8 +486,8 @@ async fn presigned_puts_store_a_matching_pack_once() {
         .unwrap();
     assert_eq!(stored(&s.objects, &pack_key(org, &id)), Some(pack.clone()));
 
-    // Again: 412, which counts as stored; other bytes don't get that far.
-    for (body, status) in [(pack.clone(), 412), (Bytes::from_static(b"other"), 400)] {
+    // An identical retry is idempotent; other bytes don't pass the pack hash.
+    for (body, status) in [(pack.clone(), 200), (Bytes::from_static(b"other"), 400)] {
         let mut again = http.put(&put.url).body(body);
         for (k, v) in &put.headers {
             again = again.header(k, v);
@@ -449,9 +522,9 @@ async fn presigned_puts_store_a_matching_pack_once() {
     );
 }
 
-#[tokio::test]
-async fn presigned_puts_authenticate_snapshot_identity() {
-    let s = setup().await;
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn presigned_puts_authenticate_snapshot_identity(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
     let http = reqwest::Client::new();
     let org = Uuid::now_v7();
     let (id, bytes) = snapshot();
@@ -470,20 +543,30 @@ async fn presigned_puts_authenticate_snapshot_identity() {
 
     // Verification needs no process-local record. A new gateway sees the
     // canonical object and treats the identical upload as already stored.
-    let restarted = Arc::new(Gateway::new(
-        "workspaces",
-        s.gateway_key.clone(),
-        Upstream {
-            endpoint: s.upstream.clone(),
-            access_key_id: GARAGE_KEY.into(),
-            secret_access_key: GARAGE_SECRET.into(),
-        },
-        1 << 20,
-    ));
+    let restarted = Arc::new(
+        Gateway::new(
+            "workspaces",
+            s.key.clone(),
+            Upstream {
+                endpoint: s.upstream.clone(),
+                access_key_id: GARAGE_KEY.into(),
+                secret_access_key: GARAGE_SECRET.into(),
+            },
+            s.pool.clone().into(),
+            Limits {
+                max_pack_put: 1 << 20,
+                max_snapshot_put: 1 << 20,
+                ..Limits::default()
+            },
+            s._spool.path().to_owned(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    );
     let restarted_url = serve(restarted.router()).await;
     let restarted_root =
-        Root::garage("workspaces", &garage_store(), &s.gateway_key).with_gateway(&restarted_url);
-    let restarted_minter = Minter::garage(restarted_root, s.gateway_key.clone()).unwrap();
+        Root::garage("workspaces", &garage_store(), &s.key).with_gateway(&restarted_url);
+    let restarted_minter = Minter::garage(restarted_root, s.key.clone()).unwrap();
     let restarted_put = restarted_minter
         .presign_object(&snapshot_key(org, &id), Duration::from_secs(60))
         .unwrap();
@@ -493,17 +576,14 @@ async fn presigned_puts_authenticate_snapshot_identity() {
     }
     assert_eq!(
         restarted_retry.send().await.unwrap().status(),
-        StatusCode::PRECONDITION_FAILED
+        StatusCode::OK
     );
 
     let mut retry = http.put(&put.url).body(bytes.clone());
     for (k, v) in &put.headers {
         retry = retry.header(k, v);
     }
-    assert_eq!(
-        retry.send().await.unwrap().status(),
-        StatusCode::PRECONDITION_FAILED
-    );
+    assert_eq!(retry.send().await.unwrap().status(), StatusCode::OK);
 
     for (claimed, body) in [
         ("0".repeat(64), bytes.clone()),
@@ -523,32 +603,11 @@ async fn presigned_puts_authenticate_snapshot_identity() {
     }
 }
 
-#[tokio::test]
-async fn two_gateways_cannot_publish_conflicting_snapshot_bytes() {
-    let objects = Objects::default();
-    let upstream = serve(
-        axum::Router::new()
-            .fallback(garage)
-            .with_state(objects.clone()),
-    )
-    .await;
-    let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
-    let mut minters = Vec::new();
-    for _ in 0..2 {
-        let gateway = Arc::new(Gateway::new(
-            "workspaces",
-            key.clone(),
-            Upstream {
-                endpoint: upstream.clone(),
-                access_key_id: GARAGE_KEY.into(),
-                secret_access_key: GARAGE_SECRET.into(),
-            },
-            1 << 20,
-        ));
-        let url = serve(gateway.router()).await;
-        let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&url);
-        minters.push(Minter::garage(root, key.clone()).unwrap());
-    }
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn two_gateways_cannot_publish_conflicting_snapshot_bytes(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
+    let other = gateway(&s, Duration::from_secs(5)).await;
+    let minters = [&s.minter, &other];
 
     let org = Uuid::now_v7();
     let (id, valid) = snapshot();
@@ -573,12 +632,240 @@ async fn two_gateways_cannot_publish_conflicting_snapshot_bytes() {
     );
     assert!(good.unwrap().status().is_success());
     assert_eq!(bad.unwrap().status(), StatusCode::BAD_REQUEST);
-    assert_eq!(stored(&objects, &key), Some(valid));
+    assert_eq!(stored(&s.objects, &key), Some(valid));
 }
 
-#[tokio::test]
-async fn unknown_keys_and_regions_are_refused() {
-    let s = setup().await;
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn independent_gateways_serialize_the_old_absence_upload_race(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
+    let other = gateway(&s, Duration::from_secs(5)).await;
+    let gate = Arc::new(PutGate::default());
+    *s.objects.gate_first_put.lock().unwrap() = Some(gate.clone());
+    let org = Uuid::now_v7();
+    let key = snapshot_path(org, &"a".repeat(64));
+    let first_put = s
+        .minter
+        .presign_object(&key, Duration::from_secs(60))
+        .unwrap();
+    let second_put = other.presign_object(&key, Duration::from_secs(60)).unwrap();
+    let http = reqwest::Client::new();
+
+    // Stop the first request after its absence check and before Garage mutates
+    // the object. The old HEAD-then-PUT protocol let the second gateway reach
+    // this same point and both PUTs ran. The database row lock keeps it out.
+    let first = tokio::spawn({
+        let http = http.clone();
+        async move { put(&http, &first_put, Bytes::from_static(b"first")).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    let second = tokio::spawn({
+        let http = http.clone();
+        async move { put(&http, &second_put, Bytes::from_static(b"second")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.objects.puts.load(Ordering::SeqCst), 1);
+    assert!(!second.is_finished());
+    gate.release.notify_one();
+
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    let conflict = second.await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(conflict.text().await.unwrap().contains("different bytes"));
+    assert_eq!(stored(&s.objects, &key).as_deref(), Some(&b"first"[..]));
+    assert_eq!(s.objects.puts.load(Ordering::SeqCst), 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn identical_cross_gateway_race_is_idempotent(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
+    let other = gateway(&s, Duration::from_secs(5)).await;
+    let gate = Arc::new(PutGate::default());
+    *s.objects.gate_first_put.lock().unwrap() = Some(gate.clone());
+    let org = Uuid::now_v7();
+    let key = snapshot_path(org, &"b".repeat(64));
+    let one = s
+        .minter
+        .presign_object(&key, Duration::from_secs(60))
+        .unwrap();
+    let two = other.presign_object(&key, Duration::from_secs(60)).unwrap();
+    let http = reqwest::Client::new();
+    let first = tokio::spawn({
+        let http = http.clone();
+        async move { put(&http, &one, Bytes::from_static(b"same")).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    let second = tokio::spawn({
+        let http = http.clone();
+        async move { put(&http, &two, Bytes::from_static(b"same")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.objects.puts.load(Ordering::SeqCst), 1);
+    gate.release.notify_one();
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(second.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(stored(&s.objects, &key).as_deref(), Some(&b"same"[..]));
+    assert_eq!(s.objects.puts.load(Ordering::SeqCst), 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn pending_reservations_recover_before_and_after_upload_and_restart(
+    pool: anastro_db::PgPool,
+) {
+    let s = setup(pool.clone()).await;
+    let org = Uuid::now_v7();
+    let before = snapshot_path(org, &"c".repeat(64));
+    let bytes = Bytes::from_static(b"reserved bytes");
+    sqlx::query(
+        "insert into objects.garage_put_once \
+         (store, object_key, digest, size, committed_at) values ($1,$2,$3,$4,null)",
+    )
+    .bind("workspaces")
+    .bind(&before)
+    .bind(blake3::hash(&bytes).as_bytes().as_slice())
+    .bind(i64::try_from(bytes.len()).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let restarted = gateway(&s, Duration::from_secs(5)).await;
+    let request = restarted
+        .presign_object(&before, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        put(&reqwest::Client::new(), &request, bytes.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(stored(&s.objects, &before), Some(bytes.clone()));
+
+    // Garage accepted the second object, then the gateway died before it
+    // marked the reservation committed. A new process adopts the exact bytes.
+    let after = snapshot_path(org, &"d".repeat(64));
+    sqlx::query(
+        "insert into objects.garage_put_once \
+         (store, object_key, digest, size, committed_at) values ($1,$2,$3,$4,null)",
+    )
+    .bind("workspaces")
+    .bind(&after)
+    .bind(blake3::hash(&bytes).as_bytes().as_slice())
+    .bind(i64::try_from(bytes.len()).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    s.objects
+        .objects
+        .lock()
+        .unwrap()
+        .insert(format!("/anastro-workspaces/{after}"), bytes.clone());
+    let restarted = gateway(&s, Duration::from_secs(5)).await;
+    let same = restarted
+        .presign_object(&after, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        put(&reqwest::Client::new(), &same, bytes.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let committed: bool = sqlx::query_scalar(
+        "select committed_at is not null from objects.garage_put_once \
+         where store='workspaces' and object_key=$1",
+    )
+    .bind(&after)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(committed);
+    let conflict = put(
+        &reqwest::Client::new(),
+        &same,
+        Bytes::from_static(b"different"),
+    )
+    .await;
+    assert_eq!(conflict.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(stored(&s.objects, &after), Some(bytes));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn failed_upload_keeps_a_recoverable_fail_closed_reservation(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
+    s.objects.fail_next_put.store(true, Ordering::SeqCst);
+    let org = Uuid::now_v7();
+    let key = snapshot_path(org, &"e".repeat(64));
+    let request = s
+        .minter
+        .presign_object(&key, Duration::from_secs(60))
+        .unwrap();
+    let http = reqwest::Client::new();
+    assert_eq!(
+        put(&http, &request, Bytes::from_static(b"retry me"))
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(stored(&s.objects, &key).is_none());
+    assert_eq!(
+        put(&http, &request, Bytes::from_static(b"conflict"))
+            .await
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        put(&http, &request, Bytes::from_static(b"retry me"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(stored(&s.objects, &key).as_deref(), Some(&b"retry me"[..]));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn timed_out_upload_releases_its_lock_but_not_its_digest(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
+    let short = gateway(&s, Duration::from_millis(50)).await;
+    let gate = Arc::new(PutGate::default());
+    *s.objects.gate_first_put.lock().unwrap() = Some(gate.clone());
+    let org = Uuid::now_v7();
+    let key = snapshot_path(org, &"f".repeat(64));
+    let request = short.presign_object(&key, Duration::from_secs(60)).unwrap();
+    let http = reqwest::Client::new();
+    let stalled = tokio::spawn({
+        let http = http.clone();
+        let request = request.clone();
+        async move { put(&http, &request, Bytes::from_static(b"timed out")).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(stalled.await.unwrap().status(), StatusCode::BAD_GATEWAY);
+    gate.release.notify_one();
+
+    let restarted = gateway(&s, Duration::from_secs(5)).await;
+    let request = restarted
+        .presign_object(&key, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        put(&http, &request, Bytes::from_static(b"different"))
+            .await
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        put(&http, &request, Bytes::from_static(b"timed out"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(stored(&s.objects, &key).as_deref(), Some(&b"timed out"[..]));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn unknown_keys_and_regions_are_refused(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
     let url = s.root_url();
     let store = |key: &str, region: &str| {
         object_store::aws::AmazonS3Builder::new()
@@ -635,8 +922,8 @@ async fn redirecting_garage(
         .into_response()
 }
 
-#[tokio::test]
-async fn signed_redirects_never_leave_the_garage_origin() {
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn signed_redirects_never_leave_the_garage_origin(pool: anastro_db::PgPool) {
     let target_hits = Arc::new(AtomicUsize::new(0));
     let target = {
         let target_hits = target_hits.clone();
@@ -660,16 +947,26 @@ async fn signed_redirects_never_leave_the_garage_origin() {
     )
     .await;
     let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
-    let gateway = Arc::new(Gateway::new(
-        "workspaces",
-        key.clone(),
-        Upstream {
-            endpoint: upstream.clone(),
-            access_key_id: GARAGE_KEY.into(),
-            secret_access_key: GARAGE_SECRET.into(),
-        },
-        1 << 20,
-    ));
+    let spool = tempfile::tempdir().unwrap();
+    let gateway = Arc::new(
+        Gateway::new(
+            "workspaces",
+            key.clone(),
+            Upstream {
+                endpoint: upstream.clone(),
+                access_key_id: GARAGE_KEY.into(),
+                secret_access_key: GARAGE_SECRET.into(),
+            },
+            pool.into(),
+            Limits {
+                max_pack_put: 1 << 20,
+                ..Limits::default()
+            },
+            spool.path().to_owned(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    );
     let gateway_url = serve(gateway.router()).await;
     let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&gateway_url);
     let minter = Minter::garage(root, key).unwrap();
@@ -702,8 +999,8 @@ async fn signed_redirects_never_leave_the_garage_origin() {
     assert_eq!(target_hits.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn malformed_upstream_header_lines_fail_closed() {
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn malformed_upstream_header_lines_fail_closed(pool: anastro_db::PgPool) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -722,16 +1019,26 @@ async fn malformed_upstream_header_lines_fail_closed() {
         }
     });
     let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
-    let gateway = Arc::new(Gateway::new(
-        "workspaces",
-        key.clone(),
-        Upstream {
-            endpoint: format!("http://{addr}"),
-            access_key_id: GARAGE_KEY.into(),
-            secret_access_key: GARAGE_SECRET.into(),
-        },
-        1 << 20,
-    ));
+    let spool = tempfile::tempdir().unwrap();
+    let gateway = Arc::new(
+        Gateway::new(
+            "workspaces",
+            key.clone(),
+            Upstream {
+                endpoint: format!("http://{addr}"),
+                access_key_id: GARAGE_KEY.into(),
+                secret_access_key: GARAGE_SECRET.into(),
+            },
+            pool.into(),
+            Limits {
+                max_pack_put: 1 << 20,
+                ..Limits::default()
+            },
+            spool.path().to_owned(),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    );
     let gateway_url = serve(gateway.router()).await;
     let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&gateway_url);
     let minter = Minter::garage(root, key).unwrap();
@@ -779,6 +1086,9 @@ async fn a_real_garage_passes_the_storage_checks() {
         panic!("ANASTRO_TEST_GARAGE is \"<s3 endpoint> <admin endpoint> <admin token>\"");
     };
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL for the Garage test");
+    let db = anastro_db::connect(&database_url, None).await.unwrap();
+    assert!(anastro_db::migrate(&db).await.unwrap());
     let dir = std::env::temp_dir().join(format!("anastro-garage-{}", Uuid::now_v7()));
     let secrets = dir.join("secrets");
     let gateway_key = "a gateway key of at least 32 bytes";
@@ -817,6 +1127,9 @@ async fn a_real_garage_passes_the_storage_checks() {
         upstream_timeout_secs: 30,
         response_idle_secs: 15,
         write_timeout_secs: 15,
+        database_url,
+        database_password_file: None,
+        put_once_timeout_secs: 10,
         layout: anastro_objects::LayoutArgs {
             garage_admin: admin.into(),
             zone: Some("dc1".into()),

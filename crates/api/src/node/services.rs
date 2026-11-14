@@ -524,9 +524,22 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             services.push(("postgres-other".into(), PATRONI_OTHER.into()));
         }
     } else {
+        let remote_storage = anastro_config::garage_store(cfg).is_some()
+            && cfg.storage_nodes.keys().any(|name| name != &node.name);
+        let listen = if remote_storage {
+            format!(
+                "\nlisten_addresses = '127.0.0.1,{}'",
+                ip.context("a remote Garage gateway needs the control plane's private address")?
+            )
+        } else {
+            String::new()
+        };
         files.push(File {
             path: run("postgresql.conf"),
-            content: format!("max_connections = {}\n", cfg.postgres.max_connections),
+            content: format!(
+                "max_connections = {}{listen}\n",
+                cfg.postgres.max_connections
+            ),
             mode: 0o644,
             group: None,
             unit: Some(POSTGRESQL),
@@ -536,6 +549,19 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             "postgres:///anastro?host=/run/postgresql&user=anastro".into(),
         ));
         services.push(("postgres".into(), POSTGRESQL.into()));
+        if remote_storage {
+            let cidr = cidr.context("a remote Garage gateway needs network.private.cidr")?;
+            files.push(File {
+                path: run("postgresql-objects-hba.conf"),
+                content: format!("host anastro anastro {cidr} scram-sha-256\n"),
+                mode: 0o640,
+                group: Some("postgres"),
+                unit: Some(POSTGRESQL),
+            });
+            let mut postgres_creds = Credentials::new(POSTGRESQL);
+            postgres_creds.add(layout, "objects-db-password", "postgres/anastro", None)?;
+            files.push(postgres_creds.file(layout, CREDENTIALS_CONF));
+        }
         // The stock unit runs the image's own major. Another one, after a
         // major upgrade (§6.5), runs from its own binaries and data
         // directory, with the image's settings; its pre-start (initdb of the
@@ -1376,6 +1402,52 @@ fn storage(
         creds.add(layout, &path.replace('/', "."), &path, None)?;
     }
     creds.env("ANASTRO_OBJECTS_SECRETS", "%d");
+    let database_target = if anastro_config::postgres_ha(cfg) {
+        let private = cfg
+            .network
+            .private
+            .as_ref()
+            .context("a Garage gateway in HA mode needs network.private")?;
+        let peers = cfg
+            .cluster
+            .control_plane
+            .iter()
+            .map(|name| {
+                private
+                    .members
+                    .get(name)
+                    .map(|address| (name.clone(), address.clone()))
+                    .with_context(|| format!("network.private.members has no {name}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Some((ha_dsn(&peers), private.cidr.as_str()))
+    } else if node.roles.contains(&Role::Controlplane) {
+        None
+    } else {
+        let private =
+            cfg.network.private.as_ref().context(
+                "a storage-only Garage gateway with single Postgres needs network.private",
+            )?;
+        let control = cfg
+            .cluster
+            .control_plane
+            .first()
+            .context("the cluster has no control-plane node")?;
+        let address = private
+            .members
+            .get(control)
+            .with_context(|| format!("network.private.members has no {control}"))?;
+        Some((
+            format!("postgres://anastro@{address}:5432/anastro"),
+            private.cidr.as_str(),
+        ))
+    };
+    database(
+        &mut creds,
+        layout,
+        database_target.as_ref().map(|(dsn, _)| dsn.clone()),
+        database_target.as_ref().map(|(_, cidr)| *cidr),
+    )?;
     files.push(creds.file(layout, CREDENTIALS_CONF));
     services.push(("garage".into(), GARAGE.into()));
     services.push(("objects".into(), OBJECTS.into()));
@@ -2772,6 +2844,8 @@ mod tests {
     fn garage_secrets() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(dir.join("storage/w")).unwrap();
+        std::fs::create_dir_all(dir.join("postgres")).unwrap();
+        std::fs::write(dir.join("postgres/anastro"), "db-password").unwrap();
         for name in [
             "gateway_key",
             "garage_access_key_id",
@@ -2857,6 +2931,12 @@ mod tests {
             creds.contains("LoadCredential=storage.w.garage_admin_token:"),
             "{creds}"
         );
+        assert!(creds.contains("LoadCredential=db-password:"), "{creds}");
+        assert!(
+            creds.contains("ANASTRO_DATABASE_URL=postgres://anastro@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/anastro?target_session_attrs=read-write"),
+            "{creds}"
+        );
+        assert!(creds.contains("IPAddressAllow=10.0.0.0/24"), "{creds}");
         assert!(!creds.contains("garage_rpc_secret"), "{creds}");
         let fw = plan.firewall.as_deref().unwrap();
         assert!(
@@ -2889,6 +2969,42 @@ mod tests {
         assert!(names.ends_with(&["garage", "objects"]), "{names:?}");
         let fw = plan.firewall.as_deref().unwrap();
         assert!(fw.contains(&format!("{PRIVATE_PORTS}, 3901, 3903")), "{fw}");
+        std::fs::remove_dir_all(secrets).ok();
+    }
+
+    #[test]
+    fn single_postgres_admits_a_remote_storage_gateway() {
+        let secrets = garage_secrets();
+        std::fs::create_dir_all(secrets.join("dwfs")).unwrap();
+        std::fs::write(secrets.join("dwfs/lease_signing_key"), "k").unwrap();
+        let layout = layout(&secrets);
+
+        let control = cfg(r#""cp1""#, "cp1", GARAGE_STORE);
+        let control_plan = plan(&control, &layout).unwrap();
+        assert!(
+            file(&control_plan, "postgresql.conf")
+                .content
+                .contains("listen_addresses = '127.0.0.1,10.0.0.2'")
+        );
+        assert_eq!(
+            file(&control_plan, "postgresql-objects-hba.conf").content,
+            "host anastro anastro 10.0.0.0/24 scram-sha-256\n"
+        );
+        assert!(
+            creds(&control_plan, POSTGRESQL).contains("LoadCredential=objects-db-password:"),
+            "{}",
+            creds(&control_plan, POSTGRESQL)
+        );
+
+        let mut storage = cfg(r#""cp1""#, "s1", GARAGE_STORE);
+        storage.node.as_mut().unwrap().roles = vec![Role::Storage];
+        let plan = plan(&storage, &layout).unwrap();
+        let objects = creds(&plan, OBJECTS);
+        assert!(
+            objects.contains("ANASTRO_DATABASE_URL=postgres://anastro@10.0.0.1:5432/anastro"),
+            "{objects}"
+        );
+        assert!(objects.contains("LoadCredential=db-password:"), "{objects}");
         std::fs::remove_dir_all(secrets).ok();
     }
 }

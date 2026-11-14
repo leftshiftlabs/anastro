@@ -940,10 +940,12 @@ in
         anastro anastro anastro
         anastro anastro-agents anastro
         anastro anastro-keyd anastro
+        anastro anastro-objects anastro
         anastro anastro-secretd anastro
       '';
       authentication = lib.mkBefore ''
         local anastro anastro peer map=anastro
+        include_if_exists '${runDir}/postgresql-objects-hba.conf'
       '';
       settings = {
         archive_mode = "on";
@@ -956,6 +958,16 @@ in
     };
     systemd.targets.postgresql.wantedBy = lib.mkForce [ ];
     systemd.services.postgresql.serviceConfig.ReadWritePaths = [ objectsDir ];
+    systemd.services.postgresql.serviceConfig.ExecStartPost = lib.mkAfter [
+      (pkgs.writeShellScript "anastro-postgresql-objects-password" ''
+        credential="''${CREDENTIALS_DIRECTORY:-}/objects-db-password"
+        if [ -r "$credential" ]; then
+          password=$(cat "$credential")
+          ${lib.getExe' postgresql "psql"} --dbname anastro --set=password="$password" \
+            --command="alter role anastro password :'password'"
+        fi
+      '')
+    ];
 
     # HA mode: etcd is Patroni's consensus store only (§2.1).
     # Peer identities are issued by the operator-held CA and unsealed before startup.
