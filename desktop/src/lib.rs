@@ -11,7 +11,7 @@ pub fn cluster(app: &AppHandle) -> Arc<Cluster> {
 }
 mod enroll;
 mod github_app;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 mod http_auth;
 #[cfg(target_os = "ios")]
 mod keychain;
@@ -278,7 +278,13 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
         // Hidden or in the background, the UI still watches threads to notify.
         .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         // The app's pages and the cluster's; any other link opens in the browser.
+        // The cluster's UI says when it has rendered, or why it hasn't.
+        .initialization_script(include_str!("ui_watch.js"))
         .on_navigation(move |url| {
+            if url.scheme() == "anastro-app" {
+                ui_report(&nav, url);
+                return false;
+            }
             if is_internal_navigation(url, &origin) {
                 return true;
             }
@@ -295,12 +301,13 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
             }
         })
         .build()?;
+    // WebKit won't navigate to a URL carrying HTTP credentials: the
+    // proxy's sign-in link is answered from native memory instead.
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    http_auth::install(&window)?;
     #[cfg(target_os = "ios")]
-    {
-        http_auth::install(&window)?;
-        safe_area::install(&window)?;
-    }
-    #[cfg(not(target_os = "ios"))]
+    safe_area::install(&window)?;
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     let _ = window;
     Ok(())
 }
@@ -316,9 +323,9 @@ fn is_internal_navigation(url: &Url, origin: &str) -> bool {
 }
 
 pub fn navigate(window: &tauri::WebviewWindow, mut url: Url) -> tauri::Result<()> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     http_auth::prepare(window, &mut url)?;
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     let _ = &mut url;
     window.navigate(url)
 }
@@ -392,13 +399,49 @@ fn app_url(app: &AppHandle, path: &str) -> anyhow::Result<Url> {
     Ok(Url::parse(&base)?.join(path)?)
 }
 
+/// What src/ui_watch.js says: `anastro-app://ready`, or
+/// `anastro-app://failed?<why>`.
+fn ui_report(app: &AppHandle, url: &Url) {
+    let cluster = cluster(app);
+    match url.host_str() {
+        Some("ready") => cluster.ui_opened(),
+        Some("failed") => {
+            let why = url
+                .query()
+                .map(|q| percent_decode(q))
+                .unwrap_or_else(|| "the page reported an error".into());
+            let app = app.clone();
+            // Not from inside WebKit's navigation callback.
+            tauri::async_runtime::spawn(async move { cluster.ui_failed(&app, &why) });
+        }
+        _ => {}
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Sign the window in again (after it signed out), or retry connecting.
 pub fn reload(app: &AppHandle) {
     let cluster = cluster(app);
-    if let (Status::Ready { .. }, Some(link)) = (cluster.status(), cluster.relink())
-        && let (Some(window), Ok(url)) = (app.get_webview_window("main"), link.parse())
-    {
-        let _ = navigate(&window, url);
+    if let (Status::Ready { .. }, Some(link)) = (cluster.status(), cluster.relink()) {
+        cluster.open_ui(app, &link);
         return;
     }
     tauri::async_runtime::spawn(cluster.connect(app.clone()));

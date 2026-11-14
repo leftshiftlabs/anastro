@@ -55,7 +55,13 @@ struct Inner {
     /// A thread a link or notification asked for, until the web UI takes it.
     link: Option<String>,
     waiting: u32,
+    /// The UI said it rendered, since the window last opened it.
+    ui_ready: bool,
 }
+
+/// How long the window waits for the cluster's UI to say it rendered before
+/// it shows why not on the start page, rather than staying blank.
+const UI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl Cluster {
     /// Hold the port, serving whichever proxy is current.
@@ -80,6 +86,7 @@ impl Cluster {
                 attempt: 0,
                 link: None,
                 waiting: 0,
+                ui_ready: false,
             }),
         });
         *cluster.servers.lock().await = listeners
@@ -235,6 +242,55 @@ impl Cluster {
         self.proxy()?.relink().ok()
     }
 
+    /// Open the cluster's UI at `link` in the window, and watch that it
+    /// renders: without word from the page in [`UI_TIMEOUT`], the start page
+    /// says so.
+    pub fn open_ui(self: &Arc<Self>, app: &AppHandle, link: &str) {
+        let (Some(window), Ok(url)) = (app.get_webview_window("main"), link.parse()) else {
+            return;
+        };
+        let attempt = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.ui_ready = false;
+            inner.attempt
+        };
+        let _ = crate::navigate(&window, url);
+        let (this, app) = (self.clone(), app.clone());
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(UI_TIMEOUT).await;
+            let stalled = {
+                let inner = this.inner.lock().unwrap();
+                inner.attempt == attempt
+                    && !inner.ui_ready
+                    && matches!(inner.status, Status::Ready { .. })
+            };
+            if stalled {
+                this.ui_failed(
+                    &app,
+                    &format!("nothing rendered in {} seconds", UI_TIMEOUT.as_secs()),
+                );
+            }
+        });
+    }
+
+    /// The UI rendered (src/ui_watch.js).
+    pub fn ui_opened(&self) {
+        self.inner.lock().unwrap().ui_ready = true;
+    }
+
+    /// The UI didn't render, and `why`: the start page says so, with Try
+    /// again.
+    pub fn ui_failed(&self, app: &AppHandle, why: &str) {
+        if !matches!(self.status(), Status::Ready { .. }) {
+            return;
+        }
+        self.show(Status::Failed {
+            message: format!("The cluster's UI didn't open: {why}"),
+        });
+        crate::show_start_page(app);
+        crate::tray::update(app);
+    }
+
     /// Connect to the context in use, then sign the window in.
     pub async fn connect(self: Arc<Self>, app: AppHandle) {
         self.connect_with_attempts(app, 1, None).await;
@@ -306,10 +362,8 @@ impl Cluster {
                 }
             }
         };
-        if let (Some(link), Some(window)) = (link, app.get_webview_window("main"))
-            && let Ok(url) = link.parse()
-        {
-            let _ = crate::navigate(&window, url);
+        if let Some(link) = link {
+            self.open_ui(&app, &link);
         }
         if !ready {
             crate::show_start_page(&app);

@@ -7,6 +7,17 @@
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<!-- The UI's proxy at <random>.anastro.localhost, over plain HTTP. -->
+			<key>localhost</key>
+			<dict>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<!-- Scan code, on the start page: the code a signed-in device shows. -->
 	<key>NSCameraUsageDescription</key>

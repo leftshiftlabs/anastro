@@ -260,7 +260,9 @@
           // Reached, but older than this app (anastroctl's ui::too_old).
           $("title").textContent = /runs an older Anastro/.test(s.message)
             ? `${at} needs an upgrade`
-            : `Couldn't reach ${at}`;
+            : /UI didn't open/.test(s.message)
+              ? `${at}'s UI didn't open`
+              : `Couldn't reach ${at}`;
           $("detail").textContent = "";
           $("error").textContent = s.message;
           $("error").hidden = false;
