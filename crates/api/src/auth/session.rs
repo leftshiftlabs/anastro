@@ -1,7 +1,6 @@
-//! Web session cookies (§18.2): same-origin, `HttpOnly`, `SameSite=Strict`.
-//! A browser request is only taken on its cookie when it comes from the UI's
-//! own origin, so another site can't act with it even where `SameSite` isn't
-//! enforced (an old browser, a WebSocket handshake).
+//! Web session cookies (§18.2): `HttpOnly`, `SameSite=Strict`, and `Secure` on
+//! the configured HTTPS UI. The auth gate never accepts one on a loopback
+//! origin, so a local process cannot replay a cookie captured on another port.
 
 use axum::http::{HeaderMap, HeaderValue, header};
 
@@ -75,8 +74,9 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
     matches!((authority, host), (Some(a), Some(h)) if a.eq_ignore_ascii_case(h))
 }
 
-/// Plain HTTP to this machine itself (`just apid`, a local proxy); anything
-/// else is reached over HTTPS, through the tunnel, and gets `Secure` cookies.
+/// Plain HTTP to this machine's local proxy; anything else is reached over
+/// HTTPS, through the tunnel, and gets `Secure` cookies.
+/// Session issuers validate the origin's trust before calling these builders.
 fn loopback(headers: &HeaderMap) -> bool {
     let host = headers
         .get(header::HOST)
@@ -147,14 +147,19 @@ mod tests {
         let proxy = set(
             &headers(&[(
                 "host",
-                "anastro-0123456789abcdef0123456789abcdef.localhost:49152",
+                "0123456789abcdef0123456789abcdef.anastro.localhost:49152",
             )]),
             "t",
             60,
         );
         assert!(!proxy.to_str().unwrap().contains("Secure"));
         let remote = set(&headers(&[("host", "anastro.example.com")]), "t", 60);
-        assert!(remote.to_str().unwrap().ends_with("; Secure"));
+        let remote = remote.to_str().unwrap();
+        assert!(remote.ends_with("; Secure"));
+        assert!(remote.contains("Path=/"));
+        assert!(remote.contains("HttpOnly"));
+        assert!(remote.contains("SameSite=Strict"));
+        assert!(!remote.contains("Domain="));
         let arbitrary_localhost = set(&headers(&[("host", "other.localhost:49152")]), "t", 60);
         assert!(arbitrary_localhost.to_str().unwrap().ends_with("; Secure"));
     }

@@ -528,11 +528,11 @@ mod tests {
 
     #[test]
     fn proxy_sign_in_and_pages_stay_in_the_app() {
-        let origin = "http://anastro-0123456789abcdef0123456789abcdef.localhost:12345";
+        let origin = "http://0123456789abcdef0123456789abcdef.anastro.localhost:12345";
         for url in [
-            "http://anastro:credential@anastro-0123456789abcdef0123456789abcdef.localhost:12345/.anastroctl/sign-in",
-            "http://anastro-0123456789abcdef0123456789abcdef.localhost:12345/",
-            "http://anastro-0123456789abcdef0123456789abcdef.localhost:12345/projects/p1/threads/t1",
+            "http://anastro:credential@0123456789abcdef0123456789abcdef.anastro.localhost:12345/.anastroctl/sign-in",
+            "http://0123456789abcdef0123456789abcdef.anastro.localhost:12345/",
+            "http://0123456789abcdef0123456789abcdef.anastro.localhost:12345/projects/p1/threads/t1",
             "tauri://localhost/index.html",
             "about:blank",
         ] {
@@ -542,10 +542,10 @@ mod tests {
             );
         }
         for url in [
-            "http://anastro-0123456789abcdef0123456789abcdef.localhost:12346/",
-            "https://anastro-0123456789abcdef0123456789abcdef.localhost:12345/",
-            "http://anastro-0123456789abcdef0123456789abcdef.localhost:12345@example.com/",
-            "http://anastro-fedcba9876543210fedcba9876543210.localhost:12345/",
+            "http://0123456789abcdef0123456789abcdef.anastro.localhost:12346/",
+            "https://0123456789abcdef0123456789abcdef.anastro.localhost:12345/",
+            "http://0123456789abcdef0123456789abcdef.anastro.localhost:12345@example.com/",
+            "http://fedcba9876543210fedcba9876543210.anastro.localhost:12345/",
             "http://localhost:12345/",
             "https://example.com/",
         ] {

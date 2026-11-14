@@ -5849,7 +5849,10 @@ export interface components {
             /** Format: date-time */
             last_used_at?: string | null;
             name: string;
-            /** @description The hostname it works at: the UI's, or `localhost`. */
+            /**
+             * @description The RP ID it works at: the configured UI's hostname or the local proxy
+             *     parent `anastro.localhost`.
+             */
             rp_id: string;
         };
         /**

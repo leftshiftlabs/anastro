@@ -4,7 +4,11 @@ import { defineConfig } from "@playwright/test";
 // tests bring up their own loopback origins and need no database or services.
 export default defineConfig({
   testDir: "e2e",
-  testMatch: ["account-isolation.spec.ts", "service-worker-isolation.spec.ts"],
+  testMatch: [
+    "account-isolation.spec.ts",
+    "passkey-origin-continuity.spec.ts",
+    "service-worker-isolation.spec.ts",
+  ],
   timeout: 15_000,
   workers: 1,
   reporter: "list",

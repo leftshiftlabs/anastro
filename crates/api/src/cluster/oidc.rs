@@ -102,6 +102,7 @@ impl Starter {
 async fn start(
     state: &AppState,
     headers: &HeaderMap,
+    principal: &Principal,
     source: FlowSource,
     provider: &str,
     who: Starter,
@@ -113,7 +114,9 @@ async fn start(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such OIDC provider"))?;
     let name = browser_name(req.name.as_deref())?;
     let return_to = return_path(req.return_to.as_deref())?.into_string();
-    let origin = state.auth.origin(headers)?;
+    let origin = state
+        .auth
+        .origin_for(headers, principal.trusted_local_ui())?;
     let redirect_uri = origin
         .url
         .join(session::OIDC_CALLBACK)
@@ -184,6 +187,7 @@ async fn start(
 )]
 async fn start_oidc_sign_in(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
     Path(provider): Path<String>,
@@ -192,6 +196,7 @@ async fn start_oidc_sign_in(
     start(
         &state,
         &headers,
+        &principal,
         source,
         &provider,
         Starter::new(Purpose::SignIn, None, None),
@@ -232,6 +237,7 @@ async fn start_oidc_reauth(
     start(
         &state,
         &headers,
+        &principal,
         source,
         &provider,
         Starter::new(Purpose::Reauth, Some(user), Some(session)),
@@ -266,6 +272,7 @@ async fn start_oidc_link(
     start(
         &state,
         &headers,
+        &principal,
         source,
         &provider,
         Starter::new(Purpose::Link, Some(user), principal.web_session()),
@@ -291,6 +298,7 @@ async fn start_oidc_link(
 )]
 async fn start_oidc_enrollment(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
     Json(req): Json<StartOidcEnrollment>,
@@ -321,6 +329,7 @@ async fn start_oidc_enrollment(
     start(
         &state,
         &headers,
+        &principal,
         source,
         &req.provider,
         Starter {
@@ -372,12 +381,19 @@ fn location(to: &str, fallback: &str, error: Option<&str>) -> String {
 )]
 async fn oidc_callback(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
     let binding = session::cookie(&headers, session::OIDC_COOKIE).unwrap_or_default();
-    let login = match q.state.as_deref() {
-        Some(s) if !binding.is_empty() => match db(&state) {
+    let callback = state
+        .auth
+        .origin_for(&headers, principal.trusted_local_ui())
+        .ok()
+        .and_then(|o| o.url.join(session::OIDC_CALLBACK).ok())
+        .map(|u| u.to_string());
+    let login = match (q.state.as_deref(), callback.as_deref()) {
+        (Some(s), Some(_)) if !binding.is_empty() => match db(&state) {
             Ok(db) => oidc::take(db, s, &binding).await.map_err(ApiError::from),
             Err(e) => Err(e),
         },
@@ -391,7 +407,7 @@ async fn oidc_callback(
             "/sign-in",
             Some("that sign-in expired or began in another browser; try again"),
         ),
-        Ok(Some(login)) => {
+        Ok(Some(login)) if callback.as_deref() == Some(login.redirect_uri.as_str()) => {
             let failed = |e: &str| {
                 let to = if login.purpose == Purpose::SignIn {
                     "/sign-in"
@@ -422,6 +438,11 @@ async fn oidc_callback(
                 }
             }
         }
+        Ok(Some(_)) => location(
+            "/sign-in",
+            "/sign-in",
+            Some("that sign-in returned to the wrong UI origin; try again"),
+        ),
     };
     let mut res = (StatusCode::SEE_OTHER, [(header::CACHE_CONTROL, "no-store")]).into_response();
     let h = res.headers_mut();
@@ -614,12 +635,9 @@ async fn finish_oidc_sign_in(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let gone = || ApiError::new(StatusCode::NOT_FOUND, "that sign-in expired; try again");
-    if !session::same_origin(&headers) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "finish a sign-in from the UI's own origin",
-        ));
-    }
+    state
+        .auth
+        .origin_for(&headers, principal.trusted_local_ui())?;
     let secret = session::cookie(&headers, session::OIDC_FINISH_COOKIE)
         .filter(|s| !s.is_empty())
         .ok_or_else(gone)?;

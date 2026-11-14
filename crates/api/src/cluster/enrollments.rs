@@ -432,12 +432,13 @@ pub(crate) fn user_name(name: Option<&str>) -> Result<Option<String>, ApiError> 
 )]
 async fn start_enrollment(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
     Json(req): Json<StartEnrollment>,
 ) -> Result<Json<PasskeyChallenge>, ApiError> {
     let e = live(&state, &req.token).await?;
-    let (origin, wa) = webauthn(&state, &headers)?;
+    let (origin, wa) = webauthn(&state, &headers, &principal)?;
     let db = db(&state)?;
     let wanted = user_name(req.user_name.as_deref())?;
     let name = match (&e.user_name, &wanted) {
@@ -503,7 +504,7 @@ async fn finish_enrollment(
     let name = passkey_name(req.name.as_deref())?;
     let browser = browser_name(req.browser.as_deref())?;
     let wanted = user_name(req.user_name.as_deref())?;
-    let (origin, wa) = webauthn(&state, &headers)?;
+    let (origin, wa) = webauthn(&state, &headers, &principal)?;
     let db = db(&state)?;
     let challenge = passkeys::take_challenge(db, req.challenge, Ceremony::Enroll)
         .await?

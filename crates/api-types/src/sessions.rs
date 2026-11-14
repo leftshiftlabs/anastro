@@ -125,7 +125,8 @@ pub struct UsePasskey {
 pub struct Passkey {
     pub id: Uuid,
     pub name: String,
-    /// The hostname it works at: the UI's, or `localhost`.
+    /// The RP ID it works at: the configured UI's hostname or the local proxy
+    /// parent `anastro.localhost`.
     pub rp_id: String,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,

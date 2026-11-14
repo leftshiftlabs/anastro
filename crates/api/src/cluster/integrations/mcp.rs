@@ -985,8 +985,12 @@ async fn remove_mcp_server(
 
 /// The UI's origin for the callback: the request's, else `[api]
 /// ui_hostname`'s.
-fn redirect_uri(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
-    let origin = match state.auth.origin(headers) {
+fn redirect_uri(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &Principal,
+) -> Result<String, ApiError> {
+    let origin = match state.auth.origin_for(headers, principal.trusted_local_ui()) {
         Ok(o) => o.url.origin().ascii_serialization(),
         Err(_) => match &state.auth.ui_hostname {
             Some(h) => format!("https://{h}"),
@@ -1047,7 +1051,7 @@ async fn connect_mcp_server(
         .map_err(|e| upstream(&s, e))?;
     // Distinct redirects prevent authorization-server mix-up even for issuers
     // that do not implement RFC 9207. Manual clients must register this exact URI.
-    let mut redirect = url::Url::parse(&redirect_uri(&state, &headers)?)
+    let mut redirect = url::Url::parse(&redirect_uri(&state, &headers, &principal)?)
         .map_err(|_| bad("invalid redirect URI"))?;
     redirect
         .query_pairs_mut()

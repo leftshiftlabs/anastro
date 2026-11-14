@@ -1,8 +1,7 @@
 import { expect, test } from "@playwright/test";
-import { PORT, sql, welcomed } from "./stack";
+import { sql, UI, UI_HOST, welcomed } from "./stack";
 
-// Passkeys are for a hostname, so this runs at localhost rather than 127.0.0.1.
-const UI = `http://localhost:${PORT}`;
+const RP_ID = UI_HOST;
 
 test("register a passkey, confirm it's you with it, sign in with it, and invite someone", async ({ page, browser }) => {
   const errors: string[] = [];
@@ -39,18 +38,21 @@ test("register a passkey, confirm it's you with it, sign in with it, and invite 
   await nav.getByRole("link", { name: "Settings" }).click();
   await page.getByRole("textbox", { name: "Passkey name" }).fill("Virtual key");
   await page.getByRole("button", { name: "Add a passkey" }).click();
-  await expect(page.getByTestId("passkey-Virtual key")).toContainText("localhost");
+  await expect(page.getByTestId("passkey-Virtual key")).toContainText(RP_ID);
   expect(sql("select count(*) from auth.passkeys")).toBe("1");
+  expect(sql("select distinct rp_id from auth.passkeys")).toBe(RP_ID);
 
   // Minutes later, approving another browser wants a fresh sign-in: the
   // passkey confirms it, and the approval goes through.
-  const login = await (
-    await fetch(`${UI}/v1/auth/web-logins`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "Firefox on e2e" }),
-    })
-  ).json();
+  const login = await page.evaluate(async () =>
+    (
+      await fetch("/v1/auth/web-logins", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Firefox on e2e" }),
+      })
+    ).json(),
+  );
   sql("update auth.web_sessions set auth_at = now() - interval '10 minutes' where revoked_at is null");
   await page.getByRole("link", { name: "Devices & sessions" }).click();
   await page.getByRole("textbox", { name: "Code" }).fill(login.code);
@@ -66,13 +68,17 @@ test("register a passkey, confirm it's you with it, sign in with it, and invite 
     "passkey",
   );
 
-  // Signed out, the passkey alone signs back in: no username.
+  // Signed out, the passkey alone signs back in at the configured HTTPS UI.
+  expect((await page.context().cookies(UI)).some((cookie) => cookie.name === "anastro_session")).toBe(true);
   await nav.getByRole("button", { name: /Sign out/ }).click();
   await expect(page).toHaveURL(/\/sign-in$/);
+  expect((await page.context().cookies(UI)).some((cookie) => cookie.name === "anastro_session")).toBe(false);
   await page.getByRole("button", { name: /Sign in with a passkey/ }).click();
   await expect(page).toHaveURL(`${UI}/`, { timeout: 10_000 });
   await expect(nav.getByRole("button", { name: /Sign out/ })).toBeVisible();
-  expect(sql("select approved_by from auth.web_sessions where revoked_at is null")).toBe("passkey:Virtual key");
+  expect(
+    sql("select approved_by from auth.web_sessions where revoked_at is null and approved_by like 'passkey:%'"),
+  ).toBe("passkey:Virtual key");
 
   // Fresh from a passkey, invite someone to a shared org; they accept in
   // another browser with a passkey of their own.

@@ -15,19 +15,28 @@ use webauthn_rs::{Webauthn, WebauthnBuilder};
 use super::{access, oidc};
 use crate::ApiError;
 
-const LOCAL_PROXY_PREFIX: &str = "anastro-";
-const LOCAL_PROXY_SUFFIX: &str = ".localhost";
+const LOCAL_PROXY_SUFFIX: &str = ".anastro.localhost";
 const LOCAL_PROXY_NONCE_LEN: usize = 32;
+const LOCAL_PROXY_RP_ID: &str = "anastro.localhost";
+
+/// Proof that the auth gate identified an enrolled device on this request.
+/// Only the parent auth module can mint it.
+#[derive(Clone, Copy)]
+pub(crate) struct TrustedLocalUi(());
+
+impl TrustedLocalUi {
+    pub(super) fn enrolled_device() -> Self {
+        Self(())
+    }
+}
 
 pub(super) fn local_proxy_hostname(name: &str) -> bool {
-    name.strip_prefix(LOCAL_PROXY_PREFIX)
-        .and_then(|name| name.strip_suffix(LOCAL_PROXY_SUFFIX))
-        .is_some_and(|nonce| {
-            nonce.len() == LOCAL_PROXY_NONCE_LEN
-                && nonce
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+    name.strip_suffix(LOCAL_PROXY_SUFFIX).is_some_and(|nonce| {
+        nonce.len() == LOCAL_PROXY_NONCE_LEN
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// What `machined` renders for `apid` from `[auth]`, `[api] ui_hostname`
@@ -111,7 +120,9 @@ pub struct WebAuth {
     pub step_up: Duration,
     pub passkeys: bool,
     /// `[api] ui_hostname`: passkeys there are for it, and OIDC redirects
-    /// back to it. `localhost` (for `anastroctl ui`) works besides.
+    /// back to it. Local proxies use `anastro.localhost` for passkeys and
+    /// redirect OIDC to their exact randomized origin, but only after an
+    /// enrolled device authenticated the proxy request.
     pub ui_hostname: Option<String>,
     pub oidc: Vec<Arc<oidc::Provider>>,
     /// The longest API token (§18.4).
@@ -188,32 +199,44 @@ impl WebAuth {
         self.oidc.iter().find(|p| p.config.name == name)
     }
 
-    /// The UI origin a browser request came from: the UI's hostname over
-    /// HTTPS, `localhost`, or an anastroctl-generated hostname below
-    /// `.localhost`. OIDC redirects to the exact origin. Random local proxy
-    /// hostnames share the `localhost` passkey RP ID so passkeys survive proxy
-    /// restarts.
-    pub fn origin(&self, headers: &HeaderMap) -> Result<UiOrigin, ApiError> {
-        let host = headers
+    /// The UI origin a browser request came from. The configured public UI is
+    /// trusted by configuration. A randomized local origin is trusted only
+    /// when an enrolled device carried the request, as the CLI and desktop
+    /// proxies do. Local origins use the stable `anastro.localhost` passkey RP
+    /// ID while keeping an exact randomized browser origin. A hostname that
+    /// merely looks random proves nothing.
+    pub(crate) fn origin_for(
+        &self,
+        headers: &HeaderMap,
+        trusted_local_proxy: Option<TrustedLocalUi>,
+    ) -> Result<UiOrigin, ApiError> {
+        let raw_host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+            .unwrap_or_default();
+        let host = raw_host.to_ascii_lowercase();
         let name = match host.rsplit_once(':') {
             Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
                 name
             }
             _ => host.as_str(),
         };
-        let local_proxy = local_proxy_hostname(name);
-        let url = if name == "localhost" || local_proxy {
+        let exact_local_port = host.rsplit_once(':').is_some_and(|(_, port)| {
+            port.parse::<u16>()
+                .is_ok_and(|parsed| parsed != 0 && parsed.to_string() == port)
+        });
+        let local_proxy = trusted_local_proxy.is_some()
+            && raw_host == host
+            && exact_local_port
+            && local_proxy_hostname(name);
+        let url = if local_proxy {
             format!("http://{host}")
         } else if self.ui_hostname.as_deref() == Some(name) && name == host {
             format!("https://{host}")
         } else {
             let at = match &self.ui_hostname {
-                Some(h) => format!("https://{h} or http://localhost"),
-                None => "http://localhost (set [api] ui_hostname for another)".into(),
+                Some(h) => format!("https://{h} or a trusted local UI proxy"),
+                None => "a trusted local UI proxy (set [api] ui_hostname for HTTPS access)".into(),
             };
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -222,10 +245,37 @@ impl WebAuth {
         };
         let url = Url::parse(&url)
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unusable Host header"))?;
+        let exact = url.as_str().strip_suffix('/').unwrap_or(url.as_str());
+        if headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|given| !given.eq_ignore_ascii_case(exact))
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "use the UI's exact origin",
+            ));
+        }
         Ok(UiOrigin {
-            rp_id: if local_proxy { "localhost" } else { name }.to_owned(),
+            rp_id: if local_proxy { LOCAL_PROXY_RP_ID } else { name }.to_owned(),
             url,
         })
+    }
+
+    /// The configured public HTTPS UI origin. Local UI origins need the
+    /// explicit enrolled-device trust passed to [`Self::origin_for`].
+    pub fn origin(&self, headers: &HeaderMap) -> Result<UiOrigin, ApiError> {
+        self.origin_for(headers, None)
+    }
+
+    /// Whether a browser session cookie may authenticate this direct HTTP
+    /// request. Local proxies authenticate upstream as devices and strip
+    /// browser cookies, so sessions belong only to the configured HTTPS UI.
+    pub fn accepts_session(&self, headers: &HeaderMap) -> bool {
+        let Ok(origin) = self.origin(headers) else {
+            return false;
+        };
+        origin.url.scheme() == "https"
     }
 
     /// Passkeys at `origin`.
@@ -259,8 +309,8 @@ impl WebAuth {
 /// Where the UI is, as the browser sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiOrigin {
-    /// The WebAuthn relying party ID: the hostname, or `localhost` for a
-    /// randomized anastroctl proxy hostname.
+    /// The WebAuthn relying party ID: the hostname, or `anastro.localhost`
+    /// for a randomized anastroctl proxy hostname.
     pub rp_id: String,
     /// The exact browser origin.
     pub url: Url,
@@ -277,11 +327,13 @@ mod tests {
     }
 
     #[test]
-    fn random_local_proxy_origins_keep_the_localhost_passkey_rp() {
+    fn random_local_proxy_origins_share_a_valid_stable_passkey_rp() {
         let auth = WebAuth::default();
-        let host = "anastro-0123456789abcdef0123456789abcdef.localhost:49152";
-        let origin = auth.origin(&at(host)).unwrap();
-        assert_eq!(origin.rp_id, "localhost");
+        let host = "0123456789abcdef0123456789abcdef.anastro.localhost:49152";
+        let origin = auth
+            .origin_for(&at(host), Some(TrustedLocalUi::enrolled_device()))
+            .unwrap();
+        assert_eq!(origin.rp_id, "anastro.localhost");
         assert_eq!(origin.url.as_str(), format!("http://{host}/"));
         assert!(auth.webauthn(&origin).is_ok());
     }
@@ -290,22 +342,95 @@ mod tests {
     fn local_proxy_origin_format_does_not_admit_arbitrary_localhost_names() {
         let auth = WebAuth::default();
         for host in [
+            "0123456789abcdef0123456789abcdef.anastro.localhost",
+            "0123456789abcdef0123456789abcdef.anastro.localhost:0",
+            "0123456789abcdef0123456789abcdef.anastro.localhost:049152",
+            "0123456789abcdef0123456789abcdef.anastro.localhost:65536",
+            "0123456789abcdef0123456789abcdef.anastro.localhost.:49152",
+            "%30%31%32%33%34%35%36%37%38%39abcdef0123456789abcdef.anastro.localhost:49152",
+            "xn--0123456789abcdef0123456789abcdef.anastro.localhost:49152",
+            "anastro.localhost:49152",
+            "localhost:49152",
             "other.localhost:49152",
-            "anastro-0123456789abcdef.localhost:49152",
-            "anastro-0123456789abcdef0123456789abcdef0.localhost:49152",
-            "anastro-0123456789abcdef0123456789abcdeg.localhost:49152",
-            "anastro-0123456789abcdef0123456789abcdef.localhost.evil:49152",
-            "xanastro-0123456789abcdef0123456789abcdef.localhost:49152",
+            "localhost.localdomain:49152",
+            "ip6-localhost:49152",
+            "127.0.0.1:49152",
+            "127.1:49152",
+            "[::1]:49152",
+            "anastro-0123456789abcdef0123456789abcdef.localhost:49152",
+            "0123456789abcdef.anastro.localhost:49152",
+            "0123456789abcdef0123456789abcdef0.anastro.localhost:49152",
+            "0123456789abcdef0123456789abcdeg.anastro.localhost:49152",
+            "0123456789ABCDEF0123456789ABCDEF.anastro.localhost:49152",
+            "0123456789abcdef0123456789abcdef.anastro.localhost.evil:49152",
+            "x0123456789abcdef0123456789abcdef.anastro.localhost:49152",
+            "attacker@0123456789abcdef0123456789abcdef.anastro.localhost:49152",
         ] {
-            assert!(auth.origin(&at(host)).is_err(), "{host}");
+            assert!(
+                auth.origin_for(&at(host), Some(TrustedLocalUi::enrolled_device()))
+                    .is_err(),
+                "{host}"
+            );
         }
+    }
+
+    #[test]
+    fn random_local_proxy_origin_needs_an_authenticated_proxy() {
+        let auth = WebAuth::default();
+        let host = "0123456789abcdef0123456789abcdef.anastro.localhost:49152";
+        assert!(auth.origin(&at(host)).is_err());
+        assert!(!auth.accepts_session(&at(host)));
+        assert!(auth.origin(&at("localhost:7443")).is_err());
+        assert!(!auth.accepts_session(&at("localhost:7443")));
+    }
+
+    #[test]
+    fn local_proxy_origin_checks_the_exact_scheme_host_and_port() {
+        let auth = WebAuth::default();
+        let host = "0123456789abcdef0123456789abcdef.anastro.localhost:49152";
+        let trust = || Some(TrustedLocalUi::enrolled_device());
+
+        let mut exact = at(host);
+        exact.insert(header::ORIGIN, format!("http://{host}").parse().unwrap());
+        assert!(auth.origin_for(&exact, trust()).is_ok());
+
+        for origin in [
+            "http://0123456789abcdef0123456789abcdef.anastro.localhost:49153",
+            "https://0123456789abcdef0123456789abcdef.anastro.localhost:49152",
+            "http://fedcba9876543210fedcba9876543210.anastro.localhost:49152",
+            "http://0123456789abcdef0123456789abcdef.anastro.localhost",
+            "null",
+        ] {
+            let mut headers = at(host);
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(auth.origin_for(&headers, trust()).is_err(), "{origin}");
+        }
+    }
+
+    #[test]
+    fn sessions_belong_only_to_the_configured_https_origin() {
+        let auth = WebAuth {
+            ui_hostname: Some("ui.example.com".into()),
+            ..Default::default()
+        };
+        assert!(auth.accepts_session(&at("ui.example.com")));
+
+        let mut same = at("ui.example.com");
+        same.insert(header::ORIGIN, "https://ui.example.com".parse().unwrap());
+        assert!(auth.accepts_session(&same));
+
+        let mut wrong = at("ui.example.com");
+        wrong.insert(header::ORIGIN, "http://ui.example.com".parse().unwrap());
+        assert!(!auth.accepts_session(&wrong));
     }
 
     #[test]
     fn oidc_uses_the_exact_random_proxy_origin() {
         let auth = WebAuth::default();
-        let host = "anastro-fedcba9876543210fedcba9876543210.localhost:54321";
-        let origin = auth.origin(&at(host)).unwrap();
+        let host = "fedcba9876543210fedcba9876543210.anastro.localhost:54321";
+        let origin = auth
+            .origin_for(&at(host), Some(TrustedLocalUi::enrolled_device()))
+            .unwrap();
         assert_eq!(
             origin.url.join("/v1/auth/oidc/callback").unwrap().as_str(),
             format!("http://{host}/v1/auth/oidc/callback")

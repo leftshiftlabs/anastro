@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
-const HOST: &str = "localhost:7443";
-const ORIGIN: &str = "http://localhost:7443";
+const HOST: &str = "ui.example.test";
+const ORIGIN: &str = "https://ui.example.test";
 const STEP_UP: &str = "urn:anastro:problem:step-up-required";
 
 struct Api(Router);
@@ -36,6 +36,7 @@ struct Call<'a> {
     peer: Option<EndpointId>,
     cookie: Option<&'a str>,
     host: Option<&'a str>,
+    origin: Option<&'a str>,
     body: Option<Value>,
     access: Option<&'a str>,
     client: Option<SocketAddr>,
@@ -43,8 +44,9 @@ struct Call<'a> {
 }
 
 impl Api {
-    fn new(pool: PgPool, auth: WebAuth) -> Self {
+    fn new(pool: PgPool, mut auth: WebAuth) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
+        auth.ui_hostname.get_or_insert_with(|| HOST.to_owned());
         Self(app(
             AppState {
                 db: Some(pool.into()),
@@ -70,6 +72,9 @@ impl Api {
         }
         if let Some(cookie) = c.cookie {
             req = req.header(header::COOKIE, cookie);
+        }
+        if let Some(origin) = c.origin {
+            req = req.header(header::ORIGIN, origin);
         }
         if let Some(assertion) = c.access {
             req = req.header("cf-access-jwt-assertion", assertion);
@@ -309,6 +314,173 @@ async fn admin(pool: &PgPool) -> (EndpointId, uuid::Uuid) {
     (device, id)
 }
 
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn loopback_hosts_cannot_issue_or_replay_browser_sessions(pool: PgPool) {
+    let (device, _) = admin(&pool).await;
+    let api = Api::new(pool, WebAuth::default());
+    let random_host = "0123456789abcdef0123456789abcdef.anastro.localhost:7443";
+    let random_origin = "http://0123456789abcdef0123456789abcdef.anastro.localhost:7443";
+
+    let (status, _, me) = api
+        .call(
+            Method::GET,
+            "/v1/auth/whoami",
+            Call {
+                peer: Some(device),
+                host: Some("localhost:7443"),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "non-browser device API request");
+    assert_eq!(me["name"], "admin");
+
+    for host in [
+        random_host,
+        "anastro.localhost:7443",
+        "0123456789abcdef0123456789abcdef.anastro.localhost.:7443",
+        "%30%31%32%33%34%35%36%37%38%39abcdef0123456789abcdef.anastro.localhost:7443",
+        "localhost:7443",
+        "localhost.localdomain:7443",
+        "127.0.0.1:7443",
+        "[::1]:7443",
+    ] {
+        let (status, headers, _) = api
+            .call(
+                Method::POST,
+                "/v1/auth/web-logins",
+                Call {
+                    host: Some(host),
+                    body: Some(json!({ "name": "untrusted browser" })),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{host}");
+        assert!(!headers.contains_key(header::SET_COOKIE), "{host}");
+    }
+
+    for origin in [None, Some(random_origin)] {
+        let (status, headers, _) = api
+            .call(
+                Method::POST,
+                "/v1/auth/passkeys/sign-ins",
+                Call {
+                    host: Some(random_host),
+                    origin,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "direct: {origin:?}");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+    }
+
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            "/v1/auth/passkeys/sign-ins",
+            Call {
+                peer: Some(device),
+                host: Some(random_host),
+                origin: Some(random_origin),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "trusted device proxy origin");
+
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            "/v1/auth/passkeys/sign-ins",
+            Call {
+                peer: Some(device),
+                host: Some(random_host),
+                origin: Some("http://0123456789abcdef0123456789abcdef.anastro.localhost:7444"),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "wrong proxy port");
+
+    let (status, _, login) = api
+        .call(
+            Method::POST,
+            "/v1/auth/web-logins",
+            Call {
+                peer: Some(device),
+                host: Some(random_host),
+                origin: Some(random_origin),
+                body: Some(json!({ "name": "proxied browser" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "trusted proxy web login");
+    let (status, ..) = api
+        .call(
+            Method::POST,
+            "/v1/auth/web-logins/approve",
+            Call {
+                peer: Some(device),
+                body: Some(json!({ "code": login["code"] })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/web-logins/complete",
+            Call {
+                peer: Some(device),
+                host: Some(random_host),
+                origin: Some(random_origin),
+                body: Some(json!({ "secret": login["secret"] })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let set = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict"));
+    assert!(!set.contains("Secure"));
+    assert!(!set.contains("Domain="));
+    let local_cookie = session_cookie(&headers).expect("local upstream session cookie");
+
+    for origin in [None, Some(random_origin)] {
+        let (status, _, _) = api
+            .call(
+                Method::GET,
+                "/v1/auth/whoami",
+                Call {
+                    cookie: Some(&local_cookie),
+                    host: Some(random_host),
+                    origin,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "raw replay: {origin:?}");
+    }
+
+    let cookie = api.device_code_session(device).await;
+    let (status, _, me) = api
+        .call(
+            Method::GET,
+            "/v1/auth/whoami",
+            Call {
+                cookie: Some(&cookie),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["name"], "admin");
+}
+
 async fn age_sessions(pool: &PgPool) {
     sqlx::query("update auth.web_sessions set auth_at = now() - interval '10 minutes'")
         .execute(pool)
@@ -522,7 +694,7 @@ async fn passkeys_sign_in_and_step_up(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::OK, "{ch}");
     let pk = &ch["options"]["publicKey"];
-    assert_eq!(pk["rp"]["id"], "localhost");
+    assert_eq!(pk["rp"]["id"], HOST);
     assert_eq!(pk["authenticatorSelection"]["residentKey"], "required");
     assert_eq!(pk["user"]["id"], B64.encode(admin.as_bytes()));
     let mut laptop = Authenticator::new();
@@ -532,7 +704,7 @@ async fn passkeys_sign_in_and_step_up(pool: PgPool) {
     stolen["response"]["clientDataJSON"] = json!(B64.encode(&Authenticator::client_data(
         "webauthn.create",
         &pk["challenge"],
-        "http://evil.localhost:7443"
+        "https://evil.example.test"
     )));
     let (status, ..) = api
         .post(
@@ -553,7 +725,7 @@ async fn passkeys_sign_in_and_step_up(pool: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, body) = register(&api, Some(&cookie), None, &mut laptop, "MacBook").await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["rp_id"], "localhost");
+    assert_eq!(body["rp_id"], HOST);
 
     // Several per user, from a device too; the first is excluded from
     // registering twice.
@@ -657,7 +829,11 @@ async fn passkeys_sign_in_and_step_up(pool: PgPool) {
     assert_eq!(signed_in["name"], "admin");
     let set = headers[header::SET_COOKIE].to_str().unwrap();
     assert!(
-        set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+        set.contains("Path=/")
+            && set.contains("HttpOnly")
+            && set.contains("SameSite=Strict")
+            && set.contains("Secure")
+            && !set.contains("Domain="),
         "{set}"
     );
     let cookie = session_cookie(&headers).unwrap();
@@ -959,7 +1135,9 @@ async fn start_oidc(api: &Api, path: &str, cookie: Option<&str>, return_to: &str
     assert!(
         set.contains("SameSite=Lax")
             && set.contains("Path=/v1/auth/oidc/callback")
-            && set.contains("HttpOnly"),
+            && set.contains("HttpOnly")
+            && set.contains("Secure")
+            && !set.contains("Domain="),
         "{set}"
     );
     let url = body["url"].as_str().unwrap().to_owned();
@@ -1038,7 +1216,11 @@ async fn oidc_finish(
         .find(|v| v.starts_with("anastro_oidc_finish="))
         .expect("a finish cookie");
     assert!(
-        set.contains("Path=/v1/auth/oidc/finish") && set.contains("HttpOnly"),
+        set.contains("Path=/v1/auth/oidc/finish")
+            && set.contains("SameSite=Lax")
+            && set.contains("HttpOnly")
+            && set.contains("Secure")
+            && !set.contains("Domain="),
         "{set}"
     );
     assert!(

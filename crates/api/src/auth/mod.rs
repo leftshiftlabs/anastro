@@ -156,6 +156,21 @@ impl From<anastro_db::orgs::ServiceAccount> for Principal {
 }
 
 impl Principal {
+    /// Whether this request came from an enrolled device that may front a
+    /// randomized local UI origin. Web sessions and bearer tokens never grant
+    /// this trust.
+    pub(crate) fn trusted_local_ui(&self) -> Option<web::TrustedLocalUi> {
+        matches!(
+            self,
+            Self::User {
+                device,
+                token: None,
+                ..
+            } if device.parse::<EndpointId>().is_ok()
+        )
+        .then(web::TrustedLocalUi::enrolled_device)
+    }
+
     /// `user:<id>`, `service_account:<id>`, ...: how events name who acted.
     pub fn subject(&self) -> String {
         match self {
@@ -333,10 +348,10 @@ async fn authorize(
     let cookie = (bearer.is_none() && peer.is_none())
         .then(|| session::token(req.headers()))
         .flatten();
-    if cookie.is_some() && !session::same_origin(req.headers()) {
+    if cookie.is_some() && !gate.web.accepts_session(req.headers()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "a web session works only from the UI's own origin",
+            "a web session works only at the configured HTTPS UI origin",
         ));
     }
     let (principal, freshness) = if req.extensions().get::<AgentsSocket>().is_some() {

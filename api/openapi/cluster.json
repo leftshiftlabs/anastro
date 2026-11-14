@@ -19394,7 +19394,7 @@
           },
           "rp_id": {
             "type": "string",
-            "description": "The hostname it works at: the UI's, or `localhost`."
+            "description": "The RP ID it works at: the configured UI's hostname or the local proxy\nparent `anastro.localhost`."
           }
         }
       },

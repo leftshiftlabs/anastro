@@ -46,8 +46,13 @@ pub fn router() -> OpenApiRouter<AppState> {
 )]
 async fn start_web_login(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
     Json(req): Json<StartWebLogin>,
 ) -> Result<(StatusCode, Json<WebLogin>), ApiError> {
+    state
+        .auth
+        .origin_for(&headers, principal.trusted_local_ui())?;
     let name = browser_name(req.name.as_deref())?;
     match sessions::start_web_login(db(&state)?, &name).await? {
         sessions::StartWebLogin::Started {
@@ -86,6 +91,9 @@ async fn complete_web_login(
     headers: HeaderMap,
     Json(req): Json<CompleteWebLogin>,
 ) -> Result<Response, ApiError> {
+    state
+        .auth
+        .origin_for(&headers, principal.trusted_local_ui())?;
     let status = |status| Json(WebLoginState { status });
     Ok(
         match sessions::complete_web_login(db(&state)?, &req.secret, state.auth.lifetimes).await? {

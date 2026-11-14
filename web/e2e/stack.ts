@@ -3,7 +3,9 @@
 // sidecar beside it (§14.9). Playwright runs this before the tests and the
 // function it returns after them.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +13,9 @@ import type { BrowserContext } from "@playwright/test";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 export const PORT = Number(process.env.E2E_APID_PORT ?? 7543);
+export const UI_HOST = process.env.E2E_UI_HOST ?? "ui.anastro.test";
+export const UI_TLS_PORT = Number(process.env.E2E_UI_TLS_PORT ?? 7544);
+export const UI = `https://${UI_HOST}`;
 const AGENTS_PORT = Number(process.env.E2E_AGENTS_PORT ?? 7545);
 export const DATABASE = "anastro_web_e2e";
 // The Postgres `just db-up` runs, or the one `DATABASE_URL` names (as `just test` does).
@@ -53,6 +58,16 @@ export default async function stack() {
   execFileSync("dropdb", [...pg, "--if-exists", "--force", DATABASE]);
   execFileSync("createdb", [...pg, DATABASE]);
   writeFileSync(join(tmp, "bootstrap-admin"), ADMIN_DEVICE);
+  writeFileSync(
+    join(tmp, "auth.json"),
+    JSON.stringify({
+      passkeys: true,
+      session_idle_secs: 2 * 60 * 60,
+      session_max_secs: 7 * 24 * 60 * 60,
+      step_up_secs: 5 * 60,
+      ui_hostname: UI_HOST,
+    }),
+  );
 
   const children: ChildProcess[] = [];
   const run = (name: string, cmd: string, args: string[], env: Record<string, string> = {}, cwd = root) => {
@@ -72,6 +87,8 @@ export default async function stack() {
     join(root, "web/dist"),
     "--bootstrap-admin-file",
     join(tmp, "bootstrap-admin"),
+    "--auth-config",
+    join(tmp, "auth.json"),
     "--agents-url",
     `http://127.0.0.1:${AGENTS_PORT}`,
     "--agents-token",
@@ -82,6 +99,59 @@ export default async function stack() {
   const apid = `http://127.0.0.1:${PORT}`;
   await until("apid", async () => (await fetch(`${apid}/healthz`)).ok);
   await until("the first admin", async () => sql("select count(*) from auth.users") === "1");
+
+  const key = join(tmp, "ui.key");
+  const cert = join(tmp, "ui.crt");
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", `/CN=${UI_HOST}`, "-keyout", key, "-out", cert],
+    { stdio: "ignore" },
+  );
+  const https: HttpsServer = createHttpsServer(
+    { key: readFileSync(key), cert: readFileSync(cert) },
+    (req, res) => {
+      const upstream = httpRequest(
+        {
+          hostname: "127.0.0.1",
+          port: PORT,
+          method: req.method,
+          path: req.url,
+          headers: req.headers,
+        },
+        (response) => {
+          res.writeHead(response.statusCode ?? 502, response.statusMessage, response.headers);
+          response.pipe(res);
+        },
+      );
+      upstream.on("error", (error) => res.destroy(error));
+      req.pipe(upstream);
+    },
+  );
+  https.on("upgrade", (req, socket, head) => {
+    const upstream = httpRequest({
+      hostname: "127.0.0.1",
+      port: PORT,
+      method: req.method,
+      path: req.url,
+      headers: req.headers,
+    });
+    upstream.on("upgrade", (response, upstreamSocket, upstreamHead) => {
+      socket.write(`HTTP/1.1 ${response.statusCode} ${response.statusMessage}\r\n`);
+      for (let i = 0; i < response.rawHeaders.length; i += 2) {
+        socket.write(`${response.rawHeaders[i]}: ${response.rawHeaders[i + 1]}\r\n`);
+      }
+      socket.write("\r\n");
+      if (upstreamHead.length > 0) socket.write(upstreamHead);
+      if (head.length > 0) upstreamSocket.write(head);
+      upstreamSocket.pipe(socket).pipe(upstreamSocket);
+    });
+    upstream.on("error", (error) => socket.destroy(error));
+    upstream.end();
+  });
+  await new Promise<void>((resolve, reject) => {
+    https.once("error", reject);
+    https.listen(UI_TLS_PORT, "127.0.0.1", resolve);
+  });
   // Its build (`pnpm build` in agents/), on the Node running this.
   run(
     "agents",
@@ -99,6 +169,9 @@ export default async function stack() {
   await until("the agents sidecar", async () => (await fetch(`http://127.0.0.1:${AGENTS_PORT}/healthz`)).ok);
 
   return async () => {
+    await new Promise<void>((resolve, reject) =>
+      https.close((error) => (error ? reject(error) : resolve())),
+    );
     for (const c of children) c.kill("SIGTERM");
     await Promise.all(children.map((c) => new Promise((r) => (c.exitCode !== null ? r(null) : c.once("exit", r)))));
     execFileSync("dropdb", [...pg, "--if-exists", "--force", DATABASE]);

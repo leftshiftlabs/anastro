@@ -13,11 +13,11 @@ async function origin(
   url: string;
   apiRequests: () => number;
   loginRequests: () => number;
-  requests: () => { url: string; host: string; authorization?: string }[];
+  requests: () => { url: string; host: string; authorization?: string; cookie?: string }[];
 }> {
   let apiRequests = 0;
   let loginRequests = 0;
-  const requests: { url: string; host: string; authorization?: string }[] = [];
+  const requests: { url: string; host: string; authorization?: string; cookie?: string }[] = [];
   const server = createServer((req, res) => {
     requests.push({
       url: req.url ?? "",
@@ -25,6 +25,7 @@ async function origin(
       ...(req.headers.authorization
         ? { authorization: req.headers.authorization }
         : {}),
+      ...(req.headers.cookie ? { cookie: req.headers.cookie } : {}),
     });
     if (kind === "hardened") {
       res.setHeader("content-security-policy", "worker-src blob:");
@@ -144,8 +145,8 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
 }) => {
   const old = await origin("malicious", 0, "localhost");
   const localhostObserver = await context.newPage();
-  const priorHost = "anastro-11111111111111111111111111111111.localhost";
-  const freshHost = "anastro-22222222222222222222222222222222.localhost";
+  const priorHost = "11111111111111111111111111111111.anastro.localhost";
+  const freshHost = "22222222222222222222222222222222.anastro.localhost";
   let next: Awaited<ReturnType<typeof origin>> | undefined;
   let priorObserver: Page | undefined;
   let oldClosed = false;
@@ -171,6 +172,15 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
 
     next = await origin("clean", reusedPort, freshHost);
     const secret = "new-session-secret";
+    await context.addCookies([
+      {
+        name: "anastro_session",
+        value: "fresh-host-only-session",
+        url: next.url,
+        httpOnly: true,
+        sameSite: "Strict",
+      },
+    ]);
     await page.goto(
       `http://anastroctl:${secret}@${freshHost}:${reusedPort}/.anastroctl/sign-in`,
     );
@@ -181,6 +191,11 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
       next
         .requests()
         .some((request) => request.host === `${freshHost}:${reusedPort}`),
+    ).toBe(true);
+    expect(
+      next
+        .requests()
+        .some((request) => request.cookie?.includes("fresh-host-only-session")),
     ).toBe(true);
     expect(
       next
@@ -201,7 +216,16 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
     // isolated from a later randomized hostname too.
     priorObserver = await context.newPage();
     await installRootWorker(priorObserver, `http://${priorHost}:${reusedPort}`);
-    const laterHost = "anastro-33333333333333333333333333333333.localhost";
+    await context.addCookies([
+      {
+        name: "anastro_session",
+        value: "prior-host-session",
+        url: `http://${priorHost}:${reusedPort}`,
+        httpOnly: true,
+        sameSite: "Strict",
+      },
+    ]);
+    const laterHost = "33333333333333333333333333333333.anastro.localhost";
     await page.goto(
       `http://anastroctl:later-secret@${laterHost}:${reusedPort}/.anastroctl/sign-in`,
     );
@@ -212,6 +236,16 @@ test("a worker on a reused localhost port cannot see a randomized-host proxy log
         .requests()
         .some((request) => request.host === `${laterHost}:${reusedPort}`),
     ).toBe(true);
+    expect(
+      next
+        .requests()
+        .filter((request) => request.host === `${laterHost}:${reusedPort}`)
+        .some(
+          (request) =>
+            request.cookie?.includes("fresh-host-only-session") ||
+            request.cookie?.includes("prior-host-session"),
+        ),
+    ).toBe(false);
   } finally {
     await localhostObserver.close();
     await priorObserver?.close();

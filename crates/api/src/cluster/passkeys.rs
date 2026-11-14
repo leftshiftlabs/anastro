@@ -100,8 +100,11 @@ fn info(p: anastro_db::passkeys::Passkey) -> PasskeyInfo {
 pub(super) fn webauthn(
     state: &AppState,
     headers: &HeaderMap,
+    principal: &Principal,
 ) -> Result<(UiOrigin, Webauthn), ApiError> {
-    let origin = state.auth.origin(headers)?;
+    let origin = state
+        .auth
+        .origin_for(headers, principal.trusted_local_ui())?;
     let wa = state.auth.webauthn(&origin)?;
     Ok((origin, wa))
 }
@@ -145,7 +148,7 @@ async fn start_passkey_registration(
     headers: HeaderMap,
 ) -> Result<Json<PasskeyChallenge>, ApiError> {
     let (id, name) = user(&principal)?;
-    let (origin, wa) = webauthn(&state, &headers)?;
+    let (origin, wa) = webauthn(&state, &headers, &principal)?;
     let db = db(&state)?;
     let exclude = passkeys::list(db, id, Some(&origin.rp_id))
         .await?
@@ -199,7 +202,7 @@ async fn finish_passkey_registration(
 ) -> Result<(StatusCode, Json<PasskeyInfo>), ApiError> {
     let (id, _) = user(&principal)?;
     let name = passkey_name(req.name.as_deref())?;
-    let (origin, wa) = webauthn(&state, &headers)?;
+    let (origin, wa) = webauthn(&state, &headers, &principal)?;
     let db = db(&state)?;
     let challenge = passkeys::take_challenge(db, req.challenge, Ceremony::Register)
         .await?
@@ -311,10 +314,13 @@ async fn remove_passkey(
 )]
 async fn start_passkey_sign_in(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Extension(source): Extension<FlowSource>,
     headers: HeaderMap,
 ) -> Result<Json<PasskeyChallenge>, ApiError> {
-    let origin = state.auth.origin(&headers)?;
+    let origin = state
+        .auth
+        .origin_for(&headers, principal.trusted_local_ui())?;
     let db = db(&state)?;
     let challenge = passkeys::reserve_sign_in(db, &origin.rp_id, source.0)
         .await?
@@ -410,7 +416,7 @@ async fn finish_passkey_sign_in(
     Json(req): Json<UsePasskey>,
 ) -> Result<Response, ApiError> {
     let browser = browser_name(req.name.as_deref())?;
-    let (origin, wa) = webauthn(&state, &headers)?;
+    let (origin, wa) = webauthn(&state, &headers, &principal)?;
     let db = db(&state)?;
     let challenge = passkeys::take_challenge(db, req.challenge, Ceremony::SignIn)
         .await?
@@ -473,7 +479,7 @@ async fn start_passkey_reauth(
             "only a web session re-authenticates: a device proves itself on every request",
         )
     })?;
-    let (origin, wa) = webauthn(&state, &headers)?;
+    let (origin, wa) = webauthn(&state, &headers, &principal)?;
     let db = db(&state)?;
     let mine: Vec<Passkey> = passkeys::list(db, id, Some(&origin.rp_id))
         .await?
@@ -540,7 +546,7 @@ async fn finish_passkey_reauth(
 ) -> Result<Json<SignedIn>, ApiError> {
     let (id, name) = user(&principal)?;
     let session = principal.web_session();
-    let (origin, wa) = webauthn(&state, &headers)?;
+    let (origin, wa) = webauthn(&state, &headers, &principal)?;
     let db = db(&state)?;
     let challenge = passkeys::take_challenge(db, req.challenge, Ceremony::Reauth)
         .await?

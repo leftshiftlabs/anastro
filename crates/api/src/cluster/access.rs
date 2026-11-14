@@ -12,8 +12,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::db;
 use super::sessions::{browser_name, leave_session, session_cookie};
+use crate::auth::Principal;
 use crate::auth::access::Access;
-use crate::auth::{Principal, session};
 use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -48,12 +48,9 @@ async fn cloudflare_access_sign_in(
             "Cloudflare Access is off ([auth.cloudflare_access])",
         )
     })?;
-    if !session::same_origin(&headers) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "sign in from the UI's own origin",
-        ));
-    }
+    state
+        .auth
+        .origin_for(&headers, principal.trusted_local_ui())?;
     let name = browser_name(req.name.as_deref())?;
     let assertion = Access::assertion(&headers).ok_or_else(|| {
         refused("no Cloudflare Access assertion: is the UI behind Cloudflare Access?")
