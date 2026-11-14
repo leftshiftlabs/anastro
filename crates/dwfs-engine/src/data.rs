@@ -17,6 +17,11 @@ use crate::model::Ino;
 
 pub(crate) struct DataFiles {
     dir: PathBuf,
+    /// Kept open so durability never depends on reopening the directory by path.
+    directory: File,
+    /// Entries created since the last successful directory fsync. This lock
+    /// stays held during that fsync so delete/recreate cannot lose a new mark.
+    pending_creations: Mutex<HashSet<Ino>>,
     open: Mutex<HashMap<Ino, Arc<File>>>,
     unsynced: Mutex<HashSet<Ino>>,
     /// Serializes dirty-set extraction with data flushes. The dirty-set lock
@@ -28,8 +33,11 @@ pub(crate) struct DataFiles {
 impl DataFiles {
     pub fn new(dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&dir)?;
+        let directory = File::open(&dir)?;
         Ok(Self {
             dir,
+            directory,
+            pending_creations: Mutex::new(HashSet::new()),
             open: Mutex::new(HashMap::new()),
             unsynced: Mutex::new(HashSet::new()),
             syncing: Mutex::new(()),
@@ -45,12 +53,23 @@ impl DataFiles {
         if let Some(f) = open.get(&ino) {
             return Ok(Some(f.clone()));
         }
-        let r = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .truncate(false)
-            .open(self.path(ino));
+        let path = self.path(ino);
+        let (r, created) = if create {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => (Ok(file), true),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    (OpenOptions::new().read(true).write(true).open(&path), false)
+                }
+                Err(error) => (Err(error), false),
+            }
+        } else {
+            (OpenOptions::new().read(true).write(true).open(&path), false)
+        };
         match r {
             Ok(f) => {
                 if open.len() >= 1024 {
@@ -59,6 +78,9 @@ impl DataFiles {
                 }
                 let f = Arc::new(f);
                 open.insert(ino, f.clone());
+                if created {
+                    self.pending_creations.lock().insert(ino);
+                }
                 Ok(Some(f))
             }
             Err(e) if e.kind() == ErrorKind::NotFound && !create => Ok(None),
@@ -120,9 +142,18 @@ impl DataFiles {
     }
 
     pub fn remove(&self, ino: Ino) {
-        self.open.lock().remove(&ino);
+        let mut open = self.open.lock();
+        open.remove(&ino);
         self.unsynced.lock().remove(&ino);
-        let _ = fs::remove_file(self.path(ino));
+        match fs::remove_file(self.path(ino)) {
+            Ok(()) => {
+                self.pending_creations.lock().remove(&ino);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                self.pending_creations.lock().remove(&ino);
+            }
+            Err(_) => {}
+        }
     }
 
     pub fn sync(&self, ino: Ino) -> Result<()> {
@@ -135,7 +166,7 @@ impl DataFiles {
             if let Some(f) = self.file(ino, false)? {
                 crate::store::sync_file_data(&f)?;
             }
-            Ok(())
+            self.sync_pending_creations()
         })();
         if result.is_err() {
             // A writer may have inserted this inode again while the flush was
@@ -165,6 +196,16 @@ impl DataFiles {
                 return Err(error);
             }
         }
+        self.sync_pending_creations()
+    }
+
+    fn sync_pending_creations(&self) -> Result<()> {
+        let mut pending = self.pending_creations.lock();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        crate::store::sync_directory(&self.directory)?;
+        pending.clear();
         Ok(())
     }
 

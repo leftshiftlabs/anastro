@@ -2928,6 +2928,21 @@ mod tests {
                 .join(self.branch.to_string())
                 .join("journal.v2")
         }
+
+        fn data_path(&self, ino: Ino) -> PathBuf {
+            self.dir
+                .path()
+                .join("volumes")
+                .join(self.branch.to_string())
+                .join("data")
+                .join(ino.to_string())
+        }
+
+        fn assert_replayed_file(&self, volume: &Volume, name: &[u8], bytes: &[u8]) {
+            let attr = volume.lookup(ROOT_INO, name).unwrap();
+            assert_eq!(attr.size, bytes.len() as u64);
+            assert_eq!(volume.read(attr.ino, 0, bytes.len() as u32).unwrap(), bytes);
+        }
     }
 
     struct ExchangeTree {
@@ -3087,6 +3102,105 @@ mod tests {
         for (name, mode, bytes) in files {
             assert_local_file(&reopened, name, mode, bytes);
         }
+    }
+
+    #[test]
+    fn fsync_retries_new_data_file_directory_sync_before_journal() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let file = volume
+            .create(ROOT_INO, b"created", Kind::File, 0o640)
+            .unwrap();
+        let bytes = b"directory entry and file contents";
+        volume.write(file.ino, 0, bytes).unwrap();
+
+        let fault = DurabilityFault::on(DurabilityOp::DirectorySync);
+        assert!(matches!(volume.fsync(file.ino), Err(Error::Io(_))));
+        assert_eq!(
+            fault.operations().last(),
+            Some(&DurabilityOp::DirectorySync)
+        );
+        drop(fault);
+
+        let retry = DurabilityFault::after(usize::MAX);
+        volume.fsync(file.ino).unwrap();
+        let operations = retry.operations();
+        drop(retry);
+        let directory_sync = operations
+            .iter()
+            .position(|operation| *operation == DurabilityOp::DirectorySync)
+            .expect("the failed directory sync must remain pending");
+        let journal_sync = operations
+            .iter()
+            .rposition(|operation| *operation == DurabilityOp::FileSync)
+            .expect("fsync must flush the journal");
+        assert!(directory_sync < journal_sync, "{operations:?}");
+
+        assert_eq!(std::fs::read(mount.data_path(file.ino)).unwrap(), bytes);
+        std::mem::forget(volume);
+        let reopened = mount.mount();
+        mount.assert_replayed_file(&reopened, b"created", bytes);
+    }
+
+    #[test]
+    fn sync_retries_multiple_creations_after_unlink_and_recreate() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+
+        let first = volume
+            .create(ROOT_INO, b"first", Kind::File, 0o600)
+            .unwrap();
+        volume.write(first.ino, 0, b"first bytes").unwrap();
+        let removed = volume
+            .create(ROOT_INO, b"recreated", Kind::File, 0o600)
+            .unwrap();
+        volume.write(removed.ino, 0, b"stale bytes").unwrap();
+        volume.unlink(ROOT_INO, b"recreated").unwrap();
+        let recreated = volume
+            .create(ROOT_INO, b"recreated", Kind::File, 0o644)
+            .unwrap();
+        volume
+            .write(recreated.ino, 0, b"replacement bytes")
+            .unwrap();
+        let third = volume
+            .create(ROOT_INO, b"third", Kind::File, 0o600)
+            .unwrap();
+        volume.write(third.ino, 0, b"third bytes").unwrap();
+
+        let fault = DurabilityFault::on(DurabilityOp::DirectorySync);
+        assert!(matches!(volume.sync(), Err(Error::Io(_))));
+        drop(fault);
+        assert!(!mount.data_path(removed.ino).exists());
+
+        let retry = DurabilityFault::after(usize::MAX);
+        volume.sync().unwrap();
+        let operations = retry.operations();
+        drop(retry);
+        assert_eq!(
+            operations
+                .iter()
+                .filter(|operation| **operation == DurabilityOp::DirectorySync)
+                .count(),
+            1,
+            "one directory fsync commits every pending creation: {operations:?}"
+        );
+        let directory_sync = operations
+            .iter()
+            .position(|operation| *operation == DurabilityOp::DirectorySync)
+            .unwrap();
+        let journal_sync = operations
+            .iter()
+            .rposition(|operation| *operation == DurabilityOp::FileSync)
+            .unwrap();
+        assert!(directory_sync < journal_sync, "{operations:?}");
+
+        std::mem::forget(volume);
+        let reopened = mount.mount();
+        mount.assert_replayed_file(&reopened, b"first", b"first bytes");
+        mount.assert_replayed_file(&reopened, b"recreated", b"replacement bytes");
+        mount.assert_replayed_file(&reopened, b"third", b"third bytes");
     }
 
     fn exchange(volume: &Volume, parent: Ino) -> Result<()> {

@@ -422,8 +422,12 @@ pub(crate) fn durable_rename(from: &Path, to: &Path) -> Result<()> {
 /// rejects it is unsafe for durable replacement, so return that error instead
 /// of treating the replacement as committed.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    sync_directory(&File::open(dir)?)
+}
+
+pub(crate) fn sync_directory(dir: &File) -> Result<()> {
     durability_boundary(DurabilityOp::DirectorySync)?;
-    File::open(dir)?.sync_all()?;
+    dir.sync_all()?;
     Ok(())
 }
 
@@ -450,6 +454,7 @@ thread_local! {
 struct DurabilityFaultState {
     remaining: std::cell::Cell<usize>,
     failed: std::cell::Cell<bool>,
+    operation: Option<DurabilityOp>,
     operations: std::cell::RefCell<Vec<DurabilityOp>>,
 }
 
@@ -465,6 +470,18 @@ impl DurabilityFault {
             remaining: std::cell::Cell::new(boundaries),
             ..DurabilityFaultState::default()
         });
+        Self::install(state)
+    }
+
+    pub(crate) fn on(operation: DurabilityOp) -> Self {
+        let state = std::rc::Rc::new(DurabilityFaultState {
+            operation: Some(operation),
+            ..DurabilityFaultState::default()
+        });
+        Self::install(state)
+    }
+
+    fn install(state: std::rc::Rc<DurabilityFaultState>) -> Self {
         DURABILITY_FAULT.with(|active| {
             assert!(
                 active.borrow_mut().replace(state.clone()).is_none(),
@@ -496,11 +513,11 @@ fn durability_boundary(operation: DurabilityOp) -> io::Result<()> {
             return Ok(());
         };
         state.operations.borrow_mut().push(operation);
-        if !state.failed.get() && state.remaining.get() == 0 {
-            state.failed.set(true);
-            return Err(io::Error::other(format!("injected {operation:?} failure")));
-        }
-        if !state.failed.get() {
+        if !state.failed.get() && state.operation.is_none_or(|selected| selected == operation) {
+            if state.remaining.get() == 0 {
+                state.failed.set(true);
+                return Err(io::Error::other(format!("injected {operation:?} failure")));
+            }
             state.remaining.set(state.remaining.get() - 1);
         }
         Ok(())
