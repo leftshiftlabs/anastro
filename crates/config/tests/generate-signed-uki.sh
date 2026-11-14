@@ -26,6 +26,9 @@ output=$(nix build --impure --no-link --print-out-paths --expr "
 
 files=(
   signed-uki-aarch64.efi
+  signed-uki-x86_64-duplicate-osrel.efi
+  signed-uki-x86_64-malformed-osrel.efi
+  signed-uki-x86_64-release-7.efi
   signed-uki-x86_64.efi
   signed-uki-x86_64-stale-linux.efi
   signed-uki-x86_64-stale-pcrsig.efi

@@ -4177,7 +4177,7 @@ mod download_tests {
     ) -> (HashMap<String, Vec<u8>>, String) {
         let version = "7";
         let uuid = "00000000-0000-0000-0000-000000000001";
-        let uki = include_bytes!("../../../config/tests/signed-uki-x86_64.efi").to_vec();
+        let uki = include_bytes!("../../../config/tests/signed-uki-x86_64-release-7.efi").to_vec();
         let uki_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&uki));
         let mut security = format!(
             r#"{{"format":3,"version":"{version}","secure_boot":true,"pcrs":[7,11],"epoch":1,"generation":2,"policy_refs":["anastro-epoch-1"],"uki":"anastro_{version}.efi","uki_sha256":"{uki_hash}","architecture":"x86_64","secure_boot_certificate_sha256":"0062eb4bce2d3b852916020d71087c22611b27394e60927ff5fbfaa9660ed482","pcr_public_key_sha256":"bf934d16de703a06e50a36850868c3d2e9f2940c2c6d15fe5924143ca1d6edf9"}}"#
@@ -4347,7 +4347,7 @@ mod download_tests {
         result.unwrap();
         assert_eq!(
             std::fs::read(release.path().join("anastro_7.efi")).unwrap(),
-            include_bytes!("../../../config/tests/signed-uki-x86_64.efi")
+            include_bytes!("../../../config/tests/signed-uki-x86_64-release-7.efi")
         );
         assert!(release.path().join(RELEASE_SECURITY_FILE).is_file());
         assert!(partials(&release).is_empty());
@@ -4409,7 +4409,7 @@ mod download_tests {
         );
         assert_eq!(
             std::fs::read(source.join("anastro_7.efi")).unwrap(),
-            include_bytes!("../../../config/tests/signed-uki-x86_64.efi")
+            include_bytes!("../../../config/tests/signed-uki-x86_64-release-7.efi")
         );
         assert_eq!(
             std::fs::read(source.join("anastro_7_00000000-0000-0000-0000-000000000001.store.raw"))
@@ -4557,6 +4557,54 @@ mod download_tests {
             fetch_test_release(files, signature.signer, &release_limits()).await;
         let message = result.unwrap_err().detail.unwrap();
         assert!(message.contains("PE/COFF"), "{message}");
+        assert!(partials(&release).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn node_rejects_signed_uki_relabelled_as_a_higher_generation() {
+        let (mut files, _) = signed_release(true, false, 0);
+        let mut security: serde_json::Value =
+            serde_json::from_slice(&files[RELEASE_SECURITY_FILE]).unwrap();
+        assert_eq!(security["epoch"], 1);
+        assert_eq!(security["generation"], 2);
+        security["generation"] = 3.into();
+        files.insert(
+            RELEASE_SECURITY_FILE.into(),
+            serde_json::to_vec(&security).unwrap(),
+        );
+
+        let mut sums = String::new();
+        for name in [
+            "anastro_7.efi",
+            "anastro_7_00000000-0000-0000-0000-000000000001.store.raw",
+            "anastro_7_00000000-0000-0000-0000-000000000001.verity.raw",
+            RELEASE_SECURITY_FILE,
+        ] {
+            sums.push_str(&format!(
+                "{}  {name}\n",
+                data_encoding::HEXLOWER.encode(&Sha256::digest(&files[name]))
+            ));
+        }
+        let key = SecretKey::generate();
+        let signature = ReleaseSignature {
+            signer: key.public().to_string(),
+            signature: data_encoding::HEXLOWER
+                .encode(&key.sign(&release_message(sums.as_bytes())).to_bytes()),
+        };
+        files.insert("SHA256SUMS".into(), sums.into_bytes());
+        files.insert(
+            "SHA256SUMS.sig".into(),
+            serde_json::to_vec(&signature).unwrap(),
+        );
+
+        let (result, release, server, _temp) =
+            fetch_test_release(files, signature.signer, &release_limits()).await;
+        let message = result.unwrap_err().detail.unwrap();
+        assert!(
+            message.contains(".osrel identity does not match"),
+            "{message}"
+        );
         assert!(partials(&release).is_empty());
         server.abort();
     }

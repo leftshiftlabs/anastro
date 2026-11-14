@@ -21,9 +21,15 @@ pkgs.runCommand "anastro-signed-uki-fixtures"
     mkdir -p "$work" "$out"
 
     osrelease=$work/os-release
+    osrelease7=$work/os-release-7
+    osreleaseMalformed=$work/os-release-malformed
+    osreleaseDuplicate=$work/os-release-duplicate
     cmdline=$work/cmdline
     initrd=$work/initrd
-    printf 'ID=anastro\nIMAGE_ID=anastro\nIMAGE_VERSION=1\n' >"$osrelease"
+    printf 'ID=anastro\nIMAGE_ID=anastro\nIMAGE_VERSION=1\nANASTRO_RELEASE_VERSION=1\nANASTRO_RELEASE_EPOCH=1\nANASTRO_RELEASE_GENERATION=1\n' >"$osrelease"
+    printf 'ID=anastro\nIMAGE_ID=anastro\nIMAGE_VERSION=7\nANASTRO_RELEASE_VERSION=7\nANASTRO_RELEASE_EPOCH=1\nANASTRO_RELEASE_GENERATION=2\n' >"$osrelease7"
+    printf 'ID=anastro\nIMAGE_ID=anastro\nIMAGE_VERSION=1\nANASTRO_RELEASE_VERSION=1\nANASTRO_RELEASE_EPOCH=1\nANASTRO_RELEASE_GENERATION=01\n' >"$osreleaseMalformed"
+    printf 'ID=anastro\nIMAGE_ID=anastro\nIMAGE_VERSION=1\nANASTRO_RELEASE_VERSION=1\nANASTRO_RELEASE_EPOCH=1\nANASTRO_RELEASE_EPOCH=2\nANASTRO_RELEASE_GENERATION=1\n' >"$osreleaseDuplicate"
     printf 'init=/nix/store/anastro-fixture/init usrhash=%064d' 0 >"$cmdline"
     printf '070701anastro-minimal-initrd\n' >"$initrd"
 
@@ -44,6 +50,7 @@ pkgs.runCommand "anastro-signed-uki-fixtures"
       stub=$2
       payload=$3
       output=$4
+      release=$5
       base=$output.base
       policies=$output.policies
       signed=$output.signed
@@ -51,7 +58,7 @@ pkgs.runCommand "anastro-signed-uki-fixtures"
         --efi-arch="$arch" \
         --stub="$stub" \
         --linux="$payload" \
-        --os-release="@$osrelease" \
+        --os-release="@$release" \
         --cmdline="@$cmdline" \
         --initrd="$initrd" \
         --uname=6.12.0-anastro-fixture \
@@ -107,16 +114,28 @@ PY
 
     build_uki x64 \
       ${x86Systemd}/lib/systemd/boot/efi/linuxx64.efi.stub \
-      "$work/linux-a" "$work/x86-a.efi"
+      "$work/linux-a" "$work/x86-a.efi" "$osrelease"
     build_uki x64 \
       ${x86Systemd}/lib/systemd/boot/efi/linuxx64.efi.stub \
-      "$work/linux-b" "$work/x86-b.efi"
+      "$work/linux-b" "$work/x86-b.efi" "$osrelease"
     build_uki aa64 \
       ${pkgs.systemd}/lib/systemd/boot/efi/linuxaa64.efi.stub \
-      "$work/linux-a" "$work/arm-a.efi"
+      "$work/linux-a" "$work/arm-a.efi" "$osrelease"
+    build_uki x64 \
+      ${x86Systemd}/lib/systemd/boot/efi/linuxx64.efi.stub \
+      "$work/linux-a" "$work/x86-release-7.efi" "$osrelease7"
+    build_uki x64 \
+      ${x86Systemd}/lib/systemd/boot/efi/linuxx64.efi.stub \
+      "$work/linux-a" "$work/x86-malformed-osrel.efi" "$osreleaseMalformed"
+    build_uki x64 \
+      ${x86Systemd}/lib/systemd/boot/efi/linuxx64.efi.stub \
+      "$work/linux-a" "$work/x86-duplicate-osrel.efi" "$osreleaseDuplicate"
 
     sign_uki "$work/x86-a.efi" "$out/signed-uki-x86_64.efi"
     sign_uki "$work/arm-a.efi" "$out/signed-uki-aarch64.efi"
+    sign_uki "$work/x86-release-7.efi" "$out/signed-uki-x86_64-release-7.efi"
+    sign_uki "$work/x86-malformed-osrel.efi" "$out/signed-uki-x86_64-malformed-osrel.efi"
+    sign_uki "$work/x86-duplicate-osrel.efi" "$out/signed-uki-x86_64-duplicate-osrel.efi"
 
     # A trusted-signed UKI whose .linux changed after the PCR policy was made.
     python3 - "$work/x86-a.efi" "$work/x86-stale-linux.efi" <<'PY'

@@ -706,6 +706,54 @@ mod tests {
     }
 
     #[test]
+    fn release_signer_rejects_signed_uki_relabelled_as_a_higher_generation() {
+        use sha2::{Digest as _, Sha256};
+
+        let release = tempfile::tempdir().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        write_test_release(
+            release.path(),
+            include_bytes!("../../config/tests/signed-uki-x86_64.efi"),
+        );
+
+        let security_path = release.path().join(RELEASE_SECURITY_FILE);
+        let relabelled = std::fs::read_to_string(&security_path)
+            .unwrap()
+            .replace("\"generation\":1", "\"generation\":2");
+        std::fs::write(&security_path, relabelled).unwrap();
+        let names = [
+            "anastro_1.efi",
+            "anastro_1_00000000-0000-0000-0000-000000000001.store.raw",
+            "anastro_1_00000000-0000-0000-0000-000000000001.verity.raw",
+            RELEASE_SECURITY_FILE,
+        ];
+        let sums = names
+            .into_iter()
+            .map(|name| {
+                let bytes = std::fs::read(release.path().join(name)).unwrap();
+                format!(
+                    "{}  {name}\n",
+                    data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
+                )
+            })
+            .collect::<String>();
+        std::fs::write(release.path().join("SHA256SUMS"), sums).unwrap();
+
+        let error = sign_release(
+            &SecretKey::generate(),
+            release.path(),
+            &root.join("nix/dev/secureboot/public/db.crt"),
+            &root.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(".osrel identity does not match"),
+            "{error:#}"
+        );
+        assert!(!release.path().join("SHA256SUMS.sig").exists());
+    }
+
+    #[test]
     fn published_private_operator_key_is_refused() {
         let path = std::env::temp_dir().join(format!(
             "anastro-published-operator-{}",

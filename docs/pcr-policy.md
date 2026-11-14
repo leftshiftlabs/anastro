@@ -26,6 +26,29 @@ partially file-backed, overlapping, aliased, misaligned, out-of-bounds, or
 nonzero-padded required section. The `.linux` bytes therefore name the actual
 kernel payload covered by Authenticode and PCR policy verification.
 
+The measured and Authenticode-covered `.osrel` section carries the release
+identity in these assignments:
+
+```text
+ANASTRO_RELEASE_VERSION=<version>
+ANASTRO_RELEASE_EPOCH=<epoch>
+ANASTRO_RELEASE_GENERATION=<generation>
+```
+
+Each name must occur exactly once. The version uses the same syntax accepted
+for release filenames: 1 to 128 ASCII alphanumeric, `.`, `-`, or `+`
+characters, with an alphanumeric first and last character, no empty
+dot-separated component, and at most one `+`. An all-alphanumeric version is
+unquoted. A version containing punctuation is enclosed in one pair of double
+quotes. The epoch and generation are unquoted base-10 integers with no leading
+zeroes. Epoch is in `1..=256`; generation is in
+`1..=9223372036854775807`. The section must be UTF-8 with LF-terminated lines
+and no CR or NUL bytes. Admission rejects missing, empty, duplicate,
+malformed, overflowing, or noncanonical fields. The three parsed values must
+equal `ANASTRO-SECURITY.json`; the version must also equal the requested
+release path and `anastro_<version>.efi` filename. The external Secure Boot
+signer reads these values back from the signed UKI when it writes the JSON.
+
 ## Pinned measurement semantics
 
 PCR 11 starts as 32 zero bytes. An event with bytes `event` updates it as:

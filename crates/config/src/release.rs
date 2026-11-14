@@ -25,6 +25,7 @@ pub const MAX_UKI_BYTES: usize = 512 << 20;
 pub const MAX_RELEASE_GENERATION: u64 = i64::MAX as u64;
 const MAX_MANIFEST_BYTES: usize = 1 << 20;
 const MAX_SECURITY_BYTES: usize = 1 << 20;
+const MAX_OSREL_BYTES: usize = 64 << 10;
 const MAX_PCRSIG_BYTES: usize = 1 << 20;
 const MAX_PCRSIG_EPOCHS: usize = 256;
 const SYSTEMD_BOOT_PHASES: [&str; 4] = [
@@ -50,6 +51,16 @@ const SYSTEMD_UNIFIED_SECTIONS: [&str; 15] = [
 const ANASTRO_UKI_SECTIONS: [&str; 8] = [
     ".linux", ".osrel", ".cmdline", ".initrd", ".uname", ".sbat", ".pcrsig", ".pcrpkey",
 ];
+const RELEASE_VERSION_FIELD: &str = "ANASTRO_RELEASE_VERSION";
+const RELEASE_EPOCH_FIELD: &str = "ANASTRO_RELEASE_EPOCH";
+const RELEASE_GENERATION_FIELD: &str = "ANASTRO_RELEASE_GENERATION";
+
+#[derive(Debug, PartialEq, Eq)]
+struct UkiReleaseIdentity {
+    version: String,
+    epoch: u64,
+    generation: u64,
+}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -304,6 +315,98 @@ fn validate_version(version: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse the release identity from the measured `.osrel` PE section. The
+/// three Anastro assignments are unique and use the same canonical encoding
+/// as NixOS' os-release generator: an alphanumeric version is unquoted, a
+/// version containing `.`, `-`, or `+` is double-quoted, and the two integers
+/// are unquoted base-10 without leading zeroes.
+fn parse_uki_release_identity(osrel: &[u8]) -> Result<UkiReleaseIdentity, String> {
+    if osrel.len() > MAX_OSREL_BYTES {
+        return Err(format!(
+            "release UKI .osrel exceeds its {MAX_OSREL_BYTES}-byte limit"
+        ));
+    }
+    let text = std::str::from_utf8(osrel).map_err(|_| "release UKI .osrel is not UTF-8")?;
+    if !text.ends_with('\n') || text.contains('\r') || text.contains('\0') {
+        return Err("release UKI .osrel does not use canonical LF-terminated lines".into());
+    }
+
+    let mut version = None;
+    let mut epoch = None;
+    let mut generation = None;
+    for (line_number, line) in text.lines().enumerate() {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let target = match name {
+            RELEASE_VERSION_FIELD => &mut version,
+            RELEASE_EPOCH_FIELD => &mut epoch,
+            RELEASE_GENERATION_FIELD => &mut generation,
+            _ => continue,
+        };
+        if target.replace(value).is_some() {
+            return Err(format!("release UKI .osrel has duplicate {name} fields"));
+        }
+        if value.is_empty() {
+            return Err(format!(
+                "release UKI .osrel line {} has an empty {name} value",
+                line_number + 1
+            ));
+        }
+    }
+
+    let version =
+        version.ok_or_else(|| format!("release UKI .osrel is missing {RELEASE_VERSION_FIELD}"))?;
+    let decoded_version =
+        if version.len() >= 2 && version.starts_with('"') && version.ends_with('"') {
+            &version[1..version.len() - 1]
+        } else {
+            version
+        };
+    validate_version(decoded_version)
+        .map_err(|_| format!("release UKI .osrel has malformed {RELEASE_VERSION_FIELD}"))?;
+    let canonical_version = if decoded_version
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric())
+    {
+        decoded_version.to_owned()
+    } else {
+        format!("\"{decoded_version}\"")
+    };
+    if version != canonical_version {
+        return Err(format!(
+            "release UKI .osrel {RELEASE_VERSION_FIELD} is not canonically encoded"
+        ));
+    }
+
+    let parse_number = |field: &str, value: Option<&str>, maximum: u64| {
+        let value = value.ok_or_else(|| format!("release UKI .osrel is missing {field}"))?;
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!("release UKI .osrel has malformed {field}"));
+        }
+        let parsed: u64 = value
+            .parse()
+            .map_err(|_| format!("release UKI .osrel has overflowing {field}"))?;
+        if parsed == 0 || parsed > maximum {
+            return Err(format!(
+                "release UKI .osrel {field} must be between 1 and {maximum}"
+            ));
+        }
+        if value != parsed.to_string() {
+            return Err(format!(
+                "release UKI .osrel {field} is not canonically encoded"
+            ));
+        }
+        Ok(parsed)
+    };
+
+    Ok(UkiReleaseIdentity {
+        version: decoded_version.to_owned(),
+        epoch: parse_number(RELEASE_EPOCH_FIELD, epoch, MAX_PCRSIG_EPOCHS as u64)?,
+        generation: parse_number(RELEASE_GENERATION_FIELD, generation, MAX_RELEASE_GENERATION)?,
+    })
+}
+
 fn validate_rsa_key(key: &rsa::PublicKey, name: &str) -> Result<(), String> {
     if !(MIN_RSA_BYTES..=MAX_RSA_BYTES).contains(&key.size()) {
         return Err(format!(
@@ -520,6 +623,13 @@ fn verify_pe<I: ImageNtHeaders>(
     }
 
     let sections = uki_sections(pe)?;
+    let identity = parse_uki_release_identity(sections[".osrel"])?;
+    if identity.version != security.version
+        || identity.epoch != security.epoch
+        || identity.generation != security.generation
+    {
+        return Err("release UKI .osrel identity does not match ANASTRO-SECURITY.json".into());
+    }
     let pcrsig = sections[".pcrsig"];
     let embedded_pcr_key = sections[".pcrpkey"];
     let embedded_pcr_key = std::str::from_utf8(embedded_pcr_key)
@@ -531,6 +641,9 @@ fn verify_pe<I: ImageNtHeaders>(
     }
     let expected_policies = derive_pcr_policies(&sections);
     verify_pcrsig(pcrsig, pcr_key, security, &expected_policies)?;
+    // Authenticode covers `.osrel`, and systemd-stub measures it into the PCR
+    // 11 policies checked above. No parsed identity is admitted until both
+    // checks have authenticated the containing UKI.
     verify_authenticode(pe, anchor)
 }
 
@@ -878,6 +991,10 @@ mod tests {
 
     const UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64.efi");
     const ARM64_UKI: &[u8] = include_bytes!("../tests/signed-uki-aarch64.efi");
+    const MALFORMED_OSREL_UKI: &[u8] =
+        include_bytes!("../tests/signed-uki-x86_64-malformed-osrel.efi");
+    const DUPLICATE_OSREL_UKI: &[u8] =
+        include_bytes!("../tests/signed-uki-x86_64-duplicate-osrel.efi");
     const STALE_LINUX_UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64-stale-linux.efi");
     const STALE_PCRSIG_UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64-stale-pcrsig.efi");
     const ZERO_POLICY_UKI: &[u8] = include_bytes!("../tests/signed-uki-x86_64-zero-policy.efi");
@@ -1006,6 +1123,68 @@ mod tests {
             Some("aarch64"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn signed_uki_release_identity_is_mandatory_unique_and_canonical() {
+        assert_eq!(
+            parse_uki_release_identity(
+                b"ANASTRO_RELEASE_VERSION=\"1.2.3-rc.1+build.7\"\nANASTRO_RELEASE_EPOCH=256\nANASTRO_RELEASE_GENERATION=9223372036854775807\n"
+            )
+            .unwrap(),
+            UkiReleaseIdentity {
+                version: "1.2.3-rc.1+build.7".into(),
+                epoch: 256,
+                generation: MAX_RELEASE_GENERATION,
+            }
+        );
+
+        let error = reject(MALFORMED_OSREL_UKI, DB_CERT);
+        assert!(error.contains("not canonically encoded"), "{error}");
+
+        let error = reject(DUPLICATE_OSREL_UKI, DB_CERT);
+        assert!(error.contains("duplicate ANASTRO_RELEASE_EPOCH"), "{error}");
+
+        for invalid in [
+            b"ID=anastro\n".as_slice(),
+            b"ANASTRO_RELEASE_VERSION=\"1\"\nANASTRO_RELEASE_EPOCH=1\nANASTRO_RELEASE_GENERATION=1\n",
+            b"ANASTRO_RELEASE_VERSION=1\nANASTRO_RELEASE_EPOCH=0\nANASTRO_RELEASE_GENERATION=1\n",
+            b"ANASTRO_RELEASE_VERSION=1\nANASTRO_RELEASE_EPOCH=1\nANASTRO_RELEASE_GENERATION=9223372036854775808\n",
+            b"ANASTRO_RELEASE_VERSION=1\r\nANASTRO_RELEASE_EPOCH=1\r\nANASTRO_RELEASE_GENERATION=1\r\n",
+        ] {
+            assert!(parse_uki_release_identity(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_uki_identity_rejects_relabelled_higher_generation() {
+        let (sums, security) = release(UKI, DB_CERT, PCR_KEY);
+        let mut security: ReleaseSecurity = serde_json::from_slice(&security).unwrap();
+        security.generation = 2;
+        let security = serde_json::to_vec(&security).unwrap();
+        let manifest = parse_release_manifest(&sums).unwrap();
+        let sums = manifest
+            .entries()
+            .map(|(name, hash)| {
+                let hash = if name == RELEASE_SECURITY_FILE {
+                    hex_sha256(&security)
+                } else {
+                    hash.to_owned()
+                };
+                format!("{hash}  {name}\n")
+            })
+            .collect::<String>();
+        let error = validate_release_security(
+            sums.as_bytes(),
+            &security,
+            UKI,
+            DB_CERT,
+            PCR_KEY,
+            Some("1"),
+            Some("x86_64"),
+        )
+        .unwrap_err();
+        assert!(error.contains(".osrel identity does not match"), "{error}");
     }
 
     #[test]

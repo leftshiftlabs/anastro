@@ -397,6 +397,16 @@ in
       inherit (cfg) version;
     };
 
+    # These exact fields are part of the release admission ABI. ukify copies
+    # /etc/os-release into the measured `.osrel` section, Authenticode covers
+    # it, and both operator signing and node admission require this tuple to
+    # match ANASTRO-SECURITY.json and the release filenames.
+    system.nixos.extraOSReleaseArgs = {
+      ANASTRO_RELEASE_VERSION = cfg.version;
+      ANASTRO_RELEASE_EPOCH = toString cfg.epoch;
+      ANASTRO_RELEASE_GENERATION = toString cfg.generation;
+    };
+
     image.repart = {
       enable = true;
       name = "anastro";
@@ -480,8 +490,6 @@ in
         isoLabel = "${config.system.build.secureBootMetadata}/iso-label";
         uki = config.system.build.uki;
         architecture = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
-        epoch = cfg.epoch;
-        generation = cfg.generation;
         version = cfg.version;
       }
     );

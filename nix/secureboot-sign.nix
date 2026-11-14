@@ -19,8 +19,6 @@
   uki,
   ukiFile,
   architecture,
-  epoch,
-  generation,
   version,
 }:
 
@@ -76,6 +74,108 @@ writeShellApplication {
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
 
+    # Read the release tuple from the UKI itself. This parser intentionally
+    # has no dependency on pefile: the local signing command must not gain a
+    # second, looser metadata path than node admission.
+    cat >"$work/read-uki-release.py" <<'PY'
+    import json
+    import re
+    import struct
+    import sys
+
+    VERSION = "ANASTRO_RELEASE_VERSION"
+    EPOCH = "ANASTRO_RELEASE_EPOCH"
+    GENERATION = "ANASTRO_RELEASE_GENERATION"
+
+    path, expected_name = sys.argv[1:]
+    data = open(path, "rb").read()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise SystemExit("release UKI is not PE/COFF")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
+        raise SystemExit("release UKI has malformed PE headers")
+    sections = struct.unpack_from("<H", data, pe + 6)[0]
+    optional_size = struct.unpack_from("<H", data, pe + 20)[0]
+    table = pe + 24 + optional_size
+    if not 1 <= sections <= 96 or table + sections * 40 > len(data):
+        raise SystemExit("release UKI has malformed PE section headers")
+
+    osrel = []
+    for index in range(sections):
+        header = table + index * 40
+        name = data[header:header + 8].rstrip(b"\0")
+        if name != b".osrel":
+            continue
+        virtual_size, raw_size, raw_offset = struct.unpack_from("<I4xII", data, header + 8)
+        end = raw_offset + virtual_size
+        if not virtual_size or raw_size < virtual_size or end > len(data):
+            raise SystemExit("release UKI .osrel is not fully file-backed")
+        osrel.append(data[raw_offset:end])
+    if len(osrel) != 1:
+        raise SystemExit(f"release UKI must contain exactly one .osrel section, found {len(osrel)}")
+    if len(osrel[0]) > 64 << 10:
+        raise SystemExit("release UKI .osrel exceeds its 65536-byte limit")
+    try:
+        text = osrel[0].decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise SystemExit("release UKI .osrel is not UTF-8") from error
+    if not text.endswith("\n") or "\r" in text or "\0" in text:
+        raise SystemExit("release UKI .osrel does not use canonical LF-terminated lines")
+
+    wanted = {VERSION: [], EPOCH: [], GENERATION: []}
+    for line in text.splitlines():
+        name, separator, value = line.partition("=")
+        if separator and name in wanted:
+            wanted[name].append(value)
+    for name, values in wanted.items():
+        if len(values) != 1:
+            raise SystemExit(f"release UKI .osrel must contain one {name} field, found {len(values)}")
+        if not values[0]:
+            raise SystemExit(f"release UKI .osrel has an empty {name} value")
+
+    encoded_version = wanted[VERSION][0]
+    if len(encoded_version) >= 2 and encoded_version[0] == encoded_version[-1] == '"':
+        version = encoded_version[1:-1]
+    else:
+        version = encoded_version
+    valid_version = (
+        1 <= len(version) <= 128
+        and version.isascii()
+        and version[0].isalnum()
+        and version[-1].isalnum()
+        and all(character.isalnum() or character in ".-+" for character in version)
+        and all(part for part in version.split("."))
+        and version.count("+") <= 1
+    )
+    if not valid_version:
+        raise SystemExit(f"release UKI .osrel has malformed {VERSION}")
+    canonical_version = version if re.fullmatch(r"[A-Za-z0-9]+", version) else json.dumps(version)
+    if encoded_version != canonical_version:
+        raise SystemExit(f"release UKI .osrel {VERSION} is not canonically encoded")
+
+    def number(name, maximum):
+        encoded = wanted[name][0]
+        if not re.fullmatch(r"[0-9]+", encoded):
+            raise SystemExit(f"release UKI .osrel has malformed {name}")
+        value = int(encoded)
+        if not 1 <= value <= maximum:
+            raise SystemExit(f"release UKI .osrel {name} must be between 1 and {maximum}")
+        if encoded != str(value):
+            raise SystemExit(f"release UKI .osrel {name} is not canonically encoded")
+        return value
+
+    identity = {
+        "version": version,
+        "epoch": number(EPOCH, 256),
+        "generation": number(GENERATION, 9223372036854775807),
+    }
+    if expected_name != f"anastro_{version}.efi":
+        raise SystemExit("release UKI .osrel version does not match its filename")
+    print(json.dumps(identity, separators=(",", ":"), sort_keys=True))
+    PY
+    python3 "$work/read-uki-release.py" ${uki}/${ukiFile} ${lib.escapeShellArg ukiFile} \
+      >"$work/unsigned-identity.json"
+
     # Refuse a mismatched public/private split before producing any artifact.
     openssl pkey -in "$db_key" -pubout -outform DER >"$work/db-private.pub"
     openssl x509 -in ${publicKeys}/db.crt -pubkey -noout \
@@ -91,14 +191,15 @@ writeShellApplication {
       exit 1
     }
 
-    python3 - ${uki}/${ukiFile}.pcrs "$pcr_key" "$work/pcrs.json" ${toString epoch} <<'PY'
+    python3 - ${uki}/${ukiFile}.pcrs "$pcr_key" "$work/pcrs.json" "$work/unsigned-identity.json" <<'PY'
     import base64
     import json
     import subprocess
     import sys
 
-    source, private_key, output, epoch = sys.argv[1:]
-    epoch = int(epoch)
+    source, private_key, output, identity_path = sys.argv[1:]
+    with open(identity_path, encoding="utf-8") as f:
+        epoch = json.load(f)["epoch"]
     with open(source, encoding="utf-8") as f:
         policies = json.load(f)
     if set(policies) != {"sha256"}:
@@ -152,6 +253,8 @@ writeShellApplication {
     for signed in "$work/${ukiFile}" "$work/installer-${installerUkiFile}" "$work/iso-${installerUkiFile}" "$work/systemd-boot.efi"; do
       sbverify --cert ${publicKeys}/db.crt "$signed" >/dev/null
     done
+    python3 "$work/read-uki-release.py" "$work/${ukiFile}" ${lib.escapeShellArg ukiFile} \
+      >"$work/signed-identity.json"
 
     patch_esp() {
       local image=$1
@@ -254,13 +357,16 @@ writeShellApplication {
       db_sha256=$(openssl x509 -in ${publicKeys}/db.crt -outform DER | sha256sum | cut -d' ' -f1)
       pcr_sha256=$(sha256sum "$work/pcr-public.pub" | cut -d' ' -f1)
       python3 - "$output/ANASTRO-SECURITY.json" "$uki_sha256" "$db_sha256" "$pcr_sha256" \
-        ${lib.escapeShellArgs [ version ukiFile architecture (toString epoch) (toString generation) ]} <<'PY'
+        "$work/signed-identity.json" ${lib.escapeShellArgs [ ukiFile architecture ]} <<'PY'
     import json
     import sys
 
-    path, uki_sha256, db_sha256, pcr_sha256, version, uki, architecture, epoch, generation = sys.argv[1:]
-    epoch = int(epoch)
-    generation = int(generation)
+    path, uki_sha256, db_sha256, pcr_sha256, identity_path, uki, architecture = sys.argv[1:]
+    with open(identity_path, encoding="utf-8") as f:
+        identity = json.load(f)
+    version = identity["version"]
+    epoch = identity["epoch"]
+    generation = identity["generation"]
     metadata = {
         "format": 3,
         "version": version,
