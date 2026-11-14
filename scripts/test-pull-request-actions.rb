@@ -3,6 +3,7 @@
 
 require "fileutils"
 require "minitest/autorun"
+require "rbconfig"
 require "tmpdir"
 require_relative "check-pull-request-actions"
 
@@ -320,7 +321,231 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
+  def test_depth_one_fetch_does_not_retrieve_a_deep_large_second_parent_history
+    with_transport_source do |source|
+      write_transport_file(source, "snapshot.txt", "safe\n")
+      transport_commit(source, "base")
+      base = transport_git(source, "rev-parse", "HEAD").strip
+      transport_git(source, "checkout", "--quiet", "-b", "hostile")
+      32.times do |index|
+        write_transport_file(source, "history.bin", Random.new(index).bytes(128 * 1024))
+        transport_commit(source, "history #{index}")
+      end
+      hostile = transport_git(source, "rev-parse", "HEAD").strip
+      tree = transport_git(source, "rev-parse", "#{base}^{tree}").strip
+      merge = transport_git(
+        source, "commit-tree", tree, "-p", base, "-p", hostile,
+        stdin_data: "shallow merge\n"
+      ).strip
+      transport_git(source, "update-ref", "refs/heads/candidate", merge)
+
+      Dir.mktmpdir("bounded-fetch") do |store|
+        budget = WorkflowResourceBudget.new
+        candidate = LocalTrustedGitObjects.initialize_bare(store, budget: budget)
+        assert_equal merge, candidate.fetch_exact_ref(source, "refs/heads/candidate")
+        candidate.audit_commit(merge)
+
+        assert_equal 3, budget.count(:git_fetched_objects)
+        assert_equal "#{merge}\n", File.binread(File.join(store, "shallow"))
+        refute transport_object_exists?(store, base)
+        refute transport_object_exists?(store, hostile)
+      end
+    end
+  end
+
+  def test_transfer_store_quota_stops_fetch_and_temporary_store_is_cleaned
+    cleaned_store = nil
+    with_transport_source do |source|
+      write_transport_file(source, "large.bin", Random.new(7).bytes(4 * 1024 * 1024))
+      transport_commit(source, "large head")
+
+      assert_raises(WorkflowResourceBudget::Exceeded) do
+        Dir.mktmpdir("bounded-fetch-overflow") do |store|
+          cleaned_store = store
+          budget = WorkflowResourceBudget.new(git_store_bytes: 128 * 1024)
+          candidate = LocalTrustedGitObjects.initialize_bare(store, budget: budget)
+          candidate.fetch_exact_ref(source, "refs/heads/master")
+        end
+      end
+    end
+    refute File.exist?(cleaned_store), "overflowing temporary object store was not removed"
+  end
+
+  def test_inflated_object_and_large_tree_limits_fail_before_candidate_yaml_reads
+    with_transport_source do |source|
+      160.times { |index| write_transport_file(source, "tree/#{index}.txt", "entry #{index}\n") }
+      write_transport_file(source, "compressed.bin", "z" * (1024 * 1024))
+      transport_commit(source, "large tree")
+      head = transport_git(source, "rev-parse", "HEAD").strip
+
+      Dir.mktmpdir("bounded-tree") do |store|
+        budget = WorkflowResourceBudget.new(git_tree_entries: 100)
+        candidate = LocalTrustedGitObjects.initialize_bare(store, budget: budget)
+        candidate.fetch_exact_ref(source, "refs/heads/master")
+        error = assert_raises(WorkflowResourceBudget::Exceeded) { candidate.audit_commit(head) }
+        assert_includes error.message, "Git tree entry count"
+      end
+
+      Dir.mktmpdir("bounded-inflated") do |store|
+        budget = WorkflowResourceBudget.new(git_fetched_object_bytes: 128 * 1024)
+        candidate = LocalTrustedGitObjects.initialize_bare(store, budget: budget)
+        candidate.fetch_exact_ref(source, "refs/heads/master")
+        error = assert_raises(WorkflowResourceBudget::Exceeded) { candidate.audit_commit(head) }
+        assert_includes error.message, "inflated fetched Git object bytes"
+      end
+
+      Dir.mktmpdir("bounded-object-size") do |store|
+        budget = WorkflowResourceBudget.new(git_object_size: 128 * 1024)
+        candidate = LocalTrustedGitObjects.initialize_bare(store, budget: budget)
+        candidate.fetch_exact_ref(source, "refs/heads/master")
+        error = assert_raises(WorkflowResourceBudget::Exceeded) { candidate.audit_commit(head) }
+        assert_includes error.message, "individual Git object bytes"
+      end
+
+      Dir.mktmpdir("bounded-object-count") do |store|
+        budget = WorkflowResourceBudget.new(git_fetched_objects: 2)
+        candidate = LocalTrustedGitObjects.initialize_bare(store, budget: budget)
+        error = assert_raises(WorkflowResourceBudget::Exceeded) do
+          candidate.fetch_exact_ref(source, "refs/heads/master")
+        end
+        assert_includes error.message, "fetched Git object count"
+      end
+    end
+  end
+
+  def test_stalled_and_noisy_children_are_killed_within_the_shared_budget
+    marker = File.join(Dir.tmpdir, "bounded-git-marker-#{Process.pid}-#{rand(1_000_000)}")
+    stalled_budget = WorkflowResourceBudget.new(wall_seconds: 0.05)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(WorkflowResourceBudget::Exceeded) do
+      BoundedGitCommand.run(
+        { "PATH" => "/usr/bin:/bin" },
+        [RbConfig.ruby, "-e", "sleep 2; File.binwrite(ARGV.fetch(0), 'ran')", marker],
+        stalled_budget
+      )
+    end
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    assert_operator elapsed, :<, 1.0
+    sleep 0.1
+    refute File.exist?(marker), "stalled child survived process-group termination"
+
+    noisy_budget = WorkflowResourceBudget.new(git_output_bytes: 4 * 1024)
+    error = assert_raises(WorkflowResourceBudget::Exceeded) do
+      BoundedGitCommand.run(
+        { "PATH" => "/usr/bin:/bin" },
+        [RbConfig.ruby, "-e", "$stdout.sync=true; loop { $stdout.write('x' * 4096) }"],
+        noisy_budget
+      )
+    end
+    assert_includes error.message, "Git command output bytes"
+  ensure
+    FileUtils.rm_f(marker) if marker
+  end
+
+  def test_subprocess_budget_exhaustion_prevents_child_start
+    budget = WorkflowResourceBudget.new(subprocesses: 0)
+    error = assert_raises(WorkflowResourceBudget::Exceeded) do
+      BoundedGitCommand.run({ "PATH" => "/usr/bin:/bin" }, ["/usr/bin/true"], budget)
+    end
+
+    assert_includes error.message, "Git subprocess count"
+
+    process_budget = WorkflowResourceBudget.new(git_processes: 0)
+    process_error = assert_raises(WorkflowResourceBudget::Exceeded) do
+      BoundedGitCommand.run({ "PATH" => "/usr/bin:/bin" }, ["/usr/bin/true"], process_budget)
+    end
+    assert_includes process_error.message, "concurrent Git process count"
+  end
+
+  def test_preinspection_output_overflow_rejects_before_candidate_yaml_read
+    with_candidate do |fixture|
+      reads = 0
+      trace = TracePoint.new(:call) do |event|
+        if event.defined_class == RepositoryWorkflowSecurityChecker::BatchGitObjectReader &&
+           event.method_id == :read_blob
+          reads += 1
+        end
+      end
+      budget = WorkflowResourceBudget.new(git_output_bytes: 1)
+      errors = trace.enable { fixture.check(budget: budget) }
+
+      assert_equal ["resource budget exceeded: Git command output bytes (limit 1)"], errors
+      assert_equal 0, reads
+    ensure
+      trace&.disable
+    end
+  end
+
   private
+
+  class LocalTrustedGitObjects < TrustedGitObjects
+    def run(*arguments)
+      stdout, stderr, status = BoundedGitCommand.run(
+        self.class::SAFE_ENV,
+        [
+          self.class::GIT, "--no-pager", *self.class::GIT_CONFIG,
+          "-c", "protocol.file.allow=always", "--git-dir=#{git_dir}", *arguments
+        ],
+        @budget,
+        watch: @store_quota&.method(:check!)
+      )
+      return stdout if status.success?
+
+      raise "local trusted Git failed: #{stderr.lines.first.to_s.strip}"
+    end
+  end
+
+  def with_transport_source
+    Dir.mktmpdir("transport-source") do |source|
+      transport_git(source, "init", "--quiet")
+      yield source
+    end
+  end
+
+  def write_transport_file(root, path, contents)
+    absolute = File.join(root, path)
+    FileUtils.mkdir_p(File.dirname(absolute))
+    File.binwrite(absolute, contents)
+  end
+
+  def transport_commit(root, message)
+    transport_git(root, "add", "--all")
+    transport_git(root, "commit", "--quiet", "-m", message)
+  end
+
+  def transport_git(root, *arguments, stdin_data: "")
+    stdout, stderr, status = Open3.capture3(
+      {
+        "GIT_CONFIG_GLOBAL" => "/dev/null",
+        "GIT_CONFIG_NOSYSTEM" => "1",
+        "LC_ALL" => "C",
+        "PATH" => "/usr/bin:/bin"
+      },
+      RepositoryWorkflowSecurityChecker::GIT,
+      "-C", root,
+      "-c", "core.hooksPath=/dev/null",
+      "-c", "user.name=Workflow Security Test",
+      "-c", "user.email=workflow-security@example.invalid",
+      *arguments,
+      stdin_data: stdin_data,
+      unsetenv_others: true,
+      binmode: true
+    )
+    raise "fixture git #{arguments.join(' ')} failed: #{stderr}" unless status.success?
+
+    stdout
+  end
+
+  def transport_object_exists?(git_dir, object)
+    _stdout, _stderr, status = Open3.capture3(
+      { "LC_ALL" => "C", "PATH" => "/usr/bin:/bin" },
+      RepositoryWorkflowSecurityChecker::GIT,
+      "--git-dir=#{git_dir}", "cat-file", "-e", "#{object}^{commit}",
+      unsetenv_others: true,
+      binmode: true
+    )
+    status.success?
+  end
 
   def assert_candidate_workflow_bypass_rejected(job_line)
     with_candidate do |fixture|
@@ -415,12 +640,13 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       check
     end
 
-    def check
+    def check(budget: WorkflowResourceBudget.new)
       PullRequestWorkflowSecurityChecker.new(
         trusted_root: root,
         trusted_commit: @trusted_commit,
         candidate_git_dir: git_dir,
-        candidate_commit: @candidate_commit
+        candidate_commit: @candidate_commit,
+        budget: budget
       ).check
     end
 

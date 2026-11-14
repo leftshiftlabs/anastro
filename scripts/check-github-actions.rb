@@ -40,6 +40,7 @@ class WorkflowResourceBudget
   class Exceeded < StandardError; end
 
   DEFAULT_LIMITS = {
+    event_bytes: 8 * 1024 * 1024,
     yaml_files: 128,
     candidate_bytes: 16 * 1024 * 1024,
     directories: 256,
@@ -56,11 +57,22 @@ class WorkflowResourceBudget
     git_object_reads: 256,
     git_object_bytes: 16 * 1024 * 1024,
     subprocesses: 96,
+    git_processes: 8,
     git_output_bytes: 16 * 1024 * 1024,
+    git_tree_entries: 8_192,
+    git_tree_depth: 64,
+    git_fetched_objects: 4_096,
+    git_fetched_object_bytes: 32 * 1024 * 1024,
+    git_object_size: 16 * 1024 * 1024,
+    git_delta_depth: 64,
+    git_store_entries: 8_192,
+    git_store_bytes: 32 * 1024 * 1024,
+    git_store_file_bytes: 32 * 1024 * 1024,
     wall_seconds: 15
   }.freeze
 
   LABELS = {
+    event_bytes: "event payload bytes",
     yaml_files: "checked YAML file count",
     candidate_bytes: "candidate YAML bytes",
     directories: "directory count",
@@ -77,7 +89,17 @@ class WorkflowResourceBudget
     git_object_reads: "Git object read count",
     git_object_bytes: "Git object bytes",
     subprocesses: "Git subprocess count",
+    git_processes: "concurrent Git process count",
     git_output_bytes: "Git command output bytes",
+    git_tree_entries: "Git tree entry count",
+    git_tree_depth: "Git tree depth",
+    git_fetched_objects: "fetched Git object count",
+    git_fetched_object_bytes: "inflated fetched Git object bytes",
+    git_object_size: "individual Git object bytes",
+    git_delta_depth: "Git pack delta depth",
+    git_store_entries: "temporary Git store entry count",
+    git_store_bytes: "temporary Git store bytes",
+    git_store_file_bytes: "individual temporary Git store file bytes",
     wall_seconds: "wall-clock seconds",
     cancellation: "cancellation"
   }.freeze
@@ -162,6 +184,140 @@ class WorkflowResourceBudget
     limit = name == :cancellation ? 0 : @limits.fetch(name)
     @failure_message ||= "resource budget exceeded: #{LABELS.fetch(name)} (limit #{limit})"
     raise Exceeded, @failure_message
+  end
+end
+
+# Run trusted Git with one shared resource budget. The process group contains
+# Git's transport helpers too, so a deadline or quota failure cannot leave a
+# remote helper running after the command is rejected.
+class BoundedGitCommand
+  MEMORY_BYTES = 256 * 1024 * 1024
+  OPEN_FILES = 64
+  WATCH_INTERVAL_SECONDS = 0.01
+
+  class << self
+    def run(environment, command, budget, watch: nil)
+      budget.consume(:subprocesses)
+      stdout_read, stdout_write = IO.pipe
+      stderr_read, stderr_write = IO.pipe
+      [stdout_read, stdout_write, stderr_read, stderr_write].each(&:binmode)
+      pid = Process.spawn(
+        environment,
+        *command,
+        unsetenv_others: true,
+        out: stdout_write,
+        err: stderr_write,
+        **spawn_options(budget)
+      )
+      stdout_write.close
+      stderr_write.close
+      stdout = +"".b
+      stderr = +"".b
+      streams = { stdout_read => stdout, stderr_read => stderr }
+      until streams.empty?
+        check_live_limits(pid, budget, watch)
+        timeout = [budget.remaining_seconds, WATCH_INTERVAL_SECONDS].min
+        ready = IO.select(streams.keys, nil, nil, timeout)
+        next unless ready
+
+        ready.first.each do |stream|
+          chunk = stream.read_nonblock(16 * 1024, exception: false)
+          if chunk.nil?
+            stream.close
+            streams.delete(stream)
+          elsif chunk != :wait_readable
+            budget.consume(:git_output_bytes, chunk.bytesize)
+            streams.fetch(stream) << chunk
+          end
+        end
+      end
+      status = wait_for_process(pid, budget, watch)
+      waited = true
+      watch&.call
+      [stdout, stderr, status]
+    ensure
+      stdout_write&.close unless stdout_write&.closed?
+      stderr_write&.close unless stderr_write&.closed?
+      stdout_read&.close unless stdout_read&.closed?
+      stderr_read&.close unless stderr_read&.closed?
+      terminate_process_group(pid) if pid && !waited
+    end
+
+    def spawn_options(budget)
+      file_limit = budget.limits.fetch(:git_store_file_bytes)
+      options = {
+        pgroup: true,
+        rlimit_fsize: [file_limit, file_limit],
+        rlimit_nofile: [OPEN_FILES, OPEN_FILES]
+      }
+      options[:rlimit_as] = [MEMORY_BYTES, MEMORY_BYTES] if RUBY_PLATFORM.include?("linux")
+      options
+    end
+
+    def terminate_process_group(pid)
+      signal_group("TERM", pid)
+      20.times do
+        result, = Process.wait2(pid, Process::WNOHANG)
+        break if result
+
+        IO.select(nil, nil, nil, 0.01)
+      end
+      signal_group("KILL", pid)
+      Process.waitpid(pid)
+    rescue Errno::ECHILD, Errno::ESRCH
+      signal_group("KILL", pid)
+    end
+
+    private
+
+    def wait_for_process(pid, budget, watch)
+      loop do
+        result, status = Process.wait2(pid, Process::WNOHANG)
+        return status if result
+
+        check_live_limits(pid, budget, watch)
+        budget.check!
+        IO.select(nil, nil, nil, [budget.remaining_seconds, WATCH_INTERVAL_SECONDS].min)
+      end
+    end
+
+    def signal_group(signal, pid)
+      Process.kill(signal, -pid)
+    rescue Errno::ESRCH
+      nil
+    rescue Errno::EPERM
+      begin
+        Process.kill(signal, pid)
+      rescue Errno::ESRCH
+        nil
+      end
+    end
+
+    def check_live_limits(pid, budget, watch)
+      budget.observe(:git_processes, linux_descendant_count(pid))
+      watch&.call
+    end
+
+    def linux_descendant_count(pid)
+      return 1 unless File.directory?("/proc/#{pid}/task/#{pid}")
+
+      count = 0
+      pending = [pid]
+      until pending.empty?
+        begin
+          current = pending.shift
+          count += 1
+          children_path = "/proc/#{current}/task/#{current}/children"
+          children = File.open(children_path, "rb") { |file| file.read(4_097) }
+          raise "Git process tree metadata is too large" if children.bytesize > 4_096
+
+          pending.concat(children.split.map { |child| Integer(child, 10) })
+        rescue Errno::ENOENT
+          next
+        end
+      end
+      count
+    end
   end
 end
 
@@ -2864,6 +3020,7 @@ class RepositoryWorkflowSecurityChecker
     "GIT_CONFIG_GLOBAL" => "/dev/null",
     "GIT_OPTIONAL_LOCKS" => "0",
     "GIT_NO_REPLACE_OBJECTS" => "1",
+    "GIT_NO_LAZY_FETCH" => "1",
     "GIT_TERMINAL_PROMPT" => "0",
     "LANG" => "C",
     "LC_ALL" => "C",
@@ -2887,18 +3044,32 @@ class RepositoryWorkflowSecurityChecker
     def initialize(command, budget)
       @budget = budget
       @budget.consume(:subprocesses)
-      @stdin, @stdout, @stderr, @wait_thread = Open3.popen3(
+      @budget.observe(:git_processes, 1)
+      stdin_read, @stdin = IO.pipe
+      @stdout, stdout_write = IO.pipe
+      @stderr, stderr_write = IO.pipe
+      [stdin_read, @stdin, @stdout, stdout_write, @stderr, stderr_write].each(&:binmode)
+      @pid = Process.spawn(
         SAFE_ENV,
         *command,
-        unsetenv_others: true
+        unsetenv_others: true,
+        in: stdin_read,
+        out: stdout_write,
+        err: stderr_write,
+        **BoundedGitCommand.spawn_options(@budget)
       )
-      @stdin.binmode
-      @stdout.binmode
-      @stderr.binmode
+      stdin_read.close
+      stdout_write.close
+      stderr_write.close
       @buffer = +"".b
+      @stderr_buffer = +"".b
       @blob_info = {}
       @closed = false
     rescue SystemCallError => error
+      stdin_read&.close unless stdin_read&.closed?
+      stdout_write&.close unless stdout_write&.closed?
+      stderr_write&.close unless stderr_write&.closed?
+      BoundedGitCommand.terminate_process_group(@pid) if @pid
       raise Error, "could not start bounded git cat-file: #{error.message}"
     end
 
@@ -2986,11 +3157,14 @@ class RepositoryWorkflowSecurityChecker
       offset = 0
       while offset < command.bytesize
         @budget.check!
-        ready = IO.select(nil, [@stdin], nil, @budget.remaining_seconds)
+        readers = @stderr.closed? ? [] : [@stderr]
+        ready = IO.select(readers, [@stdin], nil, [@budget.remaining_seconds, BoundedGitCommand::WATCH_INTERVAL_SECONDS].min)
         unless ready
           @budget.check!
           next
         end
+        drain_stderr if ready.first.include?(@stderr)
+        next unless ready[1].include?(@stdin)
 
         written = @stdin.write_nonblock(command.byteslice(offset..), exception: false)
         next if written == :wait_writable
@@ -3030,11 +3204,16 @@ class RepositoryWorkflowSecurityChecker
     def read_more(max_length = 16 * 1024)
       loop do
         @budget.check!
-        ready = IO.select([@stdout], nil, nil, @budget.remaining_seconds)
+        readers = [@stdout]
+        readers << @stderr unless @stderr.closed?
+        ready = IO.select(readers, nil, nil, [@budget.remaining_seconds, BoundedGitCommand::WATCH_INTERVAL_SECONDS].min)
         unless ready
           @budget.check!
           next
         end
+
+        drain_stderr if ready.first.include?(@stderr)
+        next unless ready.first.include?(@stdout)
 
         chunk = @stdout.read_nonblock(max_length, exception: false)
         raise Error, "git cat-file ended unexpectedly: #{stderr_detail}" if chunk.nil?
@@ -3047,36 +3226,50 @@ class RepositoryWorkflowSecurityChecker
     end
 
     def stderr_detail
-      detail = @stderr.read_nonblock(1024, exception: false)
-      return "no diagnostic" unless detail.is_a?(String) && !detail.empty?
+      drain_stderr unless @stderr.closed?
+      return "no diagnostic" if @stderr_buffer.empty?
 
-      detail.lines.first.to_s.strip
+      @stderr_buffer.lines.first.to_s.strip
     rescue IOError
       "no diagnostic"
     end
 
     def wait_for_exit
-      return unless @wait_thread&.alive?
-
-      remaining = 0.2
-      unless @budget.failed?
-        begin
-          remaining = [@budget.remaining_seconds, remaining].min
-        rescue WorkflowResourceBudget::Exceeded
-          remaining = 0.2
-        end
+      return unless @pid
+      if @budget.failed?
+        BoundedGitCommand.terminate_process_group(@pid)
+        @pid = nil
+        return
       end
-      @wait_thread.join(remaining)
-      return unless @wait_thread.alive?
 
-      Process.kill("TERM", @wait_thread.pid)
-      @wait_thread.join(0.2)
-      return unless @wait_thread.alive?
+      loop do
+        result, = Process.wait2(@pid, Process::WNOHANG)
+        if result
+          @pid = nil
+          return
+        end
+        drain_stderr unless @stderr.closed?
+        @budget.check!
+        IO.select(nil, nil, nil, [@budget.remaining_seconds, BoundedGitCommand::WATCH_INTERVAL_SECONDS].min)
+      end
+    rescue WorkflowResourceBudget::Exceeded
+      BoundedGitCommand.terminate_process_group(@pid) if @pid
+      @pid = nil
+      raise
+    end
 
-      Process.kill("KILL", @wait_thread.pid)
-      @wait_thread.join(0.2)
-    rescue Errno::ESRCH
-      nil
+    def drain_stderr
+      loop do
+        chunk = @stderr.read_nonblock(16 * 1024, exception: false)
+        if chunk.nil?
+          @stderr.close
+          return
+        end
+        return if chunk == :wait_readable
+
+        @budget.consume(:git_output_bytes, chunk.bytesize)
+        @stderr_buffer << chunk
+      end
     end
   end
 
@@ -3157,7 +3350,11 @@ class RepositoryWorkflowSecurityChecker
     add_error("repository could not be inspected safely: #{error.message}")
     errors
   ensure
-    @object_reader&.close
+    begin
+      @object_reader&.close
+    rescue WorkflowResourceBudget::Exceeded
+      @budget.fail_closed(errors)
+    end
     @root_directory&.close
   end
 
@@ -3251,6 +3448,7 @@ class RepositoryWorkflowSecurityChecker
       end
 
       mode, type, object, path = match.captures
+      consume_tree_path(path)
       unless path == ".github" || path.start_with?(".github/")
         add_error("HEAD returned an entry outside .github: #{path.dump}")
         next
@@ -3420,7 +3618,14 @@ class RepositoryWorkflowSecurityChecker
       add_error("workflow commit contains an unparseable local action tree entry")
       return
     end
-    match.captures
+    entry = match.captures
+    consume_tree_path(entry.last)
+    entry
+  end
+
+  def consume_tree_path(path)
+    @budget.consume(:git_tree_entries)
+    @budget.observe(:git_tree_depth, path.split("/", -1).length)
   end
 
   def literal_pathspec(path)
@@ -3537,75 +3742,12 @@ class RepositoryWorkflowSecurityChecker
   end
 
   def run_git(*arguments)
-    @budget.consume(:subprocesses)
-    stdout_read, stdout_write = IO.pipe
-    stderr_read, stderr_write = IO.pipe
-    pid = Process.spawn(
+    stdout, stderr, status = BoundedGitCommand.run(
       SAFE_ENV,
-      GIT,
-      "--no-pager",
-      *GIT_CONFIG,
-      *arguments,
-      unsetenv_others: true,
-      out: stdout_write,
-      err: stderr_write
+      [GIT, "--no-pager", *GIT_CONFIG, *arguments],
+      @budget
     )
-    stdout_write.close
-    stderr_write.close
-    stdout = +"".b
-    stderr = +"".b
-    streams = { stdout_read => stdout, stderr_read => stderr }
-    until streams.empty?
-      ready = IO.select(streams.keys, nil, nil, @budget.remaining_seconds)
-      unless ready
-        @budget.check!
-        next
-      end
-
-      ready.first.each do |stream|
-        chunk = stream.read_nonblock(16 * 1024, exception: false)
-        if chunk.nil?
-          stream.close
-          streams.delete(stream)
-        elsif chunk != :wait_readable
-          @budget.consume(:git_output_bytes, chunk.bytesize)
-          streams.fetch(stream) << chunk
-        end
-      end
-    end
-    status = wait_for_process(pid)
-    waited = true
     [stdout, status.success? ? status : CommandStatus.new(status, stderr)]
-  ensure
-    stdout_write&.close unless stdout_write&.closed?
-    stderr_write&.close unless stderr_write&.closed?
-    stdout_read&.close unless stdout_read&.closed?
-    stderr_read&.close unless stderr_read&.closed?
-    terminate_process(pid) if pid && !waited
-  end
-
-  def wait_for_process(pid)
-    loop do
-      result, status = Process.wait2(pid, Process::WNOHANG)
-      return status if result
-
-      @budget.check!
-      IO.select(nil, nil, nil, [@budget.remaining_seconds, 0.01].min)
-    end
-  end
-
-  def terminate_process(pid)
-    Process.kill("TERM", pid)
-    20.times do
-      result, = Process.wait2(pid, Process::WNOHANG)
-      return if result
-
-      IO.select(nil, nil, nil, 0.01)
-    end
-    Process.kill("KILL", pid)
-    Process.waitpid(pid)
-  rescue Errno::ECHILD, Errno::ESRCH
-    nil
   end
 
   CommandStatus = Struct.new(:status, :stderr) do

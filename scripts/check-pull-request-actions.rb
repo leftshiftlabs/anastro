@@ -2,10 +2,60 @@
 # frozen_string_literal: true
 
 require "json"
-require "open3"
 require "pathname"
 require "tmpdir"
 require_relative "check-github-actions"
+
+class GitObjectStoreQuota
+  def initialize(path, budget)
+    @path = Pathname(path).expand_path
+    @budget = budget
+  end
+
+  def check!
+    @budget.check!
+    entries = 0
+    bytes = 0
+    packed_objects = 0
+    loose_objects = 0
+    stack = [@path]
+    until stack.empty?
+      directory = stack.pop
+      directory.each_child do |entry|
+        @budget.check!
+        stat = entry.lstat
+        entries += 1
+        @budget.observe(:git_store_entries, entries)
+        if stat.symlink?
+          raise "temporary Git store contains a symlink"
+        elsif stat.directory?
+          stack << entry
+        elsif stat.file?
+          allocated = stat.respond_to?(:blocks) ? stat.blocks * 512 : stat.size
+          file_bytes = [stat.size, allocated].max
+          @budget.observe(:git_store_file_bytes, file_bytes)
+          bytes += file_bytes
+          @budget.observe(:git_store_bytes, bytes)
+          relative = entry.relative_path_from(@path).each_filename.to_a
+          if relative.length == 3 && relative[0] == "objects" && relative[1] == "pack"
+            header = File.open(entry, "rb") { |file| file.read(12) }
+            packed_objects += header.unpack1("x8N") if header&.bytesize == 12 && header.start_with?("PACK")
+          elsif relative.length == 3 && relative[0] == "objects" &&
+                /\A[0-9a-f]{2}\z/.match?(relative[1]) && /\A[0-9a-f]{38,62}\z/.match?(relative[2])
+            loose_objects += 1
+          end
+        else
+          raise "temporary Git store contains a special file"
+        end
+      rescue Errno::ENOENT
+        # Git atomically renames pack and lock files while this scan runs.
+        next
+      end
+    end
+    @budget.observe(:git_fetched_objects, packed_objects + loose_objects)
+    [entries, bytes]
+  end
+end
 
 class TrustedGitObjects
   GIT = RepositoryWorkflowSecurityChecker::GIT
@@ -14,37 +64,52 @@ class TrustedGitObjects
   ).freeze
   GIT_CONFIG = (RepositoryWorkflowSecurityChecker::GIT_CONFIG + [
     "-c", "advice.detachedHead=false",
+    "-c", "core.askPass=/usr/bin/false",
+    "-c", "core.deltaBaseCacheLimit=8m",
+    "-c", "credential.helper=",
+    "-c", "fetch.fsckObjects=true",
+    "-c", "fetch.unpackLimit=1",
+    "-c", "http.extraHeader=",
+    "-c", "http.lowSpeedLimit=1",
+    "-c", "http.lowSpeedTime=5",
+    "-c", "http.maxRequests=2",
     "-c", "init.templateDir=",
+    "-c", "pack.deltaCacheSize=8m",
+    "-c", "pack.threads=1",
+    "-c", "pack.windowMemory=8m",
     "-c", "protocol.ext.allow=never",
-    "-c", "protocol.file.allow=never"
+    "-c", "protocol.file.allow=never",
+    "-c", "protocol.version=2",
+    "-c", "submodule.recurse=false",
+    "-c", "transfer.fsckObjects=true"
   ]).freeze
   OBJECT_NAME = /\A[0-9a-f]{40,64}\z/
 
   attr_reader :git_dir
 
-  def self.from_worktree(root)
-    output = run_initial("-C", Pathname(root).expand_path.to_s, "rev-parse", "--absolute-git-dir")
-    new(output.chomp)
+  def self.from_worktree(root, budget: WorkflowResourceBudget.new)
+    budget.check!
+    output = run_initial(budget, "-C", Pathname(root).expand_path.to_s, "rev-parse", "--absolute-git-dir")
+    new(output.chomp, budget: budget)
   end
 
-  def self.initialize_bare(path)
-    run_initial("init", "--bare", "--quiet", Pathname(path).expand_path.to_s)
-    new(path)
+  def self.initialize_bare(path, budget: WorkflowResourceBudget.new)
+    budget.check!
+    expanded = Pathname(path).expand_path
+    run_initial(budget, "init", "--bare", "--quiet", expanded.to_s)
+    new(expanded, budget: budget, watch_store: true)
   end
 
-  def self.run_initial(*arguments)
-    run_git(*arguments)
+  def self.run_initial(budget, *arguments)
+    run_git(budget, *arguments)
   end
 
-  def self.run_git(*arguments)
-    stdout, stderr, status = Open3.capture3(
+  def self.run_git(budget, *arguments, watch: nil)
+    stdout, stderr, status = BoundedGitCommand.run(
       SAFE_ENV,
-      GIT,
-      "--no-pager",
-      *GIT_CONFIG,
-      *arguments,
-      unsetenv_others: true,
-      binmode: true
+      [GIT, "--no-pager", *GIT_CONFIG, *arguments],
+      budget,
+      watch: watch
     )
     return stdout if status.success?
 
@@ -52,14 +117,19 @@ class TrustedGitObjects
     raise "trusted Git command failed with exit #{status.exitstatus}#{detail.empty? ? "" : ": #{detail}"}"
   end
 
-  def initialize(git_dir)
+  def initialize(git_dir, budget: WorkflowResourceBudget.new, watch_store: false)
+    @budget = budget
+    @budget.check!
     @git_dir = Pathname(git_dir).expand_path
     stat = @git_dir.lstat
     raise "Git object directory is not a trusted directory" unless stat.directory? && !stat.symlink?
+
+    @store_quota = GitObjectStoreQuota.new(@git_dir, @budget) if watch_store
+    @store_quota&.check!
   end
 
   def run(*arguments)
-    self.class.run_git("--git-dir=#{git_dir}", *arguments)
+    self.class.run_git(@budget, "--git-dir=#{git_dir}", *arguments, watch: @store_quota&.method(:check!))
   end
 
   def resolve_commit(name)
@@ -71,16 +141,22 @@ class TrustedGitObjects
     resolved
   end
 
-  def tree_entry(commit, path)
-    output = run("ls-tree", "-z", commit, "--", ":(literal)#{path}")
-    records = output.split("\0", -1).reject(&:empty?)
-    return if records.empty?
-    raise "Git returned multiple entries for #{path.inspect}" unless records.length == 1
+  def tree_entries(commit, paths)
+    output = run("ls-tree", "-z", commit, "--", *paths.map { |path| ":(literal)#{path}" })
+    requested = paths.to_h { |path| [path, true] }
+    entries = {}
+    output.split("\0", -1).reject(&:empty?).each do |record|
+      match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64})\t(.*)\z/m.match(record)
+      raise "Git returned an invalid protected-path entry" unless match
 
-    match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64})\t(.*)\z/m.match(records.first)
-    raise "Git returned an invalid entry for #{path.inspect}" unless match && match[4] == path
+      mode, type, object, path = match.captures
+      raise "Git returned an unrequested protected path #{path.inspect}" unless requested.key?(path)
+      raise "Git returned multiple entries for #{path.inspect}" if entries.key?(path)
 
-    match.captures.first(3)
+      consume_tree_path(path)
+      entries[path] = [mode, type, object]
+    end
+    entries
   end
 
   def fetch_pull_request(repository, number)
@@ -89,14 +165,90 @@ class TrustedGitObjects
     end
     raise "pull request number is invalid" unless number.is_a?(Integer) && number.positive?
 
+    # This gate only supports public repositories. SAFE_ENV removes tokens and
+    # credential helpers, so the candidate transfer is anonymous and cannot
+    # inherit GITHUB_TOKEN from the trusted workflow process.
     url = "https://github.com/#{repository}.git"
     ref = "refs/pull/#{number}/head"
     destination = "refs/t3-candidate/head"
+    fetch_exact_ref(url, ref, destination)
+  end
+
+  def fetch_exact_ref(url, ref, destination = "refs/t3-candidate/head")
+    # Fetch one complete snapshot at depth one. A partial/promisor clone would
+    # let later object reads start hidden network transfers, while an unshallow
+    # fetch would trust attacker parent topology. Oversized snapshots are
+    # rejected by the live object-store watcher instead.
     run(
-      "fetch", "--quiet", "--force", "--no-tags", "--no-write-fetch-head",
+      "fetch", "--quiet", "--force", "--depth=1", "--no-tags", "--no-write-fetch-head",
       "--no-recurse-submodules", url, "+#{ref}:#{destination}"
     )
     run("rev-parse", "--verify", "#{destination}^{commit}").chomp
+  end
+
+  def audit_commit(commit)
+    object_output = run(
+      "cat-file", "--batch-all-objects",
+      "--batch-check=%(objectname) %(objecttype) %(objectsize)"
+    )
+    found_commit = false
+    object_output.each_line do |line|
+      match = /\A([0-9a-f]{40,64}) ([a-z]+) ([0-9]+)\n\z/.match(line)
+      raise "Git returned invalid fetched-object metadata" unless match
+
+      size = Integer(match[3], 10)
+      @budget.consume(:git_fetched_objects)
+      @budget.consume(:git_fetched_object_bytes, size)
+      @budget.observe(:git_object_size, size)
+      found_commit = true if match[1] == commit && match[2] == "commit"
+    end
+    raise "fetched commit is missing from the temporary object store" unless found_commit
+
+    verify_pack_depths
+
+    tree_output = run("ls-tree", "-r", "-z", "-l", "--full-tree", commit)
+    tree_output.split("\0", -1).reject(&:empty?).each do |record|
+      match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64}) +(?:[0-9]+|-)\t(.*)\z/m.match(record)
+      raise "Git returned an invalid candidate tree entry" unless match
+
+      consume_tree_path(match[4])
+    end
+    @store_quota&.check!
+  rescue ArgumentError
+    raise "Git returned an invalid fetched-object size"
+  end
+
+  private
+
+  def verify_pack_depths
+    pack_directory = @git_dir.join("objects", "pack")
+    return unless pack_directory.directory?
+
+    pack_directory.each_child do |entry|
+      next unless /\Apack-[0-9a-f]{40,64}\.idx\z/.match?(entry.basename.to_s)
+
+      stat = entry.lstat
+      raise "temporary Git pack index is not a regular file" unless stat.file? && !stat.symlink?
+
+      output = run("verify-pack", "-v", entry.to_s)
+      output.each_line do |line|
+        next unless line.match?(/\A[0-9a-f]{40,64} /)
+
+        fields = line.split
+        unless fields.length.between?(5, 7) && /\A[0-9a-f]{40,64}\z/.match?(fields[0])
+          raise "Git returned invalid pack verification output"
+        end
+        depth = fields.length == 7 ? Integer(fields[5], 10) : 0
+        @budget.observe(:git_delta_depth, depth)
+      end
+    end
+  rescue ArgumentError
+    raise "Git returned an invalid pack delta depth"
+  end
+
+  def consume_tree_path(path)
+    @budget.consume(:git_tree_entries)
+    @budget.observe(:git_tree_depth, path.split("/", -1).length)
   end
 end
 
@@ -113,23 +265,27 @@ class PullRequestWorkflowSecurityChecker
 
   attr_reader :errors
 
-  def initialize(trusted_root:, trusted_commit:, candidate_git_dir:, candidate_commit:)
+  def initialize(trusted_root:, trusted_commit:, candidate_git_dir:, candidate_commit:, budget: WorkflowResourceBudget.new)
     @trusted_root = Pathname(trusted_root).expand_path
     @trusted_commit = trusted_commit
     @candidate_git_dir = Pathname(candidate_git_dir).expand_path
     @candidate_commit = candidate_commit
+    @budget = budget
     @errors = []
   end
 
   def check
-    trusted = TrustedGitObjects.from_worktree(@trusted_root)
+    @budget.check!
+    trusted = TrustedGitObjects.from_worktree(@trusted_root, budget: @budget)
     trusted.resolve_commit(@trusted_commit)
-    candidate = TrustedGitObjects.new(@candidate_git_dir)
+    candidate = TrustedGitObjects.new(@candidate_git_dir, budget: @budget, watch_store: true)
     candidate.resolve_commit(@candidate_commit)
 
+    expected_entries = trusted.tree_entries(@trusted_commit, PROTECTED_PATHS)
+    actual_entries = candidate.tree_entries(@candidate_commit, PROTECTED_PATHS)
     PROTECTED_PATHS.each do |path|
-      expected = trusted.tree_entry(@trusted_commit, path)
-      actual = candidate.tree_entry(@candidate_commit, path)
+      expected = expected_entries[path]
+      actual = actual_entries[path]
       if expected.nil?
         errors << "trusted base is missing protected path #{path.inspect}"
       elsif actual.nil?
@@ -144,10 +300,14 @@ class PullRequestWorkflowSecurityChecker
         @trusted_root,
         git_dir: @candidate_git_dir,
         commit: @candidate_commit,
-        object_only: true
+        object_only: true,
+        budget: @budget
       ).check
     )
     errors.uniq!
+    errors
+  rescue WorkflowResourceBudget::Exceeded
+    errors << @budget.failure_message unless errors.include?(@budget.failure_message)
     errors
   rescue SystemCallError, RuntimeError => error
     errors << "pull request could not be inspected safely: #{error.message}"
@@ -158,12 +318,16 @@ end
 class PullRequestWorkflowSecurityRunner
   MAX_EVENT_BYTES = 8 * 1024 * 1024
 
-  def initialize(trusted_root, event_path)
+  attr_reader :budget
+
+  def initialize(trusted_root, event_path, budget: WorkflowResourceBudget.new)
     @trusted_root = Pathname(trusted_root).expand_path
     @event_path = Pathname(event_path).expand_path
+    @budget = budget
   end
 
   def run
+    @budget.check!
     event = read_event
     pull_request = required_hash(event, "pull_request")
     repository = required_hash(event, "repository")
@@ -183,24 +347,29 @@ class PullRequestWorkflowSecurityRunner
 
     base_commit = immutable_name(required_string(base, "sha"), "base commit")
     candidate_commit = immutable_name(required_string(head, "sha"), "candidate commit")
-    trusted = TrustedGitObjects.from_worktree(@trusted_root)
+    trusted = TrustedGitObjects.from_worktree(@trusted_root, budget: @budget)
     trusted.resolve_commit(base_commit)
     checked_out = trusted.run("rev-parse", "--verify", "HEAD^{commit}").chomp
     raise "trusted checkout does not match the event base commit" unless checked_out == base_commit
 
+    @budget.check!
     Dir.mktmpdir("trusted-pr-objects") do |directory|
-      candidate = TrustedGitObjects.initialize_bare(directory)
+      candidate = TrustedGitObjects.initialize_bare(directory, budget: @budget)
       fetched = candidate.fetch_pull_request(repository_name, number)
       raise "pull request moved after this event; rerun the check" unless fetched == candidate_commit
+      candidate.audit_commit(candidate_commit)
 
       errors = PullRequestWorkflowSecurityChecker.new(
         trusted_root: @trusted_root,
         trusted_commit: base_commit,
         candidate_git_dir: directory,
-        candidate_commit: candidate_commit
+        candidate_commit: candidate_commit,
+        budget: @budget
       ).check
       return errors
     end
+  rescue WorkflowResourceBudget::Exceeded
+    [@budget.failure_message]
   rescue KeyError, JSON::ParserError, SystemCallError, RuntimeError => error
     ["pull request could not be inspected safely: #{error.message}"]
   end
@@ -217,6 +386,7 @@ class PullRequestWorkflowSecurityRunner
     File.open(@event_path, flags) do |file|
       source = file.read(MAX_EVENT_BYTES + 1)
       raise "event payload exceeds #{MAX_EVENT_BYTES} bytes" if source.bytesize > MAX_EVENT_BYTES
+      @budget.consume(:event_bytes, source.bytesize)
 
       JSON.parse(source)
     end
