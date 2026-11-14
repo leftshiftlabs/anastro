@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,10 +106,11 @@ impl DataFiles {
     }
 
     pub fn write(&self, ino: Ino, off: u64, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
         let f = self.file(ino, true)?.unwrap();
-        f.write_all_at(data, off)?;
-        self.unsynced.lock().insert(ino);
-        Ok(())
+        self.mutate(ino, || write_all_at(&f, data, off))
     }
 
     pub fn len(&self, ino: Ino) -> Result<u64> {
@@ -125,9 +126,20 @@ impl DataFiles {
         if let Some(f) = self.file(ino, false)?
             && f.metadata()?.len() > len
         {
-            f.set_len(len)?;
-            self.unsynced.lock().insert(ino);
+            self.mutate(ino, || set_len(&f, len))?;
         }
+        Ok(())
+    }
+
+    /// Records possible data-file mutation before the syscall and again after
+    /// it returns. The first mark covers a syscall that mutates storage before
+    /// reporting an error. The second preserves dirtiness if a concurrent sync
+    /// extracted the first mark while the syscall was in progress.
+    fn mutate(&self, ino: Ino, mutation: impl FnOnce() -> io::Result<()>) -> Result<()> {
+        self.unsynced.lock().insert(ino);
+        let result = mutation();
+        self.unsynced.lock().insert(ino);
+        result?;
         Ok(())
     }
 
@@ -198,5 +210,205 @@ impl DataFiles {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(not(test))]
+fn write_all_at(file: &File, data: &[u8], off: u64) -> io::Result<()> {
+    file.write_all_at(data, off)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARTIAL_WRITE_FAULT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct PartialWriteFault;
+
+#[cfg(test)]
+impl PartialWriteFault {
+    pub(crate) fn after(prefix: usize) -> Self {
+        PARTIAL_WRITE_FAULT.with(|active| {
+            assert!(
+                active.replace(Some(prefix)).is_none(),
+                "a partial-write fault is already active on this thread"
+            );
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PartialWriteFault {
+    fn drop(&mut self) {
+        PARTIAL_WRITE_FAULT.with(|active| active.set(None));
+    }
+}
+
+#[cfg(test)]
+fn write_all_at(file: &File, data: &[u8], off: u64) -> io::Result<()> {
+    let prefix = PARTIAL_WRITE_FAULT.with(std::cell::Cell::take);
+    if let Some(prefix) = prefix {
+        assert!(prefix < data.len(), "the injected write must be partial");
+        file.write_all_at(&data[..prefix], off)?;
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    file.write_all_at(data, off)
+}
+
+#[cfg(not(test))]
+fn set_len(file: &File, len: u64) -> io::Result<()> {
+    file.set_len(len)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SET_LEN_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct SetLenFault;
+
+#[cfg(test)]
+impl SetLenFault {
+    fn after_mutation() -> Self {
+        SET_LEN_FAULT.with(|active| {
+            assert!(
+                !active.replace(true),
+                "a set-len fault is already active on this thread"
+            );
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SetLenFault {
+    fn drop(&mut self) {
+        SET_LEN_FAULT.with(|active| active.set(false));
+    }
+}
+
+#[cfg(test)]
+fn set_len(file: &File, len: u64) -> io::Result<()> {
+    file.set_len(len)?;
+    if SET_LEN_FAULT.with(std::cell::Cell::take) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+    use crate::error::Error;
+    use crate::store::{DurabilityFault, DurabilityOp};
+
+    fn data_files() -> (tempfile::TempDir, DataFiles) {
+        let temp = tempfile::tempdir().unwrap();
+        let data = DataFiles::new(temp.path().join("data")).unwrap();
+        (temp, data)
+    }
+
+    #[test]
+    fn partial_write_failure_stays_dirty_through_sync_retries() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let (_temp, data) = data_files();
+        let ino = 7;
+        let fault = PartialWriteFault::after(3);
+        assert!(matches!(data.write(ino, 0, b"abcdef"), Err(Error::Io(_))));
+        drop(fault);
+        assert_eq!(fs::read(data.path(ino)).unwrap(), b"abc");
+
+        for _ in 0..2 {
+            let boundary = DurabilityFault::after(0);
+            assert!(matches!(data.sync(ino), Err(Error::Io(_))));
+            assert_eq!(boundary.operations(), vec![FileSync]);
+            drop(boundary);
+        }
+
+        let success = DurabilityFault::after(usize::MAX);
+        data.sync(ino).unwrap();
+        assert_eq!(success.operations(), vec![FileSync, DirectorySync]);
+        drop(success);
+
+        let clean = DurabilityFault::after(0);
+        data.sync(ino).unwrap();
+        assert!(clean.operations().is_empty());
+    }
+
+    #[test]
+    fn set_len_failure_after_truncation_stays_dirty() {
+        let (_temp, data) = data_files();
+        let ino = 8;
+        data.write(ino, 0, b"abcdef").unwrap();
+        data.sync(ino).unwrap();
+
+        let fault = SetLenFault::after_mutation();
+        assert!(matches!(data.shrink(ino, 3), Err(Error::Io(_))));
+        drop(fault);
+        assert_eq!(fs::read(data.path(ino)).unwrap(), b"abc");
+
+        let boundary = DurabilityFault::after(0);
+        assert!(matches!(data.sync(ino), Err(Error::Io(_))));
+        assert_eq!(boundary.operations(), vec![DurabilityOp::FileSync]);
+    }
+
+    #[test]
+    fn zero_length_mutations_create_nothing_and_leave_clean_files_clean() {
+        let (_temp, data) = data_files();
+        data.write(9, 0, b"").unwrap();
+        assert!(!data.path(9).exists());
+        assert!(data.pending_creations.lock().is_empty());
+        assert!(data.unsynced.lock().is_empty());
+
+        data.write(10, 0, b"abc").unwrap();
+        data.sync(10).unwrap();
+        data.write(10, 1, b"").unwrap();
+        data.zero(10, 1, 0).unwrap();
+
+        let boundary = DurabilityFault::after(0);
+        data.sync(10).unwrap();
+        assert!(boundary.operations().is_empty());
+    }
+
+    #[test]
+    fn concurrent_sync_cannot_consume_a_write_mark() {
+        let (_temp, data) = data_files();
+        let data = Arc::new(data);
+        let ino = 11;
+        data.write(ino, 0, b"old").unwrap();
+        data.sync(ino).unwrap();
+        let file = data.file(ino, false).unwrap().unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        std::thread::scope(|scope| {
+            let writer_data = data.clone();
+            let writer_entered = entered.clone();
+            let writer_release = release.clone();
+            scope.spawn(move || {
+                writer_data
+                    .mutate(ino, || {
+                        writer_entered.wait();
+                        writer_release.wait();
+                        file.write_all_at(b"new", 0)
+                    })
+                    .unwrap();
+            });
+
+            entered.wait();
+            data.sync(ino).unwrap();
+            release.wait();
+        });
+        assert_eq!(fs::read(data.path(ino)).unwrap(), b"new");
+
+        let boundary = DurabilityFault::after(0);
+        assert!(matches!(data.sync(ino), Err(Error::Io(_))));
+        assert_eq!(boundary.operations(), vec![DurabilityOp::FileSync]);
     }
 }

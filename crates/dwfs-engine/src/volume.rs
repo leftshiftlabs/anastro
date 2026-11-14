@@ -2900,6 +2900,7 @@ impl Drop for Volume {
 mod tests {
     use super::*;
     use crate::crypto::Key32;
+    use crate::data::PartialWriteFault;
     use crate::store::{DurabilityFault, DurabilityOp};
 
     struct TestMount {
@@ -3204,6 +3205,40 @@ mod tests {
         std::mem::forget(volume);
         let reopened = mount.mount();
         assert_local_file(&reopened, b"first", 0o640, bytes);
+    }
+
+    #[test]
+    fn partial_data_write_failure_cannot_skip_the_data_barrier() {
+        use DurabilityOp::FileSync;
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"partial", Kind::File, 0o640)
+            .unwrap();
+        volume.write(file.ino, 0, b"original").unwrap();
+        volume.fsync(file.ino).unwrap();
+
+        let partial = PartialWriteFault::after(3);
+        assert!(matches!(
+            volume.write(file.ino, 0, b"changed!"),
+            Err(Error::Io(_))
+        ));
+        drop(partial);
+        assert_eq!(
+            std::fs::read(mount.data_path(file.ino)).unwrap(),
+            b"chaginal"
+        );
+
+        // The first boundary is the data file and the second is the journal.
+        // If the failed write lost its dirty mark, this would cross the journal
+        // boundary and report success after only one operation.
+        let boundary = DurabilityFault::after(1);
+        assert!(matches!(volume.fsync(file.ino), Err(Error::Io(_))));
+        assert_eq!(boundary.operations(), vec![FileSync, FileSync]);
+        drop(boundary);
+
+        volume.fsync(file.ino).unwrap();
     }
 
     #[test]
