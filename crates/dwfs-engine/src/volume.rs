@@ -2872,25 +2872,51 @@ impl Volume {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum UnmountSyncStage {
+    Data,
+    Journal,
+}
+
+impl Volume {
+    fn sync_for_unmount(&mut self) -> Result<(), (UnmountSyncStage, Error)> {
+        if let Some(data) = &self.c.data {
+            data.sync_all()
+                .map_err(|error| (UnmountSyncStage::Data, error))?;
+        }
+
+        let st = self.state.get_mut();
+        if let Some(j) = &st.journal {
+            j.lock()
+                .sync()
+                .map_err(|error| (UnmountSyncStage::Journal, error))?;
+        }
+        if let Some(data) = &self.c.data {
+            for ino in st.pending_data_removals.drain(..) {
+                data.remove(ino);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A clean unmount makes everything durable; a crash keeps what was synced.
 impl Drop for Volume {
     fn drop(&mut self) {
-        if let Some(d) = &self.c.data
-            && let Err(e) = d.sync_all()
-        {
-            tracing::error!(%e, "syncing data files at unmount");
-        }
-        let st = self.state.get_mut();
-        if let Some(j) = &st.journal {
-            match j.lock().sync() {
-                Ok(()) => {
-                    if let Some(data) = &self.c.data {
-                        for ino in st.pending_data_removals.drain(..) {
-                            data.remove(ino);
-                        }
-                    }
-                }
-                Err(e) => tracing::error!(%e, "syncing the journal at unmount"),
+        if let Err((stage, error)) = self.sync_for_unmount() {
+            let pending_data_removals = self.state.get_mut().pending_data_removals.len();
+            match stage {
+                UnmountSyncStage::Data => tracing::error!(
+                    %error,
+                    pending_data_removals,
+                    journal_sync_skipped = true,
+                    "data durability barrier failed at unmount; journal was not synced"
+                ),
+                UnmountSyncStage::Journal => tracing::error!(
+                    %error,
+                    pending_data_removals,
+                    "journal durability barrier failed at unmount; data removals were not applied"
+                ),
             }
         }
     }
@@ -3067,6 +3093,103 @@ mod tests {
         assert_eq!(attr.perm, mode);
         assert_eq!(attr.size, bytes.len() as u64);
         assert_eq!(volume.read(attr.ino, 0, bytes.len() as u32).unwrap(), bytes);
+    }
+
+    #[test]
+    fn drop_skips_journal_after_data_file_sync_failure() {
+        use DurabilityOp::FileSync;
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let file = volume
+            .create(ROOT_INO, b"unsynced", Kind::File, 0o600)
+            .unwrap();
+        volume.write(file.ino, 0, b"data").unwrap();
+
+        let fault = DurabilityFault::after(0);
+        drop(volume);
+        assert_eq!(fault.operations(), vec![FileSync]);
+    }
+
+    #[test]
+    fn drop_data_failure_does_not_abort_unwinding() {
+        use DurabilityOp::FileSync;
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let file = volume
+            .create(ROOT_INO, b"unsynced", Kind::File, 0o600)
+            .unwrap();
+        volume.write(file.ino, 0, b"data").unwrap();
+
+        let fault = DurabilityFault::after(0);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _volume = volume;
+            panic!("drop the volume while unwinding");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(fault.operations(), vec![FileSync]);
+    }
+
+    #[test]
+    fn drop_skips_journal_after_data_directory_sync_failure() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let file = volume
+            .create(ROOT_INO, b"new-name", Kind::File, 0o600)
+            .unwrap();
+        volume.write(file.ino, 0, b"data").unwrap();
+
+        let fault = DurabilityFault::on(DirectorySync);
+        drop(volume);
+        assert_eq!(fault.operations(), vec![FileSync, DirectorySync]);
+    }
+
+    #[test]
+    fn unmount_retry_preserves_pending_work_and_orders_success() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let mount = TestMount::new();
+        let mut volume = mount.mount();
+        volume.sync().unwrap();
+
+        let obsolete = volume
+            .create(ROOT_INO, b"obsolete", Kind::File, 0o600)
+            .unwrap();
+        volume.write(obsolete.ino, 0, b"old data").unwrap();
+        volume.sync().unwrap();
+        volume
+            .state
+            .write()
+            .pending_data_removals
+            .push(obsolete.ino);
+
+        let live = volume.create(ROOT_INO, b"live", Kind::File, 0o600).unwrap();
+        volume.write(live.ino, 0, b"live data").unwrap();
+
+        let failure = DurabilityFault::after(0);
+        assert!(matches!(
+            volume.sync_for_unmount(),
+            Err((UnmountSyncStage::Data, Error::Io(_)))
+        ));
+        assert_eq!(failure.operations(), vec![FileSync]);
+        assert_eq!(
+            volume.state.read().pending_data_removals,
+            vec![obsolete.ino]
+        );
+        assert!(mount.data_path(obsolete.ino).exists());
+        drop(failure);
+
+        let retry = DurabilityFault::after(usize::MAX);
+        volume.sync_for_unmount().unwrap();
+        assert_eq!(retry.operations(), vec![FileSync, DirectorySync, FileSync]);
+        assert!(volume.state.read().pending_data_removals.is_empty());
+        assert!(!mount.data_path(obsolete.ino).exists());
     }
 
     #[test]
