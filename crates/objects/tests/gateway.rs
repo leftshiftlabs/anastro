@@ -119,6 +119,11 @@ async fn garage(State(objects): State<Objects>, req: Request) -> axum::response:
         (Some(bucket), None) => format!("/{bucket}"),
         _ => "/".to_owned(),
     };
+    let body = if parts.method == "PUT" || parts.method == "POST" {
+        axum::body::to_bytes(body, usize::MAX).await.unwrap()
+    } else {
+        Bytes::new()
+    };
     match parts.method.as_str() {
         "PUT" => {
             let put = objects.puts.fetch_add(1, Ordering::SeqCst);
@@ -129,9 +134,6 @@ async fn garage(State(objects): State<Objects>, req: Request) -> axum::response:
                 gate.entered.notify_one();
                 gate.release.notified().await;
             }
-            let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
             if objects.fail_next_put.swap(false, Ordering::SeqCst) {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
@@ -157,7 +159,27 @@ async fn garage(State(objects): State<Objects>, req: Request) -> axum::response:
         }
         "DELETE" => {
             objects.objects.lock().unwrap().remove(&key);
-            StatusCode::NO_CONTENT.into_response()
+            (StatusCode::NO_CONTENT, [("content-length", "0")]).into_response()
+        }
+        "POST" if parts.uri.query() == Some("delete=") => {
+            let body = String::from_utf8_lossy(&body);
+            let key = body
+                .split_once("<Key>")
+                .and_then(|(_, rest)| rest.split_once("</Key>"))
+                .map_or("", |(key, _)| key);
+            objects
+                .objects
+                .lock()
+                .unwrap()
+                .remove(&format!("/anastro-workspaces/{key}"));
+            (
+                StatusCode::OK,
+                [("content-type", "application/xml")],
+                format!(
+                    "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Deleted><Key>{key}</Key></Deleted></DeleteResult>"
+                ),
+            )
+                .into_response()
         }
         _ => StatusCode::NOT_IMPLEMENTED.into_response(),
     }
@@ -329,6 +351,22 @@ async fn root_credentials_reach_garage_with_its_own_key(pool: anastro_db::PgPool
     );
     let got = store.get(&path).await.unwrap().bytes().await.unwrap();
     assert_eq!(&got[..], b"hello");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn readiness_round_trip_removes_its_probe(pool: anastro_db::PgPool) {
+    let s = setup(pool).await;
+    anastro_objstore::readiness_probe(&s.root, "storage-1")
+        .await
+        .unwrap();
+    assert!(
+        s.objects
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|key| !key.contains("_anastro-readiness"))
+    );
 }
 
 #[tokio::test]
@@ -1196,6 +1234,8 @@ async fn a_real_garage_passes_the_storage_checks() {
             storage_nodes: dir.join("storage-nodes"),
             admin_socket: dir.join("admin.sock"),
             admin_dial_socket: dir.join("admin-dial.sock"),
+            expected_nodes: Vec::new(),
+            readiness: dir.join("readiness.json"),
             rpc_port: 3901,
         },
     };

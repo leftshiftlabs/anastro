@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::{Minter, Root, TempCredentials, pack_key, put_presigned, reader};
 
 const PROBES: &str = "_anastro-probe";
+const READINESS_PROBES: &str = "_anastro-readiness";
 /// Presigned URLs and SigV4 itself tolerate less than this.
 const MAX_SKEW: Duration = Duration::from_secs(300);
 
@@ -112,6 +113,56 @@ pub async fn test_store(root: &Root, minter: Option<&Minter>) -> Vec<StoreCheck>
         lease_checks(&mut checks, root, &store, minter).await;
     }
     checks.0
+}
+
+/// A small write/read/delete check for automated readiness gates. The key is
+/// unique to this attempt and namespaced by node. A best-effort delete runs
+/// after every successful put, including when the read fails.
+pub async fn readiness_probe(root: &Root, node: &str) -> anyhow::Result<()> {
+    let store = root.object_store()?;
+    let id = Uuid::now_v7();
+    let node: String = node
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let key = Path::from(format!("{READINESS_PROBES}/{node}/{id}"));
+    let body = probe_bytes(&id, 64);
+    let put = tokio::time::timeout(Duration::from_secs(2), async {
+        store.put(&key, PutPayload::from(body.clone())).await?;
+        anyhow::Ok(())
+    })
+    .await;
+    match put {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), store.delete(&key)).await;
+            return Err(e);
+        }
+        Err(e) => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), store.delete(&key)).await;
+            return Err(e).context("readiness put timed out");
+        }
+    }
+
+    let checked = tokio::time::timeout(Duration::from_secs(2), async {
+        let got = store.get(&key).await?.bytes().await?;
+        anyhow::ensure!(got == body, "readiness object differed");
+        anyhow::Ok(())
+    })
+    .await;
+    let deleted = tokio::time::timeout(Duration::from_secs(2), store.delete(&key))
+        .await
+        .context("readiness delete timed out")?;
+    let checked = checked.context("readiness get timed out")?;
+    checked?;
+    deleted?;
+    Ok(())
 }
 
 async fn lease_checks(

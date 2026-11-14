@@ -7,7 +7,15 @@ use crate::AppState;
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(healthz))
+        .routes(routes!(livez))
         .routes(routes!(version))
+}
+
+/// Process liveness for supervisors. Readiness is `/healthz`.
+#[utoipa::path(get, path = "/livez", tag = "system", operation_id = "liveness",
+    extensions(("x-roles" = json!(["public"]))), responses((status = 200, body = String)))]
+async fn livez() -> &'static str {
+    "ok"
 }
 
 /// Local health, used by the cloudflared watchdog (§2.1).
@@ -28,7 +36,10 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
         Some(pool) if anastro_db::ping(pool).await => ComponentStatus::Ok,
         Some(_) => ComponentStatus::Down,
     };
-    let status = if database == ComponentStatus::Down {
+    let node_ready = state.readiness_file.as_deref().and_then(|path| {
+        crate::node::services::readiness_failure_at(path, std::time::Duration::from_secs(30))
+    });
+    let status = if database == ComponentStatus::Down || node_ready.is_some() {
         HealthStatus::Degraded
     } else {
         HealthStatus::Ok

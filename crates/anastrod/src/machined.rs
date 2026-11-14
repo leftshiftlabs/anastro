@@ -353,6 +353,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     }
     let objects_store = store.clone();
 
+    let readiness_file = layout.as_ref().map(|l| l.run_dir.join("readiness.json"));
     let mut state = node_state(&args, config.as_ref(), plan.as_ref(), layout, store)?;
     state.secrets = secrets;
     if state.backups.is_some() {
@@ -378,6 +379,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     }
 
     crate::shutdown_signal().await;
+    if let Some(path) = readiness_file {
+        std::fs::remove_file(path).ok();
+    }
     router.shutdown().await.ok();
     Ok(())
 }

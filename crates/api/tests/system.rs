@@ -24,6 +24,36 @@ async fn healthz_without_database() {
 }
 
 #[tokio::test]
+async fn liveness_stays_up_while_readiness_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let readiness = dir.path().join("readiness.json");
+    std::fs::write(
+        &readiness,
+        format!(
+            r#"{{"version":1,"ready":false,"reason":"garage-peers","checked_at":{}}}"#,
+            time::OffsetDateTime::now_utc().unix_timestamp()
+        ),
+    )
+    .unwrap();
+    let app = app(
+        AppState {
+            readiness_file: Some(readiness),
+            ..Default::default()
+        },
+        ServeOptions { ui_dir: None },
+    );
+    let get = |path: &'static str| {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+    };
+    assert_eq!(
+        get("/healthz").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(get("/livez").await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn version() {
     let (status, body) = get("/v1/version").await;
     assert_eq!(status, StatusCode::OK);

@@ -84,6 +84,10 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_NODE_CONFIG")]
     node_config: Option<PathBuf>,
 
+    /// Atomic role-aware readiness report written by machined.
+    #[arg(long, env = "ANASTRO_READINESS_FILE")]
+    readiness_file: Option<PathBuf>,
+
     /// Unix socket `machined` pauses and repoints the database pool through
     /// (§6.2). Only root may use it.
     #[arg(long, env = "ANASTRO_CONTROL_SOCKET")]
@@ -350,6 +354,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .host_dial_socket
             .as_ref()
             .map(|p| p.with_file_name("operations.sock")),
+        readiness_file: args.readiness_file.clone(),
         inference: inference(&args)?,
         agents: args
             .agents_url

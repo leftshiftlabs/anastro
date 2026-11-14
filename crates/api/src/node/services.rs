@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anastro_config::{AccessMode, Config, PiDatabase, Role, SyncMode};
 use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::process::Command;
 
@@ -64,6 +65,7 @@ pub const GARAGE_ADMIN_SOCKET: &str = "/run/anastro-objects/admin.sock";
 /// Where the storage gateway asks `machined` to dial storage peers with this
 /// node's iroh identity.
 pub const GARAGE_ADMIN_DIAL_SOCKET: &str = "/run/anastro/garage-admin-dial.sock";
+pub const OBJECTS_READINESS: &str = "/run/anastro-objects/readiness.json";
 /// Garage's metadata and data, on `node.storage.objects_disk` if set.
 pub const GARAGE_DIR: &str = "/var/lib/anastro-garage";
 /// Garage's RPC port between storage nodes. Its admin API is loopback-only.
@@ -376,6 +378,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     let mut apid_env = vec![
         ("ANASTRO_NODE_NAME", node.name.clone()),
         ("ANASTRO_CLUSTER_ID", cfg.cluster.id.clone()),
+        (
+            "ANASTRO_READINESS_FILE",
+            layout.run_dir.join("readiness.json").display().to_string(),
+        ),
     ];
     let mut apid_creds = Credentials::new(APID);
     let major = super::pg_upgrade::active(layout);
@@ -1404,6 +1410,14 @@ fn storage(
             st.capacity.clone().unwrap_or_else(|| "90%".into()),
         ),
         ("ANASTRO_OBJECTS_ORG_QUOTA_BYTES", org_quota.to_string()),
+        (
+            "ANASTRO_OBJECTS_EXPECTED_NODES",
+            cfg.storage_nodes
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
     ];
     if let Some(disk) = &st.objects_disk {
         env.push(("ANASTRO_OBJECTS_DISK", disk.clone()));
@@ -1967,12 +1981,17 @@ pub fn spawn_converge(state: super::NodeState) {
         .timeout(Duration::from_secs(3))
         .build()
         .expect("HTTP client");
+    let readiness = layout.run_dir.join("readiness.json");
+    std::fs::remove_file(&readiness).ok();
     tokio::spawn(async move {
+        let mut tracker = ReadinessTracker::default();
         loop {
             tokio::time::sleep(CONVERGE).await;
             // Not while a config is being applied: it renders the files itself.
             let _applying = state.config.applying.lock().await;
             let Some(cfg) = state.config.config() else {
+                let report = tracker.record(Some("configuration-missing"));
+                let _ = write_readiness(&readiness, &report);
                 continue;
             };
             let result = async {
@@ -1982,41 +2001,73 @@ pub fn spawn_converge(state: super::NodeState) {
                 if plan.ha {
                     super::etcd::migrate_peer_tls(&plan, &layout).await?;
                 }
-                mark_healthy(&plan, &layout, &http).await
+                mark_healthy(&cfg, &plan, &layout, &http, &mut tracker).await
             }
             .await;
             if let Err(e) = result {
+                let report = tracker.record(Some("readiness-converge"));
+                let _ = write_readiness(&readiness, &report);
                 tracing::error!(error = format!("{e:#}"), "converging the node's services");
             }
         }
     });
 }
 
-/// `/run/anastro/healthy` once every service the node runs is active and, in
-/// HA mode, the database cluster has it back (`failing_ha`): what blesses a
-/// new version's boot (the image's `anastro-healthy` unit, §9.3).
-async fn mark_healthy(plan: &Plan, layout: &Layout, http: &reqwest::Client) -> anyhow::Result<()> {
+/// Update the node's role-aware readiness state. Two complete passes create
+/// `/run/anastro/healthy`, which blesses a new image (§9.3).
+async fn mark_healthy(
+    cfg: &Config,
+    plan: &Plan,
+    layout: &Layout,
+    http: &reqwest::Client,
+    tracker: &mut ReadinessTracker,
+) -> anyhow::Result<()> {
+    let readiness = layout.run_dir.join("readiness.json");
+    if !readiness.exists() {
+        tracker.successes = 0;
+    }
+    let result = readiness_check(cfg, plan, layout, http).await;
+    let report = tracker.record(result.err().as_deref());
+    write_readiness(&readiness, &report)?;
+    if !report.ready {
+        return Ok(());
+    }
     let marker = layout.run_dir.join("healthy");
     if marker.exists() {
         return Ok(());
     }
+    std::fs::write(&marker, "")?;
+    tracing::info!(
+        ha = plan.ha,
+        "ready: the node passed two complete readiness rounds"
+    );
+    Ok(())
+}
+
+async fn readiness_check(
+    cfg: &Config,
+    plan: &Plan,
+    layout: &Layout,
+    http: &reqwest::Client,
+) -> Result<(), String> {
     for (_, unit) in &plan.services {
         let active = Command::new("systemctl")
             .args(["is-active", "--quiet", unit])
             .status()
-            .await?
+            .await
+            .map_err(|_| format!("service:{unit}"))?
             .success();
         if !active {
-            return Ok(());
+            return Err(format!("service:{unit}"));
         }
     }
     if plan.secure_boot && !secure_boot_on() {
         tracing::warn!("node.boot.secure_boot is set, but the node booted without Secure Boot");
-        return Ok(());
+        return Err("secure-boot".into());
     }
     if !image_security_ok() {
         tracing::warn!("production image security or PCR policy verification failed");
-        return Ok(());
+        return Err("image-security".into());
     }
     if let Some(url) = plan.patroni_url() {
         let failing = failing_ha(&url, http).await;
@@ -2025,15 +2076,134 @@ async fn mark_healthy(plan: &Plan, layout: &Layout, http: &reqwest::Client) -> a
                 failing = failing.join(", "),
                 "services up; waiting on the cluster"
             );
-            return Ok(());
+            return Err(failing.join(","));
         }
     }
-    std::fs::write(&marker, "")?;
-    tracing::info!(
-        ha = plan.ha,
-        "healthy: every service is up, and in HA, etcd and Patroni have the node back"
-    );
+    if plan.services.iter().any(|(name, _)| name == "postgres") {
+        let ready = tokio::time::timeout(
+            Duration::from_secs(4),
+            Command::new("runuser")
+                .args([
+                    "-u",
+                    plan.pg_user(),
+                    "--",
+                    plan.pg_bin.join("psql").to_string_lossy().as_ref(),
+                    "-X",
+                    "-qAt",
+                    "--host",
+                    plan.pg_socket(),
+                    "--dbname",
+                    "anastro",
+                    "--command",
+                    "select 1",
+                ])
+                .status(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|s| s.success());
+        if !ready {
+            return Err("postgres-availability".into());
+        }
+    }
+
+    let Some(store) = anastro_config::garage_store(cfg) else {
+        return Ok(());
+    };
+    if plan.services.iter().any(|(_, u)| u == OBJECTS)
+        && let Some(reason) =
+            readiness_failure_at(Path::new(OBJECTS_READINESS), Duration::from_secs(45))
+    {
+        return Err(reason);
+    }
+    let has_root = plan.services.iter().any(|(_, u)| u == APID || u == OBJECTS);
+    if has_root {
+        let root = anastro_objstore::Root::from_config(cfg, store, &layout.secrets_dir)
+            .map_err(|_| "garage-credentials".to_owned())?;
+        anastro_objstore::readiness_probe(&root, &plan.node)
+            .await
+            .map_err(|_| "garage-object-roundtrip".to_owned())?;
+    } else {
+        // Worker-only nodes deliberately have no root Garage credential. An
+        // unsigned request must still reach a gateway and produce an HTTP
+        // refusal; connection errors and timeouts mean the data path is down.
+        if http
+            .get(anastro_config::GARAGE_FORWARD_URL)
+            .send()
+            .await
+            .is_err()
+        {
+            return Err("garage-forwarder".into());
+        }
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadinessReport {
+    pub version: u8,
+    pub ready: bool,
+    pub reason: String,
+    pub checked_at: i64,
+}
+
+#[derive(Default)]
+struct ReadinessTracker {
+    successes: u8,
+}
+
+impl ReadinessTracker {
+    fn record(&mut self, failure: Option<&str>) -> ReadinessReport {
+        let (ready, reason) = match failure {
+            Some(reason) => {
+                self.successes = 0;
+                (false, reason.to_owned())
+            }
+            None => {
+                self.successes = self.successes.saturating_add(1);
+                (
+                    self.successes >= 2,
+                    if self.successes >= 2 {
+                        "ok"
+                    } else {
+                        "warming-up"
+                    }
+                    .into(),
+                )
+            }
+        };
+        ReadinessReport {
+            version: 1,
+            ready,
+            reason,
+            checked_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+        }
+    }
+}
+
+fn write_readiness(path: &Path, report: &ReadinessReport) -> anyhow::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(report)?)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn readiness_failure_at(path: &Path, max_age: Duration) -> Option<String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Some("readiness-starting".into()),
+    };
+    let report: ReadinessReport = match serde_json::from_slice(&bytes) {
+        Ok(report) => report,
+        Err(_) => return Some("readiness-invalid".into()),
+    };
+    let age = time::OffsetDateTime::now_utc().unix_timestamp() - report.checked_at;
+    if report.version != 1 || age < 0 || age > max_age.as_secs() as i64 {
+        return Some("readiness-stale".into());
+    }
+    (!report.ready).then_some(report.reason)
 }
 
 /// The firmware enforces Secure Boot: it booted only signed code (§3.3).
@@ -3219,5 +3389,82 @@ mod tests {
         );
         assert!(objects.contains("LoadCredential=db-password:"), "{objects}");
         std::fs::remove_dir_all(secrets).ok();
+    }
+
+    #[test]
+    fn cold_start_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            readiness_failure_at(&dir.path().join("missing"), Duration::from_secs(30)),
+            Some("readiness-starting".into())
+        );
+    }
+
+    #[test]
+    fn delayed_garage_recovery_needs_two_successes() {
+        let mut tracker = ReadinessTracker::default();
+        assert_eq!(
+            tracker.record(Some("garage-starting")).reason,
+            "garage-starting"
+        );
+        let first = tracker.record(None);
+        assert!(!first.ready);
+        assert_eq!(first.reason, "warming-up");
+        assert!(tracker.record(None).ready);
+    }
+
+    #[test]
+    fn bad_credentials_postgres_failure_and_timeout_clear_readiness() {
+        let mut tracker = ReadinessTracker::default();
+        tracker.record(None);
+        assert!(tracker.record(None).ready);
+        for reason in [
+            "garage-credentials",
+            "postgres-availability",
+            "garage-probe-timeout",
+        ] {
+            let report = tracker.record(Some(reason));
+            assert!(!report.ready);
+            assert_eq!(report.reason, reason);
+            tracker.record(None);
+            assert!(tracker.record(None).ready);
+        }
+    }
+
+    #[test]
+    fn stale_report_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("readiness.json");
+        let report = ReadinessReport {
+            version: 1,
+            ready: true,
+            reason: "ok".into(),
+            checked_at: time::OffsetDateTime::now_utc().unix_timestamp() - 31,
+        };
+        write_readiness(&path, &report).unwrap();
+        assert_eq!(
+            readiness_failure_at(&path, Duration::from_secs(30)),
+            Some("readiness-stale".into())
+        );
+    }
+
+    #[test]
+    fn concurrent_readers_only_see_complete_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("readiness.json");
+        let report = ReadinessTracker::default().record(Some("garage-starting"));
+        write_readiness(&path, &report).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        assert_eq!(
+                            readiness_failure_at(&path, Duration::from_secs(30)),
+                            Some("garage-starting".into())
+                        );
+                    }
+                });
+            }
+        });
     }
 }

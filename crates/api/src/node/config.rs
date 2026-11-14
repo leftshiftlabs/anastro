@@ -630,6 +630,8 @@ async fn take_effect(
     let demoting_storage = old.as_ref().is_some_and(|old| storage_demotion(old, new));
     // Keep what the node renders in step, so a reboot runs this config.
     if let Some(layout) = &state.layout {
+        // No old success may survive a role, credential, or store transition.
+        std::fs::remove_file(layout.run_dir.join("readiness.json")).ok();
         let plan = super::services::plan(new, layout)
             .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
         let written = super::services::write(&plan.files).map_err(|e| {

@@ -396,7 +396,7 @@ pub struct InterfaceInfo {
 pub struct NodeHealth {
     pub node: String,
     pub status: HealthStatus,
-    /// Services that aren't active.
+    /// Stable service or dependency reason codes that currently block readiness.
     pub failing: Vec<String>,
     /// What needs an operator, though the node is healthy (§10). Alerts about
     /// the whole cluster come from the Postgres primary.

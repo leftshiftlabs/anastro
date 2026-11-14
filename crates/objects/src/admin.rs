@@ -113,6 +113,16 @@ pub struct LayoutArgs {
         default_value = "/run/anastro/garage-admin-dial.sock"
     )]
     pub admin_dial_socket: PathBuf,
+    /// Storage node names the applied layout must contain.
+    #[arg(long, env = "ANASTRO_OBJECTS_EXPECTED_NODES", value_delimiter = ',')]
+    pub expected_nodes: Vec<String>,
+    /// Atomic status read by machined's readiness gate.
+    #[arg(
+        long,
+        env = "ANASTRO_OBJECTS_READINESS",
+        default_value = "/run/anastro-objects/readiness.json"
+    )]
+    pub readiness: PathBuf,
     /// Garage's RPC port on every storage node.
     #[arg(long, env = "ANASTRO_OBJECTS_RPC_PORT", default_value_t = 3901)]
     pub rpc_port: u16,
@@ -143,21 +153,64 @@ impl Admin {
 
     pub async fn run(self: Arc<Self>) {
         let mut done = false;
+        self.report(false, "garage-starting");
         loop {
-            match self.pass().await {
-                Ok(d) => {
-                    if d && !done {
+            let result = tokio::time::timeout(Duration::from_secs(10), self.pass()).await;
+            match result {
+                Err(_) => {
+                    done = false;
+                    self.report(false, "garage-probe-timeout");
+                    tracing::warn!("garage readiness probe timed out");
+                }
+                Ok(Err(e)) => {
+                    done = false;
+                    self.report(false, e.code);
+                    tracing::warn!(
+                        reason = e.code,
+                        error = format!("{:#}", e.error),
+                        "keeping garage in step"
+                    );
+                }
+                Ok(Ok(())) => {
+                    if !done {
                         tracing::info!(bucket = %self.bucket, "garage is ready");
                     }
-                    done = d;
-                }
-                Err(e) => {
-                    done = false;
-                    tracing::warn!(error = format!("{e:#}"), "keeping garage in step");
+                    done = true;
+                    self.report(true, "ok");
                 }
             }
             let wait = if done { 30 } else { 5 };
             tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+    }
+
+    fn report(&self, ready: bool, reason: &'static str) {
+        #[derive(Serialize)]
+        struct Report<'a> {
+            version: u8,
+            ready: bool,
+            reason: &'a str,
+            checked_at: i64,
+        }
+        let report = Report {
+            version: 1,
+            ready,
+            reason,
+            checked_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+        };
+        let Some(dir) = self.args.readiness.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = self.args.readiness.with_extension("tmp");
+        if serde_json::to_vec(&report)
+            .ok()
+            .and_then(|v| std::fs::write(&tmp, v).ok())
+            .is_some()
+        {
+            let _ = std::fs::rename(tmp, &self.args.readiness);
         }
     }
 
@@ -224,15 +277,39 @@ impl Admin {
     }
 
     /// One pass; whether everything is in place.
-    async fn pass(&self) -> anyhow::Result<bool> {
-        let id = self.local_node_id().await?;
+    async fn pass(&self) -> Result<(), ProbeFailure> {
+        let id = self
+            .local_node_id()
+            .await
+            .map_err(|e| ProbeFailure::new("garage-admin", e))?;
         self.connect().await;
-        let layout_ready = self.layout(&id).await?;
+        let layout_ready = self
+            .layout(&id)
+            .await
+            .map_err(|e| ProbeFailure::new("garage-layout", e))?;
         if !layout_ready {
-            return Ok(false);
+            return Err(ProbeFailure::new(
+                "garage-layout",
+                anyhow::anyhow!("layout is not applied"),
+            ));
         }
-        self.bucket().await?;
-        Ok(true)
+        self.bucket()
+            .await
+            .map_err(|e| ProbeFailure::new("garage-bucket-key", e))?;
+        self.cluster_ready()
+            .await
+            .map_err(|e| ProbeFailure::new("garage-peers", e))?;
+        Ok(())
+    }
+
+    async fn cluster_ready(&self) -> anyhow::Result<()> {
+        let layout = self
+            .ok(reqwest::Method::GET, "/v2/GetClusterLayout", None)
+            .await?;
+        let health = self
+            .ok(reqwest::Method::GET, "/v2/GetClusterHealth", None)
+            .await?;
+        validate_cluster(&self.args.expected_nodes, &layout, &health)
     }
 
     /// Connect to the other storage nodes' Garage, as far as they answer.
@@ -746,6 +823,60 @@ async fn remote_node(State(state): State<AdminState>, req: Request) -> Response 
     }
 }
 
+fn validate_cluster(
+    expected_nodes: &[String],
+    layout: &Value,
+    health: &Value,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        layout["stagedRoleChanges"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "layout has staged changes"
+    );
+    let roles = layout["roles"].as_array().context("layout has no roles")?;
+    if !expected_nodes.is_empty() {
+        anyhow::ensure!(
+            roles.len() == expected_nodes.len(),
+            "layout role count differs"
+        );
+        for node in expected_nodes {
+            anyhow::ensure!(
+                roles.iter().any(|r| r["tags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t == node)),
+                "layout is missing a configured node"
+            );
+        }
+    }
+    anyhow::ensure!(health["status"] == "healthy", "cluster is not healthy");
+    if !expected_nodes.is_empty() {
+        let expected = expected_nodes.len() as u64;
+        anyhow::ensure!(
+            health["storageNodes"].as_u64() == Some(expected),
+            "storage node count differs"
+        );
+        anyhow::ensure!(
+            health["storageNodesOk"].as_u64() == Some(expected),
+            "a storage peer is unavailable"
+        );
+    }
+    Ok(())
+}
+
+struct ProbeFailure {
+    code: &'static str,
+    error: anyhow::Error,
+}
+
+impl ProbeFailure {
+    fn new(code: &'static str, error: anyhow::Error) -> Self {
+        Self { code, error }
+    }
+}
+
 fn join(addr: &str, port: u16) -> String {
     if addr.contains(':') && !addr.starts_with('[') {
         format!("[{addr}]:{port}")
@@ -814,6 +945,8 @@ mod tests {
                 storage_nodes: std::env::temp_dir().join("unused-storage-nodes"),
                 admin_socket: std::env::temp_dir().join("unused-admin.sock"),
                 admin_dial_socket: dial,
+                expected_nodes: Vec::new(),
+                readiness: std::env::temp_dir().join("unused-readiness.json"),
                 rpc_port: 3901,
             },
             token: "cluster-secret".into(),
@@ -1247,6 +1380,8 @@ mod tests {
                 storage_nodes: std::env::temp_dir().join("unused-storage-nodes"),
                 admin_socket: std::env::temp_dir().join("unused-admin.sock"),
                 admin_dial_socket: std::env::temp_dir().join("unused-dial.sock"),
+                expected_nodes: Vec::new(),
+                readiness: std::env::temp_dir().join("unused-readiness.json"),
                 rpc_port: 3901,
             },
             token: "not-logged".into(),
@@ -1371,5 +1506,42 @@ mod tests {
             !state.lock().unwrap().keys.contains_key("ancient"),
             "a repeated rotation must not extend an older overlap"
         );
+    }
+
+    fn cluster() -> (Vec<String>, serde_json::Value, serde_json::Value) {
+        (
+            vec!["s1".into(), "s2".into()],
+            json!({
+                "version": 2,
+                "roles": [
+                    {"id":"1", "tags":["s1"]},
+                    {"id":"2", "tags":["s2"]}
+                ],
+                "stagedRoleChanges": []
+            }),
+            json!({"status":"healthy", "storageNodes":2, "storageNodesOk":2}),
+        )
+    }
+
+    #[test]
+    fn stale_layout_is_not_ready() {
+        let (expected, mut layout, health) = cluster();
+        layout["stagedRoleChanges"] = json!([{"id":"2", "remove":true}]);
+        assert!(super::validate_cluster(&expected, &layout, &health).is_err());
+    }
+
+    #[test]
+    fn network_partition_is_not_ready() {
+        let (expected, layout, mut health) = cluster();
+        health["status"] = json!("degraded");
+        health["storageNodesOk"] = json!(1);
+        assert!(super::validate_cluster(&expected, &layout, &health).is_err());
+    }
+
+    #[test]
+    fn removed_storage_role_is_not_ready() {
+        let (expected, mut layout, health) = cluster();
+        layout["roles"][1]["tags"] = json!(["other"]);
+        assert!(super::validate_cluster(&expected, &layout, &health).is_err());
     }
 }

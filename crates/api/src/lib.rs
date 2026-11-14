@@ -30,6 +30,8 @@ pub struct AppState {
     pub cluster_id: Option<String>,
     /// Narrow root-owned local machined bridge for operational views and checks.
     pub node_operations: Option<PathBuf>,
+    /// `machined`'s last role-aware readiness result, for the public load-balancer check.
+    pub readiness_file: Option<PathBuf>,
     /// The project notes this apid's editors have open, live (§15.3).
     pub notes: Arc<cluster::notes_live::NotesHub>,
     /// The inference gateway's keys and caches (§17); None when inference

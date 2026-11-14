@@ -22,10 +22,24 @@ const MAX_LINES: u32 = 10_000;
 pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::new()
         .routes(routes!(version))
+        .routes(routes!(liveness))
         .routes(routes!(health))
         .routes(routes!(list_services))
         .routes(routes!(restart_service))
         .routes(routes!(service_logs))
+}
+
+/// Process liveness. It deliberately does not inspect Garage, Postgres, or peers.
+#[utoipa::path(
+    get,
+    path = "/v1/liveness",
+    tag = "system",
+    operation_id = "node_liveness",
+    extensions(("x-roles" = json!(["cluster:viewer"]))),
+    responses((status = 200, body = String))
+)]
+async fn liveness() -> &'static str {
+    "ok"
 }
 
 #[utoipa::path(
@@ -63,7 +77,7 @@ pub(super) async fn version(State(state): State<NodeState>) -> Json<NodeVersion>
     operation_id = "node_health",
     extensions(("x-roles" = json!(["cluster:viewer"]))),
     responses(
-        (status = 200, description = "Every service is active, in HA mode the node's etcd member is healthy and Patroni ready, and with node.boot.secure_boot it booted with Secure Boot", body = NodeHealth),
+        (status = 200, description = "Every service and role-specific dependency is ready, including Garage and Postgres where assigned", body = NodeHealth),
         (status = 503, description = "Something isn't", body = NodeHealth),
     )
 )]
@@ -122,6 +136,16 @@ pub(super) async fn failing(state: &NodeState) -> Result<Vec<String>, ApiError> 
     if state.secrets.is_some() && state.layout.is_none() {
         failing.push("starting".into());
     }
+    if let Some(layout) = &state.layout
+        && let Some(reason) = super::services::readiness_failure_at(
+            &layout.run_dir.join("readiness.json"),
+            Duration::from_secs(30),
+        )
+    {
+        failing.push(reason);
+    }
+    failing.sort();
+    failing.dedup();
     Ok(failing)
 }
 
