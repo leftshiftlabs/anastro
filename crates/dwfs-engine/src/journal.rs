@@ -155,6 +155,24 @@ impl WriteFailure {
     }
 }
 
+struct SyncFailure {
+    kind: io::ErrorKind,
+    message: String,
+}
+
+impl SyncFailure {
+    fn new(error: &io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+
+    fn error(&self) -> Error {
+        io::Error::new(self.kind, self.message.clone()).into()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct JournalPut {
     pub local: bool,
@@ -359,6 +377,9 @@ pub(crate) struct Journal {
     committed: usize,
     written: usize,
     failed: Option<WriteFailure>,
+    /// The first failed durability boundary. Mutations and rewrites remain
+    /// fenced until an exact retry of `sync_data` succeeds.
+    sync_failed: Option<SyncFailure>,
     /// A total resource limit was reached after live state started changing.
     /// Keep the journal fenced so no prefix of that operation can be flushed.
     exhausted: Option<LimitKind>,
@@ -386,6 +407,7 @@ impl Journal {
             committed: 0,
             written: 0,
             failed: None,
+            sync_failed: None,
             exhausted: None,
             usage: JournalUsage::default(),
         };
@@ -527,6 +549,7 @@ impl Journal {
                 committed: 0,
                 written: 0,
                 failed: None,
+                sync_failed: None,
                 exhausted: None,
                 usage,
             },
@@ -847,11 +870,27 @@ impl Journal {
         }
         match &self.failed {
             Some(failure) => Err(failure.error()),
-            None => Ok(()),
+            None => match &self.sync_failed {
+                Some(failure) => Err(failure.error()),
+                None => Ok(()),
+            },
         }
     }
 
     pub fn sync(&mut self) -> Result<()> {
+        if self.sync_failed.is_some() {
+            return match self.file.sync_data() {
+                Ok(()) => {
+                    self.sync_failed = None;
+                    Ok(())
+                }
+                Err(_) => Err(self
+                    .sync_failed
+                    .as_ref()
+                    .expect("the failed sync remains fenced")
+                    .error()),
+            };
+        }
         // A volume operation normally commits at its return boundary. If an
         // unrelated error interrupted it after individual live mutations,
         // their adjacent pending records still describe those exact changes.
@@ -863,7 +902,10 @@ impl Journal {
         }
         self.committed = self.buf.len();
         self.flush()?;
-        self.file.sync_data()?;
+        if let Err(error) = self.file.sync_data() {
+            self.sync_failed = Some(SyncFailure::new(&error));
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -877,6 +919,7 @@ impl Journal {
         I: IntoIterator,
         I::Item: Borrow<Rec>,
     {
+        self.status()?;
         match Journal::replace(&self.path, recs) {
             Ok(journal) => {
                 *self = journal;
@@ -898,7 +941,19 @@ impl Journal {
     #[cfg(test)]
     pub(crate) fn fail_writes_after(&mut self, bytes: usize) -> FailControl {
         assert_eq!(self.written, 0);
-        let control = FailControl::new(bytes);
+        self.flush_at = 0;
+        let control = FailControl::writes_after(bytes);
+        self.file = Box::new(FailingFile {
+            inner: OpenOptions::new().append(true).open(&self.path).unwrap(),
+            control: control.clone(),
+        });
+        control
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_sync_data(&mut self) -> FailControl {
+        assert!(self.sync_failed.is_none());
+        let control = FailControl::sync_data();
         self.file = Box::new(FailingFile {
             inner: OpenOptions::new().append(true).open(&self.path).unwrap(),
             control: control.clone(),
@@ -927,24 +982,48 @@ pub(crate) struct FailControl {
 #[cfg(test)]
 struct FailState {
     remaining: std::sync::Mutex<usize>,
-    failing: std::sync::atomic::AtomicBool,
+    writes_failing: std::sync::atomic::AtomicBool,
+    sync_failing: std::sync::atomic::AtomicBool,
+    sync_attempts: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
 impl FailControl {
-    fn new(bytes: usize) -> Self {
+    fn writes_after(bytes: usize) -> Self {
         Self {
             state: std::sync::Arc::new(FailState {
                 remaining: std::sync::Mutex::new(bytes),
-                failing: std::sync::atomic::AtomicBool::new(true),
+                writes_failing: std::sync::atomic::AtomicBool::new(true),
+                sync_failing: std::sync::atomic::AtomicBool::new(false),
+                sync_attempts: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn sync_data() -> Self {
+        Self {
+            state: std::sync::Arc::new(FailState {
+                remaining: std::sync::Mutex::new(usize::MAX),
+                writes_failing: std::sync::atomic::AtomicBool::new(false),
+                sync_failing: std::sync::atomic::AtomicBool::new(true),
+                sync_attempts: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
 
     pub(crate) fn recover(&self) {
         self.state
-            .failing
+            .writes_failing
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .sync_failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn sync_attempts(&self) -> usize {
+        self.state
+            .sync_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -960,7 +1039,7 @@ impl Write for FailingFile {
         if !self
             .control
             .state
-            .failing
+            .writes_failing
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return self.inner.write(buf);
@@ -982,6 +1061,22 @@ impl Write for FailingFile {
 #[cfg(test)]
 impl JournalFile for FailingFile {
     fn sync_data(&self) -> io::Result<()> {
+        let attempt = self
+            .control
+            .state
+            .sync_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if self
+            .control
+            .state
+            .sync_failing
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other(format!(
+                "injected journal sync failure on attempt {attempt}"
+            )));
+        }
         crate::store::sync_file_data(&self.inner)
     }
 }
@@ -1928,6 +2023,57 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), durable_len);
         assert_eq!(records, [header, boundary, Rec::Epoch { epoch: 2 }]);
         assert_eq!(journal.len(), durable_len);
+    }
+
+    #[test]
+    fn sync_failure_fences_changes_and_preserves_the_first_error_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let published = Rec::Dirty { ino: 7, idx: 11 };
+        let rejected = Rec::Epoch { epoch: 2 };
+        let mut journal = Journal::create(&path, &header).unwrap();
+        let durable_len = fs::metadata(&path).unwrap().len();
+        journal.append(&published).unwrap();
+        let journal_len = journal.len();
+        let control = journal.fail_sync_data();
+
+        let first = journal.sync().unwrap_err();
+        assert_eq!(
+            first.to_string(),
+            "injected journal sync failure on attempt 1"
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), journal_len);
+        assert!(journal_len > durable_len, "the frame must be written first");
+        assert_eq!(journal.status().unwrap_err().to_string(), first.to_string());
+
+        assert_eq!(
+            journal.append(&rejected).unwrap_err().to_string(),
+            first.to_string()
+        );
+        assert_eq!(journal.len(), journal_len);
+        assert_eq!(
+            journal
+                .rewrite([header.clone(), rejected.clone()])
+                .unwrap_err()
+                .to_string(),
+            first.to_string()
+        );
+
+        let repeated = journal.sync().unwrap_err();
+        assert_eq!(repeated.to_string(), first.to_string());
+        assert_eq!(control.sync_attempts(), 2);
+
+        control.recover();
+        journal.sync().unwrap();
+        assert_eq!(control.sync_attempts(), 3);
+        assert!(journal.status().is_ok());
+        journal.append(&rejected).unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+
+        let (_, replayed) = Journal::open(&path).unwrap();
+        assert_eq!(replayed, [header, published, rejected]);
     }
 
     #[test]

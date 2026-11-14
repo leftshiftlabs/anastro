@@ -3707,6 +3707,80 @@ mod tests {
     }
 
     #[test]
+    fn journal_sync_failure_fences_mutation_seal_and_compaction_until_restart() {
+        let mount = TestMount::new();
+        let volume = mount.mount_with_compact_at(0);
+        volume.sync().unwrap();
+        let durable_len = std::fs::metadata(mount.journal_path()).unwrap().len();
+        volume
+            .create(ROOT_INO, b"published", Kind::File, 0o600)
+            .unwrap();
+        let control = volume
+            .state
+            .read()
+            .journal
+            .as_ref()
+            .unwrap()
+            .lock()
+            .fail_sync_data();
+
+        let first = volume.sync().unwrap_err();
+        assert_eq!(
+            first.to_string(),
+            "injected journal sync failure on attempt 1"
+        );
+        let published_len = std::fs::metadata(mount.journal_path()).unwrap().len();
+        assert!(
+            published_len > durable_len,
+            "the frame must be written first"
+        );
+
+        assert_eq!(
+            volume
+                .create(ROOT_INO, b"rejected", Kind::File, 0o600)
+                .unwrap_err()
+                .to_string(),
+            first.to_string()
+        );
+        assert!(matches!(
+            volume.lookup(ROOT_INO, b"rejected"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+        assert_eq!(volume.sync().unwrap_err().to_string(), first.to_string());
+        assert_eq!(
+            volume.checkpoint().unwrap_err().to_string(),
+            first.to_string()
+        );
+        assert_eq!(control.sync_attempts(), 3);
+        assert_eq!(
+            std::fs::metadata(mount.journal_path()).unwrap().len(),
+            published_len,
+            "the fenced checkpoint must not compact the journal"
+        );
+
+        // Simulate a process exit without Drop retrying the failed boundary.
+        // Complete published frames remain safe to replay on the next mount.
+        std::mem::forget(volume);
+        drop(control);
+        let replayed = mount.mount_with_compact_at(0);
+        assert!(replayed.lookup(ROOT_INO, b"published").is_ok());
+        assert!(matches!(
+            replayed.lookup(ROOT_INO, b"rejected"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+
+        let sealed = replayed.checkpoint().unwrap();
+        let (_, compacted) = Journal::open(&mount.journal_path()).unwrap();
+        assert!(matches!(
+            compacted.as_slice(),
+            [Rec::Header {
+                base: Some(base),
+                ..
+            }] if *base == sealed.snapshot_id
+        ));
+    }
+
+    #[test]
     fn journal_growth_failure_fences_mutations_and_pending_prefixes() {
         let mount = TestMount::new();
         let volume = mount.mount();
