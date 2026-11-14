@@ -353,10 +353,9 @@ enum ReleasePublicationPoint {
     IdentityChecked,
     DestinationChecked,
     Published,
+    PublishedIdentityChecked,
+    BeforeDirectorySync,
     DirectorySynced,
-    RollbackStarted,
-    BeforeRollbackOwnershipCheck,
-    RolledBack,
 }
 
 /// A release directory held open across validation and signature publication.
@@ -518,7 +517,7 @@ impl ReleaseDirectory {
         use rustix::fs::{AtFlags, FileType, Mode};
 
         // The caller holds the pinned directory inode lock through staging,
-        // publication, verification, rollback, cleanup, and the final fsync.
+        // publication, verification, cleanup, and the final fsync.
         let mut staging = self.create_staging()?;
         let temporary_path = self
             .path
@@ -591,6 +590,8 @@ impl ReleaseDirectory {
                 &entry,
                 "release signature temporary path before publication",
             )?;
+            Self::ensure_written_signature(&file, &opened, contents)?;
+            self.ensure_current()?;
 
             let prior = match rustix::fs::statat(
                 &self.directory,
@@ -626,18 +627,11 @@ impl ReleaseDirectory {
                     &displaced,
                     "displaced release signature",
                 ) {
-                    self.rollback_signature(
-                        &mut staging,
-                        exchanged,
-                        prior.as_ref(),
-                        &opened,
-                        &signature_path,
-                        &mut checkpoint,
-                    )?;
-                    staging.cleanup_on_drop = true;
-                    staging.cleanup()?;
-                    self.sync()
-                        .context("syncing release directory after rollback cleanup")?;
+                    // A non-cooperating writer replaced the destination after
+                    // our check. The exchange moved its entry into protected
+                    // staging. We do not own that inode, so leave the staging
+                    // directory intact rather than deleting or exchanging it.
+                    staging.cleanup_on_drop = false;
                     return Err(error);
                 }
                 staging.expect_entry(&displaced);
@@ -649,23 +643,26 @@ impl ReleaseDirectory {
             let publication = (|| {
                 checkpoint(ReleasePublicationPoint::Published, &signature_path)?;
                 self.ensure_published_signature(&file, &opened, contents)?;
+                checkpoint(
+                    ReleasePublicationPoint::PublishedIdentityChecked,
+                    &signature_path,
+                )?;
+                checkpoint(
+                    ReleasePublicationPoint::BeforeDirectorySync,
+                    &signature_path,
+                )?;
                 self.sync().context("syncing release directory")?;
                 checkpoint(ReleasePublicationPoint::DirectorySynced, &signature_path)?;
                 self.ensure_published_signature(&file, &opened, contents)
             })();
             if let Err(error) = publication {
-                self.rollback_signature(
-                    &mut staging,
-                    exchanged,
-                    prior.as_ref(),
-                    &opened,
-                    &signature_path,
-                    &mut checkpoint,
-                )?;
+                // Publication is atomic, but no portable operation can undo it
+                // only if the destination is still our exact inode. Preserve
+                // whatever is currently published and report the failure.
                 staging.cleanup_on_drop = true;
                 staging.cleanup()?;
                 self.sync()
-                    .context("syncing release directory after rollback cleanup")?;
+                    .context("syncing release directory after failed publication cleanup")?;
                 return Err(error);
             }
             staging.cleanup_on_drop = true;
@@ -779,8 +776,8 @@ impl ReleaseDirectory {
     ) -> anyhow::Result<bool> {
         #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
         if destination_exists {
-            // Keep the prior output in protected staging until the replacement
-            // has passed descriptor, byte, and directory-durability checks.
+            // Keep the displaced entry in protected staging so its identity
+            // can be verified and cleanup can remain ownership-checked.
             rustix::fs::renameat_with(
                 &staging.directory,
                 RELEASE_SIGNATURE_STAGED_FILE,
@@ -826,46 +823,48 @@ impl ReleaseDirectory {
     }
 
     #[cfg(unix)]
-    fn ensure_published_signature(
-        &self,
+    fn ensure_written_signature(
         file: &std::fs::File,
         opened: &rustix::fs::Stat,
         contents: &[u8],
     ) -> anyhow::Result<()> {
         use std::io::{Read as _, Seek as _};
 
-        use rustix::fs::AtFlags;
-
         let descriptor = rustix::fs::fstat(file)?;
         ensure_same_written_file(opened, &descriptor, "release signature descriptor")?;
-        anyhow::ensure!(
-            descriptor.st_nlink == 1,
-            "published release signature has hard links"
-        );
+        anyhow::ensure!(descriptor.st_nlink == 1, "release signature has hard links");
         let mut reader = file
             .try_clone()
-            .context("duplicating published release signature descriptor")?;
-        reader
-            .rewind()
-            .context("seeking published release signature")?;
+            .context("duplicating release signature descriptor")?;
+        reader.rewind().context("seeking release signature")?;
         let limit = u64::try_from(contents.len())?
             .checked_add(1)
-            .context("published release signature size overflow")?;
+            .context("release signature size overflow")?;
         let mut actual = Vec::with_capacity(contents.len());
         reader
             .take(limit)
             .read_to_end(&mut actual)
-            .context("reading published release signature")?;
+            .context("reading release signature")?;
         anyhow::ensure!(
             actual == contents,
-            "published release signature bytes changed during release signing"
+            "release signature bytes changed during release signing"
         );
         let descriptor = rustix::fs::fstat(file)?;
         ensure_same_written_file(opened, &descriptor, "release signature descriptor")?;
-        anyhow::ensure!(
-            descriptor.st_nlink == 1,
-            "published release signature has hard links"
-        );
+        anyhow::ensure!(descriptor.st_nlink == 1, "release signature has hard links");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn ensure_published_signature(
+        &self,
+        file: &std::fs::File,
+        opened: &rustix::fs::Stat,
+        contents: &[u8],
+    ) -> anyhow::Result<()> {
+        use rustix::fs::AtFlags;
+
+        Self::ensure_written_signature(file, opened, contents)?;
         let published = rustix::fs::statat(
             &self.directory,
             RELEASE_SIGNATURE_FILE,
@@ -878,95 +877,6 @@ impl ReleaseDirectory {
             "published release signature has hard links"
         );
         self.ensure_current()
-    }
-
-    #[cfg(unix)]
-    fn rollback_signature<C>(
-        &self,
-        staging: &mut ReleaseSignatureStaging<'_>,
-        exchanged: bool,
-        prior: Option<&rustix::fs::Stat>,
-        published: &rustix::fs::Stat,
-        signature_path: &Path,
-        checkpoint: &mut C,
-    ) -> anyhow::Result<()>
-    where
-        C: FnMut(ReleasePublicationPoint, &Path) -> anyhow::Result<()>,
-    {
-        use rustix::fs::AtFlags;
-
-        checkpoint(ReleasePublicationPoint::RollbackStarted, signature_path)?;
-        self.ensure_current()?;
-        checkpoint(
-            ReleasePublicationPoint::BeforeRollbackOwnershipCheck,
-            signature_path,
-        )?;
-        let current = match rustix::fs::statat(
-            &self.directory,
-            RELEASE_SIGNATURE_FILE,
-            AtFlags::SYMLINK_NOFOLLOW,
-        ) {
-            Ok(current) => current,
-            Err(error) if error == rustix::io::Errno::NOENT => {
-                staging.cleanup_on_drop = true;
-                return Ok(());
-            }
-            Err(error) => return Err(error).context("checking failed release signature"),
-        };
-        if current.st_dev != published.st_dev || current.st_ino != published.st_ino {
-            // Ownership was lost. The lock excludes conforming publishers, so
-            // this means an outside writer changed the destination. Never
-            // mutate that writer's entry.
-            staging.cleanup_on_drop = true;
-            return Ok(());
-        }
-
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-        if exchanged {
-            let displaced = rustix::fs::statat(
-                &staging.directory,
-                RELEASE_SIGNATURE_STAGED_FILE,
-                AtFlags::SYMLINK_NOFOLLOW,
-            )
-            .context("checking previous release signature before rollback")?;
-            ensure_same_entry_identity(
-                prior.expect("exchange requires a previous signature"),
-                &displaced,
-                "previous release signature before rollback",
-            )?;
-            rustix::fs::renameat_with(
-                &staging.directory,
-                RELEASE_SIGNATURE_STAGED_FILE,
-                &self.directory,
-                RELEASE_SIGNATURE_FILE,
-                rustix::fs::RenameFlags::EXCHANGE,
-            )
-            .context("restoring previous release signature")?;
-            staging.expect_entry(published);
-            staging.cleanup_on_drop = true;
-            let restored = rustix::fs::statat(
-                &self.directory,
-                RELEASE_SIGNATURE_FILE,
-                AtFlags::SYMLINK_NOFOLLOW,
-            )?;
-            ensure_same_entry_identity(
-                prior.expect("exchange requires a previous signature"),
-                &restored,
-                "restored release signature",
-            )?;
-            self.sync().context("syncing release signature rollback")?;
-            checkpoint(ReleasePublicationPoint::RolledBack, signature_path)?;
-            return Ok(());
-        }
-
-        let _ = (exchanged, prior);
-        match rustix::fs::unlinkat(&self.directory, RELEASE_SIGNATURE_FILE, AtFlags::empty()) {
-            Ok(()) => staging.expect_no_entry(),
-            Err(error) if error == rustix::io::Errno::NOENT => {}
-            Err(error) => return Err(error).context("removing failed release signature"),
-        }
-        self.sync().context("syncing release signature rollback")?;
-        checkpoint(ReleasePublicationPoint::RolledBack, signature_path)
     }
 
     #[cfg(unix)]
@@ -2021,7 +1931,7 @@ mod tests {
                         |point, _| {
                             if point == ReleasePublicationPoint::Published {
                                 std::fs::write(marker("first-published"), [])?;
-                                wait_for_test_path(&marker("allow-first-rollback"));
+                                wait_for_test_path(&marker("allow-first-failure"));
                                 bail!("expected first publisher failure");
                             }
                             Ok(())
@@ -2057,6 +1967,24 @@ mod tests {
                     )
                     .unwrap();
                 panic!("death helper unexpectedly completed");
+            }
+            "die-after-publish" => {
+                directory
+                    .install_signature_checkpointed(
+                        b"publisher killed after publication",
+                        || Ok(()),
+                        |point, _| {
+                            if point == ReleasePublicationPoint::Published {
+                                std::fs::write(marker("death-after-publish"), [])?;
+                                loop {
+                                    std::thread::sleep(std::time::Duration::from_secs(1));
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                panic!("post-publication death helper unexpectedly completed");
             }
             other => panic!("unknown release signature subprocess action {other}"),
         }
@@ -2095,7 +2023,7 @@ mod tests {
                 "second publisher bypassed the first publisher's directory lock"
             );
 
-            std::fs::write(release.path().join("allow-first-rollback"), []).unwrap();
+            std::fs::write(release.path().join("allow-first-failure"), []).unwrap();
             assert!(first.wait().unwrap().success());
             assert!(second.wait().unwrap().success());
             assert_eq!(std::fs::read(&signature).unwrap(), b"second publisher");
@@ -2133,6 +2061,46 @@ mod tests {
             stale_stages, 1,
             "retry touched another process's stale stage"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_process_death_after_publication_preserves_output_and_retries() {
+        const OLD: &[u8] = b"previous signature";
+        const PUBLISHED: &[u8] = b"publisher killed after publication";
+        const RETRY: &[u8] = b"retry publisher";
+
+        for had_previous_signature in [false, true] {
+            let release = tempfile::tempdir().unwrap();
+            let signature = release.path().join(RELEASE_SIGNATURE_FILE);
+            if had_previous_signature {
+                std::fs::write(&signature, OLD).unwrap();
+            }
+            let mut child = release_signature_child(release.path(), "die-after-publish");
+            wait_for_test_path(&release.path().join("death-after-publish"));
+            assert_eq!(std::fs::read(&signature).unwrap(), PUBLISHED);
+
+            child.kill().unwrap();
+            let _ = child.wait().unwrap();
+
+            assert_eq!(std::fs::read(&signature).unwrap(), PUBLISHED);
+            assert_eq!(
+                signature_temporaries(release.path()).len(),
+                1,
+                "process death should leave only its protected staging directory"
+            );
+
+            ReleaseDirectory::open(release.path())
+                .unwrap()
+                .install_signature(RETRY)
+                .unwrap();
+            assert_eq!(std::fs::read(&signature).unwrap(), RETRY);
+            assert_eq!(
+                signature_temporaries(release.path()).len(),
+                1,
+                "retry touched the dead publisher's stale stage"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -2187,6 +2155,8 @@ mod tests {
                 ReleasePublicationPoint::FileSynced,
                 ReleasePublicationPoint::IdentityChecked,
                 ReleasePublicationPoint::Published,
+                ReleasePublicationPoint::PublishedIdentityChecked,
+                ReleasePublicationPoint::BeforeDirectorySync,
                 ReleasePublicationPoint::DirectorySynced,
             ] {
                 for attack in [
@@ -2226,22 +2196,17 @@ mod tests {
                     let after_publication = matches!(
                         point,
                         ReleasePublicationPoint::Published
+                            | ReleasePublicationPoint::PublishedIdentityChecked
+                            | ReleasePublicationPoint::BeforeDirectorySync
                             | ReleasePublicationPoint::DirectorySynced
                     );
-                    let foreign_destination = after_publication
-                        && matches!(
-                            attack,
-                            PublicationAttack::Swap
-                                | PublicationAttack::Symlink
-                                | PublicationAttack::Replace
-                        );
                     let missing_destination =
                         after_publication && matches!(attack, PublicationAttack::Unlink);
-                    if foreign_destination {
+                    if after_publication && !missing_destination {
                         assert_eq!(
                             std::fs::read(&signature).unwrap(),
                             b"attacker bytes",
-                            "{attack:?} at {point:?} replaced a later destination entry"
+                            "{attack:?} at {point:?} was changed after publication"
                         );
                     } else if missing_destination {
                         assert!(
@@ -2291,7 +2256,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn release_signature_failure_boundaries_preserve_previous_output_and_retry() {
+    fn release_signature_failure_boundaries_preserve_the_current_output_and_retry() {
         const SIGNED: &[u8] = b"exact signed bytes";
         const OLD: &[u8] = b"previous signature";
 
@@ -2302,6 +2267,8 @@ mod tests {
                 ReleasePublicationPoint::IdentityChecked,
                 ReleasePublicationPoint::DestinationChecked,
                 ReleasePublicationPoint::Published,
+                ReleasePublicationPoint::PublishedIdentityChecked,
+                ReleasePublicationPoint::BeforeDirectorySync,
                 ReleasePublicationPoint::DirectorySynced,
             ] {
                 let release = tempfile::tempdir().unwrap();
@@ -2333,7 +2300,16 @@ mod tests {
                         .contains("simulated publication interruption"),
                     "{error:#}"
                 );
-                if had_previous_signature {
+                let after_publication = matches!(
+                    point,
+                    ReleasePublicationPoint::Published
+                        | ReleasePublicationPoint::PublishedIdentityChecked
+                        | ReleasePublicationPoint::BeforeDirectorySync
+                        | ReleasePublicationPoint::DirectorySynced
+                );
+                if after_publication {
+                    assert_eq!(std::fs::read(&signature).unwrap(), SIGNED);
+                } else if had_previous_signature {
                     assert_eq!(std::fs::read(&signature).unwrap(), OLD);
                 } else {
                     assert!(!signature.exists());
@@ -2349,15 +2325,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn release_signature_rollback_never_replaces_a_new_winner() {
+    fn release_signature_post_publication_failure_never_replaces_a_later_writer() {
         const SIGNED: &[u8] = b"failed publisher";
         const OLD: &[u8] = b"previous signature";
         const WINNER: &[u8] = b"later valid signature";
 
         for had_previous_signature in [false, true] {
-            for winner_at in [
-                ReleasePublicationPoint::Published,
-                ReleasePublicationPoint::BeforeRollbackOwnershipCheck,
+            for failure_at in [
+                ReleasePublicationPoint::PublishedIdentityChecked,
+                ReleasePublicationPoint::DirectorySynced,
             ] {
                 let release = tempfile::tempdir().unwrap();
                 let signature = release.path().join(RELEASE_SIGNATURE_FILE);
@@ -2373,13 +2349,11 @@ mod tests {
                         SIGNED,
                         || Ok(()),
                         |seen, path| {
-                            if seen == winner_at {
+                            if seen == failure_at {
                                 let winner = release.path().join("later-winner");
                                 std::fs::write(&winner, WINNER)?;
                                 std::fs::rename(winner, path)?;
                                 installed_winner = true;
-                            }
-                            if seen == ReleasePublicationPoint::Published {
                                 failed_publication = true;
                                 bail!("injected post-publication failure");
                             }
@@ -2399,6 +2373,47 @@ mod tests {
                 assert_eq!(std::fs::read(&signature).unwrap(), WINNER);
                 assert_no_signature_temporaries(release.path());
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_directory_sync_failure_preserves_published_output() {
+        const SIGNED: &[u8] = b"published signature";
+        const OLD: &[u8] = b"previous signature";
+
+        for had_previous_signature in [false, true] {
+            let release = tempfile::tempdir().unwrap();
+            let signature = release.path().join(RELEASE_SIGNATURE_FILE);
+            if had_previous_signature {
+                std::fs::write(&signature, OLD).unwrap();
+            }
+            let directory = ReleaseDirectory::open(release.path()).unwrap();
+            let mut failed_sync = false;
+
+            let error = directory
+                .install_signature_checkpointed(
+                    SIGNED,
+                    || Ok(()),
+                    |point, _| {
+                        if point == ReleasePublicationPoint::BeforeDirectorySync {
+                            failed_sync = true;
+                            bail!("simulated release directory fsync failure");
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+
+            assert!(failed_sync);
+            assert!(
+                error
+                    .to_string()
+                    .contains("simulated release directory fsync failure"),
+                "{error:#}"
+            );
+            assert_eq!(std::fs::read(&signature).unwrap(), SIGNED);
+            assert_no_signature_temporaries(release.path());
         }
     }
 
@@ -2480,6 +2495,70 @@ mod tests {
         directory.install_signature(SIGNED).unwrap();
         assert_eq!(std::fs::read(&signature).unwrap(), SIGNED);
         assert_no_signature_temporaries(release.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_publication_race_preserves_a_noncooperating_writer() {
+        const SIGNED: &[u8] = b"exact signed bytes";
+        const OLD: &[u8] = b"previous signature";
+        const WINNER: &[u8] = b"non-cooperating writer";
+
+        for had_previous_signature in [false, true] {
+            let release = tempfile::tempdir().unwrap();
+            let signature = release.path().join(RELEASE_SIGNATURE_FILE);
+            if had_previous_signature {
+                std::fs::write(&signature, OLD).unwrap();
+            }
+            let directory = ReleaseDirectory::open(release.path()).unwrap();
+            let mut raced = false;
+
+            let error = directory
+                .install_signature_checkpointed(
+                    SIGNED,
+                    || Ok(()),
+                    |point, path| {
+                        if point == ReleasePublicationPoint::DestinationChecked {
+                            let winner = release.path().join("non-cooperating-writer");
+                            std::fs::write(&winner, WINNER)?;
+                            std::fs::rename(winner, path)?;
+                            raced = true;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+
+            assert!(raced);
+            if had_previous_signature {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("displaced release signature changed"),
+                    "{error:#}"
+                );
+                assert_eq!(std::fs::read(&signature).unwrap(), SIGNED);
+                let stages = signature_temporaries(release.path());
+                assert_eq!(stages.len(), 1);
+                assert_eq!(
+                    std::fs::read(
+                        release
+                            .path()
+                            .join(&stages[0])
+                            .join(RELEASE_SIGNATURE_STAGED_FILE),
+                    )
+                    .unwrap(),
+                    WINNER
+                );
+            } else {
+                assert!(
+                    error.to_string().contains("without replacement"),
+                    "{error:#}"
+                );
+                assert_eq!(std::fs::read(&signature).unwrap(), WINNER);
+                assert_no_signature_temporaries(release.path());
+            }
+        }
     }
 
     #[cfg(unix)]
