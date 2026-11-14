@@ -660,9 +660,11 @@ fn garage_store_rules() {
 }
 
 #[test]
-fn garage_replication_needs_as_many_zones() {
+fn garage_replication_needs_as_many_storage_nodes() {
     let node = |name: &str, roles: &str, zone: Option<&str>, replication: u8| -> Config {
-        let zone = zone.map(|z| format!("zone = \"{z}\"")).unwrap_or_default();
+        let zone = zone
+            .map(|z| format!("zone = \"{z}\""))
+            .unwrap_or_default();
         toml::from_str(&format!(
             "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"cp1\"]\n\
              [storage.w]\nprovider = \"garage\"\nreplication = {replication}\n\
@@ -672,40 +674,30 @@ fn garage_replication_needs_as_many_zones() {
         ))
         .unwrap()
     };
-    let cp = |r| node("cp1", "\"controlplane\"", None, r);
     let messages = |nodes: &[(&str, &Config)]| -> Vec<String> {
         validate_nodes(nodes.iter().copied())
             .into_iter()
             .map(|i| format!("{}: {}", i.path, i.message))
             .collect()
     };
-    // `cp1` here has an objects_disk without the role; its own validate says so.
-    let c = cp(2);
+    let c = node("cp1", "\"controlplane\"", None, 2);
     assert_eq!(
         messages(&[("cp1", &c)]),
         ["storage.w: no node has the storage role"]
     );
-    // Three nodes on two machines: two zones.
-    let (s1, s2, s3) = (
+    let (s1, s2) = (
         node("s1", "\"storage\"", Some("mini1"), 3),
-        node("s2", "\"storage\"", Some("mini1"), 3),
-        node("s3", "\"storage\"", Some("mini2"), 3),
+        node("s2", "\"storage\"", Some("mini2"), 3),
     );
     assert_eq!(
-        messages(&[("s1", &s1), ("s2", &s2), ("s3", &s3)]),
-        ["storage.w: replication = 3 but the storage nodes are in 2 zone(s)"]
+        messages(&[("s1", &s1), ("s2", &s2)]),
+        ["storage.w: replication = 3 but there are 2 storage node(s)"]
     );
+    // Three nodes on two machines: three copies, spread over both.
     let (s1, s2, s3) = (
-        node("s1", "\"storage\"", Some("mini1"), 2),
-        node("s2", "\"storage\"", Some("mini1"), 2),
-        node("s3", "\"storage\"", Some("mini2"), 2),
+        node("s1", "\"storage\"", Some("mini1"), 3),
+        node("s2", "\"storage\", \"controlplane\"", Some("mini1"), 3),
+        node("s3", "\"storage\"", Some("mini2"), 3),
     );
     assert!(messages(&[("s1", &s1), ("s2", &s2), ("s3", &s3)]).is_empty());
-    // Without a zone, each node is its own.
-    let (a, b, c) = (
-        node("a", "\"storage\"", None, 3),
-        node("b", "\"storage\", \"worker\"", None, 3),
-        node("c", "\"storage\"", None, 3),
-    );
-    assert!(messages(&[("a", &a), ("b", &b), ("c", &c)]).is_empty());
 }

@@ -742,13 +742,13 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
 pub fn validate_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Config)>) -> Vec<Issue> {
     let mut seen: std::collections::BTreeMap<&str, &str> = Default::default();
     let mut issues = Vec::new();
-    let mut zones: std::collections::BTreeSet<&str> = Default::default();
+    let mut storage_nodes = 0usize;
     let mut cluster: Option<&Config> = None;
     for (name, cfg) in nodes {
         cluster.get_or_insert(cfg);
         let Some(node) = &cfg.node else { continue };
         if node.roles.contains(&Role::Storage) {
-            zones.insert(node.storage.zone.as_deref().unwrap_or(name));
+            storage_nodes += 1;
         }
         // Only control-plane nodes run one; a worker's is one of theirs.
         if !cfg.iroh.run_relay || !node.roles.contains(&Role::Controlplane) {
@@ -763,18 +763,18 @@ pub fn validate_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Config)>
             });
         }
     }
-    // §12.5: Garage keeps each copy in another zone.
+    // §12.5: Garage keeps each copy on another storage node, spread over as
+    // many zones as there are.
     for (store, s) in cluster.iter().flat_map(|c| &c.storage) {
         if s.provider != StoreProvider::Garage || s.read_only {
             continue;
         }
-        let message = if zones.is_empty() {
+        let message = if storage_nodes == 0 {
             "no node has the storage role".to_owned()
-        } else if usize::from(s.replication()) > zones.len() {
+        } else if usize::from(s.replication()) > storage_nodes {
             format!(
-                "replication = {} but the storage nodes are in {} zone(s)",
+                "replication = {} but there are {storage_nodes} storage node(s)",
                 s.replication(),
-                zones.len()
             )
         } else {
             continue;
