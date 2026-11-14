@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::Path;
 
+#[cfg(unix)]
+use std::path::PathBuf;
+
 use anastro_api_types::{
     ActiveConfig, ChangeMode, ConfigApplied, ConfigChange, ConfigPlan, MaintenanceApplied,
     MaintenanceInfo, NodeHealth, NodeVersion, PostgresMode, PostgresStatus, ReleaseSignature,
@@ -88,6 +91,7 @@ pub fn sign_release(
     secure_boot_certificate: &Path,
     pcr_public_key: &Path,
 ) -> anyhow::Result<()> {
+    let release_dir = ReleaseDirectory::open(dir)?;
     let sums_path = dir.join("SHA256SUMS");
     let sums = read_bounded(&sums_path, 1 << 20)?;
     let security_path = dir.join(RELEASE_SECURITY_FILE);
@@ -135,10 +139,206 @@ pub fn sign_release(
         signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(&sums)).to_bytes()),
     };
     let out = dir.join("SHA256SUMS.sig");
-    std::fs::write(&out, serde_json::to_vec_pretty(&sig)?)
+    release_dir
+        .install_signature(&serde_json::to_vec_pretty(&sig)?)
         .with_context(|| format!("writing {}", out.display()))?;
     println!("signed {} with {}", sums_path.display(), sig.signer);
     Ok(())
+}
+
+#[cfg(unix)]
+const RELEASE_SIGNATURE_FILE: &str = "SHA256SUMS.sig";
+#[cfg(unix)]
+const RELEASE_SIGNATURE_TEMP_PREFIX: &str = ".SHA256SUMS.sig.";
+
+/// A release directory held open across validation and signature publication.
+/// All output mutations are relative to this descriptor, so replacing `path`
+/// cannot redirect the write through a symlink or into another directory.
+struct ReleaseDirectory {
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    directory: std::os::fd::OwnedFd,
+}
+
+impl ReleaseDirectory {
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+
+            let directory = rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .with_context(|| format!("opening release directory {}", path.display()))?;
+            Ok(Self {
+                path: path.to_owned(),
+                directory,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            bail!("secure release signature publication is unsupported on this platform")
+        }
+    }
+
+    fn install_signature(&self, contents: &[u8]) -> anyhow::Result<()> {
+        self.install_signature_with(contents, || Ok(()))
+    }
+
+    #[cfg(unix)]
+    fn install_signature_with<F>(&self, contents: &[u8], before_commit: F) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> anyhow::Result<()>,
+    {
+        use std::io::Write as _;
+
+        use rustix::fs::{AtFlags, FileType, Mode};
+
+        let (temporary, file) = self.create_temporary()?;
+        let mut published = false;
+        let result = (|| {
+            rustix::fs::fchmod(&file, Mode::RUSR | Mode::WUSR)
+                .context("setting release signature temporary file permissions")?;
+            let mut file = std::fs::File::from(file);
+            file.write_all(contents)
+                .context("writing release signature temporary file")?;
+            file.sync_all()
+                .context("syncing release signature temporary file")?;
+
+            let opened =
+                rustix::fs::fstat(&file).context("checking release signature temporary file")?;
+            anyhow::ensure!(
+                FileType::from_raw_mode(opened.st_mode) == FileType::RegularFile,
+                "release signature temporary file is not a regular file"
+            );
+            anyhow::ensure!(
+                opened.st_mode & 0o7777 == 0o600,
+                "release signature temporary file mode is not 0600"
+            );
+            anyhow::ensure!(
+                opened.st_nlink == 1,
+                "release signature temporary file has hard links"
+            );
+
+            before_commit()?;
+            self.ensure_current()?;
+
+            let entry = rustix::fs::statat(
+                &self.directory,
+                temporary.as_str(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .context("checking release signature temporary path")?;
+            anyhow::ensure!(
+                FileType::from_raw_mode(entry.st_mode) == FileType::RegularFile
+                    && entry.st_dev == opened.st_dev
+                    && entry.st_ino == opened.st_ino
+                    && entry.st_nlink == 1,
+                "release signature temporary path was replaced"
+            );
+
+            match rustix::fs::statat(
+                &self.directory,
+                RELEASE_SIGNATURE_FILE,
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(existing) => anyhow::ensure!(
+                    FileType::from_raw_mode(existing.st_mode).is_file()
+                        || FileType::from_raw_mode(existing.st_mode).is_symlink(),
+                    "existing release signature path is neither a regular file nor a symlink"
+                ),
+                Err(error) if error == rustix::io::Errno::NOENT => {}
+                Err(error) => {
+                    return Err(error).context("checking existing release signature path");
+                }
+            }
+
+            rustix::fs::renameat(
+                &self.directory,
+                temporary.as_str(),
+                &self.directory,
+                RELEASE_SIGNATURE_FILE,
+            )
+            .context("publishing release signature")?;
+            published = true;
+            self.sync().context("syncing release directory")?;
+            self.ensure_current()?;
+            Ok(())
+        })();
+        if result.is_err() && !published {
+            let _ = rustix::fs::unlinkat(&self.directory, temporary.as_str(), AtFlags::empty());
+        }
+        result
+    }
+
+    #[cfg(not(unix))]
+    fn install_signature_with<F>(&self, contents: &[u8], before_commit: F) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> anyhow::Result<()>,
+    {
+        let _ = (self, contents, before_commit);
+        bail!("secure release signature publication is unsupported on this platform")
+    }
+
+    #[cfg(unix)]
+    fn create_temporary(&self) -> anyhow::Result<(String, std::os::fd::OwnedFd)> {
+        use rustix::fs::{Mode, OFlags};
+
+        for _ in 0..32 {
+            let name = format!(
+                "{RELEASE_SIGNATURE_TEMP_PREFIX}{}.tmp",
+                uuid::Uuid::now_v7().simple()
+            );
+            match rustix::fs::openat(
+                &self.directory,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Ok(file) => return Ok((name, file)),
+                Err(error) if error == rustix::io::Errno::EXIST => {}
+                Err(error) => {
+                    return Err(error).context("creating release signature temporary file");
+                }
+            }
+        }
+        bail!("could not create a unique release signature temporary file")
+    }
+
+    #[cfg(unix)]
+    fn ensure_current(&self) -> anyhow::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+
+        let current = rustix::fs::open(
+            &self.path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| {
+            format!(
+                "release directory path {} was replaced or became unsafe",
+                self.path.display()
+            )
+        })?;
+        let opened = rustix::fs::fstat(&self.directory)?;
+        let current = rustix::fs::fstat(&current)?;
+        anyhow::ensure!(
+            opened.st_dev == current.st_dev && opened.st_ino == current.st_ino,
+            "release directory path {} was replaced",
+            self.path.display()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn sync(&self) -> std::io::Result<()> {
+        let duplicate = rustix::io::fcntl_dupfd_cloexec(&self.directory, 0)?;
+        std::fs::File::from(duplicate).sync_all()
+    }
 }
 
 fn read_bounded(path: &Path, max: usize) -> anyhow::Result<Vec<u8>> {
@@ -628,6 +828,22 @@ mod tests {
         std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
     }
 
+    #[cfg(unix)]
+    fn assert_no_signature_temporaries(dir: &Path) {
+        let names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| {
+                name.to_string_lossy()
+                    .starts_with(RELEASE_SIGNATURE_TEMP_PREFIX)
+            })
+            .collect();
+        assert!(
+            names.is_empty(),
+            "temporary signature files remain: {names:?}"
+        );
+    }
+
     #[test]
     fn release_signer_verifies_real_uki_before_operator_signature() {
         let release = tempfile::tempdir().unwrap();
@@ -647,6 +863,147 @@ mod tests {
         )
         .unwrap();
         assert!(release.path().join("SHA256SUMS.sig").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_replaces_symlink_without_touching_external_file() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release");
+        std::fs::create_dir(&release).unwrap();
+        let sentinel = root.path().join("sentinel");
+        std::fs::write(&sentinel, b"do not change").unwrap();
+        symlink(&sentinel, release.join(RELEASE_SIGNATURE_FILE)).unwrap();
+
+        ReleaseDirectory::open(&release)
+            .unwrap()
+            .install_signature(b"new signature")
+            .unwrap();
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not change");
+        assert_eq!(
+            std::fs::read(release.join(RELEASE_SIGNATURE_FILE)).unwrap(),
+            b"new signature"
+        );
+        assert!(
+            std::fs::symlink_metadata(release.join(RELEASE_SIGNATURE_FILE))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_no_signature_temporaries(&release);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_replaces_hard_link_without_touching_external_file() {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release");
+        std::fs::create_dir(&release).unwrap();
+        let sentinel = root.path().join("sentinel");
+        std::fs::write(&sentinel, b"do not change").unwrap();
+        std::fs::hard_link(&sentinel, release.join(RELEASE_SIGNATURE_FILE)).unwrap();
+
+        ReleaseDirectory::open(&release)
+            .unwrap()
+            .install_signature(b"new signature")
+            .unwrap();
+
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not change");
+        assert_eq!(
+            std::fs::read(release.join(RELEASE_SIGNATURE_FILE)).unwrap(),
+            b"new signature"
+        );
+        assert_no_signature_temporaries(&release);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_atomically_replaces_regular_file_with_restrictive_mode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let release = tempfile::tempdir().unwrap();
+        let signature = release.path().join(RELEASE_SIGNATURE_FILE);
+        std::fs::write(&signature, b"old signature").unwrap();
+
+        ReleaseDirectory::open(release.path())
+            .unwrap()
+            .install_signature(b"new signature")
+            .unwrap();
+
+        assert_eq!(std::fs::read(&signature).unwrap(), b"new signature");
+        assert_eq!(
+            std::fs::metadata(&signature).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert_no_signature_temporaries(release.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_refuses_directory_output_and_cleans_temporary() {
+        let release = tempfile::tempdir().unwrap();
+        let signature = release.path().join(RELEASE_SIGNATURE_FILE);
+        std::fs::create_dir(&signature).unwrap();
+        let sentinel = signature.join("sentinel");
+        std::fs::write(&sentinel, b"do not change").unwrap();
+
+        let error = ReleaseDirectory::open(release.path())
+            .unwrap()
+            .install_signature(b"new signature")
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("neither a regular file nor a symlink"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not change");
+        assert_no_signature_temporaries(release.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_rejects_replaced_directory_path() {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release");
+        let moved = root.path().join("release-moved");
+        std::fs::create_dir(&release).unwrap();
+        let directory = ReleaseDirectory::open(&release).unwrap();
+
+        let error = directory
+            .install_signature_with(b"new signature", || {
+                std::fs::rename(&release, &moved)?;
+                std::fs::create_dir(&release)?;
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert!(error.to_string().contains("was replaced"), "{error:#}");
+        assert!(!release.join(RELEASE_SIGNATURE_FILE).exists());
+        assert!(!moved.join(RELEASE_SIGNATURE_FILE).exists());
+        assert_no_signature_temporaries(&release);
+        assert_no_signature_temporaries(&moved);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signature_cleans_temporary_after_injected_failure() {
+        let release = tempfile::tempdir().unwrap();
+        let signature = release.path().join(RELEASE_SIGNATURE_FILE);
+        std::fs::write(&signature, b"old signature").unwrap();
+
+        let error = ReleaseDirectory::open(release.path())
+            .unwrap()
+            .install_signature_with(b"new signature", || bail!("injected failure"))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("injected failure"), "{error:#}");
+        assert_eq!(std::fs::read(&signature).unwrap(), b"old signature");
+        assert_no_signature_temporaries(release.path());
     }
 
     #[test]
