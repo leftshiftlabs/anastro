@@ -309,7 +309,9 @@ pub(super) fn boot_partition() -> anyhow::Result<PathBuf> {
     let chars: Vec<u16> = var
         .get(4..)
         .unwrap_or_default()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|&c| c != 0)
         .collect();
@@ -1919,7 +1921,7 @@ impl DownloadContext {
 
     fn count(&self, bytes: u64, limit: u64, name: &str) -> Result<(), ApiError> {
         self.total_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(bytes).filter(|total| *total <= limit)
             })
             .map(|_| ())
@@ -4012,7 +4014,6 @@ mod download_tests {
     use axum::extract::State as AxumState;
     use axum::http::{Request, Response};
     use axum::routing::get;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 

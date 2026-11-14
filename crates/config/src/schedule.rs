@@ -55,7 +55,7 @@ impl fmt::Display for Schedule {
             Some(w) => write!(
                 f,
                 "weekly {} {:02}:{:02}",
-                &w.to_string()[..3].to_lowercase(),
+                w.to_string()[..3].to_lowercase(),
                 self.at.hour(),
                 self.at.minute()
             ),

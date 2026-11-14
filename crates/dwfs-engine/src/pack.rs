@@ -171,7 +171,9 @@ pub fn parse_index(bytes: &[u8], footer: &Footer) -> Result<Vec<IndexEntry>> {
         return Err(Error::corrupt("pack index has the wrong length"));
     }
     bytes
-        .chunks_exact(INDEX_ENTRY_LEN)
+        .as_chunks::<INDEX_ENTRY_LEN>()
+        .0
+        .iter()
         .map(|c| {
             let e = IndexEntry {
                 kind: EntryKind::from_u8(c[0]).ok_or_else(|| Error::corrupt("pack entry kind"))?,

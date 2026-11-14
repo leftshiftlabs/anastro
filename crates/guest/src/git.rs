@@ -156,7 +156,7 @@ async fn commit(args: &[String]) -> anyhow::Result<()> {
         .collect();
     let mut additions = Vec::new();
     let mut deletions = Vec::new();
-    for pair in parts.chunks_exact(2) {
+    for pair in parts.as_chunks::<2>().0 {
         let path = std::str::from_utf8(pair[1])?.to_owned();
         if pair[0] == b"D" {
             deletions.push(path);

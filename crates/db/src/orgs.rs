@@ -1088,26 +1088,6 @@ fn foreign_key_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23503"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slugs() {
-        assert_eq!(slug("admin"), "admin");
-        assert_eq!(slug("Frank Chiarulli Jr."), "frank-chiarulli-jr");
-        assert_eq!(slug("--"), "user");
-        assert_eq!(slug(&"a".repeat(50)).len(), 32);
-    }
-
-    #[test]
-    fn ranks() {
-        assert!(org_rank("owner") > org_rank("admin"));
-        assert!(org_rank("viewer") > org_rank("nope"));
-        assert!(project_rank("editor") > project_rank("viewer"));
-    }
-}
-
 pub async fn machine_defaults(db: &Db, project: Uuid) -> Result<serde_json::Value, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_scalar("select machine_defaults from auth.projects where id = $1")
@@ -1137,4 +1117,24 @@ pub async fn set_machine_defaults(
     )
     .await?;
     tx.commit().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("admin"), "admin");
+        assert_eq!(slug("Frank Chiarulli Jr."), "frank-chiarulli-jr");
+        assert_eq!(slug("--"), "user");
+        assert_eq!(slug(&"a".repeat(50)).len(), 32);
+    }
+
+    #[test]
+    fn ranks() {
+        assert!(org_rank("owner") > org_rank("admin"));
+        assert!(org_rank("viewer") > org_rank("nope"));
+        assert!(project_rank("editor") > project_rank("viewer"));
+    }
 }

@@ -296,12 +296,10 @@ async fn invoke(
         .map_err(|e| e.to_string())?;
     req.extensions_mut().insert(McpDispatch);
     // Fresh authentication, token scopes, resource roles, step-up and audit on EVERY call.
-    let res = s
-        .api
-        .clone()
-        .oneshot(req)
-        .await
-        .map_err(|e| e.to_string())?;
+    let res = match s.api.clone().oneshot(req).await {
+        Ok(res) => res,
+        Err(e) => match e {},
+    };
     let status = res.status();
     let bytes = to_bytes(res.into_body(), 8 * 1024 * 1024)
         .await

@@ -734,7 +734,9 @@ impl<W: AsyncWrite + Unpin> Source<'_, W> {
                     let mut table = vec![0; len];
                     ch.read_exact(&mut table).await?;
                     let total: u64 = table
-                        .chunks_exact(16)
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
                         .map(|r| u64::from_le_bytes(r[8..16].try_into().expect("8 bytes")))
                         .sum();
                     write_raw(&mut self.wr, CH, &[&hdr, &table]).await?;

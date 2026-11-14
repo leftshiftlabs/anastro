@@ -371,14 +371,14 @@ pub fn spawn_scheduler(state: NodeState) {
                     }
                 }
                 let on = cfg.backup.enabled;
-                let base = Some(cfg.backup.policy.base_backup.as_str()).filter(|_| on);
+                let base = on.then_some(cfg.backup.policy.base_backup.as_str());
                 if due(&mut next_backup, base) {
                     scheduled(&state).await;
                 }
                 let verify = cfg.backup.verify.enabled && on;
                 let spec = cfg.backup.verify.schedule.as_deref();
                 let spec = spec.unwrap_or(super::verify::DEFAULT_SCHEDULE);
-                if due(&mut next_verify, Some(spec).filter(|_| verify)) {
+                if due(&mut next_verify, verify.then_some(spec)) {
                     tokio::spawn(super::verify::scheduled(state.clone()));
                 }
             }
