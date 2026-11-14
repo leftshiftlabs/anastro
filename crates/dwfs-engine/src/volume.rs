@@ -4529,6 +4529,88 @@ mod tests {
     }
 
     #[test]
+    fn data_fence_blocks_deferred_removal_at_checkpoint_and_drop() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let old = volume.create(ROOT_INO, b"old", Kind::File, 0o600).unwrap();
+        volume.write(old.ino, 0, b"old contents").unwrap();
+        volume.sync().unwrap();
+        volume.unlink(ROOT_INO, b"old").unwrap();
+
+        // Reuse is forced to exercise the ABA guard together with a mutation
+        // fence. Normal allocation remains monotonic and never takes this path.
+        volume.state.write().next_ino = old.ino;
+        let replacement = volume
+            .create(ROOT_INO, b"replacement", Kind::File, 0o600)
+            .unwrap();
+        assert_eq!(replacement.ino, old.ino);
+        volume
+            .write(replacement.ino, 0, b"replacement contents")
+            .unwrap();
+
+        let partial = PartialWriteFault::after(2);
+        let restore = RestoreWriteFault::next();
+        assert!(
+            volume
+                .write(replacement.ino, 0, b"uncertain replacement")
+                .is_err()
+        );
+        drop(restore);
+        drop(partial);
+
+        assert!(volume.checkpoint().is_err());
+        assert!(volume.sync().is_err());
+        assert_eq!(volume.state.read().pending_data_removals.len(), 1);
+        assert!(mount.data_path(replacement.ino).exists());
+
+        let durability = DurabilityFault::after(usize::MAX);
+        drop(volume);
+        assert!(durability.operations().is_empty());
+        drop(durability);
+        assert!(mount.data_path(replacement.ino).exists());
+        assert!(mount.try_mount().is_err());
+    }
+
+    #[test]
+    fn exhausted_allocator_and_deferred_removal_survive_checkpoint_replay() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let victim = volume
+            .create(ROOT_INO, b"victim", Kind::File, 0o600)
+            .unwrap();
+        volume.write(victim.ino, 0, b"obsolete bytes").unwrap();
+        volume.sync().unwrap();
+        volume.unlink(ROOT_INO, b"victim").unwrap();
+        assert!(mount.data_path(victim.ino).exists());
+
+        volume.state.write().next_ino = MAX_INO;
+        let highest = volume
+            .create(ROOT_INO, b"highest", Kind::File, 0o600)
+            .unwrap();
+        assert_eq!(highest.ino, MAX_INO);
+        assert!(matches!(
+            volume.create(ROOT_INO, b"overflow", Kind::File, 0o600),
+            Err(Error::Fs(Errno::NoSpace))
+        ));
+
+        let base = volume.checkpoint().unwrap().snapshot_id;
+        assert!(!mount.data_path(victim.ino).exists());
+        drop(volume);
+
+        let replayed = mount.mount_with_base_and_compact_at(Some(base), DEFAULT_COMPACT_AT);
+        assert!(matches!(
+            replayed.lookup(ROOT_INO, b"victim"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+        assert_eq!(replayed.lookup(ROOT_INO, b"highest").unwrap().ino, MAX_INO);
+        assert_eq!(replayed.state.read().next_ino, EXHAUSTED_NEXT_INO);
+        assert!(matches!(
+            replayed.create(ROOT_INO, b"still-exhausted", Kind::File, 0o600),
+            Err(Error::Fs(Errno::NoSpace))
+        ));
+    }
+
+    #[test]
     fn deferred_data_removal_crosses_drop_and_checkpoint_boundaries() {
         let drop_mount = TestMount::new();
         let drop_volume = drop_mount.mount();
@@ -4900,6 +4982,17 @@ mod tests {
         assert!(volume.sync().is_err());
         assert!(volume.checkpoint().is_err());
         assert!(volume.write(file.ino, 0, b"another mutation").is_err());
+        assert!(
+            volume
+                .setattr(
+                    file.ino,
+                    SetAttr {
+                        size: Some(0),
+                        ..SetAttr::default()
+                    }
+                )
+                .is_err()
+        );
 
         let durability = DurabilityFault::after(usize::MAX);
         drop(volume);
