@@ -20,7 +20,7 @@
 
 use std::borrow::Borrow;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,39 @@ struct WriteFailure {
     message: String,
     /// End of the frame that was being flushed when the write failed.
     through: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplacementIdentity {
+    len: u64,
+    hash: [u8; 32],
+}
+
+struct PublicationFailure {
+    kind: io::ErrorKind,
+    message: String,
+    intended: ReplacementIdentity,
+}
+
+impl PublicationFailure {
+    fn new(error: &Error, intended: ReplacementIdentity) -> Self {
+        match error {
+            Error::Io(error) => Self {
+                kind: error.kind(),
+                message: error.to_string(),
+                intended,
+            },
+            error => Self {
+                kind: io::ErrorKind::Other,
+                message: error.to_string(),
+                intended,
+            },
+        }
+    }
+
+    fn error(&self) -> Error {
+        io::Error::new(self.kind, self.message.clone()).into()
+    }
 }
 impl WriteFailure {
     fn error(&self) -> Error {
@@ -554,6 +587,11 @@ pub(crate) struct Journal {
     /// The first failed durability boundary. Mutations and rewrites remain
     /// fenced until an exact retry of `sync_data` succeeds.
     sync_failed: Option<SyncFailure>,
+    /// A replacement reached the live pathname, but its directory entry was
+    /// not proven durable. Mutations stay fenced until a retry proves that
+    /// the pathname still names the exact staged replacement and syncs its
+    /// parent directory.
+    publication_failed: Option<PublicationFailure>,
     /// A total resource limit was reached after live state started changing.
     /// Keep the journal fenced so no prefix of that operation can be flushed.
     exhausted: Option<LimitKind>,
@@ -570,10 +608,21 @@ impl Journal {
         I: IntoIterator,
         I::Item: Borrow<Rec>,
     {
-        let tmp = path.with_file_name(format!(
-            "{}.tmp",
-            path.file_name().unwrap().to_string_lossy()
-        ));
+        let (journal, tmp, _) = Self::stage_replacement(path, recs)?;
+        if let Err(error) = crate::store::durable_rename(&tmp, path) {
+            drop(journal);
+            return Err(crate::store::discard_temporary(&tmp, error));
+        }
+        crate::store::sync_dir(path.parent().unwrap())?;
+        Ok(journal)
+    }
+
+    fn stage_replacement<I>(path: &Path, recs: I) -> Result<(Self, PathBuf, ReplacementIdentity)>
+    where
+        I: IntoIterator,
+        I::Item: Borrow<Rec>,
+    {
+        let tmp = Self::temporary_path(path);
         let mut journal = Self {
             path: path.to_owned(),
             file: Box::new(File::create(&tmp)?),
@@ -582,6 +631,7 @@ impl Journal {
             written: 0,
             failed: None,
             sync_failed: None,
+            publication_failed: None,
             exhausted: None,
             usage: JournalUsage::default(),
         };
@@ -595,13 +645,130 @@ impl Journal {
             drop(journal);
             return Err(crate::store::discard_temporary(&tmp, error));
         }
-        if let Err(error) = crate::store::durable_rename(&tmp, path) {
+        let intended = match Self::replacement_identity(&tmp) {
+            Ok(intended) => intended,
+            Err(error) => {
+                drop(journal);
+                return Err(crate::store::discard_temporary(&tmp, error));
+            }
+        };
+        Ok((journal, tmp, intended))
+    }
+
+    fn temporary_path(path: &Path) -> PathBuf {
+        path.with_file_name(format!(
+            "{}.tmp",
+            path.file_name().unwrap().to_string_lossy()
+        ))
+    }
+
+    fn replacement_identity(path: &Path) -> Result<ReplacementIdentity> {
+        let mut file = File::open(path)?;
+        Self::replacement_identity_file(&mut file)
+    }
+
+    fn replacement_identity_file(file: &mut File) -> Result<ReplacementIdentity> {
+        let len = file.metadata()?.len();
+        if len > JOURNAL_LIMITS.bytes {
+            return Err(Error::Other(format!(
+                "staged journal exceeds the {}-byte identity limit",
+                JOURNAL_LIMITS.bytes
+            )));
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0; 64 << 10];
+        let mut read = 0u64;
+        file.seek(SeekFrom::Start(0))?;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            read = read
+                .checked_add(u64::try_from(n).map_err(|_| Errno::TooBig)?)
+                .ok_or(Errno::TooBig)?;
+            if read > JOURNAL_LIMITS.bytes {
+                return Err(Error::Other(format!(
+                    "staged journal exceeds the {}-byte identity limit",
+                    JOURNAL_LIMITS.bytes
+                )));
+            }
+            hasher.update(&buf[..n]);
+        }
+        if read != len {
+            return Err(Error::Other(
+                "staged journal changed while its identity was computed".into(),
+            ));
+        }
+        Ok(ReplacementIdentity {
+            len,
+            hash: *hasher.finalize().as_bytes(),
+        })
+    }
+
+    fn prove_replacement(&self, intended: ReplacementIdentity) -> Result<File> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        if file.metadata()?.len() != intended.len {
+            return Err(Error::Other(
+                "published journal no longer matches the intended replacement".into(),
+            ));
+        }
+        crate::store::sync_file(&file)?;
+        if Self::replacement_identity_file(&mut file)? != intended {
+            return Err(Error::Other(
+                "published journal no longer matches the intended replacement".into(),
+            ));
+        }
+        crate::store::sync_dir(self.path.parent().unwrap())?;
+        Ok(file)
+    }
+
+    fn retry_publication(&mut self) -> Result<()> {
+        let Some(failure) = &self.publication_failed else {
+            return Ok(());
+        };
+        let intended = failure.intended;
+        match self.prove_replacement(intended) {
+            Ok(file) => self.file = Box::new(file),
+            Err(retry_error) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    original = %failure.error(),
+                    retry = %retry_error,
+                    "journal replacement remains fenced"
+                );
+                return Err(failure.error());
+            }
+        }
+        self.publication_failed = None;
+        Ok(())
+    }
+
+    fn publish_replacement<I>(&mut self, recs: I) -> Result<()>
+    where
+        I: IntoIterator,
+        I::Item: Borrow<Rec>,
+    {
+        self.status()?;
+        let (mut journal, tmp, intended) = Self::stage_replacement(&self.path, recs)?;
+        if let Err(error) = crate::store::durable_rename(&tmp, &self.path) {
             drop(journal);
             return Err(crate::store::discard_temporary(&tmp, error));
         }
-        crate::store::sync_dir(path.parent().unwrap())?;
-        journal.file = Box::new(OpenOptions::new().append(true).open(path)?);
-        Ok(journal)
+        match crate::store::sync_dir(self.path.parent().unwrap()) {
+            Ok(()) => {
+                *self = journal;
+                Ok(())
+            }
+            Err(error) => {
+                journal.publication_failed = Some(PublicationFailure::new(&error, intended));
+                *self = journal;
+                Err(error)
+            }
+        }
     }
 
     /// Reads every valid record and truncates only an incomplete final frame.
@@ -724,6 +891,7 @@ impl Journal {
                 written: 0,
                 failed: None,
                 sync_failed: None,
+                publication_failed: None,
                 exhausted: None,
                 usage,
             },
@@ -1069,6 +1237,9 @@ impl Journal {
     }
 
     pub fn status(&self) -> Result<()> {
+        if let Some(failure) = &self.publication_failed {
+            return Err(failure.error());
+        }
         if let Some(kind) = self.exhausted {
             return Err(kind.error(NORMAL_JOURNAL_LIMITS));
         }
@@ -1089,6 +1260,7 @@ impl Journal {
     }
 
     pub fn sync(&mut self) -> Result<()> {
+        self.retry_publication()?;
         if self.sync_failed.is_some() {
             return match self.file.sync_data() {
                 Ok(()) => {
@@ -1162,29 +1334,12 @@ impl Journal {
         I: IntoIterator,
         I::Item: Borrow<Rec>,
     {
-        self.status()?;
-        match Journal::replace(&self.path, recs) {
-            Ok(journal) => {
-                *self = journal;
-                Ok(())
-            }
-            Err(error) => {
-                // A directory fsync can fail after rename changed the live
-                // pathname. Keep writing through a descriptor for whichever
-                // complete journal the pathname now names, but still report
-                // that its directory entry was not proven durable.
-                if let Ok((journal, _)) = Journal::open(&self.path) {
-                    *self = journal;
-                }
-                Err(error)
-            }
-        }
+        self.publish_replacement(recs)
     }
 
     #[cfg(test)]
     pub(crate) fn fail_writes_after(&mut self, bytes: usize) -> FailControl {
         assert_eq!(self.written, 0);
-        self.flush_at = 0;
         let control = FailControl::writes_after(bytes);
         self.file = Box::new(FailingFile {
             inner: OpenOptions::new().append(true).open(&self.path).unwrap(),
@@ -1658,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_is_atomic_and_keeps_the_live_descriptor_after_each_failure() {
+    fn compaction_is_atomic_and_fences_an_unproven_publication() {
         use DurabilityOp::{DirectorySync, FileSync, Rename};
 
         let expected = [FileSync, Rename, DirectorySync];
@@ -1675,16 +1830,47 @@ mod tests {
             let operations = fault.operations();
             drop(fault);
 
-            if fail_at < expected.len() {
+            let first_error = if fail_at < expected.len() {
                 let error = rewritten.expect_err("the selected boundary must fail");
                 assert!(error.to_string().contains("injected"), "{error}");
                 assert_eq!(operations, expected[..=fail_at]);
+                Some(error.to_string())
             } else {
                 rewritten.unwrap();
                 assert_eq!(operations, expected);
-            }
+                None
+            };
 
             let tail = Rec::Dirty { ino: 99, idx: 1 };
+            if fail_at == 2 {
+                let first_error = first_error.as_ref().unwrap();
+                assert_eq!(journal.status().unwrap_err().to_string(), *first_error);
+                assert_eq!(
+                    journal.append(&tail).unwrap_err().to_string(),
+                    *first_error,
+                    "a mutation must not cross the publication fence"
+                );
+
+                for retry_fail_at in [0, 1] {
+                    let retry_fault = DurabilityFault::after(retry_fail_at);
+                    assert_eq!(journal.sync().unwrap_err().to_string(), *first_error);
+                    assert_eq!(
+                        retry_fault.operations(),
+                        [FileSync, DirectorySync][..=retry_fail_at]
+                    );
+                    drop(retry_fault);
+                    assert_eq!(journal.status().unwrap_err().to_string(), *first_error);
+                }
+
+                let retry = DurabilityFault::after(usize::MAX);
+                journal.sync().unwrap();
+                assert_eq!(
+                    retry.operations(),
+                    [FileSync, DirectorySync, FileSync],
+                    "retry must prove the exact file and its directory before normal sync"
+                );
+                drop(retry);
+            }
             journal.append(&tail).unwrap();
             journal.sync().unwrap();
             drop(journal);
@@ -1697,6 +1883,88 @@ mod tests {
                 assert_eq!(&records[..records.len() - 1], compacted);
             }
             assert!(!path.with_file_name("journal.v2.tmp").exists());
+        }
+    }
+
+    #[test]
+    fn publication_retry_refuses_a_different_complete_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(JOURNAL);
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let old = vec![header.clone(), Rec::Dirty { ino: 2, idx: 4 }];
+        let compacted = vec![header.clone(), Rec::Epoch { epoch: 8 }];
+        let different = vec![header, Rec::Epoch { epoch: 9 }];
+        let mut journal = Journal::replace(&path, &old).unwrap();
+
+        let fault = DurabilityFault::after(2);
+        let first_error = journal.rewrite(&compacted).unwrap_err().to_string();
+        assert_eq!(
+            fault.operations(),
+            [
+                DurabilityOp::FileSync,
+                DurabilityOp::Rename,
+                DurabilityOp::DirectorySync
+            ]
+        );
+        drop(fault);
+
+        let intended_len = fs::metadata(&path).unwrap().len();
+        write_raw_records(&path, &different);
+        assert_eq!(fs::metadata(&path).unwrap().len(), intended_len);
+        let retry = DurabilityFault::after(usize::MAX);
+        assert_eq!(journal.sync().unwrap_err().to_string(), first_error);
+        assert_eq!(retry.operations(), [DurabilityOp::FileSync]);
+        drop(retry);
+        assert_eq!(journal.status().unwrap_err().to_string(), first_error);
+        assert!(journal.append(&Rec::Epoch { epoch: 9 }).is_err());
+        drop(journal);
+
+        let (_, restarted) = Journal::open(&path).unwrap();
+        assert_eq!(restarted, different);
+    }
+
+    #[test]
+    fn restart_recovers_complete_old_or_new_journal_at_every_publication_boundary() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        for fail_at in 0..=3 {
+            let root = tempfile::tempdir().unwrap();
+            let org = Uuid::new_v4();
+            let branch = Uuid::new_v4();
+            let dir = volume_dir(root.path(), org, branch);
+            let header = Journal::header(org, Uuid::new_v4(), branch, None, 1);
+            let old = vec![header.clone(), Rec::Dirty { ino: 2, idx: 4 }];
+            let compacted = vec![header.clone(), Rec::Epoch { epoch: 8 }];
+            let (mut journal, _) = Journal::open_volume(&dir, &header).unwrap();
+            journal.append(&old[1]).unwrap();
+            journal.sync().unwrap();
+
+            let fault = DurabilityFault::after(fail_at);
+            let rewritten = journal.rewrite(&compacted);
+            drop(fault);
+            if fail_at < 3 {
+                rewritten.unwrap_err();
+            } else {
+                rewritten.unwrap();
+            }
+            drop(journal);
+
+            let recovery = DurabilityFault::after(usize::MAX);
+            let (_, restarted) = Journal::open_volume(&dir, &header).unwrap();
+            assert_eq!(
+                recovery.operations(),
+                [FileSync, DirectorySync, DirectorySync]
+            );
+            drop(recovery);
+            if fail_at < 2 {
+                assert_eq!(restarted, old, "boundary {fail_at} selected new state");
+            } else {
+                assert_eq!(
+                    restarted, compacted,
+                    "boundary {fail_at} selected old state"
+                );
+            }
+            assert!(!Journal::temporary_path(&dir.join(JOURNAL)).exists());
         }
     }
 

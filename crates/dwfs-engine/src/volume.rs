@@ -5039,6 +5039,81 @@ mod tests {
             assert!(replayed.lookup(ROOT_INO, b"checkpointed").is_ok());
         }
     }
+
+    #[test]
+    fn failed_compaction_publication_fences_volume_until_proven_durable() {
+        use DurabilityOp::{DirectorySync, FileSync, Rename};
+
+        let mount = TestMount::new();
+        let volume = mount.mount_with_compact_at(0);
+        let first = volume.checkpoint().unwrap();
+        assert!(!first.unchanged);
+
+        let fault = DurabilityFault::after(3);
+        let first_error = volume.checkpoint().unwrap_err().to_string();
+        assert!(
+            first_error.contains("injected DirectorySync"),
+            "{first_error}"
+        );
+        assert_eq!(
+            fault.operations(),
+            [FileSync, FileSync, Rename, DirectorySync]
+        );
+        drop(fault);
+
+        assert_eq!(
+            volume
+                .create(ROOT_INO, b"must-not-publish", Kind::File, 0o600)
+                .unwrap_err()
+                .to_string(),
+            first_error
+        );
+        assert!(matches!(
+            volume.lookup(ROOT_INO, b"must-not-publish"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+
+        for retry_fail_at in [0, 1] {
+            let retry = DurabilityFault::after(retry_fail_at);
+            assert_eq!(volume.checkpoint().unwrap_err().to_string(), first_error);
+            assert_eq!(
+                retry.operations(),
+                [FileSync, DirectorySync][..=retry_fail_at]
+            );
+            drop(retry);
+            assert_eq!(
+                volume
+                    .state
+                    .read()
+                    .journal_status()
+                    .unwrap_err()
+                    .to_string(),
+                first_error
+            );
+        }
+
+        let retry = DurabilityFault::after(usize::MAX);
+        volume.sync().unwrap();
+        assert_eq!(
+            retry.operations(),
+            [FileSync, DirectorySync, FileSync],
+            "sync must prove the replacement before reporting success"
+        );
+        drop(retry);
+
+        volume
+            .create(ROOT_INO, b"after-recovery", Kind::File, 0o600)
+            .unwrap();
+        volume.sync().unwrap();
+        std::mem::forget(volume);
+        let restarted = mount.mount_with_base_and_compact_at(Some(first.snapshot_id), 0);
+        assert!(restarted.lookup(ROOT_INO, b"after-recovery").is_ok());
+        assert!(matches!(
+            restarted.lookup(ROOT_INO, b"must-not-publish"),
+            Err(Error::Fs(Errno::NoEnt))
+        ));
+    }
+
     #[test]
     fn relayer_budget_uses_checked_counters() {
         let mut budget = RelayerBudget::default();
