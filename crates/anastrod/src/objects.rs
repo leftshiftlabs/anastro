@@ -15,6 +15,7 @@ use anastro_api::node::ConfigStore;
 use anastro_iroh_transport::{EndpointAddr, EndpointId, RelayUrl, Streams, TransportAddr};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::sync::Semaphore;
 
 /// Where clients reach the store, from `GARAGE_FORWARD_URL`.
 fn listen() -> SocketAddr {
@@ -47,12 +48,18 @@ impl Forwarder {
                 }
             };
             tracing::info!(addr = %listen(), "forwarding to the garage store's gateways");
+            let connections = Arc::new(Semaphore::new(anastro_objects::DEFAULT_CONNECTIONS));
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
                     continue;
                 };
+                let Ok(connection) = connections.clone().try_acquire_owned() else {
+                    tracing::debug!("objects loopback connection budget exhausted");
+                    continue;
+                };
                 let this = this.clone();
                 tokio::spawn(async move {
+                    let _connection = connection;
                     if let Err(e) = this.carry(tcp).await {
                         tracing::warn!(error = format!("{e:#}"), "forwarding to a gateway");
                     }

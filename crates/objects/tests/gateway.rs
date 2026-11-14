@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anastro_config::Store;
-use anastro_objects::{Gateway, Upstream};
+use anastro_objects::{Gateway, Limits, Upstream};
 use anastro_objstore::garage::GatewayKey;
 use anastro_objstore::sigv4::{self, Incoming};
 use anastro_objstore::{Minter, ObjectStoreExt, Root, TempCredentials, object_store, pack_key};
@@ -93,6 +93,7 @@ struct Setup {
     root: Root,
     minter: Minter,
     objects: Objects,
+    _spool: tempfile::TempDir,
 }
 
 async fn setup() -> Setup {
@@ -105,16 +106,25 @@ async fn setup() -> Setup {
     )
     .await;
     let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
-    let gateway = Arc::new(Gateway::new(
-        "workspaces",
-        key.clone(),
-        Upstream {
-            endpoint: upstream,
-            access_key_id: GARAGE_KEY.into(),
-            secret_access_key: GARAGE_SECRET.into(),
-        },
-        1 << 20,
-    ));
+    let spool = tempfile::tempdir().unwrap();
+    let gateway = Arc::new(
+        Gateway::new(
+            "workspaces",
+            key.clone(),
+            Upstream {
+                endpoint: upstream,
+                access_key_id: GARAGE_KEY.into(),
+                secret_access_key: GARAGE_SECRET.into(),
+            },
+            Limits {
+                max_pack_put: 1 << 20,
+                max_snapshot_put: 1 << 20,
+                ..Limits::default()
+            },
+            spool.path().to_owned(),
+        )
+        .unwrap(),
+    );
     let url = serve(gateway.router()).await;
     let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&url);
     let minter = Minter::garage(root.clone(), key).unwrap();
@@ -122,6 +132,7 @@ async fn setup() -> Setup {
         root,
         minter,
         objects,
+        _spool: spool,
     }
 }
 
@@ -366,7 +377,19 @@ async fn a_real_garage_passes_the_storage_checks() {
         listen: Some(addr),
         secrets,
         garage: s3.into(),
-        max_presigned_put: 1 << 20,
+        spool: dir.join("spool"),
+        max_pack_put: 1 << 20,
+        max_snapshot_put: 1 << 20,
+        max_other_body: 1 << 20,
+        body_budget: 4 << 20,
+        connections: 16,
+        requests: 16,
+        header_timeout_secs: 5,
+        body_idle_secs: 15,
+        request_timeout_secs: 120,
+        upstream_timeout_secs: 30,
+        response_idle_secs: 15,
+        write_timeout_secs: 15,
         layout: anastro_objects::LayoutArgs {
             garage_admin: admin.into(),
             zone: Some("dc1".into()),

@@ -15,14 +15,19 @@ mod enrolled;
 mod key_file;
 mod relay;
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 
 use anyhow::Context;
 use http_body_util::BodyExt;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh::RelayMap;
 use iroh::endpoint::{
     AfterHandshakeOutcome, Builder, Connection, EndpointHooks, RelayMode, VarInt, presets,
@@ -32,6 +37,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Sleep;
 use tower::ServiceExt;
 
 pub use bytes::Bytes;
@@ -72,22 +79,47 @@ pub const HOST_ALPN: &[u8] = b"anastro/host/1";
 pub const MIGRATE_ALPN: &[u8] = b"anastro/migrate/1";
 
 /// A `garage` store's gateway on a storage node (§12.5): S3 over HTTP/1.1.
-/// Open: the gateway admits the nodes the signed config names, and checks
-/// every request's signature besides.
+/// Only enrolled nodes may reach it. Public presigned callers use a node's
+/// loopback forwarder, never this ALPN directly.
 pub const OBJECTS_ALPN: &[u8] = b"anastro/objects/1";
 
 /// ALPNs unenrolled peers may reach: each checks its callers itself.
 fn open_alpn(alpn: &[u8]) -> bool {
-    alpn == PEER_ALPN
-        || alpn == UNSEAL_ALPN
-        || alpn == AGENT_ALPN
-        || alpn == MIGRATE_ALPN
-        || alpn == OBJECTS_ALPN
+    alpn == PEER_ALPN || alpn == UNSEAL_ALPN || alpn == AGENT_ALPN || alpn == MIGRATE_ALPN
 }
 
 /// The authenticated iroh peer of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peer(pub EndpointId);
+
+/// Admission and pre-request timeouts for an HTTP listener.
+#[derive(Clone)]
+pub struct HttpAdmission {
+    connections: Arc<Semaphore>,
+    header_timeout: Duration,
+    write_timeout: Duration,
+    admit_peer: Arc<dyn Fn(Peer) -> bool + Send + Sync>,
+}
+
+impl HttpAdmission {
+    pub fn new(
+        connections: Arc<Semaphore>,
+        header_timeout: Duration,
+        write_timeout: Duration,
+        admit_peer: impl Fn(Peer) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            connections,
+            header_timeout,
+            write_timeout,
+            admit_peer: Arc::new(admit_peer),
+        }
+    }
+
+    fn permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.connections.clone().try_acquire_owned().ok()
+    }
+}
 
 /// How to reach a node that has no config yet (§3.4): its endpoint ID and the
 /// addresses it listens on, as `<endpoint id>@<addr>,<addr>`.
@@ -310,12 +342,34 @@ pub async fn serve_http<S>(io: S, peer: Peer, router: axum::Router)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    serve_http_inner(io, Some(peer), router, None, None).await;
+}
+
+async fn serve_http_inner<S>(
+    io: S,
+    peer: Option<Peer>,
+    router: axum::Router,
+    admission: Option<&HttpAdmission>,
+    connection: Option<OwnedSemaphorePermit>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
-        req.extensions_mut().insert(peer);
+        if let Some(peer) = peer {
+            req.extensions_mut().insert(peer);
+        }
         router.clone().oneshot(req)
     });
+    let _connection = connection;
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    if let Some(admission) = admission {
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(admission.header_timeout);
+    }
+    let io = TimeoutWrite::new(io, admission.map(|a| a.write_timeout));
     // Upgrades: terminals take over their stream (`anastro/host/1`).
-    if let Err(e) = hyper::server::conn::http1::Builder::new()
+    if let Err(e) = builder
         .serve_connection(TokioIo::new(io), service)
         .with_upgrades()
         .await
@@ -355,6 +409,171 @@ pub async fn serve_forwarded(listener: UnixListener, router: axum::Router) {
                 Err(e) => tracing::warn!(error = %e, "forwarded stream without a peer"),
             }
         });
+    }
+}
+
+/// [`serve_forwarded`] with a connection budget, bounded header and write
+/// waits, and peer admission before Hyper sees a byte of HTTP.
+#[cfg(unix)]
+pub async fn serve_forwarded_admitted(
+    listener: UnixListener,
+    router: axum::Router,
+    admission: HttpAdmission,
+) {
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting forwarded stream");
+                continue;
+            }
+        };
+        let Some(connection) = admission.permit() else {
+            tracing::debug!("objects connection budget exhausted");
+            continue;
+        };
+        let router = router.clone();
+        let admission = admission.clone();
+        tokio::spawn(async move {
+            let peer = match tokio::time::timeout(admission.header_timeout, read_peer(&mut stream))
+                .await
+            {
+                Ok(Ok(peer)) => peer,
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "forwarded stream without a peer");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("timed out reading forwarded stream peer");
+                    return;
+                }
+            };
+            if !(admission.admit_peer)(peer) {
+                tracing::info!(peer = %peer.0.fmt_short(), "rejected objects peer before HTTP");
+                return;
+            }
+            serve_http_inner(
+                stream,
+                Some(peer),
+                router,
+                Some(&admission),
+                Some(connection),
+            )
+            .await;
+        });
+    }
+}
+
+/// Serve anonymous TCP clients with the same pre-Hyper connection and timing
+/// bounds. This is intended for explicit public or test listeners.
+pub async fn serve_tcp_admitted(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    admission: HttpAdmission,
+) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting HTTP stream");
+                continue;
+            }
+        };
+        let Some(connection) = admission.permit() else {
+            tracing::debug!("HTTP connection budget exhausted");
+            continue;
+        };
+        let router = router.clone();
+        let admission = admission.clone();
+        tokio::spawn(async move {
+            serve_http_inner(stream, None, router, Some(&admission), Some(connection)).await;
+        });
+    }
+}
+
+struct TimeoutWrite<S> {
+    inner: S,
+    timeout: Option<Duration>,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> TimeoutWrite<S> {
+    fn new(inner: S, timeout: Option<Duration>) -> Self {
+        Self {
+            inner,
+            timeout,
+            sleep: None,
+        }
+    }
+
+    fn poll_write_op<T>(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        op: impl FnOnce(Pin<&mut S>, &mut TaskContext<'_>) -> Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>>
+    where
+        S: Unpin,
+    {
+        let this = self.get_mut();
+        match op(Pin::new(&mut this.inner), cx) {
+            Poll::Ready(result) => {
+                this.sleep = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                if this.sleep.is_none()
+                    && let Some(timeout) = this.timeout
+                {
+                    this.sleep = Some(Box::pin(tokio::time::sleep(timeout)));
+                }
+                if this
+                    .sleep
+                    .as_mut()
+                    .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
+                {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "downstream write timed out",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TimeoutWrite<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TimeoutWrite<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        self.poll_write_op(cx, |inner, cx| inner.poll_write(cx, buf))
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        self.poll_write_op(cx, |inner, cx| inner.poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        self.poll_write_op(cx, |inner, cx| inner.poll_shutdown(cx))
     }
 }
 
@@ -487,6 +706,134 @@ pub async fn upgraded(resp: hyper::Response<Incoming>) -> anyhow::Result<Upgrade
         resp.status()
     );
     Ok(TokioIo::new(hyper::upgrade::on(resp).await?))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn admission(
+        connections: usize,
+        timeout: Duration,
+        admit: impl Fn(Peer) -> bool + Send + Sync + 'static,
+    ) -> HttpAdmission {
+        HttpAdmission::new(
+            Arc::new(Semaphore::new(connections)),
+            timeout,
+            timeout,
+            admit,
+        )
+    }
+
+    #[tokio::test]
+    async fn slow_headers_time_out_repeatedly() {
+        for _ in 0..10 {
+            let (mut client, server) = tokio::io::duplex(128);
+            let admission = admission(1, Duration::from_millis(20), |_| true);
+            let permit = admission.permit().unwrap();
+            let task = tokio::spawn(async move {
+                serve_http_inner(
+                    server,
+                    None,
+                    axum::Router::new().route("/", get(|| async { "ok" })),
+                    Some(&admission),
+                    Some(permit),
+                )
+                .await;
+            });
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: test\r\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_millis(200), task)
+                .await
+                .expect("header timeout")
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unknown_peer_is_rejected_before_http_repeatedly() {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("forwarded.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let app = axum::Router::new().fallback(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    "unexpected"
+                }
+            });
+            let server = tokio::spawn(serve_forwarded_admitted(
+                listener,
+                app,
+                admission(1, Duration::from_millis(100), |_| false),
+            ));
+            let mut client = UnixStream::connect(&socket).await.unwrap();
+            let peer = SecretKey::generate().public();
+            client
+                .write_all(format!("{peer}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut byte = [0];
+            let read = tokio::time::timeout(Duration::from_millis(200), client.read(&mut byte))
+                .await
+                .expect("peer rejection")
+                .unwrap();
+            assert_eq!(read, 0);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_budget_rejects_the_next_stream_repeatedly() {
+        for _ in 0..10 {
+            let admission = admission(2, Duration::from_secs(1), |_| true);
+            let first = admission.permit().unwrap();
+            let second = admission.permit().unwrap();
+            assert!(admission.permit().is_none());
+            drop(first);
+            assert!(admission.permit().is_some());
+            drop(second);
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_downstream_write_times_out_repeatedly() {
+        for _ in 0..10 {
+            let (client, server) = tokio::io::duplex(64);
+            let admission = admission(1, Duration::from_millis(20), |_| true);
+            let permit = admission.permit().unwrap();
+            let body = vec![b'x'; 1 << 20];
+            let app = axum::Router::new().route(
+                "/",
+                get(move || {
+                    let body = body.clone();
+                    async move { body }
+                }),
+            );
+            let task = tokio::spawn(async move {
+                serve_http_inner(server, None, app, Some(&admission), Some(permit)).await;
+            });
+            let mut client = client;
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_millis(300), task)
+                .await
+                .expect("write timeout")
+                .unwrap();
+        }
+    }
 }
 
 /// A request with an optional JSON body, for [`send_over`].

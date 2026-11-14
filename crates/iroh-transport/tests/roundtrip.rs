@@ -1,8 +1,11 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anastro_iroh_transport::{
-    API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, Handler, NODE_ALPN, Options, Peer, Relay,
-    RelayUrl, SecretKey, bind, bind_vouched, load_or_create_key, serve, serve_forwarded,
+    API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, Handler, NODE_ALPN, OBJECTS_ALPN, Options,
+    Peer, Relay, RelayUrl, SecretKey, bind, bind_vouched, load_or_create_key, serve,
+    serve_forwarded,
 };
 use axum::{Extension, Router, routing::get};
 
@@ -79,6 +82,45 @@ async fn unenrolled_peers_are_rejected_after_the_handshake() {
         friend.public().to_string()
     );
     assert!(whoami(SecretKey::generate(), &local(), addr).await.is_err());
+    router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn objects_alpn_rejects_unknown_peers_before_http() {
+    let friend = SecretKey::generate();
+    let enrolled = Enrolled::fixed([friend.public()]);
+    let opts = Options {
+        enrolled: Some(enrolled.clone()),
+        ..local()
+    };
+    let server = bind(SecretKey::generate(), &opts).await.unwrap();
+    let addr = direct(&server);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let app = Router::new().fallback(move || {
+        let seen = seen.clone();
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            "ok"
+        }
+    });
+    let router = serve(
+        server,
+        vec![(OBJECTS_ALPN, Handler::Router(app))],
+        Some(enrolled),
+    );
+
+    let stranger = bind(SecretKey::generate(), &local()).await.unwrap();
+    let client = Client::connect(&stranger, addr, OBJECTS_ALPN)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), client.get("/"))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
     router.shutdown().await.unwrap();
 }
 
