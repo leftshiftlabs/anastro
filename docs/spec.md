@@ -421,7 +421,7 @@ window  = "sun 02:00-04:00"
 # nodes/cp1.toml
 [node]
 name         = "cp1"
-roles        = ["controlplane"]           # or ["controlplane", "worker"] for converged mode, ["worker"] for a worker (§2.3)
+roles        = ["controlplane"]           # or ["controlplane", "worker"] for converged mode, ["worker"] for a worker (§2.3); add "storage" for the in-cluster workspaces store (§12.5)
 install_disk = "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S6Z1NJ0W123456"
 
 [node.storage]
@@ -1106,6 +1106,7 @@ OTLP: with `observability.otlp_endpoint` set, `machined` on every node pushes it
 | 2379 / 2381 | TCP | Private CIDR only | etcd client / peer; peers require mTLS from the cluster CA |
 | 2380 | TCP | Private CIDR only | Temporary legacy peer listener during migration from plaintext membership |
 | 51820 | UDP | Between CP nodes | WireGuard (only if enabled) |
+| 3901 | TCP | Between storage nodes (private CIDR) | Garage RPC (§12.5); its S3 and admin APIs listen on loopback only |
 | 3340 | TCP | Private CIDR only | `anastrod relay`, plain HTTP for cloudflared (only if `run_relay = true`; no public port) |
 | — | outbound | — | cloudflared → Cloudflare edge; WAL-G → backups bucket; `schedd` → workspaces bucket (GC, repack); `apid` → Cloudflare API (temp credentials) |
 
@@ -1155,6 +1156,7 @@ Object storage is configured once as named stores under `[storage.<name>]`. Feat
 |---|---|---|
 | `r2` | `account_id`, `bucket`, `prefix`, credentials, `temp_credentials` | Default. No egress fees, which matters because runners roam and re-read packs. |
 | `s3` | `endpoint`, `region`, `bucket`, `prefix`, `path_style`, credentials, optional `sts_role_arn` | Any S3-compatible store (AWS, Garage, SeaweedFS). |
+| `garage` | `replication` | Workspaces only: Garage on the cluster's own `storage` nodes, behind Anastro's gateway (§12.5). |
 | `local` | `path` | A directory under `/var/lib/anastro-objects/` on `EPHEMERAL`. **Single-node clusters only**: not durable, and only runners on the same node can use it. |
 
 **Backups and workspaces must use different buckets.** Validation rejects two stores that resolve to the same bucket with overlapping prefixes. The two stores differ on every axis that matters:
@@ -1230,6 +1232,62 @@ anastroctl cluster storage migrate workspaces --to workspaces-r2
 `migrate` is how a single-node test cluster on `provider = "local"` moves to R2 without touching any snapshot IDs.
 
 What's built so far: named stores in the config, with fields per provider (`r2`: `account_id`; `s3`: `endpoint`, default AWS's for `region`, `path_style`, default true, and `sts_role_arn`; `local`: `path`; and `bucket`, `prefix`, credentials and `temp_credentials = { api_token, max_ttl }`). Validation refuses a field the provider doesn't use, a prefix that doesn't end with `/`, two stores whose bucket and prefix (or directory) overlap, a workspaces store that can't mint runners' credentials (R2 without `temp_credentials.api_token`, S3 without `sts_role_arn`), and a `read_only` store that a feature uses. Backups were already on `backup.store`; WAL-G now follows `path_style` and the store's endpoint. The `objstore` crate opens a store as an `object_store` client with its root credentials from the node's secrets, and implements §12.3 for `apid` and runners: `Minter::mint(org, until)` returns read-only credentials for `<prefix>o/<org>/`, valid until `until` capped by `max_ttl` (R2: `POST /accounts/<id>/r2/temp-access-credentials`, `object-read-only`, the org's prefix, parent key the store's own; S3: STS `AssumeRole` with a session policy allowing `GetObject` and `ListBucket` under the prefix; `local`: the directory, read-only by convention, since runners on the node read it directly); `Minter::presign_put(org, pack_id, ttl)` returns a SigV4 presigned PUT for that pack's key that also signs `If-None-Match: *`, so the URL can't overwrite (412 means stored; a `local` store's is a `file://` URL written only if nothing is there); `reader(creds)` is a runner's read-only, org-rooted client. STS won't issue credentials for less than 15 minutes, so an S3 store's outlive a short lease by up to that. `anastroctl cluster storage test <store> [-n node]` (`POST /v1/storage/{store}/test`, `cluster:operator`) runs the checks on a node, with its credentials: probe put, get, range-get, list and delete, and the store's `Date` within 5 minutes of the node's; for `filesystem.store`, also a pack through a presigned PUT, a second PUT that must not replace it, a read with minted credentials, and proof that those credentials can't delete it or read outside the org's prefix. `anastroctl cluster storage migrate <store> --to <other> [-n node]` (`POST /v1/storage/{store}/migrate`, `cluster:admin`) copies every object on the node (for a `local` store, the node that holds it), each read back and compared by BLAKE3, a pack also against its ID, leaving objects the target already holds with the same contents; it then sets `backup.store`, `filesystem.store` and `pidurable.payload_store` that named the old store to the new one in `anastro.toml`, and the old one `read_only = true` (layout and comments kept). The operator applies, and runs it again to copy what was written before the nodes took the new config. Tested against fakes of Cloudflare's API and STS, AWS's SigV4 examples, and `local` stores, and with `just s3-test` against a real S3-compatible store (RustFS in Docker, with its STS): every `storage test` check, and runners' uploads through `dwfs/1` (§13.10); and `just kvm-e2e` runs the machines' lane on an S3 workspaces store (RustFS on its node, §16.3), where `dwfsd` reads with STS credentials and uploads through presigned PUTs, and `schedd`'s GC lists and deletes with the root credentials. `Minter::presign_object` presigns any DWFS object key (`o/<org>/packs/<id>` or `o/<org>/snap/<id>`), with `presign_put` the pack case. Not yet: `storage usage` (it needs the DWFS catalog, §13.12), a test against R2 itself, and `StoreUnreachable`.
+
+### 12.5 In-cluster workspaces store (`provider = "garage"`)
+
+A cluster can keep its workspaces store on its own disks instead of R2: nodes with the `storage` role run [Garage](https://garagehq.deuxfleurs.fr/), and an Anastro gateway in front of it gives runners exactly the credentials of §12.3. Backups stay on an external store: the cluster can't be its own backup (§9.5).
+
+```toml
+# anastro.toml
+[storage.workspaces]
+provider    = "garage"
+replication = 2            # copies of every object, each in a different zone; default 3, at most the zones there are
+
+[filesystem]
+store = "workspaces"
+
+# nodes/store1.toml
+[node]
+roles = ["storage"]        # or alongside "controlplane" / "worker"
+
+[node.storage]
+objects_disk = "/dev/disk/by-id/nvme-…"   # formatted if empty, mounted at /var/lib/anastro-objects-garage
+zone         = "rack-a"                   # the failure domain: default the node's name
+capacity     = "80%"                      # of objects_disk offered to Garage (default 90%)
+```
+
+A `garage` store takes no `endpoint`, `bucket`, `prefix` or credentials: Anastro creates the one bucket (`anastro-<store>`) and every key itself. Only the workspaces store may be `garage`; validation refuses it for `backup.store`, refuses `replication` above the number of distinct zones among storage nodes, and refuses a `garage` store with no storage node.
+
+**Why a gateway.** Garage speaks S3 but lacks three things the workspaces store needs:
+
+| Need (§12.3) | Garage | The gateway |
+|---|---|---|
+| Read-only credentials scoped to `o/<org>/`, expiring with the lease | Keys can expire and be read-only, but are granted whole buckets, never prefixes | Mints its own credentials and allows only `GET`, `HEAD` and listing under the org's prefix |
+| A presigned PUT that can't overwrite (`If-None-Match: *`) | Ignores the header on `PutObject` | Refuses a PUT whose key exists, and checks a pack's body against its BLAKE3 ID |
+| Reachable from every runner, encrypted in transit | Plain HTTP on the node's network | Served over iroh, so a worker behind a relay (§11.4) reaches it like any other cluster service |
+
+A bucket per org with real Garage keys would avoid writing a gateway, but would change the object layout, GC and validation for every provider, and still leave the other two rows.
+
+**What runs on a storage node.** `machined` adds two services:
+
+- `garage`, pinned like Postgres: metadata on `objects_disk` beside the data, RPC on 3901 to the other storage nodes only (private CIDR), its S3 API (3900) and admin API (3903) on loopback only. Its `rpc_secret` and admin token are internal secrets (§8.2), on storage nodes only.
+- `anastro-objects` (`anastrod objects`), the gateway, with its own iroh key and a node proof like the host agent's (§2.3), serving `anastro/objects/1`: S3 over HTTP/1.1 on each stream, from cluster members only (control-plane nodes and registered host agents). It verifies each request's SigV4 itself, enforces the scope below, re-signs it with Garage's own key, and forwards it to the local Garage. Garage's key never leaves storage nodes.
+
+The control-plane leader owns Garage's layout: it assigns each storage node to its `zone` with its `capacity`, applies the layout as nodes join, change or are removed (one version at a time, waiting for Garage to finish rebalancing before the next), and creates the bucket. Removing a storage node drains it first, as with a worker (§9.6): its zone loses its role in the layout, and the node goes once Garage reports its data moved.
+
+**Credentials.** The store has a **gateway key**, an internal secret on control-plane and storage nodes, from which every credential the gateway accepts is derived, so it keeps no state of its own:
+
+- **Root**: `access_key_id = root.<store>`, the secret derived from the gateway key. `schedd` (GC, repacking) and `apid` (storage test, migrate) use it as they use any store's root credentials: every operation on the bucket.
+- **Runners' reads**: `Minter::mint(org, until)` returns an access key that encodes the org and expiry (`r.<org>.<unix until>.<nonce>`), its secret an HMAC of that key under the gateway key, and no session token. The gateway recomputes the secret, refuses one past its expiry, and allows only `GetObject` (ranges too), `HeadObject` and `ListObjectsV2` with a prefix under `o/<org>/`.
+- **Runners' writes**: `Minter::presign_put` and `presign_object` presign with the root credentials as for any store; the gateway allows a presigned `PutObject` only for a key that doesn't exist (412 if it does, as R2 and S3 answer `If-None-Match: *`), and for `o/<org>/packs/<id>` only if the body's BLAKE3 is `<id>`. It holds a per-key lock across the check and the write, and the body is buffered until checked, so a PUT that fails the check never reaches Garage.
+
+**Reaching it.** Every node that reads or writes the store (control-plane nodes for `apid` and `schedd`, workers for `dwfsd`) runs a forwarder on `127.0.0.1:7448` (`anastrod objects --forward`, or within the existing service), which carries each connection to a storage node over `anastro/objects/1`: the nearest by iroh's latency first, the next on failure. A node's signed config lists the storage nodes' endpoints and relays (filled in when rendering, like `iroh.control_plane_relays`). Clients see an S3 endpoint at `http://127.0.0.1:7448` with path-style addressing, and sign requests for that host; the forwarder passes bytes unchanged, so the gateway checks the same signature. Presigned URLs `apid` mints point there too, and work on any node with a forwarder.
+
+**Durability.** Garage keeps `replication` copies, each in another zone, and answers once a quorum of them has written. Zones should be physical failure domains: on two machines with several nodes each, `zone` is the machine and `replication = 2`. There's no copy outside the cluster; to keep one, use R2. Moving between the two is `anastroctl cluster storage migrate` (§12.4), in either direction.
+
+**Operations.** `anastroctl cluster storage test workspaces` runs §12.4's checks against the gateway, plus a PUT with a body that doesn't match its pack ID, which must be refused. `anastroctl cluster storage status workspaces` shows Garage's layout: each storage node's zone, capacity, use and health, and any rebalance under way.
+
+What's built so far: nothing; this section is the design.
 
 ---
 
