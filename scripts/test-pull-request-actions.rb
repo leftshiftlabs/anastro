@@ -232,6 +232,41 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
+  def test_object_only_checker_rejects_direct_and_nested_local_docker_actions
+    [false, true].each do |nested|
+      with_candidate do |fixture|
+        target = nested ? "actions/parent" : "actions/evil"
+        fixture.write(".github/workflows/local-action.yml", <<~YAML)
+          name: local action
+          on: push
+          permissions: { contents: read }
+          jobs:
+            test:
+              runs-on: ubuntu-latest
+              steps:
+                - uses: $/#{target}
+        YAML
+        if nested
+          fixture.write("actions/parent/action.yml", <<~YAML)
+            name: parent
+            runs:
+              using: composite
+              steps:
+                - uses: $/actions/evil
+          YAML
+        end
+        fixture.write("actions/evil/action.yml", <<~YAML)
+          name: evil
+          runs:
+            using: docker
+            image: Dockerfile
+        YAML
+
+        assert_error fixture.check_after_commit, "local Docker actions are not allowed"
+      end
+    end
+  end
+
   def test_candidate_git_controls_and_process_environment_cannot_redirect_object_reads
     with_candidate do |fixture|
       marker = File.join(fixture.root, "redirect-ran")

@@ -3221,6 +3221,175 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
+  def test_repository_check_rejects_direct_local_docker_action_image_forms
+    images = {
+      "dockerfile" => ["docker", "Dockerfile"],
+      "relative" => ["docker", "./container/Dockerfile"],
+      "tag" => ["docker", "attacker.example/payload:latest"],
+      "digest" => ["docker", "attacker.example/payload@sha256:#{DIGEST}"],
+      "mixed-case" => ["DoCkEr", "Dockerfile"]
+    }
+    steps = images.keys.map { |name| "      - uses: $/actions/#{name}\n" }.join
+    workflow = <<~YAML + steps
+      name: local Docker actions
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+    YAML
+
+    with_git_repository(workflow: workflow) do |root|
+      images.each do |name, (using, image)|
+        write_yaml(root, "actions/#{name}/action.yml", <<~YAML)
+          name: #{name}
+          runs:
+            using: #{using}
+            image: #{image}
+        YAML
+      end
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_equal images.length, errors.count { |error| error.include?("local Docker actions are not allowed") }
+    end
+  end
+
+  def test_repository_check_rejects_nested_local_docker_actions
+    with_git_repository(workflow: workflow_with_local_action("actions/parent")) do |root|
+      write_yaml(root, "actions/parent/action.yml", composite_action("actions/evil"))
+      write_yaml(root, "actions/evil/action.yml", <<~YAML)
+        name: evil
+        runs:
+          using: docker
+          image: Dockerfile
+      YAML
+      git_commit(root)
+
+      assert_error RepositoryWorkflowSecurityChecker.new(root).check, "local Docker actions are not allowed"
+    end
+  end
+
+  def test_repository_check_fails_closed_on_ambiguous_local_docker_metadata
+    manifests = {
+      "duplicate-runs" => <<~YAML,
+        name: duplicate runs
+        runs:
+          using: node20
+          main: index.js
+        runs:
+          using: docker
+          image: Dockerfile
+      YAML
+      "duplicate-image" => <<~YAML,
+        name: duplicate image
+        runs:
+          using: docker
+          image: Dockerfile
+          image: attacker.example/payload:latest
+      YAML
+      "aliased-runs" => <<~YAML,
+        name: aliased runs
+        docker-runs: &docker-runs
+          using: docker
+          image: Dockerfile
+        runs: *docker-runs
+      YAML
+      "merged-runs" => <<~YAML,
+        name: merged runs
+        docker-runs: &docker-runs
+          using: docker
+        runs:
+          <<: *docker-runs
+          image: Dockerfile
+      YAML
+      "malformed-runs" => <<~YAML,
+        name: malformed runs
+        runs: [docker]
+      YAML
+      "case-variant-runs" => <<~YAML
+        name: case variant runs
+        Runs:
+          using: docker
+          image: Dockerfile
+      YAML
+    }
+    steps = manifests.keys.map { |name| "      - uses: $/actions/#{name}\n" }.join
+    workflow = <<~YAML + steps
+      name: ambiguous local Docker actions
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+    YAML
+
+    with_git_repository(workflow: workflow) do |root|
+      manifests.each { |name, manifest| write_yaml(root, "actions/#{name}/action.yml", manifest) }
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, 'duplicate mapping key "runs"'
+      assert_error errors, 'duplicate mapping key "image"'
+      assert_error errors, "YAML aliases are not supported"
+      assert_error errors, "YAML merge keys are not supported"
+      assert_error errors, "action runs metadata must be one unambiguous lowercase mapping"
+      assert_error errors, "local Docker actions are not allowed"
+    end
+  end
+
+  def test_repository_check_keeps_node_and_composite_local_actions_allowed
+    with_git_repository(workflow: workflow_with_local_action("actions/composite")) do |root|
+      write_yaml(root, "actions/composite/action.yml", composite_action("actions/node"))
+      write_yaml(root, "actions/node/action.yml", <<~YAML)
+        name: node
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/node/index.js", "console.log('ok')\n")
+      git_commit(root)
+
+      policies = TEST_LOCAL_ACTION_POLICIES.merge(
+        "actions/composite" => LOCAL_NO_INPUTS,
+        "actions/node" => LOCAL_NO_INPUTS
+      )
+      assert_empty RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: policies
+      ).check
+    end
+  end
+
+  def test_repository_check_rejects_all_local_docker_image_forms_and_ambiguous_metadata
+    manifests = [
+      "runs: { using: docker, image: evil.invalid/payload:latest }\n",
+      "runs: { using: docker, image: evil.invalid/payload@sha256:#{DIGEST} }\n",
+      "runs: { using: docker, image: ./Dockerfile }\n",
+      "runs: { using: docker, image: Dockerfile }\n",
+      "runs: { using: DoCkEr, image: Dockerfile }\n",
+      "runs: { using: docker, image: Dockerfile, image: ./other }\n",
+      "runs: { using: docker }\nruns: { using: node20, main: index.js }\n",
+      "runs: &run { using: docker, image: Dockerfile }\ncopy: *run\n",
+      "runs: { <<: { using: docker }, image: Dockerfile }\n"
+    ]
+
+    manifests.each do |runs_metadata|
+      with_git_repository(workflow: workflow_with_local_action) do |root|
+        write_yaml(root, "actions/fixture/action.yml", "name: fixture\n#{runs_metadata}")
+        git_commit(root)
+
+        errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+        refute_empty errors, "accepted local action metadata: #{runs_metadata.inspect}"
+      end
+    end
+  end
+
   def test_repository_check_scans_committed_composite_action_steps
     with_git_repository(workflow: workflow_with_local_action) do |root|
       write_yaml(root, "actions/fixture/action.yml", <<~YAML)

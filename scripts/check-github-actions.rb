@@ -2490,10 +2490,45 @@ class WorkflowSecurityChecker
   def check_action_metadata(parsed)
     check_local_action_inputs(parsed)
 
-    runs = mapping_value(parsed.root, "runs")
+    runs_pairs = mapping_pairs(parsed.root).select do |key, _value|
+      key.is_a?(Psych::Nodes::Scalar) && key.value.casecmp?("runs")
+    end
+    return if runs_pairs.empty?
+
+    unless runs_pairs.one? && runs_pairs.first.first.value == "runs" &&
+           runs_pairs.first.last.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, runs_pairs.first.last, "action runs metadata must be one unambiguous lowercase mapping")
+    end
+
+    runs_pairs.each do |_runs_key, runs|
+      next unless runs.is_a?(Psych::Nodes::Mapping)
+
+      using_pairs = mapping_pairs(runs).select do |key, _value|
+        key.is_a?(Psych::Nodes::Scalar) && key.value.casecmp?("using")
+      end
+      unless using_pairs.one? && using_pairs.first.first.value == "using" &&
+             using_pairs.first.last.is_a?(Psych::Nodes::Scalar)
+        add_node_error(parsed, runs, "action runs metadata must declare one unambiguous lowercase scalar using value")
+      end
+
+      using_pairs.each do |_using_key, using|
+        next unless using.is_a?(Psych::Nodes::Scalar)
+
+        add_node_error(parsed, using, "local Docker actions are not allowed") if using.value.casecmp?("docker")
+      end
+    end
+
+    return unless runs_pairs.one? && runs_pairs.first.first.value == "runs"
+
+    runs = runs_pairs.first.last
     return unless runs.is_a?(Psych::Nodes::Mapping)
 
-    using = mapping_value(runs, "using")
+    using_pairs = mapping_pairs(runs).select do |key, _value|
+      key.is_a?(Psych::Nodes::Scalar) && key.value == "using"
+    end
+    return unless using_pairs.one?
+
+    using = using_pairs.first.last
     return unless using.is_a?(Psych::Nodes::Scalar) && using.value == "composite"
 
     steps = mapping_value(runs, "steps")
