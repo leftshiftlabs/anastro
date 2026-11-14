@@ -179,7 +179,7 @@ impl Volume {
         // data-file name durable before publishing their journal records.
         c.data()?.sync_all()?;
         if let Some(j) = &st.journal {
-            j.lock().sync()?;
+            j.lock().prepare_checkpoint()?;
         }
         self.finish_data_removals(&mut st);
         let flush = t0.elapsed();
@@ -424,16 +424,23 @@ impl Volume {
         let (id, bytes) = snapshot::build(&c.keys.meta, parent, epoch, &manifest, &body);
         c.store.write_snapshot(&id, &bytes)?;
 
-        // Queue the replay commit point, then update the live tree before the
-        // frame becomes eligible for publication. A partial write can
-        // therefore be resumed only for this already-committed live seal.
-        {
+        // A normal seal uses reserved capacity for its replay commit point.
+        // If normal admission already rejected part of a logical operation,
+        // leave that prefix uncommitted and publish the complete live state
+        // with one out-of-place rewrite instead.
+        let rewrite_commit = st
+            .journal
+            .as_ref()
+            .expect("read-write volumes have a journal")
+            .lock()
+            .rejected_normal_append();
+        if !rewrite_commit {
             let mut j = st
                 .journal
                 .as_ref()
                 .expect("read-write volumes have a journal")
                 .lock();
-            j.append_pending(&Rec::Sealed { snapshot: id })?;
+            j.append_recovery_pending(&Rec::Sealed { snapshot: id })?;
         }
         st.base = Some(id);
         st.root = root;
@@ -444,14 +451,15 @@ impl Volume {
         }
         st.pending_data_removals.extend(sealed_inos.iter().copied());
         self.touched.lock().clear();
-        {
+        if rewrite_commit {
+            self.rewrite_journal(&st, id, epoch)?;
+        } else {
             let mut j = st
                 .journal
                 .as_ref()
                 .expect("read-write volumes have a journal")
                 .lock();
-            j.commit_pending()?;
-            j.sync()?;
+            j.sync_recovery()?;
         }
         self.finish_data_removals(&mut st);
         self.compact_journal_if_needed(&st, id, epoch)?;
@@ -476,13 +484,21 @@ impl Volume {
         base: SnapshotId,
         epoch: u64,
     ) -> Result<()> {
-        if st
-            .journal
-            .as_ref()
-            .is_none_or(|journal| journal.lock().len() <= self.compact_at)
-        {
+        if st.journal.as_ref().is_none_or(|journal| {
+            let journal = journal.lock();
+            journal.len() <= self.compact_at && !journal.recovery_rewrite_needed()
+        }) {
             return Ok(());
         }
+        self.rewrite_journal(st, base, epoch)
+    }
+
+    fn rewrite_journal(
+        &self,
+        st: &crate::volume::State,
+        base: SnapshotId,
+        epoch: u64,
+    ) -> Result<()> {
         let header = Journal::header(
             self.c.org,
             self.c.lineage,

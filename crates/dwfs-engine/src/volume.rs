@@ -1924,6 +1924,19 @@ impl Volume {
             }
             if ok && s.base == o.base {
                 s.journal = Some(Mutex::new(j));
+                if s.journal
+                    .as_ref()
+                    .is_some_and(|journal| journal.lock().recovery_rewrite_needed())
+                {
+                    let recovery_header =
+                        Journal::header(o.org, o.lineage, branch, s.base, s.epoch);
+                    let records = s.dump(recovery_header);
+                    s.journal
+                        .as_ref()
+                        .expect("the journal was just installed")
+                        .lock()
+                        .rewrite(records)?;
+                }
                 if s.epoch != epoch {
                     s.log(Rec::Epoch { epoch });
                     s.epoch = epoch;
@@ -4412,6 +4425,82 @@ mod tests {
             durable_len,
             "the pending prefix became flushable after journal exhaustion"
         );
+    }
+
+    #[test]
+    fn checkpoint_recovers_a_mutation_rejected_at_the_normal_ceiling() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let first = volume
+            .create(ROOT_INO, b"before", Kind::File, 0o600)
+            .unwrap();
+        volume.write(first.ino, 0, b"before").unwrap();
+        let base = volume.checkpoint().unwrap().snapshot_id;
+
+        volume
+            .state
+            .read()
+            .journal
+            .as_ref()
+            .unwrap()
+            .lock()
+            .exhaust_bytes_on_next_append();
+        let error = volume
+            .create(ROOT_INO, b"at-ceiling", Kind::File, 0o640)
+            .unwrap_err();
+        assert!(error.to_string().contains("byte resource limit"), "{error}");
+        assert!(volume.lookup(ROOT_INO, b"at-ceiling").is_ok());
+
+        let recovered = volume.checkpoint().unwrap();
+        assert_eq!(recovered.parent, Some(base));
+        assert!(volume.state.read().journal_status().is_ok());
+        let recovered_base = recovered.snapshot_id;
+        std::mem::forget(volume);
+
+        let restarted = mount.mount_with_base_and_compact_at(Some(recovered_base), u64::MAX);
+        assert!(restarted.lookup(ROOT_INO, b"before").is_ok());
+        assert!(restarted.lookup(ROOT_INO, b"at-ceiling").is_ok());
+    }
+
+    #[test]
+    fn failed_recovery_rewrite_publishes_nothing_and_retry_succeeds() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume
+            .create(ROOT_INO, b"checkpointed", Kind::File, 0o600)
+            .unwrap();
+        let base = volume.checkpoint().unwrap().snapshot_id;
+        let before = std::fs::read(mount.journal_path()).unwrap();
+
+        {
+            let state = volume.state.read();
+            let mut journal = state.journal.as_ref().unwrap().lock();
+            journal.exhaust_bytes_on_next_append();
+            assert!(
+                journal
+                    .append_pending(&Rec::Epoch { epoch: state.epoch })
+                    .is_err()
+            );
+        }
+
+        let fault = DurabilityFault::after(0);
+        let error = volume.checkpoint().unwrap_err();
+        assert!(error.to_string().contains("injected"), "{error}");
+        drop(fault);
+        assert_eq!(std::fs::read(mount.journal_path()).unwrap(), before);
+        assert!(
+            !mount
+                .journal_path()
+                .with_file_name("journal.v2.tmp")
+                .exists()
+        );
+
+        let retried = volume.checkpoint().unwrap();
+        assert!(retried.unchanged);
+        assert_eq!(retried.snapshot_id, base);
+        std::mem::forget(volume);
+        let restarted = mount.mount_with_base_and_compact_at(Some(base), u64::MAX);
+        assert!(restarted.lookup(ROOT_INO, b"checkpointed").is_ok());
     }
 
     #[test]

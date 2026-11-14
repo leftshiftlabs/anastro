@@ -39,10 +39,11 @@ const ROLLBACK_GUARD_SNAPSHOT: SnapshotId = SnapshotId([0xff; 32]);
 const ROLLBACK_TOMBSTONE: &[u8] = b"DWFS journal v2 rollback guard\n";
 #[cfg(test)]
 const FLUSH_AT: usize = 1 << 20;
-// Normal seals compact at 64 MiB. The extra headroom lets a busy volume reach
-// its next seal, while still placing a fixed ceiling on disk and recovery
-// work. Existing journals above these limits fail to mount without changing
-// the authoritative file.
+// Normal seals compact at 64 MiB. The absolute limits bound disk and replay
+// work. Normal mutations stop below them, leaving a fixed reserve for a seal
+// commit and for opening journals written by an older build. Compaction itself
+// is an out-of-place replacement, so it does not consume space in the old
+// journal and can recover a journal at the normal ceiling.
 const MAX_JOURNAL_BYTES: u64 = 128 << 20;
 const MAX_JOURNAL_RECORDS: u64 = 1 << 20;
 const MAX_JOURNAL_OPERATIONS: u64 = 1 << 20;
@@ -50,6 +51,12 @@ const MAX_JOURNAL_OPERATIONS: u64 = 1 << 20;
 // overhead and journals written by older builds, but never allocate from the
 // on-disk u32 length without this smaller check.
 const MAX_JOURNAL_FRAME_PAYLOAD: u64 = 2 << 20;
+// A rewrite expands PutBatch operations into individual records. Sixteen
+// bytes per admitted operation covers the extra enum, length, checksum, and
+// framing bytes; another maximum frame covers the checkpoint commit itself.
+const RECOVERY_BYTE_RESERVE: u64 = (16 * MAX_JOURNAL_OPERATIONS) + MAX_JOURNAL_FRAME_PAYLOAD + 8;
+const RECOVERY_RECORD_RESERVE: u64 = 16;
+const RECOVERY_OPERATION_RESERVE: u64 = 16;
 /// Keep atomic metadata frames small enough to decode without a large
 /// allocation and far below the `u32` frame-length ceiling.
 pub(crate) const MAX_PUT_BATCH_PAYLOAD: usize = 1 << 20;
@@ -63,10 +70,17 @@ struct JournalLimits {
     frame_payload: u64,
 }
 
-const JOURNAL_LIMITS: JournalLimits = JournalLimits {
+const RECOVERY_JOURNAL_LIMITS: JournalLimits = JournalLimits {
     bytes: MAX_JOURNAL_BYTES,
     records: MAX_JOURNAL_RECORDS,
     operations: MAX_JOURNAL_OPERATIONS,
+    frame_payload: MAX_JOURNAL_FRAME_PAYLOAD,
+};
+
+const NORMAL_JOURNAL_LIMITS: JournalLimits = JournalLimits {
+    bytes: MAX_JOURNAL_BYTES - RECOVERY_BYTE_RESERVE,
+    records: MAX_JOURNAL_RECORDS - RECOVERY_RECORD_RESERVE,
+    operations: MAX_JOURNAL_OPERATIONS - RECOVERY_OPERATION_RESERVE,
     frame_payload: MAX_JOURNAL_FRAME_PAYLOAD,
 };
 
@@ -133,6 +147,18 @@ impl JournalUsage {
             records,
             operations,
         })
+    }
+
+    fn exceeded(self, limits: JournalLimits) -> Option<LimitKind> {
+        if self.bytes > limits.bytes {
+            Some(LimitKind::Bytes)
+        } else if self.records > limits.records {
+            Some(LimitKind::Records)
+        } else if self.operations > limits.operations {
+            Some(LimitKind::Operations)
+        } else {
+            None
+        }
     }
 }
 trait JournalFile: Write + Send {
@@ -584,7 +610,7 @@ impl Journal {
     }
 
     fn open_version(path: &Path, version: u32) -> Result<(Self, Vec<Rec>)> {
-        Self::open_version_with_limits(path, version, JOURNAL_LIMITS)
+        Self::open_version_with_limits(path, version, RECOVERY_JOURNAL_LIMITS)
     }
 
     fn open_version_with_limits(
@@ -917,23 +943,43 @@ impl Journal {
     /// [`Self::commit_pending`].
     pub fn append_pending(&mut self, r: &Rec) -> Result<()> {
         self.status()?;
+        self.append_pending_with_limits(r, NORMAL_JOURNAL_LIMITS, true)
+    }
+
+    /// Queues a checkpoint commit from the capacity normal mutations cannot
+    /// consume. Callers must compact immediately after committing it.
+    pub(crate) fn append_recovery_pending(&mut self, r: &Rec) -> Result<()> {
+        if let Some(kind) = self.exhausted {
+            return Err(kind.error(NORMAL_JOURNAL_LIMITS));
+        }
+        self.io_status()?;
+        self.append_pending_with_limits(r, RECOVERY_JOURNAL_LIMITS, false)
+    }
+
+    fn append_pending_with_limits(
+        &mut self,
+        r: &Rec,
+        limits: JournalLimits,
+        fence_on_limit: bool,
+    ) -> Result<()> {
         r.validate_contents()?;
         let payload_len = postcard::experimental::serialized_size(r).map_err(Error::from)?;
         let payload_len = u64::try_from(payload_len).map_err(|_| Errno::TooBig)?;
-        if payload_len > JOURNAL_LIMITS.frame_payload {
-            self.exhausted = Some(LimitKind::FramePayload);
-            return Err(LimitKind::FramePayload.error(JOURNAL_LIMITS));
+        if payload_len > limits.frame_payload {
+            if fence_on_limit {
+                self.exhausted = Some(LimitKind::FramePayload);
+            }
+            return Err(LimitKind::FramePayload.error(limits));
         }
         let frame_bytes = 8u64.checked_add(payload_len).ok_or(Errno::TooBig)?;
         let operations = record_operations(r)?;
-        let usage = match self
-            .usage
-            .add_record(frame_bytes, operations, JOURNAL_LIMITS)
-        {
+        let usage = match self.usage.add_record(frame_bytes, operations, limits) {
             Ok(usage) => usage,
             Err(kind) => {
-                self.exhausted = Some(kind);
-                return Err(kind.error(JOURNAL_LIMITS));
+                if fence_on_limit {
+                    self.exhausted = Some(kind);
+                }
+                return Err(kind.error(limits));
             }
         };
         let payload = postcard::to_stdvec(r).expect("bounded journal records serialize");
@@ -959,10 +1005,20 @@ impl Journal {
     /// storage first through ordinary filesystem writeback.
     pub fn commit_pending(&mut self) -> Result<()> {
         if let Some(kind) = self.exhausted {
-            return Err(kind.error(JOURNAL_LIMITS));
+            return Err(kind.error(NORMAL_JOURNAL_LIMITS));
+        }
+        if let Some(kind) = self.usage.exceeded(NORMAL_JOURNAL_LIMITS) {
+            return Err(kind.error(NORMAL_JOURNAL_LIMITS));
+        }
+        self.commit_pending_recovery()
+    }
+
+    pub(crate) fn commit_pending_recovery(&mut self) -> Result<()> {
+        if let Some(kind) = self.exhausted {
+            return Err(kind.error(NORMAL_JOURNAL_LIMITS));
         }
         self.committed = self.buf.len();
-        self.status()
+        self.io_status()
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -1014,8 +1070,15 @@ impl Journal {
 
     pub fn status(&self) -> Result<()> {
         if let Some(kind) = self.exhausted {
-            return Err(kind.error(JOURNAL_LIMITS));
+            return Err(kind.error(NORMAL_JOURNAL_LIMITS));
         }
+        if let Some(kind) = self.usage.exceeded(NORMAL_JOURNAL_LIMITS) {
+            return Err(kind.error(NORMAL_JOURNAL_LIMITS));
+        }
+        self.io_status()
+    }
+
+    fn io_status(&self) -> Result<()> {
         match &self.failed {
             Some(failure) => Err(failure.error()),
             None => match &self.sync_failed {
@@ -1055,6 +1118,38 @@ impl Journal {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Checks the journal before a checkpoint. A normal admission rejection
+    /// may have left an incomplete logical operation in the buffer. Do not
+    /// publish that prefix; the checkpoint will replace the journal from the
+    /// complete live state instead.
+    pub(crate) fn prepare_checkpoint(&mut self) -> Result<()> {
+        if self.exhausted.is_some() {
+            return self.io_status();
+        }
+        if self.usage.exceeded(NORMAL_JOURNAL_LIMITS).is_some() {
+            return self.sync_recovery();
+        }
+        self.sync()
+    }
+
+    pub(crate) fn sync_recovery(&mut self) -> Result<()> {
+        self.commit_pending_recovery()?;
+        self.flush()?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    pub(crate) fn rejected_normal_append(&self) -> bool {
+        self.exhausted.is_some()
+    }
+
+    pub(crate) fn recovery_rewrite_needed(&self) -> bool {
+        self.exhausted.is_some()
+            || self.usage.bytes >= NORMAL_JOURNAL_LIMITS.bytes
+            || self.usage.records >= NORMAL_JOURNAL_LIMITS.records
+            || self.usage.operations >= NORMAL_JOURNAL_LIMITS.operations
     }
 
     pub fn len(&self) -> u64 {
@@ -1117,7 +1212,7 @@ impl Journal {
     #[cfg(test)]
     pub(crate) fn exhaust_bytes_on_next_append(&mut self) {
         assert!(self.exhausted.is_none());
-        self.usage.bytes = MAX_JOURNAL_BYTES;
+        self.usage.bytes = NORMAL_JOURNAL_LIMITS.bytes;
     }
 }
 
@@ -2087,6 +2182,134 @@ mod tests {
     }
 
     #[test]
+    fn restart_at_and_beyond_a_user_ceiling_remains_rewritable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (records, bytes) = replay_limit_fixture(&path);
+        let user_limits = JournalLimits {
+            bytes,
+            records: 3,
+            operations: 3,
+            frame_payload: MAX_JOURNAL_FRAME_PAYLOAD,
+        };
+        let recovery_limits = JournalLimits {
+            bytes: bytes + 64,
+            records: 4,
+            operations: 4,
+            frame_payload: MAX_JOURNAL_FRAME_PAYLOAD,
+        };
+
+        let (mut at_ceiling, replayed) =
+            Journal::open_version_with_limits(&path, VERSION, recovery_limits).unwrap();
+        assert_eq!(replayed, records);
+        let tail = Rec::Epoch { epoch: 3 };
+        let error = at_ceiling
+            .append_pending_with_limits(&tail, user_limits, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("resource limit"), "{error}");
+        assert_eq!(fs::metadata(&path).unwrap().len(), bytes);
+        drop(at_ceiling);
+
+        let (mut beyond_ceiling, _) =
+            Journal::open_version_with_limits(&path, VERSION, recovery_limits).unwrap();
+        beyond_ceiling
+            .append_pending_with_limits(&tail, recovery_limits, false)
+            .unwrap();
+        beyond_ceiling.commit_pending_recovery().unwrap();
+        beyond_ceiling.sync_recovery().unwrap();
+        drop(beyond_ceiling);
+        assert!(Journal::open_version_with_limits(&path, VERSION, user_limits).is_err());
+
+        let (mut recovered, replayed) =
+            Journal::open_version_with_limits(&path, VERSION, recovery_limits).unwrap();
+        assert_eq!(replayed.last(), Some(&tail));
+        recovered
+            .rewrite(std::slice::from_ref(&records[0]))
+            .unwrap();
+        drop(recovered);
+        let (_, compacted) = Journal::open(&path).unwrap();
+        assert_eq!(compacted, records[..1]);
+    }
+
+    fn put_with_frame_bytes(frame_bytes: u64) -> Option<Rec> {
+        let payload_bytes = usize::try_from(frame_bytes.checked_sub(8)?).ok()?;
+        let key = key::xattr(1, b"capacity");
+        let empty = Rec::Put {
+            local: true,
+            key: key.clone(),
+            val: Some(Vec::new()),
+        };
+        let empty_bytes = postcard::experimental::serialized_size(&empty).ok()?;
+        let estimate = payload_bytes.checked_sub(empty_bytes)?;
+        let low = estimate.saturating_sub(16);
+        let high = estimate.checked_add(16)?;
+        (low..=high).find_map(|value_bytes| {
+            let record = Rec::Put {
+                local: true,
+                key: key.clone(),
+                val: Some(vec![b'x'; value_bytes]),
+            };
+            (postcard::experimental::serialized_size(&record).ok()? == payload_bytes)
+                .then_some(record)
+        })
+    }
+
+    #[test]
+    fn production_byte_ceiling_restarts_and_compacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut journal = Journal::create(&path, &header).unwrap();
+        let nominal_frame = 1 << 20;
+        let nominal_record = put_with_frame_bytes(nominal_frame).unwrap();
+
+        while NORMAL_JOURNAL_LIMITS.bytes - journal.len() > 2 * nominal_frame {
+            journal.append(&nominal_record).unwrap();
+        }
+        let remaining = NORMAL_JOURNAL_LIMITS.bytes - journal.len();
+        let (left, right) = (nominal_frame - 256..=nominal_frame + 256)
+            .find_map(|left| {
+                let right = remaining.checked_sub(left)?;
+                put_with_frame_bytes(left)?;
+                put_with_frame_bytes(right)?;
+                Some((left, right))
+            })
+            .expect("the final two bounded frames must fill the byte ceiling exactly");
+        journal
+            .append(&put_with_frame_bytes(left).unwrap())
+            .unwrap();
+        journal
+            .append(&put_with_frame_bytes(right).unwrap())
+            .unwrap();
+        journal.sync().unwrap();
+        assert_eq!(journal.len(), NORMAL_JOURNAL_LIMITS.bytes);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            NORMAL_JOURNAL_LIMITS.bytes
+        );
+        drop(journal);
+
+        let (mut restarted, replayed) = Journal::open(&path).unwrap();
+        assert_eq!(restarted.len(), NORMAL_JOURNAL_LIMITS.bytes);
+        assert!(restarted.recovery_rewrite_needed());
+        restarted
+            .append_recovery_pending(&Rec::Sealed {
+                snapshot: SnapshotId([8; 32]),
+            })
+            .unwrap();
+        restarted.sync_recovery().unwrap();
+        assert!(restarted.len() > NORMAL_JOURNAL_LIMITS.bytes);
+        restarted
+            .rewrite(std::slice::from_ref(&replayed[0]))
+            .unwrap();
+        drop(restarted);
+
+        let (compacted, records) = Journal::open(&path).unwrap();
+        assert_eq!(records, replayed[..1]);
+        assert!(!compacted.recovery_rewrite_needed());
+    }
+
+    #[test]
     fn replay_rejects_excessive_record_and_operation_counts_without_truncating() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
@@ -2144,10 +2367,10 @@ mod tests {
         let record = Rec::Epoch { epoch: 2 };
         let frame_bytes =
             8 + u64::try_from(postcard::experimental::serialized_size(&record).unwrap()).unwrap();
-        journal.usage.bytes = MAX_JOURNAL_BYTES - frame_bytes;
+        journal.usage.bytes = NORMAL_JOURNAL_LIMITS.bytes - frame_bytes;
 
         journal.append_pending(&record).unwrap();
-        assert_eq!(journal.len(), MAX_JOURNAL_BYTES);
+        assert_eq!(journal.len(), NORMAL_JOURNAL_LIMITS.bytes);
         let buffered = journal.buf.len();
 
         let error = journal.append_pending(&record).unwrap_err();
@@ -2156,6 +2379,83 @@ mod tests {
         assert!(journal.commit_pending().is_err());
         assert!(journal.status().is_err());
         assert_eq!(fs::metadata(&path).unwrap().len(), durable_len);
+    }
+
+    #[test]
+    fn normal_admission_cannot_consume_the_recovery_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let mut journal = Journal::create(&path, &header).unwrap();
+        let normal = Rec::Epoch { epoch: 2 };
+        let normal_frame =
+            8 + u64::try_from(postcard::experimental::serialized_size(&normal).unwrap()).unwrap();
+        journal.usage.bytes = NORMAL_JOURNAL_LIMITS.bytes - normal_frame;
+
+        journal.append(&normal).unwrap();
+        assert_eq!(journal.len(), NORMAL_JOURNAL_LIMITS.bytes);
+        let sealed = Rec::Sealed {
+            snapshot: SnapshotId([7; 32]),
+        };
+        journal.append_recovery_pending(&sealed).unwrap();
+        assert!(journal.len() > NORMAL_JOURNAL_LIMITS.bytes);
+        assert!(journal.len() <= RECOVERY_JOURNAL_LIMITS.bytes);
+        journal.sync_recovery().unwrap();
+        journal.prepare_checkpoint().unwrap();
+        let before_rejection = journal.buf.len();
+        let error = journal.append_pending(&normal).unwrap_err();
+        assert!(error.to_string().contains("byte resource limit"), "{error}");
+        assert_eq!(journal.buf.len(), before_rejection);
+    }
+
+    #[test]
+    fn record_and_operation_reserves_are_maintenance_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let maintenance = Rec::Epoch { epoch: 2 };
+
+        let mut at_record_ceiling = Journal::create(&dir.path().join("records"), &header).unwrap();
+        at_record_ceiling.usage.records = NORMAL_JOURNAL_LIMITS.records;
+        at_record_ceiling
+            .append_recovery_pending(&maintenance)
+            .unwrap();
+        assert!(at_record_ceiling.usage.records <= RECOVERY_JOURNAL_LIMITS.records);
+        assert!(at_record_ceiling.append_pending(&maintenance).is_err());
+
+        let mut at_operation_ceiling =
+            Journal::create(&dir.path().join("operations"), &header).unwrap();
+        at_operation_ceiling.usage.operations = NORMAL_JOURNAL_LIMITS.operations;
+        at_operation_ceiling
+            .append_recovery_pending(&maintenance)
+            .unwrap();
+        assert!(at_operation_ceiling.usage.operations <= RECOVERY_JOURNAL_LIMITS.operations);
+        assert!(at_operation_ceiling.append_pending(&maintenance).is_err());
+    }
+
+    #[test]
+    fn put_batch_rewrite_expansion_fits_the_byte_reserve_bound() {
+        let puts: Vec<_> = (0..MAX_PUT_BATCH_MUTATIONS)
+            .map(|index| JournalPut {
+                local: true,
+                key: key::xattr(1, index.to_string().as_bytes()),
+                val: Some(vec![b'x'; index % 17]),
+            })
+            .collect();
+        let batch = Rec::PutBatch { puts: puts.clone() };
+        let batch_bytes = 8 + postcard::experimental::serialized_size(&batch).unwrap();
+        let rewritten_bytes: usize = puts
+            .into_iter()
+            .map(|put| {
+                8 + postcard::experimental::serialized_size(&Rec::Put {
+                    local: put.local,
+                    key: put.key,
+                    val: put.val,
+                })
+                .unwrap()
+            })
+            .sum();
+
+        assert!(rewritten_bytes - batch_bytes <= 16 * MAX_PUT_BATCH_MUTATIONS);
     }
 
     fn encoded_frame(record: &Rec) -> Vec<u8> {
