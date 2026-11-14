@@ -11,6 +11,8 @@ mod denied;
 #[cfg(unix)]
 mod dial;
 mod enrolled;
+#[cfg(unix)]
+mod key_file;
 mod relay;
 
 use std::net::SocketAddr;
@@ -113,24 +115,23 @@ pub fn parse_ticket(ticket: &str) -> anyhow::Result<EndpointAddr> {
 /// Read a 32-byte secret key, creating it (mode 0600) if missing. The key is the
 /// node's identity, so a damaged file is an error rather than silently replaced.
 pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let len = bytes.len();
-            let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
-                anyhow::anyhow!(
-                    "{}: expected 32 bytes, found {len}; delete it to generate a new identity",
-                    path.display()
-                )
-            })?;
-            Ok(SecretKey::from_bytes(&bytes))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = SecretKey::generate();
-            write_atomic(path, &key.to_bytes(), 0o600)
-                .with_context(|| format!("writing {}", path.display()))?;
-            Ok(key)
-        }
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    #[cfg(unix)]
+    return key_file::load_or_create(path);
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        anyhow::bail!("secure private-key storage is unsupported on this platform")
+    }
+}
+
+/// Read an existing 32-byte secret key without creating one.
+pub fn load_key(path: &Path) -> anyhow::Result<SecretKey> {
+    #[cfg(unix)]
+    return key_file::load(path);
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        anyhow::bail!("secure private-key storage is unsupported on this platform")
     }
 }
 

@@ -283,11 +283,15 @@ fn keys_persist_and_damaged_keys_are_refused() {
 }
 
 fn tempdir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "anastro-iroh-{}-{}",
-        std::process::id(),
-        SecretKey::generate().public().fmt_short()
-    ));
+    // macOS exposes /var as a symlink; private-key paths deliberately reject
+    // symlinked components, so tests use the temporary directory's real path.
+    let dir = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "anastro-iroh-{}-{}",
+            std::process::id(),
+            SecretKey::generate().public().fmt_short()
+        ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

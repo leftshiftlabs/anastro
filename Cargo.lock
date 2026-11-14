@@ -545,14 +545,18 @@ dependencies = [
  "anyhow",
  "axum",
  "bytes",
+ "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",
  "iroh",
  "iroh-relay",
+ "rustix",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

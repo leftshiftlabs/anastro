@@ -31,7 +31,7 @@ pub fn operator_key(path: &Path) -> anyhow::Result<SecretKey> {
             path.display()
         );
     }
-    let key = anastro_iroh_transport::load_or_create_key(path)?;
+    let key = anastro_iroh_transport::load_key(path)?;
     safe_operator_key(path, key)
 }
 
@@ -2545,14 +2545,43 @@ mod tests {
 
     #[test]
     fn published_private_operator_key_is_refused() {
-        let path = std::env::temp_dir().join(format!(
-            "anastro-published-operator-{}",
-            uuid::Uuid::now_v7()
-        ));
+        let path = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "anastro-published-operator-{}",
+                uuid::Uuid::now_v7()
+            ));
         std::fs::write(&path, [0; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let err = operator_key(&path).unwrap_err();
         assert!(err.to_string().contains("publicly known test operator key"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_signing_entrypoint_rejects_unsafe_key_storage() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().canonicalize().unwrap();
+        let path = directory.join("operator.key");
+        std::fs::write(&path, SecretKey::generate().to_bytes()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = operator_key(&path).unwrap_err().to_string();
+        assert!(error.contains("permissions must be no broader"), "{error}");
+
+        std::fs::remove_file(&path).unwrap();
+        let error = operator_key(&path).unwrap_err().to_string();
+        assert!(error.contains("no operator key"), "{error}");
+        assert!(
+            !path.exists(),
+            "loading an operator key must not create one"
+        );
     }
 
     /// A worker's config is pinned to it and names the control plane; a
