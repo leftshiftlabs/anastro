@@ -3,7 +3,7 @@ import { expect, test, vi } from "vitest";
 import { useDrafts } from "@/lib/drafts";
 import { activateAccountStorage } from "@/lib/account-storage";
 import { useUi } from "@/lib/store";
-import { choose, fakeApi, problem, renderApp, signedIn, thread } from "@/test/fake-api";
+import { choose, fakeApi, me, problem, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const docs = { id: "p3", org_id: "o1", name: "docs", created_at: "2026-01-01T00:00:00Z" };
 const oneOff = { id: "scratch", org_id: "o1", name: "One-off threads", one_off_for: "u1", created_at: "2026-01-01T00:00:00Z" };
@@ -188,7 +188,7 @@ test("⌘Enter on a new thread's draft starts it in the background, the draft re
 
 test("a prompt link opens a new thread in its project with the prompt in the composer", async () => {
   fakeApi({ ...signedIn, "GET /v1/projects": [...signedIn["GET /v1/projects"], docs] });
-  activateAccountStorage(window.location.origin, "u1");
+  activateAccountStorage(window.location.origin, me.id, me.device);
   useUi.getState().setDraft("new:p3", "my notes");
   const { router } = renderApp("/new?prompt=Fix%20the%20docs%0A-%20all%20of%20them&project=p3");
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p3"));

@@ -4,8 +4,19 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { expect, test } from "vitest";
 import { ACCOUNT_CHANGED, AccountChangedError, api as client, call } from "./api/client";
 import { ACCOUNT_CHANGE_SIGNAL_KEY, accountStorageKey } from "./lib/account-storage";
+import { useUi } from "./lib/store";
 import { createApp } from "./router";
 import { api as project, fakeApi, me, problem, renderApp, signedIn } from "./test/fake-api";
+
+test("route hydration preserves UI state for the loaded account", async () => {
+  useUi.setState({ org: "o2", lastProject: "p2" });
+  fakeApi(signedIn);
+
+  renderApp("/");
+
+  expect(await screen.findByRole("button", { name: "Org: acme" })).toBeInTheDocument();
+  expect(useUi.getState()).toMatchObject({ org: "o2", lastProject: "p2" });
+});
 
 test("retrying a failed startup loads the session again", async () => {
   let offline = true;

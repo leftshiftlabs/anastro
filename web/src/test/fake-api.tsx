@@ -6,6 +6,7 @@ import { StrictMode } from "react";
 import { vi } from "vitest";
 import type { Machine, Org, Project, ThreadDetail } from "@/api/types";
 import { createApp } from "@/router";
+import { TEST_ACCOUNT_BINDING, TEST_ACCOUNT_ID } from "@/test/account-fixture";
 
 export type Call = { method: string; path: string; query: URLSearchParams; body: unknown; headers: Headers };
 type Reply = unknown | ((call: Call, params: Record<string, string>) => unknown);
@@ -113,7 +114,7 @@ export async function choose(name: string, option: string | RegExp) {
 /** A thread's latest activity: recent, so it isn't settled for being idle. */
 const RECENT = new Date().toISOString();
 
-export const me = { kind: "user", id: "u1", name: "frank", cluster_role: "cluster:admin", device: "session:s1" };
+export const me = { kind: "user", id: TEST_ACCOUNT_ID, name: "frank", cluster_role: "cluster:admin", device: TEST_ACCOUNT_BINDING };
 export const personal: Org = { id: "o1", name: "frank", personal: true, role: "owner", created_at: "2026-01-01T00:00:00Z" };
 export const acme: Org = { id: "o2", name: "acme", personal: false, role: "admin", created_at: "2026-01-01T00:00:00Z" };
 export const api: Project = { id: "p1", org_id: "o1", name: "api-server", created_at: "2026-01-01T00:00:00Z" };
