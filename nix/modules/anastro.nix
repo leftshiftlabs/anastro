@@ -984,17 +984,34 @@ in
 
     # §12.5: a `garage` workspaces store on storage nodes: Garage, and the
     # gateway in front of it, which keeps the node's part of Garage in step.
-    systemd.services.anastro-garage = {
-      description = "Garage (the in-cluster workspaces store)";
-      wants = [ "network-online.target" ];
-      after = [ "network-online.target" ];
-      unitConfig.StartLimitIntervalSec = 0;
-      # objects-prepare: mount objects_disk, formatted if empty.
+    # objects_disk, formatted if empty and mounted for Garage: on its own and
+    # unsandboxed, so the mount is the node's rather than inside Garage's
+    # namespace, where its ReadWritePaths would hide it.
+    systemd.services.anastro-garage-prepare = {
+      description = "Garage's data directory on objects_disk";
       path = [
         pkgs.util-linux
         pkgs.e2fsprogs
         pkgs.coreutils
       ];
+      environment.RUST_LOG = "info";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${anastrod} objects-prepare";
+        # objects_disk: rendered by machined.
+        EnvironmentFile = "${runDir}/objects/objects.env";
+      };
+    };
+    systemd.services.anastro-garage = {
+      description = "Garage (the in-cluster workspaces store)";
+      requires = [ "anastro-garage-prepare.service" ];
+      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "anastro-garage-prepare.service"
+      ];
+      unitConfig.StartLimitIntervalSec = 0;
       environment = {
         RUST_LOG = "garage=info";
         # systemd hands credentials over 0440 in a directory only this
@@ -1003,10 +1020,7 @@ in
         GARAGE_ALLOW_WORLD_READABLE_SECRETS = "true";
       };
       serviceConfig = hardening // {
-        ExecStartPre = "+${anastrod} objects-prepare";
         ExecStart = "${lib.getExe garage} -c ${runDir}/garage/garage.toml server";
-        # objects_disk, for objects-prepare; rendered by machined.
-        EnvironmentFile = "${runDir}/objects/objects.env";
         User = "garage";
         Group = "garage";
         ReadWritePaths = [ garageDir ];
