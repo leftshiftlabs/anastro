@@ -2545,6 +2545,31 @@ impl SecureTestDirectory {
         &self.path
     }
 
+    fn create_directory(&self, name: &str) -> anyhow::Result<OwnedFd> {
+        use rustix::fs::{Mode, OFlags};
+
+        anyhow::ensure!(
+            Path::new(name).components().count() == 1
+                && matches!(
+                    Path::new(name).components().next(),
+                    Some(Component::Normal(_))
+                ),
+            "secure test child must be a single normal path component"
+        );
+        rustix::fs::mkdirat(&self.directory, name, Mode::from(0o700))?;
+        let child = rustix::fs::openat(
+            &self.directory,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        rustix::fs::fchmod(&child, Mode::from(0o700))?;
+        refuse_mount(&self.directory, name, &child)?;
+        same_directory_entry(&self.directory, name, &child)?;
+        verify_private_directory(&child, 0o700, "secure test child")?;
+        Ok(child)
+    }
+
     fn cleanup(mut self) -> anyhow::Result<()> {
         let result = self.remove();
         if result.is_ok() {
@@ -2744,35 +2769,56 @@ mod tests {
     }
 
     fn blessing_fixture(
-        root: &Path,
+        root: &SecureTestDirectory,
         version: &str,
         epoch: u64,
         generation: u64,
         uki: &[u8],
     ) -> (PathBuf, PathBuf, PathBuf) {
-        let current = root.join("production-image");
+        let current = root.path().join("production-image");
         let metadata = CurrentReleaseSecurity {
             format: 1,
             version: version.into(),
             epoch,
             generation,
         };
-        std::fs::write(&current, serde_json::to_vec(&metadata).unwrap()).unwrap();
-        let booted = root.join(format!("anastro_{version}.efi"));
-        std::fs::write(&booted, uki).unwrap();
-        let floor = root.join(RELEASE_FLOOR_FILE);
+        write_test_file(
+            &root.directory,
+            "production-image",
+            &serde_json::to_vec(&metadata).unwrap(),
+        );
+        let booted_name = format!("anastro_{version}.efi");
+        let booted = root.path().join(&booted_name);
+        write_test_file(&root.directory, &booted_name, uki);
+        let floor = root.path().join(RELEASE_FLOOR_FILE);
         (current, floor, booted)
     }
 
-    fn write_floor(path: &Path, floor: &BlessedReleaseFloor) {
-        std::fs::write(path, serde_json::to_vec(floor).unwrap()).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fn write_test_file(parent: &OwnedFd, name: &str, contents: &[u8]) {
+        use rustix::fs::{Mode, OFlags};
+
+        let file = rustix::fs::openat(
+            parent,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from(0o600),
+        )
+        .unwrap();
+        rustix::fs::fchmod(&file, Mode::from(0o600)).unwrap();
+        std::fs::File::from(file).write_all(contents).unwrap();
+    }
+
+    fn write_floor(parent: &OwnedFd, floor: &BlessedReleaseFloor) {
+        write_test_file(
+            parent,
+            RELEASE_FLOOR_FILE,
+            &serde_json::to_vec(floor).unwrap(),
+        );
     }
 
     #[test]
     fn blessing_is_atomic_durable_and_idempotent_after_a_crash_boundary() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp_root(&temp);
+        let root = SecureTestDirectory::create().unwrap();
         let (current, floor, booted) = blessing_fixture(&root, "2", 3, 8, b"booted-uki");
 
         // Download, staging, reboot request, or a crash before blessing never creates the floor.
@@ -2783,7 +2829,7 @@ mod tests {
             std::fs::metadata(&floor).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+        assert!(std::fs::read_dir(root.path()).unwrap().all(|entry| {
             !entry
                 .unwrap()
                 .file_name()
@@ -2794,30 +2840,33 @@ mod tests {
         // A crash after systemd blessed the boot is retried on the next boot.
         bless_release(&current, &floor, &booted).unwrap();
         assert_eq!(std::fs::read(&floor).unwrap(), first);
+        root.cleanup().unwrap();
     }
 
     #[test]
     fn floor_symlinks_and_torn_state_fail_closed() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp_root(&temp);
+        let root = SecureTestDirectory::create().unwrap();
         let (current, floor, booted) = blessing_fixture(&root, "2", 2, 2, b"uki");
-        let outside = root.join("outside");
-        std::fs::write(&outside, b"keep").unwrap();
+        let outside = root.path().join("outside");
+        write_test_file(&root.directory, "outside", b"keep");
         symlink(&outside, &floor).unwrap();
         assert!(bless_release(&current, &floor, &booted).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
 
         std::fs::remove_file(&floor).unwrap();
-        std::fs::write(&floor, br#"{"format":1,"version":"2""#).unwrap();
-        std::fs::set_permissions(&floor, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_test_file(
+            &root.directory,
+            RELEASE_FLOOR_FILE,
+            br#"{"format":1,"version":"2""#,
+        );
         assert!(read_blessed_release_floor(&floor).is_err());
         assert!(bless_release(&current, &floor, &booted).is_err());
+        root.cleanup().unwrap();
     }
 
     #[test]
     fn disk_full_before_publish_preserves_the_previous_floor() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp_root(&temp);
+        let root = SecureTestDirectory::create().unwrap();
         let (current, floor, booted) = blessing_fixture(&root, "2", 2, 3, b"new-uki");
         let previous = BlessedReleaseFloor {
             format: 1,
@@ -2826,7 +2875,7 @@ mod tests {
             generation: 2,
             uki_sha256: "a".repeat(64),
         };
-        write_floor(&floor, &previous);
+        write_floor(&root.directory, &previous);
         let before = std::fs::read(&floor).unwrap();
 
         let error = bless_release_inner(&current, &floor, &booted, true).unwrap_err();
@@ -2839,21 +2888,21 @@ mod tests {
             Some(rustix::io::Errno::NOSPC.raw_os_error())
         );
         assert_eq!(std::fs::read(&floor).unwrap(), before);
-        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+        assert!(std::fs::read_dir(root.path()).unwrap().all(|entry| {
             !entry
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
                 .ends_with(".partial")
         }));
+        root.cleanup().unwrap();
     }
 
     #[test]
     fn open_floor_descriptor_survives_parent_path_replacement() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp_root(&temp);
-        let state = root.join("state");
-        std::fs::create_dir(&state).unwrap();
+        let root = SecureTestDirectory::create().unwrap();
+        let state = root.path().join("state");
+        let state_directory = root.create_directory("state").unwrap();
         let original = BlessedReleaseFloor {
             format: 1,
             version: "2".into(),
@@ -2861,28 +2910,29 @@ mod tests {
             generation: 4,
             uki_sha256: "a".repeat(64),
         };
-        write_floor(&state.join(RELEASE_FLOOR_FILE), &original);
+        write_floor(&state_directory, &original);
         let directory = open_secure_directory(&state).unwrap();
 
-        let moved = root.join("state-moved");
-        std::fs::rename(&state, &moved).unwrap();
-        std::fs::create_dir(&state).unwrap();
+        let moved = root.path().join("state-moved");
+        rustix::fs::renameat(&root.directory, "state", &root.directory, "state-moved").unwrap();
+        let replacement_directory = root.create_directory("state").unwrap();
         let replacement = BlessedReleaseFloor {
             generation: 1,
             uki_sha256: "b".repeat(64),
             ..original.clone()
         };
-        write_floor(&state.join(RELEASE_FLOOR_FILE), &replacement);
+        write_floor(&replacement_directory, &replacement);
 
         let read = read_blessed_release_floor_at(&directory).unwrap().unwrap();
         assert_eq!(read.generation, 4);
         assert_eq!(read.uki_sha256, "a".repeat(64));
+        assert!(moved.is_dir());
+        root.cleanup().unwrap();
     }
 
     #[test]
     fn stale_boot_cannot_bless_over_a_newer_floor() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp_root(&temp);
+        let root = SecureTestDirectory::create().unwrap();
         let (current, floor, booted) = blessing_fixture(&root, "old", 1, 2, b"old-uki");
         let newer = BlessedReleaseFloor {
             format: 1,
@@ -2891,18 +2941,18 @@ mod tests {
             generation: 9,
             uki_sha256: "f".repeat(64),
         };
-        write_floor(&floor, &newer);
+        write_floor(&root.directory, &newer);
         let before = std::fs::read(&floor).unwrap();
 
         let error = bless_release(&current, &floor, &booted).unwrap_err();
         assert!(error.to_string().contains("stale boot"), "{error:#}");
         assert_eq!(std::fs::read(&floor).unwrap(), before);
+        root.cleanup().unwrap();
     }
 
     #[test]
     fn concurrent_blessing_writers_do_not_lose_or_corrupt_the_floor() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp_root(&temp);
+        let root = SecureTestDirectory::create().unwrap();
         let (current, floor, booted) = blessing_fixture(&root, "4", 2, 10, b"same-uki");
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let mut writers = Vec::new();
@@ -2926,6 +2976,7 @@ mod tests {
             floor.uki_sha256,
             data_encoding::HEXLOWER.encode(&Sha256::digest(b"same-uki"))
         );
+        root.cleanup().unwrap();
     }
 
     #[test]
