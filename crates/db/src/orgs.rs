@@ -43,6 +43,7 @@ pub struct Project {
     pub id: Uuid,
     pub org_id: Uuid,
     pub name: String,
+    pub display_name: Option<String>,
     pub one_off_for: Option<Uuid>,
     pub created_at: OffsetDateTime,
 }
@@ -499,18 +500,21 @@ pub async fn create_project(
     db: &Db,
     org: Uuid,
     name: &str,
+    display_name: Option<&str>,
     creator: Option<Uuid>,
     by: &str,
 ) -> Result<Created<Project>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let project: Option<Project> = sqlx::query_as(
-        "insert into auth.projects (id, org_id, name) values ($1, $2, $3) \
-         on conflict (org_id, name) do nothing returning id, org_id, name, one_off_for, created_at",
+        "insert into auth.projects (id, org_id, name, display_name) values ($1, $2, $3, $4) \
+         on conflict (org_id, name) do nothing \
+         returning id, org_id, name, display_name, one_off_for, created_at",
     )
     .bind(Uuid::now_v7())
     .bind(org)
     .bind(name)
+    .bind(display_name)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(project) = project else {
@@ -529,7 +533,7 @@ pub async fn create_project(
         &mut *tx,
         "project.created",
         &format!("project:{}", project.id),
-        json!({ "org": org, "project": project.id, "name": name, "by": by }),
+        json!({ "org": org, "project": project.id, "name": name, "display_name": display_name, "by": by }),
     )
     .await?;
     tx.commit().await?;
@@ -550,7 +554,7 @@ pub async fn one_off_project(
     let created: Option<Project> = sqlx::query_as(
         "insert into auth.projects (id, org_id, name, one_off_for) values ($1, $2, $3, $4) \
          on conflict (org_id, one_off_for) do nothing \
-         returning id, org_id, name, one_off_for, created_at",
+         returning id, org_id, name, display_name, one_off_for, created_at",
     )
     .bind(id)
     .bind(org)
@@ -571,8 +575,8 @@ pub async fn one_off_project(
         }
         None => {
             sqlx::query_as(
-                "select id, org_id, name, one_off_for, created_at from auth.projects \
-             where org_id = $1 and one_off_for = $2",
+                "select id, org_id, name, display_name, one_off_for, created_at \
+                 from auth.projects where org_id = $1 and one_off_for = $2",
             )
             .bind(org)
             .bind(user)
@@ -595,7 +599,8 @@ pub async fn one_off_project(
 pub async fn get_project(db: &Db, id: Uuid) -> Result<Option<Project>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select id, org_id, name, one_off_for, created_at from auth.projects where id = $1",
+        "select id, org_id, name, display_name, one_off_for, created_at from auth.projects \
+         where id = $1",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -624,7 +629,7 @@ pub async fn visible_projects(
     match viewer {
         Viewer::User(user) => {
             sqlx::query_as(
-                "select p.id, p.org_id, p.name, p.one_off_for, p.created_at from auth.projects p \
+                "select p.id, p.org_id, p.name, p.display_name, p.one_off_for, p.created_at from auth.projects p \
                  where ($2::uuid is null or p.org_id = $2) and (\
                    exists (select 1 from auth.project_members pm where pm.project_id = p.id and pm.user_id = $1) \
                    or exists (select 1 from auth.org_members om where om.org_id = p.org_id and om.user_id = $1 \
@@ -646,7 +651,7 @@ pub async fn visible_projects(
             }
             let all = project.is_none() && matches!(role, "owner" | "admin");
             sqlx::query_as(
-                "select p.id, p.org_id, p.name, p.one_off_for, p.created_at from auth.projects p \
+                "select p.id, p.org_id, p.name, p.display_name, p.one_off_for, p.created_at from auth.projects p \
                  where p.org_id = $1 and ($2 or p.id = $3) order by p.name",
             )
             .bind(sa_org)
@@ -658,19 +663,23 @@ pub async fn visible_projects(
     }
 }
 
+/// Rename a project. Without a display name it shows its name again, so
+/// the two never drift apart.
 pub async fn rename_project(
     db: &Db,
     project: Uuid,
     name: &str,
+    display_name: Option<&str>,
     by: &str,
 ) -> Result<Rename, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let org: Option<Uuid> = match sqlx::query_scalar(
-        "update auth.projects set name = $2 where id = $1 returning org_id",
+        "update auth.projects set name = $2, display_name = $3 where id = $1 returning org_id",
     )
     .bind(project)
     .bind(name)
+    .bind(display_name)
     .fetch_optional(&mut *tx)
     .await
     {
@@ -685,7 +694,7 @@ pub async fn rename_project(
         &mut *tx,
         "project.renamed",
         &format!("project:{project}"),
-        json!({ "org": org, "project": project, "name": name, "by": by }),
+        json!({ "org": org, "project": project, "name": name, "display_name": display_name, "by": by }),
     )
     .await?;
     tx.commit().await?;

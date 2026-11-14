@@ -119,3 +119,15 @@ export function fullStamp(t: number): string {
   const suffix = day % 100 >= 11 && day % 100 <= 13 ? "th" : (["th", "st", "nd", "rd"][day % 10] ?? "th");
   return `${clock.format(date)}, ${day}${suffix} ${monthName.format(date)} ${date.getFullYear()}`;
 }
+
+/** `My Project` → `my-project`: a name as the API takes it (lowercase letters, digits and inner dashes, at most 40). */
+export function slug(name: string): string {
+  return name
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, 40)
+    .replace(/-+$/, "");
+}

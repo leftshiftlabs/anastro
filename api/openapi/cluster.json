@@ -15840,6 +15840,13 @@
           "name"
         ],
         "properties": {
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Capitals and spaces allowed, up to 80 characters; `name` when absent."
+          },
           "name": {
             "type": "string",
             "description": "Lowercase letters, digits and dashes; unique in the org."
@@ -19575,12 +19582,17 @@
           "id",
           "org_id",
           "name",
+          "display_name",
           "created_at"
         ],
         "properties": {
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "display_name": {
+            "type": "string",
+            "description": "What the UI shows: as people typed it, or `name` when they didn't."
           },
           "id": {
             "type": "string",
@@ -20539,6 +20551,13 @@
           "name"
         ],
         "properties": {
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent, the project shows `name` again."
+          },
           "name": {
             "type": "string"
           }

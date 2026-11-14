@@ -458,7 +458,7 @@ function ArchivedThreads({ project }: { project: Project }) {
   });
   const list = [...(archived.data ?? [])].sort((a, b) => (b.archived_at ?? b.created_at).localeCompare(a.archived_at ?? a.created_at));
   return (
-    <SettingsSection title={project.name}>
+    <SettingsSection title={project.display_name}>
       {archived.isPending ? (
         <SettingsLoading rows={1} />
       ) : archived.isError ? (
@@ -1021,7 +1021,7 @@ function CreateToken({ onMade }: { onMade(t: { id: string; token: string }): voi
                     className="w-full"
                     value={project}
                     onChange={setProject}
-                    options={[["*", "All projects"], ...projects.map((p) => [p.id, p.name] as const)]}
+                    options={[["*", "All projects"], ...projects.map((p) => [p.id, p.display_name] as const)]}
                   />
                 </Field>
               </div>

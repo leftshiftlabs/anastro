@@ -143,7 +143,7 @@ test("home opens the first project in the sidebar when you haven't been in one, 
 });
 
 test("⌘⇧O starts a thread: in the org's one project, or picked in the palette", async () => {
-  const docs = { id: "p3", org_id: "o1", name: "docs", created_at: "2026-01-01T00:00:00Z" };
+  const docs = { id: "p3", org_id: "o1", name: "docs", display_name: "docs", created_at: "2026-01-01T00:00:00Z" };
   fakeApi(signedIn);
   const { router, unmount } = renderApp("/settings");
   await screen.findByRole("complementary", { name: "Navigation" });
@@ -197,15 +197,15 @@ test("a thread row's context menu archives or deletes it; deleting the one you'r
 test("creates a project in the current org", async () => {
   const api = fakeApi({
     ...signedIn,
-    "POST /v1/projects": { id: "p9", org_id: "o1", name: "new-one", created_at: "2026-01-01T00:00:00Z" },
+    "POST /v1/projects": { id: "p9", org_id: "o1", name: "new-one", display_name: "new-one", created_at: "2026-01-01T00:00:00Z" },
   });
   renderApp("/");
   fireEvent.click(await screen.findByRole("button", { name: /New project/ }));
   const name = screen.getByRole("textbox", { name: "Project name" });
-  fireEvent.change(name, { target: { value: "new-one" } });
+  fireEvent.change(name, { target: { value: "New One" } });
   fireEvent.submit(name);
   await waitFor(() => expect(api.find("POST", "/v1/projects")).toHaveLength(1));
-  expect(api.find("POST", "/v1/projects")[0].body).toEqual({ org: "o1", name: "new-one" });
+  expect(api.find("POST", "/v1/projects")[0].body).toEqual({ org: "o1", name: "new-one", display_name: "New One" });
 });
 
 const DAY = 86_400_000;
@@ -273,10 +273,26 @@ test("shelves pinned threads first, then the active ones, then Working, Snoozed 
   expect(await within(shelf).findByRole("link", { name: /Old 11:/ })).toBeInTheDocument();
 });
 
+test("renaming a project keeps its ID in step with the display name", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    "PATCH /v1/projects/:id": { ...signedIn["GET /v1/projects"][0], name: "api-gateway", display_name: "API Gateway" },
+  });
+  renderApp("/");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  fireEvent.doubleClick(await within(nav).findByRole("link", { name: "api-server" }));
+  const name = within(nav).getByRole("textbox", { name: "Project name" });
+  expect(name).toHaveValue("api-server");
+  fireEvent.change(name, { target: { value: " API Gateway " } });
+  fireEvent.keyDown(name, { key: "Enter" });
+  await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/projects/p1")[0].body).toEqual({ name: "api-gateway", display_name: "API Gateway" });
+});
+
 test("collects settled threads from every project and one-offs in one shelf, scoped to the org", async () => {
   vi.stubGlobal("EventSource", FakeEventSource);
-  const second = { ...signedIn["GET /v1/projects"][0], id: "p3", name: "Website" };
-  const oneOff = { ...second, id: "one-off", name: "One-offs", one_off_for: "u1" };
+  const second = { ...signedIn["GET /v1/projects"][0], id: "p3", name: "website", display_name: "Website" };
+  const oneOff = { ...second, id: "one-off", name: "One-offs", display_name: "One-offs", one_off_for: "u1" };
   threadsApi([
     thread({ id: "active", title: "Active work" }).thread,
     thread({ id: "old", title: "Old project work", settled_at: daysAgo(3) }).thread,

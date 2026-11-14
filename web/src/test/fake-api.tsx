@@ -117,8 +117,8 @@ const RECENT = new Date().toISOString();
 export const me = { kind: "user", id: TEST_ACCOUNT_ID, name: "frank", cluster_role: "cluster:admin", device: TEST_ACCOUNT_BINDING };
 export const personal: Org = { id: "o1", name: "frank", personal: true, role: "owner", created_at: "2026-01-01T00:00:00Z" };
 export const acme: Org = { id: "o2", name: "acme", personal: false, role: "admin", created_at: "2026-01-01T00:00:00Z" };
-export const api: Project = { id: "p1", org_id: "o1", name: "api-server", created_at: "2026-01-01T00:00:00Z" };
-export const ios: Project = { id: "p2", org_id: "o2", name: "ios-app", created_at: "2026-01-01T00:00:00Z" };
+export const api: Project = { id: "p1", org_id: "o1", name: "api-server", display_name: "api-server", created_at: "2026-01-01T00:00:00Z" };
+export const ios: Project = { id: "p2", org_id: "o2", name: "ios-app", display_name: "ios-app", created_at: "2026-01-01T00:00:00Z" };
 
 export function machine(over: Partial<Machine> = {}): Machine {
   return {

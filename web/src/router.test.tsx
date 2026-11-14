@@ -44,7 +44,7 @@ test("retrying a failed startup loads the session again", async () => {
 });
 
 test("cross-tab account replacement removes the private cache and route", async () => {
-  const aliceProject = { ...project, name: "Alice private project" };
+  const aliceProject = { ...project, display_name: "Alice private project" };
   const api = fakeApi({
     ...signedIn,
     "GET /v1/projects": [aliceProject],

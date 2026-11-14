@@ -367,7 +367,7 @@ function ProjectSecrets({ org, project, current }: { org: Org; project: Project;
   return (
     <>
       <SettingsSection
-        title={current ? project.name : `${org.name} / ${project.name}`}
+        title={current ? project.display_name : `${org.name} / ${project.display_name}`}
         description={pending.length ? `${pending.length} waiting for approval` : undefined}
         headerAction={
           <Button size="xs" variant="outline" disabled={connections.length === 0} onClick={() => setBinding({ name: "" })}>
@@ -725,7 +725,7 @@ function BindDialog({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogPopup className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>Bind a secret in {project.name}</DialogTitle>
+          <DialogTitle>Bind a secret in {project.display_name}</DialogTitle>
           <DialogDescription>
             Machines get it as an environment variable by this name, or as the file their <code>.dwfs.toml</code> declares. Only names are
             shown here, never values.

@@ -141,12 +141,12 @@ function MachineTokensRow({ project }: { project: Project }) {
         : undefined;
   return (
     <SettingsRow
-      title={project.name}
+      title={project.display_name}
       description={description}
       data-testid={`machine-tokens-${project.name}`}
       control={
         <Switch
-          aria-label={`Machine tokens for ${project.name}`}
+          aria-label={`Machine tokens for ${project.display_name}`}
           checked={d?.machine_tokens ?? false}
           disabled={!d?.can_edit || set.isPending}
           onCheckedChange={(on) => set.mutate(on)}

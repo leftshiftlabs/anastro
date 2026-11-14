@@ -38,14 +38,16 @@ pub fn router() -> OpenApiRouter<AppState> {
 }
 
 fn project_body(p: orgs::Project) -> Project {
+    let name = if p.one_off_for.is_some() {
+        "One-off threads".to_string()
+    } else {
+        p.name
+    };
     Project {
         id: p.id,
         org_id: p.org_id,
-        name: if p.one_off_for.is_some() {
-            "One-off threads".into()
-        } else {
-            p.name
-        },
+        display_name: p.display_name.unwrap_or_else(|| name.clone()),
+        name,
         one_off_for: p.one_off_for,
         created_at: p.created_at,
     }
@@ -138,10 +140,12 @@ async fn create_project(
     Json(req): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
     let name = valid_name(&req.name)?;
+    let display_name = display_name(name, req.display_name.as_deref())?;
     let created = orgs::create_project(
         db(&state)?,
         org.id,
         name,
+        display_name,
         principal.user(),
         &principal.subject(),
     )
@@ -150,6 +154,20 @@ async fn create_project(
         Created::Created(p) => Ok((StatusCode::CREATED, Json(project_body(p)))),
         Created::NameTaken => Err(name_taken("project")),
     }
+}
+
+/// A display name to store: trimmed, and none when it says only `name`.
+fn display_name<'a>(name: &str, display: Option<&'a str>) -> Result<Option<&'a str>, ApiError> {
+    let Some(display) = display.map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    if display.chars().count() > 80 || display.chars().any(char::is_control) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "display names are at most 80 characters, without control characters",
+        ));
+    }
+    Ok((display != name).then_some(display))
 }
 
 #[utoipa::path(
@@ -198,7 +216,8 @@ async fn rename_project(
 ) -> Result<Json<Project>, ApiError> {
     let db = db(&state)?;
     let name = valid_name(&req.name)?;
-    match orgs::rename_project(db, resource.id, name, &principal.subject()).await? {
+    let display_name = display_name(name, req.display_name.as_deref())?;
+    match orgs::rename_project(db, resource.id, name, display_name, &principal.subject()).await? {
         Rename::Renamed => {}
         Rename::NameTaken => return Err(name_taken("project")),
         Rename::NotFound => {

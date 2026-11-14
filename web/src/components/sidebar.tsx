@@ -43,6 +43,7 @@ import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { useDrafts } from "@/lib/drafts";
 import { findOccurrences, requestFind } from "@/lib/find";
 import { useCompact, useNavDrawer } from "@/lib/compact";
+import { slug } from "@/lib/format";
 import { useCurrent, useSidebarProject } from "@/lib/org";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { updateSettings } from "@/lib/settings";
@@ -295,7 +296,8 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const rename = useMutation({
-    mutationFn: (name: string) => call(api.PATCH("/v1/projects/{project}", { params: { path: { project: project.id } }, body: { name } })),
+    mutationFn: (display: string) =>
+      call(api.PATCH("/v1/projects/{project}", { params: { path: { project: project.id } }, body: { name: slug(display), display_name: display } })),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["projects"] }),
     onError: (e) => notify(`Failed to rename the project: ${errorMessage(e)}`),
   });
@@ -309,9 +311,9 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
     onError: (e) => !isStepUp(e) && notify(`Failed to delete the project: ${errorMessage(e)}`),
   });
   const commit = () => {
-    const name = renaming?.trim();
+    const display = renaming?.trim() ?? "";
     setRenaming(null);
-    if (name && name !== project.name) rename.mutate(name);
+    if (slug(display) && display !== project.display_name) rename.mutate(display);
   };
   return (
     <li className="list-none">
@@ -337,13 +339,13 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
             to="/projects/$projectId"
             params={{ projectId: project.id }}
             className={cn(row, "group h-8 pe-14 max-md:h-11 max-md:pe-24")}
-            onDoubleClick={() => setRenaming(project.name)}
+            onDoubleClick={() => setRenaming(project.display_name)}
           >
             <ChevronRightIcon
               className={cn("size-3.5 shrink-0 text-sidebar-muted-foreground transition-transform duration-150", open && "rotate-90")}
             />
             <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.name}</span>
+            <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.display_name}</span>
           </Link>
         )}
         {renaming === null && (
@@ -354,21 +356,21 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
                   <Button
                     size="icon-micro"
                     variant="ghost-muted"
-                    aria-label={`New thread in ${project.name}`}
+                    aria-label={`New thread in ${project.display_name}`}
                     onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
                   />
                 }
               >
                 <SquarePenIcon />
               </TooltipTrigger>
-              <TooltipPopup>New thread in {project.name}</TooltipPopup>
+              <TooltipPopup>New thread in {project.display_name}</TooltipPopup>
             </Tooltip>
             <Menu>
-              <MenuTrigger render={<Button size="icon-micro" variant="ghost-muted" aria-label={`${project.name} actions`} />}>
+              <MenuTrigger render={<Button size="icon-micro" variant="ghost-muted" aria-label={`${project.display_name} actions`} />}>
                 <EllipsisIcon />
               </MenuTrigger>
               <MenuPopup align="end">
-                <MenuItem onClick={() => setRenaming(project.name)}>
+                <MenuItem onClick={() => setRenaming(project.display_name)}>
                   <PencilIcon /> Rename project
                 </MenuItem>
                 <MenuSeparator />
@@ -384,7 +386,7 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
       <ConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
-        title={`Delete project "${project.name}"?`}
+        title={`Delete project "${project.display_name}"?`}
         description="Its memberships go with it. A project that still has threads or machines can't be deleted."
         action="Delete"
         onConfirm={() => remove.mutate()}
@@ -632,7 +634,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
   ) : threads?.isError ? (
     <p className="ps-9 text-xs text-sidebar-muted-foreground">{threads.error.message}</p>
   ) : (
-    <ul className="mt-0.5 space-y-0.5" aria-label={project.one_off_for ? "One-off threads" : `${project.name} threads`}>
+    <ul className="mt-0.5 space-y-0.5" aria-label={project.one_off_for ? "One-off threads" : `${project.display_name} threads`}>
       {order.filter((r) => r.section === "pinned" || r.section === "active").map(renderRow)}
       {dragging && shelves.pinned.length === 0 && (
         <li

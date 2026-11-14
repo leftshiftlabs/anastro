@@ -4584,6 +4584,8 @@ export interface components {
             role: components["schemas"]["OrgRole"];
         };
         CreateProject: {
+            /** @description Capitals and spaces allowed, up to 80 characters; `name` when absent. */
+            display_name?: string | null;
             /** @description Lowercase letters, digits and dashes; unique in the org. */
             name: string;
             /** @description The org's ID or name. */
@@ -5925,6 +5927,8 @@ export interface components {
         Project: {
             /** Format: date-time */
             created_at: string;
+            /** @description What the UI shows: as people typed it, or `name` when they didn't. */
+            display_name: string;
             /** Format: uuid */
             id: string;
             name: string;
@@ -6243,6 +6247,8 @@ export interface components {
             name: string;
         };
         RenameProject: {
+            /** @description Absent, the project shows `name` again. */
+            display_name?: string | null;
             name: string;
         };
         /**

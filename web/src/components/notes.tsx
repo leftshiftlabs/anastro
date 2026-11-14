@@ -35,7 +35,7 @@ export function useNotesProject() {
 export function NotesPane() {
   const project = useNotesProject();
   if (!project) return <p className="p-4 text-sm text-muted-foreground">Open a project to see its notes.</p>;
-  return <Notes key={project.id} project={project.id} name={project.name} />;
+  return <Notes key={project.id} project={project.id} name={project.display_name} />;
 }
 
 /** A person's colour for their cursor, the same wherever they're seen. */

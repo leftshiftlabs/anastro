@@ -119,7 +119,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
   const [views, setViews] = useState<string[]>(initial ? [initial] : []);
 
   const lists = useQueries({ queries: projects.map((p) => threadsQuery(p.id)) });
-  const projectName = new Map(projects.map((p) => [p.id, p.name]));
+  const projectName = new Map(projects.map((p) => [p.id, p.display_name]));
   const threads = lists
     .flatMap((l) => l.data ?? [])
     .filter((t) => t.status !== "archived")
@@ -139,8 +139,8 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
   const projectItems: PaletteItem[] = projects.map((p) => ({
     kind: "action",
     value: `project:${p.id}`,
-    title: p.name,
-    searchTerms: [p.name],
+    title: p.display_name,
+    searchTerms: [p.display_name],
     icon: <FolderIcon className={ICON} />,
     run: newThreadIn(p.id),
   }));
@@ -160,7 +160,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       value: "action:new-thread",
       title: (
         <>
-          New thread in <span className="font-semibold">{project.name}</span>
+          New thread in <span className="font-semibold">{project.display_name}</span>
         </>
       ),
       searchTerms: ["new thread", "chat", "create", "draft"],

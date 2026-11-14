@@ -157,8 +157,8 @@ function ProjectPicker({ project }: { project: Project }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const filter = useComboboxFilter();
-  const label = project.one_off_for ? "No project" : project.name;
-  const items = [{ value: "one-off", label: "No project (one-off)" }, ...projects.map((p) => ({ value: p.id, label: p.name }))];
+  const label = project.one_off_for ? "No project" : project.display_name;
+  const items = [{ value: "one-off", label: "No project (one-off)" }, ...projects.map((p) => ({ value: p.id, label: p.display_name }))];
   const search = query.trim();
   const shown = search ? items.filter((item) => filter.contains(item, search, (i) => i.label)) : items;
   return (
@@ -247,7 +247,7 @@ export function NewThread({ project }: { project: Project }) {
         <NavToggle />
         <h1 className="truncate text-sm font-medium">
           {project.one_off_for ? "New one-off thread" : (
-            <>New thread <span className="ml-1 font-normal text-muted-foreground">in {project.name}</span></>
+            <>New thread <span className="ml-1 font-normal text-muted-foreground">in {project.display_name}</span></>
           )}
         </h1>
         <RightPanelReopen className="ms-auto" />
@@ -255,7 +255,7 @@ export function NewThread({ project }: { project: Project }) {
       <ChatDropZone draftKey={draftKey(draftScope(project))}>
         <div className="flex flex-1 flex-col justify-center pb-[12vh]">
           <h2
-            aria-label={project.one_off_for ? "What should we work on?" : `What should we build in ${project.name}?`}
+            aria-label={project.one_off_for ? "What should we work on?" : `What should we build in ${project.display_name}?`}
             className="mx-auto mb-6 w-full max-w-(--chat-content-max-width) px-5 text-center text-2xl font-normal tracking-tight text-foreground sm:text-3xl"
           >
             {project.one_off_for ? (

@@ -133,7 +133,7 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
                 setProject(p);
                 setThread("*");
               }}
-              options={projects.map((p) => [p.id, p.name] as const)}
+              options={projects.map((p) => [p.id, p.display_name] as const)}
             />
           </Field>
           <Field label="Name" hint="Optional: one is made up.">

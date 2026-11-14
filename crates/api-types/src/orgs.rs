@@ -92,6 +92,10 @@ pub struct Project {
     pub id: Uuid,
     pub org_id: Uuid,
     pub name: String,
+    /// What the UI shows: as people typed it, or `name` when they didn't.
+    #[serde(default)]
+    #[schema(required = true)]
+    pub display_name: String,
     /// Present for the automatic scope holding this user's one-off threads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub one_off_for: Option<Uuid>,
@@ -151,11 +155,17 @@ pub struct CreateProject {
     pub org: String,
     /// Lowercase letters, digits and dashes; unique in the org.
     pub name: String,
+    /// Capitals and spaces allowed, up to 80 characters; `name` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RenameProject {
     pub name: String,
+    /// Absent, the project shows `name` again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

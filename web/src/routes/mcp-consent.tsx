@@ -73,7 +73,7 @@ function Consent({ id }: { id: string }) {
                     )
                   }
                 />{" "}
-                {p.name}
+                {p.display_name}
               </label>
             ))}
           </fieldset>

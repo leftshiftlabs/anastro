@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { formatDuration, fullStamp, setClock, stamp } from "./format";
+import { formatDuration, fullStamp, setClock, slug, stamp } from "./format";
 
 const clock = (d: Date) => d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 
@@ -41,4 +41,12 @@ test("stamps read on the clock Settings say", () => {
   } finally {
     setClock("locale");
   }
+});
+
+test("a slug is the name as the API takes it", () => {
+  expect(slug("My Project")).toBe("my-project");
+  expect(slug("  Café  Déjà_vu!! ")).toBe("cafe-deja-vu");
+  expect(slug("already-fine-2")).toBe("already-fine-2");
+  expect(slug("---")).toBe("");
+  expect(slug(`${"a".repeat(39)} b`)).toBe("a".repeat(39));
 });

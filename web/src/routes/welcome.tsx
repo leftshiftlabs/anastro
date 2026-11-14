@@ -110,7 +110,7 @@ export function Welcome() {
           <WelcomeSection title="Projects">
             {projects.map((p) => (
               <Row key={p.id} done>
-                {p.name}
+                {p.display_name}
               </Row>
             ))}
             <Row

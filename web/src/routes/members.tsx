@@ -308,7 +308,7 @@ function InviteDialog({ org }: { org: Org }) {
                         className="w-full"
                         value={project}
                         onChange={setProject}
-                        options={[["*", "No project"], ...projects.map((p) => [p.id, p.name] as const)]}
+                        options={[["*", "No project"], ...projects.map((p) => [p.id, p.display_name] as const)]}
                       />
                     </Field>
                     <Field label="Project role">

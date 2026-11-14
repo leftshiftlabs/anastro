@@ -5,6 +5,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { registerSensitiveStateCleanup } from "@/lib/account-generation";
+import { slug } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "./ui/dialog";
@@ -29,8 +30,9 @@ function AddProjectDialog({ open, onOpenChange }: { open: boolean; onOpenChange(
   const qc = useQueryClient();
   const navigate = useNavigate();
   const [name, setName] = useState("");
+  const id = slug(name);
   const create = useMutation({
-    mutationFn: (name: string) => call(api.POST("/v1/projects", { body: { org: org!.id, name } })),
+    mutationFn: (display: string) => call(api.POST("/v1/projects", { body: { org: org!.id, name: slug(display), display_name: display } })),
     onSuccess: (p) => {
       onOpenChange(false);
       setName("");
@@ -54,7 +56,7 @@ function AddProjectDialog({ open, onOpenChange }: { open: boolean; onOpenChange(
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (name.trim() && org) create.mutate(name.trim());
+            if (id && org) create.mutate(name.trim());
           }}
         >
           <DialogHeader>
@@ -62,14 +64,19 @@ function AddProjectDialog({ open, onOpenChange }: { open: boolean; onOpenChange(
             <DialogDescription>A project holds threads and the machines they make{org ? `, in ${org.name}` : ""}.</DialogDescription>
           </DialogHeader>
           <DialogPanel>
-            <Input autoFocus aria-label="Project name" placeholder="project-name" className="font-mono" value={name} onChange={(e) => setName(e.target.value)} />
+            <Input autoFocus aria-label="Project name" placeholder="My project" value={name} onChange={(e) => setName(e.target.value)} />
+            {id && id !== name.trim() && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                ID <span className="font-mono">{id}</span>
+              </p>
+            )}
             {create.isError && <p className="mt-2 text-xs text-destructive-foreground">{errorMessage(create.error)}</p>}
           </DialogPanel>
           <DialogFooter>
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={!name.trim() || !org || create.isPending}>
+            <Button type="submit" disabled={!id || !org || create.isPending}>
               Add project
             </Button>
           </DialogFooter>

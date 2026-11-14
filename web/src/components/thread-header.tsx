@@ -159,7 +159,7 @@ export function ThreadHeader({
       document.fonts?.removeEventListener("loadingdone", measure);
       observer?.disconnect();
     };
-  }, [forked, project?.name, title, parentTitle, editing !== null]);
+  }, [forked, project?.display_name, title, parentTitle, editing !== null]);
 
   const items = threadActionItems({
     thread: t,
@@ -200,16 +200,16 @@ export function ThreadHeader({
                     render={
                       <button
                         type="button"
-                        aria-label={`New thread in ${project.name}`}
+                        aria-label={`New thread in ${project.display_name}`}
                         onClick={() => void navigate({ to: "/projects/$projectId", params: { projectId: project.id } })}
                         className={cn(crumbButton, "gap-1.5")}
                       />
                     }
                   >
                     <FolderIcon className="size-3.5 shrink-0" />
-                    <CrumbText className="max-w-40">{project.name}</CrumbText>
+                    <CrumbText className="max-w-40">{project.display_name}</CrumbText>
                   </TooltipTrigger>
-                  <TooltipPopup side="top">New thread in {project.name}</TooltipPopup>
+                  <TooltipPopup side="top">New thread in {project.display_name}</TooltipPopup>
                 </Tooltip>
               </Crumb>
               <Separator className="@max-[420px]/thread-header:hidden" />

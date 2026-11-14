@@ -487,6 +487,88 @@ async fn projects_and_their_members(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn projects_keep_display_names_in_step_with_their_names(pool: PgPool) {
+    let api = Api::new(pool.clone());
+    let (_, alice) = user(&pool, "alice", None).await;
+    api.call(
+        alice,
+        Method::POST,
+        "/v1/orgs",
+        Some(json!({ "name": "acme" })),
+    )
+    .await;
+
+    let (status, p) = api
+        .call(
+            alice,
+            Method::POST,
+            "/v1/projects",
+            Some(json!({ "org": "acme", "name": "my-docs", "display_name": " My Docs " })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        (&p["name"], &p["display_name"]),
+        (&json!("my-docs"), &json!("My Docs"))
+    );
+    let path = format!("/v1/projects/{}", p["id"].as_str().unwrap());
+    assert_eq!(api.get(alice, &path).await.1["display_name"], "My Docs");
+    assert_eq!(
+        api.get(alice, "/v1/projects").await.1[0]["display_name"],
+        "My Docs"
+    );
+
+    let (status, p) = api
+        .call(
+            alice,
+            Method::PATCH,
+            &path,
+            Some(json!({ "name": "handbook", "display_name": "The Handbook" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (&p["name"], &p["display_name"]),
+        (&json!("handbook"), &json!("The Handbook"))
+    );
+
+    let (_, p) = api
+        .call(
+            alice,
+            Method::PATCH,
+            &path,
+            Some(json!({ "name": "guide" })),
+        )
+        .await;
+    assert_eq!(
+        (&p["name"], &p["display_name"]),
+        (&json!("guide"), &json!("guide")),
+        "a rename without a display name shows the new name"
+    );
+
+    let (_, p) = api
+        .call(
+            alice,
+            Method::POST,
+            "/v1/projects",
+            Some(json!({ "org": "acme", "name": "api" })),
+        )
+        .await;
+    assert_eq!(p["display_name"], "api");
+    assert_eq!(
+        api.call(
+            alice,
+            Method::POST,
+            "/v1/projects",
+            Some(json!({ "org": "acme", "name": "long", "display_name": "x".repeat(81) })),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn service_accounts_use_short_lived_tokens(pool: PgPool) {
     let api = Api::new(pool.clone());
     let (_, alice) = user(&pool, "alice", None).await;
@@ -634,7 +716,7 @@ async fn service_account_credentials_respect_issuer_role_ceiling(pool: PgPool) {
         .await
         .unwrap();
     let anastro_db::orgs::Created::Created(project) =
-        anastro_db::orgs::create_project(&db, org.id, "app", Some(owner_id), "test")
+        anastro_db::orgs::create_project(&db, org.id, "app", None, Some(owner_id), "test")
             .await
             .unwrap()
     else {
@@ -886,7 +968,7 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
         panic!("not created");
     };
     let anastro_db::orgs::Created::Created(project) =
-        anastro_db::orgs::create_project(&db, org.id, "api", Some(alice), "test")
+        anastro_db::orgs::create_project(&db, org.id, "api", None, Some(alice), "test")
             .await
             .unwrap()
     else {

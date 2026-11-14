@@ -11,7 +11,7 @@ import { Input } from "./ui/input";
 
 type Defaults = components["schemas"]["MachineDefaults"];
 
-export function MachineDefaults({ project }: { project: { id: string; name: string } }) {
+export function MachineDefaults({ project }: { project: { id: string; display_name: string } }) {
   const [open, setOpen] = useState(false);
   const query = useQuery({
     queryKey: ["machine-defaults", project.id],
@@ -24,7 +24,7 @@ export function MachineDefaults({ project }: { project: { id: string; name: stri
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup>
           <DialogHeader>
-            <DialogTitle>Machine defaults for {project.name}</DialogTitle>
+            <DialogTitle>Machine defaults for {project.display_name}</DialogTitle>
             <DialogDescription>New machines inherit these values unless their creator overrides them. Project owners can change them.</DialogDescription>
           </DialogHeader>
           {query.data && <DefaultsForm key={project.id} project={project.id} initial={query.data} close={() => setOpen(false)} />}

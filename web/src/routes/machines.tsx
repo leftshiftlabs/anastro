@@ -64,7 +64,7 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
 
   return (
     <>
-      <PageHeader title="Machines" context={project ? project.name : org ? `all of ${org.name}` : undefined}>
+      <PageHeader title="Machines" context={project ? project.display_name : org ? `all of ${org.name}` : undefined}>
         {(project ?? current) && <MachineDefaults project={(project ?? current)!} />}
         <NewMachine projects={projects} project={project ?? current} />
         <TerminalDrawerToggle />
@@ -75,7 +75,7 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
           size="xs"
           value={search.project ?? "*"}
           onChange={(v) => setSearch({ ...search, project: v === "*" ? undefined : v })}
-          options={[["*", "All projects"], ...projects.map((p) => [p.id, p.name] as const)]}
+          options={[["*", "All projects"], ...projects.map((p) => [p.id, p.display_name] as const)]}
         />
         <Choice
           label="Attached"
@@ -168,7 +168,7 @@ function Row({ machine: m, project, names }: { machine: Machine; project: Projec
         <button type="button" className="font-medium hover:underline" onClick={() => inspect("machine", m.id)}>
           {m.name}
         </button>
-        <div className="text-muted-foreground">{project.name}</div>
+        <div className="text-muted-foreground">{project.display_name}</div>
       </TableCell>
       <TableCell>
         <span className="flex items-center gap-1.5">

@@ -5,8 +5,8 @@ import { activateAccountStorage } from "@/lib/account-storage";
 import { useUi } from "@/lib/store";
 import { choose, fakeApi, me, problem, renderApp, signedIn, thread } from "@/test/fake-api";
 
-const docs = { id: "p3", org_id: "o1", name: "docs", created_at: "2026-01-01T00:00:00Z" };
-const oneOff = { id: "scratch", org_id: "o1", name: "One-off threads", one_off_for: "u1", created_at: "2026-01-01T00:00:00Z" };
+const docs = { id: "p3", org_id: "o1", name: "docs", display_name: "docs", created_at: "2026-01-01T00:00:00Z" };
+const oneOff = { id: "scratch", org_id: "o1", name: "One-off threads", display_name: "One-off threads", one_off_for: "u1", created_at: "2026-01-01T00:00:00Z" };
 
 test("a cold launch waits for the organization before deciding there are no projects", async () => {
   let finish!: () => void;
@@ -131,10 +131,11 @@ test("with no thread open, it asks you to pick one; with no project, to add one"
   expect(await screen.findByText("What should we work on?")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Add project" }));
   const dialog = await screen.findByRole("dialog", { name: "Add project" });
-  fireEvent.change(within(dialog).getByRole("textbox", { name: "Project name" }), { target: { value: "docs" } });
+  fireEvent.change(within(dialog).getByRole("textbox", { name: "Project name" }), { target: { value: "My Docs" } });
+  expect(within(dialog).getByText("my-docs", { selector: "span" })).toBeInTheDocument();
   fireEvent.click(within(dialog).getByRole("button", { name: "Add project" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p3"));
-  expect(api.find("POST", "/v1/projects")[0].body).toEqual({ org: "o1", name: "docs" });
+  expect(api.find("POST", "/v1/projects")[0].body).toEqual({ org: "o1", name: "my-docs", display_name: "My Docs" });
 });
 
 test("a new thread shows the cluster's default access, and asks for the mode you pick", async () => {

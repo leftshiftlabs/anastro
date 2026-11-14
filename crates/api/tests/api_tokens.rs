@@ -101,7 +101,7 @@ async fn org_with_projects(db: &Db, owner: Uuid) -> (Uuid, Uuid, Uuid) {
     };
     let mut ids = Vec::new();
     for name in ["api", "web"] {
-        let Created::Created(p) = orgs::create_project(db, org.id, name, Some(owner), "test")
+        let Created::Created(p) = orgs::create_project(db, org.id, name, None, Some(owner), "test")
             .await
             .unwrap()
         else {
@@ -390,9 +390,10 @@ async fn service_accounts_get_api_tokens(pool: PgPool) {
     let Created::Created(other) = orgs::create_org(&db, "other", bob).await.unwrap() else {
         panic!()
     };
-    let Created::Created(elsewhere) = orgs::create_project(&db, other.id, "x", Some(bob), "test")
-        .await
-        .unwrap()
+    let Created::Created(elsewhere) =
+        orgs::create_project(&db, other.id, "x", None, Some(bob), "test")
+            .await
+            .unwrap()
     else {
         panic!()
     };

@@ -1937,7 +1937,7 @@ async fn invites_and_recovery_links(pool: PgPool) {
     else {
         panic!()
     };
-    anastro_db::orgs::create_project(&db, acme.id, "api", Some(admin), "test")
+    anastro_db::orgs::create_project(&db, acme.id, "api", None, Some(admin), "test")
         .await
         .unwrap();
     let api = Api::new(pool.clone(), WebAuth::default());

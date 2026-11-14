@@ -589,7 +589,7 @@ function ProjectRepos({ project }: { project: Project }) {
         ) : repos.data.length === 0 ? (
           <p className="text-xs text-muted-foreground">No repositories: its machines can't reach GitHub.</p>
         ) : (
-          <ul className="space-y-1" aria-label={`${project.name} repositories`}>
+          <ul className="space-y-1" aria-label={`${project.display_name} repositories`}>
             {repos.data.map((r) => (
               <li key={r.repo} className="flex items-center gap-2 text-sm">
                 <span className="truncate font-mono">{r.repo}</span>
@@ -598,7 +598,7 @@ function ProjectRepos({ project }: { project: Project }) {
                 </Badge>
                 <span className="text-xs text-muted-foreground">added {ago(r.added_at)}</span>
                 <Confirm
-                  title={`Remove ${r.repo} from ${project.name}?`}
+                  title={`Remove ${r.repo} from ${project.display_name}?`}
                   description="Machines' next git requests for it fail, and the tokens they hold for it are revoked."
                   action="Remove"
                   onConfirm={() => remove.mutate(r.repo)}
@@ -620,7 +620,7 @@ function ProjectRepos({ project }: { project: Project }) {
           }}
         >
           <Input
-            aria-label={`Add a repository to ${project.name}`}
+            aria-label={`Add a repository to ${project.display_name}`}
             font="mono"
             size="sm"
             className="w-64"

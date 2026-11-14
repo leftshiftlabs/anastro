@@ -248,7 +248,7 @@ function Server({
   const status = failed
     ? { label: "Error", tone: "error" as const }
     : (statuses[s.status] ?? statuses.not_connected);
-  const names = new Map(projects.map((p) => [p.id, p.name]));
+  const names = new Map(projects.map((p) => [p.id, p.display_name]));
   const facts = [
     s.url,
     authName[s.auth] ?? s.auth,
@@ -633,7 +633,7 @@ function AddDialog({
                               )
                             }
                           />
-                          {p.name}
+                          {p.display_name}
                         </label>
                       ))}
                     </div>

@@ -156,13 +156,13 @@ async fn projects_and_who_sees_them(pool: PgPool) {
     orgs::set_org_member(&db, org.id, bob, "member", by)
         .await
         .unwrap();
-    let Created::Created(api) = orgs::create_project(&db, org.id, "api", Some(bob), by)
+    let Created::Created(api) = orgs::create_project(&db, org.id, "api", None, Some(bob), by)
         .await
         .unwrap()
     else {
         panic!("not created");
     };
-    let Created::Created(web) = orgs::create_project(&db, org.id, "web", None, by)
+    let Created::Created(web) = orgs::create_project(&db, org.id, "web", None, None, by)
         .await
         .unwrap()
     else {
