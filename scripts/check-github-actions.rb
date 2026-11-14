@@ -1585,9 +1585,12 @@ class WorkflowSecurityChecker
   ].freeze
   CONTAINER_ENVIRONMENT_PREFIXES = %w[DOCKER_ CONTAINER_ CONTAINERS_ PODMAN_].freeze
 
-  attr_reader :errors, :local_action_references, :scanned_sources, :budget
+  attr_reader :errors, :local_action_references, :local_node_executables, :scanned_sources, :budget
 
-  SourceFile = Struct.new(:path, :label, :source, :workflow, :candidate_size, :budgeted, keyword_init: true)
+  SourceFile = Struct.new(
+    :path, :label, :source, :workflow, :candidate_size, :budgeted, :local_action_path,
+    keyword_init: true
+  )
   ScannedSource = Struct.new(:label, :digest, keyword_init: true)
 
   def initialize(
@@ -1602,6 +1605,7 @@ class WorkflowSecurityChecker
     @budget = budget
     @errors = []
     @local_action_references = []
+    @local_node_executables = []
     @scanned_sources = []
   end
 
@@ -1637,7 +1641,8 @@ class WorkflowSecurityChecker
       if file.workflow
         check_workflow(parsed)
       else
-        check_action_metadata(parsed)
+        local_action_path = file.is_a?(SourceFile) ? file.local_action_path : nil
+        check_action_metadata(parsed, local_action_path)
       end
     ensure
       source = nil
@@ -1651,6 +1656,7 @@ class WorkflowSecurityChecker
 
   ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
   LocalActionReference = Struct.new(:path, :label, :line, keyword_init: true)
+  LocalNodeExecutable = Struct.new(:action_path, :relative_path, :field, :label, :line, keyword_init: true)
   Directory = Struct.new(:path, :label, :components, :stream, :parent, :name, :fingerprint, keyword_init: true)
   YamlFile = Struct.new(:path, :label, :components, :parent, :name, :fingerprint, :size, :workflow, keyword_init: true)
   RemoteActionReference = Struct.new(:owner, :repository, :path, :ref, keyword_init: true) do
@@ -2487,7 +2493,7 @@ class WorkflowSecurityChecker
     add_node_error(parsed, directory, "#{location} working-directory #{value.inspect} is not a repository directory")
   end
 
-  def check_action_metadata(parsed)
+  def check_action_metadata(parsed, local_action_path = nil)
     check_local_action_inputs(parsed)
 
     runs_pairs = mapping_pairs(parsed.root).select do |key, _value|
@@ -2529,7 +2535,14 @@ class WorkflowSecurityChecker
     return unless using_pairs.one?
 
     using = using_pairs.first.last
-    return unless using.is_a?(Psych::Nodes::Scalar) && using.value == "composite"
+    return unless using.is_a?(Psych::Nodes::Scalar)
+
+    if /\Anode[0-9]+\z/.match?(using.value)
+      check_node_action_executables(parsed, runs, local_action_path)
+      return
+    end
+
+    return unless using.value == "composite"
 
     steps = mapping_value(runs, "steps")
     return unless steps.is_a?(Psych::Nodes::Sequence)
@@ -2552,6 +2565,84 @@ class WorkflowSecurityChecker
       check_working_directory(parsed, working_directory, location) if working_directory
       add_node_error(parsed, run, "#{location} run inherits caller environment that this policy cannot derive")
     end
+  end
+
+  def check_node_action_executables(parsed, runs, local_action_path)
+    executable_fields = %w[main pre post]
+    fields = Hash.new { |entries, name| entries[name] = [] }
+
+    mapping_pairs(runs).each do |key, value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+
+      identity = key.value.downcase
+      next unless executable_fields.include?(identity)
+
+      if key.value != identity
+        add_node_error(parsed, key, "Node action executable field #{key.value.inspect} has ambiguous case; use #{identity.inspect}")
+        next
+      end
+      fields[identity] << [key, value]
+    end
+
+    executable_fields.each do |field|
+      entries = fields[field]
+      if entries.empty?
+        add_node_error(parsed, runs, "Node action must declare #{field}") if field == "main"
+        next
+      end
+      if entries.length > 1
+        entries.drop(1).each do |key, _value|
+          add_node_error(parsed, key, "Node action executable field #{field.inspect} is duplicated")
+        end
+      end
+
+      entries.each do |_key, value|
+        unless value.is_a?(Psych::Nodes::Scalar) && yaml_string_scalar?(value)
+          add_node_error(parsed, value, "Node action #{field} must be a normalized relative path")
+          next
+        end
+
+        relative_path = normalized_node_executable_path(value.value)
+        unless relative_path
+          add_node_error(
+            parsed,
+            value,
+            "Node action #{field} is not a strictly normalized contained relative path: #{value.value.inspect}"
+          )
+          next
+        end
+
+        next unless local_action_path
+
+        @local_node_executables << LocalNodeExecutable.new(
+          action_path: local_action_path,
+          relative_path: relative_path,
+          field: field,
+          label: parsed.label,
+          line: value.start_line + 1
+        )
+      end
+    end
+  end
+
+  def normalized_node_executable_path(path)
+    return unless path.ascii_only?
+    return if path.empty? || path.start_with?("/") || path.end_with?("/")
+
+    segments = path.split("/", -1)
+    return unless segments.all? { |segment| safe_action_path_segment?(segment) }
+
+    normalized = segments.join("/")
+    normalized if normalized == path
+  end
+
+  def yaml_string_scalar?(scalar)
+    return true unless scalar.plain
+
+    loader = Psych::ClassLoader::Restricted.new([], [])
+    Psych::ScalarScanner.new(loader).tokenize(scalar.value).is_a?(String)
+  rescue Psych::DisallowedClass
+    false
   end
 
   def check_workflow_trigger_policy(parsed, root)
@@ -3278,6 +3369,7 @@ class RepositoryWorkflowSecurityChecker
       @buffer = +"".b
       @stderr_buffer = +"".b
       @blob_info = {}
+      @tree_contents = {}
       @closed = false
     rescue SystemCallError => error
       stdin_read&.close unless stdin_read&.closed?
@@ -3312,6 +3404,30 @@ class RepositoryWorkflowSecurityChecker
       end
 
       blob_info(object).last
+    end
+
+    def read_tree(object)
+      return @tree_contents.fetch(object) if @tree_contents.key?(object)
+
+      @budget.consume(:git_object_reads)
+      info = request_info(object)
+      raise Error, "Git object #{object.inspect} is missing" unless info
+
+      object_id, type, size = info
+      raise Error, "Git object #{object.inspect} has type #{type.inspect}, expected tree" unless type == "tree"
+
+      @budget.observe(:git_object_size, size)
+      @budget.consume(:git_object_bytes, size)
+      write_command("contents #{object}\n")
+      content_id, content_type, content_size = parse_header(read_line)
+      unless [content_id, content_type, content_size] == [object_id, type, size]
+        raise Error, "Git returned inconsistent metadata for object #{object.inspect}"
+      end
+      contents = read_exact(size)
+      terminator = read_exact(1)
+      raise Error, "Git returned an unterminated object #{object.inspect}" unless terminator == "\n"
+
+      @tree_contents[object] = contents
     end
 
     def object_type(object)
@@ -3488,6 +3604,7 @@ class RepositoryWorkflowSecurityChecker
   end
 
   CommittedYamlFile = Struct.new(:path, :label, :object, :workflow, :size, :budgeted, keyword_init: true)
+  CommittedNodeExecutable = Struct.new(:path, :object, :size, :mode, :field, :label, :line, keyword_init: true)
 
   attr_reader :errors, :budget
 
@@ -3506,6 +3623,7 @@ class RepositoryWorkflowSecurityChecker
     @object_only = object_only
     @local_action_policies = local_action_policies
     @errors = []
+    @committed_node_executables = []
   end
 
   def check
@@ -3551,6 +3669,7 @@ class RepositoryWorkflowSecurityChecker
 
     unless @object_only
       check_index_agreement(local_actions)
+      validate_worktree_node_executables
       worktree_checker = WorkflowSecurityChecker.new(
         @root,
         repository_directory: method(:committed_directory?),
@@ -3655,6 +3774,20 @@ class RepositoryWorkflowSecurityChecker
       return false
     end
     true
+  end
+
+  def head_tree_object
+    return @head_tree if @head_tree
+
+    tree_output, status = git("rev-parse", "--verify", "#{@head}^{tree}")
+    return git_failure("resolve HEAD tree", tree_output, status) unless status.success?
+
+    @head_tree = tree_output.chomp
+    unless /\A[0-9a-f]{40,64}\z/.match?(@head_tree) && @head_tree.length == @head.length
+      add_error("Git returned an invalid HEAD tree object name")
+      return
+    end
+    @head_tree
   end
 
   def committed_yaml_sources
@@ -3812,16 +3945,185 @@ class RepositoryWorkflowSecurityChecker
               source: source,
               workflow: false,
               candidate_size: size,
-              budgeted: true
+              budgeted: true,
+              local_action_path: action.path
             )],
             require_workflow: false
           )
           source = nil
+          validate_committed_node_executables(
+            checker.local_node_executables.select { |executable| executable.action_path == action.path },
+            action_entries,
+            prefix,
+            label
+          )
         end
       end
     end
   rescue BatchGitObjectReader::Error => error
     add_error("could not inspect local actions in the workflow commit: #{error.message}")
+  end
+
+  def validate_committed_node_executables(executables, action_entries, prefix, action_label)
+    executables.each do |executable|
+      target = "#{prefix}#{executable.relative_path}"
+      case_matches = action_entries.select do |_mode, _type, _object, path|
+        path.downcase == target.downcase
+      end
+      if case_matches.any? { |_mode, _type, _object, path| path != target }
+        add_error(
+          "#{executable.label}:#{executable.line} local Node action #{action_label} #{executable.field} " \
+          "path #{executable.relative_path.inspect} is case-ambiguous in the workflow commit"
+        )
+        next
+      end
+
+      entry = case_matches.find { |_mode, _type, _object, path| path == target }
+      unless entry
+        add_error(
+          "#{executable.label}:#{executable.line} local Node action #{action_label} #{executable.field} " \
+          "target #{target.inspect} is absent from the validated action tree"
+        )
+        next
+      end
+
+      mode, type, object, = entry
+      raw_mode, raw_object = committed_tree_entry(target)
+      unless %w[100644 100755].include?(mode) && type == "blob" &&
+             %w[100644 100755].include?(raw_mode) && raw_object == object
+        add_error(
+          "#{executable.label}:#{executable.line} local Node action #{action_label} #{executable.field} " \
+          "target #{target.inspect} is not a regular blob in the workflow commit"
+        )
+        next
+      end
+
+      size = object_reader.blob_size(object)
+      @committed_node_executables << CommittedNodeExecutable.new(
+        path: target,
+        object: object,
+        size: size,
+        mode: mode,
+        field: executable.field,
+        label: executable.label,
+        line: executable.line
+      )
+    end
+  end
+
+  def committed_tree_entry(path)
+    tree = head_tree_object
+    return unless tree
+
+    components = path.split("/", -1)
+    components.each_with_index do |component, index|
+      entry = raw_tree_entries(tree).find { |_mode, name, _object| name == component }
+      return unless entry
+
+      mode, _name, object = entry
+      return [mode, object] if index == components.length - 1
+      return unless mode == "40000"
+
+      tree = object
+    end
+    nil
+  end
+
+  def raw_tree_entries(object)
+    @raw_tree_entries ||= {}
+    return @raw_tree_entries.fetch(object) if @raw_tree_entries.key?(object)
+
+    contents = object_reader.read_tree(object)
+    object_bytes = @head.length / 2
+    offset = 0
+    entries = []
+    while offset < contents.bytesize
+      space = contents.index(" ", offset)
+      nul = space && contents.index("\0", space + 1)
+      object_end = nul && nul + 1 + object_bytes
+      unless space && nul && object_end <= contents.bytesize
+        raise BatchGitObjectReader::Error, "Git returned a malformed raw tree object"
+      end
+
+      mode = contents.byteslice(offset, space - offset)
+      name = contents.byteslice(space + 1, nul - space - 1)
+      object_name = contents.byteslice(nul + 1, object_bytes).unpack1("H*")
+      unless /\A[0-7]+\z/.match?(mode) && !name.empty? && !name.include?("/")
+        raise BatchGitObjectReader::Error, "Git returned an invalid raw tree entry"
+      end
+      entries << [mode, name, object_name]
+      offset = object_end
+    end
+    @raw_tree_entries[object] = entries
+  end
+
+  def validate_worktree_node_executables
+    @committed_node_executables.each do |executable|
+      validate_worktree_node_executable(executable)
+    end
+  end
+
+  def validate_worktree_node_executable(executable)
+    components = executable.path.split("/", -1)
+    handles = []
+    parent_fd = @root_directory.fileno
+
+    components.each_with_index do |component, index|
+      io = PosixOpenAt.open(parent_fd, component)
+      stat = io.stat
+      final = index == components.length - 1
+      expected_type = final ? :file? : :directory?
+      unless stat.public_send(expected_type)
+        add_error("local Node executable #{executable.path.inspect} is not a regular worktree file")
+        return
+      end
+      handles << [parent_fd, component, io, fingerprint(stat)]
+      parent_fd = io.fileno
+    end
+
+    file = handles.last.fetch(2)
+    opened = file.stat
+    contents = file.read(executable.size + 1)
+    after_read = file.stat
+    object = git_blob_object_id(contents, executable.object.length)
+    unless contents.bytesize == executable.size && fingerprint(opened) == fingerprint(after_read) && object == executable.object
+      add_error(
+        "#{executable.label}:#{executable.line} worktree local Node executable #{executable.path.inspect} " \
+        "does not match committed blob #{executable.object}"
+      )
+    end
+
+    handles.each do |directory_fd, component, original, expected_fingerprint|
+      current = PosixOpenAt.open(directory_fd, component)
+      unless fingerprint(current.stat) == expected_fingerprint && fingerprint(original.stat) == expected_fingerprint
+        add_error("worktree local Node executable #{executable.path.inspect} changed or was replaced during validation")
+        break
+      end
+    ensure
+      current&.close unless current&.closed?
+    end
+  rescue Errno::ELOOP
+    add_error("worktree local Node executable #{executable.path.inspect} is a symlink")
+  rescue Errno::ENOENT
+    add_error("worktree local Node executable #{executable.path.inspect} is missing")
+  rescue SystemCallError => error
+    add_error("worktree local Node executable #{executable.path.inspect} could not be inspected safely: #{error.message}")
+  ensure
+    handles&.reverse_each do |_directory_fd, _component, io, _fingerprint|
+      io.close unless io.closed?
+    end
+  end
+
+  def git_blob_object_id(contents, object_length)
+    digest = case object_length
+             when 40 then Digest::SHA1.new
+             when 64 then Digest::SHA256.new
+             else
+               raise ArgumentError, "unsupported Git object name length #{object_length}"
+             end
+    digest << "blob #{contents.bytesize}\0"
+    digest << contents
+    digest.hexdigest
   end
 
   def head_tree_entries_for(paths)

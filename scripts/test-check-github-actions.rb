@@ -3132,14 +3132,10 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
   def test_repository_check_accepts_a_committed_self_repository_action
     with_git_repository(workflow: workflow_with_local_action) do |root|
-      write_yaml(root, "actions/fixture/action.yml", <<~YAML)
-        name: fixture
-        description: fixture
-        runs:
-          using: node20
-          main: index.js
-      YAML
+      write_yaml(root, "actions/fixture/action.yml", node_action("main: index.js", "pre: scripts/pre.js", "post: scripts/post.js"))
       write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
+      write_yaml(root, "actions/fixture/scripts/pre.js", "console.log('pre')\n")
+      write_yaml(root, "actions/fixture/scripts/post.js", "console.log('post')\n")
       git_commit(root)
 
       assert_empty RepositoryWorkflowSecurityChecker.new(
@@ -3389,7 +3385,180 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       end
     end
   end
+  def test_repository_check_accepts_a_nested_node_action_with_contained_executables
+    with_git_repository(workflow: workflow_with_local_action("actions/parent")) do |root|
+      write_yaml(root, "actions/parent/action.yml", composite_action("actions/parent/child"))
+      write_yaml(root, "actions/parent/child/action.yml", node_action("main: dist/index.js"))
+      write_yaml(root, "actions/parent/child/dist/index.js", "console.log('nested')\n")
+      git_commit(root)
 
+      policies = TEST_LOCAL_ACTION_POLICIES.merge(
+        "actions/parent" => LOCAL_NO_INPUTS,
+        "actions/parent/child" => LOCAL_NO_INPUTS
+      )
+      assert_empty RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: policies
+      ).check
+    end
+  end
+
+  def test_repository_check_rejects_non_normalized_node_executable_paths
+    paths = [
+      "", "../../outside.js", "/tmp/outside.js", 'scripts\\main.js', 'C:\\payload.js', '\\\\server\\share.js',
+      "./index.js", "scripts/../index.js", "scripts//index.js", "index.js/",
+      "%2e%2e/outside.js", "scripts\u2215index.js", "caf\u00e9.js", "index.js\u0000tail"
+    ]
+
+    paths.each do |path|
+      with_git_repository(workflow: workflow_with_local_action) do |root|
+        literal = path.dump
+        write_yaml(root, "actions/fixture/action.yml", node_action("main: #{literal}"))
+        write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
+        git_commit(root)
+
+        errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+        assert_error errors, "Node action main is not a strictly normalized contained relative path"
+      end
+    end
+  end
+
+  def test_repository_check_validates_main_pre_and_post_independently
+    with_git_repository(workflow: workflow_with_local_action) do |root|
+      write_yaml(
+        root,
+        "actions/fixture/action.yml",
+        node_action("main: index.js", "pre: ../../pre.js", "post: C:\\post.js")
+      )
+      write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root).check
+
+      assert_error errors, "Node action pre is not a strictly normalized contained relative path"
+      assert_error errors, "Node action post is not a strictly normalized contained relative path"
+      refute errors.any? { |error| error.include?("Node action main") }, errors.join("\n")
+    end
+  end
+
+  def test_repository_check_rejects_missing_and_non_blob_node_executables
+    with_git_repository(workflow: workflow_with_local_action) do |root|
+      write_yaml(root, "actions/fixture/action.yml", node_action("main: missing.js"))
+      git_commit(root)
+
+      assert_error RepositoryWorkflowSecurityChecker.new(root).check, "is absent from the validated action tree"
+    end
+
+    with_git_repository(workflow: workflow_with_local_action) do |root|
+      write_yaml(root, "actions/fixture/action.yml", node_action("main: linked.js"))
+      write_yaml(root, "outside.js", "console.log('outside')\n")
+      FileUtils.mkdir_p(File.join(root, "actions/fixture"))
+      File.symlink("../../outside.js", File.join(root, "actions/fixture/linked.js"))
+      git_commit(root)
+
+      assert_error RepositoryWorkflowSecurityChecker.new(root).check, 'target "actions/fixture/linked.js" is not a regular blob'
+    end
+
+    with_git_repository(workflow: workflow_with_local_action) do |root|
+      write_yaml(root, "actions/fixture/action.yml", node_action("main: vendor"))
+      git_commit(root)
+      nested_head = git(root, "rev-parse", "HEAD").strip
+      git(root, "update-index", "--add", "--cacheinfo", "160000,#{nested_head},actions/fixture/vendor")
+      git(root, "commit", "--quiet", "-m", "add executable gitlink")
+
+      assert_error RepositoryWorkflowSecurityChecker.new(root).check, 'target "actions/fixture/vendor" is not a regular blob'
+    end
+
+    with_git_repository(workflow: workflow_with_local_action) do |root|
+      write_yaml(root, "actions/fixture/action.yml", node_action("main: index.js"))
+      write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
+      git_commit(root)
+      commit_with_node_executable_mode(root, "100664")
+
+      assert_error RepositoryWorkflowSecurityChecker.new(root).check, 'target "actions/fixture/index.js" is not a regular blob'
+    end
+  end
+
+  def test_repository_check_rejects_duplicate_wrong_type_alias_merge_and_case_ambiguous_fields
+    manifests = [
+      node_action("main: index.js", "main: other.js"),
+      node_action("main: [index.js]"),
+      node_action("main: null"),
+      <<~YAML,
+        name: fixture
+        description: fixture
+        shared: &shared
+          main: index.js
+        runs:
+          using: node20
+          <<: *shared
+      YAML
+      node_action("Main: index.js")
+    ]
+    expected = [
+      "is duplicated",
+      "must be a normalized relative path",
+      "must be a normalized relative path",
+      "YAML merge keys are not supported",
+      "ambiguous case"
+    ]
+
+    manifests.zip(expected).each do |manifest, message|
+      with_git_repository(workflow: workflow_with_local_action) do |root|
+        write_yaml(root, "actions/fixture/action.yml", manifest)
+        write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
+        write_yaml(root, "actions/fixture/other.js", "console.log('other')\n")
+        git_commit(root)
+
+        assert_error RepositoryWorkflowSecurityChecker.new(root).check, message
+      end
+    end
+  end
+
+  def test_repository_check_rejects_case_ambiguous_node_executable_target
+    with_git_repository(workflow: workflow_with_local_action) do |root|
+      write_yaml(root, "actions/fixture/action.yml", node_action("main: index.js"))
+      write_yaml(root, "actions/fixture/index.js", "console.log('exact')\n")
+      git_commit(root)
+      git(root, "config", "core.ignoreCase", "false")
+      alias_source = File.join(root, "case-alias-source")
+      File.write(alias_source, "console.log('alias')\n")
+      object = git(root, "hash-object", "-w", alias_source).strip
+      git(root, "update-index", "--add", "--cacheinfo", "100644,#{object},actions/fixture/INDEX.js")
+      git(root, "commit", "--quiet", "-m", "add case alias")
+
+      assert_error RepositoryWorkflowSecurityChecker.new(root).check, "is case-ambiguous in the workflow commit"
+    end
+  end
+
+  def test_repository_check_rejects_node_executable_swap_after_descriptor_read
+    with_git_repository(workflow: workflow_with_local_action) do |root|
+      path = File.join(root, "actions/fixture/index.js")
+      write_yaml(root, "actions/fixture/action.yml", node_action("main: index.js"))
+      write_yaml(root, "actions/fixture/index.js", "console.log('committed')\n")
+      git_commit(root)
+
+      swapped = false
+      trace = TracePoint.new(:call) do |event|
+        next unless event.defined_class == RepositoryWorkflowSecurityChecker
+        next unless event.method_id == :git_blob_object_id
+        next if swapped
+
+        trace.disable do
+          File.rename(path, "#{path}.committed")
+          File.write(path, "console.log('swapped')\n")
+          swapped = true
+        end
+      end
+      errors = trace.enable { RepositoryWorkflowSecurityChecker.new(root).check }
+
+      assert swapped
+      assert_error errors, "changed or was replaced during validation"
+    ensure
+      trace&.disable
+    end
+  end
   def test_repository_check_scans_committed_composite_action_steps
     with_git_repository(workflow: workflow_with_local_action) do |root|
       write_yaml(root, "actions/fixture/action.yml", <<~YAML)
@@ -3796,6 +3965,15 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     YAML
   end
 
+  def node_action(*run_lines)
+    <<~YAML + run_lines.map { |line| "  #{line}\n" }.join
+      name: fixture
+      description: fixture
+      runs:
+        using: node20
+    YAML
+  end
+
   def write_action_manifest(root, relative_path, name: "fixture")
     write_yaml(root, relative_path, <<~YAML)
       name: #{name}
@@ -3879,6 +4057,50 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     raise "git #{arguments.join(' ')} failed: #{stderr}" unless status.success?
 
     stdout
+  end
+
+  def git_with_input(root, *arguments, stdin_data:)
+    stdout, stderr, status = Open3.capture3(
+      { "LC_ALL" => "C", "PATH" => "/usr/bin:/bin" },
+      RepositoryWorkflowSecurityChecker::GIT,
+      "-C", root,
+      "-c", "core.hooksPath=/dev/null",
+      "-c", "user.name=Workflow Security Test",
+      "-c", "user.email=workflow-security@example.invalid",
+      *arguments,
+      stdin_data: stdin_data,
+      unsetenv_others: true,
+      binmode: true
+    )
+    raise "git #{arguments.join(' ')} failed: #{stderr}" unless status.success?
+
+    stdout
+  end
+
+  def commit_with_node_executable_mode(root, mode)
+    github = git(root, "rev-parse", "HEAD:.github").strip
+    manifest = git(root, "rev-parse", "HEAD:actions/fixture/action.yml").strip
+    executable = git(root, "rev-parse", "HEAD:actions/fixture/index.js").strip
+    fixture = write_raw_tree(root, [
+      ["100644", "action.yml", manifest],
+      [mode, "index.js", executable]
+    ])
+    actions = write_raw_tree(root, [["40000", "fixture", fixture]])
+    tree = write_raw_tree(root, [["40000", ".github", github], ["40000", "actions", actions]])
+    parent = git(root, "rev-parse", "HEAD").strip
+    commit = git_with_input(root, "commit-tree", tree, "-p", parent, stdin_data: "special mode\n").strip
+    git(root, "update-ref", "HEAD", commit)
+  end
+
+  def write_raw_tree(root, entries)
+    body = entries.sort_by { |_mode, name, _object| name.b }.each_with_object(+"".b) do |(mode, name, object), raw|
+      raw << "#{mode} #{name}\0".b << [object].pack("H*")
+    end
+    git_with_input(
+      root,
+      "hash-object", "-t", "tree", "--literally", "-w", "--stdin",
+      stdin_data: body
+    ).strip
   end
 
   def check_with_trace(root, method_name)

@@ -54,6 +54,11 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     }.freeze,
     job_environments: [].freeze
   ).freeze
+  OBJECT_NO_INPUTS = WorkflowSecurityChecker::LocalActionPolicy.new(
+    step_keys: %w[uses].freeze,
+    inputs: {}.freeze,
+    job_environments: [].freeze
+  ).freeze
   OBJECT_LOCAL_ACTION_POLICIES = { "actions/secure" => OBJECT_LOCAL_INPUTS }.freeze
 
   def test_accepts_unchanged_trust_anchors_and_push_only_workflows
@@ -335,6 +340,142 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
+  def test_object_only_checker_accepts_nested_node_action_executables_from_candidate_objects
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/local.yml", local_action_workflow("actions/parent"))
+      fixture.write("actions/parent/action.yml", composite_action_manifest("actions/parent/child"))
+      fixture.write("actions/parent/child/action.yml", node_action_manifest(
+        "main: dist/index.js", "pre: dist/pre.js", "post: dist/post.js"
+      ))
+      fixture.write("actions/parent/child/dist/index.js", "console.log('main')\n")
+      fixture.write("actions/parent/child/dist/pre.js", "console.log('pre')\n")
+      fixture.write("actions/parent/child/dist/post.js", "console.log('post')\n")
+
+      policies = OBJECT_LOCAL_ACTION_POLICIES.merge(
+        "actions/parent" => OBJECT_NO_INPUTS,
+        "actions/parent/child" => OBJECT_NO_INPUTS
+      )
+      assert_empty fixture.check_after_commit(local_action_policies: policies)
+    end
+  end
+
+  def test_object_only_checker_rejects_node_executable_path_escapes_and_ambiguities
+    paths = [
+      "", "../../outside.js", "/tmp/outside.js", 'scripts\\main.js', 'C:\\payload.js',
+      '\\\\server\\share.js', "./index.js", "scripts/../index.js", "scripts//index.js", "index.js/",
+      "%2e%2e/outside.js", "scripts\u2215index.js", "caf\u00e9.js", "index.js\u0000tail"
+    ]
+    paths.each do |path|
+      with_candidate do |fixture|
+        fixture.write(".github/workflows/local.yml", local_action_workflow)
+        fixture.write("actions/fixture/action.yml", node_action_manifest("main: #{path.dump}"))
+        fixture.write("actions/fixture/index.js", "console.log('fixture')\n")
+
+        assert_error fixture.check_after_commit, "Node action main is not a strictly normalized contained relative path"
+      end
+    end
+
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/local.yml", local_action_workflow)
+      fixture.write("actions/fixture/action.yml", node_action_manifest("Main: index.js"))
+      fixture.write("actions/fixture/index.js", "console.log('fixture')\n")
+
+      assert_error fixture.check_after_commit, "ambiguous case"
+    end
+  end
+
+  def test_object_only_checker_rejects_each_invalid_node_executable_field
+    manifests = [
+      node_action_manifest("main: index.js", "main: other.js"),
+      node_action_manifest("main: [index.js]"),
+      node_action_manifest("main: null"),
+      <<~YAML,
+        name: fixture
+        description: fixture
+        shared: &shared
+          main: index.js
+        runs:
+          using: node20
+          <<: *shared
+      YAML
+      node_action_manifest("main: index.js", "pre: ../../pre.js", "post: C:\\post.js")
+    ]
+    expected = [
+      ["is duplicated"],
+      ["must be a normalized relative path"],
+      ["must be a normalized relative path"],
+      ["YAML aliases are not supported", "YAML merge keys are not supported"],
+      ["Node action pre is not a strictly normalized", "Node action post is not a strictly normalized"]
+    ]
+
+    manifests.zip(expected).each do |manifest, messages|
+      with_candidate do |fixture|
+        fixture.write(".github/workflows/local.yml", local_action_workflow)
+        fixture.write("actions/fixture/action.yml", manifest)
+        fixture.write("actions/fixture/index.js", "console.log('fixture')\n")
+        fixture.write("actions/fixture/other.js", "console.log('other')\n")
+        errors = fixture.check_after_commit
+
+        messages.each { |message| assert_error errors, message }
+      end
+    end
+  end
+
+  def test_object_only_checker_rejects_missing_symlink_submodule_and_case_ambiguous_targets
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/local.yml", local_action_workflow)
+      fixture.write("actions/fixture/action.yml", node_action_manifest("main: missing.js"))
+
+      assert_error fixture.check_after_commit, "is absent from the validated action tree"
+    end
+
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/local.yml", local_action_workflow)
+      fixture.write("actions/fixture/action.yml", node_action_manifest("main: linked.js"))
+      fixture.write("outside.js", "console.log('outside')\n")
+      File.symlink("../../outside.js", File.join(fixture.root, "actions/fixture/linked.js"))
+
+      assert_error fixture.check_after_commit, "is not a regular blob"
+    end
+
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/local.yml", local_action_workflow)
+      fixture.write("actions/fixture/action.yml", node_action_manifest("main: vendor"))
+      fixture.commit
+      fixture.git("update-index", "--add", "--cacheinfo", "160000,#{fixture.head},actions/fixture/vendor")
+      fixture.git("commit", "--quiet", "-m", "add executable gitlink")
+      fixture.refresh_candidate_commit
+
+      assert_error fixture.check, "is not a regular blob"
+    end
+
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/local.yml", local_action_workflow)
+      fixture.write("actions/fixture/action.yml", node_action_manifest("main: index.js"))
+      fixture.write("actions/fixture/index.js", "console.log('fixture')\n")
+      fixture.commit
+      fixture.commit_node_executable_mode("100664")
+
+      assert_error fixture.check, "is not a regular blob"
+    end
+
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/local.yml", local_action_workflow)
+      fixture.write("actions/fixture/action.yml", node_action_manifest("main: index.js"))
+      fixture.write("actions/fixture/index.js", "console.log('exact')\n")
+      fixture.commit
+      fixture.git("config", "core.ignoreCase", "false")
+      alias_source = File.join(fixture.root, "case-alias-source")
+      File.write(alias_source, "console.log('alias')\n")
+      object = fixture.git("hash-object", "-w", alias_source).strip
+      fixture.git("update-index", "--add", "--cacheinfo", "100644,#{object},actions/fixture/INDEX.js")
+      fixture.git("commit", "--quiet", "-m", "add case alias")
+      fixture.refresh_candidate_commit
+
+      assert_error fixture.check, "is case-ambiguous in the workflow commit"
+    end
+  end
+
   def test_live_trusted_workflow_has_read_only_permissions_and_no_interpolation_or_secrets
     workflow = File.read(File.join(__dir__, "..", ".github/workflows/pr-workflow-security.yml"))
 
@@ -603,7 +744,38 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     YAML
     fixture.write("actions/secure/index.js", "console.log('secure fixture')\n")
   end
+  def local_action_workflow(path = "actions/fixture")
+    <<~YAML
+      name: local action
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: $/#{path}
+    YAML
+  end
 
+  def node_action_manifest(*run_lines)
+    <<~YAML + run_lines.map { |line| "  #{line}\n" }.join
+      name: fixture
+      description: fixture
+      runs:
+        using: node20
+    YAML
+  end
+
+  def composite_action_manifest(target)
+    <<~YAML
+      name: composite
+      description: fixture
+      runs:
+        using: composite
+        steps:
+          - uses: $/#{target}
+    YAML
+  end
   class LocalTrustedGitObjects < TrustedGitObjects
     def run(*arguments)
       stdout, stderr, status = BoundedGitCommand.run(
@@ -761,6 +933,25 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       @candidate_commit = head
     end
 
+    def refresh_candidate_commit
+      @candidate_commit = head
+    end
+
+    def commit_node_executable_mode(mode)
+      github = git("rev-parse", "HEAD:.github").strip
+      manifest = git("rev-parse", "HEAD:actions/fixture/action.yml").strip
+      executable = git("rev-parse", "HEAD:actions/fixture/index.js").strip
+      fixture = write_raw_tree([
+        ["100644", "action.yml", manifest],
+        [mode, "index.js", executable]
+      ])
+      actions = write_raw_tree([["40000", "fixture", fixture]])
+      tree = write_raw_tree([["40000", ".github", github], ["40000", "actions", actions]])
+      commit = git_with_input("commit-tree", tree, "-p", head, stdin_data: "special mode\n").strip
+      git("update-ref", "HEAD", commit)
+      refresh_candidate_commit
+    end
+
     def check_after_commit(**options)
       commit
       check(**options)
@@ -799,6 +990,34 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       raise "git #{arguments.join(' ')} failed: #{stderr}" unless status.success?
 
       stdout
+    end
+
+    def git_with_input(*arguments, stdin_data:)
+      stdout, stderr, status = Open3.capture3(
+        { "LC_ALL" => "C", "PATH" => "/usr/bin:/bin" },
+        RepositoryWorkflowSecurityChecker::GIT,
+        "-C", root,
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "user.name=Workflow Security Test",
+        "-c", "user.email=workflow-security@example.invalid",
+        *arguments,
+        stdin_data: stdin_data,
+        unsetenv_others: true,
+        binmode: true
+      )
+      raise "git #{arguments.join(' ')} failed: #{stderr}" unless status.success?
+
+      stdout
+    end
+
+    def write_raw_tree(entries)
+      body = entries.sort_by { |_mode, name, _object| name.b }.each_with_object(+"".b) do |(mode, name, object), raw|
+        raw << "#{mode} #{name}\0".b << [object].pack("H*")
+      end
+      git_with_input(
+        "hash-object", "-t", "tree", "--literally", "-w", "--stdin",
+        stdin_data: body
+      ).strip
     end
   end
 end
