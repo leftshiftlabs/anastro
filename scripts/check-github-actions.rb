@@ -743,6 +743,8 @@ class WorkflowSecurityChecker
   GITHUB_OWNER = /\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\z/
   GITHUB_REPOSITORY = /\A[A-Za-z0-9_.-]+\z/
   REMOTE_ACTION = /\A([^\/@\s]+)\/([^\/@\s]+)((?:\/[^\/@\s]+)*)@([^@\s]+)\z/
+  ACTION_PATH_SEGMENT = /\A[A-Za-z0-9_.-]+\z/
+  WINDOWS_RESERVED_PATH_SEGMENT = /\A(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\z)/i
   RUNTIME_VERSION_RULES = {
     "actions/setup-node" => ["node-version", "setup-node runtime"],
     "dtolnay/rust-toolchain" => ["toolchain", "Rust toolchain"]
@@ -1438,16 +1440,26 @@ class WorkflowSecurityChecker
     return unless GITHUB_OWNER.match?(owner) && GITHUB_REPOSITORY.match?(repository)
 
     path = match[3]
-    # A uses value is not a URL. Refuse percent escapes in action paths rather
-    # than guessing whether a later layer will treat them as literal or encoded.
-    return if path.include?("%")
+    path_segments = path.empty? ? [] : path.delete_prefix("/").split("/", -1)
+    return unless path_segments.all? { |segment| safe_action_path_segment?(segment) }
 
     RemoteActionReference.new(
       owner: owner,
       repository: repository,
-      path: path.empty? ? nil : path.delete_prefix("/"),
+      path: path_segments.empty? ? nil : path_segments.join("/"),
       ref: match[4]
     )
+  end
+
+  def safe_action_path_segment?(segment)
+    # The runner splits remote uses values on both slash forms, drops empty
+    # segments, and gives the remaining path to the host filesystem. Keep one
+    # portable spelling for each identity instead of inheriting those aliases.
+    return false unless ACTION_PATH_SEGMENT.match?(segment)
+    return false if segment == "." || segment == ".." || segment.end_with?(".")
+    return false if WINDOWS_RESERVED_PATH_SEGMENT.match?(segment)
+
+    true
   end
 
   def check_run_command(parsed, value)

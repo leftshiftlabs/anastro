@@ -316,7 +316,6 @@ class WorkflowSecurityCheckerTest < Minitest::Test
           steps:
             - uses: Actions/setup-node/Nested-Action@#{SHA} # v1.2.3
             - uses: DTOLNAY/rust-toolchain/Nested-Action@#{SHA} # v1.2.3
-            - uses: Actions/setup-node/Nеsted-Action@#{SHA} # v1.2.3
             - uses: ./Actions/setup-node
             - uses: ./DTOLNAY/rust-toolchain
             - uses: docker://alpine@sha256:#{DIGEST}
@@ -353,6 +352,85 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_equal references.length, errors.count { |error| error.include?("unsupported uses reference") }
   end
 
+  def test_rejects_ambiguous_remote_action_subpaths
+    references = [
+      "actions/setup-node/.@#{SHA}",
+      "actions/setup-node/foo/..@#{SHA}",
+      "DTOLNAY/rust-toolchain/.@#{SHA}",
+      "DtOlNaY/RuSt-ToOlChAiN/foo/..@#{SHA}",
+      "actions/setup-node/foo//bar@#{SHA}",
+      "actions/setup-node/foo\\bar@#{SHA}",
+      "actions/setup-node/%2e@#{SHA}",
+      "actions/setup-node/%2E%2E@#{SHA}",
+      "actions/setup-node/%2f@#{SHA}",
+      "actions/setup-node/%5c@#{SHA}",
+      "actions/setup-node/C:@#{SHA}",
+      "actions/setup-node/NUL@#{SHA}",
+      "actions/setup-node/com1.txt@#{SHA}",
+      "actions/setup-node/trailing.@#{SHA}",
+      "actions/setup-node/trailing @#{SHA}",
+      "actions/setup-node/control\u0001@#{SHA}",
+      "actions/setup-node/\u2024@#{SHA}",
+      "actions/setup-node/\uFF0E@#{SHA}",
+      "actions/setup-node/foo\u2215bar@#{SHA}",
+      "actions/setup-node/foo\u29F5bar@#{SHA}"
+    ]
+    steps = references.map { |reference| %Q{      - uses: #{reference.dump}\n} }.join
+    errors = check(<<~YAML)
+      name: ambiguous subpaths
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+      #{steps}
+    YAML
+
+    assert_equal references.length, errors.count { |error| error.include?("unsupported uses reference") }
+  end
+
+  def test_rejects_ambiguous_reusable_workflow_subpaths
+    references = [
+      "owner/repository/.github/workflows/../workflows/release.yml@#{SHA}",
+      "owner/repository/.github//workflows/release.yml@#{SHA}",
+      "owner/repository/.github\\workflows\\release.yml@#{SHA}",
+      "owner/repository/.github/workflows/release.yml.@#{SHA}",
+      "owner/repository/.github/workflows/r\u0435lease.yml@#{SHA}"
+    ]
+    jobs = references.each_with_index.map do |reference, index|
+      %Q{  call#{index}:\n    uses: #{reference.dump} # v1.2.3\n}
+    end.join
+    errors = check(<<~YAML)
+      name: ambiguous reusable workflows
+      on: push
+      permissions: { contents: read }
+      jobs:
+      #{jobs}
+    YAML
+
+    assert_equal references.length, errors.count { |error| error.include?("unsupported uses reference") }
+  end
+
+  def test_accepts_portable_case_sensitive_nested_action_and_workflow_paths
+    errors = check(<<~YAML)
+      name: portable nested paths
+      on: push
+      permissions: { contents: read }
+      jobs:
+        reusable:
+          uses: Owner/Repository/.github/workflows/Release_v1.yml@#{SHA} # v1.2.3
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: Owner/Repository/.github/actions/Nested-Action_1@#{SHA} # v1.2.3
+            - uses: ./Actions/setup-node
+            - uses: docker://alpine@sha256:#{DIGEST}
+    YAML
+
+    assert_empty errors
+  end
+
   def test_canonical_action_identity_does_not_fold_path_or_ref
     checker = WorkflowSecurityChecker.new(".")
     action = checker.send(
@@ -362,6 +440,16 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     assert_equal "owner/repo/Nested/Case-Sensitive", action.canonical_identity
     assert_equal "Feature/Case-Sensitive", action.ref
+  end
+
+  def test_canonical_action_identity_uses_the_validated_subpath
+    checker = WorkflowSecurityChecker.new(".")
+    action = checker.send(
+      :remote_action_reference,
+      "OwNeR/RePo/.github/actions/Nested-Action_1@#{SHA}"
+    )
+
+    assert_equal "owner/repo/.github/actions/Nested-Action_1", action.canonical_identity
   end
 
   def test_runtime_policy_does_not_canonicalize_input_names
