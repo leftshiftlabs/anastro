@@ -1,7 +1,7 @@
 //! The host agent and the guest agent (`anastro-guest`, PID 1's first child in
 //! every microVM). The guest agent listens on vsock port [`VSOCK_PORT`]; each
-//! connection carries one request, as a length-prefixed JSON frame (u32 big
-//! endian, then the JSON), and then frames of the response.
+//! connection carries one versioned, classified request header and its JSON
+//! body, then length-prefixed JSON frames of the response.
 
 use std::collections::BTreeMap;
 
@@ -10,6 +10,173 @@ use serde::{Deserialize, Serialize};
 use crate::ExecRequest;
 
 pub const VSOCK_PORT: u32 = 1024;
+
+/// Versioned host-to-guest request framing. Responses keep the ordinary
+/// length-prefixed JSON framing used by [`read_frame`] and [`write_frame`].
+pub const REQUEST_PROTOCOL_VERSION: u8 = 1;
+pub const REQUEST_HEADER_LEN: usize = 12;
+const REQUEST_MAGIC: [u8; 4] = *b"ANRQ";
+
+/// Extra bound for signal frames sent after an exec request. Initial requests
+/// retain the protocol's existing [`MAX_FRAME`] limit for every operation.
+pub const MAX_CONTROL_REQUEST: usize = 64 << 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GuestRequestClass {
+    Other = 0,
+    Filesystem = 1,
+}
+
+impl GuestRequestClass {
+    fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Other),
+            1 => Some(Self::Filesystem),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GuestRequestKind {
+    Ping = 1,
+    WorkspaceRead = 2,
+    WorkspaceReadBounded = 3,
+    WorkspaceWrite = 4,
+    WorkspaceRemove = 5,
+    Exec = 6,
+    AttachExec = 7,
+    Signal = 8,
+    Terminal = 9,
+    AttachTerminal = 10,
+    Close = 11,
+    Sync = 12,
+    WriteFile = 13,
+    Shutdown = 14,
+    Browser = 15,
+}
+
+impl GuestRequestKind {
+    fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Ping),
+            2 => Some(Self::WorkspaceRead),
+            3 => Some(Self::WorkspaceReadBounded),
+            4 => Some(Self::WorkspaceWrite),
+            5 => Some(Self::WorkspaceRemove),
+            6 => Some(Self::Exec),
+            7 => Some(Self::AttachExec),
+            8 => Some(Self::Signal),
+            9 => Some(Self::Terminal),
+            10 => Some(Self::AttachTerminal),
+            11 => Some(Self::Close),
+            12 => Some(Self::Sync),
+            13 => Some(Self::WriteFile),
+            14 => Some(Self::Shutdown),
+            15 => Some(Self::Browser),
+            _ => None,
+        }
+    }
+
+    pub fn class(self) -> GuestRequestClass {
+        match self {
+            Self::WorkspaceRead
+            | Self::WorkspaceReadBounded
+            | Self::WorkspaceWrite
+            | Self::WorkspaceRemove
+            | Self::Sync
+            | Self::WriteFile => GuestRequestClass::Filesystem,
+            Self::Ping
+            | Self::Exec
+            | Self::AttachExec
+            | Self::Signal
+            | Self::Terminal
+            | Self::AttachTerminal
+            | Self::Close
+            | Self::Shutdown
+            | Self::Browser => GuestRequestClass::Other,
+        }
+    }
+
+    pub fn max_body_len(self) -> usize {
+        MAX_FRAME
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestRequestHeader {
+    kind: GuestRequestKind,
+    body_len: usize,
+}
+
+impl GuestRequestHeader {
+    pub fn new(kind: GuestRequestKind, body_len: usize) -> std::io::Result<Self> {
+        if body_len > kind.max_body_len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{kind:?} request body of {body_len} bytes"),
+            ));
+        }
+        Ok(Self { kind, body_len })
+    }
+
+    pub fn kind(self) -> GuestRequestKind {
+        self.kind
+    }
+
+    pub fn class(self) -> GuestRequestClass {
+        self.kind.class()
+    }
+
+    pub fn body_len(self) -> usize {
+        self.body_len
+    }
+
+    pub fn encode(self) -> [u8; REQUEST_HEADER_LEN] {
+        let mut wire = [0u8; REQUEST_HEADER_LEN];
+        wire[..4].copy_from_slice(&REQUEST_MAGIC);
+        wire[4] = REQUEST_PROTOCOL_VERSION;
+        wire[5] = self.class() as u8;
+        wire[6] = self.kind as u8;
+        wire[7] = 0;
+        wire[8..].copy_from_slice(&(self.body_len as u32).to_be_bytes());
+        wire
+    }
+
+    pub fn decode(wire: [u8; REQUEST_HEADER_LEN]) -> std::io::Result<Self> {
+        let invalid =
+            |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        if wire[..4] != REQUEST_MAGIC {
+            return Err(invalid("bad guest request magic".into()));
+        }
+        if wire[4] != REQUEST_PROTOCOL_VERSION {
+            return Err(invalid(format!(
+                "unsupported guest request protocol {}",
+                wire[4]
+            )));
+        }
+        let class = GuestRequestClass::from_wire(wire[5])
+            .ok_or_else(|| invalid(format!("unknown guest request class {}", wire[5])))?;
+        let kind = GuestRequestKind::from_wire(wire[6])
+            .ok_or_else(|| invalid(format!("unknown guest request kind {}", wire[6])))?;
+        if class != kind.class() {
+            return Err(invalid(format!(
+                "guest request class {class:?} does not match {kind:?}"
+            )));
+        }
+        if wire[7] != 0 {
+            return Err(invalid("unsupported guest request flags".into()));
+        }
+        let body_len = u32::from_be_bytes(wire[8..].try_into().expect("four-byte length")) as usize;
+        Self::new(kind, body_len)
+    }
+
+    pub fn matches(self, request: &GuestRequest) -> bool {
+        self.kind == request.kind()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -108,6 +275,28 @@ pub enum GuestRequest {
     Browser,
 }
 
+impl GuestRequest {
+    pub fn kind(&self) -> GuestRequestKind {
+        match self {
+            Self::Ping => GuestRequestKind::Ping,
+            Self::WorkspaceRead { .. } => GuestRequestKind::WorkspaceRead,
+            Self::WorkspaceReadBounded { .. } => GuestRequestKind::WorkspaceReadBounded,
+            Self::WorkspaceWrite { .. } => GuestRequestKind::WorkspaceWrite,
+            Self::WorkspaceRemove { .. } => GuestRequestKind::WorkspaceRemove,
+            Self::Exec(_) => GuestRequestKind::Exec,
+            Self::AttachExec { .. } => GuestRequestKind::AttachExec,
+            Self::Signal { .. } => GuestRequestKind::Signal,
+            Self::Terminal { .. } => GuestRequestKind::Terminal,
+            Self::AttachTerminal { .. } => GuestRequestKind::AttachTerminal,
+            Self::Close { .. } => GuestRequestKind::Close,
+            Self::Sync => GuestRequestKind::Sync,
+            Self::WriteFile(_) => GuestRequestKind::WriteFile,
+            Self::Shutdown => GuestRequestKind::Shutdown,
+            Self::Browser => GuestRequestKind::Browser,
+        }
+    }
+}
+
 /// Adjacently tagged (`{"type": "exec", "body": {...}}`): an [`ExecEvent`]
 /// has a `type` of its own.
 ///
@@ -171,7 +360,9 @@ pub fn hybrid_connect_line(port: u32) -> String {
 }
 
 #[cfg(feature = "tokio")]
-pub use io::{read_frame, write_frame};
+pub use io::{
+    read_frame, read_request, read_request_body, read_request_header, write_frame, write_request,
+};
 
 #[cfg(feature = "tokio")]
 mod io {
@@ -180,7 +371,65 @@ mod io {
     use serde::{Serialize, de::DeserializeOwned};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-    use super::MAX_FRAME;
+    use super::{GuestRequest, GuestRequestHeader, MAX_FRAME, REQUEST_HEADER_LEN};
+
+    /// Reads and validates the bounded request header without allocating its
+    /// declared body. `None` is only a clean EOF before any header byte.
+    pub async fn read_request_header(
+        r: &mut (impl AsyncRead + Unpin),
+    ) -> io::Result<Option<GuestRequestHeader>> {
+        let mut wire = [0u8; REQUEST_HEADER_LEN];
+        match r.read_exact(&mut wire[..1]).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        r.read_exact(&mut wire[1..]).await?;
+        GuestRequestHeader::decode(wire).map(Some)
+    }
+
+    /// Reads a request body after its caller has admitted the header's class,
+    /// request count, and byte charge.
+    pub async fn read_request_body(
+        r: &mut (impl AsyncRead + Unpin),
+        header: GuestRequestHeader,
+    ) -> io::Result<GuestRequest> {
+        let mut body = vec![0; header.body_len()];
+        r.read_exact(&mut body).await?;
+        let request: GuestRequest = serde_json::from_slice(&body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !header.matches(&request) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "guest request header {:?} does not match {:?}",
+                    header.kind(),
+                    request.kind()
+                ),
+            ));
+        }
+        Ok(request)
+    }
+
+    pub async fn read_request(
+        r: &mut (impl AsyncRead + Unpin),
+    ) -> io::Result<Option<GuestRequest>> {
+        let Some(header) = read_request_header(r).await? else {
+            return Ok(None);
+        };
+        read_request_body(r, header).await.map(Some)
+    }
+
+    pub async fn write_request(
+        w: &mut (impl AsyncWrite + Unpin),
+        request: &GuestRequest,
+    ) -> io::Result<()> {
+        let body = serde_json::to_vec(request)?;
+        let header = GuestRequestHeader::new(request.kind(), body.len())?;
+        w.write_all(&header.encode()).await?;
+        w.write_all(&body).await?;
+        w.flush().await
+    }
 
     /// Reads one frame; `None` at a clean end of stream between frames.
     pub async fn read_frame<T: DeserializeOwned>(
@@ -295,5 +544,62 @@ mod tests {
         .unwrap();
         assert!(bounded.contains("workspace_read_bounded"));
         assert!(!bounded.contains(r#"\"type\":\"workspace_read\""#));
+    }
+
+    #[test]
+    fn request_header_checks_every_boundary_and_discriminator() {
+        for len in [0, 1, MAX_CONTROL_REQUEST, MAX_FRAME] {
+            let header = GuestRequestHeader::new(GuestRequestKind::Ping, len).unwrap();
+            assert_eq!(GuestRequestHeader::decode(header.encode()).unwrap(), header);
+        }
+        assert!(GuestRequestHeader::new(GuestRequestKind::Ping, MAX_FRAME + 1).is_err());
+        assert!(GuestRequestHeader::new(GuestRequestKind::Exec, MAX_FRAME + 1).is_err());
+
+        let valid = GuestRequestHeader::new(GuestRequestKind::WorkspaceWrite, 1)
+            .unwrap()
+            .encode();
+        for (index, value) in [(0, b'X'), (4, 2), (5, 0), (6, 0xff), (7, 1)] {
+            let mut malformed = valid;
+            malformed[index] = value;
+            assert!(
+                GuestRequestHeader::decode(malformed).is_err(),
+                "header byte {index} must be validated"
+            );
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn request_framing_rejects_truncation_and_kind_mismatch() {
+        let request = GuestRequest::WorkspaceRemove { path: "x".into() };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &request).await.unwrap();
+        assert!(matches!(
+            read_request(&mut wire.as_slice()).await.unwrap(),
+            Some(GuestRequest::WorkspaceRemove { path }) if path == "x"
+        ));
+
+        for cut in [
+            0,
+            1,
+            REQUEST_HEADER_LEN - 1,
+            REQUEST_HEADER_LEN,
+            wire.len() - 1,
+        ] {
+            let result = read_request(&mut &wire[..cut]).await;
+            if cut == 0 {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.is_err(), "cut at {cut} must be a truncated frame");
+            }
+        }
+
+        let body = serde_json::to_vec(&GuestRequest::Sync).unwrap();
+        let header = GuestRequestHeader::new(GuestRequestKind::Ping, body.len()).unwrap();
+        let mut mislabeled = header.encode().to_vec();
+        mislabeled.extend_from_slice(&body);
+        let error = read_request(&mut mislabeled.as_slice()).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("does not match"));
     }
 }

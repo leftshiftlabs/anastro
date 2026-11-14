@@ -12,7 +12,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use anastro_agent_proto::guest::{
-    GuestEvent, GuestRequest, VSOCK_PORT, hybrid_connect_line, read_frame, write_frame,
+    GuestEvent, GuestRequest, VSOCK_PORT, hybrid_connect_line, read_frame, write_request,
 };
 use anastro_agent_proto::{ExecEvent, ExecRequest};
 use anyhow::{Context, bail};
@@ -176,7 +176,7 @@ impl TestVm {
     /// A new connection to the agent, with `req` sent on it.
     pub async fn request(&self, req: &GuestRequest) -> anyhow::Result<Conn> {
         let mut conn = connect_hybrid(&self.vsock, VSOCK_PORT).await?;
-        write_frame(&mut conn, req).await?;
+        write_request(&mut conn, req).await?;
         let (r, w) = tokio::io::split(conn);
         Ok(Conn { r, w })
     }
@@ -219,7 +219,7 @@ pub struct Conn {
 
 impl Conn {
     pub async fn send(&mut self, req: &GuestRequest) -> anyhow::Result<()> {
-        Ok(write_frame(&mut self.w, req).await?)
+        Ok(write_request(&mut self.w, req).await?)
     }
 
     pub async fn recv(&mut self) -> anyhow::Result<Option<GuestEvent>> {

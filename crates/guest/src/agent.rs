@@ -19,7 +19,10 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_proto::guest::{GuestEvent, GuestRequest, WORKSPACE_READ_MAX, read_frame, write_frame};
+use agent_proto::guest::{
+    GuestEvent, GuestRequest, GuestRequestClass, WORKSPACE_READ_MAX, read_request_body,
+    read_request_header, write_frame,
+};
 use agent_proto::{ExecEvent, ExecRequest};
 use anastro_agent_proto as agent_proto;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -50,6 +53,109 @@ const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 /// blocking threads. Acquiring a slot never waits, so a stuck filesystem
 /// cannot grow an unbounded queue of more work behind it.
 const WORKSPACE_FILESYSTEM_LIMIT: usize = 4;
+
+/// Accepted sockets are bounded before a task is spawned. Header/body reads
+/// have a tighter limit so idle connections cannot consume all runtime work.
+const INGRESS_CONNECTION_LIMIT: usize = 64;
+const INGRESS_REQUEST_LIMIT: usize = 16;
+/// Charge twice the wire body for its receive buffer and deserialized values.
+const INGRESS_BYTE_LIMIT: usize = 64 << 20;
+const INGRESS_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const INGRESS_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct Ingress {
+    connections: Arc<tokio::sync::Semaphore>,
+    requests: Arc<tokio::sync::Semaphore>,
+    bytes: Arc<tokio::sync::Semaphore>,
+    header_timeout: Duration,
+    body_timeout: Duration,
+}
+
+impl Ingress {
+    fn new(connections: usize, requests: usize, bytes: usize) -> Self {
+        assert!(connections > 0);
+        assert!(requests > 0);
+        assert!(bytes > 0);
+        Self {
+            connections: Arc::new(tokio::sync::Semaphore::new(connections)),
+            requests: Arc::new(tokio::sync::Semaphore::new(requests)),
+            bytes: Arc::new(tokio::sync::Semaphore::new(bytes)),
+            header_timeout: INGRESS_HEADER_TIMEOUT,
+            body_timeout: INGRESS_BODY_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(mut self, header: Duration, body: Duration) -> Self {
+        self.header_timeout = header;
+        self.body_timeout = body;
+        self
+    }
+
+    fn try_connection(&self) -> Result<tokio::sync::OwnedSemaphorePermit, IngressError> {
+        self.connections
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| IngressError::Connections)
+    }
+
+    fn try_request(&self) -> Result<tokio::sync::OwnedSemaphorePermit, IngressError> {
+        self.requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| IngressError::Requests)
+    }
+
+    fn try_body(&self, body_len: usize) -> Result<tokio::sync::OwnedSemaphorePermit, IngressError> {
+        let charge = body_len
+            .checked_mul(2)
+            .filter(|&charge| charge <= INGRESS_BYTE_LIMIT)
+            .ok_or(IngressError::Bytes)?;
+        self.bytes
+            .clone()
+            .try_acquire_many_owned(charge as u32)
+            .map_err(|_| IngressError::Bytes)
+    }
+}
+
+impl Default for Ingress {
+    fn default() -> Self {
+        Self::new(
+            INGRESS_CONNECTION_LIMIT,
+            INGRESS_REQUEST_LIMIT,
+            INGRESS_BYTE_LIMIT,
+        )
+    }
+}
+
+#[derive(Debug)]
+enum IngressError {
+    Connections,
+    Requests,
+    Bytes,
+}
+
+impl std::fmt::Display for IngressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connections => "guest connection limit reached; retry later",
+            Self::Requests => "guest request limit reached; retry later",
+            Self::Bytes => "guest request byte limit reached; retry later",
+        })
+    }
+}
+
+/// At most this many bounded read responses may retain a source buffer or a
+/// serialized frame. The byte quota below bounds their source buffers; this
+/// separate limit also bounds empty responses and per-frame encoding memory.
+const WORKSPACE_READ_RESPONSE_LIMIT: usize = 8;
+
+/// Source bytes reserved by bounded workspace reads. A request reserves its
+/// full permitted size before it enters the filesystem and keeps the
+/// reservation through the last response frame. One maximum-sized request
+/// cannot consume the whole budget.
+const WORKSPACE_READ_RESPONSE_BYTES: usize = WORKSPACE_READ_MAX * 2;
 
 #[derive(Clone)]
 struct WorkspaceFilesystem {
@@ -103,6 +209,93 @@ impl Default for WorkspaceFilesystem {
     }
 }
 
+#[derive(Clone)]
+struct WorkspaceReadResponses {
+    slots: Arc<tokio::sync::Semaphore>,
+    bytes: Arc<tokio::sync::Semaphore>,
+}
+
+impl WorkspaceReadResponses {
+    fn new(slots: usize, byte_limit: usize) -> Self {
+        assert!(byte_limit > WORKSPACE_READ_MAX);
+        Self::with_limits(slots, byte_limit)
+    }
+
+    fn with_limits(slots: usize, byte_limit: usize) -> Self {
+        assert!(slots > 0);
+        assert!(byte_limit > 0);
+        assert!(byte_limit <= u32::MAX as usize);
+        assert!(byte_limit <= tokio::sync::Semaphore::MAX_PERMITS);
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            bytes: Arc::new(tokio::sync::Semaphore::new(byte_limit)),
+        }
+    }
+
+    fn try_reserve(
+        &self,
+        bytes: usize,
+    ) -> Result<WorkspaceReadResponsePermit, WorkspaceReadResponseError> {
+        // Both acquisitions are fail-fast. acquire_many is atomic, so a
+        // rejected request leaves no partial byte reservation or queued
+        // waiter that could fragment or starve the remaining capacity.
+        let bytes = u32::try_from(bytes).map_err(|_| WorkspaceReadResponseError::TooLarge)?;
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| WorkspaceReadResponseError::SlotsBusy)?;
+        let bytes = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(bytes)
+            .map_err(|_| WorkspaceReadResponseError::BytesBusy)?;
+        Ok(WorkspaceReadResponsePermit {
+            _slot: slot,
+            _bytes: bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn available_slots(&self) -> usize {
+        self.slots.available_permits()
+    }
+
+    #[cfg(test)]
+    fn available_bytes(&self) -> usize {
+        self.bytes.available_permits()
+    }
+}
+
+impl Default for WorkspaceReadResponses {
+    fn default() -> Self {
+        Self::new(WORKSPACE_READ_RESPONSE_LIMIT, WORKSPACE_READ_RESPONSE_BYTES)
+    }
+}
+
+struct WorkspaceReadResponsePermit {
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _bytes: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorkspaceReadResponseError {
+    SlotsBusy,
+    BytesBusy,
+    TooLarge,
+}
+
+impl std::fmt::Display for WorkspaceReadResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SlotsBusy | Self::BytesBusy => {
+                f.write_str("workspace read response capacity is busy; retry later")
+            }
+            Self::TooLarge => f.write_str("workspace read response reservation is too large"),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum WorkspaceFilesystemError {
     Busy,
@@ -137,6 +330,8 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
     let browser = Arc::new(Browser::new(BROWSER_PROFILE, browser_env()));
     let workspace_filesystem = WorkspaceFilesystem::default();
+    let ingress = Ingress::default();
+    let workspace_read_responses = WorkspaceReadResponses::default();
     #[cfg(target_os = "macos")]
     tokio::spawn(crate::gateway::run());
     tokio::spawn({
@@ -165,13 +360,27 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                 if peer.cid() != VMADDR_CID_HOST {
                     continue;
                 }
-                tokio::spawn(handle(
-                    stream,
-                    sessions.clone(),
-                    browser.clone(),
-                    workspace_filesystem.clone(),
-                    in_vm,
-                ));
+                let Ok(connection) = ingress.try_connection() else {
+                    continue;
+                };
+                let ingress = ingress.clone();
+                let sessions = sessions.clone();
+                let browser = browser.clone();
+                let workspace_filesystem = workspace_filesystem.clone();
+                let workspace_read_responses = workspace_read_responses.clone();
+                tokio::spawn(async move {
+                    let _connection = connection;
+                    handle(
+                        stream,
+                        sessions,
+                        browser,
+                        workspace_filesystem,
+                        workspace_read_responses,
+                        ingress,
+                        in_vm,
+                    )
+                    .await;
+                });
             }
         }
         Listen::Unix(path) => {
@@ -179,13 +388,27 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             let listener = tokio::net::UnixListener::bind(&path)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                tokio::spawn(handle(
-                    stream,
-                    sessions.clone(),
-                    browser.clone(),
-                    workspace_filesystem.clone(),
-                    in_vm,
-                ));
+                let Ok(connection) = ingress.try_connection() else {
+                    continue;
+                };
+                let ingress = ingress.clone();
+                let sessions = sessions.clone();
+                let browser = browser.clone();
+                let workspace_filesystem = workspace_filesystem.clone();
+                let workspace_read_responses = workspace_read_responses.clone();
+                tokio::spawn(async move {
+                    let _connection = connection;
+                    handle(
+                        stream,
+                        sessions,
+                        browser,
+                        workspace_filesystem,
+                        workspace_read_responses,
+                        ingress,
+                        in_vm,
+                    )
+                    .await;
+                });
             }
         }
     }
@@ -200,17 +423,66 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
     sessions: Sessions,
     browser: Arc<Browser>,
     workspace_filesystem: WorkspaceFilesystem,
+    workspace_read_responses: WorkspaceReadResponses,
+    ingress: Ingress,
     in_vm: bool,
 ) {
     let (mut r, mut w) = tokio::io::split(stream);
-    let req = match read_frame::<GuestRequest>(&mut r).await {
-        Ok(Some(req)) => req,
-        Ok(None) => return,
-        Err(e) => {
-            let _ = reply_error(&mut w, format!("bad request: {e}")).await;
+    let request_slot = match ingress.try_request() {
+        Ok(permit) => permit,
+        Err(error) => {
+            let _ = reply_error(&mut w, error).await;
             return;
         }
     };
+    let header =
+        match tokio::time::timeout(ingress.header_timeout, read_request_header(&mut r)).await {
+            Ok(Ok(Some(header))) => header,
+            Ok(Ok(None)) => return,
+            Ok(Err(error)) => {
+                let _ = reply_error(&mut w, format!("bad request: {error}")).await;
+                return;
+            }
+            Err(_) => {
+                let _ = reply_error(&mut w, "bad request: header timed out").await;
+                return;
+            }
+        };
+    let mut filesystem_permit = if header.class() == GuestRequestClass::Filesystem {
+        match workspace_filesystem.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                let _ = reply_error(&mut w, error).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let body_bytes = match ingress.try_body(header.body_len()) {
+        Ok(permit) => permit,
+        Err(error) => {
+            let _ = reply_error(&mut w, error).await;
+            return;
+        }
+    };
+    let req =
+        match tokio::time::timeout(ingress.body_timeout, read_request_body(&mut r, header)).await {
+            Ok(Ok(req)) => req,
+            Ok(Err(error)) => {
+                let _ = reply_error(&mut w, format!("bad request: {error}")).await;
+                return;
+            }
+            Err(_) => {
+                let _ = reply_error(&mut w, "bad request: body timed out").await;
+                return;
+            }
+        };
+    drop(request_slot);
+    let mut body_bytes = Some(body_bytes);
+    if header.class() == GuestRequestClass::Other {
+        drop(body_bytes.take());
+    }
     let result: io::Result<()> = async move {
         match req {
             GuestRequest::Ping => {
@@ -258,20 +530,25 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 }
             }
             GuestRequest::Sync => {
-                let permit = match workspace_filesystem.try_acquire() {
-                    Ok(permit) => permit,
-                    Err(error) => return reply_error(&mut w, error).await,
-                };
-                sync_workspace(&mut w, permit, sync_all).await
+                let permit = filesystem_permit
+                    .take()
+                    .expect("filesystem header acquired a permit");
+                let body_bytes = body_bytes.take().expect("filesystem body is reserved");
+                sync_workspace(&mut w, permit, move || {
+                    let _body_bytes = body_bytes;
+                    sync_all()
+                })
+                .await
             }
             GuestRequest::WriteFile(req) => {
-                let permit = match workspace_filesystem.try_acquire() {
-                    Ok(permit) => permit,
-                    Err(error) => return reply_error(&mut w, error).await,
-                };
+                let permit = filesystem_permit
+                    .take()
+                    .expect("filesystem header acquired a permit");
+                let body_bytes = body_bytes.take().expect("filesystem body is reserved");
                 let path = req.path.clone();
                 match permit
                     .run(move || {
+                        let _body_bytes = body_bytes;
                         crate::files::write(Path::new(WORKSPACE), &req).map_err(anyhow::Error::from)
                     })
                     .await
@@ -300,6 +577,8 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 Err(e) => reply_error(&mut w, e).await,
             },
             GuestRequest::WorkspaceRead { .. } => {
+                drop(filesystem_permit.take());
+                drop(body_bytes.take());
                 reply_error(
                     &mut w,
                     "unbounded workspace reads are unsupported; restart the host agent",
@@ -313,11 +592,16 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                         return reply_error(&mut w, "workspace read limit is too large").await;
                     }
                 };
-                let permit = match workspace_filesystem.try_acquire() {
-                    Ok(permit) => permit,
+                let response = match workspace_read_responses.try_reserve(max) {
+                    Ok(response) => response,
                     Err(error) => return reply_error(&mut w, error).await,
                 };
-                read_workspace_bounded(&mut w, permit, move || {
+                let permit = filesystem_permit
+                    .take()
+                    .expect("filesystem header acquired a permit");
+                let body_bytes = body_bytes.take().expect("filesystem body is reserved");
+                read_workspace_bounded(&mut w, permit, response, move || {
+                    let _body_bytes = body_bytes;
                     // Keep parent traversal, descriptor pinning, open, and
                     // read in one admitted operation.
                     crate::workspace_io::read_file(Path::new(WORKSPACE), &path, max)
@@ -329,12 +613,13 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 mode,
                 content,
             } => {
-                let permit = match workspace_filesystem.try_acquire() {
-                    Ok(permit) => permit,
-                    Err(error) => return reply_error(&mut w, error).await,
-                };
+                let permit = filesystem_permit
+                    .take()
+                    .expect("filesystem header acquired a permit");
+                let body_bytes = body_bytes.take().expect("filesystem body is reserved");
                 match permit
                     .run(move || {
+                        let _body_bytes = body_bytes;
                         crate::workspace_io::write_file(Path::new(WORKSPACE), &path, mode, &content)
                     })
                     .await
@@ -344,12 +629,15 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 }
             }
             GuestRequest::WorkspaceRemove { path } => {
-                let permit = match workspace_filesystem.try_acquire() {
-                    Ok(permit) => permit,
-                    Err(error) => return reply_error(&mut w, error).await,
-                };
+                let permit = filesystem_permit
+                    .take()
+                    .expect("filesystem header acquired a permit");
+                let body_bytes = body_bytes.take().expect("filesystem body is reserved");
                 match permit
-                    .run(move || crate::workspace_io::remove_file(Path::new(WORKSPACE), &path))
+                    .run(move || {
+                        let _body_bytes = body_bytes;
+                        crate::workspace_io::remove_file(Path::new(WORKSPACE), &path)
+                    })
                     .await
                 {
                     Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
@@ -405,12 +693,18 @@ async fn sync_workspace(
 async fn read_workspace_bounded(
     w: &mut (impl AsyncWrite + Unpin),
     permit: WorkspaceFilesystemPermit,
+    response: WorkspaceReadResponsePermit,
     operation: impl FnOnce() -> anyhow::Result<Vec<u8>> + Send + 'static,
 ) -> io::Result<()> {
-    match permit.run(operation).await {
+    match permit
+        .run(move || operation().map(|data| (data, response)))
+        .await
+    {
         // The blocking operation has returned and released its slot. Network
-        // backpressure must not consume workspace filesystem capacity.
-        Ok(data) => write_workspace_data(w, &data).await,
+        // backpressure must not consume workspace filesystem capacity. Keep
+        // the response reservation until all source bytes and the terminal
+        // frame have been transmitted.
+        Ok((data, _response)) => write_workspace_data(w, &data).await,
         Err(error) => reply_error(w, error).await,
     }
 }
@@ -870,13 +1164,18 @@ mod tests {
 
     use anastro_agent_proto::WriteFile;
     use anastro_agent_proto::guest::{
-        GuestEvent, GuestRequest, WORKSPACE_READ_CHUNK, read_frame, write_frame,
+        GuestEvent, GuestRequest, GuestRequestClass, GuestRequestHeader, GuestRequestKind,
+        MAX_FRAME, WORKSPACE_READ_CHUNK, WORKSPACE_READ_MAX, read_frame, read_request_body,
+        read_request_header, write_frame, write_request,
     };
+    use tokio::io::AsyncWriteExt;
     use tokio::time::timeout;
 
     use super::{
-        WORKSPACE_FILESYSTEM_LIMIT, WorkspaceFilesystem, WorkspaceFilesystemError, handle,
-        read_workspace_bounded, sync_workspace, write_workspace_data,
+        INGRESS_BYTE_LIMIT, Ingress, IngressError, WORKSPACE_FILESYSTEM_LIMIT,
+        WORKSPACE_READ_RESPONSE_BYTES, WORKSPACE_READ_RESPONSE_LIMIT, WorkspaceFilesystem,
+        WorkspaceFilesystemError, WorkspaceReadResponseError, WorkspaceReadResponses, handle,
+        read_workspace_bounded, sync_workspace,
     };
     use crate::browser::Browser;
     use crate::session::Sessions;
@@ -1229,14 +1528,102 @@ mod tests {
         assert_eq!(retained.load(Ordering::SeqCst), 0);
     }
 
+    #[test]
+    fn maximum_read_reservations_have_a_measurable_fail_fast_bound() {
+        const OVERLOAD: usize = 128;
+
+        let responses = WorkspaceReadResponses::default();
+        let first = responses
+            .try_reserve(WORKSPACE_READ_MAX)
+            .expect("first maximum response is admitted");
+        assert_eq!(
+            responses.available_bytes(),
+            WORKSPACE_READ_RESPONSE_BYTES - WORKSPACE_READ_MAX,
+            "one client cannot reserve all source-buffer bytes"
+        );
+        let second = responses
+            .try_reserve(WORKSPACE_READ_MAX)
+            .expect("second maximum response reaches the exact boundary");
+        assert_eq!(responses.available_bytes(), 0);
+        assert_eq!(
+            responses.available_slots(),
+            WORKSPACE_READ_RESPONSE_LIMIT - 2
+        );
+
+        for _ in 0..OVERLOAD {
+            assert!(matches!(
+                responses.try_reserve(WORKSPACE_READ_MAX),
+                Err(WorkspaceReadResponseError::BytesBusy)
+            ));
+            assert_eq!(responses.available_bytes(), 0);
+        }
+
+        drop(first);
+        drop(second);
+        assert_eq!(responses.available_bytes(), WORKSPACE_READ_RESPONSE_BYTES);
+        assert_eq!(responses.available_slots(), WORKSPACE_READ_RESPONSE_LIMIT);
+    }
+
+    #[test]
+    fn response_slots_and_bytes_are_independent_and_exact() {
+        let responses = WorkspaceReadResponses::with_limits(2, 10);
+        let first = responses.try_reserve(3).expect("first small read");
+        let second = responses.try_reserve(3).expect("second small read");
+        assert_eq!(responses.available_bytes(), 4);
+        assert!(matches!(
+            responses.try_reserve(0),
+            Err(WorkspaceReadResponseError::SlotsBusy)
+        ));
+        assert_eq!(responses.available_bytes(), 4);
+
+        drop(first);
+        drop(second);
+        let exact = responses.try_reserve(10).expect("exact byte boundary");
+        assert_eq!(responses.available_slots(), 1);
+        assert_eq!(responses.available_bytes(), 0);
+        assert!(matches!(
+            responses.try_reserve(1),
+            Err(WorkspaceReadResponseError::BytesBusy)
+        ));
+        assert_eq!(responses.available_slots(), 1);
+        drop(exact);
+
+        let small = responses.try_reserve(2).expect("mixed small read");
+        let large = responses.try_reserve(8).expect("mixed large read");
+        assert_eq!(responses.available_bytes(), 0);
+        drop((small, large));
+
+        let empty_one = responses.try_reserve(0).expect("first empty read");
+        let empty_two = responses.try_reserve(0).expect("second empty read");
+        assert!(matches!(
+            responses.try_reserve(0),
+            Err(WorkspaceReadResponseError::SlotsBusy)
+        ));
+        drop((empty_one, empty_two));
+        assert!(matches!(
+            responses.try_reserve(usize::MAX),
+            Err(WorkspaceReadResponseError::TooLarge)
+        ));
+        assert_eq!(responses.available_slots(), 2);
+        assert_eq!(responses.available_bytes(), 10);
+    }
+
     #[tokio::test]
     async fn workspace_read_frames_progress_in_order_and_end_once() {
         let data = (0..WORKSPACE_READ_CHUNK * 2 + 17)
             .map(|index| (index % 251) as u8)
             .collect::<Vec<_>>();
         let expected = data.clone();
+        let filesystem = WorkspaceFilesystem::new(1);
+        let permit = filesystem.try_acquire().expect("read is admitted");
+        let responses = WorkspaceReadResponses::with_limits(1, data.len());
+        let response_permit = responses
+            .try_reserve(data.len())
+            .expect("response is admitted");
         let (mut reader, mut writer) = tokio::io::duplex(4096);
-        let sender = tokio::spawn(async move { write_workspace_data(&mut writer, &data).await });
+        let sender = tokio::spawn(async move {
+            read_workspace_bounded(&mut writer, permit, response_permit, move || Ok(data)).await
+        });
 
         let mut received = Vec::new();
         let mut chunks = 0;
@@ -1265,16 +1652,29 @@ mod tests {
             .expect("workspace response written");
         assert_eq!(chunks, 3);
         assert_eq!(received, expected);
+        assert_eq!(responses.available_slots(), 1);
+        assert_eq!(responses.available_bytes(), expected.len());
+        assert!(
+            read_frame::<GuestEvent>(&mut reader)
+                .await
+                .expect("clean stream end")
+                .is_none(),
+            "the terminal frame is emitted exactly once"
+        );
     }
 
     #[tokio::test]
-    async fn read_slot_is_released_before_backpressured_response_and_abort() {
+    async fn filesystem_slot_is_released_before_backpressured_response_and_abort() {
         let filesystem = WorkspaceFilesystem::new(1);
         let permit = filesystem.try_acquire().expect("read is admitted");
+        let responses = WorkspaceReadResponses::with_limits(1, WORKSPACE_READ_CHUNK);
+        let response_permit = responses
+            .try_reserve(WORKSPACE_READ_CHUNK)
+            .expect("response is admitted");
         let data = vec![b'x'; WORKSPACE_READ_CHUNK];
         let (reader, mut writer) = tokio::io::duplex(1);
         let response = tokio::spawn(async move {
-            read_workspace_bounded(&mut writer, permit, move || Ok(data)).await
+            read_workspace_bounded(&mut writer, permit, response_permit, move || Ok(data)).await
         });
 
         timeout(Duration::from_secs(1), async {
@@ -1298,9 +1698,13 @@ mod tests {
             !response.is_finished(),
             "one-byte transport is backpressured"
         );
+        assert_eq!(responses.available_slots(), 0);
+        assert_eq!(responses.available_bytes(), 0);
 
         response.abort();
         assert!(response.await.unwrap_err().is_cancelled());
+        assert_eq!(responses.available_slots(), 1);
+        assert_eq!(responses.available_bytes(), WORKSPACE_READ_CHUNK);
         drop(reader);
         filesystem
             .try_acquire()
@@ -1308,6 +1712,129 @@ mod tests {
             .run(|| Ok(()))
             .await
             .expect("the slot remains usable");
+    }
+
+    #[tokio::test]
+    async fn partial_consumer_and_disconnect_release_the_response_reservation() {
+        let filesystem = WorkspaceFilesystem::new(1);
+        let responses = WorkspaceReadResponses::with_limits(1, WORKSPACE_READ_CHUNK * 2);
+        let response_permit = responses
+            .try_reserve(WORKSPACE_READ_CHUNK * 2)
+            .expect("response is admitted");
+        let data = vec![b'x'; WORKSPACE_READ_CHUNK * 2];
+        let (mut reader, mut writer) = tokio::io::duplex(4096);
+        let response = tokio::spawn(async move {
+            let permit = filesystem.try_acquire().expect("read is admitted");
+            read_workspace_bounded(&mut writer, permit, response_permit, move || Ok(data)).await
+        });
+
+        assert!(matches!(
+            read_frame::<GuestEvent>(&mut reader)
+                .await
+                .expect("valid first frame")
+                .expect("first frame"),
+            GuestEvent::WorkspaceDataChunk { .. }
+        ));
+        assert!(!response.is_finished(), "the second chunk is backpressured");
+        assert_eq!(responses.available_slots(), 0);
+        assert_eq!(responses.available_bytes(), 0);
+
+        drop(reader);
+        response
+            .await
+            .expect("response task")
+            .expect_err("a partial consumer disconnects");
+        assert_eq!(responses.available_slots(), 1);
+        assert_eq!(responses.available_bytes(), WORKSPACE_READ_CHUNK * 2);
+    }
+
+    #[tokio::test]
+    async fn timed_out_response_releases_quota_after_partial_write() {
+        let filesystem = WorkspaceFilesystem::new(1);
+        let responses = WorkspaceReadResponses::with_limits(1, WORKSPACE_READ_CHUNK);
+        let response_permit = responses
+            .try_reserve(WORKSPACE_READ_CHUNK)
+            .expect("response is admitted");
+        let data = vec![b'x'; WORKSPACE_READ_CHUNK];
+        let (_reader, mut writer) = tokio::io::duplex(1);
+        let permit = filesystem.try_acquire().expect("read is admitted");
+
+        timeout(
+            Duration::from_millis(25),
+            read_workspace_bounded(&mut writer, permit, response_permit, move || Ok(data)),
+        )
+        .await
+        .expect_err("the stalled response times out");
+        assert_eq!(responses.available_slots(), 1);
+        assert_eq!(responses.available_bytes(), WORKSPACE_READ_CHUNK);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_blocking_read_keeps_quota_until_the_worker_returns() {
+        let filesystem = WorkspaceFilesystem::new(1);
+        let responses = WorkspaceReadResponses::with_limits(1, 16);
+        let response_permit = responses.try_reserve(16).expect("response is admitted");
+        let gate = BlockingGate::new();
+        let worker_gate = gate.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (_reader, mut writer) = tokio::io::duplex(1);
+        let permit = filesystem.try_acquire().expect("read is admitted");
+        let response = tokio::spawn(async move {
+            read_workspace_bounded(&mut writer, permit, response_permit, move || {
+                started_tx.send(()).expect("test is listening");
+                worker_gate.wait();
+                Ok(vec![b'x'; 16])
+            })
+            .await
+        });
+        started_rx.await.expect("blocking read started");
+
+        response.abort();
+        assert!(response.await.unwrap_err().is_cancelled());
+        assert_eq!(responses.available_slots(), 0);
+        assert_eq!(responses.available_bytes(), 0);
+        assert!(matches!(
+            filesystem.try_acquire(),
+            Err(WorkspaceFilesystemError::Busy)
+        ));
+
+        gate.open();
+        timeout(Duration::from_secs(1), async {
+            while responses.available_slots() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the completed worker releases its response reservation");
+        assert_eq!(responses.available_bytes(), 16);
+    }
+
+    #[tokio::test]
+    async fn read_errors_and_worker_panics_release_response_quota() {
+        for panic in [false, true] {
+            let filesystem = WorkspaceFilesystem::new(1);
+            let responses = WorkspaceReadResponses::with_limits(1, 32);
+            let response_permit = responses.try_reserve(32).expect("response is admitted");
+            let (mut reader, mut writer) = tokio::io::duplex(4096);
+            let permit = filesystem.try_acquire().expect("read is admitted");
+            read_workspace_bounded(&mut writer, permit, response_permit, move || {
+                if panic {
+                    panic!("simulated read panic");
+                }
+                anyhow::bail!("simulated read error")
+            })
+            .await
+            .expect("error frame is written");
+            assert!(matches!(
+                read_frame::<GuestEvent>(&mut reader)
+                    .await
+                    .expect("valid error frame")
+                    .expect("error frame"),
+                GuestEvent::Error { .. }
+            ));
+            assert_eq!(responses.available_slots(), 1);
+            assert_eq!(responses.available_bytes(), 32);
+        }
     }
 
     #[tokio::test]
@@ -1351,6 +1878,315 @@ mod tests {
             .expect("the next write succeeds");
     }
 
+    #[test]
+    fn connection_request_and_byte_budgets_fail_fast_at_each_boundary() {
+        let ingress = Ingress::new(2, 2, INGRESS_BYTE_LIMIT);
+
+        let connection_a = ingress.try_connection().unwrap();
+        let connection_b = ingress.try_connection().unwrap();
+        assert!(matches!(
+            ingress.try_connection(),
+            Err(IngressError::Connections)
+        ));
+        drop(connection_a);
+        let connection_c = ingress.try_connection().unwrap();
+
+        let request_a = ingress.try_request().unwrap();
+        let request_b = ingress.try_request().unwrap();
+        assert!(matches!(ingress.try_request(), Err(IngressError::Requests)));
+        drop(request_a);
+        let request_c = ingress.try_request().unwrap();
+
+        let empty = ingress.try_body(0).unwrap();
+        assert_eq!(ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
+        let first = ingress.try_body(MAX_FRAME).unwrap();
+        assert_eq!(
+            ingress.bytes.available_permits(),
+            INGRESS_BYTE_LIMIT - 2 * MAX_FRAME
+        );
+        let second = ingress.try_body(MAX_FRAME).unwrap();
+        assert_eq!(ingress.bytes.available_permits(), 0);
+        assert!(matches!(ingress.try_body(1), Err(IngressError::Bytes)));
+        drop(first);
+        assert_eq!(ingress.bytes.available_permits(), 2 * MAX_FRAME);
+        let one = ingress.try_body(1).unwrap();
+        assert_eq!(ingress.bytes.available_permits(), 2 * MAX_FRAME - 2);
+
+        drop((connection_b, connection_c, request_b, request_c));
+        drop((empty, second, one));
+        assert_eq!(ingress.connections.available_permits(), 2);
+        assert_eq!(ingress.requests.available_permits(), 2);
+        assert_eq!(ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn many_partial_maximum_filesystem_frames_have_bounded_reservations() {
+        const CLIENTS: usize = 24;
+
+        let filesystem = WorkspaceFilesystem::default();
+        let ingress =
+            Ingress::default().with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+        let header = GuestRequestHeader::new(GuestRequestKind::WorkspaceWrite, MAX_FRAME)
+            .unwrap()
+            .encode();
+        let mut clients = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..CLIENTS {
+            let (mut client, server) = tokio::io::duplex(2048);
+            tasks.push(tokio::spawn(handle(
+                server,
+                Sessions::default(),
+                Arc::new(Browser::new("/unused", Vec::new())),
+                filesystem.clone(),
+                WorkspaceReadResponses::default(),
+                ingress.clone(),
+                false,
+            )));
+            client.write_all(&header).await.unwrap();
+            client.write_all(&[b'x'; 64]).await.unwrap();
+            clients.push(client);
+        }
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if filesystem.slots.available_permits() == WORKSPACE_FILESYSTEM_LIMIT - 2
+                    && ingress.bytes.available_permits() == 0
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("only two maximum frames hold the byte budget");
+        assert_eq!(
+            ingress.requests.available_permits(),
+            super::INGRESS_REQUEST_LIMIT - 2
+        );
+
+        drop(clients);
+        for task in tasks {
+            task.await.expect("request handler exits on EOF");
+        }
+        assert_eq!(
+            filesystem.slots.available_permits(),
+            WORKSPACE_FILESYSTEM_LIMIT
+        );
+        assert_eq!(
+            ingress.requests.available_permits(),
+            super::INGRESS_REQUEST_LIMIT
+        );
+        assert_eq!(ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn slowloris_eof_and_cancellation_release_every_reservation() {
+        let filesystem = WorkspaceFilesystem::new(1);
+        let ingress = Ingress::new(4, 4, INGRESS_BYTE_LIMIT)
+            .with_timeouts(Duration::from_millis(30), Duration::from_millis(30));
+
+        let (mut header_client, header_server) = tokio::io::duplex(4096);
+        let header_task = tokio::spawn(handle(
+            header_server,
+            Sessions::default(),
+            Arc::new(Browser::new("/unused", Vec::new())),
+            filesystem.clone(),
+            WorkspaceReadResponses::default(),
+            ingress.clone(),
+            false,
+        ));
+        let header_error = timeout(
+            Duration::from_secs(1),
+            read_frame::<GuestEvent>(&mut header_client),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            header_error,
+            GuestEvent::Error { message } if message.contains("header timed out")
+        ));
+        header_task.await.unwrap();
+
+        let request = GuestRequest::WorkspaceRemove { path: "x".into() };
+        let body = serde_json::to_vec(&request).unwrap();
+        let header = GuestRequestHeader::new(request.kind(), body.len())
+            .unwrap()
+            .encode();
+
+        let (mut body_client, body_server) = tokio::io::duplex(4096);
+        let body_task = tokio::spawn(handle(
+            body_server,
+            Sessions::default(),
+            Arc::new(Browser::new("/unused", Vec::new())),
+            filesystem.clone(),
+            WorkspaceReadResponses::default(),
+            ingress.clone(),
+            false,
+        ));
+        body_client.write_all(&header).await.unwrap();
+        body_client
+            .write_all(&body[..body.len() - 1])
+            .await
+            .unwrap();
+        let body_error = timeout(
+            Duration::from_secs(1),
+            read_frame::<GuestEvent>(&mut body_client),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            body_error,
+            GuestEvent::Error { message } if message.contains("body timed out")
+        ));
+        body_task.await.unwrap();
+
+        let long_ingress = Ingress::new(4, 4, INGRESS_BYTE_LIMIT)
+            .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+        let (mut cancel_client, cancel_server) = tokio::io::duplex(4096);
+        let cancel_task = tokio::spawn(handle(
+            cancel_server,
+            Sessions::default(),
+            Arc::new(Browser::new("/unused", Vec::new())),
+            filesystem.clone(),
+            WorkspaceReadResponses::default(),
+            long_ingress.clone(),
+            false,
+        ));
+        cancel_client.write_all(&header).await.unwrap();
+        cancel_client.write_all(&body[..1]).await.unwrap();
+        timeout(Duration::from_secs(1), async {
+            while filesystem.slots.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel_task.abort();
+        assert!(cancel_task.await.unwrap_err().is_cancelled());
+        assert_eq!(filesystem.slots.available_permits(), 1);
+        assert_eq!(long_ingress.requests.available_permits(), 4);
+        assert_eq!(long_ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
+
+        let (mut eof_client, eof_server) = tokio::io::duplex(4096);
+        let eof_task = tokio::spawn(handle(
+            eof_server,
+            Sessions::default(),
+            Arc::new(Browser::new("/unused", Vec::new())),
+            filesystem.clone(),
+            WorkspaceReadResponses::default(),
+            long_ingress.clone(),
+            false,
+        ));
+        eof_client.write_all(&header).await.unwrap();
+        eof_client.write_all(&body[..body.len() - 1]).await.unwrap();
+        drop(eof_client);
+        eof_task.await.unwrap();
+        assert_eq!(filesystem.slots.available_permits(), 1);
+        assert_eq!(long_ingress.requests.available_permits(), 4);
+        assert_eq!(long_ingress.bytes.available_permits(), INGRESS_BYTE_LIMIT);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn framed_ingress_read_cancellation_releases_independent_quotas_after_worker() {
+        const RESPONSE_BYTES: usize = 16;
+        const INGRESS_BYTES: usize = 1024;
+
+        let filesystem = WorkspaceFilesystem::new(1);
+        let responses = WorkspaceReadResponses::with_limits(1, RESPONSE_BYTES);
+        let ingress = Ingress::new(1, 1, INGRESS_BYTES);
+        let connection = ingress.try_connection().expect("connection is admitted");
+        let request_slot = ingress.try_request().expect("request is admitted");
+
+        let request = GuestRequest::WorkspaceReadBounded {
+            path: "input".into(),
+            max: RESPONSE_BYTES as u64,
+        };
+        let mut wire = Vec::new();
+        write_request(&mut wire, &request)
+            .await
+            .expect("versioned request frame");
+        let mut wire = wire.as_slice();
+        let header = read_request_header(&mut wire)
+            .await
+            .expect("valid request header")
+            .expect("request header");
+        assert_eq!(header.class(), GuestRequestClass::Filesystem);
+
+        let filesystem_permit = filesystem
+            .try_acquire()
+            .expect("filesystem request is admitted before its body");
+        let body_len = header.body_len();
+        let body_permit = ingress
+            .try_body(body_len)
+            .expect("request body is charged before allocation");
+        let parsed = read_request_body(&mut wire, header)
+            .await
+            .expect("request body matches its exact opcode");
+        assert!(wire.is_empty());
+        assert!(matches!(
+            parsed,
+            GuestRequest::WorkspaceReadBounded { max, .. }
+                if max == RESPONSE_BYTES as u64
+        ));
+        drop(request_slot);
+
+        let response_permit = responses
+            .try_reserve(RESPONSE_BYTES)
+            .expect("read response is admitted before allocation");
+        let gate = BlockingGate::new();
+        let worker_gate = gate.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (_reader, mut writer) = tokio::io::duplex(1);
+        let response = tokio::spawn(async move {
+            let _connection = connection;
+            read_workspace_bounded(&mut writer, filesystem_permit, response_permit, move || {
+                let _body_permit = body_permit;
+                started_tx.send(()).expect("test is listening");
+                worker_gate.wait();
+                Ok(vec![b'x'; RESPONSE_BYTES])
+            })
+            .await
+        });
+        started_rx.await.expect("blocking filesystem read started");
+
+        assert_eq!(filesystem.slots.available_permits(), 0);
+        assert_eq!(responses.available_slots(), 0);
+        assert_eq!(responses.available_bytes(), 0);
+        assert_eq!(ingress.connections.available_permits(), 0);
+        assert_eq!(ingress.requests.available_permits(), 1);
+        assert_eq!(
+            ingress.bytes.available_permits(),
+            INGRESS_BYTES - body_len * 2
+        );
+
+        response.abort();
+        assert!(response.await.unwrap_err().is_cancelled());
+        assert_eq!(ingress.connections.available_permits(), 1);
+        assert_eq!(filesystem.slots.available_permits(), 0);
+        assert_eq!(responses.available_bytes(), 0);
+        assert_eq!(
+            ingress.bytes.available_permits(),
+            INGRESS_BYTES - body_len * 2
+        );
+
+        gate.open();
+        timeout(Duration::from_secs(1), async {
+            while filesystem.slots.available_permits() == 0
+                || responses.available_slots() == 0
+                || ingress.bytes.available_permits() != INGRESS_BYTES
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("blocking worker releases filesystem, response, and body permits");
+        assert_eq!(responses.available_bytes(), RESPONSE_BYTES);
+    }
+
     async fn request(filesystem: WorkspaceFilesystem, request: GuestRequest) -> GuestEvent {
         let (mut client, server) = tokio::io::duplex(4096);
         let server = tokio::spawn(handle(
@@ -1358,9 +2194,11 @@ mod tests {
             Sessions::default(),
             Arc::new(Browser::new("/unused", Vec::new())),
             filesystem,
+            WorkspaceReadResponses::default(),
+            Ingress::default(),
             false,
         ));
-        write_frame(&mut client, &request)
+        write_request(&mut client, &request)
             .await
             .expect("write request");
         let event = timeout(
@@ -1390,6 +2228,11 @@ mod tests {
         let held = (0..WORKSPACE_FILESYSTEM_LIMIT)
             .map(|_| filesystem.try_acquire().expect("slot is available"))
             .collect::<Vec<_>>();
+
+        assert!(matches!(
+            request(filesystem.clone(), GuestRequest::Ping).await,
+            GuestEvent::Ready { .. }
+        ));
 
         let read = request(
             filesystem.clone(),

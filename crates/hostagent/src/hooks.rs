@@ -207,7 +207,7 @@ impl Shell for GuestShell {
                     timeout_secs: Some(timeout.as_secs().max(1)),
                     session: None,
                 };
-                guest::send(&mut stream, &GuestRequest::Exec(req)).await?;
+                guest::send_request(&mut stream, &GuestRequest::Exec(req)).await?;
                 let mut out = Ran::default();
                 loop {
                     match guest::recv::<_, GuestEvent>(&mut stream).await? {

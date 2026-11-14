@@ -5,7 +5,6 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anastro_agent_proto::{FileWritten, WriteFile};
 use data_encoding::BASE64;
@@ -28,10 +27,9 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 /// Replace `req.path` under `root` with `req.content`, unless it no longer
-/// holds what `expected_sha256` says. Without an expected hash, a symlink is
-/// written through if it stays in `root`. Conditional writes accept only a
-/// regular file reached without symlinks. The new contents go to a file beside
-/// it and are atomically installed with its mode, so nothing reads half a save.
+/// holds what `expected_sha256` says. Writes accept only a regular file reached
+/// without symlinks. The new contents go to a file beside it and are atomically
+/// installed with its mode, so nothing reads half a save.
 pub fn write(root: &Path, req: &WriteFile) -> io::Result<Outcome> {
     write_with(root, req, crate::workspace_io::write_file_if_hash)
 }
@@ -54,8 +52,8 @@ fn write_with(
     let data = BASE64
         .decode(req.content.as_bytes())
         .map_err(|e| invalid(format!("the contents aren't base64: {e}")))?;
-    let root = fs::canonicalize(root)?;
     if let Some(expected) = &req.expected_sha256 {
+        let root = fs::canonicalize(root)?;
         return match compare_and_write(&root, &req.path, expected, &data) {
             Ok(crate::workspace_io::ConditionalWrite::Written) => {
                 Ok(Outcome::Written(FileWritten {
@@ -72,60 +70,18 @@ fn write_with(
             ))),
         };
     }
-    let path = root.join(rel);
-    let target = match fs::canonicalize(&path) {
-        Ok(p) => p,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(&path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("{} links to nothing", req.path),
-                ));
-            }
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                return Err(invalid(format!("{} has no parent", req.path)));
-            };
-            fs::canonicalize(parent)?.join(name)
-        }
-        Err(e) => return Err(e),
-    };
-    if !target.starts_with(&root) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} links outside the workspace", req.path),
-        ));
-    }
-    let meta = match fs::metadata(&target) {
-        Ok(m) if m.is_dir() => return Err(invalid(format!("{} is a directory", req.path))),
-        Ok(m) => Some(m),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
-        return Err(invalid(format!("{} has no parent", req.path)));
-    };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = dir.join(format!(
-        ".{}.anastro-save-{}-{nanos}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let written = (|| {
-        fs::write(&tmp, &data)?;
-        if let Some(m) = &meta {
-            fs::set_permissions(&tmp, m.permissions())?;
-        }
-        fs::rename(&tmp, &target)
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    crate::workspace_io::write_file_unconditionally(root, &req.path, &data)
+        .map_err(anyhow_to_io)?;
     Ok(Outcome::Written(FileWritten {
         sha256: sha256_hex(&data),
     }))
+}
+
+fn anyhow_to_io(error: anyhow::Error) -> io::Error {
+    if let Some(source) = error.downcast_ref::<io::Error>() {
+        return io::Error::new(source.kind(), error.to_string());
+    }
+    io::Error::other(error)
 }
 
 #[cfg(test)]
@@ -258,7 +214,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.0.join("nothing"), d.0.join("dangling")).unwrap();
         assert_eq!(
             write(&d.0, &req("dangling", "x", None)).unwrap_err().kind(),
-            io::ErrorKind::NotFound
+            io::ErrorKind::PermissionDenied
         );
         assert!(
             fs::symlink_metadata(d.0.join("dangling"))
@@ -267,10 +223,15 @@ mod tests {
         );
         fs::write(d.0.join("src/target"), "before").unwrap();
         std::os::unix::fs::symlink("src/target", d.0.join("inside")).unwrap();
-        write(&d.0, &req("inside", "through", None)).unwrap();
+        assert_eq!(
+            write(&d.0, &req("inside", "through", None))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(
             fs::read_to_string(d.0.join("src/target")).unwrap(),
-            "through"
+            "before"
         );
         assert!(
             fs::symlink_metadata(d.0.join("inside"))

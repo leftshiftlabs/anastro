@@ -26,7 +26,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anastro_agent_proto::ExecEvent;
-use anastro_agent_proto::guest::{GuestEvent, GuestRequest, read_frame, write_frame};
+use anastro_agent_proto::guest::{
+    GuestEvent, GuestRequest, GuestRequestKind, MAX_CONTROL_REQUEST, read_request_body,
+    read_request_header, write_frame,
+};
+#[cfg(test)]
+use anastro_agent_proto::guest::{read_frame, write_request};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
@@ -504,7 +509,23 @@ where
     let (ftx, mut frames) = mpsc::channel(8);
     let reader = tokio::spawn(async move {
         loop {
-            let frame = read_frame::<GuestRequest>(&mut r).await;
+            let frame = match read_request_header(&mut r).await {
+                Ok(Some(header))
+                    if header.kind() == GuestRequestKind::Signal
+                        && header.body_len() <= MAX_CONTROL_REQUEST =>
+                {
+                    read_request_body(&mut r, header).await.map(Some)
+                }
+                Ok(Some(header)) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "only signal requests are valid on an exec connection, got {:?}",
+                        header.kind()
+                    ),
+                )),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
             let end = !matches!(frame, Ok(Some(_)));
             if ftx.send(frame).await.is_err() || end {
                 break;
@@ -863,7 +884,7 @@ mod tests {
         );
         let ev: GuestEvent = read_frame(&mut hr).await.unwrap().unwrap();
         assert!(matches!(ev, GuestEvent::Exec(ExecEvent::Stdout { .. })));
-        write_frame(&mut hw, &GuestRequest::Signal { signal: 2 })
+        write_request(&mut hw, &GuestRequest::Signal { signal: 2 })
             .await
             .unwrap();
         while fake.signals.lock().unwrap().is_empty() {

@@ -172,7 +172,7 @@ async fn exec(
         .clone();
     let stream = guest::connect(&m.vsock()).await.map_err(unreachable)?;
     let (rd, mut wr) = stream.into_split();
-    guest::send(&mut wr, &GuestRequest::Exec(req))
+    guest::send_request(&mut wr, &GuestRequest::Exec(req))
         .await
         .map_err(unreachable)?;
     m.touch();
@@ -195,7 +195,9 @@ async fn attach(
         stdout: from.stdout,
         stderr: from.stderr,
     };
-    guest::send(&mut wr, &req).await.map_err(unreachable)?;
+    guest::send_request(&mut wr, &req)
+        .await
+        .map_err(unreachable)?;
     let first = tokio::time::timeout(ATTACH_WAIT, guest::recv::<_, GuestEvent>(&mut rd))
         .await
         .map_err(|_| unreachable(anyhow::anyhow!("no answer to an attach")))?
@@ -256,7 +258,9 @@ fn stream_exec(
         loop {
             let event = tokio::select! {
                 Some(signal) = signals.recv() => {
-                    if let Err(e) = guest::send(&mut wr, &GuestRequest::Signal { signal }).await {
+                    if let Err(e) =
+                        guest::send_request(&mut wr, &GuestRequest::Signal { signal }).await
+                    {
                         tracing::warn!(machine = %m.id, error = format!("{e:#}"), "signalling an exec");
                     }
                     continue;
@@ -559,7 +563,9 @@ async fn terminal(
                 session: session.clone(),
                 offset,
             };
-            guest::send(&mut stream, &req).await.map_err(unreachable)?;
+            guest::send_request(&mut stream, &req)
+                .await
+                .map_err(unreachable)?;
             start = attached(&mut stream).await?;
             if start > offset {
                 notice = Some(format!(
@@ -581,7 +587,9 @@ async fn terminal(
                 env,
                 session: session.clone().filter(|_| kept),
             };
-            guest::send(&mut stream, &open).await.map_err(unreachable)?;
+            guest::send_request(&mut stream, &open)
+                .await
+                .map_err(unreachable)?;
             if kept {
                 start = attached(&mut stream).await?;
             }
@@ -666,7 +674,7 @@ async fn browser(
         .ok_or_else(|| Problem(StatusCode::BAD_REQUEST, "a browser needs Upgrade".into()))?;
     let m = running(&manager, id)?;
     let mut stream = guest::connect(&m.vsock()).await.map_err(unreachable)?;
-    guest::send(&mut stream, &GuestRequest::Browser)
+    guest::send_request(&mut stream, &GuestRequest::Browser)
         .await
         .map_err(unreachable)?;
     let answer = tokio::time::timeout(BROWSER_WAIT, guest::recv::<_, GuestEvent>(&mut stream))

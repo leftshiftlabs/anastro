@@ -7,11 +7,15 @@
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(test)]
+use anastro_agent_proto::guest::read_request;
 use anastro_agent_proto::guest::{
     GuestEvent, GuestRequest, MAX_FRAME, VSOCK_PORT, WORKSPACE_READ_CHUNK, WORKSPACE_READ_MAX,
+    write_request,
 };
 use anastro_agent_proto::{FileWritten, WriteFile};
 use anyhow::{Context, bail};
+#[cfg(test)]
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -55,13 +59,21 @@ pub async fn connect(socket: &Path) -> anyhow::Result<UnixStream> {
     Ok(stream)
 }
 
-pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, frame: &T) -> anyhow::Result<()> {
+#[cfg(test)]
+async fn send<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, frame: &T) -> anyhow::Result<()> {
     let json = serde_json::to_vec(frame)?;
     w.write_all(&u32::try_from(json.len())?.to_be_bytes())
         .await?;
     w.write_all(&json).await?;
     w.flush().await?;
     Ok(())
+}
+
+pub async fn send_request<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    request: &GuestRequest,
+) -> anyhow::Result<()> {
+    write_request(w, request).await.map_err(Into::into)
 }
 
 /// The next frame; `None` once the other side has closed the connection.
@@ -147,7 +159,7 @@ pub async fn ping(socket: &Path) -> anyhow::Result<String> {
 /// Its version, and whether it keeps sessions (§9.6).
 async fn ready(socket: &Path) -> anyhow::Result<(String, bool)> {
     let mut stream = tokio::time::timeout(Duration::from_secs(5), connect(socket)).await??;
-    send(&mut stream, &GuestRequest::Ping).await?;
+    send_request(&mut stream, &GuestRequest::Ping).await?;
     match tokio::time::timeout(Duration::from_secs(5), recv(&mut stream)).await?? {
         Some(GuestEvent::Ready { version, sessions }) => Ok((version, sessions)),
         other => bail!("the guest agent answered a ping with {other:?}"),
@@ -163,7 +175,7 @@ pub async fn sessions(socket: &Path) -> bool {
 /// One request answered by `Done`.
 async fn done(socket: &Path, req: &GuestRequest) -> anyhow::Result<()> {
     let mut stream = tokio::time::timeout(Duration::from_secs(5), connect(socket)).await??;
-    send(&mut stream, req).await?;
+    send_request(&mut stream, req).await?;
     match tokio::time::timeout(Duration::from_secs(5), recv(&mut stream)).await?? {
         Some(GuestEvent::Done) => Ok(()),
         Some(GuestEvent::Error { message }) => bail!("{message}"),
@@ -193,7 +205,7 @@ pub async fn signal(socket: &Path, signal: i32) -> anyhow::Result<()> {
 pub async fn sync(socket: &Path, timeout: Duration) -> anyhow::Result<()> {
     tokio::time::timeout(timeout, async {
         let mut stream = connect(socket).await?;
-        send(&mut stream, &GuestRequest::Sync).await?;
+        send_request(&mut stream, &GuestRequest::Sync).await?;
         match recv(&mut stream).await? {
             Some(GuestEvent::Done) => Ok(()),
             Some(GuestEvent::Error { message }) => bail!("the guest couldn't flush: {message}"),
@@ -223,7 +235,7 @@ pub async fn write_file(
 ) -> anyhow::Result<Written> {
     tokio::time::timeout(timeout, async {
         let mut stream = connect(socket).await?;
-        send(&mut stream, &GuestRequest::WriteFile(req.clone())).await?;
+        send_request(&mut stream, &GuestRequest::WriteFile(req.clone())).await?;
         match recv(&mut stream).await? {
             Some(GuestEvent::Written(w)) => Ok(Written::Done(w)),
             Some(GuestEvent::Conflict { sha256 }) => Ok(Written::Conflict(sha256)),
@@ -241,7 +253,7 @@ pub async fn write_file(
 /// Ask the guest to power off; returns once it has taken the request.
 pub async fn shutdown(socket: &Path) -> anyhow::Result<()> {
     let mut stream = tokio::time::timeout(Duration::from_secs(5), connect(socket)).await??;
-    send(&mut stream, &GuestRequest::Shutdown).await?;
+    send_request(&mut stream, &GuestRequest::Shutdown).await?;
     // It may power off before it answers.
     let _ = tokio::time::timeout(Duration::from_secs(5), recv::<_, GuestEvent>(&mut stream)).await;
     Ok(())
@@ -263,7 +275,7 @@ pub mod fake {
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::mpsc;
 
-    use super::{recv, send};
+    use super::{read_request, send};
 
     /// Each machine's sessions, by the directory its socket is in (the
     /// machine's ID): the guest's memory, which a live move carries to the
@@ -415,11 +427,9 @@ pub mod fake {
         if !direct && s.write_all(b"OK 1073741824\n").await.is_err() {
             return;
         }
-        let req = recv(&mut s)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(GuestRequest::Ping);
+        let Ok(Some(req)) = read_request(&mut s).await else {
+            return;
+        };
         let (r, mut w) = s.into_split();
         let error = |message: String| GuestEvent::Error { message };
         match req {
@@ -671,6 +681,8 @@ pub mod fake {
 mod tests {
     use std::io::Cursor;
 
+    use anastro_agent_proto::guest::{GuestRequestHeader, GuestRequestKind};
+
     use super::*;
 
     fn frame<T: Serialize>(value: &T) -> Vec<u8> {
@@ -795,6 +807,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_guest_rejects_a_request_protocol_version_mismatch() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("guest.sock");
+        let task = fake::serve_direct(&socket, || {});
+        let mut stream = connect(&socket).await.unwrap();
+        let body = serde_json::to_vec(&GuestRequest::Ping).unwrap();
+        let mut header = GuestRequestHeader::new(GuestRequestKind::Ping, body.len())
+            .unwrap()
+            .encode();
+        header[4] = header[4].wrapping_add(1);
+        stream.write_all(&header).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), recv::<_, GuestEvent>(&mut stream))
+                .await
+                .expect("version mismatch is rejected promptly");
+        assert!(
+            !matches!(result, Ok(Some(_))),
+            "a mismatched peer must not receive a fallback response"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn refuses_without_a_listener() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("vsock.sock");
@@ -830,7 +868,7 @@ mod tests {
         );
 
         let mut stream = connect(&socket).await.unwrap();
-        send(
+        send_request(
             &mut stream,
             &GuestRequest::WorkspaceRead {
                 path: "input".into(),
@@ -852,7 +890,7 @@ pub async fn workspace_read(socket: &Path, path: &str, max: usize) -> anyhow::Re
         "workspace read limit exceeds protocol maximum"
     );
     let mut stream = connect(socket).await?;
-    send(
+    send_request(
         &mut stream,
         &GuestRequest::WorkspaceReadBounded {
             path: path.into(),

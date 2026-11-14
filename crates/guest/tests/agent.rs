@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anastro_agent_proto::guest::{GuestEvent, GuestRequest, write_frame};
+use anastro_agent_proto::guest::{GuestEvent, GuestRequest, write_request};
 use anastro_agent_proto::{ExecEvent, ExecRequest};
 use anastro_guest::testvm::{Conn, ExecResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,7 +52,7 @@ impl Agent {
 
     async fn request(&self, req: &GuestRequest) -> Conn {
         let mut s = UnixStream::connect(&self.socket).await.unwrap();
-        write_frame(&mut s, req).await.unwrap();
+        write_request(&mut s, req).await.unwrap();
         let (r, w) = tokio::io::split(s);
         Conn { r, w }
     }

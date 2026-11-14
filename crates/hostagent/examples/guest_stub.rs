@@ -10,16 +10,20 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use anastro_agent_proto::ExecEvent;
-use anastro_agent_proto::guest::{GuestEvent, GuestRequest};
+use anastro_agent_proto::guest::{
+    GuestEvent, GuestRequest, GuestRequestHeader, REQUEST_HEADER_LEN,
+};
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 
-fn read<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> Option<T> {
-    let mut len = [0u8; 4];
-    r.read_exact(&mut len).ok()?;
-    let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+fn read_request(r: &mut impl Read) -> Option<GuestRequest> {
+    let mut wire = [0u8; REQUEST_HEADER_LEN];
+    r.read_exact(&mut wire).ok()?;
+    let header = GuestRequestHeader::decode(wire).ok()?;
+    let mut buf = vec![0u8; header.body_len()];
     r.read_exact(&mut buf).ok()?;
-    serde_json::from_slice(&buf).ok()
+    let request: GuestRequest = serde_json::from_slice(&buf).ok()?;
+    header.matches(&request).then_some(request)
 }
 
 fn write(out: &Out, event: &GuestEvent) {
@@ -33,7 +37,7 @@ fn write(out: &Out, event: &GuestEvent) {
 fn main() {
     let out: Out = Arc::new(Mutex::new(std::io::stdout()));
     let mut stdin = std::io::stdin();
-    let Some(req) = read::<GuestRequest>(&mut stdin) else {
+    let Some(req) = read_request(&mut stdin) else {
         return;
     };
     match req {
@@ -69,7 +73,7 @@ fn main() {
             };
             let pid = child.id().to_string();
             std::thread::spawn(move || {
-                while let Some(GuestRequest::Signal { signal }) = read(&mut stdin) {
+                while let Some(GuestRequest::Signal { signal }) = read_request(&mut stdin) {
                     let _ = Command::new("kill")
                         .arg(format!("-{signal}"))
                         .arg(&pid)

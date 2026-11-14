@@ -1,4 +1,4 @@
-use std::io::{Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
@@ -128,6 +128,297 @@ pub const WRITE_HASH_MAX: usize = 64 << 20;
 pub enum ConditionalWrite {
     Written,
     Conflict(Option<String>),
+}
+
+/// Atomically replace or create an editor-written regular file. Every lookup
+/// and mutation after opening `workspace` is relative to pinned directory
+/// descriptors. Symlinks and nested mounts are rejected rather than resolved.
+pub fn write_file_unconditionally(workspace: &Path, rel: &str, data: &[u8]) -> anyhow::Result<()> {
+    write_file_unconditionally_inner(workspace, rel, data, || {}, || {})
+}
+
+#[cfg(test)]
+fn write_file_unconditionally_for_test(
+    workspace: &Path,
+    rel: &str,
+    data: &[u8],
+    after_lookup: impl FnOnce(),
+    after_commit: impl FnOnce(),
+) -> anyhow::Result<()> {
+    write_file_unconditionally_inner(workspace, rel, data, after_lookup, after_commit)
+}
+
+fn write_file_unconditionally_inner<AfterLookup: FnOnce(), AfterCommit: FnOnce()>(
+    workspace: &Path,
+    rel: &str,
+    data: &[u8],
+    after_lookup: AfterLookup,
+    after_commit: AfterCommit,
+) -> anyhow::Result<()> {
+    let workspace = open_workspace(workspace)?;
+    let (parent, name) = open_parent_beneath(&workspace, rel)?;
+    let parent_stat = rustix::fs::fstat(&parent)?;
+    let initial = match stat_regular_at(&parent, &name, rel) {
+        Ok(stat) => Some(stat),
+        Err(error)
+            if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
+
+    after_lookup();
+    let mode = initial
+        .as_ref()
+        .map_or(0o666, |stat| stat.st_mode as u32 & 0o7777);
+    let (temporary, replacement) = create_editor_temporary(&parent, mode, initial.is_some(), data)?;
+
+    let commit = if initial.is_some() {
+        exchange(&parent, temporary.as_str(), &name)
+            .context("atomically replacing the editor write target")
+    } else {
+        create_without_replacing(&parent, temporary.as_str(), &name)
+            .context("atomically creating the editor write target")
+    };
+    if let Err(error) = commit {
+        unlink_if_same(&parent, temporary.as_str(), &replacement);
+        return Err(error);
+    }
+
+    after_commit();
+    let verify = (|| {
+        if let Some(initial) = &initial {
+            let displaced =
+                rustix::fs::statat(&parent, temporary.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            same_file(initial, &displaced)
+                .context("editor write target changed before the atomic replacement")?;
+        }
+        ensure_path_points_to_fd(&workspace, rel, &parent_stat, &replacement)?;
+        Ok(())
+    })();
+
+    if let Err(error) = verify {
+        if initial.is_some() {
+            rollback_editor_exchange(&parent, &name, temporary.as_str(), &replacement);
+        } else {
+            unlink_if_same(&parent, &name, &replacement);
+        }
+        return Err(error);
+    }
+
+    if let Some(initial) = &initial {
+        unlink_if_same(&parent, temporary.as_str(), initial);
+    }
+    Ok(())
+}
+
+fn open_workspace(workspace: &Path) -> anyhow::Result<OwnedFd> {
+    let flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    rustix::fs::open(workspace, flags, Mode::empty())
+        .with_context(|| format!("opening workspace {}", workspace.display()))
+}
+
+fn split_relative(rel: &str) -> anyhow::Result<(String, &str)> {
+    let parts: Vec<_> = rel.split('/').collect();
+    anyhow::ensure!(
+        !rel.starts_with('/')
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && *part != "." && *part != ".."),
+        "{rel:?} isn't inside the workspace"
+    );
+    let (&name, parents) = parts.split_last().expect("a valid path has a file name");
+    Ok((parents.join("/"), name))
+}
+
+fn open_parent_beneath(workspace: &OwnedFd, rel: &str) -> anyhow::Result<(OwnedFd, String)> {
+    let (parents, name) = split_relative(rel)?;
+    let parent = open_directory_beneath(workspace, &parents)?;
+    Ok((parent, name.to_owned()))
+}
+
+#[cfg(target_os = "linux")]
+fn open_directory_beneath(workspace: &OwnedFd, rel: &str) -> anyhow::Result<OwnedFd> {
+    use rustix::fs::ResolveFlags;
+
+    if rel.is_empty() {
+        return Ok(rustix::io::fcntl_dupfd_cloexec(workspace, 0)?);
+    }
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    rustix::fs::openat2(
+        workspace,
+        rel,
+        flags,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+    )
+    .context("opening editor write parent beneath the workspace")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_directory_beneath(workspace: &OwnedFd, rel: &str) -> anyhow::Result<OwnedFd> {
+    let root = rustix::fs::fstat(workspace)?;
+    let mut current = rustix::io::fcntl_dupfd_cloexec(workspace, 0)?;
+    if rel.is_empty() {
+        return Ok(current);
+    }
+    let flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    for component in rel.split('/') {
+        let next = rustix::fs::openat(&current, component, flags, Mode::empty())
+            .context("opening editor write parent beneath the workspace")?;
+        let stat = rustix::fs::fstat(&next)?;
+        anyhow::ensure!(
+            stat.st_dev == root.st_dev,
+            "editor write parent crosses a workspace mount boundary"
+        );
+        current = next;
+    }
+    Ok(current)
+}
+
+fn stat_regular_at(parent: &OwnedFd, name: &str, rel: &str) -> anyhow::Result<Stat> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::ResolveFlags;
+
+        let observed = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure_editor_target_regular(&observed, rel)?;
+        let pinned = rustix::fs::openat2(
+            parent,
+            name,
+            OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        )?;
+        let stat = rustix::fs::fstat(&pinned)?;
+        same_file(&observed, &stat).context("editor write target changed during mode lookup")?;
+        return Ok(stat);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure_editor_target_regular(&stat, rel)?;
+        anyhow::ensure!(
+            stat.st_dev == rustix::fs::fstat(parent)?.st_dev,
+            "editor write target crosses a workspace mount boundary"
+        );
+        Ok(stat)
+    }
+}
+
+fn ensure_editor_target_regular(stat: &Stat, rel: &str) -> anyhow::Result<()> {
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind == FileType::Directory {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, format!("{rel} is a directory")).into(),
+        );
+    }
+    if kind == FileType::Symlink {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("editor writes do not follow the symlink at {rel}"),
+        )
+        .into());
+    }
+    anyhow::ensure!(
+        kind == FileType::RegularFile,
+        "write target isn't a regular file"
+    );
+    Ok(())
+}
+
+fn create_editor_temporary(
+    parent: &OwnedFd,
+    mode: u32,
+    preserve_mode: bool,
+    data: &[u8],
+) -> anyhow::Result<(String, Stat)> {
+    static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..128 {
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(".anastro-editor-save-{}-{id}.tmp", std::process::id());
+        let fd = match rustix::fs::openat(
+            parent,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_bits_truncate(mode as _),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => return Err(error).context("creating a temporary editor file"),
+        };
+        let identity = rustix::fs::fstat(&fd).context("identifying a temporary editor file")?;
+        let result: anyhow::Result<Stat> = (|| {
+            let mut file = std::fs::File::from(fd);
+            file.write_all(data)?;
+            if preserve_mode {
+                rustix::fs::fchmod(&file, Mode::from_bits_truncate(mode as _))?;
+            }
+            file.sync_all().context("syncing a temporary editor file")?;
+            Ok(rustix::fs::fstat(&file)?)
+        })();
+        match result {
+            Ok(stat) => return Ok((name, stat)),
+            Err(error) => {
+                unlink_if_same(parent, name.as_str(), &identity);
+                return Err(error).context("writing a temporary editor file");
+            }
+        }
+    }
+    anyhow::bail!("cannot allocate a unique temporary editor-file name")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn create_without_replacing(parent: &OwnedFd, temporary: &str, name: &str) -> anyhow::Result<()> {
+    rustix::fs::renameat_with(
+        parent,
+        temporary,
+        parent,
+        name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn create_without_replacing(
+    _parent: &OwnedFd,
+    _temporary: &str,
+    _name: &str,
+) -> anyhow::Result<()> {
+    anyhow::bail!("atomic editor file creation is unsupported on this operating system")
+}
+
+fn ensure_path_points_to_fd(
+    workspace: &OwnedFd,
+    rel: &str,
+    expected_parent: &Stat,
+    expected_target: &Stat,
+) -> anyhow::Result<()> {
+    let (parent, name) = open_parent_beneath(workspace, rel)?;
+    same_object(expected_parent, &rustix::fs::fstat(&parent)?)
+        .context("editor write target parent changed while committing")?;
+    let target = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    same_file(expected_target, &target).context("editor write target path changed while committing")
+}
+
+fn unlink_if_same(parent: &OwnedFd, name: &str, expected: &Stat) {
+    if rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| same_file(expected, &stat).is_ok())
+    {
+        let _ = rustix::fs::unlinkat(parent, name, AtFlags::empty());
+    }
+}
+
+fn rollback_editor_exchange(parent: &OwnedFd, name: &str, temporary: &str, replacement: &Stat) {
+    let target_is_replacement = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| same_file(replacement, &stat).is_ok());
+    if target_is_replacement && exchange(parent, name, temporary).is_ok() {
+        unlink_if_same(parent, temporary, replacement);
+    }
 }
 
 /// Atomically replace a regular file only if its stable contents have the
@@ -411,18 +702,34 @@ fn read_bounded(fd: OwnedFd, stat: &Stat, max: usize) -> anyhow::Result<Vec<u8>>
         stat.st_size >= 0 && stat.st_size as u64 <= max as u64,
         "workspace input is too large (maximum {max} bytes)"
     );
-    let mut data = Vec::with_capacity(stat.st_size as usize);
-    let sentinel = u64::try_from(max)
-        .ok()
-        .and_then(|max| max.checked_add(1))
-        .context("workspace input limit is too large")?;
-    std::fs::File::from(fd)
-        .take(sentinel)
-        .read_to_end(&mut data)?;
+    // The caller reserves `max` response bytes before this allocation. Keep
+    // the Vec's capacity at that exact bound rather than letting read_to_end
+    // grow it geometrically past the reservation. A stack byte detects a file
+    // that grew after fstat without enlarging the response allocation.
+    let mut file = std::fs::File::from(fd);
+    let mut data = vec![0; max];
+    let mut read = 0;
+    while read < max {
+        match file.read(&mut data[read..]) {
+            Ok(0) => break,
+            Ok(bytes) => read += bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut sentinel = [0];
+    let grew = loop {
+        match file.read(&mut sentinel) {
+            Ok(bytes) => break bytes != 0,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
     anyhow::ensure!(
-        data.len() <= max,
+        !grew,
         "workspace input grew too large while reading (maximum {max} bytes)"
     );
+    data.truncate(read);
     Ok(data)
 }
 
@@ -588,9 +895,16 @@ mod tests {
     fn bounded_reads_accept_the_limit_and_reject_the_sentinel_byte() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("input"), vec![b'x'; 1024]).unwrap();
+        let exact = read_file_for_test(workspace.path(), "input", 1024).unwrap();
+        assert_eq!(exact, vec![b'x'; 1024]);
+        assert_eq!(exact.capacity(), 1024);
+        std::fs::write(workspace.path().join("input"), b"small").unwrap();
+        let small = read_file_for_test(workspace.path(), "input", 1024).unwrap();
+        assert_eq!(small, b"small");
         assert_eq!(
-            read_file_for_test(workspace.path(), "input", 1024).unwrap(),
-            vec![b'x'; 1024]
+            small.capacity(),
+            1024,
+            "the allocation matches the caller's response reservation"
         );
         std::fs::write(workspace.path().join("input"), vec![b'x'; 1025]).unwrap();
         assert!(
@@ -958,5 +1272,238 @@ mod tests {
         assert!(error.to_string().contains("path changed"), "{error}");
         assert_eq!(std::fs::read(&input).unwrap(), b"replacement");
         assert_eq!(std::fs::read(&moved).unwrap(), b"ours");
+    }
+
+    #[test]
+    fn unconditional_write_preserves_mode_and_replaces_only_the_workspace_hardlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("file");
+        let workspace_file = workspace.join("file");
+        std::fs::write(&outside_file, b"OUTSIDE").unwrap();
+        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o751)).unwrap();
+        std::fs::hard_link(&outside_file, &workspace_file).unwrap();
+
+        write_file_unconditionally(&workspace, "file", b"PWNED").unwrap();
+
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE");
+        assert_eq!(std::fs::read(&workspace_file).unwrap(), b"PWNED");
+        assert_eq!(
+            std::fs::metadata(&workspace_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o751
+        );
+        assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unconditional_write_parent_swap_rolls_back_without_touching_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let parent = workspace.join("parent");
+        let parked = workspace.join("parked-parent");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(parent.join("file"), b"ORIGINAL").unwrap();
+        std::fs::write(outside.join("file"), b"OUTSIDE").unwrap();
+
+        let error = write_file_unconditionally_for_test(
+            &workspace,
+            "parent/file",
+            b"PWNED",
+            || {
+                std::fs::rename(&parent, &parked).unwrap();
+                std::os::unix::fs::symlink(&outside, &parent).unwrap();
+            },
+            || {},
+        )
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("workspace")
+                || error.to_string().contains("parent")
+                || error.downcast_ref::<rustix::io::Errno>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(outside.join("file")).unwrap(), b"OUTSIDE");
+        assert_eq!(std::fs::read(parked.join("file")).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read_dir(&parked).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unconditional_write_missing_target_swap_fails_without_touching_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("file"), b"OUTSIDE").unwrap();
+
+        let error = write_file_unconditionally_for_test(
+            &workspace,
+            "file",
+            b"PWNED",
+            || std::os::unix::fs::symlink(outside.join("file"), workspace.join("file")).unwrap(),
+            || {},
+        )
+        .unwrap_err();
+
+        assert!(
+            error.downcast_ref::<rustix::io::Errno>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(outside.join("file")).unwrap(), b"OUTSIDE");
+        assert!(
+            std::fs::symlink_metadata(workspace.join("file"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unconditional_write_rejects_special_files_without_blocking() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .arg(workspace.path().join("fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _socket = UnixListener::bind(workspace.path().join("socket")).unwrap();
+        std::fs::create_dir(workspace.path().join("directory")).unwrap();
+        std::fs::write(workspace.path().join("regular"), b"original").unwrap();
+        std::os::unix::fs::symlink("regular", workspace.path().join("symlink")).unwrap();
+
+        let started = Instant::now();
+        for _ in 0..100 {
+            assert!(write_file_unconditionally(workspace.path(), "fifo", b"PWNED").is_err());
+        }
+        for name in ["socket", "directory", "symlink"] {
+            assert!(
+                write_file_unconditionally(workspace.path(), name, b"PWNED").is_err(),
+                "{name}"
+            );
+        }
+        assert!(write_file_unconditionally(Path::new("/dev"), "null", b"PWNED").is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read(workspace.path().join("regular")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
+    fn unconditional_write_does_not_overwrite_a_post_exchange_substitution() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside");
+        let input = workspace.join("input");
+        let moved = workspace.join("moved");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(&input, b"ORIGINAL").unwrap();
+        std::fs::write(outside.join("input"), b"OUTSIDE").unwrap();
+
+        let error = write_file_unconditionally_for_test(
+            &workspace,
+            "input",
+            b"PWNED",
+            || {},
+            || {
+                std::fs::rename(&input, &moved).unwrap();
+                std::os::unix::fs::symlink(outside.join("input"), &input).unwrap();
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("path changed"), "{error:#}");
+        assert_eq!(std::fs::read(outside.join("input")).unwrap(), b"OUTSIDE");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"PWNED");
+        assert!(std::fs::symlink_metadata(&input).unwrap().is_symlink());
+        let recovered_original = std::fs::read_dir(&workspace)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".anastro-editor-save-")
+            })
+            .expect("the displaced original is retained when rollback is unsafe");
+        assert_eq!(
+            std::fs::read(recovered_original.path()).unwrap(),
+            b"ORIGINAL"
+        );
+    }
+
+    #[test]
+    fn unconditional_write_parent_symlink_swap_stress_never_changes_outside() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let parent = workspace.join("parent");
+        let parked = workspace.join("parked-parent");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(parent.join("file"), b"ORIGINAL").unwrap();
+        std::fs::write(outside.join("file"), b"OUTSIDE").unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let attacker_stop = Arc::clone(&stop);
+        let attacker_parent = parent.clone();
+        let attacker_parked = parked.clone();
+        let attacker_outside = outside.clone();
+        let attacker = std::thread::spawn(move || {
+            while !attacker_stop.load(Ordering::Relaxed) {
+                if std::fs::rename(&attacker_parent, &attacker_parked).is_err() {
+                    std::thread::yield_now();
+                    continue;
+                }
+                if std::os::unix::fs::symlink(&attacker_outside, &attacker_parent).is_ok() {
+                    std::thread::yield_now();
+                    let _ = std::fs::remove_file(&attacker_parent);
+                }
+                let _ = std::fs::rename(&attacker_parked, &attacker_parent);
+            }
+            if std::fs::symlink_metadata(&attacker_parent).is_ok_and(|meta| meta.is_symlink()) {
+                let _ = std::fs::remove_file(&attacker_parent);
+            }
+            if attacker_parked.exists() && !attacker_parent.exists() {
+                std::fs::rename(&attacker_parked, &attacker_parent).unwrap();
+            }
+        });
+
+        for _ in 0..4096 {
+            let _ = write_file_unconditionally(&workspace, "parent/file", b"PWNED");
+        }
+        stop.store(true, Ordering::Relaxed);
+        attacker.join().unwrap();
+
+        assert_eq!(std::fs::read(outside.join("file")).unwrap(), b"OUTSIDE");
+        let real_parent = if parent.is_dir() { &parent } else { &parked };
+        assert!(std::fs::read_dir(real_parent).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".anastro-editor-save-")
+        }));
     }
 }
