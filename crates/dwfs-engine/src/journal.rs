@@ -182,7 +182,7 @@ pub(crate) struct JournalPut {
 
 impl JournalPut {
     fn validate(&self) -> Result<()> {
-        validate_put(&self.key, self.val.as_deref())
+        validate_put(self.local, &self.key, self.val.as_deref())
     }
 }
 
@@ -253,13 +253,147 @@ impl PutBatchSize {
     }
 }
 
-fn validate_put(key: &[u8], val: Option<&[u8]>) -> Result<()> {
+fn validate_put(local: bool, key: &[u8], val: Option<&[u8]>) -> Result<()> {
     key::validate(key)?;
-    if key.first() == Some(&key::INODE) && key::checked_ino(key)? == u64::MAX {
-        return Err(Error::corrupt("inode key cannot advance the inode counter"));
+    let ino = key::checked_ino(key)?;
+    if !(crate::model::ROOT_INO..u64::MAX).contains(&ino) {
+        return Err(Error::corrupt("metadata key has an invalid inode number"));
     }
     if let Some(val) = val {
-        Entry::decode(key, val)?;
+        validate_entry(local, key, &Entry::decode(key, val)?)?;
+    }
+    Ok(())
+}
+
+/// Semantic checks on persisted entries that are also enforced by the live
+/// mutation API. Keep these beside put admission so every journal writer and
+/// replay path goes through the same constraints.
+fn validate_entry(local: bool, key: &[u8], entry: &Entry) -> Result<()> {
+    use crate::model::{
+        BLOCK_LIST_MAX, BLOCK_SIZE, BlockRef, Data, INLINE_MAX, Kind, Layer, NAME_MAX, ROOT_INO,
+        XATTR_VALUE_MAX,
+    };
+
+    fn validate_block_ref(block: &BlockRef) -> Result<()> {
+        if block.len == 0 || u64::from(block.len) > BLOCK_SIZE {
+            return Err(Error::corrupt("invalid block length"));
+        }
+        if let Some(hint) = block.hint
+            && hint
+                .offset
+                .checked_add(u64::from(block.len) + crate::crypto::TAG_LEN as u64)
+                .is_none()
+        {
+            return Err(Error::corrupt("block pack hint overflows"));
+        }
+        Ok(())
+    }
+
+    match entry {
+        Entry::Inode(inode) => {
+            let ino = key::checked_ino(key)?;
+            let layer_matches_map = matches!(
+                (local, &inode.layer),
+                (true, Layer::Local) | (false, Layer::Shared | Layer::Platform(_))
+            );
+            if !layer_matches_map {
+                return Err(Error::corrupt("inode layer does not match journal map"));
+            }
+            if inode.mode & !0o777 != 0 {
+                return Err(Error::corrupt("invalid inode metadata"));
+            }
+            if inode.kind == Kind::File && inode.size > crate::volume::MAX_FILE_SIZE {
+                return Err(Error::corrupt("file exceeds live size limit"));
+            }
+            match (&inode.kind, &inode.data) {
+                (Kind::File, Data::Inline(data))
+                    if data.len() > INLINE_MAX as usize || data.len() as u64 > inode.size =>
+                {
+                    return Err(Error::corrupt("oversized inline file data"));
+                }
+                (Kind::File, Data::Blocks(blocks)) => {
+                    if blocks.len() > BLOCK_LIST_MAX
+                        || blocks.len() as u64 > inode.size.div_ceil(BLOCK_SIZE)
+                    {
+                        return Err(Error::corrupt("oversized inline block list"));
+                    }
+                    for block in blocks.iter().flatten() {
+                        validate_block_ref(block)?;
+                    }
+                }
+                (Kind::Symlink, Data::Inline(target))
+                    if target.is_empty()
+                        || target.len() > crate::volume::SYMLINK_MAX
+                        || target.len() as u64 != inode.size =>
+                {
+                    return Err(Error::corrupt("invalid symlink target"));
+                }
+                (Kind::Symlink, Data::Blocks(_) | Data::External) => {
+                    return Err(Error::corrupt("symlink has block data"));
+                }
+                (Kind::Dir, Data::Inline(data)) if inode.size != 0 || !data.is_empty() => {
+                    return Err(Error::corrupt("directory contains file data"));
+                }
+                (Kind::Dir, Data::Blocks(_) | Data::External) => {
+                    return Err(Error::corrupt("directory has file data"));
+                }
+                (Kind::Fifo | Kind::Socket, _) => {
+                    return Err(Error::corrupt("ephemeral inode was persisted"));
+                }
+                _ => {}
+            }
+            if ino == ROOT_INO {
+                if inode.kind != Kind::Dir || inode.parent != 1 || !inode.name.is_empty() {
+                    return Err(Error::corrupt("invalid root inode metadata"));
+                }
+            } else if inode.kind == Kind::Dir {
+                if inode.parent < ROOT_INO || inode.parent == u64::MAX {
+                    return Err(Error::corrupt("directory has an invalid parent"));
+                }
+                crate::names::validate(&inode.name)
+                    .map_err(|_| Error::corrupt("directory has an invalid name"))?;
+            } else if inode.parent != 0 || !inode.name.is_empty() || inode.nlink == 0 {
+                return Err(Error::corrupt("non-directory has invalid path metadata"));
+            }
+        }
+        Entry::Dirent(dirent)
+            if dirent.ino < ROOT_INO || dirent.ino == u64::MAX || key::ino(key) < ROOT_INO =>
+        {
+            return Err(Error::corrupt("invalid directory entry inode"));
+        }
+        Entry::Norm(canon) => {
+            let name = key::rest(key);
+            crate::names::validate(name).map_err(|_| Error::corrupt("invalid normalized name"))?;
+            crate::names::validate(canon).map_err(|_| Error::corrupt("invalid canonical name"))?;
+            if crate::names::nfc(canon).as_deref() != Some(name) {
+                return Err(Error::corrupt(
+                    "normalized name does not match canonical name",
+                ));
+            }
+        }
+        Entry::Xattr(value) if value.len() > XATTR_VALUE_MAX => {
+            return Err(Error::corrupt("oversized xattr value"));
+        }
+        Entry::Block(block) => {
+            if key::block_index(key) >= crate::volume::MAX_FILE_SIZE.div_ceil(BLOCK_SIZE) {
+                return Err(Error::corrupt("block index exceeds live file size limit"));
+            }
+            validate_block_ref(block)?;
+        }
+        _ => {}
+    }
+    match key.first() {
+        Some(&key::DIRENT) | Some(&key::NORM) => {
+            crate::names::validate(key::rest(key))
+                .map_err(|_| Error::corrupt("invalid directory name"))?;
+        }
+        Some(&key::XATTR) => {
+            let name = key::rest(key);
+            if name.is_empty() || name.len() > NAME_MAX {
+                return Err(Error::corrupt("invalid xattr name"));
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -310,18 +444,32 @@ impl Rec {
     /// shapes and atomic-batch limits cannot drift.
     fn validate_contents(&self) -> Result<()> {
         match self {
-            Rec::Header { .. }
-            | Rec::Dirty { .. }
-            | Rec::Truncate { .. }
-            | Rec::Sealed { .. }
-            | Rec::Epoch { .. } => Ok(()),
-            Rec::Put { key, val, .. } => validate_put(key, val.as_deref()),
+            Rec::Header { .. } | Rec::Sealed { .. } | Rec::Epoch { .. } => Ok(()),
+            Rec::Dirty { ino, idx } => validate_data_position(*ino, *idx, false, "dirty block"),
+            Rec::Truncate { ino, from } => {
+                validate_data_position(*ino, *from, true, "dirty truncation")
+            }
+            Rec::Put { local, key, val } => validate_put(*local, key, val.as_deref()),
             Rec::PutBatch { puts } => {
+                if puts.is_empty() {
+                    return Err(Error::corrupt("empty journal put batch"));
+                }
                 PutBatchSize::from_puts(puts)?;
                 puts.iter().try_for_each(JournalPut::validate)
             }
         }
     }
+}
+
+fn validate_data_position(ino: u64, block: u64, end: bool, what: &str) -> Result<()> {
+    let max_blocks = crate::volume::MAX_FILE_SIZE.div_ceil(crate::model::BLOCK_SIZE);
+    if !(crate::model::ROOT_INO..u64::MAX).contains(&ino)
+        || block > max_blocks
+        || (!end && block == max_blocks)
+    {
+        return Err(Error::corrupt(format!("invalid {what}")));
+    }
+    Ok(())
 }
 
 /// Validates a complete replay stream before any caller applies its records.
@@ -1478,15 +1626,24 @@ mod tests {
     }
 
     fn batch_with_encoded_len(target: usize) -> Rec {
-        let encoded = |value_len| Rec::PutBatch {
-            puts: vec![JournalPut {
-                local: false,
-                key: key::xattr(1, b"sized"),
-                val: Some(vec![0; value_len]),
-            }],
+        let encoded = |last_value_len| Rec::PutBatch {
+            puts: (0..16)
+                .map(|index| JournalPut {
+                    local: false,
+                    key: key::xattr(1, format!("sized-{index}").as_bytes()),
+                    val: Some(vec![
+                        0;
+                        if index == 15 {
+                            last_value_len
+                        } else {
+                            crate::model::XATTR_VALUE_MAX
+                        }
+                    ]),
+                })
+                .collect(),
         };
         let mut low = 0;
-        let mut high = target;
+        let mut high = crate::model::XATTR_VALUE_MAX;
         while low <= high {
             let mid = low + (high - low) / 2;
             let record = encoded(mid);
@@ -1573,6 +1730,202 @@ mod tests {
         Journal::replace(&legacy_path, &legacy).unwrap();
         let (_, reopened) = Journal::open_version(&legacy_path, LEGACY_VERSION).unwrap();
         assert_eq!(reopened, legacy);
+    }
+
+    fn test_inode(kind: crate::model::Kind, size: u64, data: crate::model::Data) -> Entry {
+        Entry::Inode(Box::new(crate::model::Inode {
+            kind,
+            mode: 0o644,
+            nlink: 1,
+            size,
+            mtime: 1,
+            ctime: 1,
+            btime: 1,
+            generation: 1,
+            layer: crate::model::Layer::Shared,
+            parent: 0,
+            name: Vec::new(),
+            data,
+        }))
+    }
+
+    fn put_entry(local: bool, key: Vec<u8>, entry: Entry) -> Rec {
+        Rec::Put {
+            local,
+            key,
+            val: Some(entry.encode()),
+        }
+    }
+
+    #[test]
+    fn semantic_admission_accepts_live_boundaries_for_append_and_replay() {
+        use crate::crypto::BlockKey;
+        use crate::ids::BlockId;
+        use crate::model::{BLOCK_SIZE, BlockRef, Data, Dirent, Kind, XATTR_VALUE_MAX};
+
+        let max_blocks = crate::volume::MAX_FILE_SIZE.div_ceil(BLOCK_SIZE);
+        let max_name = vec![b'n'; crate::model::NAME_MAX];
+        let records = vec![
+            put_entry(
+                false,
+                key::inode(2),
+                test_inode(Kind::File, crate::volume::MAX_FILE_SIZE, Data::External),
+            ),
+            put_entry(
+                false,
+                key::dirent(1, &max_name),
+                Entry::Dirent(Dirent {
+                    ino: 2,
+                    kind: Kind::File,
+                }),
+            ),
+            put_entry(
+                false,
+                key::norm(1, "é".as_bytes()),
+                Entry::Norm("e\u{301}".as_bytes().to_vec()),
+            ),
+            put_entry(
+                false,
+                key::xattr(2, &max_name),
+                Entry::Xattr(vec![0; XATTR_VALUE_MAX]),
+            ),
+            put_entry(
+                false,
+                key::block(2, max_blocks - 1),
+                Entry::Block(BlockRef {
+                    id: BlockId([1; 32]),
+                    key: BlockKey([2; 32]),
+                    len: BLOCK_SIZE as u32,
+                    hint: None,
+                }),
+            ),
+            put_entry(
+                false,
+                key::inode(3),
+                test_inode(
+                    Kind::Symlink,
+                    crate::volume::SYMLINK_MAX as u64,
+                    Data::Inline(vec![b't'; crate::volume::SYMLINK_MAX]),
+                ),
+            ),
+            Rec::Dirty {
+                ino: 2,
+                idx: max_blocks - 1,
+            },
+            Rec::Truncate {
+                ino: 2,
+                from: max_blocks,
+            },
+        ];
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.v2");
+        let mut journal = Journal::create(&path, &header).unwrap();
+        for record in &records {
+            record.validate_contents().unwrap();
+            validate_replay(&[header.clone(), record.clone()]).unwrap();
+            journal.append(record).unwrap();
+        }
+    }
+
+    #[test]
+    fn semantic_admission_rejects_validly_framed_invalid_shapes_and_limits() {
+        use crate::crypto::BlockKey;
+        use crate::ids::BlockId;
+        use crate::model::{BLOCK_SIZE, BlockRef, Data, Kind, Layer, XATTR_VALUE_MAX};
+
+        let max_blocks = crate::volume::MAX_FILE_SIZE.div_ceil(BLOCK_SIZE);
+        let mut bad_mode = test_inode(Kind::File, 0, Data::Inline(Vec::new()));
+        let Entry::Inode(inode) = &mut bad_mode else {
+            unreachable!()
+        };
+        inode.mode = 0o1000;
+        let mut ephemeral = test_inode(Kind::File, 0, Data::Inline(Vec::new()));
+        let Entry::Inode(inode) = &mut ephemeral else {
+            unreachable!()
+        };
+        inode.layer = Layer::Ephemeral;
+
+        let invalid = vec![
+            put_entry(false, key::inode(2), bad_mode),
+            put_entry(false, key::inode(2), ephemeral),
+            put_entry(
+                false,
+                key::inode(2),
+                test_inode(Kind::File, crate::volume::MAX_FILE_SIZE + 1, Data::External),
+            ),
+            put_entry(
+                false,
+                key::inode(2),
+                test_inode(
+                    Kind::Symlink,
+                    (crate::volume::SYMLINK_MAX + 1) as u64,
+                    Data::Inline(vec![b't'; crate::volume::SYMLINK_MAX + 1]),
+                ),
+            ),
+            put_entry(false, key::xattr(2, b""), Entry::Xattr(Vec::new())),
+            put_entry(
+                false,
+                key::xattr(2, b"too-large"),
+                Entry::Xattr(vec![0; XATTR_VALUE_MAX + 1]),
+            ),
+            put_entry(
+                false,
+                key::norm(1, "é".as_bytes()),
+                Entry::Norm("ö".as_bytes().to_vec()),
+            ),
+            put_entry(
+                false,
+                key::block(2, max_blocks),
+                Entry::Block(BlockRef {
+                    id: BlockId([1; 32]),
+                    key: BlockKey([2; 32]),
+                    len: BLOCK_SIZE as u32,
+                    hint: None,
+                }),
+            ),
+            put_entry(
+                false,
+                key::block(2, 0),
+                Entry::Block(BlockRef {
+                    id: BlockId([1; 32]),
+                    key: BlockKey([2; 32]),
+                    len: 0,
+                    hint: None,
+                }),
+            ),
+            Rec::Dirty {
+                ino: 2,
+                idx: max_blocks,
+            },
+            Rec::Truncate {
+                ino: 2,
+                from: max_blocks + 1,
+            },
+            Rec::PutBatch { puts: Vec::new() },
+        ];
+        let header = Journal::header(Uuid::nil(), Uuid::nil(), Uuid::nil(), None, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.v2");
+        let mut journal = Journal::create(&path, &header).unwrap();
+        for (case, record) in invalid.into_iter().enumerate() {
+            let before = journal.len();
+            assert!(record.validate_contents().is_err(), "case {case}");
+            assert!(
+                validate_replay(&[header.clone(), record.clone()]).is_err(),
+                "case {case}"
+            );
+            assert!(journal.append(&record).is_err(), "case {case}");
+            assert_eq!(journal.len(), before, "case {case}");
+
+            let raw_path = dir.path().join(format!("invalid-{case}"));
+            let raw = write_raw_records(&raw_path, &[header.clone(), record]);
+            let error = Journal::open(&raw_path)
+                .err()
+                .expect("validly framed semantic violation was accepted");
+            assert!(matches!(error, Error::Corrupt(_)), "case {case}: {error}");
+            assert_eq!(fs::read(&raw_path).unwrap(), raw, "case {case}");
+        }
     }
 
     #[test]
@@ -1987,7 +2340,7 @@ mod tests {
         };
         PutBatchSize::from_puts(puts).unwrap();
         let mut oversized = puts.clone();
-        oversized[0].val.as_mut().unwrap().push(0);
+        oversized.last_mut().unwrap().val.as_mut().unwrap().push(0);
         assert!(matches!(
             PutBatchSize::from_puts(&oversized),
             Err(Error::Fs(Errno::TooBig))
@@ -2007,7 +2360,7 @@ mod tests {
         let Rec::PutBatch { mut puts } = boundary.clone() else {
             unreachable!();
         };
-        puts[0].val.as_mut().unwrap().push(0);
+        puts.last_mut().unwrap().val.as_mut().unwrap().push(0);
         assert!(matches!(
             journal.append(&Rec::PutBatch { puts }),
             Err(Error::Fs(Errno::TooBig))
@@ -2113,11 +2466,7 @@ mod tests {
         let mut journal = Journal::create(&path, &header).unwrap();
         let durable_len = fs::metadata(&path).unwrap().len();
         let control = journal.fail_writes_after(8);
-        let record = Rec::Put {
-            local: false,
-            key: key::xattr(1, b"large"),
-            val: Some(vec![0x5a; FLUSH_AT]),
-        };
+        let record = batch_with_encoded_len(MAX_PUT_BATCH_PAYLOAD);
 
         journal.append(&record).unwrap();
         assert!(journal.buffered_past_flush_threshold());

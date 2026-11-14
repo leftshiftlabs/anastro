@@ -57,7 +57,7 @@ pub const DEFAULT_COMPACT_AT: u64 = 64 << 20;
 const WORKSPACE_CONFIG_MAX: u64 = 1 << 20;
 /// Files can't grow past this (`EFBIG`).
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
-const SYMLINK_MAX: usize = 4096;
+pub(crate) const SYMLINK_MAX: usize = 4096;
 const READ_AHEAD_BLOCKS: u64 = 16;
 // These are work limits, not a journal-frame size limit. The journal must
 // enforce its own serialized-frame bound independently.
@@ -1432,25 +1432,72 @@ impl State {
 
     fn replay(&mut self, c: &Ctx, recs: Vec<Rec>) -> Result<()> {
         validate_replay(&recs)?;
+        let mut candidate = State::new(self.epoch);
+        candidate.replay_validated(c, recs)?;
+        self.base = candidate.base;
+        self.root = candidate.root;
+        self.epoch = candidate.epoch;
+        self.next_ino = candidate.next_ino;
+        self.shared = candidate.shared;
+        self.local = candidate.local;
+        self.dirty = candidate.dirty;
+        Ok(())
+    }
+
+    /// Replays into an unpublished candidate. The caller moves it into the
+    /// mounted state only after every record and the resulting state passes
+    /// semantic admission.
+    fn replay_validated(&mut self, c: &Ctx, recs: Vec<Rec>) -> Result<()> {
         let mut max_ino = 0;
+        let mut branch = None;
         for r in recs {
             match r {
-                Rec::Header { base, epoch, .. } => {
+                Rec::Header {
+                    branch: header_branch,
+                    base,
+                    epoch,
+                    ..
+                } => {
+                    branch = Some(header_branch);
                     self.base = base;
                     self.epoch = epoch;
+                    self.load_replay_snapshot(c, base, None, None, None)?;
                 }
                 Rec::Put { local, key, val } => {
-                    self.replay_put(local, key, val, &mut max_ino)?;
+                    self.replay_put(c, local, key, val, &mut max_ino)?;
                 }
                 Rec::Dirty { ino, idx } => {
-                    self.dirty.entry(ino).or_default().insert(idx);
+                    if !self.dirty.entry(ino).or_default().insert(idx) {
+                        return Err(Error::corrupt("journal repeats a dirty block"));
+                    }
                 }
                 Rec::Truncate { ino, from } => {
-                    if let Some(d) = self.dirty.get_mut(&ino) {
-                        d.retain(|&i| i < from);
+                    let Some(dirty) = self.dirty.get_mut(&ino) else {
+                        return Err(Error::corrupt(
+                            "journal truncates an inode with no dirty blocks",
+                        ));
+                    };
+                    if dirty.range(from..).next().is_none() {
+                        return Err(Error::corrupt(
+                            "journal truncation does not remove a dirty block",
+                        ));
+                    }
+                    dirty.retain(|&i| i < from);
+                    if dirty.is_empty() {
+                        self.dirty.remove(&ino);
                     }
                 }
                 Rec::Sealed { snapshot } => {
+                    self.validate_replay_state(c)?;
+                    let parent = self.base;
+                    let epoch = self.epoch;
+                    self.load_replay_snapshot(
+                        c,
+                        Some(snapshot),
+                        Some(parent),
+                        Some(epoch),
+                        branch,
+                    )?;
                     self.base = Some(snapshot);
                     self.shared.clear();
                     let local = &self.local;
@@ -1460,27 +1507,27 @@ impl State {
                 Rec::Epoch { epoch } => self.epoch = epoch,
                 Rec::PutBatch { puts } => {
                     for put in puts {
-                        self.replay_put(put.local, put.key, put.val, &mut max_ino)?;
+                        self.replay_put(c, put.local, put.key, put.val, &mut max_ino)?;
                     }
+                    // A batch is one complete live mutation, unlike the
+                    // adjacent single puts emitted by older operations.
+                    self.validate_replay_state(c)?;
                 }
             }
         }
         self.dirty.retain(|_, d| !d.is_empty());
-        if let Some(b) = self.base {
-            let body = c.store.read_snapshot(&b)?.open(&c.keys.meta)?;
-            self.root = body.root.to_child();
-            self.next_ino = body.next_ino;
-        }
         self.next_ino = self.next_ino.max(
             max_ino
                 .checked_add(1)
                 .ok_or_else(|| Error::corrupt("journal inode counter overflow"))?,
         );
+        self.validate_replay_state(c)?;
         Ok(())
     }
 
     fn replay_put(
         &mut self,
+        c: &Ctx,
         local: bool,
         key: Vec<u8>,
         val: Option<Vec<u8>>,
@@ -1495,11 +1542,266 @@ impl State {
                 self.local.insert(key, v);
             }
             (true, None) => {
-                self.local.remove(&key);
+                if self.local.remove(&key).is_none() {
+                    return Err(Error::corrupt("journal deletes a missing local entry"));
+                }
             }
-            (false, v) => {
-                self.shared.insert(key, v);
+            (false, None) => {
+                let shared_exists = match self.shared.get(&key) {
+                    Some(value) => value.is_some(),
+                    None => self.get_base(c, &key)?.is_some(),
+                };
+                if !shared_exists {
+                    return Err(Error::corrupt("journal deletes a missing shared entry"));
+                }
+                self.shared.insert(key, None);
             }
+            (false, Some(value)) => {
+                self.shared.insert(key, Some(value));
+            }
+        }
+        Ok(())
+    }
+
+    fn load_replay_snapshot(
+        &mut self,
+        c: &Ctx,
+        snapshot: Option<SnapshotId>,
+        expected_parent: Option<Option<SnapshotId>>,
+        expected_epoch: Option<u64>,
+        expected_branch: Option<Uuid>,
+    ) -> Result<()> {
+        let Some(snapshot) = snapshot else {
+            self.root = EMPTY_ROOT;
+            self.next_ino = ROOT_INO + 1;
+            return Ok(());
+        };
+        let object = c
+            .store
+            .read_snapshot(&snapshot)
+            .map_err(|error| Error::corrupt(format!("journal snapshot {snapshot}: {error}")))?;
+        if expected_parent.is_some_and(|parent| object.header.parent != parent)
+            || expected_epoch.is_some_and(|epoch| object.header.epoch != epoch)
+        {
+            return Err(Error::corrupt("journal seal has an impossible ancestry"));
+        }
+        let body = object
+            .open(&c.keys.meta)
+            .map_err(|error| Error::corrupt(format!("journal snapshot {snapshot}: {error}")))?;
+        if body.org != c.org
+            || body.lineage != c.lineage
+            || expected_branch.is_some_and(|branch| body.branch != Some(branch))
+            || !(ROOT_INO + 1..u64::MAX).contains(&body.next_ino)
+        {
+            return Err(Error::corrupt(
+                "journal snapshot does not match the mounted lineage",
+            ));
+        }
+        self.root = body.root.to_child();
+        self.next_ino = body.next_ino;
+        Ok(())
+    }
+
+    fn validate_replay_state(&self, c: &Ctx) -> Result<()> {
+        if self.base.is_none()
+            && self.shared.is_empty()
+            && self.local.is_empty()
+            && self.dirty.is_empty()
+        {
+            // A brand-new journal receives its root inode immediately after
+            // replay, once the journal object is attached to the state.
+            return Ok(());
+        }
+
+        let root = self
+            .inode(c, ROOT_INO)
+            .map_err(|error| Error::corrupt(format!("invalid replay root inode: {error}")))?;
+        if root.kind != Kind::Dir || root.parent != ROOT_INO || !root.name.is_empty() {
+            return Err(Error::corrupt("invalid replay root inode"));
+        }
+
+        for (key, entry) in self.overlay(Bound::Unbounded) {
+            let Some(entry) = entry else { continue };
+            let map = if self.local.contains_key(key) {
+                Map::Local
+            } else {
+                Map::Shared
+            };
+            self.validate_replay_entry(c, key, entry, map)?;
+        }
+        self.validate_replay_paths(c)?;
+        for (&ino, blocks) in &self.dirty {
+            let inode = self
+                .inode(c, ino)
+                .map_err(|error| Error::corrupt(format!("dirty inode {ino}: {error}")))?;
+            if inode.kind != Kind::File {
+                return Err(Error::corrupt("dirty blocks belong to a non-file inode"));
+            }
+            let block_count = blocks_for(inode.size);
+            if blocks.iter().any(|idx| *idx >= block_count) {
+                return Err(Error::corrupt("dirty block lies beyond the file size"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_replay_paths(&self, c: &Ctx) -> Result<()> {
+        const MAX_PATH_STEPS: usize = 4 << 20;
+
+        let mut paths = HashMap::new();
+        paths
+            .try_reserve(
+                self.shared
+                    .len()
+                    .checked_add(self.local.len())
+                    .and_then(|entries| entries.checked_add(4096))
+                    .ok_or(Errno::TooBig)?,
+            )
+            .map_err(|_| Error::Other("cannot allocate bounded replay path validation".into()))?;
+        paths.insert(ROOT_INO, Some((0usize, 0usize)));
+        let mut steps = 0usize;
+        for (key, entry) in self.overlay(Bound::Unbounded) {
+            let Some(Entry::Inode(inode)) = entry else {
+                continue;
+            };
+            if inode.kind != Kind::Dir {
+                continue;
+            }
+            let start = key::checked_ino(key)?;
+            if paths.get(&start).is_some_and(Option::is_some) {
+                continue;
+            }
+
+            let mut chain = Vec::new();
+            let mut current = start;
+            let (mut depth, mut path_bytes) = loop {
+                steps = steps.checked_add(1).ok_or(Errno::TooBig)?;
+                if steps > MAX_PATH_STEPS {
+                    return Err(Error::corrupt(
+                        "journal path validation exceeds its work limit",
+                    ));
+                }
+                match paths.get(&current) {
+                    Some(Some(metrics)) => break *metrics,
+                    Some(None) => return Err(Error::corrupt("directory parents loop")),
+                    None => {}
+                }
+                paths.try_reserve(1).map_err(|_| {
+                    Error::Other("cannot allocate bounded replay path validation".into())
+                })?;
+                paths.insert(current, None);
+                let inode = self.inode(c, current).map_err(|error| {
+                    Error::corrupt(format!("directory ancestry is unavailable: {error}"))
+                })?;
+                if !inode.is_dir() {
+                    return Err(Error::corrupt("directory parent is not a directory"));
+                }
+                chain.try_reserve(1).map_err(|_| {
+                    Error::Other("cannot allocate bounded replay path validation".into())
+                })?;
+                chain.push((current, inode.name.len()));
+                current = inode.parent;
+            };
+
+            for (ino, name_len) in chain.into_iter().rev() {
+                depth = depth.checked_add(1).ok_or(Errno::TooBig)?;
+                if depth >= 4096 {
+                    return Err(Error::corrupt(
+                        "directory path exceeds the live depth limit",
+                    ));
+                }
+                path_bytes = path_bytes
+                    .checked_add(usize::from(path_bytes != 0))
+                    .and_then(|bytes| bytes.checked_add(name_len))
+                    .ok_or(Errno::TooBig)?;
+                if path_bytes > RELAYER_MAX_PATH_BYTES {
+                    return Err(Error::corrupt("directory path exceeds the live size limit"));
+                }
+                paths.insert(ino, Some((depth, path_bytes)));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_replay_entry(&self, c: &Ctx, key: &[u8], entry: &Entry, map: Map) -> Result<()> {
+        let owner = key::checked_ino(key)?;
+        let expected_map = match entry {
+            Entry::Inode(inode) => {
+                if inode.kind == Kind::Dir && owner != ROOT_INO {
+                    let parent = self.inode(c, inode.parent).map_err(|error| {
+                        Error::corrupt(format!("directory parent is unavailable: {error}"))
+                    })?;
+                    if !parent.is_dir()
+                        || !matches!(
+                            self.dirent(c, inode.parent, &inode.name)?,
+                            Some(dirent) if dirent.ino == owner && dirent.kind == Kind::Dir
+                        )
+                    {
+                        return Err(Error::corrupt(
+                            "directory path does not match its parent entry",
+                        ));
+                    }
+                }
+                map_of(&inode.layer)
+            }
+            Entry::Dirent(dirent) => {
+                let parent = self
+                    .inode(c, owner)
+                    .map_err(|error| Error::corrupt(format!("dirent parent: {error}")))?;
+                let child = self
+                    .inode(c, dirent.ino)
+                    .map_err(|error| Error::corrupt(format!("dirent target: {error}")))?;
+                if !parent.is_dir() || child.kind != dirent.kind {
+                    return Err(Error::corrupt("directory entry has an invalid target"));
+                }
+                map_of(&dirent_layer(&parent.layer, &child.layer))
+            }
+            Entry::Norm(canonical) => {
+                let parent = self
+                    .inode(c, owner)
+                    .map_err(|error| Error::corrupt(format!("normalized-name parent: {error}")))?;
+                let dirent = self
+                    .dirent(c, owner, canonical)?
+                    .ok_or_else(|| Error::corrupt("normalized name has no directory entry"))?;
+                let child = self
+                    .inode(c, dirent.ino)
+                    .map_err(|error| Error::corrupt(format!("normalized-name target: {error}")))?;
+                if !parent.is_dir() || child.kind != dirent.kind {
+                    return Err(Error::corrupt("normalized name has an invalid target"));
+                }
+                map_of(&dirent_layer(&parent.layer, &child.layer))
+            }
+            Entry::Xattr(_) => {
+                let inode = self
+                    .inode(c, owner)
+                    .map_err(|error| Error::corrupt(format!("xattr inode: {error}")))?;
+                if names::xattr_stripped_from_snapshots(key::rest(key))
+                    && map_of(&inode.layer) == Map::Shared
+                {
+                    return Err(Error::corrupt("ephemeral xattr was persisted"));
+                }
+                map_of(&inode.layer)
+            }
+            Entry::Block(block) => {
+                let inode = self
+                    .inode(c, owner)
+                    .map_err(|error| Error::corrupt(format!("block inode: {error}")))?;
+                let index = key::block_index(key);
+                if inode.kind != Kind::File
+                    || inode.data != Data::External
+                    || index >= blocks_for(inode.size)
+                    || (!self.is_dirty(owner, index)
+                        && u64::from(block.len) != block_len(inode.size, index) as u64)
+                {
+                    return Err(Error::corrupt("external block does not match its inode"));
+                }
+                map_of(&inode.layer)
+            }
+        };
+        if expected_map != map || map == Map::Eph {
+            return Err(Error::corrupt(
+                "metadata entry is stored in the wrong layer",
+            ));
         }
         Ok(())
     }
@@ -3730,6 +4032,199 @@ mod tests {
         );
         assert!(state.local.is_empty());
         assert!(state.dirty.is_empty());
+    }
+
+    #[test]
+    fn replay_rejects_semantically_impossible_state_transitions() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"file", Kind::File, 0o600)
+            .unwrap()
+            .ino;
+        volume.write(file, 0, b"x").unwrap();
+        let directory = volume
+            .create(ROOT_INO, b"directory", Kind::Dir, 0o755)
+            .unwrap()
+            .ino;
+        volume.sync().unwrap();
+        let (_, records) = Journal::open(&mount.journal_path()).unwrap();
+
+        let mut valid = State::new(0);
+        valid.replay(&volume.c, records.clone()).unwrap();
+
+        let mut loop_inode = volume.state.read().inode(&volume.c, directory).unwrap();
+        loop_inode.parent = directory;
+        loop_inode.name = b"loop".to_vec();
+        let impossible = vec![
+            vec![Rec::Put {
+                local: true,
+                key: key::xattr(ROOT_INO, b"missing-local"),
+                val: None,
+            }],
+            vec![Rec::Put {
+                local: false,
+                key: key::xattr(ROOT_INO, b"missing-shared"),
+                val: None,
+            }],
+            vec![Rec::Dirty {
+                ino: ROOT_INO,
+                idx: 0,
+            }],
+            vec![Rec::Dirty { ino: file, idx: 0 }],
+            vec![Rec::Truncate { ino: file, from: 1 }],
+            vec![Rec::Put {
+                local: true,
+                key: key::xattr(ROOT_INO, b"wrong-layer"),
+                val: Some(b"value".to_vec()),
+            }],
+            vec![Rec::Put {
+                local: false,
+                key: key::dirent(ROOT_INO, b"missing-target"),
+                val: Some(
+                    Entry::Dirent(Dirent {
+                        ino: 999_999,
+                        kind: Kind::File,
+                    })
+                    .encode(),
+                ),
+            }],
+            vec![
+                Rec::Put {
+                    local: false,
+                    key: key::inode(directory),
+                    val: Some(Entry::Inode(Box::new(loop_inode)).encode()),
+                },
+                Rec::Put {
+                    local: false,
+                    key: key::dirent(directory, b"loop"),
+                    val: Some(
+                        Entry::Dirent(Dirent {
+                            ino: directory,
+                            kind: Kind::Dir,
+                        })
+                        .encode(),
+                    ),
+                },
+            ],
+        ];
+
+        for (case, tail) in impossible.into_iter().enumerate() {
+            let mut candidate = State::new(77);
+            let mut case_records = records.clone();
+            case_records.extend(tail);
+            let error = candidate
+                .replay(&volume.c, case_records)
+                .expect_err("semantic replay violation was accepted");
+            assert!(matches!(error, Error::Corrupt(_)), "case {case}: {error}");
+            assert_eq!(candidate.epoch, 77, "case {case} published its header");
+            assert!(candidate.shared.is_empty(), "case {case} published state");
+            assert!(candidate.local.is_empty(), "case {case} published state");
+            assert!(candidate.dirty.is_empty(), "case {case} published state");
+        }
+    }
+
+    #[test]
+    fn semantic_replay_rejects_mixed_batch_without_partial_application() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        let (_, mut records) = Journal::open(&mount.journal_path()).unwrap();
+        records.push(Rec::PutBatch {
+            puts: vec![
+                JournalPut {
+                    local: false,
+                    key: key::xattr(ROOT_INO, b"valid-prefix"),
+                    val: Some(b"accepted-shape".to_vec()),
+                },
+                JournalPut {
+                    local: true,
+                    key: key::xattr(ROOT_INO, b"missing-local"),
+                    val: None,
+                },
+            ],
+        });
+
+        let before = journaled_state(&volume);
+        let error = volume
+            .state
+            .write()
+            .replay(&volume.c, records)
+            .expect_err("mixed batch was accepted");
+
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
+        assert_eq!(journaled_state(&volume), before);
+        assert!(
+            volume
+                .state
+                .read()
+                .get(&volume.c, &key::xattr(ROOT_INO, b"valid-prefix"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn semantic_replay_preserves_live_current_and_legacy_journals() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let file = volume
+            .create(ROOT_INO, b"fixture", Kind::File, 0o640)
+            .unwrap()
+            .ino;
+        volume.write(file, 0, b"fixture bytes").unwrap();
+        volume
+            .setxattr(file, b"fixture-xattr", b"fixture value", XattrSet::Any)
+            .unwrap();
+        volume.sync().unwrap();
+        let (_, current_records) = Journal::open(&mount.journal_path()).unwrap();
+
+        let mut current = State::new(0);
+        current.replay(&volume.c, current_records.clone()).unwrap();
+        let mut legacy_records = current_records;
+        let Some(Rec::Header { version, .. }) = legacy_records.first_mut() else {
+            panic!("fixture journal has no header")
+        };
+        *version = 1;
+        let mut legacy = State::new(0);
+        legacy.replay(&volume.c, legacy_records).unwrap();
+
+        assert_eq!(legacy.base, current.base);
+        assert_eq!(legacy.root, current.root);
+        assert_eq!(legacy.epoch, current.epoch);
+        assert_eq!(legacy.next_ino, current.next_ino);
+        assert_eq!(legacy.shared, current.shared);
+        assert_eq!(legacy.local, current.local);
+        assert_eq!(legacy.dirty, current.dirty);
+    }
+
+    #[test]
+    fn semantic_violation_on_disk_fails_the_mount_closed() {
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        volume.sync().unwrap();
+        drop(volume);
+
+        let path = mount.journal_path();
+        let (mut journal, _) = Journal::open(&path).unwrap();
+        journal
+            .append(&Rec::Put {
+                local: true,
+                key: key::xattr(ROOT_INO, b"missing-local"),
+                val: None,
+            })
+            .unwrap();
+        journal.sync().unwrap();
+        let malicious = std::fs::read(&path).unwrap();
+        drop(journal);
+
+        let error = mount
+            .try_mount_with_base_and_compact_at(None, DEFAULT_COMPACT_AT)
+            .err()
+            .expect("semantically invalid on-disk journal mounted");
+
+        assert!(matches!(error, Error::Corrupt(_)), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), malicious);
     }
 
     #[test]
