@@ -334,6 +334,7 @@ dependencies = [
  "postcard",
  "proptest",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

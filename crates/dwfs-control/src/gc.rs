@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anastro_db::Db;
+use anastro_dwfs_engine::limits::SNAPSHOT_WIRE_MAX;
 use anyhow::Context;
 use serde::Serialize;
 use sqlx::PgConnection;
@@ -681,7 +682,7 @@ pub(crate) async fn ingest(
     id: &str,
     key: &str,
 ) -> anyhow::Result<bool> {
-    let Some(bytes) = store.get(key).await? else {
+    let Some(bytes) = store.get_limited(key, SNAPSHOT_WIRE_MAX).await? else {
         return Ok(false);
     };
     let obj = SnapshotObject::decode(&bytes)?;

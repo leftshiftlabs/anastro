@@ -10,15 +10,19 @@
 
 use std::future::Future;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::TryStreamExt;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetResult, ObjectStore, ObjectStoreExt};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::ids::{EntryId, Location, PackId, SnapshotId};
+use crate::limits::{PACK_WIRE_MAX, SNAPSHOT_WIRE_MAX};
 
 /// An object the engine writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -166,6 +170,13 @@ impl Remote {
     }
 
     pub async fn get_range(&self, key: &ObjectKey, range: Range<u64>) -> Result<Bytes> {
+        let requested = range
+            .end
+            .checked_sub(range.start)
+            .ok_or_else(|| Error::corrupt("invalid object range"))?;
+        if requested > PACK_WIRE_MAX {
+            return Err(Error::corrupt("object range exceeds limit"));
+        }
         if self.peers.is_some() && matches!(key, ObjectKey::Pack(_)) {
             let bytes = self.get(key).await?;
             if range.start > range.end || range.end > bytes.len() as u64 {
@@ -173,7 +184,11 @@ impl Remote {
             }
             return Ok(bytes.slice(range.start as usize..range.end as usize));
         }
-        Ok(self.store.get_range(&self.path(key), range).await?)
+        let bytes = self.store.get_range(&self.path(key), range).await?;
+        if bytes.len() as u64 != requested {
+            return Err(Error::corrupt("object range response has the wrong length"));
+        }
+        Ok(bytes)
     }
 
     pub fn with_object_cache(mut self, state: &std::path::Path) -> Self {
@@ -195,38 +210,42 @@ impl Remote {
                 });
             let tmp = root.join("tmp");
             let bytes = b.clone();
-            tokio::task::spawn_blocking(move || crate::store::write_durably(&tmp, &file, &bytes))
-                .await
-                .map_err(|e| Error::Other(e.to_string()))??;
+            let object = *key;
+            tokio::task::spawn_blocking(move || {
+                crate::store::publish_verified_object(&tmp, &file, &object, &bytes)
+            })
+            .await
+            .map_err(|e| Error::Other(e.to_string()))??;
         }
         Ok(b)
     }
 
     async fn get_from_sources(&self, key: &ObjectKey) -> Result<Bytes> {
-        let Some(peers) = &self.peers else {
-            return Ok(self.store.get(&self.path(key)).await?.bytes().await?);
+        let limit = match key {
+            ObjectKey::Pack(_) => PACK_WIRE_MAX,
+            ObjectKey::Snapshot(_) => SNAPSHOT_WIRE_MAX,
         };
-        // LAN first, store after the hedge delay, WAN only after the store reports NotFound.
         let verified = |b: Bytes| -> Result<Bytes> {
-            if b.len() > 32 << 20 {
-                return Err(Error::corrupt("peer object exceeds limit"));
+            if b.len() as u64 > limit {
+                return Err(Error::corrupt("remote object exceeds limit"));
             }
-            match key {
-                ObjectKey::Pack(id) => {
-                    crate::pack::Pack::parse(*id, &b)?;
-                }
-                ObjectKey::Snapshot(id) => {
-                    if crate::snapshot::SnapshotObject::parse(&b)?.id() != *id {
-                        return Err(Error::corrupt("peer snapshot hash mismatch"));
-                    }
-                }
-            }
+            verify_object(key, &b)?;
             Ok(b)
         };
+        let staging_directory = self.staging_directory();
+        let Some(peers) = &self.peers else {
+            let result = self.store.get(&self.path(key)).await?;
+            return verified(
+                read_result_limited(result, limit, staging_directory.as_deref()).await?,
+            );
+        };
+        // LAN first, store after the hedge delay, WAN only after the store reports NotFound.
         let lan = async { peers.get(*key, true).await.and_then(verified) };
         let store = async {
             match self.store.get(&self.path(key)).await {
-                Ok(r) => verified(r.bytes().await?),
+                Ok(r) => {
+                    verified(read_result_limited(r, limit, staging_directory.as_deref()).await?)
+                }
                 Err(object_store::Error::NotFound { .. }) => {
                     peers.get(*key, false).await.and_then(verified)
                 }
@@ -240,6 +259,10 @@ impl Remote {
                 tokio::select! {r=&mut lan=>match r{Ok(b)=>Ok(b),Err(_)=>store.await},r=&mut store=>match r{Ok(b)=>Ok(b),Err(_)=>lan.await}}
             }
         }
+    }
+
+    fn staging_directory(&self) -> Option<std::path::PathBuf> {
+        self.object_cache.as_ref().map(|root| root.join("tmp"))
     }
 
     pub async fn exists(&self, key: &ObjectKey) -> Result<bool> {
@@ -263,6 +286,55 @@ impl Remote {
     }
 }
 
+async fn read_result_limited(
+    result: GetResult,
+    limit: u64,
+    staging_directory: Option<&Path>,
+) -> Result<Bytes> {
+    if result.meta.size > limit {
+        return Err(Error::corrupt("remote Content-Length exceeds limit"));
+    }
+    let expected = result.meta.size;
+    let capacity = usize::try_from(expected)
+        .map_err(|_| Error::corrupt("remote Content-Length is not representable"))?;
+    let staging = staging_directory
+        .map(crate::store::IngestStaging::create)
+        .transpose()?;
+    let mut staged_writer = match &staging {
+        Some(staging) => Some(tokio::fs::File::from_std(staging.writer()?)),
+        None => None,
+    };
+    let mut bytes = Vec::with_capacity(if staging.is_some() { 0 } else { capacity });
+    let mut received = 0usize;
+    let mut stream = result.into_stream();
+    while let Some(chunk) = stream.try_next().await? {
+        let next = received
+            .checked_add(chunk.len())
+            .ok_or_else(|| Error::corrupt("remote object length overflows"))?;
+        if next as u64 > limit {
+            return Err(Error::corrupt("remote object stream exceeds limit"));
+        }
+        if let Some(writer) = &mut staged_writer {
+            writer.write_all(&chunk).await?;
+        } else {
+            bytes.extend_from_slice(&chunk);
+        }
+        received = next;
+    }
+    if received as u64 != expected {
+        return Err(Error::corrupt("remote object ended at the wrong length"));
+    }
+    if let Some(writer) = staged_writer {
+        writer.sync_all().await?;
+        drop(writer);
+        bytes = staging
+            .as_ref()
+            .expect("staged writer has a staging file")
+            .read(limit)?;
+    }
+    Ok(bytes.into())
+}
+
 /// Ciphertext sources. The caller supplies authenticated transport; Remote verifies complete objects before use.
 #[async_trait::async_trait]
 pub trait PeerObjects: Send + Sync {
@@ -281,6 +353,7 @@ pub trait ObjectSink: Send + Sync {
 #[async_trait::async_trait]
 impl ObjectSink for Remote {
     async fn put(&self, key: &ObjectKey, bytes: Bytes) -> Result<()> {
+        verify_object(key, &bytes)?;
         self.store.put(&self.path(key), bytes.into()).await?;
         Ok(())
     }
@@ -335,6 +408,7 @@ impl ObjectSink for PresignedSink {
     /// An object already stored counts as stored: a `412` from a PUT that
     /// can't overwrite, or a file already in place. Keys are content hashes.
     async fn put(&self, key: &ObjectKey, bytes: Bytes) -> Result<()> {
+        verify_object(key, &bytes)?;
         let put = self
             .presigner
             .presign_with_headers(std::slice::from_ref(key))
@@ -358,6 +432,15 @@ impl ObjectSink for PresignedSink {
         match resp.status() {
             s if s.is_success() || s == reqwest::StatusCode::PRECONDITION_FAILED => Ok(()),
             s => Err(Error::Other(format!("presigned PUT: {s}"))),
+        }
+    }
+}
+
+fn verify_object(key: &ObjectKey, bytes: &[u8]) -> Result<()> {
+    match key {
+        ObjectKey::Pack(id) => crate::pack::Pack::parse(*id, bytes).map(|_| ()),
+        ObjectKey::Snapshot(id) => {
+            crate::snapshot::SnapshotObject::parse_for_id(*id, bytes).map(|_| ())
         }
     }
 }
@@ -466,5 +549,36 @@ mod peer_tests {
             calls: Mutex::default(),
         });
         assert!(remote.with_peers(corrupt).get(&key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ordinary_store_stream_is_bounded_at_and_after_reported_size() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let path = ObjPath::from("bounded");
+        store
+            .put(&path, Bytes::from_static(b"12345").into())
+            .await
+            .unwrap();
+        let result = store.get(&path).await.unwrap();
+        assert!(read_result_limited(result, 4, None).await.is_err());
+        let result = store.get(&path).await.unwrap();
+        assert_eq!(read_result_limited(result, 5, None).await.unwrap(), "12345");
+        let staging = tempfile::tempdir().unwrap();
+        let result = store.get(&path).await.unwrap();
+        assert_eq!(
+            read_result_limited(result, 5, Some(staging.path()))
+                .await
+                .unwrap(),
+            "12345"
+        );
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+
+        let mut lying = store.get(&path).await.unwrap();
+        lying.meta.size = 4;
+        assert!(read_result_limited(lying, 4, None).await.is_err());
+
+        let mut short = store.get(&path).await.unwrap();
+        short.meta.size = 6;
+        assert!(read_result_limited(short, 6, None).await.is_err());
     }
 }

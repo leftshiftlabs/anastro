@@ -263,7 +263,10 @@ mod tests {
         // Keyless, from the tail, as reindexing reads it.
         let footer = decode_footer(&bytes[bytes.len() - FOOTER_LEN..]).unwrap();
         let start = footer.index_offset as usize;
-        let idx = decode_index(&bytes[start..start + footer.index_len() as usize], &footer);
+        let idx = decode_index(
+            &bytes[start..start + footer.index_len().unwrap() as usize],
+            &footer,
+        );
         assert_eq!(idx.unwrap(), index);
         assert!(pack_index(&id, &bytes[..bytes.len() - 1]).is_err());
     }

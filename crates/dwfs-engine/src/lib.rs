@@ -21,6 +21,7 @@ mod data;
 pub mod error;
 pub mod ids;
 mod journal;
+pub mod limits;
 pub mod model;
 pub mod names;
 pub mod pack;

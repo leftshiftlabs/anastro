@@ -27,7 +27,10 @@ pub struct ObjectMeta {
 
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
-    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>>;
+    async fn get_limited(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>>;
+    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        self.get_limited(key, u64::MAX).await
+    }
     /// Bytes `start..end` of an object that exists.
     async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes>;
     async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>>;
@@ -103,9 +106,32 @@ fn object_meta(m: object_store::ObjectMeta) -> ObjectMeta {
 
 #[async_trait]
 impl ObjectStore for Bucket {
-    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+    async fn get_limited(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>> {
         match self.0.get(&ObjPath::from(key)).await {
-            Ok(r) => Ok(Some(r.bytes().await?)),
+            Ok(r) => {
+                anyhow::ensure!(
+                    r.meta.size <= max,
+                    "{key} Content-Length exceeds {max} bytes"
+                );
+                let expected = r.meta.size;
+                let capacity =
+                    usize::try_from(expected).context("object size is not representable")?;
+                let mut bytes = Vec::with_capacity(capacity);
+                let mut stream = r.into_stream();
+                while let Some(chunk) = stream.try_next().await? {
+                    let next = bytes
+                        .len()
+                        .checked_add(chunk.len())
+                        .context("object size overflow")?;
+                    anyhow::ensure!(next as u64 <= max, "{key} stream exceeds {max} bytes");
+                    bytes.extend_from_slice(&chunk);
+                }
+                anyhow::ensure!(
+                    bytes.len() as u64 == expected,
+                    "{key} ended at the wrong length"
+                );
+                Ok(Some(bytes.into()))
+            }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {key}")),
         }
@@ -194,12 +220,38 @@ fn meta(key: String, md: &std::fs::Metadata) -> ObjectMeta {
 
 #[async_trait]
 impl ObjectStore for LocalStore {
-    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
-        match tokio::fs::read(self.path(key)?).await {
-            Ok(b) => Ok(Some(b.into())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading {key}")),
-        }
+    async fn get_limited(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>> {
+        use tokio::io::AsyncReadExt;
+
+        let path = self.path(key)?;
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => bail!("{key} is not a regular file"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("stating {key}")),
+        };
+        anyhow::ensure!(
+            metadata.len() <= max,
+            "{key} Content-Length exceeds {max} bytes"
+        );
+        let file = tokio::fs::File::open(path)
+            .await
+            .with_context(|| format!("opening {key}"))?;
+        let mut bytes = Vec::with_capacity(
+            usize::try_from(metadata.len()).context("object size is not representable")?,
+        );
+        file.take(max.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= max,
+            "{key} stream exceeds {max} bytes"
+        );
+        anyhow::ensure!(
+            bytes.len() as u64 == metadata.len(),
+            "{key} changed while it was read"
+        );
+        Ok(Some(bytes.into()))
     }
 
     async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes> {
@@ -313,8 +365,14 @@ impl MemoryStore {
 
 #[async_trait]
 impl ObjectStore for MemoryStore {
-    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
-        Ok(self.lock().get(key).map(|(b, _)| b.clone()))
+    async fn get_limited(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>> {
+        self.lock()
+            .get(key)
+            .map(|(bytes, _)| {
+                anyhow::ensure!(bytes.len() as u64 <= max, "{key} exceeds {max} bytes");
+                Ok(bytes.clone())
+            })
+            .transpose()
     }
 
     async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes> {
@@ -396,6 +454,7 @@ mod tests {
         store.delete("o/a/packs/p1").await.unwrap();
         assert!(store.get("o/a/packs/p1").await.unwrap().is_none());
         assert!(store.get("../etc/passwd").await.is_err());
+        assert!(store.get_limited("o/a/snap/s1", 0).await.is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -412,6 +471,11 @@ mod tests {
         }
         assert_eq!(store.get("o/a/packs/p1").await.unwrap().unwrap(), "hello");
         assert!(store.get("o/a/packs/nope").await.unwrap().is_none());
+        assert!(store.get_limited("o/a/snap/s1", 4).await.is_err());
+        assert_eq!(
+            store.get_limited("o/a/snap/s1", 5).await.unwrap().unwrap(),
+            "hello"
+        );
         assert_eq!(store.get_range("o/a/packs/p1", 1, 3).await.unwrap(), "el");
         let m = store.head("o/a/snap/s1").await.unwrap().unwrap();
         assert_eq!((m.key.as_str(), m.size), ("o/a/snap/s1", 5));

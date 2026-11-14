@@ -13,8 +13,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::FileExt;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,7 +24,11 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::ids::{EntryId, EntryKind, Location, PackId, SnapshotId};
-use crate::pack::{FOOTER_LEN, FinishedPack, Footer, IndexEntry, parse_index};
+use crate::limits::{PACK_WIRE_MAX, SNAPSHOT_WIRE_MAX};
+use crate::pack::{
+    FOOTER_LEN, FinishedPack, Footer, IndexEntry, MAGIC as PACK_MAGIC, Pack, parse_index,
+    validate_layout,
+};
 use crate::remote::{LocationIndex, ObjectKey, ObjectSink, Remote};
 use crate::snapshot::SnapshotObject;
 
@@ -60,7 +64,7 @@ impl Store {
             let Ok(id) = e.file_name().to_string_lossy().parse::<PackId>() else {
                 continue;
             };
-            match read_local_index(&e.path()) {
+            match read_local_index(&e.path(), &id) {
                 Ok(index) => {
                     for i in index {
                         local.insert(i.entry(), (id, i.offset, i.len));
@@ -109,8 +113,9 @@ impl Store {
         if let Some(f) = self.files.lock().get(id) {
             return Ok(Some(f.clone()));
         }
-        match File::open(self.pack_path(id)) {
+        match open_regular(&self.pack_path(id), PACK_WIRE_MAX) {
             Ok(f) => {
+                read_index_file(&f, id)?;
                 let f = Arc::new(f);
                 let mut files = self.files.lock();
                 if files.len() >= 256 {
@@ -119,8 +124,8 @@ impl Store {
                 files.insert(*id, f.clone());
                 Ok(Some(f))
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -235,6 +240,7 @@ impl Store {
 
     /// Writes a pack durably (temp file, fsync, rename) and indexes it.
     pub fn write_pack(&self, p: &FinishedPack) -> Result<()> {
+        Pack::parse(p.id, &p.bytes)?;
         let path = self.pack_path(&p.id);
         if !path.exists() {
             write_durably(&self.dir.join("tmp"), &path, &p.bytes)?;
@@ -242,7 +248,11 @@ impl Store {
             // A prior write can have made the rename visible and then failed
             // its directory fsync. Do not turn that failure into success on
             // retry without proving the file and its name are durable.
-            prove_durable_file(&path)?;
+            let existing = open_regular(&path, PACK_WIRE_MAX)?;
+            let bytes = read_bounded(&existing, PACK_WIRE_MAX)?;
+            Pack::parse(p.id, &bytes)?;
+            sync_file(&existing)?;
+            sync_dir(path.parent().unwrap())?;
         }
         let mut local = self.local.write();
         for e in &p.index {
@@ -252,43 +262,63 @@ impl Store {
     }
 
     pub fn read_pack(&self, id: &PackId) -> Result<Vec<u8>> {
-        fs::read(self.pack_path(id)).map_err(|e| match e.kind() {
-            ErrorKind::NotFound => Error::Missing(format!("local pack {id}")),
-            _ => e.into(),
-        })
+        let file = open_regular(&self.pack_path(id), PACK_WIRE_MAX).map_err(|e| match e {
+            Error::Io(ref io) if io.kind() == ErrorKind::NotFound => {
+                Error::Missing(format!("local pack {id}"))
+            }
+            other => other,
+        })?;
+        let bytes = read_bounded(&file, PACK_WIRE_MAX)?;
+        Pack::parse(*id, &bytes)?;
+        Ok(bytes)
     }
 
     pub fn pack_index(&self, id: &PackId) -> Result<Vec<IndexEntry>> {
-        read_local_index(&self.pack_path(id))
+        read_local_index(&self.pack_path(id), id)
     }
 
     pub fn write_snapshot(&self, id: &SnapshotId, bytes: &[u8]) -> Result<()> {
+        SnapshotObject::parse_for_id(*id, bytes)?;
         write_durably(&self.dir.join("tmp"), &self.snap_path(id), bytes)
     }
 
     /// The snapshot object, from here or the store (and kept here).
     pub fn read_snapshot(&self, id: &SnapshotId) -> Result<SnapshotObject> {
         let path = self.snap_path(id);
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let r = self
-                    .remote
-                    .as_ref()
-                    .ok_or_else(|| Error::Missing(format!("snapshot {id}")))?;
-                let b = r.get_blocking(&ObjectKey::Snapshot(*id))?.to_vec();
-                write_durably(&self.dir.join("tmp"), &path, &b)?;
-                b
+        let mut invalid = None;
+        for _ in 0..4 {
+            match open_regular(&path, SNAPSHOT_WIRE_MAX) {
+                Ok(file) => match read_bounded(&file, SNAPSHOT_WIRE_MAX)
+                    .and_then(|bytes| SnapshotObject::parse_for_id(*id, &bytes))
+                {
+                    Ok(object) => return Ok(object),
+                    Err(error) => {
+                        invalid = Some(error);
+                        if !unlink_if_same(&path, &file)? {
+                            continue;
+                        }
+                        sync_dir(path.parent().unwrap())?;
+                    }
+                },
+                Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            Err(e) => return Err(e.into()),
-        };
-        let o = SnapshotObject::parse(&bytes)?;
-        if o.id() != *id {
-            return Err(Error::corrupt(format!(
-                "object at snap/{id} is another snapshot"
-            )));
+            let Some(remote) = &self.remote else {
+                return Err(invalid
+                    .take()
+                    .unwrap_or_else(|| Error::Missing(format!("snapshot {id}"))));
+            };
+            let bytes = remote.get_blocking(&ObjectKey::Snapshot(*id))?.to_vec();
+            let object = SnapshotObject::parse_for_id(*id, &bytes)?;
+            match write_durably(&self.dir.join("tmp"), &path, &bytes) {
+                Ok(()) => return Ok(object),
+                Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
         }
-        Ok(o)
+        Err(Error::Other(format!(
+            "snapshot cache entry {id} changed repeatedly during validation"
+        )))
     }
 
     /// Uploads a sealed snapshot (§13.7 replication, steps 1 and 3): every
@@ -305,8 +335,10 @@ impl Store {
             .remote
             .as_ref()
             .ok_or_else(|| Error::Other("no workspaces store configured".into()))?;
-        let bytes = fs::read(self.snap_path(id))?;
-        let o = SnapshotObject::parse(&bytes)?;
+        self.read_snapshot(id)?;
+        let snapshot = open_regular(&self.snap_path(id), SNAPSHOT_WIRE_MAX)?;
+        let bytes = read_bounded(&snapshot, SNAPSHOT_WIRE_MAX)?;
+        let o = SnapshotObject::parse_for_id(*id, &bytes)?;
         if let Some(parent) = o.header.parent
             && !remote.exists(&ObjectKey::Snapshot(parent)).await?
         {
@@ -346,42 +378,351 @@ pub struct Uploaded {
     pub bytes: u64,
 }
 
-fn read_local_index(path: &Path) -> Result<Vec<IndexEntry>> {
-    let f = File::open(path)?;
+fn read_local_index(path: &Path, id: &PackId) -> Result<Vec<IndexEntry>> {
+    let f = open_regular(path, PACK_WIRE_MAX)?;
+    read_index_file(&f, id)
+}
+
+fn read_index_file(f: &File, id: &PackId) -> Result<Vec<IndexEntry>> {
     let len = f.metadata()?.len();
+    let mut magic = [0u8; PACK_MAGIC.len()];
+    f.read_exact_at(&mut magic, 0)?;
+    if &magic != PACK_MAGIC {
+        return Err(Error::corrupt("not a DWFS pack"));
+    }
+    let mut tail = [0u8; FOOTER_LEN];
     if len < FOOTER_LEN as u64 {
         return Err(Error::corrupt("pack too short"));
     }
-    let mut tail = [0u8; FOOTER_LEN];
     f.read_exact_at(&mut tail, len - FOOTER_LEN as u64)?;
     let footer = Footer::parse(&tail)?;
-    let mut idx = vec![0u8; footer.index_len() as usize];
-    f.read_exact_at(&mut idx, footer.index_offset)?;
-    parse_index(&idx, &footer)
+    let range = validate_layout(len, &footer)?;
+    let index_len = usize::try_from(range.end - range.start)
+        .map_err(|_| Error::corrupt("pack index length is not representable"))?;
+    let mut index = vec![0u8; index_len];
+    f.read_exact_at(&mut index, range.start)?;
+    let parsed = parse_index(&index, &footer)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = f.try_clone()?;
+    let mut buffer = [0u8; 64 << 10];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if hasher.finalize().as_bytes() != &id.0 {
+        return Err(Error::corrupt(format!("pack {id} does not match its ID")));
+    }
+    Ok(parsed)
+}
+
+fn open_regular(path: &Path, max: u64) -> Result<File> {
+    use rustix::fs::{Mode, OFlags};
+
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(errno)?;
+    let file = File::from(fd);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(Error::corrupt(
+            "cache object is not a singly linked regular file",
+        ));
+    }
+    if metadata.len() > max {
+        return Err(Error::corrupt("cache object exceeds limit"));
+    }
+    if metadata.len() != 0 && metadata.blocks().saturating_mul(512) < metadata.len() {
+        return Err(Error::corrupt("cache object is sparse"));
+    }
+    Ok(file)
+}
+
+fn read_bounded(file: &File, max: u64) -> Result<Vec<u8>> {
+    let before = file.metadata()?;
+    if before.len() > max {
+        return Err(Error::corrupt("cache object exceeds limit"));
+    }
+    let len = usize::try_from(before.len())
+        .map_err(|_| Error::corrupt("cache object size is not representable"))?;
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, 0)?;
+    let mut extra = [0u8; 1];
+    if file.read_at(&mut extra, before.len())? != 0 {
+        return Err(Error::corrupt("cache object grew while it was read"));
+    }
+    let after = file.metadata()?;
+    if before.dev() != after.dev() || before.ino() != after.ino() || before.len() != after.len() {
+        return Err(Error::corrupt("cache object changed while it was read"));
+    }
+    Ok(bytes)
+}
+
+/// Quarantines the path entry, checks the moved inode against the pinned bad
+/// file, and only then unlinks it. A concurrent replacement is moved back
+/// when possible and is never deleted.
+fn unlink_if_same(path: &Path, expected: &File) -> Result<bool> {
+    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
+
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Error::Other(format!("{} has no parent", path.display())))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::Other(format!("{} has no file name", path.display())))?;
+    let parent = rustix::fs::open(
+        parent_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(errno)?;
+    let expected = rustix::fs::fstat(expected).map_err(errno)?;
+    let current = match rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(true),
+        Err(error) => return Err(errno(error)),
+    };
+    if !same_identity(&expected, &current) {
+        return Ok(false);
+    }
+    let quarantine = format!(".invalid-{}.tmp", Uuid::new_v4());
+    match rustix::fs::renameat_with(
+        &parent,
+        name,
+        &parent,
+        quarantine.as_str(),
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(error) => return Err(errno(error)),
+    }
+    let moved = rustix::fs::statat(&parent, quarantine.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(errno)?;
+    if same_identity(&expected, &moved) {
+        rustix::fs::unlinkat(&parent, quarantine.as_str(), AtFlags::empty()).map_err(errno)?;
+        return Ok(true);
+    }
+    let restored = rustix::fs::renameat_with(
+        &parent,
+        quarantine.as_str(),
+        &parent,
+        name,
+        RenameFlags::NOREPLACE,
+    );
+    match restored {
+        Ok(()) => Ok(false),
+        Err(error) => Err(Error::Other(format!(
+            "cache entry changed during quarantine and could not be restored: {}",
+            errno(error)
+        ))),
+    }
+}
+
+fn same_identity(left: &rustix::fs::Stat, right: &rustix::fs::Stat) -> bool {
+    left.st_dev == right.st_dev && left.st_ino == right.st_ino
+}
+
+fn errno(error: rustix::io::Errno) -> Error {
+    io::Error::from_raw_os_error(error.raw_os_error()).into()
+}
+
+/// An untrusted download target. The name is exclusive and relative to a
+/// pinned directory descriptor. Dropping it removes only the inode created by
+/// this instance; a crash may leave the untrusted `.tmp` name for cleanup.
+pub(crate) struct IngestStaging {
+    parent: File,
+    name: String,
+    identity: rustix::fs::Stat,
+    file: File,
+}
+
+impl IngestStaging {
+    pub(crate) fn create(directory: &Path) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+
+        let parent = File::from(
+            rustix::fs::open(
+                directory,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(errno)?,
+        );
+        for _ in 0..128 {
+            let name = format!("{}.download.tmp", Uuid::new_v4());
+            match rustix::fs::openat(
+                &parent,
+                name.as_str(),
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Ok(fd) => {
+                    let identity = rustix::fs::fstat(&fd).map_err(errno)?;
+                    return Ok(Self {
+                        parent,
+                        name,
+                        identity,
+                        file: File::from(fd),
+                    });
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => return Err(errno(error)),
+            }
+        }
+        Err(Error::Other(
+            "cannot allocate an ingest staging file".into(),
+        ))
+    }
+
+    pub(crate) fn writer(&self) -> Result<File> {
+        Ok(self.file.try_clone()?)
+    }
+
+    pub(crate) fn read(&self, max: u64) -> Result<Vec<u8>> {
+        read_bounded(&self.file, max)
+    }
+}
+
+impl Drop for IngestStaging {
+    fn drop(&mut self) {
+        unlink_at_if_same(&self.parent, &self.name, &self.identity);
+    }
 }
 
 pub(crate) fn write_durably(tmp_dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = tmp_dir.join(format!("{}.tmp", Uuid::new_v4()));
+    use rustix::fs::{Mode, OFlags, RenameFlags};
+
+    let destination_dir = path
+        .parent()
+        .ok_or_else(|| Error::Other(format!("{} has no parent", path.display())))?;
+    let destination_name = path
+        .file_name()
+        .ok_or_else(|| Error::Other(format!("{} has no file name", path.display())))?;
+    let open_dir = |dir: &Path| -> Result<File> {
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(errno)?;
+        Ok(File::from(fd))
+    };
+    let temporary_dir = open_dir(tmp_dir)?;
+    let destination_dir_fd = open_dir(destination_dir)?;
+    let temporary_name = format!("{}.tmp", Uuid::new_v4());
+    let fd = rustix::fs::openat(
+        &temporary_dir,
+        temporary_name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(errno)?;
+    let identity = rustix::fs::fstat(&fd).map_err(errno)?;
     let staged = (|| {
-        let mut file = File::create(&tmp)?;
+        let mut file = File::from(fd);
         file.write_all(bytes)?;
         sync_file(&file)
     })();
     if let Err(error) = staged {
-        return Err(discard_temporary(&tmp, error));
-    }
-    if let Err(error) = durable_rename(&tmp, path) {
-        return Err(discard_temporary(&tmp, error));
+        unlink_at_if_same(&temporary_dir, &temporary_name, &identity);
+        return Err(error);
     }
 
-    let destination_dir = path.parent().unwrap();
-    sync_dir(destination_dir)?;
+    if let Err(error) = durability_boundary(DurabilityOp::Rename) {
+        unlink_at_if_same(&temporary_dir, &temporary_name, &identity);
+        return Err(error.into());
+    }
+    match rustix::fs::renameat_with(
+        &temporary_dir,
+        temporary_name.as_str(),
+        &destination_dir_fd,
+        destination_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::EXIST) => {
+            unlink_at_if_same(&temporary_dir, &temporary_name, &identity);
+            let existing = open_regular(path, bytes.len() as u64)?;
+            if read_bounded(&existing, bytes.len() as u64)? == bytes {
+                sync_file(&existing)?;
+                sync_directory(&destination_dir_fd)?;
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("{} already holds different bytes", path.display()),
+            )
+            .into());
+        }
+        Err(error) => {
+            unlink_at_if_same(&temporary_dir, &temporary_name, &identity);
+            return Err(errno(error));
+        }
+    }
+
+    sync_directory(&destination_dir_fd)?;
     if tmp_dir != destination_dir {
-        // The destination is already durable. Syncing the source directory
-        // makes the removal of the temporary name durable too.
-        sync_dir(tmp_dir)?;
+        sync_directory(&temporary_dir)?;
     }
     Ok(())
+}
+
+pub(crate) fn publish_verified_object(
+    tmp_dir: &Path,
+    path: &Path,
+    key: &ObjectKey,
+    bytes: &[u8],
+) -> Result<()> {
+    let verify = |candidate: &[u8]| -> Result<()> {
+        match key {
+            ObjectKey::Pack(id) => Pack::parse(*id, candidate).map(|_| ()),
+            ObjectKey::Snapshot(id) => SnapshotObject::parse_for_id(*id, candidate).map(|_| ()),
+        }
+    };
+    verify(bytes)?;
+    let limit = match key {
+        ObjectKey::Pack(_) => PACK_WIRE_MAX,
+        ObjectKey::Snapshot(_) => SNAPSHOT_WIRE_MAX,
+    };
+    for _ in 0..4 {
+        match write_durably(tmp_dir, path, bytes) {
+            Ok(()) => return Ok(()),
+            Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {
+                let existing = open_regular(path, limit)?;
+                match read_bounded(&existing, limit).and_then(|candidate| verify(&candidate)) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "discarding invalid cached object");
+                        if !unlink_if_same(path, &existing)? {
+                            continue;
+                        }
+                        sync_dir(path.parent().unwrap())?;
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::Other(format!(
+        "cache entry {} changed repeatedly during publication",
+        path.display()
+    )))
+}
+
+fn unlink_at_if_same(parent: &File, name: &str, expected: &rustix::fs::Stat) {
+    use rustix::fs::AtFlags;
+
+    if rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|actual| same_identity(expected, &actual))
+    {
+        let _ = rustix::fs::unlinkat(parent, name, AtFlags::empty());
+    }
 }
 
 pub(crate) fn discard_temporary(path: &Path, original: Error) -> Error {
@@ -404,11 +745,6 @@ pub(crate) fn sync_file(file: &File) -> Result<()> {
 pub(crate) fn sync_file_data(file: &File) -> io::Result<()> {
     durability_boundary(DurabilityOp::FileSync)?;
     file.sync_data()
-}
-
-fn prove_durable_file(path: &Path) -> Result<()> {
-    sync_file(&File::open(path)?)?;
-    sync_dir(path.parent().unwrap())
 }
 
 pub(crate) fn durable_rename(from: &Path, to: &Path) -> Result<()> {
@@ -692,6 +1028,8 @@ fn parse_cache_name(name: &str) -> Option<EntryId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::ObjectStoreExt;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn durable_directory_ancestry_retries_every_failed_barrier() {
@@ -738,8 +1076,6 @@ mod tests {
             fs::create_dir(&temporary).unwrap();
             fs::create_dir(&destination).unwrap();
             let path = destination.join("object");
-            fs::write(&path, b"old").unwrap();
-
             let fault = DurabilityFault::after(fail_at);
             let written = write_durably(&temporary, &path, b"new");
             let operations = fault.operations();
@@ -754,9 +1090,112 @@ mod tests {
                 assert_eq!(operations, expected);
             }
 
-            let expected_bytes = if fail_at < 2 { b"old" } else { b"new" };
-            assert_eq!(fs::read(&path).unwrap(), expected_bytes);
-            assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
+            if fail_at < 2 {
+                assert!(!path.exists());
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), b"new");
+            }
+            assert_eq!(
+                fs::read_dir(&temporary).unwrap().count(),
+                0,
+                "failed boundary {fail_at}"
+            );
         }
+    }
+
+    #[test]
+    fn durable_write_never_clobbers_an_existing_object() {
+        let root = tempfile::tempdir().unwrap();
+        let temporary = root.path().join("tmp");
+        let destination = root.path().join("objects");
+        fs::create_dir(&temporary).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let path = destination.join("object");
+        fs::write(&path, b"old").unwrap();
+        let error = write_durably(&temporary, &path, b"new").unwrap_err();
+        assert!(matches!(error, Error::Io(ref e) if e.kind() == ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(temporary).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn identity_checked_cleanup_keeps_a_concurrent_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("object");
+        let old = root.path().join("old");
+        fs::write(&path, b"bad").unwrap();
+        let pinned = open_regular(&path, 16).unwrap();
+        fs::rename(&path, &old).unwrap();
+        fs::write(&path, b"valid replacement").unwrap();
+        assert!(!unlink_if_same(&path, &pinned).unwrap());
+        assert_eq!(fs::read(path).unwrap(), b"valid replacement");
+        assert_eq!(fs::read(old).unwrap(), b"bad");
+    }
+
+    #[test]
+    fn ingest_staging_is_private_bounded_and_removed_on_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let staging = IngestStaging::create(directory.path()).unwrap();
+        assert_eq!(
+            staging.file.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        staging.writer().unwrap().write_all(b"complete").unwrap();
+        staging.file.sync_all().unwrap();
+        assert_eq!(staging.read(8).unwrap(), b"complete");
+        assert!(staging.read(7).is_err());
+        drop(staging);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn corrupt_cached_snapshot_is_removed_and_refetched() {
+        use crate::crypto::{Key32, MetaKeys};
+        use crate::snapshot::{RefManifest, RootRef, SnapshotBody};
+
+        let runtime = tokio::runtime::Handle::current();
+        let org = Uuid::now_v7();
+        let object_store = Arc::new(object_store::memory::InMemory::new());
+        let remote = Remote::new(object_store.clone(), "", org, runtime);
+        let body = SnapshotBody {
+            root: RootRef {
+                id: crate::ids::NodeId([1; 32]),
+                loc: None,
+            },
+            next_ino: 2,
+            sealed_at_ns: 0,
+            org,
+            lineage: Uuid::nil(),
+            branch: None,
+            prefetch: Vec::new(),
+        };
+        let (id, bytes) = crate::snapshot::build(
+            &MetaKeys::new(&Key32::from_bytes([9; 32])),
+            None,
+            1,
+            &RefManifest::default(),
+            &body,
+        );
+        object_store
+            .put(
+                &remote.path(&ObjectKey::Snapshot(id)),
+                Bytes::from(bytes.clone()).into(),
+            )
+            .await
+            .unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let store = Store::open(state.path(), org, Some(remote), None, 1 << 20).unwrap();
+        let cache = store.snap_path(&id);
+        fs::write(&cache, b"poison").unwrap();
+        let reader = store.clone();
+        assert_eq!(
+            tokio::task::spawn_blocking(move || reader.read_snapshot(&id))
+                .await
+                .unwrap()
+                .unwrap()
+                .id(),
+            id
+        );
+        assert_eq!(fs::read(cache).unwrap(), bytes);
     }
 }

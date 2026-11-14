@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use anastro_api_types::dwfs::AdoptOutcome;
 use anastro_db::Db;
+use anastro_dwfs_engine::limits::{PACK_WIRE_MAX, SNAPSHOT_WIRE_MAX};
 use anyhow::Context;
 use serde::Serialize;
 use sqlx::{Connection, PgConnection};
@@ -153,7 +154,7 @@ pub async fn reindex(
             continue;
         }
         drop(conn);
-        let Some(bytes) = store.get(&key).await? else {
+        let Some(bytes) = store.get_limited(&key, SNAPSHOT_WIRE_MAX).await? else {
             continue;
         };
         let obj = SnapshotObject::decode(&bytes).with_context(|| key.clone())?;
@@ -277,15 +278,15 @@ pub async fn read_index(
     size: u64,
 ) -> anyhow::Result<Vec<format::PackEntry>> {
     let tail = FOOTER_LEN as u64;
+    anyhow::ensure!(size <= PACK_WIRE_MAX, "{key} exceeds the pack wire limit");
     anyhow::ensure!(size >= tail, "{key} is too short to be a pack");
     let footer = format::decode_footer(&store.get_range(key, size - tail, size).await?)?;
+    let range = anastro_dwfs_engine::pack::validate_layout(size, &footer)?;
+    let index = store.get_range(key, range.start, range.end).await?;
     anyhow::ensure!(
-        footer.index_offset.checked_add(footer.index_len()) == Some(size - tail),
-        "{key}: the index doesn't end at the footer"
+        index.len() as u64 == range.end - range.start,
+        "{key}: short index read"
     );
-    let index = store
-        .get_range(key, footer.index_offset, size - tail)
-        .await?;
     Ok(format::decode_index(&index, &footer)?)
 }
 
@@ -555,7 +556,7 @@ async fn import_chain(
         }
         let key = snapshot_key(l.org, &id);
         let bytes = store
-            .get(&key)
+            .get_limited(&key, SNAPSHOT_WIRE_MAX)
             .await
             .map_err(Error::Store)?
             .ok_or(Error::NotFound("snapshot"))?;

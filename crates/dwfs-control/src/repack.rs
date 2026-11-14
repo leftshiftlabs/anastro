@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anastro_db::Db;
+use anastro_dwfs_engine::limits::PACK_WIRE_MAX;
 use anyhow::{Context, bail};
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -143,7 +144,7 @@ pub async fn run(
         };
         let key = pack_key(org, &p.id);
         let bytes = store
-            .get(&key)
+            .get_limited(&key, PACK_WIRE_MAX)
             .await?
             .with_context(|| format!("{key} isn't in the store"))?;
         let index: HashMap<ObjectId, format::PackEntry> = format::pack_index(&p.id, &bytes)
@@ -171,6 +172,10 @@ pub async fn run(
         .map(|(id, k, b)| (*id, *k, b.as_ref()))
         .collect();
     let (new, bytes, index) = format::encode_pack(&refs);
+    anyhow::ensure!(
+        bytes.len() as u64 <= PACK_WIRE_MAX,
+        "repacked object exceeds the pack wire limit"
+    );
     if old.contains(&new.to_string()) {
         return Ok(None);
     }
