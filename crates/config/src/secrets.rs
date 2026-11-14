@@ -165,6 +165,14 @@ pub fn required_secrets(cfg: &Config) -> BTreeSet<String> {
                 .map(|r| r.path().to_owned()),
         );
         paths.extend(garage_secrets(cfg));
+        if postgres_ha(cfg)
+            && cfg
+                .node
+                .as_ref()
+                .is_some_and(|node| node.roles.contains(&crate::Role::Storage))
+        {
+            paths.insert("postgres/anastro".into());
+        }
         return paths;
     }
     let mut value = serde_json::to_value(cfg).expect("config serializes");
@@ -280,5 +288,33 @@ mod tests {
             ["otlp/token"]
         );
         assert!(wanted_secrets(&cfg).is_empty());
+    }
+
+    #[test]
+    fn garage_storage_nodes_receive_quota_database_credentials() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [cluster]
+            name = "t"
+            id = "c_1"
+            control_plane = ["cp1", "cp2", "cp3"]
+            [storage.workspaces]
+            provider = "garage"
+            [filesystem]
+            enabled = true
+            store = "workspaces"
+            [node]
+            name = "s1"
+            roles = ["storage"]
+            install_disk = "/dev/vda"
+            "#,
+        )
+        .unwrap();
+        let required = required_secrets(&cfg);
+        assert!(required.contains("postgres/anastro"), "{required:?}");
+        assert!(
+            required.contains("storage/workspaces/gateway_key"),
+            "{required:?}"
+        );
     }
 }

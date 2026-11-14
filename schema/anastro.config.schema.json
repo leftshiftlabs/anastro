@@ -643,6 +643,15 @@
           "minimum": 0,
           "maximum": 255
         },
+        "org_quota_bytes": {
+          "description": "`garage`: stored bytes each organization may own. Default 100 GiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "read_only": {
           "description": "Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the\nstore it copied from. No feature may use it.",
           "type": "boolean"

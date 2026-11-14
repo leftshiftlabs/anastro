@@ -611,10 +611,22 @@ fn garage_store_rules() {
     assert_eq!(
         issues(
             "\"a\"",
-            "[storage.w]\nprovider = \"s3\"\nbucket = \"w\"\nreplication = 2"
+            "[storage.w]\nprovider = \"s3\"\nbucket = \"w\"\nreplication = 2\norg_quota_bytes = 20"
         ),
-        ["storage.w.replication"]
+        ["storage.w.replication", "storage.w.org_quota_bytes"]
     );
+    assert_eq!(
+        issues(
+            "\"a\"",
+            "[storage.w]\nprovider = \"garage\"\norg_quota_bytes = 0"
+        ),
+        ["storage.w.org_quota_bytes"]
+    );
+    let configured: Config = toml::from_str(
+        "[cluster]\nname='t'\nid='c_1'\ncontrol_plane=['a']\n[storage.w]\nprovider='garage'\norg_quota_bytes=1234",
+    )
+    .unwrap();
+    assert_eq!(configured.storage["w"].org_quota_bytes(), 1234);
     // One at a time; an unused one, before workspaces move onto it, is fine.
     assert_eq!(
         issues(

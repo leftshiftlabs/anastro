@@ -17,7 +17,7 @@ blake3 = "1"
 bytes = "1"
 clap.workspace = true
 futures = "0.3"
-quick-xml = "0.42"
+quick-xml = { version = "0.42", features = ["serialize"] }
 http-body = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
 serde.workspace = true
@@ -28,11 +28,13 @@ sqlx.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "ring", "reqwest"] }
+uuid.workspace = true
 
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 toml.workspace = true
-uuid.workspace = true
+tower.workspace = true
 
 [lints]
 workspace = true

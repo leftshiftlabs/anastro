@@ -1311,6 +1311,7 @@ fn storage(
         return Ok(false);
     }
     let replication = cfg.storage[store].replication();
+    let org_quota = cfg.storage[store].org_quota_bytes();
     let peers: Vec<&str> = cfg
         .storage_nodes
         .iter()
@@ -1380,6 +1381,7 @@ fn storage(
             st.capacity.clone().unwrap_or_else(|| "90%".into()),
         ),
         ("ANASTRO_OBJECTS_PEERS", peers.join(",")),
+        ("ANASTRO_OBJECTS_ORG_QUOTA_BYTES", org_quota.to_string()),
     ];
     if let Some(disk) = &st.objects_disk {
         env.push(("ANASTRO_OBJECTS_DISK", disk.clone()));
@@ -1400,6 +1402,45 @@ fn storage(
     {
         let path = secret(name);
         creds.add(layout, &path.replace('/', "."), &path, None)?;
+    }
+    if ha(cfg) {
+        let private = cfg
+            .network
+            .private
+            .as_ref()
+            .context("HA mode needs network.private")?;
+        let db_peers = cfg
+            .cluster
+            .control_plane
+            .iter()
+            .map(|name| {
+                Ok((
+                    name.clone(),
+                    private
+                        .members
+                        .get(name)
+                        .with_context(|| format!("network.private.members has no {name}"))?
+                        .clone(),
+                ))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        creds.add(
+            layout,
+            "db-password",
+            "postgres/anastro",
+            Some("ANASTRO_DATABASE_PASSWORD_FILE"),
+        )?;
+        creds.env("ANASTRO_DATABASE_URL", &ha_dsn(&db_peers));
+        creds.line(&format!("IPAddressAllow={}", private.cidr));
+    } else {
+        anyhow::ensure!(
+            node.roles.contains(&Role::Controlplane),
+            "a storage-only node needs postgres.mode = \"ha\" for quota accounting"
+        );
+        creds.env(
+            "ANASTRO_DATABASE_URL",
+            "postgres:///anastro?host=/run/postgresql&user=anastro",
+        );
     }
     creds.env("ANASTRO_OBJECTS_SECRETS", "%d");
     let database_target = if anastro_config::postgres_ha(cfg) {
@@ -2858,7 +2899,7 @@ mod tests {
         dir
     }
 
-    const GARAGE_STORE: &str = "[storage.w]\nprovider = \"garage\"\nreplication = 2\n[filesystem]\nenabled = true\nstore = \"w\"\n\
+    const GARAGE_STORE: &str = "[storage.w]\nprovider = \"garage\"\nreplication = 2\norg_quota_bytes = 1234\n[filesystem]\nenabled = true\nstore = \"w\"\n\
         [storage_nodes.s1]\naddress = \"10.0.0.2\"\nzone = \"rack-a\"\n\
         [storage_nodes.s2]\naddress = \"10.0.0.7\"\nzone = \"rack-b\"";
 
@@ -2911,6 +2952,7 @@ mod tests {
             "ANASTRO_OBJECTS_PEERS=\"10.0.0.7\"",
             "ANASTRO_OBJECTS_DISK=\"/dev/vdc\"",
             "ANASTRO_OBJECTS_NODES=\"/run/anastro/objects-nodes\"",
+            "ANASTRO_OBJECTS_ORG_QUOTA_BYTES=\"1234\"",
         ] {
             assert!(env.contains(line), "{line}: {env}");
         }
@@ -2938,6 +2980,16 @@ mod tests {
         );
         assert!(creds.contains("IPAddressAllow=10.0.0.0/24"), "{creds}");
         assert!(!creds.contains("garage_rpc_secret"), "{creds}");
+        assert!(creds.contains("LoadCredential=db-password:"), "{creds}");
+        assert!(
+            creds.contains("ANASTRO_DATABASE_PASSWORD_FILE=%d/db-password"),
+            "{creds}"
+        );
+        assert!(
+            creds.contains("ANASTRO_DATABASE_URL=postgres://anastro@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/anastro?target_session_attrs=read-write"),
+            "{creds}"
+        );
+        assert!(creds.contains("IPAddressAllow=10.0.0.0/24"), "{creds}");
         let fw = plan.firewall.as_deref().unwrap();
         assert!(
             fw.contains("ip saddr 10.0.0.0/24 tcp dport { 3901, 3903 }"),

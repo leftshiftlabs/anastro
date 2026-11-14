@@ -1130,6 +1130,7 @@ async fn a_real_garage_passes_the_storage_checks() {
         database_url,
         database_password_file: None,
         put_once_timeout_secs: 10,
+        org_quota_bytes: 1 << 30,
         layout: anastro_objects::LayoutArgs {
             garage_admin: admin.into(),
             zone: Some("dc1".into()),

@@ -276,6 +276,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "thiserror 2.0.21",
  "time",
  "tokio",
  "tracing",
@@ -612,6 +613,7 @@ dependencies = [
  "clap",
  "futures",
  "http-body",
+ "object_store",
  "quick-xml 0.42.0",
  "reqwest",
  "ring",
@@ -623,6 +625,7 @@ dependencies = [
  "time",
  "tokio",
  "toml 1.1.8+spec-1.1.0",
+ "tower",
  "tracing",
  "uuid",
 ]
@@ -5274,6 +5277,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]

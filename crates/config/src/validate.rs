@@ -148,6 +148,12 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                 format!("not used by provider = {:?}", store.provider),
             );
         }
+        if store.provider != StoreProvider::Garage && store.org_quota_bytes.is_some() {
+            err(
+                &format!("{path}.org_quota_bytes"),
+                format!("not used by provider = {:?}", store.provider),
+            );
+        }
         for (field, _) in unused.iter().filter(|(_, set)| *set) {
             err(
                 &format!("{path}.{field}"),
@@ -191,6 +197,14 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                     err(
                         &format!("{path}.replication"),
                         format!("{r}: between 1 and 7"),
+                    );
+                }
+                if let Some(quota) = store.org_quota_bytes
+                    && (quota == 0 || quota > i64::MAX as u64)
+                {
+                    err(
+                        &format!("{path}.org_quota_bytes"),
+                        format!("{quota}: between 1 and {}", i64::MAX),
                     );
                 }
             }

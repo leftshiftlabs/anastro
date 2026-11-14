@@ -18,6 +18,8 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anastro_config::GARAGE_REGION;
+use anastro_db::Db;
+use anastro_db::object_quota::{self, ObjectKind, Reservation, Reserved};
 use anastro_objstore::garage::{self, Access, GatewayKey, PutObject};
 use anastro_objstore::sigv4::{self, Incoming, Refused};
 use anyhow::Context;
@@ -29,10 +31,14 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
 use http_body::{Frame, SizeHint};
+use object_store::ObjectStore;
+use object_store::aws::AmazonS3Builder;
+use object_store::path::Path as ObjectPath;
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 use quick_xml::name::QName;
+use serde::Deserialize;
 use sqlx::Row;
 use tempfile::TempPath;
 use time::OffsetDateTime;
@@ -145,6 +151,13 @@ pub struct Args {
         default_value_t = 600
     )]
     pub put_once_timeout_secs: u64,
+    /// Durable stored-byte limit for each organization.
+    #[arg(
+        long,
+        env = "ANASTRO_OBJECTS_ORG_QUOTA_BYTES",
+        default_value_t = anastro_config::DEFAULT_GARAGE_ORG_QUOTA_BYTES
+    )]
+    pub org_quota_bytes: u64,
     #[command(flatten)]
     pub layout: admin::LayoutArgs,
 }
@@ -179,7 +192,18 @@ pub struct Gateway {
     connections: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     bodies: Arc<Semaphore>,
+    accounting: Option<Accounting>,
 }
+
+#[derive(Clone)]
+struct Accounting {
+    db: Db,
+    quota: u64,
+    lease: Duration,
+}
+
+const UPLOAD_LEASE: Duration = Duration::from_secs(60);
+const RECONCILE_LOCK: i64 = 0x616e_6f62_6a71_756f;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -264,6 +288,36 @@ impl Gateway {
             bodies: Arc::new(Semaphore::new(limits.body_budget as usize)),
             limits,
             spool,
+            accounting: None,
+        })
+    }
+
+    pub fn new_accounted(
+        store: &str,
+        key: GatewayKey,
+        upstream: Upstream,
+        db: Db,
+        limits: Limits,
+        spool: PathBuf,
+        put_once_timeout: Duration,
+        quota: u64,
+    ) -> anyhow::Result<Self> {
+        Self::new(
+            store,
+            key,
+            upstream,
+            db.clone(),
+            limits,
+            spool,
+            put_once_timeout,
+        )
+        .map(|mut gateway| {
+            gateway.accounting = Some(Accounting {
+                db,
+                quota,
+                lease: UPLOAD_LEASE,
+            });
+            gateway
         })
     }
 
@@ -295,6 +349,78 @@ pub(crate) fn secret(dir: &std::path::Path, store: &str, name: &str) -> anyhow::
         .to_owned())
 }
 
+fn accounted_key(key: &str) -> Option<(uuid::Uuid, ObjectKind)> {
+    let mut parts = key.split('/');
+    let (Some("o"), Some(org), Some(kind), Some(id), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let kind = match kind {
+        "packs" => ObjectKind::Pack,
+        "snap" => ObjectKind::Snapshot,
+        _ => return None,
+    };
+    Some((org.parse().ok()?, kind))
+}
+
+async fn reconcile(db: &Db, upstream: &Upstream, store: &str, quota: u64) -> anyhow::Result<()> {
+    let mut lock = db.pool().acquire().await?;
+    sqlx::query("select pg_advisory_lock($1)")
+        .bind(RECONCILE_LOCK)
+        .execute(&mut *lock)
+        .await?;
+    let result = async {
+        object_quota::configure(db, quota).await?;
+        let started = object_quota::reconciliation_started(db).await?;
+        let objects = AmazonS3Builder::new()
+            .with_endpoint(&upstream.endpoint)
+            .with_region(GARAGE_REGION)
+            .with_bucket_name(anastro_config::garage_bucket(store))
+            .with_access_key_id(&upstream.access_key_id)
+            .with_secret_access_key(&upstream.secret_access_key)
+            .with_virtual_hosted_style_request(false)
+            .with_allow_http(upstream.endpoint.starts_with("http://"))
+            .build()?;
+        let mut listed = objects.list(Some(&ObjectPath::from("o/")));
+        let mut adopted = 0u64;
+        while let Some(meta) = listed.try_next().await? {
+            let key = meta.location.as_ref();
+            let Some((org, kind)) = accounted_key(key) else {
+                continue;
+            };
+            object_quota::adopt(db, org, key, kind, meta.size, quota).await?;
+            adopted += 1;
+        }
+        let released = object_quota::release_unseen(db, started).await?;
+        tracing::info!(
+            adopted,
+            released,
+            quota,
+            "reconciled Garage object quota accounting"
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    sqlx::query("select pg_advisory_unlock($1)")
+        .bind(RECONCILE_LOCK)
+        .execute(&mut *lock)
+        .await
+        .ok();
+    result
+}
+
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let key = GatewayKey::load(&args.secrets, &args.store)?;
     let upstream = Upstream {
@@ -316,19 +442,33 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         response_idle: Duration::from_secs(args.response_idle_secs),
         write_timeout: Duration::from_secs(args.write_timeout_secs),
     };
+    let admin = admin::Admin::new(&args, &upstream)?;
+    tokio::spawn(admin.run());
     let database_password = args
         .database_password_file
         .as_deref()
         .map(std::fs::read_to_string)
         .transpose()
         .context("reading the database password")?;
-    let db = anastro_db::connect(
-        &args.database_url,
-        database_password.as_deref().map(str::trim_end),
-    )
-    .await
-    .context("connecting the Garage gateway to Postgres")?;
-    let gateway = Arc::new(Gateway::new(
+    let db = loop {
+        match anastro_db::connect(
+            &args.database_url,
+            database_password.as_deref().map(str::trim_end),
+        )
+        .await
+        {
+            Ok(db) => match reconcile(&db, &upstream, &args.store, args.org_quota_bytes).await {
+                Ok(()) => break db,
+                Err(error) => tracing::warn!(
+                    error = format!("{error:#}"),
+                    "waiting for object quota reconciliation"
+                ),
+            },
+            Err(error) => tracing::warn!(%error, "connecting the object gateway to postgres"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    let gateway = Arc::new(Gateway::new_accounted(
         &args.store,
         key,
         upstream.clone(),
@@ -336,9 +476,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         limits,
         args.spool.clone(),
         Duration::from_secs(args.put_once_timeout_secs),
+        args.org_quota_bytes,
     )?);
-    let admin = admin::Admin::new(&args, &upstream)?;
-    tokio::spawn(admin.run());
 
     if let Some(addr) = args.listen {
         let listener = tokio::net::TcpListener::bind(addr)
@@ -488,6 +627,35 @@ fn bad_gateway(e: impl std::fmt::Display) -> S3Error {
     )
 }
 
+fn quota_error(error: object_quota::Error) -> S3Error {
+    match error {
+        object_quota::Error::QuotaExceeded => S3Error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "QuotaExceeded",
+            error.to_string(),
+        ),
+        object_quota::Error::Busy => {
+            S3Error(StatusCode::CONFLICT, "OperationAborted", error.to_string())
+        }
+        object_quota::Error::Invalid(_) => {
+            S3Error(StatusCode::BAD_REQUEST, "InvalidRequest", error.to_string())
+        }
+        object_quota::Error::Stale | object_quota::Error::Database(_) => S3Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            "object quota accounting is temporarily unavailable".into(),
+        ),
+    }
+}
+
+fn request_object_key(bucket: &str, path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let (encoded_bucket, key) = rest.split_once('/')?;
+    let encoded_bucket = sigv4::decode_canonical(encoded_bucket).ok()?;
+    let key = sigv4::decode_canonical(key).ok()?;
+    (encoded_bucket == bucket).then_some(key)
+}
+
 /// Headers passed on to Garage as they came, besides the `x-amz-` ones the
 /// gateway signs again.
 const PASSED: &[&str] = &[
@@ -508,6 +676,49 @@ const PASSED: &[&str] = &[
 
 /// `x-amz-` headers the gateway sets itself on the way to Garage.
 const RESIGNED: &[&str] = &["x-amz-date", "x-amz-content-sha256", "x-amz-security-token"];
+const MAX_DELETE_OBJECTS_XML: usize = 2 << 20;
+
+#[derive(Deserialize)]
+struct DeleteResult {
+    #[serde(rename = "Deleted", default)]
+    deleted: Vec<DeletedObject>,
+}
+
+#[derive(Deserialize)]
+struct DeletedObject {
+    #[serde(rename = "Key")]
+    key: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_bulk_delete(
+    gw: &Gateway,
+    path: &str,
+    query: &str,
+    headers: &[(String, String)],
+    payload: &str,
+    body: reqwest::Body,
+) -> Result<Response, S3Error> {
+    let response = forward(gw, "POST", path, query, headers, payload, body, None).await?;
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_DELETE_OBJECTS_XML)
+        .await
+        .map_err(bad_gateway)?;
+    if parts.status.is_success()
+        && let Some(accounting) = &gw.accounting
+    {
+        let result: DeleteResult = quick_xml::de::from_reader(bytes.as_ref())
+            .map_err(|error| bad_gateway(format!("invalid DeleteObjects response: {error}")))?;
+        for deleted in result.deleted {
+            if let Some((org, _)) = accounted_key(&deleted.key) {
+                object_quota::release_object(&accounting.db, org, &deleted.key)
+                    .await
+                    .map_err(quota_error)?;
+            }
+        }
+    }
+    Ok(Response::from_parts(parts, Body::from(bytes)))
+}
 
 async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
     let (parts, body) = req.into_parts();
@@ -578,23 +789,52 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
                 .find(|(k, _)| k == "x-amz-content-sha256")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_else(|| "UNSIGNED-PAYLOAD".into());
+            let object = (canonical.method() == "DELETE")
+                .then(|| request_object_key(&gw.bucket, canonical.path()))
+                .flatten()
+                .and_then(|key| accounted_key(&key).map(|(org, _)| (org, key)));
             let body = reqwest::Body::wrap_stream(admitted_body(
                 body,
                 length,
                 permit,
                 gw.limits.body_idle,
             ));
-            forward(
-                gw,
-                canonical.method(),
-                canonical.path(),
-                canonical.query(),
-                &forwarded_headers,
-                &payload,
-                body,
-                list_prefix.as_deref(),
-            )
-            .await
+            let response = if canonical.method() == "POST"
+                && canonical
+                    .query_pairs()
+                    .iter()
+                    .any(|(name, value)| name == "delete" && value.is_empty())
+            {
+                forward_bulk_delete(
+                    gw,
+                    canonical.path(),
+                    canonical.query(),
+                    &forwarded_headers,
+                    &payload,
+                    body,
+                )
+                .await?
+            } else {
+                forward(
+                    gw,
+                    canonical.method(),
+                    canonical.path(),
+                    canonical.query(),
+                    &forwarded_headers,
+                    &payload,
+                    body,
+                    list_prefix.as_deref(),
+                )
+                .await?
+            };
+            if response.status().is_success()
+                && let (Some(accounting), Some((org, key))) = (&gw.accounting, object)
+            {
+                object_quota::release_object(&accounting.db, org, &key)
+                    .await
+                    .map_err(quota_error)?;
+            }
+            Ok(response)
         }
         Access::PutOnce { key, object } => {
             let limit = match object {
@@ -602,7 +842,33 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
                 PutObject::Snapshot(_) => gw.limits.max_snapshot_put,
             };
             let length = content_length(&parts.headers, true, limit)?;
-            put_once(
+            let (org, kind) = accounted_key(&key).ok_or_else(|| {
+                S3Error(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidRequest",
+                    "the object key is not quota-accountable".into(),
+                )
+            })?;
+            let reservation = if let Some(accounting) = &gw.accounting {
+                match object_quota::reserve(
+                    &accounting.db,
+                    org,
+                    &key,
+                    kind,
+                    u64::from(length),
+                    accounting.quota,
+                    accounting.lease,
+                )
+                .await
+                .map_err(quota_error)?
+                {
+                    Reserved::New(reservation) => Some(reservation),
+                    Reserved::AlreadyCommitted => None,
+                }
+            } else {
+                None
+            };
+            let upload = put_once(
                 gw,
                 canonical.path(),
                 &key,
@@ -610,8 +876,37 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
                 &forwarded_headers,
                 body,
                 length,
-            )
-            .await
+                reservation.as_ref(),
+            );
+            tokio::pin!(upload);
+            let result = loop {
+                let Some(accounting) = &gw.accounting else {
+                    break upload.await;
+                };
+                let Some(reservation) = reservation.as_ref() else {
+                    break upload.await;
+                };
+                tokio::select! {
+                    result = &mut upload => break result,
+                    () = tokio::time::sleep(accounting.lease / 3) => {
+                        object_quota::renew(&accounting.db, reservation, accounting.lease)
+                            .await
+                            .map_err(quota_error)?;
+                    }
+                }
+            };
+            if (result.is_err()
+                || result
+                    .as_ref()
+                    .is_ok_and(|response| !response.status().is_success()))
+                && let (Some(accounting), Some(reservation)) =
+                    (&gw.accounting, reservation.as_ref())
+            {
+                object_quota::release_reservation(&accounting.db, reservation)
+                    .await
+                    .map_err(quota_error)?;
+            }
+            result
         }
     }
 }
@@ -1267,6 +1562,7 @@ async fn put_once(
     headers: &[(String, String)],
     body: Body,
     length: u32,
+    reservation: Option<&Reservation>,
 ) -> Result<Response, S3Error> {
     let permit = reserve_body(gw, length)?;
     let mut spool = spool_body(gw, body, length, permit).await?;
@@ -1387,6 +1683,11 @@ async fn put_once(
             .await
             .map_err(|e| put_once_db("committing recovered bytes", e))?;
         }
+        if let Some(reservation) = reservation {
+            object_quota::commit_in(&mut tx, reservation)
+                .await
+                .map_err(quota_error)?;
+        }
         tx.commit()
             .await
             .map_err(|e| put_once_db("committing recovered bytes", e))?;
@@ -1430,6 +1731,11 @@ async fn put_once(
     .execute(&mut *tx)
     .await
     .map_err(|e| put_once_db("recording the stored object", e))?;
+    if let Some(reservation) = reservation {
+        object_quota::commit_in(&mut tx, reservation)
+            .await
+            .map_err(quota_error)?;
+    }
     tx.commit()
         .await
         .map_err(|e| put_once_db("committing the stored object", e))?;

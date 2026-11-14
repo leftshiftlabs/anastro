@@ -351,6 +351,8 @@ pub struct Store {
     /// `garage`: copies of every object, each in another storage node's zone
     /// (§12.5). Default 3.
     pub replication: Option<u8>,
+    /// `garage`: stored bytes each organization may own. Default 100 GiB.
+    pub org_quota_bytes: Option<u64>,
     /// Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the
     /// store it copied from. No feature may use it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -397,6 +399,12 @@ impl Store {
         self.replication.unwrap_or(3)
     }
 
+    /// `garage`: durable stored-byte limit for each organization.
+    pub fn org_quota_bytes(&self) -> u64 {
+        self.org_quota_bytes
+            .unwrap_or(DEFAULT_GARAGE_ORG_QUOTA_BYTES)
+    }
+
     /// `temp_credentials.max_ttl`, default one hour.
     pub fn max_temp_ttl(&self) -> std::time::Duration {
         self.temp_credentials
@@ -423,6 +431,9 @@ pub const GARAGE_FORWARD_URL: &str = "http://127.0.0.1:7448";
 
 /// The SigV4 region of a `garage` store, at the gateway and at Garage.
 pub const GARAGE_REGION: &str = "garage";
+
+/// Default per-organization stored-byte limit for Garage-backed workspaces.
+pub const DEFAULT_GARAGE_ORG_QUOTA_BYTES: u64 = 100 << 30;
 
 /// A `garage` store's one bucket.
 pub fn garage_bucket(store: &str) -> String {

@@ -12,6 +12,7 @@ pub mod limit_recovery;
 pub mod machines;
 pub mod mcp;
 pub mod notes;
+pub mod object_quota;
 pub mod oidc;
 pub mod orgs;
 pub mod passkeys;

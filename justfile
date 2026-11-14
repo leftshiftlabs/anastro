@@ -246,7 +246,7 @@ s3-test: db-up
 
 # The garage store's gateway (§12.5) in front of a real Garage in Docker: it lays out a fresh
 # Garage, makes the bucket and key, and passes the storage checks.
-garage-test:
+garage-test: db-up
     #!/usr/bin/env bash
     set -euo pipefail
     name=anastro-garage-test-$$

@@ -940,8 +940,8 @@ in
         anastro anastro anastro
         anastro anastro-agents anastro
         anastro anastro-keyd anastro
-        anastro anastro-objects anastro
         anastro anastro-secretd anastro
+        anastro anastro-objects anastro
       '';
       authentication = lib.mkBefore ''
         local anastro anastro peer map=anastro
