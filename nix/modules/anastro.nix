@@ -836,6 +836,8 @@ in
         pkgs.e2fsprogs
         pkgs.util-linux
         pkgs.coreutils
+        # sh: the locked mount namespace's helper, under unshare (§2.3).
+        pkgs.bash
       ];
       environment = {
         ANASTRO_CLOUD_HYPERVISOR = lib.getExe' pkgs.cloud-hypervisor "cloud-hypervisor";
