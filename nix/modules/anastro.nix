@@ -78,6 +78,18 @@ let
   # objects_disk if it has one (§12.5).
   garageDir = "/var/lib/anastro-garage";
   garage = pkgs.garage_2;
+  garageAdminLoopbackCheck = pkgs.writeShellScript "garage-admin-loopback-check" ''
+    set -eu
+    config=${runDir}/garage/garage.toml
+    count=0
+    if [ -f "$config" ]; then
+      count=$(${lib.getExe pkgs.gnugrep} -Ec '^[[:space:]]*api_bind_addr = "127\.0\.0\.1:3903"$' "$config" || true)
+    fi
+    if [ "$count" -ne 1 ]; then
+      echo "refusing to start Garage: admin API must bind exactly once to 127.0.0.1:3903" >&2
+      exit 1
+    fi
+  '';
 
   anastrod = lib.getExe' cfg.package "anastrod";
 
@@ -1012,7 +1024,10 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${anastrod} objects-prepare";
+        ExecStart = [
+          "${anastrod} objects-prepare"
+          garageAdminLoopbackCheck
+        ];
         # objects_disk: rendered by machined.
         EnvironmentFile = "${runDir}/objects/objects.env";
       };

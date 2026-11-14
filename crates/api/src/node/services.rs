@@ -53,14 +53,21 @@ pub const OBJECTS: &str = "anastro-objects.service";
 /// Under `run_dir`: the endpoints the gateway admits, the nodes the signed
 /// config names, which `machined` keeps (§12.5).
 pub const OBJECTS_NODES: &str = "objects-nodes";
+/// The signed endpoint IDs, names and private addresses of storage nodes.
+pub const STORAGE_NODES: &str = "storage-nodes";
 /// The gateway's socket, which `machined` hands `anastro/objects/1` streams
 /// and its own forwarder's to.
 pub const OBJECTS_SOCKET: &str = "/run/anastro-objects/gateway.sock";
+/// Where `machined` hands authenticated Garage reconciliation streams to the
+/// storage gateway.
+pub const GARAGE_ADMIN_SOCKET: &str = "/run/anastro-objects/admin.sock";
+/// Where the storage gateway asks `machined` to dial storage peers with this
+/// node's iroh identity.
+pub const GARAGE_ADMIN_DIAL_SOCKET: &str = "/run/anastro/garage-admin-dial.sock";
 /// Garage's metadata and data, on `node.storage.objects_disk` if set.
 pub const GARAGE_DIR: &str = "/var/lib/anastro-garage";
-/// Garage's RPC, between storage nodes, and admin API, which each storage
-/// node's gateway asks the others' for their node IDs (§11.1).
-const GARAGE_PORTS: &str = "3901, 3903";
+/// Garage's RPC port between storage nodes. Its admin API is loopback-only.
+const GARAGE_PORTS: &str = "3901";
 /// Where machines run, capped by `node.worker.max_cpu`/`max_memory` (§2.3).
 pub const WORKLOADS: &str = "workloads.slice";
 /// Without `node.worker.vm_disk`, what machines may take of the node's own
@@ -1312,17 +1319,12 @@ fn storage(
     }
     let replication = cfg.storage[store].replication();
     let org_quota = cfg.storage[store].org_quota_bytes();
-    let peers: Vec<&str> = cfg
-        .storage_nodes
-        .iter()
-        .filter(|(n, _)| **n != node.name)
-        .filter_map(|(_, s)| s.address.as_deref())
-        .collect();
-    // With peers Garage's RPC and admin API listen on the node's address,
-    // which only `network.private.cidr` reaches (§11.1); alone, on loopback.
-    let (public, admin) = match ip {
-        Some(ip) if !peers.is_empty() => (ip.to_string(), "[::]".to_owned()),
-        _ => ("127.0.0.1".to_owned(), "127.0.0.1".to_owned()),
+    let peers = cfg.storage_nodes.len().saturating_sub(1);
+    // Garage RPC is reachable by storage peers. The credential-bearing admin
+    // API is always local; peer discovery crosses the authenticated iroh link.
+    let public = match ip {
+        Some(ip) if peers != 0 => ip.to_string(),
+        _ => "127.0.0.1".to_owned(),
     };
     let creds_dir = format!("/run/credentials/{GARAGE}");
     let garage = format!(
@@ -1339,7 +1341,7 @@ fn storage(
          s3_region = \"{}\"\n\
          api_bind_addr = \"127.0.0.1:3900\"\n\
          \n[admin]\n\
-         api_bind_addr = \"{admin}:3903\"\n\
+         api_bind_addr = \"127.0.0.1:3903\"\n\
          admin_token_file = \"{creds_dir}/admin-token\"\n",
         if public.contains(':') {
             format!("[{public}]:3901")
@@ -1370,6 +1372,18 @@ fn storage(
             "ANASTRO_OBJECTS_NODES",
             layout.run_dir.join(OBJECTS_NODES).display().to_string(),
         ),
+        (
+            "ANASTRO_OBJECTS_STORAGE_NODES",
+            layout.run_dir.join(STORAGE_NODES).display().to_string(),
+        ),
+        (
+            "ANASTRO_OBJECTS_ADMIN_SOCKET",
+            GARAGE_ADMIN_SOCKET.to_owned(),
+        ),
+        (
+            "ANASTRO_OBJECTS_ADMIN_DIAL_SOCKET",
+            GARAGE_ADMIN_DIAL_SOCKET.to_owned(),
+        ),
         ("ANASTRO_OBJECTS_DATA", GARAGE_DIR.to_owned()),
         ("ANASTRO_OBJECTS_NODE", node.name.clone()),
         (
@@ -1380,7 +1394,6 @@ fn storage(
             "ANASTRO_OBJECTS_CAPACITY",
             st.capacity.clone().unwrap_or_else(|| "90%".into()),
         ),
-        ("ANASTRO_OBJECTS_PEERS", peers.join(",")),
         ("ANASTRO_OBJECTS_ORG_QUOTA_BYTES", org_quota.to_string()),
     ];
     if let Some(disk) = &st.objects_disk {
@@ -2926,9 +2939,10 @@ mod tests {
             "{garage}"
         );
         assert!(
-            garage.contains("api_bind_addr = \"[::]:3903\"\n"),
+            garage.contains("api_bind_addr = \"127.0.0.1:3903\"\n"),
             "{garage}"
         );
+        assert!(!garage.contains("[::]:3903"), "{garage}");
         assert!(
             garage.contains(
                 "rpc_secret_file = \"/run/credentials/anastro-garage.service/rpc-secret\""
@@ -2949,10 +2963,12 @@ mod tests {
         for line in [
             "ANASTRO_OBJECTS_STORE=\"w\"",
             "ANASTRO_OBJECTS_ZONE=\"rack-a\"",
-            "ANASTRO_OBJECTS_PEERS=\"10.0.0.7\"",
             "ANASTRO_OBJECTS_DISK=\"/dev/vdc\"",
             "ANASTRO_OBJECTS_NODES=\"/run/anastro/objects-nodes\"",
             "ANASTRO_OBJECTS_ORG_QUOTA_BYTES=\"1234\"",
+            "ANASTRO_OBJECTS_STORAGE_NODES=\"/run/anastro/storage-nodes\"",
+            "ANASTRO_OBJECTS_ADMIN_SOCKET=\"/run/anastro-objects/admin.sock\"",
+            "ANASTRO_OBJECTS_ADMIN_DIAL_SOCKET=\"/run/anastro/garage-admin-dial.sock\"",
         ] {
             assert!(env.contains(line), "{line}: {env}");
         }
@@ -2992,9 +3008,10 @@ mod tests {
         assert!(creds.contains("IPAddressAllow=10.0.0.0/24"), "{creds}");
         let fw = plan.firewall.as_deref().unwrap();
         assert!(
-            fw.contains("ip saddr 10.0.0.0/24 tcp dport { 3901, 3903 }"),
+            fw.contains("ip saddr 10.0.0.0/24 tcp dport { 3901 }"),
             "{fw}"
         );
+        assert!(!fw.contains("3903"), "{fw}");
 
         // Without a garage store, a storage node runs nothing.
         let mut s3 = cfg(
@@ -3020,7 +3037,8 @@ mod tests {
         let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names.ends_with(&["garage", "objects"]), "{names:?}");
         let fw = plan.firewall.as_deref().unwrap();
-        assert!(fw.contains(&format!("{PRIVATE_PORTS}, 3901, 3903")), "{fw}");
+        assert!(fw.contains(&format!("{PRIVATE_PORTS}, 3901")), "{fw}");
+        assert!(!fw.contains("3903"), "{fw}");
         std::fs::remove_dir_all(secrets).ok();
     }
 

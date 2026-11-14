@@ -96,6 +96,58 @@ pub fn spawn_nodes_file(store: Arc<ConfigStore>, path: PathBuf) {
     });
 }
 
+/// Keep `path` listing only storage node identities, with their names and
+/// Garage RPC addresses. `anastro-objects` uses the first field as its live
+/// role allowlist and the full line to dial peers through `machined`.
+pub fn spawn_storage_nodes_file(store: Arc<ConfigStore>, path: PathBuf, iroh_port: u16) {
+    tokio::spawn(async move {
+        let mut last = None;
+        loop {
+            let nodes = storage_nodes(&store, iroh_port);
+            if last.as_ref() != Some(&nodes) {
+                let text = format!(
+                    "# Signed storage node identities, rendered by machined (§12.5)\n{}",
+                    nodes
+                        .iter()
+                        .map(|(id, name, address)| format!("{id} {name} {address}\n"))
+                        .collect::<String>()
+                );
+                match write_atomic(&path, text.as_bytes(), 0o644) {
+                    Ok(()) => last = Some(nodes),
+                    Err(e) => {
+                        tracing::error!(path = %path.display(), error = %e, "writing storage nodes")
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
+fn storage_nodes(store: &ConfigStore, iroh_port: u16) -> BTreeSet<(String, String, String)> {
+    let Some((signed, cfg)) = store.signed_config() else {
+        return BTreeSet::new();
+    };
+    storage_nodes_from(&signed, &cfg, iroh_port)
+}
+
+fn storage_nodes_from(
+    signed: &anastro_api_types::SignedConfig,
+    cfg: &anastro_config::Config,
+    iroh_port: u16,
+) -> BTreeSet<(String, String, String)> {
+    cfg.storage_nodes
+        .iter()
+        .filter_map(|(name, node)| {
+            Some((
+                signed.endpoints.get(name)?.clone(),
+                name.clone(),
+                SocketAddr::new(node.address.as_deref()?.parse().ok()?, iroh_port).to_string(),
+            ))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +171,41 @@ mod tests {
         assert!(!vouch(&host, "garbage"));
         let stranger = vouched_by(Enrolled::fixed([SecretKey::generate().public()]), None);
         assert!(!stranger(&host, &token), "a node the config doesn't name");
+    }
+
+    #[test]
+    fn storage_nodes_include_only_current_storage_identities() {
+        let old = SecretKey::generate().public().to_string();
+        let rotated = SecretKey::generate().public().to_string();
+        let non_storage = SecretKey::generate().public().to_string();
+        let mut cfg = anastro_config::Config::default();
+        cfg.storage_nodes.insert(
+            "s1".into(),
+            anastro_config::StorageNode {
+                address: Some("10.0.0.8".into()),
+                relay_url: None,
+                zone: "z1".into(),
+            },
+        );
+        let mut signed = anastro_api_types::SignedConfig {
+            config: String::new(),
+            issued_at: 1,
+            signer: String::new(),
+            signature: String::new(),
+            endpoints: [("s1".into(), old.clone()), ("cp1".into(), non_storage)]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            super::storage_nodes_from(&signed, &cfg, 7444),
+            [(old.clone(), "s1".into(), "10.0.0.8:7444".into())]
+                .into_iter()
+                .collect()
+        );
+        signed.endpoints.insert("s1".into(), rotated.clone());
+        let after = super::storage_nodes_from(&signed, &cfg, 7444);
+        assert!(after.iter().all(|(id, _, _)| id != &old));
+        assert!(after.iter().any(|(id, _, _)| id == &rotated));
     }
     #[tokio::test]
     async fn removing_a_worker_revokes_its_proofs_without_revoking_the_node_identity() {

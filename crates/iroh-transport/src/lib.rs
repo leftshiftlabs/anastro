@@ -82,6 +82,10 @@ pub const MIGRATE_ALPN: &[u8] = b"anastro/migrate/1";
 /// Only enrolled nodes may reach it. Public presigned callers use a node's
 /// loopback forwarder, never this ALPN directly.
 pub const OBJECTS_ALPN: &[u8] = b"anastro/objects/1";
+/// A storage node asks another storage node for its local Garage node ID.
+/// The target uses its loopback-only Garage admin API; no Garage credential
+/// is carried on this protocol.
+pub const GARAGE_ADMIN_ALPN: &[u8] = b"anastro/garage-admin/1";
 
 /// ALPNs unenrolled peers may reach: each checks its callers itself.
 fn open_alpn(alpn: &[u8]) -> bool {
@@ -263,13 +267,28 @@ impl EndpointHooks for RequireEnrolled {
 }
 
 /// What serves an ALPN.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Handler {
     /// An axum router in this process.
     Router(axum::Router),
     /// Another local process, through [`serve_forwarded`] on this Unix socket.
     #[cfg(unix)]
     Forward(PathBuf),
+    /// Forward only while the authenticated peer passes a live role check.
+    #[cfg(unix)]
+    ForwardAllowed(PathBuf, Allowed),
+}
+
+impl std::fmt::Debug for Handler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Router(_) => f.write_str("Router"),
+            #[cfg(unix)]
+            Self::Forward(path) => f.debug_tuple("Forward").field(path).finish(),
+            #[cfg(unix)]
+            Self::ForwardAllowed(path, _) => f.debug_tuple("ForwardAllowed").field(path).finish(),
+        }
+    }
 }
 
 /// Serve each ALPN on `endpoint` until the returned router is shut down. With
@@ -323,6 +342,20 @@ impl ProtocolHandler for Http {
                 }
                 #[cfg(unix)]
                 Handler::Forward(socket) => {
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = forward(stream, peer, &socket).await {
+                            tracing::warn!(socket = %socket.display(), error = %e, "forwarding iroh stream");
+                        }
+                    });
+                }
+                #[cfg(unix)]
+                Handler::ForwardAllowed(socket, allowed) => {
+                    if !allowed(&peer.0) {
+                        tracing::info!(peer = %peer.0.fmt_short(), "iroh peer lacks the required role");
+                        drop(stream);
+                        continue;
+                    }
                     let socket = socket.clone();
                     tokio::spawn(async move {
                         if let Err(e) = forward(stream, peer, &socket).await {

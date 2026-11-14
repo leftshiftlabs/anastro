@@ -1137,9 +1137,10 @@ async fn a_real_garage_passes_the_storage_checks() {
             node: "test".into(),
             capacity: "1G".into(),
             data_dir: dir.clone(),
-            peers: Vec::new(),
+            storage_nodes: dir.join("storage-nodes"),
+            admin_socket: dir.join("admin.sock"),
+            admin_dial_socket: dir.join("admin-dial.sock"),
             rpc_port: 3901,
-            admin_port: 3903,
         },
     };
     tokio::spawn(async move {

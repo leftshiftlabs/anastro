@@ -613,6 +613,7 @@ dependencies = [
  "clap",
  "futures",
  "http-body",
+ "http-body-util",
  "object_store",
  "quick-xml 0.42.0",
  "reqwest",

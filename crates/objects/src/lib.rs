@@ -442,8 +442,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         response_idle: Duration::from_secs(args.response_idle_secs),
         write_timeout: Duration::from_secs(args.write_timeout_secs),
     };
-    let admin = admin::Admin::new(&args, &upstream)?;
-    tokio::spawn(admin.run());
+    let admin = Arc::new(admin::Admin::new(&args, &upstream)?);
+    tokio::spawn(admin.clone().run());
     let database_password = args
         .database_password_file
         .as_deref()
@@ -478,6 +478,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Duration::from_secs(args.put_once_timeout_secs),
         args.org_quota_bytes,
     )?);
+    let admin_router = admin.router(args.layout.storage_nodes.clone());
+    let admin_listener = bind_socket(&args.layout.admin_socket)?;
+    tokio::spawn(async move {
+        anastro_iroh_transport::serve_forwarded(admin_listener, admin_router).await;
+    });
 
     if let Some(addr) = args.listen {
         let listener = tokio::net::TcpListener::bind(addr)

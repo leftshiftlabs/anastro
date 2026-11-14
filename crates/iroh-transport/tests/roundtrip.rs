@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anastro_iroh_transport::{
@@ -200,6 +202,47 @@ async fn forwarded_streams_carry_the_peer() {
             format!("api {id}").as_bytes()
         );
     }
+    router.shutdown().await.unwrap();
+    forwarded.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn role_guarded_forwarding_checks_every_stream() {
+    let dir = tempdir();
+    let socket = dir.join("role.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let forwarded = tokio::spawn(serve_forwarded(listener, app()));
+    let friend = SecretKey::generate();
+    let stranger = SecretKey::generate();
+    let roles = Arc::new(Mutex::new(HashSet::from([friend.public()])));
+    let allowed_roles = roles.clone();
+    let allowed = Arc::new(move |id: &anastro_iroh_transport::EndpointId| {
+        allowed_roles.lock().unwrap().contains(id)
+    });
+
+    let server = bind(SecretKey::generate(), &local()).await.unwrap();
+    let addr = direct(&server);
+    let router = serve(
+        server,
+        vec![(API_ALPN, Handler::ForwardAllowed(socket, allowed))],
+        None,
+    );
+    let friend_ep = bind(friend.clone(), &local()).await.unwrap();
+    let friend_client = Client::connect(&friend_ep, addr.clone(), API_ALPN)
+        .await
+        .unwrap();
+    assert_eq!(
+        friend_client.get("/whoami").await.unwrap().body(),
+        friend.public().to_string().as_bytes()
+    );
+
+    let stranger_ep = bind(stranger, &local()).await.unwrap();
+    let stranger_client = Client::connect(&stranger_ep, addr, API_ALPN).await.unwrap();
+    assert!(stranger_client.get("/whoami").await.is_err());
+
+    roles.lock().unwrap().clear();
+    assert!(friend_client.get("/whoami").await.is_err());
     router.shutdown().await.unwrap();
     forwarded.abort();
     std::fs::remove_dir_all(dir).unwrap();

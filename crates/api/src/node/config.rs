@@ -94,6 +94,11 @@ impl ConfigStore {
         self.current().map(|a| a.signed)
     }
 
+    /// One consistent snapshot of the signed and parsed running config.
+    pub fn signed_config(&self) -> Option<(SignedConfig, Config)> {
+        self.current().map(|a| (a.signed, a.config))
+    }
+
     /// Take a first config, when the node has none (§4.4). Nothing vouches for
     /// it yet, so it has to vouch for itself: signed by one of the operator keys
     /// it lists. Later configs need a key from the config the node runs.

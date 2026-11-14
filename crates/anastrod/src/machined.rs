@@ -345,6 +345,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .spawn();
         crate::relay::spawn_nodes_file(store.clone(), args.run_dir.join(services::RELAY_NODES));
         crate::relay::spawn_nodes_file(store.clone(), args.run_dir.join(services::OBJECTS_NODES));
+        crate::relay::spawn_storage_nodes_file(
+            store.clone(),
+            args.run_dir.join(services::STORAGE_NODES),
+            args.iroh_listen.port(),
+        );
     }
     let objects_store = store.clone();
 
@@ -379,7 +384,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
 /// The socket `apid` asks to dial host agents through: root's, for the
 /// `anastro` group (`apid` and `schedd`) where there is one.
-fn dial_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+fn dial_socket(path: &Path, group: &str) -> anyhow::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -392,7 +397,7 @@ fn dial_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
     }
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("binding {}", path.display()))?;
-    let mode = match services::gid("anastro") {
+    let mode = match services::gid(group) {
         Ok(gid) => {
             std::os::unix::fs::chown(path, None, Some(gid))?;
             0o660
@@ -437,7 +442,7 @@ async fn serve(
     let unseal = anastro_api::node::unseal::app(state.clone());
     if let Some(path) = args.host_dial_socket.as_ref().filter(|_| with_apid) {
         let path = path.with_file_name("operations.sock");
-        let listener = dial_socket(&path)?;
+        let listener = dial_socket(&path, "anastro")?;
         let ops = anastro_api::node::operations::app(state.clone());
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, ops).await {
@@ -445,6 +450,7 @@ async fn serve(
             }
         });
     }
+    let config_store = state.config.clone();
     let app = anastro_api::node_app(state, Identities::Snapshot(net.identities.clone()));
     let mut handlers = vec![(iroh::NODE_ALPN, Handler::Router(app))];
     if let Some(socket) = args.apid_socket.clone().filter(|_| with_apid) {
@@ -466,6 +472,13 @@ async fn serve(
             iroh::OBJECTS_ALPN,
             Handler::Forward(services::OBJECTS_SOCKET.into()),
         ));
+        handlers.push((
+            iroh::GARAGE_ADMIN_ALPN,
+            Handler::ForwardAllowed(
+                services::GARAGE_ADMIN_SOCKET.into(),
+                storage_allowed(config_store.clone()),
+            ),
+        ));
     }
     // Unsealed, it can unseal its peers (§8.4).
     if with_apid {
@@ -473,7 +486,7 @@ async fn serve(
     }
     let router = iroh::serve(endpoint, handlers, net.enrolled.clone());
     if let Some(socket) = args.host_dial_socket.as_deref().filter(|_| with_apid) {
-        let listener = dial_socket(socket)?;
+        let listener = dial_socket(socket, "anastro")?;
         let identities = net.identities.clone();
         let hosts: iroh::Allowed = Arc::new(move |id| {
             matches!(
@@ -489,8 +502,33 @@ async fn serve(
         ));
         tracing::info!(socket = %socket.display(), "dialing host agents for apid");
     }
+    if with_apid && args.manage_services {
+        let socket = Path::new(services::GARAGE_ADMIN_DIAL_SOCKET);
+        let listener = dial_socket(socket, "anastro-objects")?;
+        let storage = storage_allowed(config_store);
+        tokio::spawn(iroh::serve_dial(
+            listener,
+            router.endpoint().clone(),
+            iroh::GARAGE_ADMIN_ALPN,
+            storage,
+        ));
+        tracing::info!(socket = %socket.display(), "dialing storage peers for garage reconciliation");
+    }
     tracing::info!(node, addr = %args.iroh_listen, endpoint_id = %net.key.public(), home_relay = ?net.home_relay, "machined serving anastro/node/1");
     Ok(router)
+}
+
+fn storage_allowed(store: Arc<ConfigStore>) -> iroh::Allowed {
+    Arc::new(move |id| {
+        store.signed_config().is_some_and(|(signed, cfg)| {
+            signed.endpoints.iter().any(|(name, endpoint)| {
+                cfg.storage_nodes.contains_key(name)
+                    && endpoint
+                        .parse::<iroh::EndpointId>()
+                        .is_ok_and(|endpoint| &endpoint == id)
+            })
+        })
+    })
 }
 
 fn node_state(
