@@ -229,7 +229,20 @@ pub async fn add_device(
     name: &str,
     expires_at: Option<OffsetDateTime>,
 ) -> Result<bool, sqlx::Error> {
-    add_device_as(tx, user_id, endpoint_id, name, expires_at, false).await
+    add_device_as(
+        tx,
+        user_id,
+        endpoint_id,
+        name,
+        expires_at,
+        false,
+        &no_info(),
+    )
+    .await
+}
+
+fn no_info() -> serde_json::Value {
+    serde_json::json!({})
 }
 
 async fn add_device_as(
@@ -239,6 +252,7 @@ async fn add_device_as(
     name: &str,
     expires_at: Option<OffsetDateTime>,
     pairing: bool,
+    info: &serde_json::Value,
 ) -> Result<bool, sqlx::Error> {
     let (node,): (bool,) =
         sqlx::query_as("select exists (select 1 from auth.nodes where endpoint_id = $1)")
@@ -249,14 +263,15 @@ async fn add_device_as(
         return Ok(false);
     }
     let added = sqlx::query(
-        "insert into auth.devices (endpoint_id, user_id, name, expires_at, pairing) \
-         values ($1, $2, $3, $4, $5) on conflict do nothing",
+        "insert into auth.devices (endpoint_id, user_id, name, expires_at, pairing, info) \
+         values ($1, $2, $3, $4, $5, $6) on conflict do nothing",
     )
     .bind(endpoint_id)
     .bind(user_id)
     .bind(name)
     .bind(expires_at)
     .bind(pairing)
+    .bind(info)
     .execute(&mut **tx)
     .await?
     .rows_affected();
@@ -270,12 +285,14 @@ pub struct Device {
     pub approved_at: OffsetDateTime,
     pub expires_at: Option<OffsetDateTime>,
     pub revoked_at: Option<OffsetDateTime>,
+    /// What the device says about itself: `anastro_api_types::DeviceInfo`.
+    pub info: serde_json::Value,
 }
 
 pub async fn list_devices(db: &Db, user_id: Uuid) -> Result<Vec<Device>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select endpoint_id, name, approved_at, expires_at, revoked_at from auth.devices \
+        "select endpoint_id, name, approved_at, expires_at, revoked_at, info from auth.devices \
          where user_id = $1 order by approved_at",
     )
     .bind(user_id)
@@ -316,6 +333,7 @@ pub enum Replace {
     Replaced {
         name: String,
         expires_at: Option<OffsetDateTime>,
+        info: serde_json::Value,
     },
     /// `old` isn't one of the user's active devices.
     NotFound,
@@ -325,17 +343,19 @@ pub enum Replace {
 
 /// Swap one of `user_id`'s devices for a new key: a phone's own key for the
 /// pairing key its QR code carried, or a rotated one. A pairing key's
-/// replacement doesn't expire; another keeps its old one's expiry.
+/// replacement doesn't expire; another keeps its old one's expiry. Without
+/// `info`, the new key keeps the old one's.
 pub async fn replace_device(
     db: &Db,
     user_id: Uuid,
     old: &str,
     new: &str,
+    info: Option<&serde_json::Value>,
 ) -> Result<Replace, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let row: Option<(String, Option<OffsetDateTime>, bool)> = sqlx::query_as(
-        "select name, expires_at, pairing from auth.devices d \
+    let row: Option<(String, Option<OffsetDateTime>, bool, serde_json::Value)> = sqlx::query_as(
+        "select name, expires_at, pairing, info from auth.devices d \
          where d.user_id = $1 and d.endpoint_id = $2 and d.revoked_at is null \
          and (d.expires_at is null or d.expires_at > now()) for update",
     )
@@ -343,11 +363,12 @@ pub async fn replace_device(
     .bind(old)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((name, expires_at, pairing)) = row else {
+    let Some((name, expires_at, pairing, old_info)) = row else {
         return Ok(Replace::NotFound);
     };
     let expires_at = if pairing { None } else { expires_at };
-    if !add_device(&mut tx, user_id, new, &name, expires_at).await? {
+    let info = info.cloned().unwrap_or(old_info);
+    if !add_device_as(&mut tx, user_id, new, &name, expires_at, false, &info).await? {
         return Ok(Replace::Taken);
     }
     sqlx::query("update auth.devices set revoked_at = now() where endpoint_id = $1")
@@ -369,7 +390,11 @@ pub async fn replace_device(
     )
     .await?;
     tx.commit().await?;
-    Ok(Replace::Replaced { name, expires_at })
+    Ok(Replace::Replaced {
+        name,
+        expires_at,
+        info,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +414,7 @@ pub async fn start_device_login(
     db: &Db,
     endpoint_id: &str,
     name: &str,
+    info: &serde_json::Value,
     source: Source,
 ) -> Result<StartLogin, sqlx::Error> {
     let mut conn = db.write().await?;
@@ -447,8 +473,8 @@ pub async fn start_device_login(
     for _ in 0..8 {
         let code = new_code();
         let inserted = sqlx::query(
-            "insert into auth.device_logins (id, code, endpoint_id, name, expires_at, source_hash) \
-             values ($1, $2, $3, $4, $5, $6) on conflict (code) do nothing",
+            "insert into auth.device_logins (id, code, endpoint_id, name, expires_at, source_hash, info) \
+             values ($1, $2, $3, $4, $5, $6, $7) on conflict (code) do nothing",
         )
         .bind(id)
         .bind(&code)
@@ -456,6 +482,7 @@ pub async fn start_device_login(
         .bind(name)
         .bind(expires_at)
         .bind(source.bytes())
+        .bind(info)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -495,7 +522,11 @@ pub async fn device_login_status(db: &Db, id: Uuid) -> Result<LoginStatus, sqlx:
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approve {
-    Approved { endpoint_id: String, name: String },
+    Approved {
+        endpoint_id: String,
+        name: String,
+        info: serde_json::Value,
+    },
     NotFound,
     AlreadyEnrolled,
 }
@@ -512,17 +543,27 @@ pub async fn approve_device_login(
     };
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let row: Option<(Uuid, String, String)> = sqlx::query_as(
-        "select id, endpoint_id, name from auth.device_logins \
+    let row: Option<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
+        "select id, endpoint_id, name, info from auth.device_logins \
          where code = $1 and approved_at is null and expires_at > now() for update",
     )
     .bind(&code)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((id, endpoint_id, name)) = row else {
+    let Some((id, endpoint_id, name, info)) = row else {
         return Ok(Approve::NotFound);
     };
-    if !add_device(&mut tx, user_id, &endpoint_id, &name, expires_at).await? {
+    if !add_device_as(
+        &mut tx,
+        user_id,
+        &endpoint_id,
+        &name,
+        expires_at,
+        false,
+        &info,
+    )
+    .await?
+    {
         return Ok(Approve::AlreadyEnrolled);
     }
     sqlx::query(
@@ -540,7 +581,11 @@ pub async fn approve_device_login(
     )
     .await?;
     tx.commit().await?;
-    Ok(Approve::Approved { endpoint_id, name })
+    Ok(Approve::Approved {
+        endpoint_id,
+        name,
+        info,
+    })
 }
 
 /// Enroll `endpoint_id` as a device of `user_id` outright, as a signed-in
@@ -553,10 +598,21 @@ pub async fn enroll_device(
     name: &str,
     expires_at: Option<OffsetDateTime>,
     pairing: bool,
+    info: &serde_json::Value,
 ) -> Result<bool, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    if !add_device_as(&mut tx, user_id, endpoint_id, name, expires_at, pairing).await? {
+    if !add_device_as(
+        &mut tx,
+        user_id,
+        endpoint_id,
+        name,
+        expires_at,
+        pairing,
+        info,
+    )
+    .await?
+    {
         return Ok(false);
     }
     emit_event(
@@ -568,6 +624,29 @@ pub async fn enroll_device(
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// Record what one of `user_id`'s active devices now says about itself.
+/// False if it isn't theirs, or is revoked or expired.
+pub async fn update_device_info(
+    db: &Db,
+    user_id: Uuid,
+    endpoint_id: &str,
+    info: &serde_json::Value,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let updated = sqlx::query(
+        "update auth.devices d set info = $3 \
+         where d.user_id = $1 and d.endpoint_id = $2 and not d.pairing and d.revoked_at is null \
+         and (d.expires_at is null or d.expires_at > now())",
+    )
+    .bind(user_id)
+    .bind(endpoint_id)
+    .bind(info)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
 }
 
 /// Crockford base32 without I, L, O and U, so codes read aloud unambiguously.

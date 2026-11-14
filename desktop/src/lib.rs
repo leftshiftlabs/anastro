@@ -215,6 +215,41 @@ pub fn identity() -> anyhow::Result<remote::As> {
     Ok(remote::As::Device)
 }
 
+/// What this device tells the cluster about itself: kind, hostname, OS, model.
+pub fn device_info() -> anastro_api_types::DeviceInfo {
+    #[allow(unused_mut)]
+    let mut info = anastroctl_lib::device::info(concat!("Anastro app ", env!("CARGO_PKG_VERSION")));
+    #[cfg(target_os = "ios")]
+    if info.os_version.is_none() {
+        info.os_version = ios_version();
+    }
+    info
+}
+
+/// iOS's version (`26.1`): `uname` gives only Darwin's.
+#[cfg(target_os = "ios")]
+fn ios_version() -> Option<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: the name is NUL-terminated, and `buf`/`len` describe a writable
+    // buffer that sysctlbyname fills with at most `len` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let version = std::ffi::CStr::from_bytes_until_nul(&buf[..len.min(buf.len())]).ok()?;
+    let version = version.to_str().ok()?.trim();
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
 /// The client file: `ANASTROCONFIG` or anastroctl's on a desktop; the app's own
 /// on a phone.
 fn client_file(app: &AppHandle) -> anyhow::Result<PathBuf> {

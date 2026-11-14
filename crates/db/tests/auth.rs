@@ -9,6 +9,14 @@ async fn enrolled(db: &Db) -> Vec<String> {
     auth::identities(db).await.unwrap().into_keys().collect()
 }
 
+fn none() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn phone_info() -> serde_json::Value {
+    serde_json::json!({ "kind": "phone", "os": "ios", "model": "iPhone17,1" })
+}
+
 fn admin(identity: Option<Identity>) -> (uuid::Uuid, Option<String>) {
     match identity {
         Some(Identity::User {
@@ -57,7 +65,7 @@ async fn device_login_approve_and_revoke(pool: PgPool) {
     let (user, _) = admin(auth::identify(&db, "laptop").await.unwrap());
 
     let StartLogin::Started { id, code, .. } =
-        auth::start_device_login(&db, "phone", "my phone", Source::new("test"))
+        auth::start_device_login(&db, "phone", "my phone", &phone_info(), Source::new("test"))
             .await
             .unwrap()
     else {
@@ -81,8 +89,36 @@ async fn device_login_approve_and_revoke(pool: PgPool) {
             .unwrap(),
         Approve::Approved {
             endpoint_id: "phone".into(),
-            name: "my phone".into()
+            name: "my phone".into(),
+            info: phone_info(),
         }
+    );
+    let devices = auth::list_devices(&db, user).await.unwrap();
+    let phone = devices.iter().find(|d| d.endpoint_id == "phone").unwrap();
+    assert_eq!(phone.info, phone_info(), "the login's info carries over");
+    let laptop = devices.iter().find(|d| d.endpoint_id == "laptop").unwrap();
+    assert_eq!(laptop.info, none());
+
+    let newer = serde_json::json!({ "kind": "phone", "os": "ios", "os_version": "26.2" });
+    assert!(
+        auth::update_device_info(&db, user, "phone", &newer)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !auth::update_device_info(&db, uuid::Uuid::now_v7(), "phone", &newer)
+            .await
+            .unwrap(),
+        "only its user's"
+    );
+    let devices = auth::list_devices(&db, user).await.unwrap();
+    assert_eq!(
+        devices
+            .iter()
+            .find(|d| d.endpoint_id == "phone")
+            .unwrap()
+            .info,
+        newer
     );
     assert_eq!(
         auth::approve_device_login(&db, &code, user, None)
@@ -97,7 +133,7 @@ async fn device_login_approve_and_revoke(pool: PgPool) {
     );
     assert_eq!(admin(auth::identify(&db, "phone").await.unwrap()).0, user);
     assert_eq!(
-        auth::start_device_login(&db, "phone", "again", Source::new("test"))
+        auth::start_device_login(&db, "phone", "again", &none(), Source::new("test"))
             .await
             .unwrap(),
         StartLogin::AlreadyEnrolled
@@ -110,7 +146,7 @@ async fn device_login_approve_and_revoke(pool: PgPool) {
     assert_eq!(auth::identify(&db, "phone").await.unwrap(), None);
     assert_eq!(enrolled(&db).await, ["laptop"]);
     assert_eq!(
-        auth::start_device_login(&db, "phone", "again", Source::new("test"))
+        auth::start_device_login(&db, "phone", "again", &none(), Source::new("test"))
             .await
             .unwrap(),
         StartLogin::AlreadyEnrolled,
@@ -123,7 +159,7 @@ async fn node_keys_cannot_become_devices(pool: PgPool) {
     let db = Db::from(pool.clone());
     auth::register_node(&db, "cp1", "node-a").await.unwrap();
     assert_eq!(
-        auth::start_device_login(&db, "node-a", "sneaky", Source::new("test"))
+        auth::start_device_login(&db, "node-a", "sneaky", &none(), Source::new("test"))
             .await
             .unwrap(),
         StartLogin::AlreadyEnrolled
@@ -171,6 +207,7 @@ async fn pending_logins_are_capped(pool: PgPool) {
                 &db,
                 &format!("dev-{i}"),
                 "d",
+                &none(),
                 Source::new(format!("source-{i}")),
             )
             .await
@@ -195,7 +232,7 @@ async fn pending_logins_are_capped(pool: PgPool) {
         .await
         .unwrap();
     assert!(matches!(
-        auth::start_device_login(&db, "one-more", "d", Source::new("last"))
+        auth::start_device_login(&db, "one-more", "d", &none(), Source::new("last"))
             .await
             .unwrap(),
         StartLogin::Started { .. }
@@ -208,39 +245,39 @@ async fn device_login_source_and_identifier_limits_allow_other_clients(pool: PgP
     let source = Source::new("office");
     for i in 0..auth::MAX_PENDING_LOGINS_PER_SOURCE {
         assert!(matches!(
-            auth::start_device_login(&db, &format!("office-{i}"), "d", source)
+            auth::start_device_login(&db, &format!("office-{i}"), "d", &none(), source)
                 .await
                 .unwrap(),
             StartLogin::Started { .. }
         ));
     }
     assert_eq!(
-        auth::start_device_login(&db, "office-extra", "d", source)
+        auth::start_device_login(&db, "office-extra", "d", &none(), source)
             .await
             .unwrap(),
         StartLogin::TooMany
     );
     assert!(matches!(
-        auth::start_device_login(&db, "home", "d", Source::new("home"))
+        auth::start_device_login(&db, "home", "d", &none(), Source::new("home"))
             .await
             .unwrap(),
         StartLogin::Started { .. }
     ));
 
     assert!(matches!(
-        auth::start_device_login(&db, "repeated", "d", Source::new("a"))
+        auth::start_device_login(&db, "repeated", "d", &none(), Source::new("a"))
             .await
             .unwrap(),
         StartLogin::Started { .. }
     ));
     assert!(matches!(
-        auth::start_device_login(&db, "repeated", "d", Source::new("b"))
+        auth::start_device_login(&db, "repeated", "d", &none(), Source::new("b"))
             .await
             .unwrap(),
         StartLogin::Started { .. }
     ));
     assert_eq!(
-        auth::start_device_login(&db, "repeated", "d", Source::new("c"))
+        auth::start_device_login(&db, "repeated", "d", &none(), Source::new("c"))
             .await
             .unwrap(),
         StartLogin::TooMany

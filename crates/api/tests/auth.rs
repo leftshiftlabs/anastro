@@ -244,6 +244,140 @@ async fn new_device_login_approval_and_revocation(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn devices_say_what_they_are(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let laptop = key();
+    let phone = key();
+    anastro_db::auth::bootstrap_admin(&db, "admin", &laptop.to_string())
+        .await
+        .unwrap();
+    let api = Api::new(pool.clone());
+    let info_of = |devices: &Value, id: EndpointId| {
+        devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["endpoint_id"] == id.to_string())
+            .unwrap()["info"]
+            .clone()
+    };
+
+    let login =
+        |info: Value| json!({ "endpoint_id": phone.to_string(), "name": "phone", "info": info });
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins",
+            None,
+            Some(login(json!({ "hostname": "x".repeat(129) }))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins",
+            None,
+            Some(login(json!({ "kind": "toaster" }))),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status}");
+    let (status, started) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins",
+            None,
+            Some(login(json!({
+                "kind": "phone",
+                "os": "ios",
+                "os_version": " 26.1 ",
+                "model": "iPhone17,1",
+                "hostname": "",
+            }))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, device) = api
+        .call(
+            Method::POST,
+            "/v1/auth/device-logins/approve",
+            Some(laptop),
+            Some(json!({ "code": started["code"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(device["info"]["kind"], "phone", "the approver sees it");
+    assert_eq!(device["info"]["os_version"], "26.1");
+    assert_eq!(device["info"]["hostname"], Value::Null);
+
+    let (_, devices) = api.get("/v1/auth/devices", Some(laptop)).await;
+    assert_eq!(info_of(&devices, phone)["model"], "iPhone17,1");
+    assert_eq!(info_of(&devices, laptop)["kind"], Value::Null);
+
+    // A device says what it is now; only of itself, and only as a device key.
+    let now = json!({ "kind": "phone", "os": "ios", "os_version": "26.2" });
+    let put = |who: Option<EndpointId>| {
+        api.call(Method::PUT, "/v1/auth/devices/info", who, Some(now.clone()))
+    };
+    assert_eq!(put(None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(put(Some(phone)).await.0, StatusCode::NO_CONTENT);
+    let (_, devices) = api.get("/v1/auth/devices", Some(laptop)).await;
+    assert_eq!(info_of(&devices, phone)["os_version"], "26.2");
+    assert_eq!(info_of(&devices, phone)["model"], Value::Null);
+    assert_eq!(info_of(&devices, laptop)["kind"], Value::Null);
+
+    // A pairing key has no info of its own; the phone's key brings it.
+    let pairing = key();
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices",
+            Some(laptop),
+            Some(json!({ "endpoint_id": pairing.to_string(), "name": "Anastro app", "pairing": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        api.call(
+            Method::PUT,
+            "/v1/auth/devices/info",
+            Some(pairing),
+            Some(now.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "a pairing key only replaces itself"
+    );
+    let tablet = key();
+    let (status, device) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices/replace",
+            Some(pairing),
+            Some(json!({
+                "endpoint_id": tablet.to_string(),
+                "info": { "kind": "tablet", "model": "iPad14,3" },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(device["info"]["kind"], "tablet");
+    // Rotated without info, a key keeps its old one's.
+    let rotated = key();
+    let (status, device) = api
+        .call(
+            Method::POST,
+            "/v1/auth/devices/replace",
+            Some(tablet),
+            Some(json!({ "endpoint_id": rotated.to_string() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(device["info"]["model"], "iPad14,3");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn a_signed_in_device_enrolls_a_phone_with_the_nodes_to_reach(pool: PgPool) {
     let db = Db::from(pool.clone());
     let laptop = key();

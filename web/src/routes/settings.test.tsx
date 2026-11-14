@@ -206,7 +206,20 @@ test("devices are listed and revoked", async () => {
     ...signedIn,
     ...account,
     "GET /v1/auth/devices": [
-      { endpoint_id: "e1aaaaaaaaaaaaaaaa", name: "laptop", approved_at: "2026-01-01T00:00:00Z", current: true },
+      {
+        endpoint_id: "e1aaaaaaaaaaaaaaaa",
+        name: "laptop",
+        approved_at: "2026-01-01T00:00:00Z",
+        current: true,
+        info: { kind: "computer", model: "MacBookPro18,3", os: "macos", os_version: "26.1", hostname: "studio" },
+      },
+      {
+        endpoint_id: "e4cccccccccccccccc",
+        name: "Anastro app",
+        approved_at: "2026-01-01T00:00:00Z",
+        current: false,
+        info: { kind: "phone", model: "iPhone17,1", os: "ios", os_version: "26.1" },
+      },
       { endpoint_id: "e2bbbbbbbbbbbbbbbb", name: "ci-box", approved_at: "2026-01-01T00:00:00Z", current: false },
       { endpoint_id: "e3", name: "old", approved_at: "2026-01-01T00:00:00Z", current: false, revoked_at: "2026-02-01T00:00:00Z" },
     ],
@@ -214,6 +227,9 @@ test("devices are listed and revoked", async () => {
   });
   renderApp("/settings/devices");
   expect(await screen.findByTestId("device-laptop")).toHaveTextContent("this device");
+  expect(screen.getByTestId("device-laptop")).toHaveTextContent("MacBook Pro · macOS 26.1 · studio");
+  expect(within(screen.getByTestId("device-Anastro app")).getByLabelText("phone")).toBeInTheDocument();
+  expect(screen.getByTestId("device-Anastro app")).toHaveTextContent("iPhone · iOS 26.1");
   expect(screen.queryByTestId("device-old")).toBeNull();
   fireEvent.click(within(screen.getByTestId("device-ci-box")).getByRole("button", { name: "Revoke" }));
   fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Revoke" }));

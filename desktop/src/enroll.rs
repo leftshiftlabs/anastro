@@ -90,7 +90,10 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
             None,
             Method::POST,
             "/v1/auth/devices/replace",
-            Some(&serde_json::json!({ "endpoint_id": own.public().to_string() })),
+            Some(&serde_json::json!({
+                "endpoint_id": own.public().to_string(),
+                "info": crate::device_info(),
+            })),
         )
         .await;
     session.close().await;
@@ -190,7 +193,10 @@ async fn pair_device(
                     None,
                     Method::POST,
                     "/v1/auth/devices/replace",
-                    Some(&serde_json::json!({ "endpoint_id": own.public().to_string() })),
+                    Some(&serde_json::json!({
+                        "endpoint_id": own.public().to_string(),
+                        "info": crate::device_info(),
+                    })),
                 )
                 .await;
             swapped.context("swapping in this computer's device key")?;

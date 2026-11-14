@@ -169,6 +169,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/devices/info": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Record what the device key calling says about itself now: its OS
+         *     version after an update, say. The apps send it each time they connect.
+         */
+        put: operations["update_device_info"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/devices/replace": {
         parameters: {
             query?: never;
@@ -4702,10 +4722,48 @@ export interface components {
             endpoint_id: string;
             /** Format: date-time */
             expires_at?: string | null;
+            info?: components["schemas"]["DeviceInfo"];
             name: string;
             /** Format: date-time */
             revoked_at?: string | null;
         };
+        /**
+         * @description What a device says about itself, to tell a phone from a laptop in the
+         *     device list. Unchecked: only as true as the device that sent it.
+         */
+        DeviceInfo: {
+            /**
+             * @description e.g. `aarch64`.
+             * @default null
+             */
+            arch: string | null;
+            /**
+             * @description What runs on it with the key, e.g. `anastroctl 0.4.0` or `Anastro app 0.4.0`.
+             * @default null
+             */
+            client: string | null;
+            /** @default null */
+            hostname: string | null;
+            /** @default null */
+            kind: components["schemas"]["DeviceKind"] | null;
+            /**
+             * @description The hardware model, e.g. `Mac16,8` or `iPhone17,1`.
+             * @default null
+             */
+            model: string | null;
+            /**
+             * @description `macos`, `ios`, `linux`, `windows`, …
+             * @default null
+             */
+            os: string | null;
+            /**
+             * @description e.g. `26.1`.
+             * @default null
+             */
+            os_version: string | null;
+        };
+        /** @enum {string} */
+        DeviceKind: "computer" | "phone" | "tablet";
         DeviceLogin: {
             /** @description What the user enters to approve the device, e.g. `KQ7-4MZ`. */
             code: string;
@@ -4767,6 +4825,7 @@ export interface components {
              * @description The device stops working after this many days. Default: never.
              */
             expires_in_days?: number | null;
+            info?: components["schemas"]["DeviceInfo"];
             name: string;
             /**
              * @description A pairing key, for a phone's QR code: it works for ten minutes, and
@@ -6262,6 +6321,7 @@ export interface components {
          */
         ReplaceDevice: {
             endpoint_id: string;
+            info?: components["schemas"]["DeviceInfo"] | null;
         };
         /** @description `POST /v1/machines/{id}/restore` (§14.8). */
         RestoreMachine: {
@@ -6526,6 +6586,7 @@ export interface components {
         StartDeviceLogin: {
             /** @description The new device's iroh endpoint ID. */
             endpoint_id: string;
+            info?: components["schemas"]["DeviceInfo"];
             /** @description Shown to the approver and in the device list. */
             name: string;
         };
@@ -7448,6 +7509,45 @@ export interface operations {
             };
             /** @description The key is already enrolled */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_device_info: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeviceInfo"];
+            };
+        };
+        responses: {
+            /** @description Recorded */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller isn't an active device key */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -268,6 +268,9 @@ impl Cluster {
             let connect = ui::connector(session.clone());
             let client = connect().await?;
             let user = ui::user(&client).await?;
+            if retained.is_none() {
+                report_device_info(session.clone());
+            }
             if let Some(proxy) = &retained {
                 proxy.reconnect(connect, client).await;
                 return Ok((user, proxy.clone()));
@@ -319,6 +322,22 @@ impl Cluster {
 /// A phone's VPN and QUIC paths can still be waking up on the first request.
 /// Recreate the session after a dropped handshake instead of requiring the
 /// user to leave and reopen the app. Cold launches retain a single attempt.
+/// Tell the cluster what this device is now (its OS after an update, say), so
+/// its device list names it. Best effort: an older cluster has no such call.
+fn report_device_info(session: Arc<Session>) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(info) = serde_json::to_value(crate::device_info()) else {
+            return;
+        };
+        let sent: anyhow::Result<serde_json::Value> = session
+            .call(None, anastro_iroh_transport::Method::PUT, "/v1/auth/devices/info", Some(&info))
+            .await;
+        if let Err(e) = sent {
+            eprintln!("reporting device info: {e:#}");
+        }
+    });
+}
+
 async fn retry_connection<T, F, Fut>(
     attempts: usize,
     delay: std::time::Duration,

@@ -4602,9 +4602,17 @@ async fn workstation_reservations_require_editor_and_current_device(pool: PgPool
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    anastro_db::auth::enroll_device(&c.db, bob, &stranger.to_string(), "test", None, false)
-        .await
-        .unwrap();
+    anastro_db::auth::enroll_device(
+        &c.db,
+        bob,
+        &stranger.to_string(),
+        "test",
+        None,
+        false,
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         c.call(Method::PUT, &path, Some(stranger), Some(body.clone()))
             .await

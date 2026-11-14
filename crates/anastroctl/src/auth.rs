@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::remote::{self, Session};
-use anastroctl_lib::phone;
+use anastroctl_lib::{device, phone};
 
 const POLL: Duration = Duration::from_secs(2);
 const ADMIT_WAIT: Duration = Duration::from_secs(20);
@@ -45,6 +45,7 @@ pub async fn login(
         .json(&StartDeviceLogin {
             endpoint_id: id.to_string(),
             name: name.clone(),
+            info: device::info(&format!("anastroctl {}", env!("CARGO_PKG_VERSION"))),
         })
         .send()
         .await
@@ -327,7 +328,10 @@ pub async fn list_devices(session: &Session) -> anyhow::Result<()> {
         .call(None, Method::GET, "/v1/auth/devices", None)
         .await?;
     let now = OffsetDateTime::now_utc();
-    println!("{:<24} {:<12} {:<22} STATE", "NAME", "ENDPOINT", "APPROVED");
+    println!(
+        "{:<24} {:<12} {:<22} {:<32} DEVICE",
+        "NAME", "ENDPOINT", "APPROVED", "STATE"
+    );
     for d in devices {
         let state = if d.revoked_at.is_some() {
             "revoked".to_owned()
@@ -344,10 +348,11 @@ pub async fn list_devices(session: &Session) -> anyhow::Result<()> {
             d.name
         };
         println!(
-            "{:<24} {:<12} {:<22} {state}",
+            "{:<24} {:<12} {:<22} {state:<32} {}",
             name,
             short(&d.endpoint_id),
-            d.approved_at.format(&Rfc3339)?
+            d.approved_at.format(&Rfc3339)?,
+            device::describe(&d.info),
         );
     }
     Ok(())
@@ -367,8 +372,14 @@ pub async fn approve(
             Some(&body),
         )
         .await?;
+    let about = device::describe(&device.info);
+    let about = if about.is_empty() {
+        String::new()
+    } else {
+        format!(", {about}")
+    };
     println!(
-        "approved {:?} ({}). If that isn't the device you expected, revoke it: anastroctl account device revoke {}",
+        "approved {:?} ({}{about}). If that isn't the device you expected, revoke it: anastroctl account device revoke {}",
         device.name,
         short(&device.endpoint_id),
         short(&device.endpoint_id)

@@ -1,8 +1,9 @@
 //! Identity endpoints: who am I, device login and approval (§18.3).
 
 use anastro_api_types::{
-    ApproveDevice, ClientNode, Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus,
-    EnrollDevice, EnrolledDevice, Problem, ReplaceDevice, SignedConfig, StartDeviceLogin, WhoAmI,
+    ApproveDevice, ClientNode, Device, DeviceInfo, DeviceLogin, DeviceLoginState,
+    DeviceLoginStatus, EnrollDevice, EnrolledDevice, Problem, ReplaceDevice, SignedConfig,
+    StartDeviceLogin, WhoAmI,
 };
 use anastro_db::auth::{self, Approve, LoginStatus, Replace, StartLogin};
 use anastro_iroh_transport::EndpointId;
@@ -25,6 +26,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(approve_device_login))
         .routes(routes!(list_devices, enroll_device))
         .routes(routes!(replace_device))
+        .routes(routes!(update_device_info))
         .routes(routes!(revoke_device))
 }
 
@@ -116,7 +118,16 @@ async fn start_device_login(
         )
     })?;
     let name = device_name(&req.name)?;
-    match auth::start_device_login(db(&state)?, &endpoint_id.to_string(), name, source.0).await? {
+    let info = device_info(req.info)?;
+    match auth::start_device_login(
+        db(&state)?,
+        &endpoint_id.to_string(),
+        name,
+        &to_json(&info),
+        source.0,
+    )
+    .await?
+    {
         StartLogin::Started {
             id,
             code,
@@ -192,13 +203,18 @@ async fn approve_device_login(
         .expires_in_days
         .map(|d| time::OffsetDateTime::now_utc() + time::Duration::days(d.into()));
     match auth::approve_device_login(db(&state)?, &req.code, user, expires_at).await? {
-        Approve::Approved { endpoint_id, name } => Ok(Json(Device {
+        Approve::Approved {
+            endpoint_id,
+            name,
+            info,
+        } => Ok(Json(Device {
             endpoint_id,
             name,
             approved_at: time::OffsetDateTime::now_utc(),
             expires_at,
             revoked_at: None,
             current: false,
+            info: from_json(info),
         })),
         Approve::NotFound => Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -241,6 +257,7 @@ async fn list_devices(
                 approved_at: d.approved_at,
                 expires_at: d.expires_at,
                 revoked_at: d.revoked_at,
+                info: from_json(d.info),
             })
             .collect(),
     ))
@@ -282,6 +299,7 @@ async fn enroll_device(
     })?;
     let endpoint_id = endpoint_id.to_string();
     let name = device_name(&req.name)?;
+    let info = device_info(req.info)?;
     let now = time::OffsetDateTime::now_utc();
     let expires_at = if req.pairing {
         Some(now + PAIRING_LIFETIME)
@@ -290,7 +308,17 @@ async fn enroll_device(
             .map(|d| now + time::Duration::days(d.into()))
     };
     let db = db(&state)?;
-    if !auth::enroll_device(db, user, &endpoint_id, name, expires_at, req.pairing).await? {
+    if !auth::enroll_device(
+        db,
+        user,
+        &endpoint_id,
+        name,
+        expires_at,
+        req.pairing,
+        &to_json(&info),
+    )
+    .await?
+    {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "that key is already enrolled",
@@ -316,6 +344,7 @@ async fn enroll_device(
                 expires_at,
                 revoked_at: None,
                 current: false,
+                info,
             },
             nodes,
         }),
@@ -373,14 +402,20 @@ async fn replace_device(
         )
     })?;
     let new = new.to_string();
-    match auth::replace_device(db(&state)?, user, old, &new).await? {
-        Replace::Replaced { name, expires_at } => Ok(Json(Device {
+    let info = req.info.map(device_info).transpose()?.map(|i| to_json(&i));
+    match auth::replace_device(db(&state)?, user, old, &new, info.as_ref()).await? {
+        Replace::Replaced {
+            name,
+            expires_at,
+            info,
+        } => Ok(Json(Device {
             endpoint_id: new,
             name,
             approved_at: time::OffsetDateTime::now_utc(),
             expires_at,
             revoked_at: None,
             current: false,
+            info: from_json(info),
         })),
         Replace::NotFound => Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -390,6 +425,49 @@ async fn replace_device(
             StatusCode::CONFLICT,
             "that key is already enrolled",
         )),
+    }
+}
+
+/// Record what the device key calling says about itself now: its OS
+/// version after an update, say. The apps send it each time they connect.
+#[utoipa::path(
+    put,
+    path = "/v1/auth/devices/info",
+    tag = "auth",
+    operation_id = "update_device_info",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    request_body = DeviceInfo,
+    responses(
+        (status = 204, description = "Recorded"),
+        (status = 400, body = Problem),
+        (status = 404, description = "The caller isn't an active device key", body = Problem),
+    )
+)]
+async fn update_device_info(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(info): Json<DeviceInfo>,
+) -> Result<StatusCode, ApiError> {
+    let Principal::User {
+        id: user,
+        device,
+        token: None,
+        ..
+    } = principal
+    else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only a device key describes itself",
+        ));
+    };
+    let info = device_info(info)?;
+    if auth::update_device_info(db(&state)?, user, &device, &to_json(&info)).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "the caller isn't an active device key",
+        ))
     }
 }
 
@@ -446,6 +524,40 @@ async fn revoke_device(
             "not one of your active devices",
         ))
     }
+}
+
+/// A device's own description, trimmed: each field at most 128 printable
+/// characters, and empty ones dropped.
+fn device_info(info: DeviceInfo) -> Result<DeviceInfo, ApiError> {
+    let field = |value: Option<String>, what: &str| -> Result<Option<String>, ApiError> {
+        let Some(value) = value else { return Ok(None) };
+        let value = value.trim();
+        if value.chars().count() > 128 || value.chars().any(char::is_control) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("info.{what} must be at most 128 printable characters"),
+            ));
+        }
+        Ok((!value.is_empty()).then(|| value.to_owned()))
+    };
+    Ok(DeviceInfo {
+        kind: info.kind,
+        hostname: field(info.hostname, "hostname")?,
+        os: field(info.os, "os")?,
+        os_version: field(info.os_version, "os_version")?,
+        model: field(info.model, "model")?,
+        arch: field(info.arch, "arch")?,
+        client: field(info.client, "client")?,
+    })
+}
+
+fn to_json(info: &DeviceInfo) -> serde_json::Value {
+    serde_json::to_value(info).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// Stored info; none, if this build can't read it.
+fn from_json(value: serde_json::Value) -> DeviceInfo {
+    serde_json::from_value(value).unwrap_or_default()
 }
 
 fn device_name(name: &str) -> Result<&str, ApiError> {

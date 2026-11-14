@@ -108,6 +108,35 @@ pub struct StartDeviceLogin {
     pub endpoint_id: String,
     /// Shown to the approver and in the device list.
     pub name: String,
+    #[serde(default)]
+    pub info: DeviceInfo,
+}
+
+/// What a device says about itself, to tell a phone from a laptop in the
+/// device list. Unchecked: only as true as the device that sent it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct DeviceInfo {
+    pub kind: Option<DeviceKind>,
+    pub hostname: Option<String>,
+    /// `macos`, `ios`, `linux`, `windows`, …
+    pub os: Option<String>,
+    /// e.g. `26.1`.
+    pub os_version: Option<String>,
+    /// The hardware model, e.g. `Mac16,8` or `iPhone17,1`.
+    pub model: Option<String>,
+    /// e.g. `aarch64`.
+    pub arch: Option<String>,
+    /// What runs on it with the key, e.g. `anastroctl 0.4.0` or `Anastro app 0.4.0`.
+    pub client: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Computer,
+    Phone,
+    Tablet,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -152,6 +181,8 @@ pub struct EnrollDevice {
     /// only to replace itself with the phone's own key (§15.7).
     #[serde(default)]
     pub pairing: bool,
+    #[serde(default)]
+    pub info: DeviceInfo,
 }
 
 /// The key to put in place of the one calling, by the same name: a phone's
@@ -159,6 +190,9 @@ pub struct EnrollDevice {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReplaceDevice {
     pub endpoint_id: String,
+    /// What the new key's device says about itself. Default: the old key's.
+    #[serde(default)]
+    pub info: Option<DeviceInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -190,6 +224,8 @@ pub struct Device {
     pub revoked_at: Option<OffsetDateTime>,
     /// The device making this request.
     pub current: bool,
+    #[serde(default)]
+    pub info: DeviceInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

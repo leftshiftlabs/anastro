@@ -380,6 +380,52 @@
         ]
       }
     },
+    "/v1/auth/devices/info": {
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Record what the device key calling says about itself now: its OS\nversion after an update, say. The apps send it each time they connect.",
+        "operationId": "update_device_info",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceInfo"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Recorded"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The caller isn't an active device key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/auth/devices/replace": {
       "post": {
         "tags": [
@@ -16236,6 +16282,9 @@
             ],
             "format": "date-time"
           },
+          "info": {
+            "$ref": "#/components/schemas/DeviceInfo"
+          },
           "name": {
             "type": "string"
           },
@@ -16247,6 +16296,78 @@
             "format": "date-time"
           }
         }
+      },
+      "DeviceInfo": {
+        "type": "object",
+        "description": "What a device says about itself, to tell a phone from a laptop in the\ndevice list. Unchecked: only as true as the device that sent it.",
+        "properties": {
+          "arch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "e.g. `aarch64`.",
+            "default": null
+          },
+          "client": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What runs on it with the key, e.g. `anastroctl 0.4.0` or `Anastro app 0.4.0`.",
+            "default": null
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeviceKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The hardware model, e.g. `Mac16,8` or `iPhone17,1`.",
+            "default": null
+          },
+          "os": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`macos`, `ios`, `linux`, `windows`, …",
+            "default": null
+          },
+          "os_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "e.g. `26.1`.",
+            "default": null
+          }
+        }
+      },
+      "DeviceKind": {
+        "type": "string",
+        "enum": [
+          "computer",
+          "phone",
+          "tablet"
+        ]
       },
       "DeviceLogin": {
         "type": "object",
@@ -16384,6 +16505,9 @@
             "format": "int32",
             "description": "The device stops working after this many days. Default: never.",
             "minimum": 0
+          },
+          "info": {
+            "$ref": "#/components/schemas/DeviceInfo"
           },
           "name": {
             "type": "string"
@@ -20582,6 +20706,17 @@
         "properties": {
           "endpoint_id": {
             "type": "string"
+          },
+          "info": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeviceInfo",
+                "description": "What the new key's device says about itself. Default: the old key's."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -21307,6 +21442,9 @@
           "endpoint_id": {
             "type": "string",
             "description": "The new device's iroh endpoint ID."
+          },
+          "info": {
+            "$ref": "#/components/schemas/DeviceInfo"
           },
           "name": {
             "type": "string",

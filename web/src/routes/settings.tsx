@@ -21,7 +21,9 @@ import {
   Plus,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   SquarePen,
+  Tablet,
   Trash2,
   UserRound,
   Users,
@@ -57,6 +59,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { ConnectPhone } from "@/components/connect-phone";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
 import { browserName } from "@/lib/browser";
+import { deviceSummary } from "@/lib/device";
 import { useCompact } from "@/lib/compact";
 import type { SendKey } from "@/lib/composer";
 import { DICTATION_LANGUAGES, speechRecognition, useVoice } from "@/lib/dictation";
@@ -716,7 +719,7 @@ function Approve() {
   const approve = useMutation({
     mutationFn: (what: "device" | "browser") =>
       what === "device"
-        ? call(api.POST("/v1/auth/device-logins/approve", { body: { code } })).then((d) => `device ${d.name}`)
+        ? call(api.POST("/v1/auth/device-logins/approve", { body: { code } })).then((d) => `device ${d.name}${deviceSummary(d.info) ? ` (${deviceSummary(d.info)})` : ""}`)
         : call(api.POST("/v1/auth/web-logins/approve", { body: { code } })).then((b) => `browser ${b.name}`),
     onSuccess: (what) => {
       setDone(`Approved ${what}.`);
@@ -757,6 +760,8 @@ function Approve() {
   );
 }
 
+const kindIcons = { computer: Laptop, phone: Smartphone, tablet: Tablet };
+
 /** Your devices: CLIs, `anastroctl ui` and the apps, each its own key (§18.3). */
 function Devices() {
   const qc = useQueryClient();
@@ -781,37 +786,48 @@ function Devices() {
       ) : list.length === 0 ? (
         <SettingsEmpty>No devices.</SettingsEmpty>
       ) : (
-        list.map((d) => (
-          <SettingsRow
-            key={d.endpoint_id}
-            data-testid={`device-${d.name}`}
-            title={
-              <>
-                {d.name}
-                {d.current && <Badge variant="info">this device</Badge>}
-              </>
-            }
-            description={
-              <>
-                <code className="font-mono">{d.endpoint_id.slice(0, 12)}…</code> · approved {ago(d.approved_at)}
-                {d.expires_at && ` · expires ${new Date(d.expires_at).toLocaleDateString()}`}
-              </>
-            }
-            control={
-              <Confirm
-                title={`Revoke ${d.name}?`}
-                description="It's signed out at once, and needs approving again to come back."
-                action="Revoke"
-                onConfirm={() => revoke.mutate(d.endpoint_id)}
-                trigger={
-                  <Button size="xs" variant="destructive-outline">
-                    Revoke
-                  </Button>
-                }
-              />
-            }
-          />
-        ))
+        list.map((d) => {
+          const Icon = (d.info?.kind && kindIcons[d.info.kind]) || MonitorSmartphone;
+          const summary = deviceSummary(d.info);
+          const details = [d.info?.model, d.info?.arch, d.info?.client].filter(Boolean).join(" · ");
+          return (
+            <SettingsRow
+              key={d.endpoint_id}
+              data-testid={`device-${d.name}`}
+              title={
+                <>
+                  <Icon className="size-4 shrink-0 text-muted-foreground" aria-label={d.info?.kind ?? "device"} />
+                  {d.name}
+                  {d.current && <Badge variant="info">this device</Badge>}
+                </>
+              }
+              description={
+                <>
+                  {summary && (
+                    <span className="block text-foreground/80" title={details || undefined}>
+                      {summary}
+                    </span>
+                  )}
+                  <code className="font-mono">{d.endpoint_id.slice(0, 12)}…</code> · approved {ago(d.approved_at)}
+                  {d.expires_at && ` · expires ${new Date(d.expires_at).toLocaleDateString()}`}
+                </>
+              }
+              control={
+                <Confirm
+                  title={`Revoke ${d.name}?`}
+                  description="It's signed out at once, and needs approving again to come back."
+                  action="Revoke"
+                  onConfirm={() => revoke.mutate(d.endpoint_id)}
+                  trigger={
+                    <Button size="xs" variant="destructive-outline">
+                      Revoke
+                    </Button>
+                  }
+                />
+              }
+            />
+          );
+        })
       )}
     </SettingsSection>
   );
