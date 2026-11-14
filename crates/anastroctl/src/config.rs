@@ -1,7 +1,6 @@
 //! Signed config delivery over the node API (§4.4, §4.5).
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::path::Path;
 
 #[cfg(unix)]
@@ -94,16 +93,83 @@ pub fn sign_release(
     secure_boot_certificate: &Path,
     pcr_public_key: &Path,
 ) -> anyhow::Result<()> {
+    sign_release_with(key, dir, secure_boot_certificate, pcr_public_key, |_, _| {
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ReleaseSignPoint {
+    DirectoryOpened,
+    BeforeInputOpen,
+    BeforeSigning,
+    BeforePublication,
+}
+
+fn sign_release_with<F>(
+    key: &SecretKey,
+    dir: &Path,
+    secure_boot_certificate: &Path,
+    pcr_public_key: &Path,
+    mut checkpoint: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(ReleaseSignPoint, &str) -> anyhow::Result<()>,
+{
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            key,
+            dir,
+            secure_boot_certificate,
+            pcr_public_key,
+            &mut checkpoint,
+        );
+        bail!("secure release signature publication is unsupported on this platform")
+    }
+    #[cfg(unix)]
+    sign_release_unix(
+        key,
+        dir,
+        secure_boot_certificate,
+        pcr_public_key,
+        &mut checkpoint,
+    )
+}
+
+#[cfg(unix)]
+fn sign_release_unix<F>(
+    key: &SecretKey,
+    dir: &Path,
+    secure_boot_certificate: &Path,
+    pcr_public_key: &Path,
+    checkpoint: &mut F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(ReleaseSignPoint, &str) -> anyhow::Result<()>,
+{
     let release_dir = ReleaseDirectory::open(dir)?;
+    checkpoint(ReleaseSignPoint::DirectoryOpened, "")?;
+
     let sums_path = dir.join("SHA256SUMS");
-    let sums = read_bounded(&sums_path, 1 << 20)?;
+    checkpoint(ReleaseSignPoint::BeforeInputOpen, "SHA256SUMS")?;
+    let mut sums_input = release_dir.open_input("SHA256SUMS")?;
+    let sums = sums_input.read_bounded(1 << 20)?;
+
     let security_path = dir.join(RELEASE_SECURITY_FILE);
-    let security = read_bounded(&security_path, 1 << 20).with_context(|| {
-        format!(
-            "reading {}; run the external Secure Boot signer before the operator release signer",
-            security_path.display()
-        )
-    })?;
+    checkpoint(ReleaseSignPoint::BeforeInputOpen, RELEASE_SECURITY_FILE)?;
+    let mut security_input = Some(release_dir.open_input(RELEASE_SECURITY_FILE)?);
+    let security = security_input
+        .as_mut()
+        .expect("security input was just opened")
+        .read_bounded(1 << 20)
+        .with_context(|| {
+            format!(
+                "reading {}; run the external Secure Boot signer before the operator release signer",
+                security_path.display()
+            )
+        })?;
+
     let manifest = parse_release_manifest(&sums).map_err(anyhow::Error::msg)?;
     let ukis: Vec<_> = manifest
         .entries()
@@ -112,38 +178,61 @@ pub fn sign_release(
     let [uki_name] = ukis.as_slice() else {
         bail!("SHA256SUMS must contain exactly one UKI");
     };
+
+    let mut artifacts = BTreeMap::new();
     for (name, wanted) in manifest.entries() {
-        let path = dir.join(name);
-        let metadata = std::fs::symlink_metadata(&path)
-            .with_context(|| format!("checking {}", path.display()))?;
-        if !metadata.file_type().is_file() {
-            bail!("release artifact {} is not a regular file", path.display());
-        }
-        let actual = sha256_file(&path)?;
+        let mut input = if name == RELEASE_SECURITY_FILE {
+            security_input
+                .take()
+                .expect("security metadata appears once in the parsed manifest")
+        } else {
+            checkpoint(ReleaseSignPoint::BeforeInputOpen, name)?;
+            release_dir.open_input(name)?
+        };
+        let actual = input.sha256()?;
         if actual != wanted {
             bail!("release artifact {name} does not match SHA256SUMS");
         }
+        artifacts.insert(name.to_owned(), input);
     }
-    let uki = read_bounded(&dir.join(uki_name), MAX_UKI_BYTES)?;
-    let secure_boot_certificate = read_bounded(secure_boot_certificate, 1 << 20)?;
-    let pcr_public_key = read_bounded(pcr_public_key, 1 << 20)?;
+
+    let uki = artifacts
+        .get_mut(*uki_name)
+        .expect("UKI came from the parsed manifest")
+        .read_bounded(MAX_UKI_BYTES)?;
+    let mut secure_boot_certificate = PathInput::open(secure_boot_certificate)?;
+    let secure_boot_certificate_bytes = secure_boot_certificate.read_bounded(1 << 20)?;
+    let mut pcr_public_key = PathInput::open(pcr_public_key)?;
+    let pcr_public_key_bytes = pcr_public_key.read_bounded(1 << 20)?;
     validate_release_security(
         &sums,
         &security,
         &uki,
-        &secure_boot_certificate,
-        &pcr_public_key,
+        &secure_boot_certificate_bytes,
+        &pcr_public_key_bytes,
         None,
         None,
     )
     .map_err(anyhow::Error::msg)?;
+
+    checkpoint(ReleaseSignPoint::BeforeSigning, "")?;
+    release_dir.ensure_snapshot_current(&sums_input, artifacts.values())?;
+    secure_boot_certificate.ensure_current()?;
+    pcr_public_key.ensure_current()?;
+
     let sig = ReleaseSignature {
         signer: key.public().to_string(),
         signature: data_encoding::HEXLOWER.encode(&key.sign(&release_message(&sums)).to_bytes()),
     };
     let out = dir.join("SHA256SUMS.sig");
+    release_dir.ensure_snapshot_current(&sums_input, artifacts.values())?;
     release_dir
-        .install_signature(&serde_json::to_vec_pretty(&sig)?)
+        .install_signature_with(&serde_json::to_vec_pretty(&sig)?, || {
+            checkpoint(ReleaseSignPoint::BeforePublication, "")?;
+            release_dir.ensure_inputs_current(&sums_input, artifacts.values())?;
+            secure_boot_certificate.ensure_current()?;
+            pcr_public_key.ensure_current()
+        })
         .with_context(|| format!("writing {}", out.display()))?;
     println!("signed {} with {}", sums_path.display(), sig.signer);
     Ok(())
@@ -162,6 +251,8 @@ struct ReleaseDirectory {
     path: PathBuf,
     #[cfg(unix)]
     directory: std::os::fd::OwnedFd,
+    #[cfg(unix)]
+    opened: rustix::fs::Stat,
 }
 
 impl ReleaseDirectory {
@@ -176,9 +267,12 @@ impl ReleaseDirectory {
                 Mode::empty(),
             )
             .with_context(|| format!("opening release directory {}", path.display()))?;
+            let opened = rustix::fs::fstat(&directory)
+                .with_context(|| format!("checking release directory {}", path.display()))?;
             Ok(Self {
                 path: path.to_owned(),
                 directory,
+                opened,
             })
         }
         #[cfg(not(unix))]
@@ -188,6 +282,71 @@ impl ReleaseDirectory {
         }
     }
 
+    #[cfg(unix)]
+    fn open_input(&self, name: &str) -> anyhow::Result<ReleaseInput> {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
+        let path = self.path.join(name);
+        let file = rustix::fs::openat(
+            &self.directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening release input {}", path.display()))?;
+        let opened = rustix::fs::fstat(&file)
+            .with_context(|| format!("checking release input {}", path.display()))?;
+        anyhow::ensure!(
+            FileType::from_raw_mode(opened.st_mode) == FileType::RegularFile,
+            "release input {} is not a regular file",
+            path.display()
+        );
+        anyhow::ensure!(
+            opened.st_nlink == 1,
+            "release input {} has hard links",
+            path.display()
+        );
+        let entry = rustix::fs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            .with_context(|| format!("checking release input path {}", path.display()))?;
+        ensure_same_file_state(
+            &opened,
+            &entry,
+            &format!("release input {}", path.display()),
+        )?;
+        Ok(ReleaseInput {
+            name: name.to_owned(),
+            path,
+            file: std::fs::File::from(file),
+            opened,
+        })
+    }
+
+    #[cfg(unix)]
+    fn ensure_snapshot_current<'a>(
+        &self,
+        sums: &ReleaseInput,
+        artifacts: impl Iterator<Item = &'a ReleaseInput>,
+    ) -> anyhow::Result<()> {
+        let current = rustix::fs::fstat(&self.directory)?;
+        ensure_same_directory_state(&self.opened, &current, &self.path)?;
+        self.ensure_inputs_current(sums, artifacts)
+    }
+
+    #[cfg(unix)]
+    fn ensure_inputs_current<'a>(
+        &self,
+        sums: &ReleaseInput,
+        artifacts: impl Iterator<Item = &'a ReleaseInput>,
+    ) -> anyhow::Result<()> {
+        self.ensure_current()?;
+        sums.ensure_current(&self.directory)?;
+        for artifact in artifacts {
+            artifact.ensure_current(&self.directory)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn install_signature(&self, contents: &[u8]) -> anyhow::Result<()> {
         self.install_signature_with(contents, || Ok(()))
     }
@@ -344,43 +503,225 @@ impl ReleaseDirectory {
     }
 }
 
-fn read_bounded(path: &Path, max: usize) -> anyhow::Result<Vec<u8>> {
-    let metadata =
-        std::fs::symlink_metadata(path).with_context(|| format!("checking {}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        bail!("{} is not a regular file", path.display());
+#[cfg(unix)]
+struct ReleaseInput {
+    name: String,
+    path: PathBuf,
+    file: std::fs::File,
+    opened: rustix::fs::Stat,
+}
+
+#[cfg(unix)]
+impl ReleaseInput {
+    fn read_bounded(&mut self, max: usize) -> anyhow::Result<Vec<u8>> {
+        read_bounded_file(&mut self.file, &self.opened, &self.path, max)
     }
-    if metadata.len() > max as u64 {
-        bail!("{} exceeds its {max}-byte limit", path.display());
+
+    fn sha256(&mut self) -> anyhow::Result<String> {
+        use std::io::{Read as _, Seek as _};
+
+        use sha2::{Digest as _, Sha256};
+
+        self.file
+            .rewind()
+            .with_context(|| format!("seeking {}", self.path.display()))?;
+        let before = rustix::fs::fstat(&self.file)?;
+        ensure_same_file_state(
+            &self.opened,
+            &before,
+            &format!("release input {}", self.path.display()),
+        )?;
+        let expected = u64::try_from(before.st_size)
+            .with_context(|| format!("{} has a negative size", self.path.display()))?;
+        let mut digest = Sha256::new();
+        let mut total = 0_u64;
+        let mut buffer = [0_u8; 64 << 10];
+        loop {
+            let read = self
+                .file
+                .read(&mut buffer)
+                .with_context(|| format!("reading {}", self.path.display()))?;
+            if read == 0 {
+                break;
+            }
+            total = total
+                .checked_add(u64::try_from(read)?)
+                .context("release artifact size overflow")?;
+            digest.update(&buffer[..read]);
+        }
+        anyhow::ensure!(
+            total == expected,
+            "release input {} changed size while it was hashed",
+            self.path.display()
+        );
+        let after = rustix::fs::fstat(&self.file)?;
+        ensure_same_file_state(
+            &before,
+            &after,
+            &format!("release input {}", self.path.display()),
+        )?;
+        Ok(data_encoding::HEXLOWER.encode(&digest.finalize()))
     }
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(max as u64 + 1)
+
+    fn ensure_current(&self, directory: &std::os::fd::OwnedFd) -> anyhow::Result<()> {
+        use rustix::fs::AtFlags;
+
+        let descriptor = rustix::fs::fstat(&self.file)?;
+        ensure_same_file_state(
+            &self.opened,
+            &descriptor,
+            &format!("release input {}", self.path.display()),
+        )?;
+        let entry = rustix::fs::statat(directory, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .with_context(|| format!("rechecking release input path {}", self.path.display()))?;
+        ensure_same_file_state(
+            &self.opened,
+            &entry,
+            &format!("release input path {}", self.path.display()),
+        )
+    }
+}
+
+#[cfg(unix)]
+struct PathInput {
+    path: PathBuf,
+    file: std::fs::File,
+    opened: rustix::fs::Stat,
+}
+
+#[cfg(unix)]
+impl PathInput {
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        use rustix::fs::{FileType, Mode, OFlags};
+
+        let file = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening {}", path.display()))?;
+        let opened =
+            rustix::fs::fstat(&file).with_context(|| format!("checking {}", path.display()))?;
+        anyhow::ensure!(
+            FileType::from_raw_mode(opened.st_mode) == FileType::RegularFile,
+            "{} is not a regular file",
+            path.display()
+        );
+        let input = Self {
+            path: path.to_owned(),
+            file: std::fs::File::from(file),
+            opened,
+        };
+        input.ensure_current()?;
+        Ok(input)
+    }
+
+    fn read_bounded(&mut self, max: usize) -> anyhow::Result<Vec<u8>> {
+        read_bounded_file(&mut self.file, &self.opened, &self.path, max)
+    }
+
+    fn ensure_current(&self) -> anyhow::Result<()> {
+        use rustix::fs::{Mode, OFlags};
+
+        let descriptor = rustix::fs::fstat(&self.file)?;
+        ensure_same_file_state(&self.opened, &descriptor, &self.path.display().to_string())?;
+        let current = rustix::fs::open(
+            &self.path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("reopening {}", self.path.display()))?;
+        let current = rustix::fs::fstat(&current)?;
+        ensure_same_file_state(&self.opened, &current, &self.path.display().to_string())
+    }
+}
+
+#[cfg(unix)]
+fn read_bounded_file(
+    file: &mut std::fs::File,
+    opened: &rustix::fs::Stat,
+    path: &Path,
+    max: usize,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _};
+
+    let size = usize::try_from(opened.st_size)
+        .with_context(|| format!("{} has an invalid size", path.display()))?;
+    anyhow::ensure!(
+        size <= max,
+        "{} exceeds its {max}-byte limit",
+        path.display()
+    );
+    file.rewind()
+        .with_context(|| format!("seeking {}", path.display()))?;
+    let limit = u64::try_from(max)?
+        .checked_add(1)
+        .context("bounded read limit overflow")?;
+    let mut bytes = Vec::with_capacity(size);
+    file.take(limit)
         .read_to_end(&mut bytes)
         .with_context(|| format!("reading {}", path.display()))?;
-    if bytes.len() > max {
-        bail!("{} exceeds its {max}-byte limit", path.display());
-    }
+    anyhow::ensure!(
+        bytes.len() <= max,
+        "{} exceeds its {max}-byte limit",
+        path.display()
+    );
+    anyhow::ensure!(
+        bytes.len() == size,
+        "{} changed size while it was read",
+        path.display()
+    );
+    let after = rustix::fs::fstat(file)?;
+    ensure_same_file_state(opened, &after, &path.display().to_string())?;
     Ok(bytes)
 }
 
-fn sha256_file(path: &Path) -> anyhow::Result<String> {
-    use sha2::{Digest as _, Sha256};
+#[cfg(unix)]
+fn ensure_same_file_state(
+    expected: &rustix::fs::Stat,
+    actual: &rustix::fs::Stat,
+    what: &str,
+) -> anyhow::Result<()> {
+    use rustix::fs::FileType;
 
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 << 10];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .with_context(|| format!("reading {}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(data_encoding::HEXLOWER.encode(&digest.finalize()))
+    anyhow::ensure!(
+        FileType::from_raw_mode(actual.st_mode) == FileType::RegularFile
+            && actual.st_dev == expected.st_dev
+            && actual.st_ino == expected.st_ino
+            && actual.st_mode == expected.st_mode
+            && actual.st_nlink == expected.st_nlink
+            && actual.st_size == expected.st_size
+            && actual.st_mtime == expected.st_mtime
+            && actual.st_mtime_nsec == expected.st_mtime_nsec
+            && actual.st_ctime == expected.st_ctime
+            && actual.st_ctime_nsec == expected.st_ctime_nsec,
+        "{what} changed during release signing"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_same_directory_state(
+    expected: &rustix::fs::Stat,
+    actual: &rustix::fs::Stat,
+    path: &Path,
+) -> anyhow::Result<()> {
+    use rustix::fs::FileType;
+
+    anyhow::ensure!(
+        FileType::from_raw_mode(actual.st_mode) == FileType::Directory
+            && actual.st_dev == expected.st_dev
+            && actual.st_ino == expected.st_ino
+            && actual.st_mode == expected.st_mode
+            && actual.st_nlink == expected.st_nlink
+            && actual.st_mtime == expected.st_mtime
+            && actual.st_mtime_nsec == expected.st_mtime_nsec
+            && actual.st_ctime == expected.st_ctime
+            && actual.st_ctime_nsec == expected.st_ctime_nsec,
+        "release directory {} changed during release signing",
+        path.display()
+    );
+    Ok(())
 }
 
 fn sign(
@@ -820,14 +1161,31 @@ mod tests {
             ),
             (RELEASE_SECURITY_FILE, security.as_bytes()),
         ];
-        let mut sums = String::new();
         for (name, bytes) in files {
             std::fs::write(dir.join(name), bytes).unwrap();
-            sums.push_str(&format!(
-                "{}  {name}\n",
-                data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
-            ));
         }
+        rewrite_test_manifest(dir);
+    }
+
+    fn rewrite_test_manifest(dir: &Path) {
+        use sha2::{Digest as _, Sha256};
+
+        let names = [
+            "anastro_1.efi",
+            "anastro_1_00000000-0000-0000-0000-000000000001.store.raw",
+            "anastro_1_00000000-0000-0000-0000-000000000001.verity.raw",
+            RELEASE_SECURITY_FILE,
+        ];
+        let sums = names
+            .into_iter()
+            .map(|name| {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                format!(
+                    "{}  {name}\n",
+                    data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
+                )
+            })
+            .collect::<String>();
         std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
     }
 
@@ -845,6 +1203,56 @@ mod tests {
             names.is_empty(),
             "temporary signature files remain: {names:?}"
         );
+    }
+
+    #[cfg(unix)]
+    fn assert_restored_release_input_swap_is_rejected(name: &str) {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release");
+        std::fs::create_dir(&release).unwrap();
+        write_test_release(
+            &release,
+            include_bytes!("../../config/tests/signed-uki-x86_64.efi"),
+        );
+        let original = release.join(name);
+        let saved = root.path().join("saved-input");
+        let replacement = root.path().join("replacement-input");
+        let expected = std::fs::read(&original).unwrap();
+        std::fs::write(&replacement, &expected).unwrap();
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut swapped = false;
+
+        let error = sign_release_with(
+            &SecretKey::generate(),
+            &release,
+            &project.join("nix/dev/secureboot/public/db.crt"),
+            &project.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+            |point, opened| {
+                match point {
+                    ReleaseSignPoint::BeforeInputOpen if opened == name => {
+                        std::fs::rename(&original, &saved)?;
+                        std::fs::rename(&replacement, &original)?;
+                        swapped = true;
+                    }
+                    ReleaseSignPoint::BeforeSigning if swapped => {
+                        std::fs::rename(&original, &replacement)?;
+                        std::fs::rename(&saved, &original)?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(swapped);
+        assert!(
+            error.to_string().contains("changed during release signing"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&original).unwrap(), expected);
+        assert!(!release.join(RELEASE_SIGNATURE_FILE).exists());
+        assert_no_signature_temporaries(&release);
     }
 
     #[test]
@@ -866,6 +1274,98 @@ mod tests {
         )
         .unwrap();
         assert!(release.path().join("SHA256SUMS.sig").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signer_rejects_restored_directory_snapshot_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release");
+        let alternate = root.path().join("alternate");
+        let pinned = root.path().join("pinned");
+        std::fs::create_dir(&release).unwrap();
+        std::fs::create_dir(&alternate).unwrap();
+        let uki = include_bytes!("../../config/tests/signed-uki-x86_64.efi");
+        write_test_release(&release, uki);
+        write_test_release(&alternate, uki);
+        std::fs::write(
+            alternate.join("anastro_1_00000000-0000-0000-0000-000000000001.store.raw"),
+            b"alternate store",
+        )
+        .unwrap();
+        rewrite_test_manifest(&alternate);
+        let original_sums = std::fs::read(release.join("SHA256SUMS")).unwrap();
+        let alternate_sums = std::fs::read(alternate.join("SHA256SUMS")).unwrap();
+        assert_ne!(original_sums, alternate_sums);
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut swapped = false;
+
+        let error = sign_release_with(
+            &SecretKey::generate(),
+            &release,
+            &project.join("nix/dev/secureboot/public/db.crt"),
+            &project.join("nix/dev/secureboot/public/tpm2-pcr-public-key.pem"),
+            |point, _| {
+                match point {
+                    ReleaseSignPoint::DirectoryOpened => {
+                        std::fs::rename(&release, &pinned)?;
+                        std::fs::rename(&alternate, &release)?;
+                        swapped = true;
+                    }
+                    ReleaseSignPoint::BeforeSigning if swapped => {
+                        std::fs::rename(&release, &alternate)?;
+                        std::fs::rename(&pinned, &release)?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(swapped);
+        assert!(
+            error.to_string().contains("changed during release signing"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read(release.join("SHA256SUMS")).unwrap(),
+            original_sums
+        );
+        assert_eq!(
+            std::fs::read(alternate.join("SHA256SUMS")).unwrap(),
+            alternate_sums
+        );
+        assert!(!release.join(RELEASE_SIGNATURE_FILE).exists());
+        assert!(!alternate.join(RELEASE_SIGNATURE_FILE).exists());
+        assert_no_signature_temporaries(&release);
+        assert_no_signature_temporaries(&alternate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signer_rejects_restored_manifest_swap() {
+        assert_restored_release_input_swap_is_rejected("SHA256SUMS");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signer_rejects_restored_security_metadata_swap() {
+        assert_restored_release_input_swap_is_rejected(RELEASE_SECURITY_FILE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signer_rejects_restored_uki_swap() {
+        assert_restored_release_input_swap_is_rejected("anastro_1.efi");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signer_rejects_restored_manifest_artifact_swap() {
+        assert_restored_release_input_swap_is_rejected(
+            "anastro_1_00000000-0000-0000-0000-000000000001.store.raw",
+        );
     }
 
     #[cfg(unix)]
