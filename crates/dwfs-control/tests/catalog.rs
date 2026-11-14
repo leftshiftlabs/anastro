@@ -1,6 +1,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anastro_api_types::dwfs::{CommitOutcome, LeaseMode, SnapshotState};
 use anastro_db::Db;
@@ -15,11 +16,72 @@ use dwfs_control::store::{
     list_bounded,
 };
 use sqlx::{Connection, PgPool};
+use time::OffsetDateTime;
 use tokio::sync::Barrier;
 
 /// Records the links it's asked to write.
 #[derive(Default)]
 struct Links(std::sync::Mutex<Vec<(String, anastro_api_types::dwfs::CheckpointLink)>>);
+
+struct FlipStore {
+    key: String,
+    first: Bytes,
+    second: Bytes,
+    reads: AtomicUsize,
+}
+
+fn tamper_snapshot_part(bytes: &[u8], part: usize) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    let mut at = 8;
+    for current in 0..=part {
+        let len = u32::from_le_bytes(out[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        if current == part {
+            out[at + len - 1] ^= 1;
+            return out;
+        }
+        at += len;
+    }
+    unreachable!()
+}
+
+#[async_trait]
+impl ObjectStore for FlipStore {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+        assert_eq!(key, self.key);
+        let n = self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(if n == 0 {
+            self.first.clone()
+        } else {
+            self.second.clone()
+        }))
+    }
+
+    async fn get_range(&self, _: &str, _: u64, _: u64) -> anyhow::Result<Bytes> {
+        anyhow::bail!("unused")
+    }
+
+    async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>> {
+        assert_eq!(key, self.key);
+        Ok(Some(ObjectMeta {
+            key: key.into(),
+            size: self.first.len() as u64,
+            last_modified: time::OffsetDateTime::UNIX_EPOCH,
+        }))
+    }
+
+    async fn list(&self, _: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+        anyhow::bail!("unused")
+    }
+
+    async fn put(&self, _: &str, _: Bytes) -> anyhow::Result<()> {
+        anyhow::bail!("unused")
+    }
+
+    async fn delete(&self, _: &str) -> anyhow::Result<()> {
+        anyhow::bail!("unused")
+    }
+}
 
 impl catalog::LinkWriter for Links {
     fn write<'a>(
@@ -528,6 +590,197 @@ async fn inherited_upload_duty_rejects_wrong_branch_epoch_and_concurrent_handoff
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn snapshot_admission_binds_storage_identity_and_metadata(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a"]).await;
+    let lease = acquire(&db, "a", ws.branch).await.unwrap();
+    let (id, bytes) = snapshot_object(None, lease.epoch, &[oid(1)], &[], &[]);
+    let key = dwfs_control::ids::snapshot_key(org, &id);
+    let base = catalog::Commit {
+        lease: lease.id,
+        expected_parent: None,
+        epoch: lease.epoch,
+        snapshot: id.clone(),
+        manifest_key: key.clone(),
+        format_version: "1.0".into(),
+    };
+
+    for bad in [
+        catalog::Commit {
+            expected_parent: Some("11".repeat(32).parse().unwrap()),
+            ..base.clone()
+        },
+        catalog::Commit {
+            epoch: lease.epoch + 1,
+            ..base.clone()
+        },
+        catalog::Commit {
+            format_version: "1.7".into(),
+            ..base.clone()
+        },
+    ] {
+        store.insert_at(&key, bytes.clone(), OffsetDateTime::now_utc());
+        let mut conn = db.write().await.unwrap();
+        assert!(matches!(
+            catalog::commit_snapshot(&mut conn, "a", &bad, &store, None).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    store.insert_at(
+        &key,
+        b"not a snapshot".as_slice(),
+        OffsetDateTime::now_utc(),
+    );
+    let mut conn = db.write().await.unwrap();
+    assert!(matches!(
+        catalog::commit_snapshot(&mut conn, "a", &base, &store, None).await,
+        Err(Error::Invalid(_))
+    ));
+    drop(conn);
+
+    for tampered in [
+        tamper_snapshot_part(&bytes, 1),
+        tamper_snapshot_part(&bytes, 2),
+    ] {
+        store.insert_at(&key, tampered, OffsetDateTime::now_utc());
+        let mut conn = db.write().await.unwrap();
+        assert!(matches!(
+            catalog::commit_snapshot(&mut conn, "a", &base, &store, None).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    let (_, other) = snapshot_object(None, lease.epoch, &[oid(2)], &[], &[]);
+    store.insert_at(&key, other, OffsetDateTime::now_utc());
+    let mut conn = db.write().await.unwrap();
+    assert!(matches!(
+        catalog::commit_snapshot(&mut conn, "a", &base, &store, None).await,
+        Err(Error::Invalid(_))
+    ));
+    drop(conn);
+
+    store.insert_at(&key, bytes.clone(), OffsetDateTime::now_utc());
+    let mut conn = db.write().await.unwrap();
+    let first = catalog::commit_snapshot(&mut conn, "a", &base, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(first.outcome, CommitOutcome::Ok);
+    let retry = catalog::commit_snapshot(&mut conn, "a", &base, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(retry.outcome, CommitOutcome::Ok);
+    let snap = catalog::get_snapshot(&mut conn, &id).await.unwrap();
+    assert!(snap.verification.is_some());
+    drop(conn);
+
+    let restarted_store = MemoryStore::new();
+    restarted_store.insert_at(&key, bytes.clone(), OffsetDateTime::now_utc());
+    let mut conn = db.write().await.unwrap();
+    assert_eq!(
+        catalog::commit_snapshot(&mut conn, "a", &base, &restarted_store, None)
+            .await
+            .unwrap()
+            .outcome,
+        CommitOutcome::Ok
+    );
+
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    restarted_store.insert_at(&key, changed, OffsetDateTime::now_utc());
+    assert!(matches!(
+        catalog::mark_portable(&mut conn, "a", lease.id, &id, &restarted_store).await,
+        Err(Error::Invalid(_) | Error::Conflict(_))
+    ));
+    assert!(
+        !catalog::get_snapshot(&mut conn, &id)
+            .await
+            .unwrap()
+            .portable
+    );
+    restarted_store.insert_at(&key, bytes, OffsetDateTime::now_utc());
+    assert!(
+        catalog::mark_portable(&mut conn, "a", lease.id, &id, &restarted_store)
+            .await
+            .unwrap()
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn storage_changes_during_admission_fail_closed(pool: PgPool) {
+    let db = Db::from(pool);
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a"]).await;
+    let lease = acquire(&db, "a", ws.branch).await.unwrap();
+    let (id, bytes) = snapshot_object(None, lease.epoch, &[oid(1)], &[], &[]);
+    let key = dwfs_control::ids::snapshot_key(org, &id);
+    let mut invalid = bytes.clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    let store = FlipStore {
+        key: key.clone(),
+        first: bytes.clone().into(),
+        second: invalid.clone().into(),
+        reads: AtomicUsize::new(0),
+    };
+    let commit = catalog::Commit {
+        lease: lease.id,
+        expected_parent: None,
+        epoch: lease.epoch,
+        snapshot: id.clone(),
+        manifest_key: key,
+        format_version: "1.0".into(),
+    };
+    let mut conn = db.write().await.unwrap();
+    assert!(matches!(
+        catalog::commit_snapshot(&mut conn, "a", &commit, &store, None).await,
+        Err(Error::Invalid(_) | Error::Conflict(_))
+    ));
+    assert_eq!(
+        catalog::get_branch(&mut conn, ws.branch)
+            .await
+            .unwrap()
+            .head,
+        None
+    );
+    assert!(matches!(
+        catalog::get_snapshot(&mut conn, &id).await,
+        Err(Error::NotFound("snapshot"))
+    ));
+
+    let stable = MemoryStore::new();
+    stable.insert_at(
+        &commit.manifest_key,
+        bytes.clone(),
+        OffsetDateTime::now_utc(),
+    );
+    assert_eq!(
+        catalog::commit_snapshot(&mut conn, "a", &commit, &stable, None)
+            .await
+            .unwrap()
+            .outcome,
+        CommitOutcome::Ok
+    );
+    let changing = FlipStore {
+        key: commit.manifest_key.clone(),
+        first: bytes.into(),
+        second: invalid.into(),
+        reads: AtomicUsize::new(0),
+    };
+    assert!(matches!(
+        catalog::mark_portable(&mut conn, "a", lease.id, &id, &changing).await,
+        Err(Error::Invalid(_) | Error::Conflict(_))
+    ));
+    assert!(
+        !catalog::get_snapshot(&mut conn, &id)
+            .await
+            .unwrap()
+            .portable
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn leases_epochs_and_the_head_cas(pool: PgPool) {
     let db = Db::from(pool);
     let store = MemoryStore::new();
@@ -561,6 +814,7 @@ async fn leases_epochs_and_the_head_cas(pool: PgPool) {
                 manifest_key: dwfs_control::ids::snapshot_key(org, &s1),
                 format_version: "1.0".into(),
             },
+            &store,
             None,
         )
         .await
@@ -589,6 +843,7 @@ async fn leases_epochs_and_the_head_cas(pool: PgPool) {
                 manifest_key: dwfs_control::ids::snapshot_key(org, &s1),
                 format_version: "1.0".into(),
             },
+            &store,
             Some((&links, &link)),
         )
         .await
@@ -660,12 +915,12 @@ async fn forced_moves_resume_at_the_last_portable_snapshot(pool: PgPool) {
     let (s1, _) = commit(&db, &store, &a, None, &[oid(1)], &[]).await;
     let (s2, _) = commit(&db, &store, &a, Some(&s1), &[oid(2)], &[]).await;
     let (s3, _) = commit(&db, &store, &a, Some(&s2), &[oid(3)], &[]).await;
-    portable(&db, &a, &s1).await;
+    portable(&db, &store, &a, &s1).await;
     // Never before the parent.
     {
         let mut conn = db.write().await.unwrap();
         assert!(matches!(
-            catalog::mark_portable(&mut conn, "a", a.id, &s3, None).await,
+            catalog::mark_portable(&mut conn, "a", a.id, &s3, &store).await,
             Err(Error::Conflict(_))
         ));
         catalog::fence_branch(&mut conn, ws.branch).await.unwrap();
@@ -1025,7 +1280,7 @@ async fn read_only_leases_branches_and_locations(pool: PgPool) {
         Err(Error::Conflict(_))
     ));
     drop(conn);
-    portable(&db, &a, &s1).await;
+    portable(&db, &store, &a, &s1).await;
     let mut conn = db.write().await.unwrap();
     let ro = catalog::acquire_lease(
         &mut conn,
@@ -1114,7 +1369,7 @@ async fn an_unchanged_checkpoint_on_a_restored_branch_commits_its_head_again(poo
     let ws = workspace(&db, org, &["a"]).await;
     let a = acquire(&db, "a", ws.branch).await.unwrap();
     let (s1, _) = commit(&db, &store, &a, None, &[oid(1)], &[]).await;
-    portable(&db, &a, &s1).await;
+    portable(&db, &store, &a, &s1).await;
     // A restore: a new branch from s1, whose mount seals the same tree.
     let b = {
         let mut conn = db.write().await.unwrap();
@@ -1139,6 +1394,7 @@ async fn an_unchanged_checkpoint_on_a_restored_branch_commits_its_head_again(poo
             manifest_key: dwfs_control::ids::snapshot_key(org, &s1),
             format_version: "1.0".into(),
         },
+        &store,
         Some((&links, &link)),
     )
     .await
@@ -1221,7 +1477,7 @@ async fn read_only_leases_require_the_current_active_grant(pool: PgPool) {
     let ws = workspace(&db, org, &["writer"]).await;
     let writer = acquire(&db, "writer", ws.branch).await.unwrap();
     let (snapshot, _) = commit(&db, &store, &writer, None, &[oid(1)], &[]).await;
-    portable(&db, &writer, &snapshot).await;
+    portable(&db, &store, &writer, &snapshot).await;
 
     let grant_expires = OffsetDateTime::now_utc() + Duration::seconds(30);
     let mut conn = db.write().await.unwrap();
@@ -1326,7 +1582,7 @@ async fn revoke_orders_after_an_in_flight_read_only_renewal(pool: PgPool) {
     let ws = workspace(&db, org, &["writer"]).await;
     let writer = acquire(&db, "writer", ws.branch).await.unwrap();
     let (snapshot, _) = commit(&db, &store, &writer, None, &[oid(1)], &[]).await;
-    portable(&db, &writer, &snapshot).await;
+    portable(&db, &store, &writer, &snapshot).await;
     let lease = {
         let mut conn = db.write().await.unwrap();
         catalog::grant(&mut conn, ws.workspace, "reader", LeaseMode::Ro, None)

@@ -305,8 +305,10 @@ async fn import(
     let mut tx = conn.begin().await?;
     sqlx::query(
         "insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, parent, epoch, state, format_version, \
-                                     manifest_key, portable_at, orphaned_at, manifest_ingested_at) \
-         values ($1, $2, $3, $4, $5, $6, 'orphaned', $7, $8, now(), now(), now()) on conflict do nothing",
+                                     manifest_key, portable_at, orphaned_at, manifest_ingested_at, verified_at, \
+                                     verified_object_size, verified_object_digest, verified_manifest_digest, verified_body_digest) \
+         values ($1, $2, $3, $4, $5, $6, 'orphaned', $7, $8, now(), now(), now(), now(), $9, $10, $11, $12) \
+         on conflict do nothing",
     )
     .bind(obj.id().as_str())
     .bind(org)
@@ -316,6 +318,10 @@ async fn import(
     .bind(obj.header.epoch)
     .bind(&obj.header.format_version)
     .bind(key)
+    .bind(i64::try_from(obj.object_size).map_err(|_| Error::Invalid("snapshot too large".into()))?)
+    .bind(&obj.object_digest)
+    .bind(&obj.manifest_digest)
+    .bind(&obj.body_digest)
     .execute(&mut *tx)
     .await?;
     crate::gc::insert_manifest(&mut tx, obj).await?;
@@ -370,6 +376,11 @@ pub async fn adopt_orphan(
     if chain.last().is_some_and(|s| s.lineage != l.lineage) {
         return Err(Error::Forbidden(
             "the snapshot is in another lineage than the lease".into(),
+        ));
+    }
+    if chain.iter().any(|s| s.verification.is_none()) {
+        return Err(Error::Conflict(
+            "an unverified snapshot cannot be adopted or made portable".into(),
         ));
     }
     let mut nodes = Vec::with_capacity(chain.len());
@@ -514,7 +525,7 @@ pub async fn adopt_orphan(
         "update dwfs.snapshots set orphaned_at = null, \
                 portable_at = coalesce(portable_at, now()), state = 'portable', \
                 committed_at = coalesce(committed_at, now()), branch_id = coalesce(branch_id, $2) \
-          where id = any($1) and (state = 'orphaned' or id = $3)",
+          where id = any($1) and verified_at is not null and (state = 'orphaned' or id = $3)",
     )
     .bind(&ids)
     .bind(branch)

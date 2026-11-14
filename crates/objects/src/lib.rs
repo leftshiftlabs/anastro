@@ -18,7 +18,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anastro_config::GARAGE_REGION;
-use anastro_objstore::garage::{self, Access, GatewayKey};
+use anastro_objstore::garage::{self, Access, GatewayKey, PutObject};
 use anastro_objstore::sigv4::{self, Incoming, Refused};
 use anyhow::Context;
 use axum::body::Body;
@@ -566,18 +566,17 @@ async fn serve(gw: &Gateway, req: Request) -> Result<Response, S3Error> {
             )
             .await
         }
-        Access::PutOnce { key, pack } => {
-            let limit = if pack.is_some() {
-                gw.limits.max_pack_put
-            } else {
-                gw.limits.max_snapshot_put
+        Access::PutOnce { key, object } => {
+            let limit = match object {
+                PutObject::Pack(_) => gw.limits.max_pack_put,
+                PutObject::Snapshot(_) => gw.limits.max_snapshot_put,
             };
             let length = content_length(&parts.headers, true, limit)?;
             put_once(
                 gw,
                 canonical.path(),
                 &key,
-                pack,
+                object,
                 &forwarded_headers,
                 body,
                 length,
@@ -1225,13 +1224,13 @@ fn set_xml_once(
     Ok(())
 }
 
-/// Store `key` only if Garage doesn't have it, and a pack only if `body` is
-/// what its ID says (§12.5): what `If-None-Match: *` does at R2 and S3.
+/// Store `key` only if Garage doesn't have it and `body` is the object its
+/// content-addressed key names (§12.5).
 async fn put_once(
     gw: &Gateway,
     path: &str,
     key: &str,
-    pack: Option<[u8; 32]>,
+    object: PutObject,
     headers: &[(String, String)],
     body: Body,
     length: u32,
@@ -1248,15 +1247,34 @@ async fn put_once(
         held: Some(held),
     };
     let permit = reserve_body(gw, length)?;
-    let spool = spool_body(gw, body, length, permit).await?;
-    if let Some(id) = pack
-        && spool.blake3.as_bytes() != &id
-    {
-        return Err(S3Error(
-            StatusCode::BAD_REQUEST,
-            "BadDigest",
-            "the body isn't the pack its key names".into(),
-        ));
+    let mut spool = spool_body(gw, body, length, permit).await?;
+    match object {
+        PutObject::Pack(id) if spool.blake3.as_bytes() != &id => {
+            return Err(S3Error(
+                StatusCode::BAD_REQUEST,
+                "BadDigest",
+                "the body isn't the pack its key names".into(),
+            ));
+        }
+        PutObject::Snapshot(id) => {
+            let bytes = spool.read_all().await.map_err(bad_gateway)?;
+            let parsed =
+                anastro_dwfs_engine::snapshot::SnapshotObject::parse(&bytes).map_err(|e| {
+                    S3Error(
+                        StatusCode::BAD_REQUEST,
+                        "BadDigest",
+                        format!("invalid snapshot object: {e}"),
+                    )
+                })?;
+            if parsed.id().0 != id {
+                return Err(S3Error(
+                    StatusCode::BAD_REQUEST,
+                    "BadDigest",
+                    "the body isn't the snapshot its key names".into(),
+                ));
+            }
+        }
+        PutObject::Pack(_) => {}
     }
     async {
         let head = forward(
@@ -1333,6 +1351,14 @@ struct Spool {
 }
 
 impl Spool {
+    async fn read_all(&mut self) -> io::Result<Vec<u8>> {
+        self.file.seek(std::io::SeekFrom::Start(0)).await?;
+        let mut bytes = Vec::with_capacity(self.len as usize);
+        self.file.read_to_end(&mut bytes).await?;
+        self.file.seek(std::io::SeekFrom::Start(0)).await?;
+        Ok(bytes)
+    }
+
     fn into_body(self) -> reqwest::Body {
         reqwest::Body::wrap_stream(futures::stream::unfold(self, |mut spool| async move {
             let mut buffer = vec![0; 64 << 10];

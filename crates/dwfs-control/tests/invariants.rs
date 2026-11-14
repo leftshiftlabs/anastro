@@ -123,7 +123,8 @@ async fn leases_fence_and_acknowledged_commits_survive(pool: PgPool) {
                 LeaseOp::Portable(r) => {
                     if let (Some(l), Some(id)) = (&runners[r].lease, &runners[r].head) {
                         let mut conn = db.write().await.unwrap();
-                        let _ = catalog::mark_portable(&mut conn, RUNNERS[r], l.id, id, None).await;
+                        let _ =
+                            catalog::mark_portable(&mut conn, RUNNERS[r], l.id, id, &store).await;
                     }
                 }
                 LeaseOp::Renew(r) => {

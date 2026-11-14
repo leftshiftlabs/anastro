@@ -498,6 +498,10 @@ async fn commit_snapshot(
     Json(req): Json<CommitSnapshot>,
 ) -> Result<Json<CommitResult>, ApiError> {
     let runner = runner(&p)?;
+    let store = state
+        .store
+        .clone()
+        .ok_or_else(|| unavailable("workspaces store verification"))?;
     let commit = catalog::Commit {
         lease: req.lease,
         expected_parent: req
@@ -535,7 +539,7 @@ async fn commit_snapshot(
     if l.branch != Some(id) {
         return Err(bad("the lease isn't on this branch"));
     }
-    let r = catalog::commit_snapshot(&mut conn, runner, &commit, link).await?;
+    let r = catalog::commit_snapshot(&mut conn, runner, &commit, store.as_ref(), link).await?;
     Ok(Json(CommitResult {
         outcome: r.outcome,
         head: r.head.map(String::from),
@@ -735,8 +739,12 @@ async fn mark_portable(
 ) -> Result<StatusCode, ApiError> {
     let runner = runner(&p)?;
     let id = snapshot_id(&id)?;
+    let store = state
+        .store
+        .as_deref()
+        .ok_or_else(|| unavailable("workspaces store verification"))?;
     let mut conn = state.db.write().await?;
-    catalog::mark_portable(&mut conn, runner, req.lease, &id, state.store.as_deref()).await?;
+    catalog::mark_portable(&mut conn, runner, req.lease, &id, store).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

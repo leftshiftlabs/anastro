@@ -421,11 +421,13 @@ dependencies = [
  "anastro-api-types",
  "anastro-db",
  "anastro-dwfs-control",
+ "anastro-dwfs-engine",
  "anastro-guest",
  "anastro-iroh-transport",
  "anyhow",
  "axum",
  "blake3",
+ "bytes",
  "data-encoding",
  "futures",
  "http-body-util",
@@ -599,6 +601,7 @@ name = "anastro-objects"
 version = "0.1.0"
 dependencies = [
  "anastro-config",
+ "anastro-dwfs-engine",
  "anastro-iroh-transport",
  "anastro-objstore",
  "anyhow",

@@ -35,6 +35,12 @@ use crate::tree::{ChildRef, NodeLoc, PackSlot};
 const MAGIC: &[u8; 8] = b"DWFSSNAP";
 pub const FORMAT_MAJOR: u32 = 1;
 pub const FORMAT_MINOR: u32 = 0;
+/// Snapshot objects are control-plane metadata, not pack data. Keep parsing
+/// bounded even when a caller has already buffered a larger upload.
+pub const MAX_SNAPSHOT_SIZE: usize = SNAPSHOT_WIRE_MAX as usize;
+pub const MAX_HEADER_SIZE: usize = SNAPSHOT_HEADER_MAX;
+pub const MAX_MANIFEST_SIZE: usize = SNAPSHOT_MANIFEST_MAX;
+pub const MAX_BODY_SIZE: usize = SNAPSHOT_BODY_MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
@@ -264,6 +270,8 @@ pub struct SnapshotObject {
     pub header: Header,
     pub manifest: RefManifest,
     body: Vec<u8>,
+    manifest_digest: [u8; 32],
+    body_digest: [u8; 32],
 }
 
 impl SnapshotObject {
@@ -341,11 +349,26 @@ impl SnapshotObject {
             header,
             manifest,
             body: parts[2].to_vec(),
+            manifest_digest: *blake3::hash(parts[1]).as_bytes(),
+            body_digest: *blake3::hash(parts[2]).as_bytes(),
         })
     }
 
     pub fn id(&self) -> SnapshotId {
         self.header.snapshot_id
+    }
+
+    /// The exact encrypted body bytes covered by the snapshot ID.
+    pub fn encrypted_body(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub fn manifest_digest(&self) -> [u8; 32] {
+        self.manifest_digest
+    }
+
+    pub fn body_digest(&self) -> [u8; 32] {
+        self.body_digest
     }
 
     /// Parses an object and proves that the object-store/cache key names its
@@ -591,5 +614,46 @@ mod tests {
             .open(&meta)
             .unwrap_err();
         assert!(matches!(error, Error::Corrupt(_)), "{error}");
+    }
+    #[test]
+    fn parsing_rejects_noncanonical_and_unbounded_objects() {
+        let meta = MetaKeys::new(&Key32::from_bytes([3; 32]));
+        let body = SnapshotBody {
+            root: RootRef {
+                id: NodeId([1; 32]),
+                loc: None,
+            },
+            next_ino: 2,
+            sealed_at_ns: 0,
+            org: Uuid::nil(),
+            lineage: Uuid::nil(),
+            branch: None,
+            prefetch: Vec::new(),
+        };
+        let (_, bytes) = build(&meta, None, 1, &RefManifest::default(), &body);
+
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(SnapshotObject::parse(&trailing).is_err());
+
+        let mut bad_state = bytes.clone();
+        let at = bad_state
+            .windows(b"sealed".len())
+            .position(|w| w == b"sealed")
+            .unwrap();
+        bad_state[at..at + 6].copy_from_slice(b"broken");
+        assert!(SnapshotObject::parse(&bad_state).is_err());
+
+        let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut noncanonical = Vec::with_capacity(bytes.len() + 1);
+        noncanonical.extend_from_slice(MAGIC);
+        noncanonical.extend_from_slice(&((header_len + 1) as u32).to_le_bytes());
+        noncanonical.push(b' ');
+        noncanonical.extend_from_slice(&bytes[12..]);
+        assert!(SnapshotObject::parse(&noncanonical).is_err());
+
+        let mut oversized_part = MAGIC.to_vec();
+        oversized_part.extend_from_slice(&((MAX_HEADER_SIZE + 1) as u32).to_le_bytes());
+        assert!(SnapshotObject::parse(&oversized_part).is_err());
     }
 }

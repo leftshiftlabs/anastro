@@ -56,6 +56,10 @@ pub struct SnapshotObject {
     pub changes: Vec<Change>,
     /// Every pack holding an entry the snapshot added.
     pub packs: Vec<PackId>,
+    pub object_size: u64,
+    pub object_digest: String,
+    pub manifest_digest: String,
+    pub body_digest: String,
 }
 
 impl SnapshotObject {
@@ -89,12 +93,20 @@ impl SnapshotObject {
             },
             changes,
             packs: m.packs.iter().map(pack_id).collect(),
+            object_size: bytes.len() as u64,
+            object_digest: blake3::hash(bytes).to_hex().to_string(),
+            manifest_digest: hex(&o.manifest_digest()),
+            body_digest: hex(&o.body_digest()),
         })
     }
 
     pub fn id(&self) -> &SnapshotId {
         &self.header.snapshot_id
     }
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn snapshot_id(id: &anastro_dwfs_engine::ids::SnapshotId) -> SnapshotId {

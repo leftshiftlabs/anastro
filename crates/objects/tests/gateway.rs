@@ -11,7 +11,9 @@ use anastro_config::Store;
 use anastro_objects::{Gateway, Limits, Upstream};
 use anastro_objstore::garage::GatewayKey;
 use anastro_objstore::sigv4::{self, Incoming};
-use anastro_objstore::{Minter, ObjectStoreExt, Root, TempCredentials, object_store, pack_key};
+use anastro_objstore::{
+    Minter, ObjectStoreExt, Root, TempCredentials, object_store, pack_key, snapshot_key,
+};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -155,6 +157,8 @@ struct Setup {
     minter: Minter,
     objects: Objects,
     _spool: tempfile::TempDir,
+    upstream: String,
+    gateway_key: GatewayKey,
 }
 
 async fn setup() -> Setup {
@@ -173,7 +177,7 @@ async fn setup() -> Setup {
             "workspaces",
             key.clone(),
             Upstream {
-                endpoint: upstream,
+                endpoint: upstream.clone(),
                 access_key_id: GARAGE_KEY.into(),
                 secret_access_key: GARAGE_SECRET.into(),
             },
@@ -188,12 +192,14 @@ async fn setup() -> Setup {
     );
     let url = serve(gateway.router()).await;
     let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&url);
-    let minter = Minter::garage(root.clone(), key).unwrap();
+    let minter = Minter::garage(root.clone(), key.clone()).unwrap();
     Setup {
         root,
         minter,
         objects,
         _spool: spool,
+        upstream,
+        gateway_key: key,
     }
 }
 
@@ -204,6 +210,33 @@ fn stored(objects: &Objects, key: &str) -> Option<Bytes> {
         .objects
         .get(&format!("/anastro-workspaces/{key}"))
         .cloned()
+}
+
+fn snapshot() -> (String, Bytes) {
+    use anastro_dwfs_engine::crypto::{Key32, MetaKeys};
+    use anastro_dwfs_engine::ids::NodeId;
+    use anastro_dwfs_engine::snapshot::{RefManifest, RootRef, SnapshotBody};
+
+    let body = SnapshotBody {
+        root: RootRef {
+            id: NodeId([1; 32]),
+            loc: None,
+        },
+        next_ino: 2,
+        sealed_at_ns: 0,
+        org: Uuid::nil(),
+        lineage: Uuid::nil(),
+        branch: None,
+        prefetch: Vec::new(),
+    };
+    let (id, bytes) = anastro_dwfs_engine::snapshot::build(
+        &MetaKeys::new(&Key32::from_bytes([3; 32])),
+        None,
+        1,
+        &RefManifest::default(),
+        &body,
+    );
+    (id.to_hex(), Bytes::from(bytes))
 }
 
 #[tokio::test]
@@ -414,6 +447,133 @@ async fn presigned_puts_store_a_matching_pack_once() {
             .status()
             .is_client_error()
     );
+}
+
+#[tokio::test]
+async fn presigned_puts_authenticate_snapshot_identity() {
+    let s = setup().await;
+    let http = reqwest::Client::new();
+    let org = Uuid::now_v7();
+    let (id, bytes) = snapshot();
+    let put = s
+        .minter
+        .presign_object(&snapshot_key(org, &id), Duration::from_secs(60))
+        .unwrap();
+
+    anastro_objstore::put_presigned(&http, &put, bytes.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&s.objects, &snapshot_key(org, &id)),
+        Some(bytes.clone())
+    );
+
+    // Verification needs no process-local record. A new gateway sees the
+    // canonical object and treats the identical upload as already stored.
+    let restarted = Arc::new(Gateway::new(
+        "workspaces",
+        s.gateway_key.clone(),
+        Upstream {
+            endpoint: s.upstream.clone(),
+            access_key_id: GARAGE_KEY.into(),
+            secret_access_key: GARAGE_SECRET.into(),
+        },
+        1 << 20,
+    ));
+    let restarted_url = serve(restarted.router()).await;
+    let restarted_root =
+        Root::garage("workspaces", &garage_store(), &s.gateway_key).with_gateway(&restarted_url);
+    let restarted_minter = Minter::garage(restarted_root, s.gateway_key.clone()).unwrap();
+    let restarted_put = restarted_minter
+        .presign_object(&snapshot_key(org, &id), Duration::from_secs(60))
+        .unwrap();
+    let mut restarted_retry = http.put(&restarted_put.url).body(bytes.clone());
+    for (k, v) in &restarted_put.headers {
+        restarted_retry = restarted_retry.header(k, v);
+    }
+    assert_eq!(
+        restarted_retry.send().await.unwrap().status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+
+    let mut retry = http.put(&put.url).body(bytes.clone());
+    for (k, v) in &put.headers {
+        retry = retry.header(k, v);
+    }
+    assert_eq!(
+        retry.send().await.unwrap().status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+
+    for (claimed, body) in [
+        ("0".repeat(64), bytes.clone()),
+        ("1".repeat(64), Bytes::from_static(b"not a snapshot")),
+    ] {
+        let key = snapshot_key(org, &claimed);
+        let put = s
+            .minter
+            .presign_object(&key, Duration::from_secs(60))
+            .unwrap();
+        let mut req = http.put(&put.url).body(body);
+        for (k, v) in &put.headers {
+            req = req.header(k, v);
+        }
+        assert_eq!(req.send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert!(stored(&s.objects, &key).is_none());
+    }
+}
+
+#[tokio::test]
+async fn two_gateways_cannot_publish_conflicting_snapshot_bytes() {
+    let objects = Objects::default();
+    let upstream = serve(
+        axum::Router::new()
+            .fallback(garage)
+            .with_state(objects.clone()),
+    )
+    .await;
+    let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
+    let mut minters = Vec::new();
+    for _ in 0..2 {
+        let gateway = Arc::new(Gateway::new(
+            "workspaces",
+            key.clone(),
+            Upstream {
+                endpoint: upstream.clone(),
+                access_key_id: GARAGE_KEY.into(),
+                secret_access_key: GARAGE_SECRET.into(),
+            },
+            1 << 20,
+        ));
+        let url = serve(gateway.router()).await;
+        let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&url);
+        minters.push(Minter::garage(root, key.clone()).unwrap());
+    }
+
+    let org = Uuid::now_v7();
+    let (id, valid) = snapshot();
+    let key = snapshot_key(org, &id);
+    let puts: Vec<_> = minters
+        .iter()
+        .map(|m| m.presign_object(&key, Duration::from_secs(60)).unwrap())
+        .collect();
+    let mut invalid = valid.to_vec();
+    invalid.push(0);
+    let http = reqwest::Client::new();
+    let send = |put: &anastro_objstore::PresignedPut, body: Bytes| {
+        let mut req = http.put(&put.url).body(body);
+        for (k, v) in &put.headers {
+            req = req.header(k, v);
+        }
+        req.send()
+    };
+    let (good, bad) = tokio::join!(
+        send(&puts[0], valid.clone()),
+        send(&puts[1], invalid.into())
+    );
+    assert!(good.unwrap().status().is_success());
+    assert_eq!(bad.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(stored(&objects, &key), Some(valid));
 }
 
 #[tokio::test]

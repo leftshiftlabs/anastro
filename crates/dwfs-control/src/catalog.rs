@@ -170,6 +170,32 @@ pub struct Snapshot {
     pub created_at: OffsetDateTime,
     pub committed_at: Option<OffsetDateTime>,
     pub portable: bool,
+    pub verification: Option<SnapshotVerification>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotVerification {
+    pub object_size: i64,
+    pub object_digest: String,
+    pub manifest_digest: String,
+    pub body_digest: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct ExistingSnapshotRow {
+    org_id: Uuid,
+    lineage_id: Uuid,
+    workspace_id: Uuid,
+    branch_id: Option<Uuid>,
+    committed: bool,
+    parent: Option<String>,
+    epoch: i64,
+    format_version: String,
+    manifest_key: String,
+    verified_object_size: Option<i64>,
+    verified_object_digest: Option<String>,
+    verified_manifest_digest: Option<String>,
+    verified_body_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1056,13 +1082,53 @@ pub async fn current(conn: &mut PgConnection, lease: &Lease) -> Result<bool> {
 
 fn check_manifest_key(org: Uuid, snapshot: &SnapshotId, key: &str) -> Result<()> {
     let prefix = format!("{}snap/", org_prefix(org));
-    if key.starts_with(&prefix) && key.contains(snapshot.as_str()) && !key.contains("..") {
+    if key == format!("{prefix}{snapshot}") {
         Ok(())
     } else {
         Err(Error::Invalid(format!(
             "manifest_key must be under {prefix} and name the snapshot"
         )))
     }
+}
+
+async fn verify_snapshot_object(
+    store: &dyn ObjectStore,
+    key: &str,
+    claimed: &SnapshotId,
+) -> Result<(crate::format::SnapshotObject, i64)> {
+    let meta = store
+        .head(key)
+        .await
+        .map_err(Error::Store)?
+        .ok_or_else(|| Error::Conflict(format!("{key} isn't in the store yet")))?;
+    if meta.size > anastro_dwfs_engine::snapshot::MAX_SNAPSHOT_SIZE as u64 {
+        return Err(Error::Invalid(format!(
+            "snapshot object is {} bytes, limit is {}",
+            meta.size,
+            anastro_dwfs_engine::snapshot::MAX_SNAPSHOT_SIZE
+        )));
+    }
+    let bytes = store
+        .get(key)
+        .await
+        .map_err(Error::Store)?
+        .ok_or_else(|| Error::Conflict(format!("{key} disappeared during verification")))?;
+    if bytes.len() as u64 != meta.size {
+        return Err(Error::Conflict(format!(
+            "{key} changed size during verification"
+        )));
+    }
+    let object = crate::format::SnapshotObject::decode(&bytes)
+        .map_err(|e| Error::Invalid(format!("invalid snapshot object {key}: {e}")))?;
+    if object.id() != claimed {
+        return Err(Error::Invalid(format!(
+            "snapshot object {} is stored under claimed ID {claimed}",
+            object.id()
+        )));
+    }
+    let size = i64::try_from(object.object_size)
+        .map_err(|_| Error::Invalid("snapshot object size is out of range".into()))?;
+    Ok((object, size))
 }
 
 /// `CommitSnapshot` (§13.7, §13.9): the head CAS, in one transaction with the
@@ -1075,6 +1141,7 @@ pub async fn commit_snapshot(
     conn: &mut PgConnection,
     runner: &str,
     c: &Commit,
+    store: &dyn ObjectStore,
     link: Option<(&dyn LinkWriter, &CheckpointLink)>,
 ) -> Result<CommitResult> {
     if !crate::format::supported(&c.format_version) {
@@ -1083,34 +1150,116 @@ pub async fn commit_snapshot(
             c.format_version
         )));
     }
+    // Storage reads cannot join the SQL transaction. Verify first, then bind
+    // the result in the same transaction as the lease check and head CAS.
+    // Accepted snapshot encodings are canonical and content addressed, so a
+    // second accepted writer for this key can only publish identical bytes.
+    let l = get_lease(conn, runner, c.lease).await?;
+    let branch = l
+        .branch
+        .ok_or_else(|| Error::Forbidden("commits need an RW lease".into()))?;
+    check_manifest_key(l.org, &c.snapshot, &c.manifest_key)?;
+    let (verified, verified_size) =
+        verify_snapshot_object(store, &c.manifest_key, &c.snapshot).await?;
+    let unchanged_checkpoint = c.expected_parent.as_ref() == Some(&c.snapshot);
+    if (!unchanged_checkpoint && verified.header.parent != c.expected_parent)
+        || verified.header.epoch != c.epoch
+        || verified.header.format_version != c.format_version
+    {
+        return Err(Error::Invalid(
+            "commit metadata does not match the verified snapshot object".into(),
+        ));
+    }
+
     let mut tx = conn.begin().await?;
     // A fenced writer may still register its sealed snapshot as Orphaned so
     // its work is recoverable. The head CAS below is the authorization point
     // and requires an active lease.
     let l = get_lease(&mut tx, runner, c.lease).await?;
-    let branch = l
+    let tx_branch = l
         .branch
         .ok_or_else(|| Error::Forbidden("commits need an RW lease".into()))?;
-    check_manifest_key(l.org, &c.snapshot, &c.manifest_key)?;
+    if tx_branch != branch {
+        return Err(Error::Fenced);
+    }
     let (head, epoch): (Option<String>, i64) =
         sqlx::query_as("select head, epoch from dwfs.branches where id = $1 for update")
             .bind(branch)
             .fetch_one(&mut *tx)
             .await?;
+    let (transaction_verified, transaction_size) =
+        verify_snapshot_object(store, &c.manifest_key, &c.snapshot).await?;
+    if transaction_size != verified_size
+        || transaction_verified.object_digest != verified.object_digest
+        || transaction_verified.manifest_digest != verified.manifest_digest
+        || transaction_verified.body_digest != verified.body_digest
+        || transaction_verified.header != verified.header
+    {
+        return Err(Error::Conflict(
+            "the snapshot object changed during catalog admission".into(),
+        ));
+    }
 
-    let existing: Option<(Uuid, Option<Uuid>, bool)> = sqlx::query_as(
-        "select lineage_id, branch_id, committed_at is not null from dwfs.snapshots where id = $1",
+    let existing: Option<ExistingSnapshotRow> = sqlx::query_as(
+        "select org_id, lineage_id, workspace_id, branch_id, committed_at is not null as committed, \
+                parent, epoch, format_version, manifest_key, verified_object_size, \
+                verified_object_digest, verified_manifest_digest, verified_body_digest \
+           from dwfs.snapshots where id = $1 for update",
     )
     .bind(c.snapshot.as_str())
     .fetch_optional(&mut *tx)
     .await?;
-    match existing {
-        Some((lineage, _, _)) if lineage != l.lineage => {
+    if let Some(existing) = existing {
+        if existing.org_id != l.org
+            || existing.lineage_id != l.lineage
+            || existing.workspace_id != l.workspace
+        {
             return Err(Error::Invalid(
-                "that snapshot belongs to another lineage".into(),
+                "that snapshot belongs to another org, lineage or workspace".into(),
             ));
         }
-        Some((_, Some(b), true)) if b == branch || head.as_deref() == Some(c.snapshot.as_str()) => {
+        if existing.parent.as_deref() != verified.header.parent.as_ref().map(SnapshotId::as_str)
+            || existing.epoch != c.epoch
+            || existing.format_version != c.format_version
+            || existing.manifest_key != c.manifest_key
+            || existing
+                .verified_object_size
+                .is_some_and(|v| v != verified_size)
+            || existing
+                .verified_object_digest
+                .as_deref()
+                .is_some_and(|v| v != verified.object_digest)
+            || existing
+                .verified_manifest_digest
+                .as_deref()
+                .is_some_and(|v| v != verified.manifest_digest)
+            || existing
+                .verified_body_digest
+                .as_deref()
+                .is_some_and(|v| v != verified.body_digest)
+        {
+            return Err(Error::Invalid(
+                "stored catalog metadata conflicts with the verified snapshot object".into(),
+            ));
+        }
+        sqlx::query(
+            "update dwfs.snapshots set verified_at = coalesce(verified_at, now()), \
+                    verified_object_size = coalesce(verified_object_size, $2), \
+                    verified_object_digest = coalesce(verified_object_digest, $3), \
+                    verified_manifest_digest = coalesce(verified_manifest_digest, $4), \
+                    verified_body_digest = coalesce(verified_body_digest, $5) \
+              where id = $1",
+        )
+        .bind(c.snapshot.as_str())
+        .bind(verified_size)
+        .bind(&verified.object_digest)
+        .bind(&verified.manifest_digest)
+        .bind(&verified.body_digest)
+        .execute(&mut *tx)
+        .await?;
+        if existing.committed
+            && (existing.branch_id == Some(branch) || head.as_deref() == Some(c.snapshot.as_str()))
+        {
             // A retry, or a checkpoint that changed nothing (on a branch
             // restored or forked from another's snapshot too): a thread's
             // link still names the head (§14.5), if the caller still holds it.
@@ -1120,43 +1269,43 @@ pub async fn commit_snapshot(
                 && l.epoch == epoch
             {
                 writer.write(&mut tx, &c.snapshot, link).await?;
-                tx.commit().await?;
             }
+            tx.commit().await?;
             return Ok(CommitResult {
                 outcome: CommitOutcome::Ok,
                 head: head.map(snapshot_id),
                 epoch,
             });
         }
-        Some(_) => {}
-        None => {
-            let parent_known = match &c.expected_parent {
-                None => true,
-                Some(p) => {
-                    sqlx::query_as::<_, (i32,)>("select 1 from dwfs.snapshots where id = $1")
-                        .bind(p.as_str())
-                        .fetch_optional(&mut *tx)
-                        .await?
-                        .is_some()
-                }
-            };
-            if parent_known {
-                sqlx::query(
-                    "insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, branch_id, parent, epoch, state, format_version, manifest_key) \
-                     values ($1, $2, $3, $4, $5, $6, $7, 'sealed', $8, $9)",
-                )
-                .bind(c.snapshot.as_str())
-                .bind(l.org)
-                .bind(l.lineage)
-                .bind(l.workspace)
-                .bind(branch)
-                .bind(c.expected_parent.as_ref().map(SnapshotId::as_str))
-                .bind(c.epoch)
-                .bind(&c.format_version)
-                .bind(&c.manifest_key)
-                .execute(&mut *tx)
-                .await?;
-            }
+    } else {
+        let parent_known = match &c.expected_parent {
+            None => true,
+            Some(p) => sqlx::query_as::<_, (i32,)>("select 1 from dwfs.snapshots where id = $1")
+                .bind(p.as_str())
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some(),
+        };
+        if parent_known {
+            sqlx::query(
+                "insert into dwfs.snapshots (id, org_id, lineage_id, workspace_id, branch_id, parent, epoch, state, format_version, manifest_key, verified_at, verified_object_size, verified_object_digest, verified_manifest_digest, verified_body_digest) \
+                 values ($1, $2, $3, $4, $5, $6, $7, 'sealed', $8, $9, now(), $10, $11, $12, $13)",
+            )
+            .bind(c.snapshot.as_str())
+            .bind(l.org)
+            .bind(l.lineage)
+            .bind(l.workspace)
+            .bind(branch)
+            .bind(verified.header.parent.as_ref().map(SnapshotId::as_str))
+            .bind(c.epoch)
+            .bind(&c.format_version)
+            .bind(&c.manifest_key)
+            .bind(verified_size)
+            .bind(&verified.object_digest)
+            .bind(&verified.manifest_digest)
+            .bind(&verified.body_digest)
+            .execute(&mut *tx)
+            .await?;
         }
     }
 
@@ -1235,7 +1384,7 @@ pub async fn mark_portable(
     runner: &str,
     lease: Uuid,
     snapshot: &SnapshotId,
-    store: Option<&dyn ObjectStore>,
+    store: &dyn ObjectStore,
 ) -> Result<bool> {
     let l = held_lease(conn, runner, lease, true).await?;
     let snap = get_snapshot(conn, snapshot).await?;
@@ -1252,6 +1401,28 @@ pub async fn mark_portable(
     if snap.committed_at.is_none() {
         return Err(Error::Conflict("the snapshot is not committed".into()));
     }
+    let verification = if snap.portable {
+        None
+    } else {
+        let verification = snap
+            .verification
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("the snapshot has no verified storage state".into()))?;
+        let (object, size) = verify_snapshot_object(store, &snap.manifest_key, snapshot).await?;
+        if size != verification.object_size
+            || object.object_digest != verification.object_digest
+            || object.manifest_digest != verification.manifest_digest
+            || object.body_digest != verification.body_digest
+            || object.header.parent != snap.parent
+            || object.header.epoch != snap.epoch
+            || object.header.format_version != snap.format_version
+        {
+            return Err(Error::Conflict(
+                "the stored snapshot no longer matches its verified catalog state".into(),
+            ));
+        }
+        Some(verification)
+    };
     if let Some(parent) = &snap.parent
         && !get_snapshot(conn, parent).await?.portable
     {
@@ -1259,24 +1430,6 @@ pub async fn mark_portable(
             "its parent {parent} isn't Portable yet"
         )));
     }
-    if !snap.portable
-        && let Some(store) = store
-    {
-        match store.head(&snap.manifest_key).await.map_err(Error::Store)? {
-            Some(meta) if meta.key == snap.manifest_key => {}
-            Some(_) => {
-                return Err(Error::Conflict(
-                    "the stored snapshot object has the wrong identity".into(),
-                ));
-            }
-            None => {
-                return Err(Error::Conflict(
-                    "the snapshot object isn't in the store yet".into(),
-                ));
-            }
-        }
-    }
-
     let mut tx = conn.begin().await?;
     let branch = l.branch.expect("an RW lease has a branch");
     let epoch: Option<i64> =
@@ -1307,7 +1460,9 @@ pub async fn mark_portable(
     let fresh_lease = held_lease(&mut tx, runner, lease, true).await?;
     let row: Option<SnapshotRow> = sqlx::query_as(
         "select id, parent, epoch, state, format_version, manifest_key, org_id, workspace_id, \
-                lineage_id, branch_id, created_at, committed_at, portable_at is not null \
+                lineage_id, branch_id, created_at, committed_at, portable_at is not null as portable, \
+                verified_object_size, verified_object_digest, verified_manifest_digest, \
+                verified_body_digest \
          from dwfs.snapshots where id = $1 for update",
     )
     .bind(snapshot.as_str())
@@ -1351,11 +1506,34 @@ pub async fn mark_portable(
             None => return Err(Error::NotFound("snapshot")),
         }
     }
+    let verification = verification
+        .ok_or_else(|| Error::Conflict("the snapshot state changed while it was checked".into()))?;
+    let (transaction_object, transaction_size) =
+        verify_snapshot_object(store, &fresh.manifest_key, snapshot).await?;
+    if transaction_size != verification.object_size
+        || transaction_object.object_digest != verification.object_digest
+        || transaction_object.manifest_digest != verification.manifest_digest
+        || transaction_object.body_digest != verification.body_digest
+        || transaction_object.header.parent != fresh.parent
+        || transaction_object.header.epoch != fresh.epoch
+        || transaction_object.header.format_version != fresh.format_version
+    {
+        return Err(Error::Conflict(
+            "the snapshot object changed during portable admission".into(),
+        ));
+    }
     let changed = sqlx::query(
         "update dwfs.snapshots set portable_at = now(), state = 'portable' \
-         where id = $1 and portable_at is null and state = 'sealed'",
+         where id = $1 and portable_at is null and state = 'sealed' \
+           and verified_at is not null \
+           and verified_object_size = $2 and verified_object_digest = $3 \
+           and verified_manifest_digest = $4 and verified_body_digest = $5",
     )
     .bind(snapshot.as_str())
+    .bind(verification.object_size)
+    .bind(&verification.object_digest)
+    .bind(&verification.manifest_digest)
+    .bind(&verification.body_digest)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1451,61 +1629,69 @@ fn same_snapshot_identity(left: &Snapshot, right: &Snapshot) -> bool {
         && left.branch == right.branch
         && left.created_at == right.created_at
         && left.committed_at == right.committed_at
+        && left.verification == right.verification
 }
 
 macro_rules! snapshot_columns {
     () => {
         " id, parent, epoch, state, format_version, manifest_key, org_id, workspace_id, \
-         lineage_id, branch_id, created_at, committed_at, portable_at is not null "
+         lineage_id, branch_id, created_at, committed_at, portable_at is not null as portable, \
+         verified_object_size, verified_object_digest, verified_manifest_digest, verified_body_digest "
     };
 }
 
-type SnapshotRow = (
-    String,
-    Option<String>,
-    i64,
-    String,
-    String,
-    String,
-    Uuid,
-    Uuid,
-    Uuid,
-    Option<Uuid>,
-    OffsetDateTime,
-    Option<OffsetDateTime>,
-    bool,
-);
+#[derive(sqlx::FromRow)]
+struct SnapshotRow {
+    id: String,
+    parent: Option<String>,
+    epoch: i64,
+    state: String,
+    format_version: String,
+    manifest_key: String,
+    org_id: Uuid,
+    workspace_id: Uuid,
+    lineage_id: Uuid,
+    branch_id: Option<Uuid>,
+    created_at: OffsetDateTime,
+    committed_at: Option<OffsetDateTime>,
+    portable: bool,
+    verified_object_size: Option<i64>,
+    verified_object_digest: Option<String>,
+    verified_manifest_digest: Option<String>,
+    verified_body_digest: Option<String>,
+}
 
 fn snapshot(row: SnapshotRow) -> Snapshot {
-    let (
-        id,
-        parent,
-        epoch,
-        st,
-        format_version,
-        manifest_key,
-        org,
-        workspace,
-        lineage,
-        branch,
-        created_at,
-        committed_at,
-        portable,
-    ) = row;
     Snapshot {
-        id: snapshot_id(id),
-        parent: parent.map(snapshot_id),
-        epoch,
-        state: state(&st),
-        format_version,
-        manifest_key,
-        org,
-        workspace,
-        lineage,
-        branch,
-        created_at,
-        committed_at,
-        portable,
+        id: snapshot_id(row.id),
+        parent: row.parent.map(snapshot_id),
+        epoch: row.epoch,
+        state: state(&row.state),
+        format_version: row.format_version,
+        manifest_key: row.manifest_key,
+        org: row.org_id,
+        workspace: row.workspace_id,
+        lineage: row.lineage_id,
+        branch: row.branch_id,
+        created_at: row.created_at,
+        committed_at: row.committed_at,
+        portable: row.portable,
+        verification: match (
+            row.verified_object_size,
+            row.verified_object_digest,
+            row.verified_manifest_digest,
+            row.verified_body_digest,
+        ) {
+            (Some(object_size), Some(object_digest), Some(manifest_digest), Some(body_digest)) => {
+                Some(SnapshotVerification {
+                    object_size,
+                    object_digest,
+                    manifest_digest,
+                    body_digest,
+                })
+            }
+            _ => None,
+        },
     }
 }
 

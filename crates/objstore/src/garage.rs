@@ -113,9 +113,14 @@ pub enum Access {
         /// ListObjectsV2 answer against it before returning the XML.
         list_prefix: Option<String>,
     },
-    /// Store `key` only if nothing is there, and for a pack only bytes whose
-    /// BLAKE3 is `pack`.
-    PutOnce { key: String, pack: Option<[u8; 32]> },
+    /// Store `key` only if nothing is there, after checking its content ID.
+    PutOnce { key: String, object: PutObject },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutObject {
+    Pack([u8; 32]),
+    Snapshot([u8; 32]),
 }
 
 /// List parameters a reader may send (ListObjectsV2).
@@ -151,15 +156,19 @@ pub fn authorize_canonical(
             return Err("a presigned URL may only store a DWFS object");
         }
         let key = key.ok_or("no key")?.to_owned();
-        let pack = match key.split('/').collect::<Vec<_>>()[..] {
+        let object = match key.split('/').collect::<Vec<_>>()[..] {
             ["o", org, kind @ ("packs" | "snap"), id]
                 if org.parse::<Uuid>().is_ok() && is_id(id) =>
             {
-                (kind == "packs").then(|| parse_id(id))
+                if kind == "packs" {
+                    PutObject::Pack(parse_id(id))
+                } else {
+                    PutObject::Snapshot(parse_id(id))
+                }
             }
             _ => return Err("a presigned URL may only store a DWFS object"),
         };
-        return Ok(Access::PutOnce { key, pack });
+        return Ok(Access::PutOnce { key, object });
     }
     match grant {
         Grant::Root => Ok(Access::Forward { list_prefix: None }),
@@ -405,7 +414,7 @@ mod tests {
         let pack = format!("/{B}/o/{org}/packs/{ID}");
         let Ok(Access::PutOnce {
             key,
-            pack: Some(id),
+            object: PutObject::Pack(id),
         }) = authorize(root, true, B, "PUT", &pack, &[])
         else {
             panic!("a pack's presigned PUT")
@@ -415,7 +424,10 @@ mod tests {
         let snap = format!("/{B}/o/{org}/snap/{ID}");
         assert!(matches!(
             authorize(root, true, B, "PUT", &snap, &[]),
-            Ok(Access::PutOnce { pack: None, .. })
+            Ok(Access::PutOnce {
+                object: PutObject::Snapshot(_),
+                ..
+            })
         ));
         assert!(authorize(root, true, B, "GET", &pack, &[]).is_err());
         assert!(authorize(root, true, B, "DELETE", &pack, &[]).is_err());

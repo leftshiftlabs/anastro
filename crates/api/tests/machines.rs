@@ -1726,6 +1726,7 @@ async fn a_machine_moved_off_a_lost_host_resumes_from_its_last_snapshot(pool: Pg
     let old = anastro_fakehost::dwfsd::Dwfsd {
         db: c.db.clone(),
         runner: h1.endpoint_id().to_string(),
+        store: std::sync::Arc::new(dwfs_control::store::MemoryStore::new()),
     };
     let fenced = old.checkpoint(&mut stale, None, 999).await.unwrap();
     assert!(fenced.is_err(), "{fenced:?}");

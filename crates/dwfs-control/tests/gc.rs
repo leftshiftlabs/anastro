@@ -42,7 +42,7 @@ async fn pins_wait_for_collection_and_recheck_retention(pool: PgPool) {
     let lease = acquire(&db, "a", ws.branch).await.unwrap();
     let pack = upload_pack(&db, &store, &lease, &[oid(1)], long_ago()).await;
     let (snapshot, _) = commit(&db, &store, &lease, None, &[oid(1)], &[]).await;
-    portable(&db, &lease, &snapshot).await;
+    portable(&db, &store, &lease, &snapshot).await;
     let mut collector = pool.acquire().await.unwrap();
     catalog::retire_branch(&mut collector, ws.branch)
         .await
@@ -121,7 +121,7 @@ async fn marks_tombstones_then_deletes(pool: PgPool) {
     let a = acquire(&db, "a", ws.branch).await.unwrap();
     let p1 = upload_pack(&db, &store, &a, &[oid(1), oid(2)], long_ago()).await;
     let (s1, _) = commit(&db, &store, &a, None, &[oid(1), oid(2)], &[]).await;
-    portable(&db, &a, &s1).await;
+    portable(&db, &store, &a, &s1).await;
     let p2 = upload_pack(&db, &store, &a, &[oid(3)], long_ago()).await;
     let (s2, _) = commit(&db, &store, &a, Some(&s1), &[oid(3)], &[oid(1)]).await;
     // Uploaded for a snapshot that never committed.
@@ -227,7 +227,7 @@ async fn restores_fence_reindex_and_adopt(pool: PgPool) {
     let a = acquire(&db, "a", ws.branch).await.unwrap();
     upload_pack(&db, &store, &a, &[oid(1)], long_ago()).await;
     let (s1, _) = commit(&db, &store, &a, None, &[oid(1)], &[]).await;
-    portable(&db, &a, &s1).await;
+    portable(&db, &store, &a, &s1).await;
     let target = OffsetDateTime::now_utc();
 
     // Written after the restore's target: in the store, not the catalog.

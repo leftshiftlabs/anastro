@@ -273,12 +273,13 @@ async fn gc_keeps_what_engine_snapshots_reach(pool: PgPool) {
                             manifest_key: snapshot_key(org, &id),
                             format_version: "1.0".into(),
                         },
+                        &store,
                         None,
                     )
                     .await
                     .unwrap();
                     assert_eq!(r.outcome, CommitOutcome::Ok);
-                    catalog::mark_portable(&mut conn, "r", lease.id, &id, Some(&store))
+                    catalog::mark_portable(&mut conn, "r", lease.id, &id, &store)
                         .await
                         .unwrap();
                     snapshots.insert(id.clone(), live.clone());

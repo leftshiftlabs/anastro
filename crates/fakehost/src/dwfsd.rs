@@ -6,12 +6,14 @@
 //! its head.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anastro_agent_proto::{CheckpointLink, Checkpointed, WorkspaceSpec};
 use anastro_api_types::dwfs::{CheckpointLink as Link, CommitOutcome, LeaseMode};
 use anastro_db::Db;
 use dwfs_control::catalog::{self, Commit, LeaseTiming, LinkWriter, Target};
 use dwfs_control::ids::snapshot_key;
+use dwfs_control::store::{MemoryStore, ObjectStore};
 use dwfs_control::{SnapshotId, format};
 use futures::future::BoxFuture;
 use sqlx::PgConnection;
@@ -60,6 +62,7 @@ impl LinkWriter for Links {
 pub struct Dwfsd {
     pub db: Db,
     pub runner: String,
+    pub store: Arc<MemoryStore>,
 }
 
 impl Dwfsd {
@@ -103,11 +106,39 @@ impl Dwfsd {
                 snapshot: head.clone(),
             }));
         }
-        let id: SnapshotId = blake3::hash(format!("{}/{seq}", mount.workspace.branch).as_bytes())
-            .to_hex()
-            .to_string()
-            .parse()
+        let parent_id = parent
+            .as_deref()
+            .map(str::parse)
+            .transpose()
             .map_err(anyhow::Error::msg)?;
+        let meta = anastro_dwfs_engine::crypto::MetaKeys::new(
+            &anastro_dwfs_engine::crypto::Key32::from_bytes([7; 32]),
+        );
+        let body = anastro_dwfs_engine::snapshot::SnapshotBody {
+            root: anastro_dwfs_engine::snapshot::RootRef {
+                id: anastro_dwfs_engine::ids::NodeId(
+                    *blake3::hash(format!("{}/{seq}", mount.workspace.branch).as_bytes())
+                        .as_bytes(),
+                ),
+                loc: None,
+            },
+            next_ino: seq + 2,
+            sealed_at_ns: seq as i64,
+            org: mount.workspace.org,
+            lineage: Uuid::nil(),
+            branch: Some(mount.workspace.branch),
+            prefetch: Vec::new(),
+        };
+        let (engine_id, bytes) = anastro_dwfs_engine::snapshot::build(
+            &meta,
+            parent_id,
+            mount.epoch as u64,
+            &anastro_dwfs_engine::snapshot::RefManifest::default(),
+            &body,
+        );
+        let id: SnapshotId = engine_id.to_hex().parse().map_err(anyhow::Error::msg)?;
+        let key = snapshot_key(mount.workspace.org, &id);
+        self.store.put(&key, bytes::Bytes::from(bytes)).await?;
         let link = link.map(|l| Link {
             thread: l.thread,
             entry: l.entry.clone(),
@@ -126,9 +157,10 @@ impl Dwfsd {
                     .map_err(anyhow::Error::msg)?,
                 epoch: mount.epoch,
                 snapshot: id.clone(),
-                manifest_key: snapshot_key(mount.workspace.org, &id),
+                manifest_key: key,
                 format_version: format::FORMAT_VERSION.into(),
             },
+            self.store.as_ref(),
             link.as_ref().map(|l| (&Links as &dyn LinkWriter, l)),
         )
         .await?;
@@ -138,7 +170,14 @@ impl Dwfsd {
                 committed.outcome
             )));
         }
-        catalog::mark_portable(&mut conn, &self.runner, mount.lease, &id, None).await?;
+        catalog::mark_portable(
+            &mut conn,
+            &self.runner,
+            mount.lease,
+            &id,
+            self.store.as_ref(),
+        )
+        .await?;
         mount.head = Some(id.to_string());
         mount.dirty = false;
         Ok(Ok(Checkpointed {

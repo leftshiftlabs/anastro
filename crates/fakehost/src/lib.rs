@@ -262,6 +262,7 @@ impl FakeHost {
         self.dwfsd = Some(dwfsd::Dwfsd {
             db,
             runner: self.endpoint_id().to_string(),
+            store: Arc::new(dwfs_control::store::MemoryStore::new()),
         });
         self
     }

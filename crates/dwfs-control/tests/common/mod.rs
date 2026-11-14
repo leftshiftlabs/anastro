@@ -181,6 +181,7 @@ pub async fn commit(
             manifest_key: key,
             format_version: "1.0".into(),
         },
+        store,
         None,
     )
     .await
@@ -188,9 +189,9 @@ pub async fn commit(
     (id, r.outcome)
 }
 
-pub async fn portable(db: &Db, lease: &Lease, id: &SnapshotId) {
+pub async fn portable(db: &Db, store: &MemoryStore, lease: &Lease, id: &SnapshotId) {
     let mut conn = db.write().await.unwrap();
-    catalog::mark_portable(&mut conn, &lease.runner, lease.id, id, None)
+    catalog::mark_portable(&mut conn, &lease.runner, lease.id, id, store)
         .await
         .unwrap();
 }
