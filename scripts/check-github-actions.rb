@@ -2516,7 +2516,7 @@ class WorkflowSecurityChecker
       add_node_error(parsed, runs_pairs.first.last, "action runs metadata must be one unambiguous lowercase mapping")
     end
 
-    runs_pairs.each do |_runs_key, runs|
+    runs_pairs.each do |runs_key, runs|
       next unless runs.is_a?(Psych::Nodes::Mapping)
 
       using_pairs = mapping_pairs(runs).select do |key, _value|
@@ -2527,33 +2527,40 @@ class WorkflowSecurityChecker
         add_node_error(parsed, runs, "action runs metadata must declare one unambiguous lowercase scalar using value")
       end
 
-      using_pairs.each do |_using_key, using|
+      using_pairs.each do |using_key, using|
         next unless using.is_a?(Psych::Nodes::Scalar)
 
-        add_node_error(parsed, using, "local Docker actions are not allowed") if ascii_case_equal?(using.value, "docker")
+        runtime = ascii_downcase(using.value)
+        if runtime.nil?
+          add_node_error(parsed, using, "action runs.using value must be ASCII")
+          next
+        end
+        if using.value != runtime
+          add_node_error(
+            parsed,
+            using,
+            "action runs.using value #{using.value.inspect} must use canonical lowercase #{runtime.inspect}"
+          )
+        end
+
+        add_node_error(parsed, using, "local Docker actions are not allowed") if runtime == "docker"
+
+        # Semantic dispatch follows the runner's case-insensitive runtime
+        # matching even when the spelling above is rejected. A case error must
+        # not hide executable traversal or composite step policy violations.
+        next unless runs_pairs.one? && runs_key.value == "runs" &&
+                    using_pairs.one? && using_key.value == "using"
+
+        if /\Anode[0-9]+\z/.match?(runtime)
+          check_node_action_executables(parsed, runs, local_action_path)
+        elsif runtime == "composite"
+          check_composite_action_steps(parsed, runs)
+        end
       end
     end
+  end
 
-    return unless runs_pairs.one? && runs_pairs.first.first.value == "runs"
-
-    runs = runs_pairs.first.last
-    return unless runs.is_a?(Psych::Nodes::Mapping)
-
-    using_pairs = mapping_pairs(runs).select do |key, _value|
-      key.is_a?(Psych::Nodes::Scalar) && key.value == "using"
-    end
-    return unless using_pairs.one?
-
-    using = using_pairs.first.last
-    return unless using.is_a?(Psych::Nodes::Scalar)
-
-    if /\Anode[0-9]+\z/.match?(using.value)
-      check_node_action_executables(parsed, runs, local_action_path)
-      return
-    end
-
-    return unless using.value == "composite"
-
+  def check_composite_action_steps(parsed, runs)
     steps = mapping_value(runs, "steps")
     return unless steps.is_a?(Psych::Nodes::Sequence)
 

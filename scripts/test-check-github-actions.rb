@@ -3921,6 +3921,117 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
+  def test_repository_check_rejects_noncanonical_and_non_ascii_action_runtimes
+    runtimes = {
+      "title-composite" => ["Composite", "composite"],
+      "upper-composite" => ["COMPOSITE", "composite"],
+      "title-node" => ["Node20", "node20"],
+      "upper-node" => ["NODE20", "node20"]
+    }
+    paths = runtimes.keys.map { |name| "actions/#{name}" } + %w[actions/long-s actions/greek-omicron]
+    steps = paths.map { |path| "      - uses: $/#{path}\n" }.join
+    workflow = <<~YAML + steps
+      name: runtime spelling
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+    YAML
+
+    with_git_repository(workflow: workflow) do |root|
+      runtimes.each do |name, (runtime, canonical)|
+        metadata = canonical == "node20" ? "main: index.js" : "steps: []"
+        write_yaml(root, "actions/#{name}/action.yml", <<~YAML)
+          name: runtime fixture
+          description: fixture
+          runs:
+            using: #{runtime}
+            #{metadata}
+        YAML
+        write_yaml(root, "actions/#{name}/index.js", "console.log('fixture')\n") if canonical == "node20"
+      end
+      write_yaml(root, "actions/long-s/action.yml", "name: confusable\nruns: { using: compoſite, steps: [] }\n")
+      write_yaml(root, "actions/greek-omicron/action.yml", "name: confusable\nruns: { using: nοde20, main: index.js }\n")
+      git_commit(root)
+
+      policies = paths.to_h { |path| [path, LOCAL_NO_INPUTS] }
+      errors = RepositoryWorkflowSecurityChecker.new(root, local_action_policies: policies).check
+
+      runtimes.each do |name, (runtime, canonical)|
+        assert_error(
+          errors,
+          "actions/#{name}/action.yml:4 action runs.using value #{runtime.inspect} " \
+          "must use canonical lowercase #{canonical.inspect}"
+        )
+      end
+      assert_error errors, "actions/long-s/action.yml:2 action runs.using value must be ASCII"
+      assert_error errors, "actions/greek-omicron/action.yml:2 action runs.using value must be ASCII"
+    end
+  end
+
+  def test_repository_check_dispatches_semantics_for_noncanonical_action_runtimes
+    paths = %w[actions/a actions/b actions/unsafe actions/title-node actions/upper-node]
+    steps = paths.reject { |path| path == "actions/b" }.map { |path| "      - uses: $/#{path}\n" }.join
+    workflow = <<~YAML + steps
+      name: runtime dispatch
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+    YAML
+
+    with_git_repository(workflow: workflow) do |root|
+      write_yaml(root, "actions/a/action.yml", composite_action("actions/b").sub("using: composite", "using: Composite"))
+      write_yaml(root, "actions/b/action.yml", composite_action("actions/a").sub("using: composite", "using: COMPOSITE"))
+      write_yaml(root, "actions/unsafe/action.yml", <<~YAML)
+        name: unsafe composite
+        description: fixture
+        runs:
+          using: Composite
+          steps:
+            - run: echo unsafe
+              shell: sh
+              working-directory: /tmp
+              env:
+                NODE_OPTIONS: --require=./payload.js
+      YAML
+      %w[title-node upper-node].each_with_index do |name, index|
+        runtime = index.zero? ? "Node20" : "NODE20"
+        write_yaml(root, "actions/#{name}/action.yml", <<~YAML)
+          name: unsafe node
+          description: fixture
+          runs:
+            using: #{runtime}
+            main: ../outside.js
+            pre: ../pre.js
+            post: ../post.js
+        YAML
+      end
+      git_commit(root)
+
+      policies = paths.to_h { |path| [path, LOCAL_NO_INPUTS] }
+      errors = RepositoryWorkflowSecurityChecker.new(root, local_action_policies: policies).check
+
+      assert_error errors, "local composite action dependency cycle detected: $/actions/a -> $/actions/b -> $/actions/a"
+      assert_error errors, 'environment variable "NODE_OPTIONS"="--require=./payload.js" is outside the approved run environment policy'
+      assert_error errors, 'composite action step 1 shell uses unapproved shell "sh"'
+      assert_error errors, 'composite action step 1 working-directory "/tmp" is outside the approved immutable repository directories'
+      assert_error errors, "composite action step 1 run inherits caller environment"
+      %w[title-node upper-node].each do |name|
+        %w[main pre post].each do |field|
+          assert_error(
+            errors,
+            "Node action #{field} is not a strictly normalized contained relative path"
+          )
+        end
+      end
+    end
+  end
+
   def test_repository_check_rejects_all_local_docker_image_forms_and_ambiguous_metadata
     manifests = [
       "runs: { using: docker, image: evil.invalid/payload:latest }\n",
