@@ -620,7 +620,10 @@ pub mod fake {
             }
             GuestRequest::WriteFile(req) => {
                 let _ = std::fs::create_dir_all(&workspace);
-                let answer = match anastro_guest::files::write(&workspace, &req) {
+                // The real guest receives a workspace from the production
+                // `nodev` mount. Model that contract without creating a
+                // privileged mount on the test host.
+                let answer = match anastro_guest::files::write_on_nodev_fixture(&workspace, &req) {
                     Ok(anastro_guest::files::Outcome::Written(done)) => GuestEvent::Written(done),
                     Ok(anastro_guest::files::Outcome::Conflict(sha256)) => {
                         GuestEvent::Conflict { sha256 }

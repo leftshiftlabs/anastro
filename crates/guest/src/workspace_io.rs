@@ -438,7 +438,28 @@ pub fn write_file_if_hash(
         data,
         ConditionalWriteOptions {
             max: WRITE_HASH_MAX,
-            require_nodev: true,
+            mount_attestation: attest_nodev_mount,
+            after_hash: || {},
+            after_exchange: || {},
+        },
+    )
+}
+
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn write_file_if_hash_on_nodev_fixture(
+    workspace: &Path,
+    rel: &str,
+    expected: &str,
+    data: &[u8],
+) -> anyhow::Result<ConditionalWrite> {
+    write_file_if_hash_inner(
+        workspace,
+        rel,
+        expected,
+        data,
+        ConditionalWriteOptions {
+            max: WRITE_HASH_MAX,
+            mount_attestation: accept_fixture_mount,
             after_hash: || {},
             after_exchange: || {},
         },
@@ -462,7 +483,7 @@ pub(crate) fn write_file_if_hash_for_test(
         data,
         ConditionalWriteOptions {
             max,
-            require_nodev: false,
+            mount_attestation: accept_fixture_mount,
             after_hash,
             after_exchange,
         },
@@ -471,9 +492,32 @@ pub(crate) fn write_file_if_hash_for_test(
 
 struct ConditionalWriteOptions<AfterHash, AfterExchange> {
     max: usize,
-    require_nodev: bool,
+    mount_attestation: MountAttestation,
     after_hash: AfterHash,
     after_exchange: AfterExchange,
+}
+
+type MountAttestation = fn(&OwnedFd) -> anyhow::Result<()>;
+
+#[cfg(target_os = "macos")]
+fn attest_nodev_mount(fd: &OwnedFd) -> anyhow::Result<()> {
+    const MNT_NODEV: u32 = 0x0000_0010;
+    let filesystem = rustix::fs::fstatfs(fd)?;
+    anyhow::ensure!(
+        filesystem.f_flags as u32 & MNT_NODEV != 0,
+        "workspace filesystem isn't mounted nodev"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn attest_nodev_mount(_: &OwnedFd) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+fn accept_fixture_mount(_: &OwnedFd) -> anyhow::Result<()> {
+    Ok(())
 }
 
 fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
@@ -485,13 +529,13 @@ fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
 ) -> anyhow::Result<ConditionalWrite> {
     let ConditionalWriteOptions {
         max,
-        require_nodev,
+        mount_attestation,
         after_hash,
         after_exchange,
     } = options;
     with_secret_parent(workspace, rel, false, |parent, name| {
         let parent_stat = rustix::fs::fstat(parent)?;
-        let (fd, initial) = match open_regular_at_for_write(parent, name, require_nodev) {
+        let (fd, initial) = match open_regular_at_for_write(parent, name, mount_attestation) {
             Ok(opened) => opened,
             Err(error)
                 if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
@@ -544,13 +588,13 @@ fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
 fn open_regular_at_for_write(
     parent: &OwnedFd,
     name: &str,
-    require_nodev: bool,
+    mount_attestation: MountAttestation,
 ) -> anyhow::Result<(OwnedFd, Stat)> {
     #[cfg(target_os = "macos")]
-    return open_regular_at_darwin(parent, name, require_nodev);
+    return open_regular_at_darwin(parent, name, mount_attestation);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = require_nodev;
+        let _ = mount_attestation;
         open_regular_at(parent, name)
     }
 }
@@ -756,14 +800,14 @@ fn open_regular_at(parent: &OwnedFd, name: &str) -> anyhow::Result<(OwnedFd, Sta
 
 #[cfg(target_os = "macos")]
 fn open_regular_at(parent: &OwnedFd, name: &str) -> anyhow::Result<(OwnedFd, Stat)> {
-    open_regular_at_darwin(parent, name, true)
+    open_regular_at_darwin(parent, name, attest_nodev_mount)
 }
 
 #[cfg(target_os = "macos")]
 fn open_regular_at_darwin(
     parent: &OwnedFd,
     name: &str,
-    require_nodev: bool,
+    mount_attestation: MountAttestation,
 ) -> anyhow::Result<(OwnedFd, Stat)> {
     // Darwin has no O_PATH. Check the pinned parent mount before touching the
     // final entry. XNU's MNT_NODEV check then rejects a device node before its
@@ -771,14 +815,7 @@ fn open_regular_at_darwin(
     // O_NONBLOCK keeps FIFO lookup from waiting for a peer. /dev/fd reopens
     // that pinned vnode, not the mutable directory entry.
     const O_EVTONLY: u32 = 0x0000_8000;
-    const MNT_NODEV: u32 = 0x0000_0010;
-    if require_nodev {
-        let filesystem = rustix::fs::fstatfs(parent)?;
-        anyhow::ensure!(
-            filesystem.f_flags as u32 & MNT_NODEV != 0,
-            "workspace filesystem isn't mounted nodev"
-        );
-    }
+    mount_attestation(parent)?;
     let pinned = rustix::fs::openat(
         parent,
         name,
@@ -787,13 +824,7 @@ fn open_regular_at_darwin(
     )?;
     let stat = rustix::fs::fstat(&pinned)?;
     ensure_regular(&stat)?;
-    if require_nodev {
-        let filesystem = rustix::fs::fstatfs(&pinned)?;
-        anyhow::ensure!(
-            filesystem.f_flags as u32 & MNT_NODEV != 0,
-            "workspace filesystem isn't mounted nodev"
-        );
-    }
+    mount_attestation(&pinned)?;
     let path = Path::new("/dev/fd").join(pinned.as_raw_fd().to_string());
     let readable = rustix::fs::open(
         path,
@@ -809,7 +840,7 @@ fn open_regular_at_darwin(
 fn read_file_for_test(workspace: &Path, rel: &str, max: usize) -> anyhow::Result<Vec<u8>> {
     #[cfg(target_os = "macos")]
     return with_secret_parent(workspace, rel, false, |parent, name| {
-        let (fd, stat) = open_regular_at_darwin(parent, name, false)?;
+        let (fd, stat) = open_regular_at_darwin(parent, name, accept_fixture_mount)?;
         read_bounded(fd, &stat, max)
     });
     #[cfg(not(target_os = "macos"))]
@@ -924,7 +955,7 @@ mod tests {
         std::fs::write(&path, vec![b'x'; 1024]).unwrap();
         with_secret_parent(workspace.path(), "input", false, |parent, name| {
             #[cfg(target_os = "macos")]
-            let (fd, stat) = open_regular_at_darwin(parent, name, false)?;
+            let (fd, stat) = open_regular_at_darwin(parent, name, accept_fixture_mount)?;
             #[cfg(not(target_os = "macos"))]
             let (fd, stat) = open_regular_at(parent, name)?;
             std::fs::OpenOptions::new()
@@ -1000,7 +1031,7 @@ mod tests {
         std::fs::write(workspace.join("parent/input"), b"original").unwrap();
 
         with_secret_parent(&workspace, "parent/input", false, |parent, name| {
-            let (fd, stat) = open_regular_at_darwin(parent, name, false)?;
+            let (fd, stat) = open_regular_at_darwin(parent, name, accept_fixture_mount)?;
             std::fs::rename(workspace.join("parent"), workspace.join("old-parent"))?;
             std::fs::create_dir(workspace.join("parent"))?;
             std::fs::write(workspace.join("parent/input"), b"replacement")?;
@@ -1020,7 +1051,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("input"), b"contents").unwrap();
         with_secret_parent(workspace.path(), "input", false, |parent, name| {
-            let (fd, _) = open_regular_at_darwin(parent, name, false)?;
+            let (fd, _) = open_regular_at_darwin(parent, name, accept_fixture_mount)?;
             let flags = rustix::io::fcntl_getfd(&fd)?;
             anyhow::ensure!(flags.contains(rustix::io::FdFlags::CLOEXEC));
             Ok(())
@@ -1036,6 +1067,28 @@ mod tests {
                 "workspace filesystem isn't mounted nodev"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn conditional_write_rejects_a_non_nodev_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("input");
+        std::fs::write(&file, b"old").unwrap();
+
+        let filesystem = rustix::fs::statfs(workspace.path()).unwrap();
+        if filesystem.f_flags as u32 & 0x10 != 0 {
+            eprintln!("skipping: the test temporary directory is mounted nodev");
+            return;
+        }
+
+        let expected = data_encoding::HEXLOWER.encode(&Sha256::digest(b"old"));
+        let error = write_file_if_hash(workspace.path(), "input", &expected, b"new").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "workspace filesystem isn't mounted nodev"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
     }
 
     #[test]

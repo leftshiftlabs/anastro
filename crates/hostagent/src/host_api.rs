@@ -913,7 +913,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
 
         let (status, body) = put("second", Some(first.sha256.clone())).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let second: FileWritten = serde_json::from_slice(&body).unwrap();
         assert_ne!(second.sha256, first.sha256);
         // Saved over a version that's gone: refused, and the file kept.

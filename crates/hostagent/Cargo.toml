@@ -30,7 +30,7 @@ url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
-anastro-guest.workspace = true
+anastro-guest = { workspace = true, features = ["test-fixtures"] }
 tempfile = "3"
 tower.workspace = true
 

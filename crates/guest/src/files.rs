@@ -34,6 +34,18 @@ pub fn write(root: &Path, req: &WriteFile) -> io::Result<Outcome> {
     write_with(root, req, crate::workspace_io::write_file_if_hash)
 }
 
+/// Test-fixture entry point for a workspace whose simulated mount contract
+/// includes `nodev`. Only fake-host dev dependencies enable this feature.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn write_on_nodev_fixture(root: &Path, req: &WriteFile) -> io::Result<Outcome> {
+    write_with(
+        root,
+        req,
+        crate::workspace_io::write_file_if_hash_on_nodev_fixture,
+    )
+}
+
 type CompareAndWrite =
     fn(&Path, &str, &str, &[u8]) -> anyhow::Result<crate::workspace_io::ConditionalWrite>;
 
