@@ -1,10 +1,11 @@
 //! The guest agent: one [`GuestRequest`] per connection from the host agent
 //! (§14). Commands run as `bash -lc` in the workspace, each in a process group
-//! of its own, so a signal reaches everything it started: a steer's
-//! `interrupt` is SIGINT to the group, then SIGKILL after `steer_grace`
-//! (§14.6), both sent by the host. The environment a process gets is a fixed
-//! base plus what the request carries: secrets reach the guest per process
-//! this way, never in a file (§19.6).
+//! for interactive signals and, on Linux, a cgroup for its complete descendant
+//! tree. A steer's `interrupt` is SIGINT to the group, then SIGKILL after
+//! `steer_grace` (§14.6), both sent by the host. Cleanup kills the cgroup too,
+//! so changing session or parent cannot outlive the command. The environment
+//! a process gets is a fixed base plus what the request carries: secrets reach
+//! the guest per process this way, never in a file (§19.6).
 //!
 //! Commands and terminals are [`session`]s: kept by ID apart from the
 //! connection that started them, so they run on across a live move, when
@@ -32,8 +33,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
 use crate::browser::Browser;
+use crate::containment::{BROWSER_PROCESS_LIMIT, Containment, Containments, SESSION_PROCESS_LIMIT};
 use crate::response::{ResponseWriter, Responses};
-use crate::session::{self, BoxFuture, Control, End, Kind, STDERR, STDOUT, Session, Sessions};
+use crate::session::{
+    self, BoxFuture, CHILD_PROCESS_LIMIT, Control, End, Kind, STDERR, STDOUT, Session, Sessions,
+};
 use crate::text::Utf8Stream;
 use crate::workspace_root::WorkspaceRoot;
 
@@ -512,6 +516,7 @@ const BROWSER_PROFILE: &str = "/Users/anastro/Library/Caches/anastro/browser";
 #[derive(Clone)]
 struct HandlerState {
     sessions: Sessions,
+    containment: Containments,
     browser: Arc<Browser>,
     workspace_filesystem: WorkspaceFilesystem,
     workspace_root: WorkspaceRoot,
@@ -524,7 +529,14 @@ struct HandlerState {
 
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
-    let browser = Arc::new(Browser::new(BROWSER_PROFILE, browser_env()));
+    let test_fixture = matches!(&listen, Listen::TestUnix { .. });
+    let process_limit = CHILD_PROCESS_LIMIT * SESSION_PROCESS_LIMIT + BROWSER_PROCESS_LIMIT;
+    let containment = Containments::new(test_fixture, process_limit)?;
+    let browser = Arc::new(Browser::new(
+        BROWSER_PROFILE,
+        browser_env(),
+        containment.clone(),
+    ));
     let workspace_filesystem = WorkspaceFilesystem::default();
     // This is the only production pathname lookup. Every request receives a
     // close-on-exec duplicate of this attested descriptor.
@@ -556,6 +568,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let in_vm = false;
     let handler = HandlerState {
         sessions,
+        containment,
         browser,
         workspace_filesystem,
         workspace_root,
@@ -629,6 +642,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
 ) {
     let HandlerState {
         sessions,
+        containment,
         browser,
         workspace_filesystem,
         workspace_root,
@@ -720,7 +734,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 })
                 .await
             }
-            GuestRequest::Exec(req) => exec(req, r, w, &sessions).await,
+            GuestRequest::Exec(req) => exec(req, r, w, &sessions, &containment).await,
             GuestRequest::AttachExec {
                 session,
                 stdout,
@@ -740,7 +754,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 cols,
                 env,
                 session,
-            } => terminal(rows, cols, &env, session, r, w, &sessions).await,
+            } => terminal(rows, cols, &env, session, r, w, (&sessions, &containment)).await,
             GuestRequest::AttachTerminal { session, offset } => {
                 match sessions.get(&session).filter(|s| s.kind == Kind::Terminal) {
                     Some(s) => {
@@ -884,7 +898,10 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 }
             }
             GuestRequest::Shutdown => {
-                sessions.close_all();
+                sessions.begin_shutdown();
+                browser.shutdown().await;
+                sessions.wait_all().await;
+                containment.shutdown();
                 let _ = w.write_event(&GuestEvent::Done).await;
                 let _ = w.shutdown().await;
                 if !in_vm {
@@ -972,16 +989,23 @@ fn parse_signal(signal: i32) -> Result<Signal, String> {
 }
 
 /// A command's process group.
-struct Group(Pid);
+struct Group {
+    pgid: Pid,
+    containment: Arc<Containment>,
+}
 
 impl Control for Group {
     fn signal(&self, signal: i32) -> Result<(), String> {
         let sig = parse_signal(signal)?;
-        kill_process_group(self.0, sig).map_err(|e| e.to_string())
+        if sig == Signal::KILL {
+            self.containment.kill();
+        }
+        kill_process_group(self.pgid, sig).map_err(|e| e.to_string())
     }
 
     fn close(&self) {
-        let _ = kill_process_group(self.0, Signal::KILL);
+        self.containment.kill();
+        let _ = kill_process_group(self.pgid, Signal::KILL);
     }
 }
 
@@ -1044,6 +1068,7 @@ async fn exec(
     r: impl AsyncRead + Unpin + Send + 'static,
     mut w: ResponseWriter<impl AsyncWrite + Unpin>,
     sessions: &Sessions,
+    containments: &Containments,
 ) -> io::Result<()> {
     let legacy = req.session.is_none();
     let id = req.session.clone().unwrap_or_else(|| sessions.new_id());
@@ -1055,12 +1080,20 @@ async fn exec(
         .await;
     }
     let started = sessions.start(&id, Kind::Exec, || {
-        let mut child = tokio::process::Command::new("bash")
+        let containment = Arc::new(containments.session()?);
+        let env = base_env()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .chain(
+                req.env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            )
+            .collect::<Vec<_>>();
+        let mut child = containment
+            .command("bash", &env)
             .arg("-lc")
             .arg(&req.command)
-            .env_clear()
-            .envs(base_env())
-            .envs(&req.env)
             .current_dir(resolve_cwd(req.cwd.as_deref()))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1078,11 +1111,14 @@ async fn exec(
             child.stderr.take().expect("piped"),
         );
         Ok((
-            Arc::new(Group(pgid)) as Arc<dyn Control>,
-            (child, pgid, out),
+            Arc::new(Group {
+                pgid,
+                containment: containment.clone(),
+            }) as Arc<dyn Control>,
+            (child, pgid, out, containment),
         ))
     });
-    let (session, (child, pgid, (stdout, stderr))) = match started {
+    let (session, (child, pgid, (stdout, stderr), containment)) = match started {
         Ok(started) => started,
         Err(message) => {
             return w
@@ -1098,6 +1134,7 @@ async fn exec(
         stdout,
         stderr,
         req.timeout_secs,
+        containment,
     ));
     session::serve_exec_bounded(att, r, w, legacy).await
 }
@@ -1110,6 +1147,7 @@ async fn run_exec(
     stdout: impl AsyncRead + Unpin + Send + 'static,
     stderr: impl AsyncRead + Unpin + Send + 'static,
     timeout_secs: Option<u64>,
+    containment: Arc<Containment>,
 ) {
     let mut pumps = [
         tokio::spawn(pump(stdout, STDOUT, session.clone())),
@@ -1122,13 +1160,15 @@ async fn run_exec(
             status = child.wait() => break status,
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() && !timed_out => {
                 timed_out = true;
+                containment.kill();
                 let _ = kill_process_group(pgid, Signal::KILL);
             }
         }
     };
-    // The shell may exit while jobs it started still hold its pipes. The
-    // lifetime permit covers the whole process group, so end every remaining
-    // member before draining and releasing it.
+    // The shell may exit while jobs it started still hold its pipes. End the
+    // complete contained tree before draining and releasing its lifetime
+    // permit. The process-group kill retains the macOS behavior.
+    containment.kill();
     let _ = kill_process_group(pgid, Signal::KILL);
     let _ = tokio::time::timeout(DRAIN, async {
         for p in &mut pumps {
@@ -1139,6 +1179,7 @@ async fn run_exec(
     for p in pumps {
         p.abort();
     }
+    containment.kill_and_wait().await;
     while test_kill_process_group(pgid).is_ok() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1178,6 +1219,7 @@ async fn pump(mut out: impl AsyncRead + Unpin, stream: usize, session: Arc<Sessi
 /// shell's session.
 struct Pty {
     leader: Pid,
+    containment: Arc<Containment>,
     input: mpsc::Sender<PtyCommand>,
     closing: watch::Sender<bool>,
     closed: AtomicBool,
@@ -1202,6 +1244,7 @@ impl TerminalWriter for pty_process::OwnedWritePty {
 impl Pty {
     fn new(
         leader: Pid,
+        containment: Arc<Containment>,
         writer: pty_process::OwnedWritePty,
     ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let (input, commands) = mpsc::channel(PTY_INPUT_QUEUE);
@@ -1210,6 +1253,7 @@ impl Pty {
         (
             Arc::new(Self {
                 leader,
+                containment,
                 input,
                 closing,
                 closed: AtomicBool::new(false),
@@ -1281,6 +1325,9 @@ async fn run_pty_writer<W: TerminalWriter>(
 impl Control for Pty {
     fn signal(&self, signal: i32) -> Result<(), String> {
         let sig = parse_signal(signal)?;
+        if sig == Signal::KILL {
+            self.containment.kill();
+        }
         kill_process_group(self.leader, sig).map_err(|e| e.to_string())
     }
 
@@ -1329,20 +1376,25 @@ async fn terminal(
     session: Option<String>,
     r: impl AsyncRead + Unpin,
     mut w: ResponseWriter<impl AsyncWrite + Unpin>,
-    sessions: &Sessions,
+    processes: (&Sessions, &Containments),
 ) -> io::Result<()> {
+    let (sessions, containments) = processes;
     let legacy = session.is_none();
     let id = session.unwrap_or_else(|| sessions.new_id());
     let started = sessions.start(&id, Kind::Terminal, || {
+        let containment = Arc::new(containments.session()?);
+        let child_env = base_env()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .chain([("TERM".to_owned(), "xterm-256color".to_owned())])
+            .chain(env.iter().map(|(key, value)| (key.clone(), value.clone())))
+            .collect::<Vec<_>>();
         let spawned = (|| {
             let (pty, pts) = pty_process::open()?;
             pty.resize(pty_process::Size::new(rows, cols))?;
-            let child = pty_process::Command::new("bash")
+            let child = containment
+                .pty_command("bash", &child_env)
                 .arg("-l")
-                .env_clear()
-                .envs(base_env())
-                .env("TERM", "xterm-256color")
-                .envs(env)
                 .current_dir(resolve_cwd(None))
                 .kill_on_drop(true)
                 .spawn(pts)?;
@@ -1354,7 +1406,7 @@ async fn terminal(
             .and_then(|id| Pid::from_raw(id as i32))
             .expect("a running child has a pid");
         let (pr, pw) = pty.into_split();
-        let (pty, writer) = Pty::new(leader, pw);
+        let (pty, writer) = Pty::new(leader, containment, pw);
         Ok((pty.clone() as Arc<dyn Control>, (pty, writer, pr, child)))
     });
     let (session, (pty, writer, pr, child)) = match started {
@@ -1421,7 +1473,9 @@ async fn run_terminal(
         let _ = kill_process_group(pty.leader, Signal::KILL);
         let _ = child.wait().await;
     }
+    pty.containment.kill();
     let _ = kill_process_group(pty.leader, Signal::KILL);
+    pty.containment.kill_and_wait().await;
     while test_kill_process_group(pty.leader).is_ok() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1552,6 +1606,7 @@ mod tests {
         WorkspaceRoot, handle, read_workspace_bounded, run_pty_writer, sync_workspace,
     };
     use crate::browser::Browser;
+    use crate::containment::Containments;
     use crate::response::{ResponseWriter, Responses};
     use crate::session::Sessions;
 
@@ -1742,8 +1797,10 @@ mod tests {
     async fn pty_close_has_one_state_transition_under_racing_and_repeated_calls() {
         let (input, _commands) = mpsc::channel(PTY_INPUT_QUEUE);
         let (closing, mut close) = watch::channel(false);
+        let containments = Containments::disabled();
         let pty = Arc::new(Pty {
             leader: rustix::process::Pid::INIT,
+            containment: Arc::new(containments.session().expect("session containment")),
             input,
             closing,
             closed: AtomicBool::new(false),
@@ -1789,12 +1846,14 @@ mod tests {
             .expect("test connection is admitted");
         let workspace = tempfile::tempdir().expect("test workspace");
         let workspace_root = WorkspaceRoot::open_fixture(workspace.path()).expect("pin workspace");
+        let containment = Containments::disabled();
         handle(
             stream,
             connection,
             HandlerState {
                 sessions: Sessions::default(),
-                browser: Arc::new(Browser::new("/unused", Vec::new())),
+                containment: containment.clone(),
+                browser: Arc::new(Browser::new("/unused", Vec::new(), containment)),
                 workspace_filesystem: filesystem,
                 workspace_root,
                 workspace_read_responses: WorkspaceReadResponses::default(),

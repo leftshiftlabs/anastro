@@ -4,11 +4,15 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anastro_agent_proto::guest::{GuestEvent, GuestRequest, SESSION_ID_MAX, write_request};
 use anastro_agent_proto::{ExecEvent, ExecRequest, WriteFile};
+#[cfg(target_os = "linux")]
+use anastro_guest::containment::SESSION_PROCESS_LIMIT;
 use anastro_guest::session::{EXEC_SESSION_LIMIT, RETAINED_OUTPUT_LIMIT, SESSION_ID_LIMIT};
 use anastro_guest::testvm::{Conn, ExecResult};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -430,6 +434,262 @@ async fn direct_children(parent: u32) -> usize {
         .count()
 }
 
+#[cfg(target_os = "linux")]
+fn agent_cgroup(agent: &Agent) -> PathBuf {
+    PathBuf::from(format!(
+        "/sys/fs/cgroup/anastro-guest-{}",
+        agent._child.id().expect("guest agent is running")
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_value(path: &std::path::Path, name: &str) -> usize {
+    std::fs::read_to_string(path.join(name))
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.join(name).display()))
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.join(name).display()))
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_field(path: &std::path::Path, name: &str, field: &str) -> usize {
+    std::fs::read_to_string(path.join(name))
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.join(name).display()))
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{field} ")))
+        .unwrap_or_else(|| panic!("{name} has no {field} field"))
+        .parse()
+        .unwrap_or_else(|error| panic!("parse {name} {field}: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_path(path: &std::path::Path, exists: bool) {
+    timeout(Duration::from_secs(5), async {
+        while path.exists() != exists {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} existence did not become {exists}", path.display()));
+}
+
+#[cfg(target_os = "linux")]
+async fn session_group(root: &std::path::Path) -> PathBuf {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let groups = std::fs::read_dir(root)
+                .expect("read agent cgroup")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("session-"))
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            if groups.len() == 1 {
+                return groups.into_iter().next().unwrap();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("one session cgroup appears")
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_pid_file(path: &std::path::Path) -> u32 {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} was not written", path.display()))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cgroup_contains_setsid_reparent_fork_pressure_and_browser_like_grandchildren() {
+    let mut agent = Agent::start("descendant-cgroup").await;
+    let root = agent_cgroup(&agent);
+    if !root.is_dir() {
+        eprintln!(
+            "skipping cgroup runtime assertions: this Linux test runner has no delegated cgroup v2 hierarchy"
+        );
+        agent.shutdown().await;
+        return;
+    }
+
+    let aggregate = EXEC_SESSION_LIMIT * SESSION_PROCESS_LIMIT
+        + anastro_guest::session::TERMINAL_SESSION_LIMIT * SESSION_PROCESS_LIMIT
+        + anastro_guest::containment::BROWSER_PROCESS_LIMIT;
+    assert_eq!(cgroup_value(&root, "pids.max"), aggregate);
+
+    // Fill one session exactly to its kernel process limit. The shell is one
+    // member and the 63 sleeping children are the rest.
+    let fork_trigger = agent._dir.0.join("try-excess-fork");
+    let mut full = agent
+        .request(&exec_req(
+            &format!(
+                "test \"$(cat /sys/fs/cgroup/pids.max)\" -eq {}; \
+                 awk -F: '$3 != \"/\" {{ exit 1 }}' /proc/self/cgroup; \
+                 if printf max > /sys/fs/cgroup/pids.max 2>/dev/null; then exit 1; fi; \
+                 for _ in $(seq 1 {}); do sleep 300 & done; echo READY; \
+                 while [ ! -e {} ]; do :; done; sleep 300 & wait",
+                SESSION_PROCESS_LIMIT,
+                SESSION_PROCESS_LIMIT - 1,
+                fork_trigger.display(),
+            ),
+            Some("full-tree"),
+        ))
+        .await;
+    assert!(matches!(next(&mut full).await, GuestEvent::Attached { .. }));
+    loop {
+        if matches!(
+            next(&mut full).await,
+            GuestEvent::Exec(ExecEvent::Stdout { data }) if data.contains("READY")
+        ) {
+            break;
+        }
+    }
+    let full_group = session_group(&root).await;
+    timeout(Duration::from_secs(5), async {
+        while cgroup_value(&full_group, "pids.current") != SESSION_PROCESS_LIMIT {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session reaches its exact process quota");
+    assert_eq!(cgroup_value(&full_group, "pids.max"), SESSION_PROCESS_LIMIT);
+    std::fs::write(&fork_trigger, b"try one more").unwrap();
+    timeout(Duration::from_secs(5), async {
+        while cgroup_field(&full_group, "pids.events", "max") == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the kernel rejects the excess fork");
+    assert_eq!(
+        cgroup_value(&full_group, "pids.current"),
+        SESSION_PROCESS_LIMIT
+    );
+
+    let mut ping = agent.request(&GuestRequest::Ping).await;
+    assert!(matches!(next(&mut ping).await, GuestEvent::Ready { .. }));
+    let mut sync = agent.request(&GuestRequest::Sync).await;
+    assert!(matches!(next(&mut sync).await, GuestEvent::Done));
+    let mut close = agent
+        .request(&GuestRequest::Close {
+            session: "full-tree".into(),
+        })
+        .await;
+    assert!(matches!(next(&mut close).await, GuestEvent::Done));
+    wait_for_path(&full_group, false).await;
+
+    // Each command double-forks through shell grandchildren, calls setsid,
+    // leaves a reparented sleeper, then exits its tracked shell. Completion
+    // means the permit stayed held until cgroup.kill removed that sleeper.
+    for attempt in 0..12 {
+        let escaped = agent._dir.0.join(format!("escaped-{attempt}"));
+        let browser_like = agent._dir.0.join(format!("browser-like-{attempt}"));
+        let command = format!(
+            "setsid sh -c 'sh -c \"sleep 300 </dev/null >/dev/null 2>&1 & echo \\$! > {}\" &' & \
+             sh -c 'sh -c \"sleep 300 </dev/null >/dev/null 2>&1 & echo \\$! > {}; wait\" & wait' & \
+             while [ ! -s {} ] || [ ! -s {} ]; do sleep 0.01; done",
+            escaped.display(),
+            browser_like.display(),
+            escaped.display(),
+            browser_like.display(),
+        );
+        let result = agent
+            .exec(&command, |request| {
+                request.session = Some(format!("escape-{attempt}"));
+            })
+            .await;
+        assert_eq!(result.code, Some(0), "escape helper {attempt}: {result:?}");
+        let escaped_pid = wait_for_pid_file(&escaped).await;
+        let browser_pid = wait_for_pid_file(&browser_like).await;
+        wait_for_path(Path::new(&format!("/proc/{escaped_pid}")), false).await;
+        wait_for_path(Path::new(&format!("/proc/{browser_pid}")), false).await;
+        assert_eq!(
+            std::fs::read_dir(&root)
+                .expect("read root after cleanup")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .count(),
+            0,
+            "attempt {attempt} left no process cgroup"
+        );
+    }
+
+    // A shell startup hook is request-controlled. The cgroup launcher keeps
+    // its name encoded until after attachment, so the hook's escaped child is
+    // still a member and is gone before the session reports its exit.
+    let hook = agent._dir.0.join("bash-env-hook");
+    let hook_pid = agent._dir.0.join("bash-env-pid");
+    std::fs::write(
+        &hook,
+        format!(
+            "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > {}\n",
+            hook_pid.display()
+        ),
+    )
+    .unwrap();
+    let result = agent
+        .exec("exit 0", |request| {
+            request.session = Some("startup-hook".into());
+            request
+                .env
+                .insert("BASH_ENV".into(), hook.display().to_string());
+        })
+        .await;
+    assert_eq!(result.code, Some(0), "startup hook command: {result:?}");
+    let hook_child = wait_for_pid_file(&hook_pid).await;
+    wait_for_path(Path::new(&format!("/proc/{hook_child}")), false).await;
+
+    let terminal_pid = agent._dir.0.join("terminal-escaped");
+    let mut terminal = agent
+        .request(&GuestRequest::Terminal {
+            rows: 24,
+            cols: 80,
+            env: BTreeMap::new(),
+            session: Some("escaped-terminal".into()),
+        })
+        .await;
+    assert!(matches!(
+        next(&mut terminal).await,
+        GuestEvent::Attached { .. }
+    ));
+    terminal
+        .w
+        .write_all(
+            format!(
+                "setsid sh -c 'sleep 300 </dev/null >/dev/null 2>&1 & echo $! > {}'\r",
+                terminal_pid.display()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let terminal_child = wait_for_pid_file(&terminal_pid).await;
+    let mut close = agent
+        .request(&GuestRequest::Close {
+            session: "escaped-terminal".into(),
+        })
+        .await;
+    assert!(matches!(next(&mut close).await, GuestEvent::Done));
+    wait_for_path(Path::new(&format!("/proc/{terminal_child}")), false).await;
+
+    let mut final_ping = agent.request(&GuestRequest::Ping).await;
+    assert!(matches!(
+        next(&mut final_ping).await,
+        GuestEvent::Ready { .. }
+    ));
+    agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn exec_output_env_and_exit() {
     let a = Agent::start("exec").await;
@@ -807,7 +1067,7 @@ async fn without_a_session_the_host_hanging_up_kills_it() {
 }
 
 #[tokio::test]
-async fn a_named_exec_reaps_its_whole_process_group_before_releasing_capacity() {
+async fn a_named_exec_reaps_its_whole_tree_before_releasing_capacity() {
     let a = Agent::start("exec-group").await;
     let marker = a._dir.0.join("background-survived");
     let command = format!("{{ sleep 1; touch {}; }} & exit 0", marker.display());
@@ -816,7 +1076,7 @@ async fn a_named_exec_reaps_its_whole_process_group_before_releasing_capacity() 
         .await;
     assert_eq!(result.code, Some(0));
     sleep(Duration::from_millis(1500)).await;
-    assert!(!marker.exists(), "the background process group was killed");
+    assert!(!marker.exists(), "the background process tree was killed");
 }
 
 #[tokio::test]

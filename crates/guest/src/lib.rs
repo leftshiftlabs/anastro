@@ -12,6 +12,7 @@
 //! image under Cloud Hypervisor for tests.
 
 pub mod browser;
+pub mod containment;
 pub mod files;
 pub mod gateway;
 pub mod host;

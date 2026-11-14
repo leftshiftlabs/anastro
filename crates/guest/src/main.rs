@@ -11,6 +11,10 @@ fn main() -> anyhow::Result<()> {
     use anastro_guest::agent_proto::guest::VSOCK_PORT;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg| arg == "--attach-cgroup") {
+        return anastro_guest::containment::exec_attached(&args);
+    }
     let listen = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--version"] => {
             println!("anastro-guest {}", env!("CARGO_PKG_VERSION"));

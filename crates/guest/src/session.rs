@@ -15,7 +15,8 @@
 //! A session without a host is kept for [`KEEP_DETACHED`]: a command or shell
 //! still running then is killed. One that ended is dropped [`KEEP_ENDED`]
 //! after it ended or its host went, whichever is later. Lifetime permits cap
-//! each persistent class and stay with the session until its child is reaped.
+//! each persistent class and stay with the session until its complete
+//! contained process tree is empty.
 //!
 //! Portable, so the host agent's and `apid`'s tests run the same sessions
 //! behind their stand-in guests.
@@ -24,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -48,8 +49,6 @@ pub const EXEC_SESSION_LIMIT: usize = 24;
 pub const TERMINAL_SESSION_LIMIT: usize = 8;
 pub const BROWSER_SESSION_LIMIT: usize = 8;
 pub const CHILD_PROCESS_LIMIT: usize = EXEC_SESSION_LIMIT + TERMINAL_SESSION_LIMIT;
-/// Session children plus the browser's single shared Chromium child.
-pub const DIRECT_CHILD_PROCESS_LIMIT: usize = CHILD_PROCESS_LIMIT + 1;
 pub const PERSISTENT_DESCRIPTOR_LIMIT: usize = 80;
 pub const ENDED_SESSION_LIMIT: usize = 32;
 pub const SESSION_ENTRY_LIMIT: usize = CHILD_PROCESS_LIMIT + ENDED_SESSION_LIMIT;
@@ -70,7 +69,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Control: Send + Sync {
     /// To its process group.
     fn signal(&self, signal: i32) -> Result<(), String>;
-    /// End it: an exec's process group is killed, a terminal hung up.
+    /// End it: an exec's contained tree is killed, a terminal hung up.
     fn close(&self);
     /// A terminal's keystrokes.
     fn write<'a>(&'a self, _bytes: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
@@ -116,6 +115,7 @@ pub struct Sessions {
 
 struct SessionsInner {
     map: Mutex<HashMap<String, Arc<Session>>>,
+    shutting_down: AtomicBool,
     resources: Arc<Mutex<ResourceUse>>,
     output: Arc<tokio::sync::Semaphore>,
     output_limit: usize,
@@ -192,6 +192,7 @@ impl Sessions {
         Self {
             inner: Arc::new(SessionsInner {
                 map: Mutex::default(),
+                shutting_down: AtomicBool::new(false),
                 resources: Arc::default(),
                 output: Arc::new(tokio::sync::Semaphore::new(output_limit)),
                 output_limit,
@@ -249,6 +250,9 @@ impl Sessions {
 
     /// Reserve one persistent browser connection before opening its socket.
     pub fn acquire_browser(&self) -> Result<BrowserPermit, String> {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err("guest is shutting down".into());
+        }
         self.acquire(PersistentKind::Browser)
             .map(|permit| BrowserPermit { _permit: permit })
     }
@@ -265,6 +269,9 @@ impl Sessions {
             return Err("invalid session identifier".into());
         }
         let mut map = self.inner.map.lock().expect("sessions");
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err("guest is shutting down".into());
+        }
         if map.contains_key(id) {
             return Err("session already exists and is not started again".into());
         }
@@ -350,6 +357,37 @@ impl Sessions {
         for session in sessions {
             session.clear_output();
             session.close();
+        }
+    }
+
+    /// Stop admission and close every session that was admitted before the
+    /// transition. Holding the map lock makes the boundary exact.
+    pub fn begin_shutdown(&self) {
+        let sessions = {
+            let map = self.inner.map.lock().expect("sessions");
+            self.inner.shutting_down.store(true, Ordering::Release);
+            map.values().cloned().collect::<Vec<_>>()
+        };
+        for session in sessions {
+            session.clear_output();
+            session.close();
+        }
+    }
+
+    /// Wait for every current session driver to kill and reap its process
+    /// tree. Call after [`Self::begin_shutdown`] when the agent is shutting
+    /// down.
+    pub async fn wait_all(&self) {
+        let sessions: Vec<_> = self
+            .inner
+            .map
+            .lock()
+            .expect("sessions")
+            .values()
+            .cloned()
+            .collect();
+        for session in sessions {
+            session.wait_ended().await;
         }
     }
 
@@ -536,6 +574,16 @@ impl Session {
 
     pub fn running(&self) -> bool {
         self.state.lock().expect("session").ended.is_none()
+    }
+
+    async fn wait_ended(&self) {
+        loop {
+            let mut changed = self.changed.subscribe();
+            if !self.running() {
+                return;
+            }
+            let _ = changed.changed().await;
+        }
     }
 
     /// Starts closing once. The session stays addressable until its normal
@@ -1120,6 +1168,31 @@ mod tests {
         sessions.close_all();
         drop(sessions);
         assert_eq!(control.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shutdown_closes_the_admitted_set_and_stops_new_process_admission() {
+        let sessions = Sessions::default();
+        let (running, control) = exec(&sessions, "before-shutdown");
+        sessions.begin_shutdown();
+        assert!(*control.closed.lock().unwrap());
+        assert!(sessions.acquire_browser().is_err());
+
+        let spawned = Arc::new(AtomicBool::new(false));
+        let attempted = spawned.clone();
+        let fake = Arc::new(Fake::default());
+        assert_eq!(
+            sessions
+                .start("after-shutdown", Kind::Exec, || {
+                    attempted.store(true, Ordering::SeqCst);
+                    Ok((fake as Arc<dyn Control>, ()))
+                })
+                .err()
+                .expect("new sessions are refused"),
+            "guest is shutting down"
+        );
+        assert!(!spawned.load(Ordering::SeqCst));
+        running.end(End::Exec(vec![]));
     }
 
     #[test]

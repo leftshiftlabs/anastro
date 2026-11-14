@@ -7,13 +7,16 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::Mutex;
 
 use anastro_agent_proto::guest::BROWSER_PATH_MAX;
+
+use crate::containment::{Containment, Containments};
 
 /// The binaries tried, in this order, on the `PATH` it's given.
 const NAMES: &[&str] = &[
@@ -33,6 +36,8 @@ pub struct Browser {
     profile: PathBuf,
     /// The environment it runs with; its `PATH` is where it's looked for.
     env: Vec<(String, String)>,
+    containment: Containments,
+    shutting_down: AtomicBool,
     running: Mutex<Option<Running>>,
 }
 
@@ -40,19 +45,36 @@ struct Running {
     child: Child,
     port: u16,
     path: String,
+    containment: Containment,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
+        self.containment.kill();
         let _ = self.child.start_kill();
     }
 }
 
+impl Running {
+    async fn stop(mut self) {
+        self.containment.kill();
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.containment.kill_and_wait().await;
+    }
+}
+
 impl Browser {
-    pub fn new(profile: impl Into<PathBuf>, env: Vec<(String, String)>) -> Self {
+    pub fn new(
+        profile: impl Into<PathBuf>,
+        env: Vec<(String, String)>,
+        containment: Containments,
+    ) -> Self {
         Self {
             profile: profile.into(),
             env,
+            containment,
+            shutting_down: AtomicBool::new(false),
             running: Mutex::new(None),
         }
     }
@@ -60,14 +82,22 @@ impl Browser {
     /// A stream to the browser's DevTools port, and its WebSocket's path;
     /// starting it first if it isn't running.
     pub async fn connect(&self) -> Result<(TcpStream, String), String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("the browser is shutting down".into());
+        }
         let mut running = self.running.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("the browser is shutting down".into());
+        }
         if let Some(r) = running.as_mut()
             && matches!(r.child.try_wait(), Ok(None))
             && let Ok(stream) = TcpStream::connect(("127.0.0.1", r.port)).await
         {
             return Ok((stream, r.path.clone()));
         }
-        *running = None;
+        if let Some(stale) = running.take() {
+            stale.stop().await;
+        }
         let r = self.start().await?;
         let stream = TcpStream::connect(("127.0.0.1", r.port))
             .await
@@ -75,6 +105,14 @@ impl Browser {
         let path = r.path.clone();
         *running = Some(r);
         Ok((stream, path))
+    }
+
+    /// Stop Chromium and wait until its cgroup has no descendants.
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        if let Some(running) = self.running.lock().await.take() {
+            running.stop().await;
+        }
     }
 
     async fn start(&self) -> Result<Running, String> {
@@ -99,10 +137,10 @@ impl Browser {
         ] {
             let _ = std::fs::remove_file(self.profile.join(stale));
         }
-        let mut child = Command::new(&binary)
+        let containment = self.containment.browser()?;
+        let mut child = containment
+            .command(&binary, &self.env)
             .args(args(&self.profile))
-            .env_clear()
-            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&self.profile)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -114,12 +152,22 @@ impl Browser {
         let deadline = tokio::time::Instant::now() + START;
         loop {
             if let Some((port, path)) = read_port_file(&port_file) {
-                return Ok(Running { child, port, path });
+                return Ok(Running {
+                    child,
+                    port,
+                    path,
+                    containment,
+                });
             }
             if let Ok(Some(status)) = child.try_wait() {
+                containment.kill_and_wait().await;
                 return Err(format!("the browser exited as it started ({status})"));
             }
             if tokio::time::Instant::now() > deadline {
+                containment.kill();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                containment.kill_and_wait().await;
                 return Err(format!(
                     "the browser didn't open its DevTools port in {}s",
                     START.as_secs()
