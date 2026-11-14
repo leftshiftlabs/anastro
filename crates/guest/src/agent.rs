@@ -257,10 +257,13 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                     reply_error(&mut w, format!("no session {session}")).await
                 }
             }
-            GuestRequest::Sync => match tokio::task::spawn_blocking(sync_all).await? {
-                Ok(()) => write_frame(&mut w, &GuestEvent::Done).await,
-                Err(e) => reply_error(&mut w, format!("syncfs: {e}")).await,
-            },
+            GuestRequest::Sync => {
+                let permit = match workspace_filesystem.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(error) => return reply_error(&mut w, error).await,
+                };
+                sync_workspace(&mut w, permit, sync_all).await
+            }
             GuestRequest::WriteFile(req) => {
                 let permit = match workspace_filesystem.try_acquire() {
                     Ok(permit) => permit,
@@ -310,14 +313,16 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                         return reply_error(&mut w, "workspace read limit is too large").await;
                     }
                 };
-                let out = tokio::task::spawn_blocking(move || {
+                let permit = match workspace_filesystem.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(error) => return reply_error(&mut w, error).await,
+                };
+                read_workspace_bounded(&mut w, permit, move || {
+                    // Keep parent traversal, descriptor pinning, open, and
+                    // read in one admitted operation.
                     crate::workspace_io::read_file(Path::new(WORKSPACE), &path, max)
                 })
-                .await?;
-                match out {
-                    Ok(data) => write_workspace_data(&mut w, &data).await,
-                    Err(e) => reply_error(&mut w, e).await,
-                }
+                .await
             }
             GuestRequest::WorkspaceWrite {
                 path,
@@ -378,6 +383,36 @@ async fn reply_error(w: &mut (impl AsyncWrite + Unpin), message: impl ToString) 
         },
     )
     .await
+}
+
+async fn sync_workspace(
+    w: &mut (impl AsyncWrite + Unpin),
+    permit: WorkspaceFilesystemPermit,
+    operation: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    match permit
+        .run(move || operation().map_err(anyhow::Error::from))
+        .await
+    {
+        Ok(()) => write_frame(w, &GuestEvent::Done).await,
+        Err(WorkspaceFilesystemError::Operation(error)) => {
+            reply_error(w, format!("syncfs: {error}")).await
+        }
+        Err(error) => reply_error(w, error).await,
+    }
+}
+
+async fn read_workspace_bounded(
+    w: &mut (impl AsyncWrite + Unpin),
+    permit: WorkspaceFilesystemPermit,
+    operation: impl FnOnce() -> anyhow::Result<Vec<u8>> + Send + 'static,
+) -> io::Result<()> {
+    match permit.run(operation).await {
+        // The blocking operation has returned and released its slot. Network
+        // backpressure must not consume workspace filesystem capacity.
+        Ok(data) => write_workspace_data(w, &data).await,
+        Err(error) => reply_error(w, error).await,
+    }
 }
 
 async fn write_workspace_data(w: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> io::Result<()> {
@@ -828,16 +863,20 @@ fn power_off() { /* Tart owns the VM's power state. */
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
     use anastro_agent_proto::WriteFile;
-    use anastro_agent_proto::guest::{GuestEvent, GuestRequest, read_frame, write_frame};
+    use anastro_agent_proto::guest::{
+        GuestEvent, GuestRequest, WORKSPACE_READ_CHUNK, read_frame, write_frame,
+    };
     use tokio::time::timeout;
 
     use super::{
         WORKSPACE_FILESYSTEM_LIMIT, WorkspaceFilesystem, WorkspaceFilesystemError, handle,
+        read_workspace_bounded, sync_workspace, write_workspace_data,
     };
     use crate::browser::Browser;
     use crate::session::Sessions;
@@ -963,6 +1002,152 @@ mod tests {
         .expect("the slot is released when the blocking operation returns");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn disconnected_request_keeps_its_slot_until_the_blocking_operation_returns() {
+        let filesystem = WorkspaceFilesystem::new(1);
+        let gate = BlockingGate::new();
+        let worker_gate = gate.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (client, mut server) = tokio::io::duplex(64);
+        let permit = filesystem.try_acquire().expect("request is admitted");
+        let task = tokio::spawn(async move {
+            permit
+                .run(move || {
+                    started_tx.send(()).expect("test is listening");
+                    worker_gate.wait();
+                    Ok(())
+                })
+                .await
+                .expect("blocking operation succeeds");
+            write_frame(&mut server, &GuestEvent::Done).await
+        });
+        started_rx.await.expect("blocking operation started");
+
+        drop(client);
+        assert!(matches!(
+            filesystem.try_acquire(),
+            Err(WorkspaceFilesystemError::Busy)
+        ));
+
+        gate.open();
+        task.await
+            .expect("request task")
+            .expect_err("the disconnected transport rejects the response");
+        filesystem
+            .try_acquire()
+            .expect("the syscall return releases the slot")
+            .run(|| Ok(()))
+            .await
+            .expect("the recovered slot accepts another operation");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_sync_keeps_its_slot_until_sync_returns() {
+        let filesystem = WorkspaceFilesystem::new(1);
+        let gate = BlockingGate::new();
+        let worker_gate = gate.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (_reader, mut writer) = tokio::io::duplex(4096);
+        let permit = filesystem.try_acquire().expect("sync is admitted");
+        let task = tokio::spawn(async move {
+            sync_workspace(&mut writer, permit, move || {
+                started_tx.send(()).expect("test is listening");
+                worker_gate.wait();
+                Ok(())
+            })
+            .await
+        });
+        started_rx.await.expect("blocking sync started");
+
+        timeout(
+            Duration::from_millis(250),
+            tokio::time::sleep(Duration::from_millis(10)),
+        )
+        .await
+        .expect("the async runtime remains responsive");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(matches!(
+            filesystem.try_acquire(),
+            Err(WorkspaceFilesystemError::Busy)
+        ));
+
+        gate.open();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match filesystem.try_acquire() {
+                    Ok(permit) => {
+                        permit
+                            .run(|| Ok(()))
+                            .await
+                            .expect("released slot accepts another operation");
+                        break;
+                    }
+                    Err(WorkspaceFilesystemError::Busy) => tokio::task::yield_now().await,
+                    Err(error) => panic!("unexpected workspace filesystem error: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the slot is released when sync returns");
+    }
+
+    #[tokio::test]
+    async fn stalled_reads_reject_overload_without_entering_the_blocking_pool() {
+        const OVERLOAD: usize = 32;
+
+        let filesystem = WorkspaceFilesystem::default();
+        let gate = BlockingGate::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut admitted = Vec::new();
+        for _ in 0..WORKSPACE_FILESYSTEM_LIMIT {
+            let permit = filesystem.try_acquire().expect("read is admitted");
+            let gate = gate.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            let started_tx = started_tx.clone();
+            admitted.push(tokio::spawn(async move {
+                permit
+                    .run(move || {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(now, Ordering::SeqCst);
+                        started_tx.send(()).expect("test is listening");
+                        // Stand in for read(2) stalled on a hostile filesystem.
+                        gate.wait();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await
+            }));
+        }
+        for _ in 0..WORKSPACE_FILESYSTEM_LIMIT {
+            started_rx.recv().await.expect("admitted read started");
+        }
+
+        timeout(Duration::from_secs(1), async {
+            for _ in 0..OVERLOAD {
+                assert!(matches!(
+                    filesystem.try_acquire(),
+                    Err(WorkspaceFilesystemError::Busy)
+                ));
+            }
+        })
+        .await
+        .expect("overload is rejected promptly");
+        assert_eq!(active.load(Ordering::SeqCst), WORKSPACE_FILESYSTEM_LIMIT);
+        assert_eq!(maximum.load(Ordering::SeqCst), WORKSPACE_FILESYSTEM_LIMIT);
+
+        gate.open();
+        for task in admitted {
+            task.await
+                .expect("admitted request task")
+                .expect("admitted read succeeds");
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn write_overload_above_tokios_pool_limit_is_bounded_without_retaining_payloads() {
         const LOGICAL_REQUESTS: usize = 1024;
@@ -1045,6 +1230,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_read_frames_progress_in_order_and_end_once() {
+        let data = (0..WORKSPACE_READ_CHUNK * 2 + 17)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let expected = data.clone();
+        let (mut reader, mut writer) = tokio::io::duplex(4096);
+        let sender = tokio::spawn(async move { write_workspace_data(&mut writer, &data).await });
+
+        let mut received = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let event = read_frame::<GuestEvent>(&mut reader)
+                .await
+                .expect("valid frame")
+                .expect("frame before stream end");
+            match event {
+                GuestEvent::WorkspaceDataChunk { data } => {
+                    chunks += 1;
+                    received.extend(
+                        data_encoding::BASE64
+                            .decode(data.as_bytes())
+                            .expect("valid base64 chunk"),
+                    );
+                }
+                GuestEvent::WorkspaceDataEnd => break,
+                other => panic!("unexpected workspace read event: {other:?}"),
+            }
+        }
+
+        sender
+            .await
+            .expect("sender task")
+            .expect("workspace response written");
+        assert_eq!(chunks, 3);
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn read_slot_is_released_before_backpressured_response_and_abort() {
+        let filesystem = WorkspaceFilesystem::new(1);
+        let permit = filesystem.try_acquire().expect("read is admitted");
+        let data = vec![b'x'; WORKSPACE_READ_CHUNK];
+        let (reader, mut writer) = tokio::io::duplex(1);
+        let response = tokio::spawn(async move {
+            read_workspace_bounded(&mut writer, permit, move || Ok(data)).await
+        });
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match filesystem.try_acquire() {
+                    Ok(permit) => {
+                        permit
+                            .run(|| Ok(()))
+                            .await
+                            .expect("another operation uses the released slot");
+                        break;
+                    }
+                    Err(WorkspaceFilesystemError::Busy) => tokio::task::yield_now().await,
+                    Err(error) => panic!("unexpected workspace filesystem error: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("response backpressure does not retain the filesystem slot");
+        assert!(
+            !response.is_finished(),
+            "one-byte transport is backpressured"
+        );
+
+        response.abort();
+        assert!(response.await.unwrap_err().is_cancelled());
+        drop(reader);
+        filesystem
+            .try_acquire()
+            .expect("response abort did not consume filesystem capacity")
+            .run(|| Ok(()))
+            .await
+            .expect("the slot remains usable");
+    }
+
+    #[tokio::test]
+    async fn sync_operation_errors_keep_the_syncfs_frame_prefix() {
+        let filesystem = WorkspaceFilesystem::new(1);
+        let permit = filesystem.try_acquire().expect("sync is admitted");
+        let (mut reader, mut writer) = tokio::io::duplex(4096);
+        sync_workspace(&mut writer, permit, || {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .await
+        .expect("error frame is written");
+
+        assert!(matches!(
+            read_frame::<GuestEvent>(&mut reader)
+                .await
+                .expect("valid frame")
+                .expect("response frame"),
+            GuestEvent::Error { message } if message == "syncfs: denied"
+        ));
+    }
+
+    #[tokio::test]
     async fn blocking_worker_panic_is_reported_and_releases_its_slot() {
         let filesystem = WorkspaceFilesystem::new(1);
         let error = filesystem
@@ -1099,12 +1385,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_file_shares_busy_frames_and_capacity_with_write_and_remove() {
+    async fn all_five_operations_share_one_four_slot_fail_fast_budget() {
         let filesystem = WorkspaceFilesystem::default();
         let held = (0..WORKSPACE_FILESYSTEM_LIMIT)
             .map(|_| filesystem.try_acquire().expect("slot is available"))
             .collect::<Vec<_>>();
 
+        let read = request(
+            filesystem.clone(),
+            GuestRequest::WorkspaceReadBounded {
+                path: "never-read".into(),
+                max: 1,
+            },
+        );
+        let sync = request(filesystem.clone(), GuestRequest::Sync);
         let write_file = request(
             filesystem.clone(),
             GuestRequest::WriteFile(WriteFile {
@@ -1127,11 +1421,11 @@ mod tests {
                 path: "never-removed".into(),
             },
         );
-        let (write_file, workspace_write, workspace_remove) =
-            tokio::join!(write_file, workspace_write, workspace_remove);
-        assert_busy(write_file);
-        assert_busy(workspace_write);
-        assert_busy(workspace_remove);
+        let (read, sync, write_file, workspace_write, workspace_remove) =
+            tokio::join!(read, sync, write_file, workspace_write, workspace_remove);
+        for event in [read, sync, write_file, workspace_write, workspace_remove] {
+            assert_busy(event);
+        }
 
         drop(held);
         filesystem
