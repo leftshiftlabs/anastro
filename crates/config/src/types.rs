@@ -330,6 +330,9 @@ pub struct Store {
     pub secret_access_key: Option<SecretRef>,
     /// How runners' read-only credentials are minted (§12.3).
     pub temp_credentials: Option<TempCredentials>,
+    /// `garage`: copies of every object, each in another storage node's zone
+    /// (§12.5). Default 3.
+    pub replication: Option<u8>,
     /// Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the
     /// store it copied from. No feature may use it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -353,6 +356,7 @@ impl Store {
                 Some(e) => e.trim_end_matches('/').to_owned(),
                 None => format!("https://s3.{}.amazonaws.com", self.region()),
             }),
+            StoreProvider::Garage => Some(GARAGE_FORWARD_URL.into()),
             StoreProvider::Local => None,
         }
     }
@@ -361,12 +365,18 @@ impl Store {
     pub fn region(&self) -> &str {
         match self.provider {
             StoreProvider::R2 => "auto",
+            StoreProvider::Garage => GARAGE_REGION,
             _ => self.region.as_deref().unwrap_or("us-east-1"),
         }
     }
 
     pub fn prefix(&self) -> &str {
         self.prefix.as_deref().unwrap_or("")
+    }
+
+    /// `garage`: how many copies Garage keeps.
+    pub fn replication(&self) -> u8 {
+        self.replication.unwrap_or(3)
     }
 
     /// `temp_credentials.max_ttl`, default one hour.
@@ -384,6 +394,21 @@ pub enum StoreProvider {
     R2,
     S3,
     Local,
+    /// Garage on the cluster's `storage` nodes, behind Anastro's gateway
+    /// (§12.5).
+    Garage,
+}
+
+/// Where every node that uses a `garage` store reaches it: the local
+/// forwarder to the storage nodes' gateways (§12.5).
+pub const GARAGE_FORWARD_URL: &str = "http://127.0.0.1:7448";
+
+/// The SigV4 region of a `garage` store, at the gateway and at Garage.
+pub const GARAGE_REGION: &str = "garage";
+
+/// A `garage` store's one bucket.
+pub fn garage_bucket(store: &str) -> String {
+    format!("anastro-{store}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1093,12 +1118,23 @@ pub struct NodeIroh {
 pub enum Role {
     Controlplane,
     Worker,
+    /// Runs Garage and the gateway for a `garage` workspaces store (§12.5).
+    Storage,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeStorage {
     pub postgres_disk: Option<String>,
+    /// `storage` role: the disk Garage keeps its data and metadata on.
+    /// Unset, a directory on `EPHEMERAL` (single-node clusters only).
+    pub objects_disk: Option<String>,
+    /// `storage` role: this node's failure domain; Garage keeps each copy of
+    /// an object in a different zone. Default the node's name.
+    pub zone: Option<String>,
+    /// `storage` role: how much of `objects_disk` Garage may use, a share
+    /// (`80%`) or an amount (`2TB`). Default 90%.
+    pub capacity: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

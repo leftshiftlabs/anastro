@@ -574,3 +574,138 @@ fn passthrough_configuration_rejects_converged_and_raw_usb_assignments() {
         "{issues:?}"
     );
 }
+
+#[test]
+fn garage_store_rules() {
+    let issues = |cp: &str, rest: &str| -> Vec<String> {
+        let toml = format!("[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [{cp}]\n{rest}");
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        validate(&cfg).into_iter().map(|i| i.path).collect()
+    };
+    let fs = "[filesystem]\nenabled = true\nstore = \"w\"";
+    // No endpoint, bucket or credentials: Anastro makes them.
+    assert!(
+        issues(
+            "\"a\"",
+            &format!("[storage.w]\nprovider = \"garage\"\n{fs}")
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        issues(
+            "\"a\"",
+            &format!(
+                "[storage.w]\nprovider = \"garage\"\nbucket = \"b\"\naccess_key_id = \"secret:s/a\"\nreplication = 9\n{fs}"
+            )
+        ),
+        [
+            "storage.w.bucket",
+            "storage.w.access_key_id",
+            "storage.w.replication"
+        ]
+    );
+    assert_eq!(
+        issues("\"a\"", "[storage.Bad_Name]\nprovider = \"garage\""),
+        ["storage.Bad_Name"]
+    );
+    assert_eq!(
+        issues(
+            "\"a\"",
+            "[storage.w]\nprovider = \"s3\"\nbucket = \"w\"\nreplication = 2"
+        ),
+        ["storage.w.replication"]
+    );
+    // Workspaces only: backups can't live in the cluster they'd restore.
+    assert_eq!(
+        issues(
+            "\"a\"",
+            "[storage.w]\nprovider = \"garage\"\n[backup]\nenabled = true\nstore = \"w\""
+        ),
+        ["backup.store"]
+    );
+
+    let node = |cp: &str, roles: &str, storage: &str| {
+        issues(
+            cp,
+            &format!(
+                "[storage.w]\nprovider = \"garage\"\n{fs}\n[node]\nname = \"s1\"\nroles = [{roles}]\ninstall_disk = \"/dev/vda\"\n[node.storage]\n{storage}"
+            ),
+        )
+    };
+    assert!(
+        node(
+            "\"a\"",
+            "\"storage\"",
+            "zone = \"rack-a\"\ncapacity = \"80%\""
+        )
+        .is_empty()
+    );
+    assert!(node("\"a\"", "\"storage\"", "capacity = \"500GiB\"").is_empty());
+    assert_eq!(
+        node("\"a\"", "\"worker\"", "zone = \"rack-a\""),
+        ["node.storage.zone"]
+    );
+    assert_eq!(
+        node("\"a\"", "\"storage\"", "capacity = \"lots\""),
+        ["node.storage.capacity"]
+    );
+    let multi = node("\"a\", \"b\", \"c\"", "\"storage\"", "zone = \"rack-a\"");
+    assert_eq!(
+        multi
+            .iter()
+            .filter(|p| p.starts_with("node."))
+            .collect::<Vec<_>>(),
+        ["node.storage.objects_disk"]
+    );
+}
+
+#[test]
+fn garage_replication_needs_as_many_zones() {
+    let node = |name: &str, roles: &str, zone: Option<&str>, replication: u8| -> Config {
+        let zone = zone.map(|z| format!("zone = \"{z}\"")).unwrap_or_default();
+        toml::from_str(&format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"cp1\"]\n\
+             [storage.w]\nprovider = \"garage\"\nreplication = {replication}\n\
+             [filesystem]\nenabled = true\nstore = \"w\"\n\
+             [node]\nname = \"{name}\"\nroles = [{roles}]\ninstall_disk = \"/dev/vda\"\n\
+             [node.storage]\nobjects_disk = \"/dev/vdb\"\n{zone}\n"
+        ))
+        .unwrap()
+    };
+    let cp = |r| node("cp1", "\"controlplane\"", None, r);
+    let messages = |nodes: &[(&str, &Config)]| -> Vec<String> {
+        validate_nodes(nodes.iter().copied())
+            .into_iter()
+            .map(|i| format!("{}: {}", i.path, i.message))
+            .collect()
+    };
+    // `cp1` here has an objects_disk without the role; its own validate says so.
+    let c = cp(2);
+    assert_eq!(
+        messages(&[("cp1", &c)]),
+        ["storage.w: no node has the storage role"]
+    );
+    // Three nodes on two machines: two zones.
+    let (s1, s2, s3) = (
+        node("s1", "\"storage\"", Some("mini1"), 3),
+        node("s2", "\"storage\"", Some("mini1"), 3),
+        node("s3", "\"storage\"", Some("mini2"), 3),
+    );
+    assert_eq!(
+        messages(&[("s1", &s1), ("s2", &s2), ("s3", &s3)]),
+        ["storage.w: replication = 3 but the storage nodes are in 2 zone(s)"]
+    );
+    let (s1, s2, s3) = (
+        node("s1", "\"storage\"", Some("mini1"), 2),
+        node("s2", "\"storage\"", Some("mini1"), 2),
+        node("s3", "\"storage\"", Some("mini2"), 2),
+    );
+    assert!(messages(&[("s1", &s1), ("s2", &s2), ("s3", &s3)]).is_empty());
+    // Without a zone, each node is its own.
+    let (a, b, c) = (
+        node("a", "\"storage\"", None, 3),
+        node("b", "\"storage\", \"worker\"", None, 3),
+        node("c", "\"storage\"", None, 3),
+    );
+    assert!(messages(&[("a", &a), ("b", &b), ("c", &c)]).is_empty());
+}

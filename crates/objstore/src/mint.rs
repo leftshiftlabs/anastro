@@ -28,11 +28,15 @@ pub struct Minter {
     http: reqwest::Client,
     cloudflare_api: String,
     sts_endpoint: Option<String>,
+    gateway: Option<crate::garage::GatewayKey>,
 }
 
 impl Minter {
     /// For the workspaces store, with the R2 API token from the secrets.
     pub fn new(root: Root, secrets: &Path) -> anyhow::Result<Self> {
+        let gateway = (root.config.provider == StoreProvider::Garage)
+            .then(|| crate::garage::GatewayKey::load(secrets, &root.name))
+            .transpose()?;
         let api_token = root
             .config
             .temp_credentials
@@ -48,6 +52,19 @@ impl Minter {
                 .build()?,
             cloudflare_api: CLOUDFLARE_API.into(),
             sts_endpoint: None,
+            gateway,
+        })
+    }
+
+    /// A `garage` store's minter with its gateway key at hand: tests.
+    pub fn garage(root: Root, key: crate::garage::GatewayKey) -> anyhow::Result<Self> {
+        Ok(Self {
+            root,
+            api_token: None,
+            http: reqwest::Client::new(),
+            cloudflare_api: CLOUDFLARE_API.into(),
+            sts_endpoint: None,
+            gateway: Some(key),
         })
     }
 
@@ -86,6 +103,25 @@ impl Minter {
             }),
             StoreProvider::R2 => self.r2(prefix, ttl, now).await,
             StoreProvider::S3 => self.sts(org, prefix, ttl, now).await,
+            StoreProvider::Garage => {
+                let key = self
+                    .gateway
+                    .as_ref()
+                    .context("a garage store's minter has its gateway key")?;
+                let expires_at = now + ttl;
+                let (access_key_id, secret_access_key) = key.reader(org, expires_at);
+                Ok(TempCredentials::S3 {
+                    endpoint: self.root.s3_endpoint()?,
+                    region: cfg.region().into(),
+                    bucket: self.root.bucket()?.into(),
+                    prefix,
+                    path_style: true,
+                    access_key_id,
+                    secret_access_key,
+                    session_token: None,
+                    expires_at,
+                })
+            }
         }
     }
 
@@ -301,7 +337,7 @@ impl Minter {
                     .join(object);
                 (format!("file://{}", path.display()), BTreeMap::new())
             }
-            StoreProvider::R2 | StoreProvider::S3 => {
+            StoreProvider::R2 | StoreProvider::S3 | StoreProvider::Garage => {
                 let endpoint = reqwest::Url::parse(&self.root.s3_endpoint()?)?;
                 let bucket = self.root.bucket()?;
                 let (base, host, path) = if cfg.path_style() {

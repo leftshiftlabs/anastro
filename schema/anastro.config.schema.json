@@ -626,6 +626,16 @@
             }
           ]
         },
+        "replication": {
+          "description": "`garage`: copies of every object, each in another storage node's zone\n(§12.5). Default 3.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        },
         "read_only": {
           "description": "Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the\nstore it copied from. No feature may use it.",
           "type": "boolean"
@@ -637,11 +647,20 @@
       ]
     },
     "StoreProvider": {
-      "type": "string",
-      "enum": [
-        "r2",
-        "s3",
-        "local"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "r2",
+            "s3",
+            "local"
+          ]
+        },
+        {
+          "description": "Garage on the cluster's `storage` nodes, behind Anastro's gateway\n(§12.5).",
+          "type": "string",
+          "const": "garage"
+        }
       ]
     },
     "TempCredentials": {
@@ -1693,7 +1712,10 @@
         "storage": {
           "$ref": "#/$defs/NodeStorage",
           "default": {
-            "postgres_disk": null
+            "postgres_disk": null,
+            "objects_disk": null,
+            "zone": null,
+            "capacity": null
           }
         },
         "network": {
@@ -1733,16 +1755,46 @@
       ]
     },
     "Role": {
-      "type": "string",
-      "enum": [
-        "controlplane",
-        "worker"
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "controlplane",
+            "worker"
+          ]
+        },
+        {
+          "description": "Runs Garage and the gateway for a `garage` workspaces store (§12.5).",
+          "type": "string",
+          "const": "storage"
+        }
       ]
     },
     "NodeStorage": {
       "type": "object",
       "properties": {
         "postgres_disk": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "objects_disk": {
+          "description": "`storage` role: the disk Garage keeps its data and metadata on.\nUnset, a directory on `EPHEMERAL` (single-node clusters only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone": {
+          "description": "`storage` role: this node's failure domain; Garage keeps each copy of\nan object in a different zone. Default the node's name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capacity": {
+          "description": "`storage` role: how much of `objects_disk` Garage may use, a share\n(`80%`) or an amount (`2TB`). Default 90%.",
           "type": [
             "string",
             "null"

@@ -78,6 +78,18 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             cfg.pidurable.payload_store.as_deref(),
         ),
     ];
+    for (path, _, name) in store_refs {
+        if path != "filesystem.store"
+            && let Some(n) = name
+            && cfg.storage.get(n).map(|s| s.provider) == Some(StoreProvider::Garage)
+        {
+            err(
+                path,
+                "a garage store holds workspaces only (§12.5): keep this on an external store"
+                    .into(),
+            );
+        }
+    }
     for (path, enabled, name) in store_refs {
         match name {
             Some(name) if !cfg.storage.contains_key(name) => {
@@ -116,7 +128,26 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                 ("account_id", store.account_id.is_some()),
                 ("path", store.path.is_some()),
             ],
+            StoreProvider::Garage => &[
+                ("account_id", store.account_id.is_some()),
+                ("bucket", store.bucket.is_some()),
+                ("prefix", store.prefix.is_some()),
+                ("endpoint", store.endpoint.is_some()),
+                ("region", store.region.is_some()),
+                ("path_style", store.path_style.is_some()),
+                ("sts_role_arn", store.sts_role_arn.is_some()),
+                ("path", store.path.is_some()),
+                ("access_key_id", store.access_key_id.is_some()),
+                ("secret_access_key", store.secret_access_key.is_some()),
+                ("temp_credentials", store.temp_credentials.is_some()),
+            ],
         };
+        if store.provider != StoreProvider::Garage && store.replication.is_some() {
+            err(
+                &format!("{path}.replication"),
+                format!("not used by provider = {:?}", store.provider),
+            );
+        }
         for (field, _) in unused.iter().filter(|(_, set)| *set) {
             err(
                 &format!("{path}.{field}"),
@@ -138,6 +169,29 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                         format!("local stores live under {}", crate::LOCAL_STORE_ROOT),
                     ),
                     _ => {}
+                }
+            }
+            StoreProvider::Garage => {
+                // Its bucket is `anastro-<name>` (§12.5).
+                if name.is_empty()
+                    || name.len() > 55
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    err(
+                        &path,
+                        "a garage store's name is lowercase letters, digits and -, at most 55"
+                            .into(),
+                    );
+                }
+                if let Some(r) = store.replication
+                    && !(1..=7).contains(&r)
+                {
+                    err(
+                        &format!("{path}.replication"),
+                        format!("{r}: between 1 and 7"),
+                    );
                 }
             }
             StoreProvider::R2 | StoreProvider::S3 => {
@@ -501,7 +555,7 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
 
     if let Some(store) = cfg.backup.store.as_deref().and_then(|n| cfg.storage.get(n))
         && cfg.backup.enabled
-        && store.provider != StoreProvider::Local
+        && !matches!(store.provider, StoreProvider::Local | StoreProvider::Garage)
         && (store.access_key_id.is_none() || store.secret_access_key.is_none())
     {
         err(
@@ -629,6 +683,40 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
                 format!("{url:?} must be an http(s) URL"),
             );
         }
+        let is_storage = node.roles.contains(&Role::Storage);
+        let st = &node.storage;
+        if !is_storage {
+            for (field, set) in [
+                ("objects_disk", st.objects_disk.is_some()),
+                ("zone", st.zone.is_some()),
+                ("capacity", st.capacity.is_some()),
+            ] {
+                if set {
+                    err(
+                        &format!("node.storage.{field}"),
+                        "set but node does not have the storage role".into(),
+                    );
+                }
+            }
+        } else if cp.len() > 1 && st.objects_disk.is_none() {
+            err(
+                "node.storage.objects_disk",
+                "required for storage nodes in multi-node clusters (§12.5)".into(),
+            );
+        }
+        if let Some(z) = &st.zone
+            && z.trim().is_empty()
+        {
+            err("node.storage.zone", "empty".into());
+        }
+        if let Some(c) = &st.capacity
+            && !valid_capacity(c)
+        {
+            err(
+                "node.storage.capacity",
+                format!("{c:?}: a share (80%) or an amount (2T, 500GiB)"),
+            );
+        }
         if node.worker.is_some() && !is_worker {
             err(
                 "node.worker",
@@ -654,8 +742,14 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
 pub fn validate_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Config)>) -> Vec<Issue> {
     let mut seen: std::collections::BTreeMap<&str, &str> = Default::default();
     let mut issues = Vec::new();
+    let mut zones: std::collections::BTreeSet<&str> = Default::default();
+    let mut cluster: Option<&Config> = None;
     for (name, cfg) in nodes {
+        cluster.get_or_insert(cfg);
         let Some(node) = &cfg.node else { continue };
+        if node.roles.contains(&Role::Storage) {
+            zones.insert(node.storage.zone.as_deref().unwrap_or(name));
+        }
         // Only control-plane nodes run one; a worker's is one of theirs.
         if !cfg.iroh.run_relay || !node.roles.contains(&Role::Controlplane) {
             continue;
@@ -669,7 +763,46 @@ pub fn validate_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Config)>
             });
         }
     }
+    // §12.5: Garage keeps each copy in another zone.
+    for (store, s) in cluster.iter().flat_map(|c| &c.storage) {
+        if s.provider != StoreProvider::Garage || s.read_only {
+            continue;
+        }
+        let message = if zones.is_empty() {
+            "no node has the storage role".to_owned()
+        } else if usize::from(s.replication()) > zones.len() {
+            format!(
+                "replication = {} but the storage nodes are in {} zone(s)",
+                s.replication(),
+                zones.len()
+            )
+        } else {
+            continue;
+        };
+        issues.push(Issue {
+            path: format!("storage.{store}"),
+            message,
+        });
+    }
     issues
+}
+
+/// `"80%"`, or an amount in binary units (`"2T"`, `"500GiB"`).
+fn valid_capacity(s: &str) -> bool {
+    let s = s.trim();
+    if let Some(pct) = s.strip_suffix('%') {
+        return pct
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|p| p > 0.0 && p <= 100.0);
+    }
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(digits);
+    n.parse::<u64>().is_ok_and(|n| n > 0)
+        && matches!(
+            unit.trim().trim_end_matches(['B', 'i']),
+            "" | "K" | "k" | "M" | "G" | "T"
+        )
 }
 
 /// Whether two stores resolve to the same bucket (or directory) with one's
@@ -677,6 +810,7 @@ pub fn validate_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a Config)>
 fn overlap(a: &crate::Store, b: &crate::Store) -> bool {
     let nested = |x: &str, y: &str| x.starts_with(y) || y.starts_with(x);
     match (a.provider, b.provider) {
+        (StoreProvider::Garage, _) | (_, StoreProvider::Garage) => false,
         (StoreProvider::Local, StoreProvider::Local) => match (&a.path, &b.path) {
             (Some(x), Some(y)) => nested(
                 &format!("{}/", x.trim_end_matches('/')),

@@ -181,6 +181,9 @@ fn env(cfg: &Config, secrets: &Path, major: Option<&str>) -> anyhow::Result<Vec<
                 .to_string_lossy()
                 .into_owned(),
         ),
+        StoreProvider::Garage => {
+            anyhow::bail!("storage.{name} is a garage store, which holds workspaces only (§12.5)")
+        }
         StoreProvider::R2 | StoreProvider::S3 => {
             let bucket = store
                 .bucket

@@ -8,6 +8,7 @@
 //! them. Runners only ever hold a [`TempCredentials`] and [`PresignedPut`]s.
 
 mod check;
+pub mod garage;
 mod mint;
 mod readonly;
 pub mod sigv4;
@@ -55,6 +56,8 @@ pub struct Root {
     pub config: Store,
     access_key_id: Option<String>,
     secret_access_key: Option<String>,
+    /// `garage`: its bucket, and where its gateway is reached.
+    garage: Option<(String, String)>,
 }
 
 impl std::fmt::Debug for Root {
@@ -70,6 +73,10 @@ impl Root {
     /// `[storage.<name>]` with its credentials from the secrets directory
     /// (`secret:a/b` is `<secrets>/a/b`).
     pub fn load(name: &str, config: &Store, secrets: &Path) -> anyhow::Result<Self> {
+        if config.provider == StoreProvider::Garage {
+            let key = garage::GatewayKey::load(secrets, name)?;
+            return Ok(Self::garage(name, config, &key));
+        }
         Ok(Self {
             name: name.to_owned(),
             config: config.clone(),
@@ -83,7 +90,32 @@ impl Root {
                 .as_ref()
                 .map(|s| read_secret(secrets, s))
                 .transpose()?,
+            garage: None,
         })
+    }
+
+    /// A `garage` store with its root credentials from `key` (§12.5).
+    pub fn garage(name: &str, config: &Store, key: &garage::GatewayKey) -> Self {
+        let (id, secret) = key.root(name);
+        Self {
+            name: name.to_owned(),
+            config: config.clone(),
+            access_key_id: Some(id),
+            secret_access_key: Some(secret),
+            garage: Some((
+                anastro_config::garage_bucket(name),
+                anastro_config::GARAGE_FORWARD_URL.into(),
+            )),
+        }
+    }
+
+    /// A `garage` store's gateway somewhere else than the local forwarder:
+    /// tests.
+    pub fn with_gateway(mut self, url: &str) -> Self {
+        if let Some((_, endpoint)) = &mut self.garage {
+            *endpoint = url.trim_end_matches('/').into();
+        }
+        self
     }
 
     /// A store from the config by name.
@@ -108,7 +140,7 @@ impl Root {
                     format!("storage.{} has no path", self.name)
                 })?)?)
             }
-            StoreProvider::R2 | StoreProvider::S3 => {
+            StoreProvider::R2 | StoreProvider::S3 | StoreProvider::Garage => {
                 let (Some(key), Some(secret)) = (&self.access_key_id, &self.secret_access_key)
                 else {
                     bail!("storage.{} has no credentials", self.name);
@@ -133,6 +165,9 @@ impl Root {
     }
 
     pub(crate) fn bucket(&self) -> anyhow::Result<&str> {
+        if let Some((bucket, _)) = &self.garage {
+            return Ok(bucket);
+        }
         self.config
             .bucket
             .as_deref()
@@ -140,6 +175,9 @@ impl Root {
     }
 
     pub(crate) fn s3_endpoint(&self) -> anyhow::Result<String> {
+        if let Some((_, endpoint)) = &self.garage {
+            return Ok(endpoint.clone());
+        }
         self.config
             .s3_endpoint()
             .with_context(|| format!("storage.{} has no S3 endpoint", self.name))
