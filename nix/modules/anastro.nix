@@ -906,7 +906,9 @@ in
         NoNewPrivileges = true;
         RestrictNamespaces = true;
         RestrictRealtime = true;
-        RestrictSUIDSGID = true;
+        # Not RestrictSUIDSGID: under it systemd answers openat2 with ENOSYS
+        # (it can't inspect open_how), and the workspace mount check opens
+        # /proc with openat2 RESOLVE_NO_XDEV, so no workspace mounted.
         RestrictAddressFamilies = [
           "AF_UNIX"
           "AF_INET"
