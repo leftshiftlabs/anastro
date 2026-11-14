@@ -22,6 +22,7 @@ tracing.workspace = true
 zeroize = "1"
 
 [dev-dependencies]
+rustix = { version = "1", features = ["mount"] }
 tempfile = "3"
 
 [lints]

@@ -14,12 +14,18 @@ const TEMP_ATTEMPTS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Checkpoint {
+    DirectoryCreated(usize),
+    DirectoryVerified(usize),
+    BeforeParentSync(usize),
+    ParentSynced(usize),
     DirectoryOpened,
     TemporaryCreated,
     TemporaryWritten,
     TemporarySynced,
     BeforePublication,
     Published,
+    BeforeDirectorySync,
+    DirectorySynced,
 }
 
 pub(crate) fn load_or_create(path: &Path) -> anyhow::Result<SecretKey> {
@@ -35,10 +41,10 @@ fn load_or_create_with(
     path: &Path,
     mut checkpoint: impl FnMut(Checkpoint) -> anyhow::Result<()>,
 ) -> anyhow::Result<SecretKey> {
-    let key_path = KeyPath::open(path)?;
+    let key_path = KeyPath::open_durable(path, &mut checkpoint)?;
     checkpoint(Checkpoint::DirectoryOpened)?;
     match key_path.load() {
-        Ok(key) => return Ok(key),
+        Ok(key) => return sync_and_reload(&key_path, path, key, &mut checkpoint),
         Err(error) if error.is_missing() => {}
         Err(error) => return Err(error.into_anyhow(path)),
     }
@@ -67,8 +73,7 @@ fn load_or_create_with(
         Ok(()) => {
             temporary.live = false;
             checkpoint(Checkpoint::Published)?;
-            rustix::fs::fsync(key_path.directory())
-                .with_context(|| format!("syncing key directory for {}", path.display()))?;
+            sync_key_directory(&key_path, path, &mut checkpoint)?;
             key_path.verify_chain()?;
             verify_published(&key_path, &temporary.file)?;
             Ok(key)
@@ -76,15 +81,45 @@ fn load_or_create_with(
         Err(error) if error == rustix::io::Errno::EXIST => {
             temporary.cleanup(&key_path)?;
             key_path.verify_chain()?;
-            key_path
+            let winner = key_path
                 .load()
                 .map_err(|error| error.into_anyhow(path))
-                .context("another process published an invalid private key")
+                .context("another process published an invalid private key")?;
+            sync_and_reload(&key_path, path, winner, &mut checkpoint)
+                .context("making another process's private key durable")
         }
         Err(error) => {
             Err(error).with_context(|| format!("publishing private key {}", path.display()))
         }
     }
+}
+
+fn sync_key_directory(
+    key_path: &KeyPath,
+    path: &Path,
+    checkpoint: &mut impl FnMut(Checkpoint) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    checkpoint(Checkpoint::BeforeDirectorySync)?;
+    rustix::fs::fsync(key_path.directory())
+        .with_context(|| format!("syncing key directory for {}", path.display()))?;
+    checkpoint(Checkpoint::DirectorySynced)
+}
+
+fn sync_and_reload(
+    key_path: &KeyPath,
+    path: &Path,
+    key: SecretKey,
+    checkpoint: &mut impl FnMut(Checkpoint) -> anyhow::Result<()>,
+) -> anyhow::Result<SecretKey> {
+    sync_key_directory(key_path, path, checkpoint)?;
+    key_path.verify_chain()?;
+    let durable = key_path.load().map_err(|error| error.into_anyhow(path))?;
+    ensure!(
+        durable.public() == key.public(),
+        "private key changed while syncing {}",
+        path.display()
+    );
+    Ok(durable)
 }
 
 #[derive(Debug)]
@@ -115,7 +150,13 @@ impl From<anyhow::Error> for LoadError {
 struct DirectoryComponent {
     name: OsString,
     descriptor: OwnedFd,
-    opened: Stat,
+    opened: DirectoryIdentity,
+}
+
+struct DirectoryIdentity {
+    stat: Stat,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    mount_id: u64,
 }
 
 struct KeyPath {
@@ -126,6 +167,20 @@ struct KeyPath {
 
 impl KeyPath {
     fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with(path, None)
+    }
+
+    fn open_durable(
+        path: &Path,
+        checkpoint: &mut impl FnMut(Checkpoint) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        Self::open_with(path, Some(checkpoint))
+    }
+
+    fn open_with(
+        path: &Path,
+        mut checkpoint: Option<&mut dyn FnMut(Checkpoint) -> anyhow::Result<()>>,
+    ) -> anyhow::Result<Self> {
         ensure!(
             path.file_name().is_some(),
             "private-key path must name a file"
@@ -143,7 +198,7 @@ impl KeyPath {
         };
         let base = open_directory(base_path)
             .with_context(|| format!("opening private-key path root for {}", path.display()))?;
-        let base_stat = verify_directory(&base, base_path)?;
+        let base_stat = inspect_directory(&base, base_path)?;
         let mut directories = vec![DirectoryComponent {
             name: base_name,
             descriptor: base,
@@ -165,6 +220,8 @@ impl KeyPath {
                 .last()
                 .expect("base directory is present")
                 .descriptor;
+            let component_index = directories.len() - 1;
+            let mut created = false;
             let descriptor = match rustix::fs::openat(
                 parent,
                 name,
@@ -174,7 +231,12 @@ impl KeyPath {
                 Ok(descriptor) => descriptor,
                 Err(error) if error == rustix::io::Errno::NOENT => {
                     match rustix::fs::mkdirat(parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            created = true;
+                            if let Some(checkpoint) = checkpoint.as_deref_mut() {
+                                checkpoint(Checkpoint::DirectoryCreated(component_index))?;
+                            }
+                        }
                         Err(error) if error == rustix::io::Errno::EXIST => {}
                         Err(error) => {
                             return Err(error).with_context(|| {
@@ -198,17 +260,39 @@ impl KeyPath {
                     });
                 }
             };
-            let opened = verify_directory(&descriptor, path)?;
-            let entry =
-                rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).with_context(|| {
-                    format!("checking private-key directory for {}", path.display())
+            let opened = inspect_directory(&descriptor, path)?;
+            let entry = verify_directory_entry(parent, name, &opened, path)?;
+            if created {
+                verify_new_directory(&opened, &entry, &directories[component_index].opened, path)?;
+            }
+            if let Some(checkpoint) = checkpoint.as_deref_mut() {
+                checkpoint(Checkpoint::DirectoryVerified(component_index))?;
+                checkpoint(Checkpoint::BeforeParentSync(component_index))?;
+                rustix::fs::fsync(parent).with_context(|| {
+                    format!(
+                        "syncing parent of private-key directory for {}",
+                        path.display()
+                    )
                 })?;
-            ensure_same_identity(&opened, &entry, "private-key directory")?;
+                checkpoint(Checkpoint::ParentSynced(component_index))?;
+            }
+            let after = inspect_directory(&descriptor, path)?;
+            ensure_same_directory(&opened, &after, path)?;
+            let entry_after = verify_directory_entry(parent, name, &opened, path)?;
+            if created {
+                verify_new_directory(
+                    &after,
+                    &entry_after,
+                    &directories[component_index].opened,
+                    path,
+                )?;
+            }
             directories.push(DirectoryComponent {
                 name: name.to_os_string(),
                 descriptor,
                 opened,
             });
+            verify_directory_chain(path, &directories)?;
         }
 
         let result = Self {
@@ -233,39 +317,7 @@ impl KeyPath {
     }
 
     fn verify_chain(&self) -> anyhow::Result<()> {
-        let reopened = open_directory(if self.path.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        })
-        .with_context(|| {
-            format!(
-                "reopening private-key path root for {}",
-                self.path.display()
-            )
-        })?;
-        let reopened_stat = rustix::fs::fstat(&reopened)?;
-        ensure_same_identity(
-            &self.directories[0].opened,
-            &reopened_stat,
-            "private-key path root",
-        )?;
-
-        for (index, component) in self.directories.iter().enumerate() {
-            let descriptor = rustix::fs::fstat(&component.descriptor)?;
-            ensure_same_directory(&component.opened, &descriptor, &self.path)?;
-            if index > 0 {
-                let parent = &self.directories[index - 1].descriptor;
-                let entry = rustix::fs::statat(
-                    parent,
-                    component.name.as_os_str(),
-                    AtFlags::SYMLINK_NOFOLLOW,
-                )
-                .with_context(|| format!("rechecking private-key path {}", self.path.display()))?;
-                ensure_same_identity(&component.opened, &entry, "private-key path")?;
-            }
-        }
-        Ok(())
+        verify_directory_chain(&self.path, &self.directories)
     }
 
     fn load(&self) -> Result<SecretKey, LoadError> {
@@ -323,6 +375,31 @@ impl KeyPath {
     }
 }
 
+fn verify_directory_chain(path: &Path, directories: &[DirectoryComponent]) -> anyhow::Result<()> {
+    let reopened = open_directory(if path.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    })
+    .with_context(|| format!("reopening private-key path root for {}", path.display()))?;
+    let reopened_stat = inspect_directory(&reopened, path)?;
+    ensure_same_directory_identity(
+        &directories[0].opened,
+        &reopened_stat,
+        "private-key path root",
+    )?;
+
+    for (index, component) in directories.iter().enumerate() {
+        let descriptor = inspect_directory(&component.descriptor, path)?;
+        ensure_same_directory(&component.opened, &descriptor, path)?;
+        if index > 0 {
+            let parent = &directories[index - 1].descriptor;
+            verify_directory_entry(parent, component.name.as_os_str(), &component.opened, path)?;
+        }
+    }
+    Ok(())
+}
+
 fn open_directory(path: &Path) -> rustix::io::Result<OwnedFd> {
     rustix::fs::open(
         path,
@@ -352,6 +429,109 @@ fn verify_directory(descriptor: &OwnedFd, path: &Path) -> anyhow::Result<Stat> {
         path.display()
     );
     Ok(stat)
+}
+
+fn inspect_directory(descriptor: &OwnedFd, path: &Path) -> anyhow::Result<DirectoryIdentity> {
+    let stat = verify_directory(descriptor, path)?;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let mount_id = directory_mount_id(descriptor)?;
+    Ok(DirectoryIdentity {
+        stat,
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        mount_id,
+    })
+}
+
+fn verify_directory_entry(
+    parent: &OwnedFd,
+    name: &OsStr,
+    expected: &DirectoryIdentity,
+    path: &Path,
+) -> anyhow::Result<Stat> {
+    let entry = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .with_context(|| format!("checking private-key directory for {}", path.display()))?;
+    ensure_same_identity(&expected.stat, &entry, "private-key directory")?;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        let mount_id = directory_entry_mount_id(parent, name)?;
+        ensure!(
+            mount_id == expected.mount_id,
+            "private-key directory mount changed during private-key access"
+        );
+    }
+    Ok(entry)
+}
+
+fn verify_new_directory(
+    directory: &DirectoryIdentity,
+    entry: &Stat,
+    parent: &DirectoryIdentity,
+    path: &Path,
+) -> anyhow::Result<()> {
+    let stat = &directory.stat;
+    ensure!(
+        stat.st_uid == rustix::process::geteuid().as_raw(),
+        "new private-key directory {} is not owned by the current user",
+        path.display()
+    );
+    ensure!(
+        stat.st_mode & 0o7777 == 0o700,
+        "new private-key directory {} is not mode 0700",
+        path.display()
+    );
+    ensure!(
+        stat.st_nlink > 0,
+        "new private-key directory {} is unlinked",
+        path.display()
+    );
+    ensure!(
+        stat.st_nlink == entry.st_nlink,
+        "new private-key directory {} link count changed during verification",
+        path.display()
+    );
+    ensure!(
+        stat.st_dev == parent.stat.st_dev,
+        "new private-key directory {} crossed a mount boundary",
+        path.display()
+    );
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    ensure!(
+        directory.mount_id == parent.mount_id,
+        "new private-key directory {} crossed a mount boundary",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn directory_mount_id(directory: &OwnedFd) -> anyhow::Result<u64> {
+    use rustix::fs::StatxFlags;
+
+    let stat = rustix::fs::statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .context("reading private-key directory mount identity")?;
+    ensure!(
+        stat.stx_mask & StatxFlags::MNT_ID.bits() != 0,
+        "the kernel did not report a private-key directory mount identity"
+    );
+    Ok(stat.stx_mnt_id)
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn directory_entry_mount_id(directory: &OwnedFd, path: &OsStr) -> anyhow::Result<u64> {
+    use rustix::fs::StatxFlags;
+
+    let stat = rustix::fs::statx(
+        directory,
+        path,
+        AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+        StatxFlags::MNT_ID,
+    )
+    .context("reading private-key directory entry mount identity")?;
+    ensure!(
+        stat.stx_mask & StatxFlags::MNT_ID.bits() != 0,
+        "the kernel did not report a private-key directory entry mount identity"
+    );
+    Ok(stat.stx_mnt_id)
 }
 
 fn verify_key_file(descriptor: &OwnedFd, path: &Path) -> anyhow::Result<Stat> {
@@ -404,15 +584,34 @@ fn ensure_same_identity(expected: &Stat, actual: &Stat, what: &str) -> anyhow::R
         actual.st_dev == expected.st_dev
             && actual.st_ino == expected.st_ino
             && actual.st_mode == expected.st_mode
-            && actual.st_uid == expected.st_uid,
+            && actual.st_uid == expected.st_uid
+            && actual.st_gid == expected.st_gid,
         "{what} was replaced during private-key access"
     );
     Ok(())
 }
 
-fn ensure_same_directory(expected: &Stat, actual: &Stat, path: &Path) -> anyhow::Result<()> {
-    verify_directory_state(actual, path)?;
-    ensure_same_identity(expected, actual, "private-key directory")
+fn ensure_same_directory(
+    expected: &DirectoryIdentity,
+    actual: &DirectoryIdentity,
+    path: &Path,
+) -> anyhow::Result<()> {
+    verify_directory_state(&actual.stat, path)?;
+    ensure_same_directory_identity(expected, actual, "private-key directory")
+}
+
+fn ensure_same_directory_identity(
+    expected: &DirectoryIdentity,
+    actual: &DirectoryIdentity,
+    what: &str,
+) -> anyhow::Result<()> {
+    ensure_same_identity(&expected.stat, &actual.stat, what)?;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    ensure!(
+        expected.mount_id == actual.mount_id,
+        "{what} mount changed during private-key access"
+    );
+    Ok(())
 }
 
 fn verify_directory_state(stat: &Stat, path: &Path) -> anyhow::Result<()> {
@@ -748,7 +947,7 @@ mod tests {
     fn concurrent_creators_all_load_one_winner() {
         const CREATORS: usize = 24;
         let directory = tempdir();
-        let path = Arc::new(directory.path().join("operator.key"));
+        let path = Arc::new(directory.path().join("nested/state/operator.key"));
         let barrier = Arc::new(Barrier::new(CREATORS));
         let threads: Vec<_> = (0..CREATORS)
             .map(|_| {
@@ -765,32 +964,191 @@ mod tests {
             .map(|thread| thread.join().unwrap())
             .collect();
         assert!(keys.iter().all(|key| key == &keys[0]));
-        assert!(temporary_names(directory.path()).is_empty());
+        assert!(temporary_names(path.parent().unwrap()).is_empty());
         assert_eq!(fs::metadata(path.as_ref()).unwrap().nlink(), 1);
     }
 
     #[test]
-    fn crash_boundaries_clean_or_leave_a_verified_winner() {
-        for failure in [
-            Checkpoint::TemporaryCreated,
-            Checkpoint::TemporaryWritten,
-            Checkpoint::TemporarySynced,
-            Checkpoint::BeforePublication,
-            Checkpoint::Published,
-        ] {
+    fn every_durability_boundary_restarts_without_rotating_a_published_key() {
+        for failure_number in 0..20 {
             let directory = tempdir();
-            let path = directory.path().join("operator.key");
+            let path = directory.path().join("one/two/three/operator.key");
+            let first_new_component = path
+                .parent()
+                .unwrap()
+                .components()
+                .filter(|component| matches!(component, Component::Normal(_)))
+                .count()
+                - 3;
+            let mut failures = Vec::new();
+            for index in first_new_component..first_new_component + 3 {
+                failures.extend([
+                    Checkpoint::DirectoryCreated(index),
+                    Checkpoint::DirectoryVerified(index),
+                    Checkpoint::BeforeParentSync(index),
+                    Checkpoint::ParentSynced(index),
+                ]);
+            }
+            failures.extend([
+                Checkpoint::TemporaryCreated,
+                Checkpoint::TemporaryWritten,
+                Checkpoint::TemporarySynced,
+                Checkpoint::BeforePublication,
+                Checkpoint::Published,
+                Checkpoint::BeforeDirectorySync,
+                Checkpoint::DirectorySynced,
+                Checkpoint::DirectoryOpened,
+            ]);
+            let failure = failures[failure_number];
             let result = load_or_create_with(&path, |point| {
                 if point == failure {
-                    bail!("injected crash boundary")
+                    bail!("injected failure at {failure:?}")
                 }
                 Ok(())
             });
             assert!(result.is_err());
-            assert!(temporary_names(directory.path()).is_empty());
-            let key = load_or_create(&path).unwrap();
-            assert_eq!(load_or_create(&path).unwrap().public(), key.public());
+            let published = path.exists().then(|| load(&path).unwrap());
+            if let Some(parent) = path.parent().filter(|parent| parent.exists()) {
+                assert!(temporary_names(parent).is_empty());
+            }
+            let mut directory_synced = false;
+            let restarted = load_or_create_with(&path, |point| {
+                if point == Checkpoint::DirectorySynced {
+                    directory_synced = true;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(directory_synced, "{failure:?}");
+            if let Some(published) = published {
+                assert_eq!(restarted.public(), published.public(), "{failure:?}");
+            }
+            assert_eq!(
+                load_or_create(&path).unwrap().public(),
+                restarted.public(),
+                "{failure:?}"
+            );
+            for component in ["one", "one/two", "one/two/three"] {
+                assert_eq!(
+                    fs::metadata(directory.path().join(component))
+                        .unwrap()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+            }
         }
+    }
+
+    #[test]
+    fn replacement_after_new_directory_verification_fails_closed() {
+        let root = tempdir();
+        let path = root.path().join("keys/operator.key");
+        let key_component = path
+            .parent()
+            .unwrap()
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .count()
+            - 1;
+        let mut swapped = false;
+        let error = load_or_create_with(&path, |point| {
+            if point == Checkpoint::DirectoryVerified(key_component) && !swapped {
+                fs::rename(root.path().join("keys"), root.path().join("created")).unwrap();
+                fs::create_dir(root.path().join("keys")).unwrap();
+                fs::write(root.path().join("keys/foreign"), b"keep").unwrap();
+                swapped = true;
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("replaced during private-key access"),
+            "{error}"
+        );
+        assert_eq!(fs::read(root.path().join("keys/foreign")).unwrap(), b"keep");
+        assert!(!root.path().join("created/operator.key").exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn retry_syncs_a_partial_directory_even_after_its_mode_changes() {
+        let root = tempdir();
+        let path = root.path().join("partial/operator.key");
+        let partial_component = path
+            .parent()
+            .unwrap()
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .count()
+            - 1;
+        let error = load_or_create_with(&path, |point| {
+            if point == Checkpoint::DirectoryCreated(partial_component) {
+                bail!("cancel after mkdir")
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cancel after mkdir"), "{error}");
+        fs::set_permissions(
+            root.path().join("partial"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+
+        let mut parent_sync_reached = false;
+        load_or_create_with(&path, |point| {
+            if point == Checkpoint::BeforeParentSync(partial_component) {
+                parent_sync_reached = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(parent_sync_reached);
+        assert!(path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bind_mount_change_with_the_same_inode_fails_closed() {
+        use rustix::mount::{UnmountFlags, mount_bind, unmount};
+
+        let root = tempdir();
+        let path = root.path().join("keys/operator.key");
+        let keys = root.path().join("keys");
+        let key_component = path
+            .parent()
+            .unwrap()
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .count()
+            - 1;
+        let mut mounted = false;
+        let mut mount_error = None;
+        let result = load_or_create_with(&path, |point| {
+            if point == Checkpoint::DirectoryVerified(key_component) && !mounted {
+                match mount_bind(&keys, &keys) {
+                    Ok(()) => mounted = true,
+                    Err(error) => {
+                        mount_error = Some(error);
+                        bail!("bind mount unavailable: {error}")
+                    }
+                }
+            }
+            Ok(())
+        });
+        if mounted {
+            unmount(&keys, UnmountFlags::DETACH).unwrap();
+        }
+        if mount_error == Some(rustix::io::Errno::PERM) {
+            return;
+        }
+        assert!(mounted, "bind mount failed: {mount_error:?}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("mount changed"), "{error}");
+        assert!(!path.exists());
     }
 
     #[test]
