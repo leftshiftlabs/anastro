@@ -1287,7 +1287,7 @@ The control-plane leader owns Garage's layout: it assigns each storage node to i
 
 **Operations.** `anastroctl cluster storage test workspaces` runs §12.4's checks against the gateway, plus a PUT with a body that doesn't match its pack ID, which must be refused. `anastroctl cluster storage status workspaces` shows Garage's layout: each storage node's zone, capacity, use and health, and any rebalance under way.
 
-What's built so far: nothing; this section is the design.
+What's built so far: the config (`provider = "garage"` with `replication`; the `storage` role with `node.storage.objects_disk`, `zone` and `capacity`; the rules above, the zones checked across node files by `validate_nodes`), the credentials (`objstore::garage`: the root and reader keys derived from `storage/<store>/gateway_key`, what each may do), SigV4 verification (`objstore::sigv4::verify`, header and presigned), `Minter` for a `garage` store, and the gateway (`anastrod objects`, `crates/objects`) on TCP, which reads Garage's own key from `storage/<store>/garage_access_key_id` and `garage_secret_access_key`. Tested against a stand-in Garage that checks the gateway's signature, and with `just garage-test` against Garage 2.1 in Docker, through which every `storage test` check passes (§12.4). Not yet: `machined` running Garage and the gateway on storage nodes, generating the gateway key and Garage's key, the layout, `anastro/objects/1` and the forwarder (so no node reaches a `garage` store yet), `storage status`, and draining a storage node.
 
 ---
 

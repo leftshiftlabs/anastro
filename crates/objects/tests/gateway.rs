@@ -1,0 +1,382 @@
+//! The gateway in front of a stand-in Garage that checks the gateway's own
+//! signature and keeps objects in memory, and, with `ANASTRO_TEST_GARAGE`
+//! (`just garage-test`), in front of a real one.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anastro_config::Store;
+use anastro_objects::{Gateway, Upstream};
+use anastro_objstore::garage::GatewayKey;
+use anastro_objstore::sigv4::{self, Incoming};
+use anastro_objstore::{Minter, ObjectStoreExt, Root, TempCredentials, object_store, pack_key};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use bytes::Bytes;
+use object_store::path::Path;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+const GARAGE_KEY: &str = "GKgarage";
+const GARAGE_SECRET: &str = "garage-secret";
+
+type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
+
+/// What the stand-in Garage answers: only requests the gateway signed.
+async fn garage(State(objects): State<Objects>, req: Request) -> axum::response::Response {
+    let (parts, body) = req.into_parts();
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned()))
+        .collect();
+    let incoming = Incoming {
+        method: parts.method.as_str(),
+        path: parts.uri.path(),
+        query: parts.uri.query().unwrap_or(""),
+        headers: &headers,
+    };
+    let Ok(signer) = sigv4::parse(&incoming) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if signer.access_key_id != GARAGE_KEY
+        || sigv4::verify(&incoming, &signer, GARAGE_SECRET, OffsetDateTime::now_utc()).is_err()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let key = sigv4::decode(parts.uri.path());
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let mut objects = objects.lock().unwrap();
+    match parts.method.as_str() {
+        "PUT" => {
+            let tag = etag(&body);
+            objects.insert(key, body);
+            [("etag", tag)].into_response()
+        }
+        "GET" | "HEAD" => match objects.get(&key) {
+            Some(b) if parts.method == "GET" => ([("etag", etag(b))], b.clone()).into_response(),
+            Some(b) => [
+                ("etag", etag(b)),
+                ("content-length", b.len().to_string()),
+                ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT".into()),
+            ]
+            .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        "DELETE" => {
+            objects.remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => StatusCode::NOT_IMPLEMENTED.into_response(),
+    }
+}
+
+fn etag(b: &[u8]) -> String {
+    format!("\"{}\"", &blake3::hash(b).to_hex()[..32])
+}
+
+async fn serve(router: axum::Router) -> String {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    format!("http://{addr}")
+}
+
+fn garage_store() -> Store {
+    toml::from_str("provider = \"garage\"").unwrap()
+}
+
+struct Setup {
+    root: Root,
+    minter: Minter,
+    objects: Objects,
+}
+
+async fn setup() -> Setup {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let objects = Objects::default();
+    let upstream = serve(
+        axum::Router::new()
+            .fallback(garage)
+            .with_state(objects.clone()),
+    )
+    .await;
+    let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
+    let gateway = Arc::new(Gateway::new(
+        "workspaces",
+        key.clone(),
+        Upstream {
+            endpoint: upstream,
+            access_key_id: GARAGE_KEY.into(),
+            secret_access_key: GARAGE_SECRET.into(),
+        },
+        1 << 20,
+    ));
+    let url = serve(gateway.router()).await;
+    let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&url);
+    let minter = Minter::garage(root.clone(), key).unwrap();
+    Setup {
+        root,
+        minter,
+        objects,
+    }
+}
+
+fn stored(objects: &Objects, key: &str) -> Option<Bytes> {
+    objects
+        .lock()
+        .unwrap()
+        .get(&format!("/anastro-workspaces/{key}"))
+        .cloned()
+}
+
+#[tokio::test]
+async fn root_credentials_reach_garage_with_its_own_key() {
+    let s = setup().await;
+    let store = s.root.object_store().unwrap();
+    let path = Path::from("o/x/some object");
+    store
+        .put(&path, Bytes::from_static(b"hello").into())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&s.objects, "o/x/some object").as_deref(),
+        Some(&b"hello"[..])
+    );
+    let got = store.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(&got[..], b"hello");
+}
+
+#[tokio::test]
+async fn readers_read_their_org_only() {
+    let s = setup().await;
+    let store = s.root.object_store().unwrap();
+    let (org, other) = (Uuid::now_v7(), Uuid::now_v7());
+    for o in [org, other] {
+        store
+            .put(
+                &Path::from(format!("o/{o}/packs/p")),
+                Bytes::from(o.to_string()).into(),
+            )
+            .await
+            .unwrap();
+    }
+    let until = OffsetDateTime::now_utc() + Duration::from_secs(60);
+    let creds = s.minter.mint(org, until).await.unwrap();
+    let TempCredentials::S3 {
+        prefix,
+        session_token,
+        ..
+    } = &creds
+    else {
+        panic!("S3 credentials")
+    };
+    assert_eq!(prefix, &format!("o/{org}/"));
+    assert!(session_token.is_none());
+    let reader = anastro_objstore::reader(&creds).unwrap();
+    let got = reader
+        .get(&Path::from("packs/p"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(got, Bytes::from(org.to_string()));
+
+    // The same credentials straight at the bucket: no writes, no other org.
+    let TempCredentials::S3 {
+        endpoint,
+        access_key_id,
+        secret_access_key,
+        ..
+    } = &creds
+    else {
+        unreachable!()
+    };
+    let raw = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(endpoint)
+        .with_region("garage")
+        .with_bucket_name("anastro-workspaces")
+        .with_access_key_id(access_key_id)
+        .with_secret_access_key(secret_access_key)
+        .with_allow_http(true)
+        .build()
+        .unwrap();
+    let theirs = Path::from(format!("o/{other}/packs/p"));
+    assert!(raw.get(&theirs).await.is_err());
+    assert!(
+        raw.delete(&Path::from(format!("o/{org}/packs/p")))
+            .await
+            .is_err()
+    );
+    assert!(
+        raw.put(&Path::from(format!("o/{org}/packs/q")), Bytes::new().into())
+            .await
+            .is_err()
+    );
+    assert!(stored(&s.objects, &format!("o/{org}/packs/p")).is_some());
+    assert!(stored(&s.objects, &format!("o/{org}/packs/q")).is_none());
+}
+
+#[tokio::test]
+async fn presigned_puts_store_a_matching_pack_once() {
+    let s = setup().await;
+    let http = reqwest::Client::new();
+    let org = Uuid::now_v7();
+    let pack = Bytes::from_static(b"the pack's bytes");
+    let id = blake3::hash(&pack).to_hex().to_string();
+    let put = s
+        .minter
+        .presign_put(org, &id, Duration::from_secs(60))
+        .unwrap();
+    assert!(put.url.starts_with(&s.root_url()), "{}", put.url);
+    anastro_objstore::put_presigned(&http, &put, pack.clone())
+        .await
+        .unwrap();
+    assert_eq!(stored(&s.objects, &pack_key(org, &id)), Some(pack.clone()));
+
+    // Again: 412, which counts as stored; other bytes don't get that far.
+    for (body, status) in [(pack.clone(), 412), (Bytes::from_static(b"other"), 400)] {
+        let mut again = http.put(&put.url).body(body);
+        for (k, v) in &put.headers {
+            again = again.header(k, v);
+        }
+        assert_eq!(again.send().await.unwrap().status(), status);
+    }
+    assert_eq!(stored(&s.objects, &pack_key(org, &id)), Some(pack.clone()));
+
+    // Another pack's URL with these bytes.
+    let wrong = "0".repeat(64);
+    let put = s
+        .minter
+        .presign_put(org, &wrong, Duration::from_secs(60))
+        .unwrap();
+    let mut req = http.put(&put.url).body(pack.clone());
+    for (k, v) in &put.headers {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("BadDigest"));
+    assert!(stored(&s.objects, &pack_key(org, &wrong)).is_none());
+
+    // The URL stores; it doesn't read.
+    assert!(
+        http.get(&put.url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+}
+
+#[tokio::test]
+async fn unknown_keys_and_regions_are_refused() {
+    let s = setup().await;
+    let url = s.root_url();
+    let store = |key: &str, region: &str| {
+        object_store::aws::AmazonS3Builder::new()
+            .with_endpoint(&url)
+            .with_region(region)
+            .with_bucket_name("anastro-workspaces")
+            .with_access_key_id(key)
+            .with_secret_access_key("whatever")
+            .with_allow_http(true)
+            .build()
+            .unwrap()
+    };
+    let p = Path::from("o/x/y");
+    let e = store("root.workspaces", "garage")
+        .get(&p)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("SignatureDoesNotMatch"), "{e}");
+    let e = store("AKIAEXAMPLE", "garage")
+        .get(&p)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("InvalidAccessKeyId"), "{e}");
+    let e = store("root.workspaces", "us-east-1")
+        .get(&p)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("region"), "{e}");
+    let unsigned = reqwest::get(format!("{url}/anastro-workspaces/o/x/y"))
+        .await
+        .unwrap();
+    assert_eq!(unsigned.status(), 403);
+}
+
+impl Setup {
+    fn root_url(&self) -> String {
+        match self
+            .minter
+            .presign_put(Uuid::nil(), &"a".repeat(64), Duration::from_secs(1))
+        {
+            Ok(p) => {
+                let rest = p.url.split_once("://").unwrap().1;
+                format!("http://{}", &rest[..rest.find('/').unwrap()])
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// `ANASTRO_TEST_GARAGE="<s3 endpoint> <access key id> <secret>"`: a Garage
+/// whose key may read and write the bucket `anastro-workspaces`.
+#[tokio::test]
+async fn a_real_garage_passes_the_storage_checks() {
+    let Ok(env) = std::env::var("ANASTRO_TEST_GARAGE") else {
+        eprintln!("ANASTRO_TEST_GARAGE unset: skipped (`just garage-test`)");
+        return;
+    };
+    let [endpoint, access_key_id, secret_access_key] =
+        env.split_whitespace().collect::<Vec<_>>()[..]
+    else {
+        panic!("ANASTRO_TEST_GARAGE is \"<endpoint> <key id> <secret>\"");
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let key = GatewayKey::new(b"a gateway key of at least 32 bytes");
+    let gateway = Arc::new(Gateway::new(
+        "workspaces",
+        key.clone(),
+        Upstream {
+            endpoint: endpoint.trim_end_matches('/').into(),
+            access_key_id: access_key_id.into(),
+            secret_access_key: secret_access_key.into(),
+        },
+        1 << 20,
+    ));
+    let url = serve(gateway.router()).await;
+    let root = Root::garage("workspaces", &garage_store(), &key).with_gateway(&url);
+    let minter = Minter::garage(root.clone(), key).unwrap();
+    let checks = anastro_objstore::test_store(&root, Some(&minter)).await;
+    for c in &checks {
+        eprintln!(
+            "{} {}: {:?}",
+            if c.ok { "ok  " } else { "FAIL" },
+            c.name,
+            c.detail
+        );
+    }
+    assert!(checks.iter().all(|c| c.ok), "{checks:#?}");
+    assert!(checks.len() > 8, "{checks:#?}");
+
+    // A pack's URL with another pack's bytes.
+    let org = Uuid::now_v7();
+    let put = minter
+        .presign_put(org, &"0".repeat(64), Duration::from_secs(60))
+        .unwrap();
+    let mut req = reqwest::Client::new().put(&put.url).body("not that pack");
+    for (k, v) in &put.headers {
+        req = req.header(k, v);
+    }
+    assert_eq!(req.send().await.unwrap().status(), 400);
+}

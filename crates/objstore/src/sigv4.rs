@@ -7,6 +7,9 @@
 use ring::{digest, hmac};
 use time::OffsetDateTime;
 
+/// SHA-256 of nothing, a body-less request's payload hash.
+pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 pub struct Credentials<'a> {
     pub access_key_id: &'a str,
     pub secret_access_key: &'a str,

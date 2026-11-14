@@ -104,7 +104,7 @@ A named object store, referenced by `backup.store`, `filesystem.store` and `pidu
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `provider` | string | required | One of `"r2"`, `"s3"`, `"local"`. |
+| `provider` | string | required |  |
 | `account_id` | string |  | `r2`: the Cloudflare account the bucket is in. |
 | `bucket` | string |  | `r2`, `s3`. |
 | `prefix` | string |  | `r2`, `s3`: every object goes under it, e.g. `pg/`. Ends with `/`. |
@@ -115,6 +115,7 @@ A named object store, referenced by `backup.store`, `filesystem.store` and `pidu
 | `path` | string |  | Directory for `provider = "local"`. |
 | `access_key_id` | secret reference |  |  |
 | `secret_access_key` | secret reference |  |  |
+| `replication` | integer |  | `garage`: copies of every object, each in another storage node's zone. Default 3. |
 | `read_only` | boolean |  | Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the store it copied from. No feature may use it. |
 
 ## [storage.&lt;name&gt;.temp_credentials]
@@ -422,7 +423,7 @@ Each node's own file, under `[node]`. A node with the `controlplane` role must b
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | string | required |  |
-| `roles` | array of string | required | Each one of `"controlplane"`, `"worker"`. |
+| `roles` | array of string | required |  |
 | `install_disk` | string | required |  |
 
 ## [node.storage]
@@ -430,6 +431,9 @@ Each node's own file, under `[node]`. A node with the `controlplane` role must b
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `postgres_disk` | string |  | Not used yet. |
+| `objects_disk` | string |  | `storage` role: the disk Garage keeps its data and metadata on. Unset, a directory on `EPHEMERAL` (single-node clusters only). |
+| `zone` | string |  | `storage` role: this node's failure domain; Garage keeps each copy of an object in a different zone. Default the node's name. |
+| `capacity` | string |  | `storage` role: how much of `objects_disk` Garage may use, a share (`80%`) or an amount (`2TB`). Default 90%. |
 
 ## [[node.network.interfaces]]
 

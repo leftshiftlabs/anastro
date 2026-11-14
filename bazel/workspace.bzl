@@ -93,6 +93,7 @@ CRATES = {
             "//crates/integrations:anastro_integrations",
             "//crates/iroh-transport:anastro_iroh_transport",
             "//crates/keyd:anastro_keyd",
+            "//crates/objects:anastro_objects",
             "//crates/scheduler:anastro_scheduler",
             "//crates/secretd:anastro_secretd",
             "//crates/telemetry:anastro_telemetry"
@@ -281,6 +282,7 @@ CRATES = {
         "build_script": None,
         "declared_features": [],
         "deps": [
+            "//crates/agent-proto:anastro_agent_proto",
             "//crates/dwfs-engine:anastro_dwfs_engine"
         ],
         "dev_deps": [
@@ -364,14 +366,18 @@ CRATES = {
             "git-credential-anastro": "src/bin/git-credential-anastro.rs"
         },
         "build_script": None,
-        "declared_features": [],
+        "declared_features": [
+            "test-fixtures"
+        ],
         "deps": [
             "//crates/agent-proto:anastro_agent_proto"
         ],
         "dev_deps": [],
         "edition": "2024",
         "examples": {},
-        "features": [],
+        "features": [
+            "test-fixtures"
+        ],
         "lib": "anastro_guest",
         "lib_root": "src/lib.rs",
         "license": "Apache-2.0",
@@ -489,6 +495,27 @@ CRATES = {
         "tests": {
             "keyd": "tests/keyd.rs",
             "lease_rollout": "tests/lease_rollout.rs"
+        },
+        "version": "0.1.0"
+    },
+    "crates/objects": {
+        "bins": {},
+        "build_script": None,
+        "declared_features": [],
+        "deps": [
+            "//crates/config:anastro_config",
+            "//crates/objstore:anastro_objstore"
+        ],
+        "dev_deps": [],
+        "edition": "2024",
+        "examples": {},
+        "features": [],
+        "lib": "anastro_objects",
+        "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
+        "name": "anastro-objects",
+        "tests": {
+            "gateway": "tests/gateway.rs"
         },
         "version": "0.1.0"
     },

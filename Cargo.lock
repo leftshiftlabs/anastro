@@ -589,6 +589,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "anastro-objects"
+version = "0.1.0"
+dependencies = [
+ "anastro-config",
+ "anastro-objstore",
+ "anyhow",
+ "axum",
+ "blake3",
+ "bytes",
+ "clap",
+ "futures",
+ "reqwest",
+ "ring",
+ "rustls",
+ "time",
+ "tokio",
+ "toml 1.1.8+spec-1.1.0",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "anastro-objstore"
 version = "0.1.0"
 dependencies = [
@@ -735,6 +757,7 @@ dependencies = [
  "anastro-integrations",
  "anastro-iroh-transport",
  "anastro-keyd",
+ "anastro-objects",
  "anastro-scheduler",
  "anastro-secretd",
  "anastro-telemetry",
