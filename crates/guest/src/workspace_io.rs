@@ -229,9 +229,7 @@ fn write_file_unconditionally_inner<AfterLookup: FnOnce(), AfterCommit: FnOnce()
     };
 
     after_lookup();
-    let mode = initial
-        .as_ref()
-        .map_or(0o666, |stat| stat.st_mode as u32 & 0o7777);
+    let mode = initial.as_ref().map_or(0o666, permission_mode);
     let (temporary, replacement) = create_editor_temporary(&parent, mode, initial.is_some(), data)?;
 
     let commit = if initial.is_some() {
@@ -360,7 +358,7 @@ fn stat_regular_at(
         )?;
         let stat = rustix::fs::fstat(&pinned)?;
         same_file(&observed, &stat).context("editor write target changed during mode lookup")?;
-        return Ok(stat);
+        Ok(stat)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -400,6 +398,17 @@ fn ensure_editor_target_regular(stat: &Stat, rel: &str) -> anyhow::Result<()> {
         "write target isn't a regular file"
     );
     Ok(())
+}
+
+fn permission_mode(stat: &Stat) -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        stat.st_mode & 0o7777
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        stat.st_mode as u32 & 0o7777
+    }
 }
 
 fn create_editor_temporary(
@@ -742,7 +751,7 @@ fn create_write_temporary(
             parent,
             name.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::from_bits_truncate((original.st_mode as u32 & 0o7777) as _),
+            Mode::from_bits_truncate(permission_mode(original) as _),
         ) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::EXIST) => continue,
@@ -753,7 +762,7 @@ fn create_write_temporary(
             file.write_all(data)?;
             rustix::fs::fchmod(
                 &file,
-                Mode::from_bits_truncate((original.st_mode as u32 & 0o7777) as _),
+                Mode::from_bits_truncate(permission_mode(original) as _),
             )?;
             Ok(rustix::fs::fstat(&file)?)
         })();
