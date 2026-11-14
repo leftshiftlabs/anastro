@@ -1473,6 +1473,11 @@ class WorkflowSecurityChecker
   # exact SemVer-style tags and conventional default branches, not prose.
   ACTION_VERSION_ANNOTATION = /\A(?:v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?|main|master)\z/
   BLOCK_SCALAR_STYLES = [Psych::Nodes::Scalar::LITERAL, Psych::Nodes::Scalar::FOLDED].freeze
+  ACTION_RUNTIME_SCALAR_STYLES = [
+    Psych::Nodes::Scalar::PLAIN,
+    Psych::Nodes::Scalar::SINGLE_QUOTED,
+    Psych::Nodes::Scalar::DOUBLE_QUOTED
+  ].freeze
   GITHUB_OWNER = /\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\z/
   GITHUB_REPOSITORY = /\A[A-Za-z0-9_.-]+\z/
   REMOTE_ACTION = /\A([^\/@\s]+)\/([^\/@\s]+)((?:\/[^\/@\s]+)*)@([^@\s]+)\z/
@@ -1483,6 +1488,7 @@ class WorkflowSecurityChecker
   # root properties are exact lowercase names; only selected nested metadata
   # fields use OrdinalIgnoreCase.
   ACTION_MANIFEST_ROOT_PROPERTIES = %w[name description inputs outputs runs].freeze
+  SUPPORTED_LOCAL_ACTION_RUNTIMES = %w[docker composite node12 node16 node20 node24].freeze
   ActionInputPolicy = Struct.new(:literal_values, :expression_values, keyword_init: true)
   ActionPolicy = Struct.new(:sha, :annotation, :step_keys, :inputs, keyword_init: true)
   LocalActionPolicy = Struct.new(:step_keys, :inputs, :job_environments, keyword_init: true)
@@ -2509,11 +2515,10 @@ class WorkflowSecurityChecker
     check_local_action_inputs(parsed, root_properties)
 
     runs_pairs = root_properties.fetch("runs")
-    return if runs_pairs.empty?
-
     unless runs_pairs.one? && runs_pairs.first.first.value == "runs" &&
            runs_pairs.first.last.is_a?(Psych::Nodes::Mapping)
-      add_node_error(parsed, runs_pairs.first.last, "action runs metadata must be one unambiguous lowercase mapping")
+      node = runs_pairs.empty? ? parsed.root : runs_pairs.first.last
+      add_node_error(parsed, node, "action runs metadata must be exactly one lowercase mapping")
     end
 
     runs_pairs.each do |runs_key, runs|
@@ -2523,24 +2528,21 @@ class WorkflowSecurityChecker
         key.is_a?(Psych::Nodes::Scalar) && ascii_case_equal?(key.value, "using")
       end
       unless using_pairs.one? && using_pairs.first.first.value == "using" &&
-             using_pairs.first.last.is_a?(Psych::Nodes::Scalar)
-        add_node_error(parsed, runs, "action runs metadata must declare one unambiguous lowercase scalar using value")
+             action_runtime_scalar?(using_pairs.first.last)
+        add_node_error(
+          parsed,
+          runs,
+          "action runs metadata must declare exactly one lowercase using entry with a non-block string scalar"
+        )
       end
 
       using_pairs.each do |using_key, using|
-        next unless using.is_a?(Psych::Nodes::Scalar)
+        next unless action_runtime_scalar?(using)
 
         runtime = ascii_downcase(using.value)
         if runtime.nil?
           add_node_error(parsed, using, "action runs.using value must be ASCII")
           next
-        end
-        if using.value != runtime
-          add_node_error(
-            parsed,
-            using,
-            "action runs.using value #{using.value.inspect} must use canonical lowercase #{runtime.inspect}"
-          )
         end
 
         add_node_error(parsed, using, "local Docker actions are not allowed") if runtime == "docker"
@@ -2548,16 +2550,41 @@ class WorkflowSecurityChecker
         # Semantic dispatch follows the runner's case-insensitive runtime
         # matching even when the spelling above is rejected. A case error must
         # not hide executable traversal or composite step policy violations.
-        next unless runs_pairs.one? && runs_key.value == "runs" &&
-                    using_pairs.one? && using_key.value == "using"
+        supported = SUPPORTED_LOCAL_ACTION_RUNTIMES.include?(runtime)
+        if supported && runs_pairs.one? && runs_key.value == "runs" &&
+           using_pairs.one? && using_key.value == "using"
+          if runtime.start_with?("node")
+            check_node_action_executables(parsed, runs, local_action_path)
+          elsif runtime == "composite"
+            check_composite_action_steps(parsed, runs)
+          end
+        end
 
-        if /\Anode[0-9]+\z/.match?(runtime)
-          check_node_action_executables(parsed, runs, local_action_path)
-        elsif runtime == "composite"
-          check_composite_action_steps(parsed, runs)
+        unless supported
+          add_node_error(
+            parsed,
+            using,
+            "action runs.using selects an unsupported runtime; allowed values are " \
+            "#{SUPPORTED_LOCAL_ACTION_RUNTIMES.join(', ')}"
+          )
+          next
+        end
+
+        if using.value != runtime
+          add_node_error(
+            parsed,
+            using,
+            "action runs.using value #{using.value.inspect} must use canonical lowercase #{runtime.inspect}"
+          )
         end
       end
     end
+  end
+
+  def action_runtime_scalar?(node)
+    node.is_a?(Psych::Nodes::Scalar) &&
+      ACTION_RUNTIME_SCALAR_STYLES.include?(node.style) &&
+      node.anchor.nil? && node.tag.nil? && yaml_string_scalar?(node)
   end
 
   def check_composite_action_steps(parsed, runs)

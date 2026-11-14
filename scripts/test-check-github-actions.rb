@@ -3893,7 +3893,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       assert_error errors, 'duplicate mapping key "image"'
       assert_error errors, "YAML aliases are not supported"
       assert_error errors, "YAML merge keys are not supported"
-      assert_error errors, "action runs metadata must be one unambiguous lowercase mapping"
+      assert_error errors, "action runs metadata must be exactly one lowercase mapping"
       assert_error errors, "local Docker actions are not allowed"
     end
   end
@@ -3918,6 +3918,108 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         root,
         local_action_policies: policies
       ).check
+    end
+  end
+
+  def test_repository_check_closes_local_action_runtime_matrix_to_the_pinned_runner
+    runtime_manifests = {
+      "docker" => "runs: { using: docker, image: Dockerfile }\n",
+      "composite" => "runs: { using: \"composite\", steps: [] }\n",
+      "node12" => "runs: { using: 'node12', main: index.js }\n",
+      "node16" => "runs: { using: node16, main: index.js }\n",
+      "node20" => "runs: { using: \"node20\", main: index.js }\n",
+      "node24" => "runs: { using: node24, main: index.js }\n"
+    }
+    paths = runtime_manifests.keys.map { |runtime| "actions/#{runtime}" }
+    steps = paths.map { |path| "      - uses: $/#{path}\n" }.join
+    workflow = <<~YAML + steps
+      name: supported local action runtimes
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+    YAML
+
+    with_git_repository(workflow: workflow) do |root|
+      runtime_manifests.each do |runtime, runs|
+        write_yaml(root, "actions/#{runtime}/action.yml", "name: #{runtime}\ndescription: fixture\n#{runs}")
+        next unless runtime.start_with?("node")
+
+        write_yaml(root, "actions/#{runtime}/index.js", "console.log(#{runtime.dump})\n")
+      end
+      git_commit(root)
+
+      policies = paths.to_h { |path| [path, LOCAL_NO_INPUTS] }
+      errors = RepositoryWorkflowSecurityChecker.new(root, local_action_policies: policies).check
+
+      assert_equal WorkflowSecurityChecker::SUPPORTED_LOCAL_ACTION_RUNTIMES, runtime_manifests.keys
+      assert_equal 1, errors.length, errors.join("\n")
+      assert_error errors, "actions/docker/action.yml:3 local Docker actions are not allowed"
+    end
+  end
+
+  def test_repository_check_rejects_missing_typed_block_aliased_and_unsupported_action_runtimes
+    manifests = {
+      "missing-runs" => "name: missing runs\n",
+      "missing-using" => "name: missing using\nruns: {}\n",
+      "missing-using-value" => "name: missing using value\nruns:\n  using:\n",
+      "null" => "name: null runtime\nruns: { using: null }\n",
+      "numeric" => "name: numeric runtime\nruns: { using: 20 }\n",
+      "boolean" => "name: boolean runtime\nruns: { using: true }\n",
+      "literal" => "name: literal runtime\nruns:\n  using: |-\n    node20\n",
+      "folded" => "name: folded runtime\nruns:\n  using: >-\n    node20\n",
+      "alias" => "name: aliased runtime\nruntime: &runtime node20\nruns: { using: *runtime }\n",
+      "tag" => "name: tagged runtime\nruns: { using: !runtime node20 }\n",
+      "case-runs" => "name: case variant runs\nRuns: { using: node20, main: index.js }\n",
+      "case-using" => "name: case variant using\nruns: { Using: node20, main: index.js }\n",
+      "duplicate-runs" => "name: duplicate runs\nruns: { using: node20, main: index.js }\nruns: { using: node24, main: index.js }\n",
+      "duplicate-using" => "name: duplicate using\nruns: { using: node20, using: node24, main: index.js }\n",
+      "sequence-runs" => "name: sequence runs\nruns: [node20]\n",
+      "sequence-using" => "name: sequence using\nruns: { using: [node20], main: index.js }\n",
+      "node22" => "name: unsupported node22\nruns: { using: node22, main: index.js }\n",
+      "node999" => "name: unsupported node999\nruns: { using: node999, main: index.js }\n",
+      "python" => "name: unsupported python\nruns: { using: python, main: index.py }\n"
+    }
+    paths = manifests.keys.map { |name| "actions/#{name}" }
+    steps = paths.map { |path| "      - uses: $/#{path}\n" }.join
+    workflow = <<~YAML + steps
+      name: rejected local action runtimes
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+    YAML
+
+    with_git_repository(workflow: workflow) do |root|
+      manifests.each { |name, manifest| write_yaml(root, "actions/#{name}/action.yml", manifest) }
+      git_commit(root)
+
+      policies = paths.to_h { |path| [path, LOCAL_NO_INPUTS] }
+      errors = RepositoryWorkflowSecurityChecker.new(root, local_action_policies: policies).check
+
+      assert_error errors, "actions/missing-runs/action.yml:1 action runs metadata must be exactly one lowercase mapping"
+      %w[missing-using missing-using-value null numeric boolean literal folded alias tag case-using duplicate-using sequence-using].each do |name|
+        assert errors.any? { |error| error.start_with?("actions/#{name}/action.yml:") && error.include?("exactly one lowercase using entry") },
+               "expected a strict using error for #{name} in:\n#{errors.join("\n")}"
+      end
+      assert_error errors, "actions/case-runs/action.yml:1 action runs metadata must be exactly one lowercase mapping"
+      assert_error errors, 'action manifest root property "Runs" is ignored by the runner; use exact lowercase "runs"'
+      assert_error errors, 'duplicate mapping key "runs"'
+      assert_error errors, "actions/duplicate-runs/action.yml:2 action runs metadata must be exactly one lowercase mapping"
+      assert_error errors, 'duplicate mapping key "using"'
+      assert_error errors, "actions/sequence-runs/action.yml:2 action runs metadata must be exactly one lowercase mapping"
+      assert_error errors, "YAML aliases are not supported"
+      assert_error errors, "explicit YAML tags are not supported"
+      %w[node22 node999 python].each do |name|
+        assert errors.any? { |error| error.start_with?("actions/#{name}/action.yml:") && error.include?("selects an unsupported runtime") },
+               "expected an unsupported runtime error for #{name} in:\n#{errors.join("\n")}"
+      end
+      refute errors.any? { |error| error.include?("actions/node22/action.yml") && error.include?("Node action") }, errors.join("\n")
+      refute errors.any? { |error| error.include?("actions/node999/action.yml") && error.include?("Node action") }, errors.join("\n")
     end
   end
 
