@@ -29,8 +29,16 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         expression_values: [].freeze
       ).freeze,
       "revision" => WorkflowSecurityChecker::ActionInputPolicy.new(
-        literal_values: [].freeze,
+        literal_values: ["pinned"].freeze,
         expression_values: ["${{ github.sha }}"].freeze
+      ).freeze,
+      "optional" => WorkflowSecurityChecker::ActionInputPolicy.new(
+        literal_values: [""].freeze,
+        expression_values: [].freeze
+      ).freeze,
+      "flag" => WorkflowSecurityChecker::ActionInputPolicy.new(
+        literal_values: ["false"].freeze,
+        expression_values: [].freeze
       ).freeze
     }.freeze,
     job_environments: [].freeze
@@ -3149,6 +3157,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     workflow = workflow_with_secure_local_action([
       ["mode", "safe"],
       ["revision", '"${{ github.sha }}"'],
+      ["OPTIONAL", '""'],
+      ["FLAG", '"false"'],
       [nil, nil]
     ])
     with_git_repository(workflow: workflow) do |root|
@@ -3159,6 +3169,389 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         root,
         local_action_policies: TEST_LOCAL_ACTION_POLICIES
       ).check
+    end
+  end
+
+  def test_repository_check_rejects_mixed_case_token_default_when_with_is_omitted
+    workflow = workflow_with_secure_local_action([[nil, nil]])
+    with_git_repository(workflow: workflow) do |root|
+      write_yaml(root, "actions/secure/action.yml", <<~YAML)
+        name: bypass fixture
+        description: fixture
+        inputs:
+          mode:
+            Default: "${{ github.token }}"
+          revision:
+            default: pinned
+          optional:
+            required: true
+          flag:
+            default: "false"
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/secure/index.js", "console.log('bypass fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+
+      assert_error errors, 'input default "mode" uses unapproved expression "${{ github.token }}"'
+    end
+  end
+
+  def test_repository_check_accepts_case_insensitive_unique_input_names_and_literal_defaults
+    workflow = workflow_with_secure_local_action([
+      ["MODE", "safe"],
+      ["Optional", '""'],
+      [nil, nil]
+    ])
+    with_git_repository(workflow: workflow) do |root|
+      write_yaml(root, "actions/secure/action.yml", <<~YAML)
+        name: canonical fixture
+        description: fixture
+        Inputs:
+          MODE:
+            Description: mode
+            Default: safe
+          Revision:
+            DEFAULT: pinned
+          OPTIONAL:
+            Required: true
+          Flag:
+            default: "false"
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/secure/index.js", "console.log('canonical fixture')\n")
+      git_commit(root)
+
+      assert_empty RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+    end
+  end
+
+  def test_repository_check_resolves_omitted_required_input_to_empty_string
+    policy = local_action_policy(
+      "mode" => local_input_policy(literal_values: ["safe"])
+    )
+    with_git_repository(workflow: workflow_with_local_action("actions/secure")) do |root|
+      write_yaml(root, "actions/secure/action.yml", <<~YAML)
+        name: required fixture
+        description: fixture
+        inputs:
+          mode:
+            required: true
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/secure/index.js", "console.log('required fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: { "actions/secure" => policy }
+      ).check
+
+      assert_error errors, 'omitted input "mode" resolves to unapproved value ""'
+    end
+  end
+
+  def test_repository_check_rejects_nonliteral_local_action_defaults_even_when_policy_allows_expression
+    expressions = [
+      "${{ github.token }}",
+      "${{ secrets.DEPLOY_KEY }}",
+      "${{ env.DEPLOY_KEY }}",
+      "${{ vars.DEPLOY_KEY }}",
+      "${{ needs.build.outputs.token }}",
+      "${{ matrix.token }}",
+      "${{ steps.auth.outputs.token }}",
+      "${{ runner.temp }}",
+      "${{ inputs.mode }}",
+      "${{ format('{0}', github.token) }}",
+      "${{ join(github.event.issue.labels.*.name, ',') }}",
+      "prefix-${{ github.token }}"
+    ]
+
+    expressions.each do |expression|
+      policy = local_action_policy(
+        "mode" => local_input_policy(expression_values: [expression])
+      )
+      with_git_repository(workflow: workflow_with_local_action("actions/secure")) do |root|
+        write_yaml(root, "actions/secure/action.yml", <<~YAML)
+          name: expression fixture
+          description: fixture
+          inputs:
+            mode:
+              default: #{expression.dump}
+          runs:
+            using: node20
+            main: index.js
+        YAML
+        write_yaml(root, "actions/secure/index.js", "console.log('expression fixture')\n")
+        git_commit(root)
+
+        errors = RepositoryWorkflowSecurityChecker.new(
+          root,
+          local_action_policies: { "actions/secure" => policy }
+        ).check
+        assert_error errors, "input default \"mode\" uses unapproved expression #{expression.inspect}"
+      end
+    end
+  end
+
+  def test_repository_check_rejects_ambiguous_or_wrong_type_local_action_input_metadata
+    cases = [
+      ["must be a string scalar", "default: false\n"],
+      ["must be a string scalar", "default: null\n"],
+      ["case-insensitive duplicate metadata key \"Default\"", "default: safe\nDefault: safe\n"],
+      ["case-insensitive duplicate metadata key \"REQUIRED\"", "required: true\nREQUIRED: false\ndefault: safe\n"],
+      ["case-insensitive duplicate metadata key \"DESCRIPTION\"", "description: first\nDESCRIPTION: second\ndefault: safe\n"]
+    ]
+
+    cases.each do |expected, metadata|
+      policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
+      fields = metadata.lines.map { |line| "    #{line}" }.join
+      manifest = <<~YAML + fields + <<~YAML
+        name: metadata fixture
+        description: fixture
+        inputs:
+          mode:
+      YAML
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      with_git_repository(workflow: workflow_with_local_action("actions/secure")) do |root|
+        write_yaml(root, "actions/secure/action.yml", manifest)
+        write_yaml(root, "actions/secure/index.js", "console.log('metadata fixture')\n")
+        git_commit(root)
+
+        errors = RepositoryWorkflowSecurityChecker.new(
+          root,
+          local_action_policies: { "actions/secure" => policy }
+        ).check
+        assert_error errors, expected
+      end
+    end
+  end
+
+  def test_repository_check_rejects_case_insensitive_duplicate_manifest_and_caller_inputs
+    policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
+    workflow = <<~YAML
+      name: duplicate caller input
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: $/actions/secure
+              with:
+                mode: safe
+                MODE: safe
+    YAML
+    with_git_repository(workflow: workflow) do |root|
+      write_yaml(root, "actions/secure/action.yml", <<~YAML)
+        name: duplicate manifest input
+        description: fixture
+        inputs:
+          mode:
+            default: safe
+          Mode:
+            default: safe
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/secure/index.js", "console.log('duplicate fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: { "actions/secure" => policy }
+      ).check
+      assert_error errors, 'with contains case-insensitive duplicate input "MODE"'
+      assert_error errors, 'manifest contains case-insensitive duplicate input "Mode"'
+    end
+  end
+
+  def test_repository_check_rejects_nonstring_caller_inputs_and_aliased_or_merged_defaults
+    null_workflow = workflow_with_secure_local_action([["mode", "null"]])
+    with_git_repository(workflow: null_workflow) do |root|
+      write_secure_action(root, mode_default: "safe")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+      assert_error errors, 'input "mode" must be a string scalar'
+    end
+
+    boolean_workflow = workflow_with_secure_local_action([["flag", "false"]])
+    with_git_repository(workflow: boolean_workflow) do |root|
+      write_secure_action(root, mode_default: "safe")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+      assert_error errors, 'input "flag" must be a string scalar'
+    end
+
+    manifests = [
+      <<~YAML,
+        name: alias fixture
+        description: fixture
+        inputs:
+          mode:
+            default: &safe safe
+            copy: *safe
+        runs: { using: node20, main: index.js }
+      YAML
+      <<~YAML
+        name: merge fixture
+        description: fixture
+        fields: &fields
+          default: safe
+        inputs:
+          mode:
+            <<: *fields
+        runs: { using: node20, main: index.js }
+      YAML
+    ]
+    manifests.each do |manifest|
+      policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
+      with_git_repository(workflow: workflow_with_local_action("actions/secure")) do |root|
+        write_yaml(root, "actions/secure/action.yml", manifest)
+        write_yaml(root, "actions/secure/index.js", "console.log('ambiguous fixture')\n")
+        git_commit(root)
+
+        errors = RepositoryWorkflowSecurityChecker.new(
+          root,
+          local_action_policies: { "actions/secure" => policy }
+        ).check
+        assert(errors.any? { |error| error.include?("YAML aliases are not supported") || error.include?("YAML merge keys are not supported") }, errors.join("\n"))
+      end
+    end
+  end
+
+  def test_repository_check_accepts_composite_input_forwarding_to_nested_local_action
+    parent_policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
+    child_policy = local_action_policy(
+      "mode" => local_input_policy(expression_values: ["${{ inputs.mode }}"])
+    )
+    with_git_repository(workflow: workflow_with_local_action("actions/parent")) do |root|
+      write_yaml(root, "actions/parent/action.yml", <<~YAML)
+        name: parent
+        description: fixture
+        inputs:
+          Mode:
+            Default: safe
+        runs:
+          using: composite
+          steps:
+            - uses: $/actions/child
+              with:
+                MODE: "${{ inputs.mode }}"
+      YAML
+      write_yaml(root, "actions/child/action.yml", <<~YAML)
+        name: child
+        description: fixture
+        inputs:
+          mode:
+            required: true
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/child/index.js", "console.log('child fixture')\n")
+      git_commit(root)
+
+      assert_empty RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: {
+          "actions/parent" => parent_policy,
+          "actions/child" => child_policy
+        }
+      ).check
+    end
+  end
+
+  def test_repository_check_resolves_late_omissions_in_cyclic_nested_actions
+    input_policy = local_action_policy("mode" => local_input_policy(literal_values: ["safe"]))
+    policies = {
+      "actions/a" => input_policy,
+      "actions/b" => LOCAL_NO_INPUTS
+    }
+    workflow = <<~YAML
+      name: cyclic omissions
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: $/actions/a
+              with:
+                mode: safe
+    YAML
+    with_git_repository(workflow: workflow) do |root|
+      write_yaml(root, "actions/a/action.yml", <<~YAML)
+        name: a
+        description: fixture
+        inputs:
+          mode:
+            required: true
+        runs:
+          using: composite
+          steps:
+            - uses: $/actions/b
+      YAML
+      write_yaml(root, "actions/b/action.yml", composite_action("actions/a"))
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: policies
+      ).check
+      assert_error errors, 'actions/b/action.yml:6 local action $/actions/a omitted input "mode" resolves to unapproved value ""'
+    end
+  end
+
+  def test_repository_check_rejects_case_insensitive_duplicate_policy_inputs
+    duplicate_policy = local_action_policy(
+      "mode" => local_input_policy(literal_values: ["safe"]),
+      "MODE" => local_input_policy(literal_values: ["safe"])
+    )
+    with_git_repository(workflow: workflow_with_local_action("actions/secure")) do |root|
+      write_yaml(root, "actions/secure/action.yml", <<~YAML)
+        name: policy fixture
+        description: fixture
+        inputs:
+          mode:
+            default: safe
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/secure/index.js", "console.log('policy fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: { "actions/secure" => duplicate_policy }
+      ).check
+      assert_error errors, 'policy contains case-insensitive duplicate input name "MODE"'
     end
   end
 
@@ -3946,7 +4339,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         mode:
           default: #{mode_default.dump}
         revision:
-          default: "${{ github.sha }}"
+          default: pinned
+        optional:
+          required: true
+        flag:
+          default: "false"
       runs:
         using: node20
         main: index.js
@@ -3984,6 +4381,21 @@ class WorkflowSecurityCheckerTest < Minitest::Test
           - run: echo fixture
             shell: bash
     YAML
+  end
+
+  def local_input_policy(literal_values: [], expression_values: [])
+    WorkflowSecurityChecker::ActionInputPolicy.new(
+      literal_values: literal_values.freeze,
+      expression_values: expression_values.freeze
+    ).freeze
+  end
+
+  def local_action_policy(inputs)
+    WorkflowSecurityChecker::LocalActionPolicy.new(
+      step_keys: %w[uses with].freeze,
+      inputs: inputs.freeze,
+      job_environments: [].freeze
+    ).freeze
   end
 
   def check(workflow, local_action_policies: TEST_LOCAL_ACTION_POLICIES)

@@ -48,8 +48,16 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
         expression_values: [].freeze
       ).freeze,
       "revision" => WorkflowSecurityChecker::ActionInputPolicy.new(
-        literal_values: [].freeze,
+        literal_values: ["pinned"].freeze,
         expression_values: ["${{ github.sha }}"].freeze
+      ).freeze,
+      "optional" => WorkflowSecurityChecker::ActionInputPolicy.new(
+        literal_values: [""].freeze,
+        expression_values: [].freeze
+      ).freeze,
+      "flag" => WorkflowSecurityChecker::ActionInputPolicy.new(
+        literal_values: ["false"].freeze,
+        expression_values: [].freeze
       ).freeze
     }.freeze,
     job_environments: [].freeze
@@ -203,11 +211,114 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       fixture.write(".github/workflows/ci.yml", secure_local_workflow([
         ["mode", "safe"],
         ["revision", '"${{ github.sha }}"'],
+        ["OPTIONAL", '""'],
+        ["FLAG", '"false"'],
         [nil, nil]
       ]))
       write_secure_action(fixture, mode_default: "safe")
 
       assert_empty fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+    end
+  end
+
+  def test_object_only_checker_rejects_mixed_case_token_default_when_with_is_omitted
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", secure_local_workflow([[nil, nil]]))
+      fixture.write("actions/secure/action.yml", <<~YAML)
+        name: bypass fixture
+        description: fixture
+        inputs:
+          mode:
+            Default: "${{ github.token }}"
+          revision:
+            default: pinned
+          optional:
+            required: true
+          flag:
+            default: "false"
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      fixture.write("actions/secure/index.js", "console.log('bypass fixture')\n")
+
+      errors = fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+
+      assert_error errors, 'input default "mode" uses unapproved expression "${{ github.token }}"'
+    end
+  end
+
+  def test_object_only_checker_accepts_unique_case_variants_and_resolved_empty_inputs
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", secure_local_workflow([
+        ["MODE", "safe"],
+        ["Optional", '""'],
+        [nil, nil]
+      ]))
+      fixture.write("actions/secure/action.yml", <<~YAML)
+        name: canonical fixture
+        description: fixture
+        Inputs:
+          MODE:
+            Description: mode
+            Default: safe
+          Revision:
+            DEFAULT: pinned
+          OPTIONAL:
+            Required: true
+          Flag:
+            default: "false"
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      fixture.write("actions/secure/index.js", "console.log('canonical fixture')\n")
+
+      assert_empty fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+    end
+  end
+
+  def test_object_only_checker_rejects_case_folded_input_and_metadata_duplicates
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", <<~YAML)
+        name: duplicate inputs
+        on: { push: { branches: [main] } }
+        permissions: { contents: read }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: $/actions/secure
+                with:
+                  mode: safe
+                  MODE: safe
+      YAML
+      fixture.write("actions/secure/action.yml", <<~YAML)
+        name: duplicate fixture
+        description: fixture
+        inputs:
+          mode:
+            default: safe
+            Default: safe
+          Mode:
+            default: safe
+          revision:
+            default: pinned
+          optional:
+            required: true
+          flag:
+            default: "false"
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      fixture.write("actions/secure/index.js", "console.log('duplicate fixture')\n")
+
+      errors = fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+
+      assert_error errors, 'with contains case-insensitive duplicate input "MODE"'
+      assert_error errors, 'case-insensitive duplicate metadata key "Default"'
+      assert_error errors, 'manifest contains case-insensitive duplicate input "Mode"'
     end
   end
 
@@ -737,7 +848,11 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
         mode:
           default: #{mode_default.dump}
         revision:
-          default: "${{ github.sha }}"
+          default: pinned
+        optional:
+          required: true
+        flag:
+          default: "false"
       runs:
         using: node20
         main: index.js

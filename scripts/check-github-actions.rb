@@ -1605,6 +1605,8 @@ class WorkflowSecurityChecker
     @budget = budget
     @errors = []
     @local_action_references = []
+    @local_action_invocations = []
+    @local_action_input_manifests = {}
     @local_node_executables = []
     @scanned_sources = []
   end
@@ -1656,6 +1658,7 @@ class WorkflowSecurityChecker
 
   ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
   LocalActionReference = Struct.new(:path, :label, :line, keyword_init: true)
+  LocalActionInvocation = Struct.new(:path, :label, :line, :input_names, :resolved, keyword_init: true)
   LocalNodeExecutable = Struct.new(:action_path, :relative_path, :field, :label, :line, keyword_init: true)
   Directory = Struct.new(:path, :label, :components, :stream, :parent, :name, :fingerprint, keyword_init: true)
   YamlFile = Struct.new(:path, :label, :components, :parent, :name, :fingerprint, :size, :workflow, keyword_init: true)
@@ -2951,32 +2954,59 @@ class WorkflowSecurityChecker
       add_node_error(parsed, with, "local action #{identity} does not allow a with mapping") if with
       return
     end
-    return unless with
 
-    unless with.is_a?(Psych::Nodes::Mapping)
-      add_node_error(parsed, with, "local action #{identity} with must be a mapping")
+    policy_inputs = canonical_local_action_input_policies(parsed, uses, identity, policy)
+    supplied_inputs = []
+    # The runner fills every omitted action input from its manifest, using an
+    # empty string when no default exists. Keep the invocation until the
+    # committed manifest is available, including for recursive composites.
+    unless with
+      record_local_action_invocation(parsed, uses, path, supplied_inputs)
       return
     end
 
+    unless with.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, with, "local action #{identity} with must be a mapping")
+      record_local_action_invocation(parsed, uses, path, supplied_inputs)
+      return
+    end
+
+    seen = {}
     mapping_pairs(with).each do |key, value|
-      unless key.is_a?(Psych::Nodes::Scalar) && policy.inputs.key?(key.value)
+      canonical_name = if key.is_a?(Psych::Nodes::Scalar) && yaml_string_scalar?(key)
+                         canonical_local_action_input_name(key.value)
+                       end
+      unless canonical_name && policy_inputs.key?(canonical_name)
         name = key.is_a?(Psych::Nodes::Scalar) ? key.value.inspect : "a non-scalar name"
         add_node_error(parsed, key, "local action #{identity} input #{name} is not allowed")
         next
       end
 
-      check_local_action_input_value(parsed, value, identity, key.value, policy.inputs.fetch(key.value))
+      if seen.key?(canonical_name)
+        add_node_error(
+          parsed,
+          key,
+          "local action #{identity} with contains case-insensitive duplicate input #{key.value.inspect}"
+        )
+        next
+      end
+
+      seen[canonical_name] = true
+      policy_name, input_policy = policy_inputs.fetch(canonical_name)
+      supplied_inputs << policy_name
+      check_local_action_input_value(parsed, value, identity, policy_name, input_policy)
     end
+    record_local_action_invocation(parsed, uses, path, supplied_inputs)
   end
 
-  def check_local_action_input_value(parsed, value, identity, name, policy, context: "input")
-    unless value.is_a?(Psych::Nodes::Scalar)
-      add_node_error(parsed, value, "local action #{identity} #{context} #{name.inspect} must be a scalar")
+  def check_local_action_input_value(parsed, value, identity, name, policy, context: "input", allow_expressions: true)
+    unless value.is_a?(Psych::Nodes::Scalar) && yaml_string_scalar?(value)
+      add_node_error(parsed, value, "local action #{identity} #{context} #{name.inspect} must be a string scalar")
       return
     end
 
     approved = if value.value.include?("${{")
-                 policy.expression_values.include?(value.value)
+                 allow_expressions && policy.expression_values.include?(value.value)
                else
                  policy.literal_values.include?(value.value)
                end
@@ -2998,52 +3028,169 @@ class WorkflowSecurityChecker
     policy = @local_action_policies[action]
     return unless policy
 
-    inputs = mapping_value(parsed.root, "inputs")
-    if inputs.nil?
+    input_sections = mapping_pairs(parsed.root).select do |key, _value|
+      key.is_a?(Psych::Nodes::Scalar) && key.value.casecmp?("inputs")
+    end
+    if input_sections.empty?
       unless policy.inputs.empty?
         add_node_error(parsed, parsed.root, "local action #{identity} policy permits inputs absent from its manifest")
       end
       return
     end
+    unless input_sections.one?
+      add_node_error(
+        parsed,
+        input_sections.drop(1).first.first,
+        "local action #{identity} manifest contains case-insensitive duplicate inputs sections"
+      )
+      return
+    end
+
+    inputs = input_sections.first.last
     unless inputs.is_a?(Psych::Nodes::Mapping)
       add_node_error(parsed, inputs, "local action #{identity} inputs must be a mapping")
       return
     end
 
+    policy_inputs = canonical_local_action_input_policies(parsed, inputs, identity, policy)
     declared = []
+    defaults = {}
+    seen = {}
     mapping_pairs(inputs).each do |key, metadata|
-      unless key.is_a?(Psych::Nodes::Scalar) && policy.inputs.key?(key.value)
+      canonical_name = if key.is_a?(Psych::Nodes::Scalar) && yaml_string_scalar?(key)
+                         canonical_local_action_input_name(key.value)
+                       end
+      unless canonical_name && policy_inputs.key?(canonical_name)
         name = key.is_a?(Psych::Nodes::Scalar) ? key.value.inspect : "a non-scalar name"
         add_node_error(parsed, key, "local action #{identity} manifest input #{name} is not allowed")
         next
       end
-      declared << key.value
+
+      if seen.key?(canonical_name)
+        add_node_error(
+          parsed,
+          key,
+          "local action #{identity} manifest contains case-insensitive duplicate input #{key.value.inspect}"
+        )
+        next
+      end
+
+      seen[canonical_name] = true
+      policy_name, input_policy = policy_inputs.fetch(canonical_name)
+      declared << policy_name
       unless metadata.is_a?(Psych::Nodes::Mapping)
         add_node_error(parsed, metadata, "local action #{identity} manifest input #{key.value.inspect} must be a mapping")
         next
       end
 
-      default = mapping_value(metadata, "default")
+      metadata_fields = {}
+      mapping_pairs(metadata).each do |metadata_key, metadata_value|
+        next unless metadata_key.is_a?(Psych::Nodes::Scalar)
+
+        # ActionManifestManager compares input metadata names without regard
+        # to ASCII case. Reject collisions instead of choosing one value.
+        field = metadata_key.value.tr("A-Z", "a-z")
+        if metadata_fields.key?(field)
+          add_node_error(
+            parsed,
+            metadata_key,
+            "local action #{identity} manifest input #{policy_name.inspect} contains " \
+            "case-insensitive duplicate metadata key #{metadata_key.value.inspect}"
+          )
+          next
+        end
+        metadata_fields[field] = [metadata_key, metadata_value]
+      end
+
+      default = metadata_fields["default"]&.last
       next unless default
+
+      defaults[policy_name] = default
 
       check_local_action_input_value(
         parsed,
         default,
         identity,
-        key.value,
-        policy.inputs.fetch(key.value),
-        context: "input default"
+        policy_name,
+        input_policy,
+        context: "input default",
+        allow_expressions: false
       )
     end
 
     missing = policy.inputs.keys - declared
-    return if missing.empty?
+    unless missing.empty?
+      add_node_error(
+        parsed,
+        inputs,
+        "local action #{identity} policy permits undeclared manifest inputs #{missing.map(&:inspect).join(', ')}"
+      )
+    end
 
-    add_node_error(
-      parsed,
-      inputs,
-      "local action #{identity} policy permits undeclared manifest inputs #{missing.map(&:inspect).join(', ')}"
+    @local_action_input_manifests[action] = {
+      declared: declared.freeze,
+      defaults: defaults.keys.freeze,
+      identity: identity,
+      policy: policy
+    }.freeze
+    @local_action_invocations.each { |invocation| resolve_local_action_omissions(invocation) }
+  end
+
+  def canonical_local_action_input_policies(parsed, node, identity, policy)
+    policy.inputs.each_with_object({}) do |(name, input_policy), inputs|
+      canonical_name = canonical_local_action_input_name(name)
+      unless canonical_name
+        add_node_error(parsed, node, "local action #{identity} policy input name #{name.inspect} is invalid")
+        next
+      end
+      if inputs.key?(canonical_name)
+        add_node_error(
+          parsed,
+          node,
+          "local action #{identity} policy contains case-insensitive duplicate input name #{name.inspect}"
+        )
+        next
+      end
+      inputs[canonical_name] = [name, input_policy]
+    end
+  end
+
+  def canonical_local_action_input_name(name)
+    return unless name.is_a?(String) && /\A[A-Za-z_][A-Za-z0-9_-]*\z/.match?(name)
+
+    name.tr("A-Z", "a-z")
+  end
+
+  def record_local_action_invocation(parsed, uses, path, input_names)
+    invocation = LocalActionInvocation.new(
+      path: path,
+      label: parsed.label,
+      line: uses.start_line + 1,
+      input_names: input_names.freeze,
+      resolved: false
     )
+    @local_action_invocations << invocation
+    resolve_local_action_omissions(invocation)
+  end
+
+  def resolve_local_action_omissions(invocation)
+    return if invocation.resolved
+
+    manifest = @local_action_input_manifests[invocation.path]
+    return unless manifest
+
+    invocation.resolved = true
+    manifest.fetch(:declared).each do |name|
+      next if invocation.input_names.include?(name) || manifest.fetch(:defaults).include?(name)
+
+      input_policy = manifest.fetch(:policy).inputs.fetch(name)
+      next if input_policy.literal_values.include?("")
+
+      add_error(
+        "#{invocation.label}:#{invocation.line} local action #{manifest.fetch(:identity)} " \
+        "omitted input #{name.inspect} resolves to unapproved value \"\""
+      )
+    end
   end
 
   def referenced_local_action_for_manifest(label)
