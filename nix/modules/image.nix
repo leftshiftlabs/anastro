@@ -473,6 +473,8 @@ in
         ${verityVars}
         mkdir $out
         printf '%s\n' "$isolabel" >$out/iso-label
+        printf '%s\n' "anastro_${cfg.version}_$datauuid.store.raw" >$out/release-store-file
+        printf '%s\n' "anastro_${cfg.version}_$hashuuid.verity.raw" >$out/release-verity-file
       ''
     );
     system.build.secureBootSign = lib.mkIf secureBootEnabled (
@@ -488,6 +490,8 @@ in
           ;
         imageFile = config.image.filePath;
         isoLabel = "${config.system.build.secureBootMetadata}/iso-label";
+        releaseMetadata = config.system.build.secureBootMetadata;
+        releaseStoreLimit = cfg.slotSize;
         uki = config.system.build.uki;
         architecture = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
         version = cfg.version;

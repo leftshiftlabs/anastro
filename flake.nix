@@ -112,9 +112,16 @@
         vmTests = import ./nix/tests { inherit pkgs; };
         vmChecks = lib.mapAttrs' (n: t: lib.nameValuePair "vm-${n}" t) vmTests;
         linuxChecks = vmChecks // {
+          secureboot-release-input = pkgs.runCommand "secureboot-release-input-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            python3 ${./nix/tests/secureboot-release-input.py} ${./nix/secureboot-release-input.py}
+            touch $out
+          '';
           sysupdate-path-swap = pkgs.callPackage ./nix/tests/sysupdate-path-swap.nix { };
         };
-        requiredLinuxChecks = [ "sysupdate-path-swap" ];
+        requiredLinuxChecks = [
+          "secureboot-release-input"
+          "sysupdate-path-swap"
+        ];
         missingLinuxChecks = lib.filter (name: !(builtins.hasAttr name linuxChecks)) requiredLinuxChecks;
         guest = import ./nix/guest { inherit pkgs; };
 

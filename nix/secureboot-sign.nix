@@ -15,6 +15,8 @@
   isoLabel,
   isoUki,
   publicKeys,
+  releaseMetadata,
+  releaseStoreLimit,
   systemdBoot,
   uki,
   ukiFile,
@@ -57,7 +59,7 @@ writeShellApplication {
       /nix/store/*) echo "refusing private keys from the Nix store" >&2; exit 1 ;;
     esac
     [ -d "$private_keys" ] || { echo "private key directory does not exist" >&2; exit 1; }
-    [ -e "$output" ] && { echo "output already exists: $output" >&2; exit 1; }
+    { [ -e "$output" ] || [ -L "$output" ]; } && { echo "output already exists: $output" >&2; exit 1; }
 
     db_key=$private_keys/db.key
     pcr_key=$private_keys/tpm2-pcr-private-key.pem
@@ -73,6 +75,17 @@ writeShellApplication {
     umask 077
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
+
+    release_input=
+    if [ "$kind" = release ]; then
+      release_input=$work/release-input
+      python3 ${./secureboot-release-input.py} \
+        "$source" "$release_input" \
+        ${lib.escapeShellArg ukiFile} "$(stat -c '%s' ${uki}/${ukiFile})" \
+        "$(cat ${releaseMetadata}/release-store-file)" \
+        ${lib.escapeShellArg releaseStoreLimit} \
+        "$(cat ${releaseMetadata}/release-verity-file)"
+    fi
 
     # Read the release tuple from the UKI itself. This parser intentionally
     # has no dependency on pefile: the local signing command must not gain a
@@ -338,25 +351,17 @@ writeShellApplication {
     }
 
     copy_release() {
-      [ -f "$source/${ukiFile}" ] || { echo "unsigned release is missing ${ukiFile}" >&2; exit 1; }
-      if [ ! -f "$source/UNSIGNED-SIGNING-INPUT" ]; then
-        echo "release is not a production Secure Boot signing input" >&2
-        exit 1
-      fi
-      cmp -s "$source/${ukiFile}" ${uki}/${ukiFile} || {
+      cmp -s "$release_input/${ukiFile}" ${uki}/${ukiFile} || {
         echo "unsigned release does not match this signing configuration" >&2
         exit 1
       }
-      mkdir -p "$output"
-      cp -aL "$source/." "$output/"
-      chmod -R u+w "$output"
-      install -m 0644 "$work/${ukiFile}" "$output/${ukiFile}"
-      rm -f "$output/UNSIGNED-SIGNING-INPUT" "$output/DEVELOPMENT-ONLY-UNSIGNED"
-      uki_sha256=$(sha256sum "$output/${ukiFile}" | cut -d' ' -f1)
+      install -m 0644 "$work/${ukiFile}" "$release_input/${ukiFile}"
+      rm "$release_input/UNSIGNED-SIGNING-INPUT"
+      uki_sha256=$(sha256sum "$release_input/${ukiFile}" | cut -d' ' -f1)
       # The verifier pins the whole certificate, not only its public key.
       db_sha256=$(openssl x509 -in ${publicKeys}/db.crt -outform DER | sha256sum | cut -d' ' -f1)
       pcr_sha256=$(sha256sum "$work/pcr-public.pub" | cut -d' ' -f1)
-      python3 - "$output/ANASTRO-SECURITY.json" "$uki_sha256" "$db_sha256" "$pcr_sha256" \
+      python3 - "$release_input/ANASTRO-SECURITY.json" "$uki_sha256" "$db_sha256" "$pcr_sha256" \
         "$work/signed-identity.json" ${lib.escapeShellArgs [ ukiFile architecture ]} <<'PY'
     import json
     import sys
@@ -384,8 +389,10 @@ writeShellApplication {
     with open(path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, separators=(",", ":"))
     PY
-      rm -f "$output/SHA256SUMS" "$output/SHA256SUMS.sig"
-      (cd "$output" && sha256sum -- * >SHA256SUMS)
+      rm "$release_input/SHA256SUMS"
+      chmod 0644 "$release_input"/*
+      (cd "$release_input" && sha256sum -- * >SHA256SUMS)
+      mv -T -- "$release_input" "$output"
     }
 
     case "$kind" in

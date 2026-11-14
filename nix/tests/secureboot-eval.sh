@@ -47,6 +47,30 @@ sanitizer() {
   })"
 }
 
+signer() {
+  printf '%s' "(let
+    lock = builtins.fromJSON (builtins.readFile $repo/flake.lock);
+    nixpkgs = builtins.fetchTree lock.nodes.nixpkgs.locked;
+    pkgs = import nixpkgs { system = \"x86_64-linux\"; };
+    fixture = pkgs.writeText \"secureboot-sign-fixture\" \"\";
+  in pkgs.callPackage $repo/nix/secureboot-sign.nix {
+    bootEfi = \"/EFI/BOOT/BOOTX64.EFI\";
+    imageFile = \"anastro.raw\";
+    installerUki = fixture;
+    installerUkiFile = \"anastro-installer_1.efi\";
+    isoLabel = fixture;
+    isoUki = fixture;
+    publicKeys = fixture;
+    releaseMetadata = fixture;
+    releaseStoreLimit = \"3G\";
+    systemdBoot = fixture;
+    uki = fixture;
+    ukiFile = \"anastro_1.efi\";
+    architecture = \"x86_64\";
+    version = \"1\";
+  })"
+}
+
 assert_build_rejected() {
   local name=$1
   local expression
@@ -127,6 +151,16 @@ nix eval --impure --json --expr "{
 }" >"$tmp/evaluation.json"
 
 module_public_drv=$(jq -r '.public_key_context | keys[0]' "$tmp/evaluation.json")
+signer_drv=$(nix eval --impure --raw --expr "$(signer).drvPath")
+case "$signer_drv" in
+  /nix/store/*-anastro-secureboot-sign.drv) ;;
+  *) echo "production Secure Boot signer did not evaluate" >&2; exit 1 ;;
+esac
+nix derivation show "$signer_drv" >"$tmp/signer.json"
+grep -Fq -- '-secureboot-release-input.py' "$tmp/signer.json" || {
+  echo "production signer does not include release input validation" >&2
+  exit 1
+}
 case "$(jq -r .admission_cert "$tmp/evaluation.json")" in
   */db.crt) ;;
   *) echo "node admission certificate is not configured" >&2; exit 1 ;;
@@ -182,7 +216,7 @@ done
 # The checked-in private keys are public VM fixtures. Their directory remains
 # a sentinel for the old combined-directory leak.
 private_store=$(nix store add-path "$private_source")
-for drv in "$module_public_drv"; do
+for drv in "$module_public_drv" "$signer_drv"; do
   if nix-store -qR "$drv" | grep -Fqx "$private_store"; then
     echo "private key directory entered the derivation closure: $drv" >&2
     exit 1
@@ -190,10 +224,12 @@ for drv in "$module_public_drv"; do
 done
 private_line=$(sed -n '2p' "$private_source/db.key")
 nix derivation show "$module_public_drv" >"$tmp/module-public.json"
-if grep -Fq "$private_source" "$tmp/module-public.json" || grep -Fq "$private_line" "$tmp/module-public.json"; then
-  echo "private key path or contents entered the public sanitizer derivation" >&2
-  exit 1
-fi
+for derivation in module-public signer; do
+  if grep -Fq "$private_source" "$tmp/$derivation.json" || grep -Fq "$private_line" "$tmp/$derivation.json"; then
+    echo "private key path or contents entered the $derivation derivation" >&2
+    exit 1
+  fi
+done
 
 # Required-name files with private or malformed content survive the directory
 # shape check, so the immutable sanitizer derivation must reject them.
