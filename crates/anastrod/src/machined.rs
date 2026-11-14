@@ -346,12 +346,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         crate::relay::spawn_nodes_file(store.clone(), args.run_dir.join(services::RELAY_NODES));
         crate::relay::spawn_nodes_file(store.clone(), args.run_dir.join(services::OBJECTS_NODES));
     }
-    let forward = config
-        .as_ref()
-        .is_some_and(|c| anastro_config::garage_store(c).is_some());
-    let local_gateway = plan
-        .as_ref()
-        .is_some_and(|p| p.services.iter().any(|(_, u)| u == services::OBJECTS));
     let objects_store = store.clone();
 
     let mut state = node_state(&args, config.as_ref(), plan.as_ref(), layout, store)?;
@@ -368,12 +362,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         });
     }
     let router = serve(&args, &net, state, true).await?;
-    if forward && args.manage_services {
+    if args.manage_services {
         crate::objects::Forwarder {
             streams: iroh::Streams::new(router.endpoint().clone(), iroh::OBJECTS_ALPN),
             store: objects_store,
             iroh_port: args.iroh_listen.port(),
-            local: local_gateway.then(|| services::OBJECTS_SOCKET.into()),
+            local: services::OBJECTS_SOCKET.into(),
         }
         .spawn();
     }
@@ -440,10 +434,6 @@ async fn serve(
         .services
         .iter()
         .any(|(_, unit)| unit == services::KEYD);
-    let gateway = state
-        .services
-        .iter()
-        .any(|(_, unit)| unit == services::OBJECTS);
     let unseal = anastro_api::node::unseal::app(state.clone());
     if let Some(path) = args.host_dial_socket.as_ref().filter(|_| with_apid) {
         let path = path.with_file_name("operations.sock");
@@ -469,7 +459,9 @@ async fn serve(
     if let Some(socket) = args.apid_agent_socket.clone().filter(|_| with_apid) {
         handlers.push((iroh::AGENT_ALPN, Handler::Forward(socket)));
     }
-    if with_apid && gateway {
+    // A storage node's gateway, once it runs (§12.5); elsewhere the socket
+    // isn't there and the stream ends.
+    if with_apid && args.manage_services {
         handlers.push((
             iroh::OBJECTS_ALPN,
             Handler::Forward(services::OBJECTS_SOCKET.into()),

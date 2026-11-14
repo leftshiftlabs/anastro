@@ -2,7 +2,9 @@
 //! the store reaches it at `127.0.0.1:7448`, and `machined` carries each
 //! connection as it is to a storage node's gateway over `anastro/objects/1`,
 //! or, on a storage node, to its own. The bytes pass unchanged, so the
-//! gateway checks the signature its client made for this address.
+//! gateway checks the signature its client made for this address. It reads
+//! the running config for each connection, so a store or a storage role
+//! applied later needs no restart.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -27,8 +29,8 @@ pub struct Forwarder {
     pub store: Arc<ConfigStore>,
     /// The iroh port every node listens on, for direct addresses.
     pub iroh_port: u16,
-    /// This node's own gateway's socket, on a storage node.
-    pub local: Option<PathBuf>,
+    /// A storage node's own gateway's socket.
+    pub local: PathBuf,
 }
 
 impl Forwarder {
@@ -60,7 +62,19 @@ impl Forwarder {
     }
 
     async fn carry(&self, mut tcp: TcpStream) -> anyhow::Result<()> {
-        if let Some(socket) = &self.local {
+        let cfg = self.store.config();
+        anyhow::ensure!(
+            cfg.as_ref()
+                .and_then(anastro_config::garage_store)
+                .is_some(),
+            "the config has no garage store"
+        );
+        let storage = cfg
+            .as_ref()
+            .and_then(|c| c.node.as_ref())
+            .is_some_and(|n| n.roles.contains(&anastro_config::Role::Storage));
+        if storage {
+            let socket = &self.local;
             // As `Handler::Forward` hands the gateway a stream: a line with its
             // peer, here this node.
             let mut local = UnixStream::connect(socket).await?;
