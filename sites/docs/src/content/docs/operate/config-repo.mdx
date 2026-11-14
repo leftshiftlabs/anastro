@@ -95,7 +95,7 @@ Each `nodes/<name>.toml` describes one machine. Get its disk IDs and MAC address
 ```toml
 [node]
 name         = "cp1"
-roles        = ["controlplane"]            # add "worker" to run machines too
+roles        = ["controlplane"]            # add "worker" to run machines, "storage" for an in-cluster workspaces store
 install_disk = "/dev/disk/by-id/nvme-Samsung_SSD_990_PRO_S6Z1NJ0W123456"
 
 [[node.network.interfaces]]

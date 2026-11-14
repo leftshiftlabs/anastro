@@ -22,6 +22,7 @@ overlap; validation refuses either.
 |---|---|---|
 | `r2` | `account_id`, `bucket`, `prefix`, credentials, `temp_credentials` | Cloudflare R2 |
 | `s3` | `endpoint`, `region`, `bucket`, `prefix`, `path_style`, credentials, `sts_role_arn` | AWS S3 and S3-compatible stores (Garage, SeaweedFS, MinIO) |
+| `garage` | `replication` | Workspaces only: [Garage](https://garagehq.deuxfleurs.fr/) on the cluster's own `storage` nodes |
 | `local` | `path`, under `/var/lib/anastro-objects/` | Single-node clusters only: a directory on the node's disk |
 
 A `prefix` ends with `/`. For `s3`, `endpoint` defaults to AWS's for `region` (default
@@ -72,6 +73,55 @@ access_key_id     = "secret:storage/workspaces/access_key_id"
 secret_access_key = "secret:storage/workspaces/secret_access_key"
 sts_role_arn      = "arn:aws:iam::123456789012:role/anastro-workspaces-read"
 ```
+
+### Garage, in the cluster
+
+The workspaces store can live on the cluster's own disks. Nodes with the `storage` role run Garage,
+and an Anastro gateway in front of it gives hosts the same scoped credentials as R2 does. There's no
+bucket, endpoint or token to set up: Anastro makes them.
+
+```toml
+# anastro.toml
+[storage.workspaces]
+provider    = "garage"
+replication = 3          # copies of each object, on different storage nodes; default 3
+
+# nodes/cp1.toml
+[node]
+roles = ["controlplane", "storage"]
+
+[node.storage]
+objects_disk = "/dev/vdb"   # formatted if it has no filesystem
+zone         = "rack-a"     # the failure domain, e.g. the physical host; default the node's name
+capacity     = "90%"        # of objects_disk Garage may use (default 90%)
+```
+
+- **Copies.** Garage keeps `replication` copies, each on another storage node, spread over as many
+  zones as there are, and writes need most of them. With three copies, any one storage node can be
+  down, for an upgrade say, without stopping writes. Set `zone` to what fails together: on two
+  physical hosts with several nodes each, the host's name. `replication` can be at most the number
+  of storage nodes.
+- **Disks.** A multi-node cluster needs `objects_disk` on each storage node. Without it, on a
+  single-node cluster, Garage uses a directory on the node's own disk.
+- **Secrets.** `anastroctl cluster bundle init` makes the gateway's key and Garage's key, RPC
+  secret and admin token. Run it after adding the store, then `anastroctl cluster unseal`. A storage
+  node that isn't a control-plane node gets its secrets from `unseal` only; control-plane peers
+  don't hand them over.
+- **Network.** Storage nodes reach each other on 3901 and 3903, which only `network.private.cidr`
+  may reach. Every other node reaches the gateways over iroh, through `127.0.0.1:7448` on itself.
+- **Backups stay outside.** Only the workspaces store can be `garage`. Keep backups on R2 or S3,
+  since a cluster can't restore itself from its own disks. Nothing copies the workspaces out of the
+  cluster either; if you need that, stay on R2.
+
+Each storage node's gateway connects its Garage to the others, adds the node to Garage's layout,
+and, once there are nodes enough, makes the bucket. `journalctl -u anastro-objects` on a storage
+node says `garage is ready` when it has. Then test it like any store:
+
+```sh
+anastroctl cluster storage test workspaces
+```
+
+To move existing workspaces onto it, see [Move to another store](#move-to-another-store).
 
 ### Who gets which credentials
 
@@ -151,7 +201,8 @@ For local access to workspace files, see [Workspace mounts](/using/workspace-mou
 
 ## Move to another store
 
-To move a single-node cluster's workspaces from a `local` store to R2, or between buckets:
+To move a cluster's workspaces between stores, such as from a `local` store to R2, or from R2 to
+Garage in the cluster:
 
 ```sh
 anastroctl cluster storage migrate workspaces --to workspaces-r2
@@ -166,7 +217,9 @@ now name the new one, and the old store gets `read_only = true`. Apply, then run
 what was written before the nodes switched. Snapshot IDs don't change.
 
 :::note[Not yet]
-Reporting storage use per org, and an alert for an unreachable store.
+Reporting storage use per org, and an alert for an unreachable store. For a `garage` store,
+`storage status` (Garage's layout and health), removing a storage node, and changing
+`replication` once it holds data.
 :::
 
 ## Next

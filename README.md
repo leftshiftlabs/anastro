@@ -25,7 +25,7 @@ scheduler and the agent runtime built in. You keep the cluster's configuration i
 - **A shared workspace for you and the agent**: terminals, file editing, diffs and a browser in
   the UI, interactive HTML previews in chat, and native apps for macOS, Linux, Windows and iPhone.
 - **Snapshotted workspaces**: every command checkpoints the machine's files, stored as encrypted
-  packs on S3, R2 or the node's own disk. Pin snapshots, mount them on your workstation, or take
+  packs on S3, R2, Garage on the cluster's own storage nodes, or the node's own disk. Pin snapshots, mount them on your workstation, or take
   over a stopped machine's workspace for local editing.
 - **GitHub workflows**: repository-scoped credentials for `git` and `gh`, signed API commits,
   pull request reviews and comments, and ordered PR stacks.
