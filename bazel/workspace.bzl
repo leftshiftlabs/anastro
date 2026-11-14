@@ -476,6 +476,7 @@ CRATES = {
             "//crates/iroh-transport:anastro_iroh_transport"
         ],
         "dev_deps": [
+            "//crates/dwfs-control:dwfs_control",
             "//crates/dwfs-engine:anastro_dwfs_engine"
         ],
         "edition": "2024",
@@ -486,7 +487,8 @@ CRATES = {
         "license": "Apache-2.0",
         "name": "anastro-keyd",
         "tests": {
-            "keyd": "tests/keyd.rs"
+            "keyd": "tests/keyd.rs",
+            "lease_rollout": "tests/lease_rollout.rs"
         },
         "version": "0.1.0"
     },

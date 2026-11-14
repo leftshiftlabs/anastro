@@ -6,7 +6,7 @@
 //! it names, before unwrapping a key (§13.13); runners do the same before
 //! serving packs to a peer (§13.8). Both need only the public key.
 //!
-//! Format: `dwfs1.<base64url(claims JSON)>.<base64url(signature)>`, signing
+//! Format: `dwfs2.<base64url(claims JSON)>.<base64url(signature)>`, signing
 //! [`DOMAIN`] followed by the claims bytes.
 
 use std::path::Path;
@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 use crate::ids::SnapshotId;
 
-const PREFIX: &str = "dwfs1.";
-pub const DOMAIN: &[u8] = b"anastro-dwfs-lease/1\n";
+const PREFIX: &str = "dwfs2.";
+pub const DOMAIN: &[u8] = b"anastro-dwfs-lease/2\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseClaims {
@@ -206,6 +206,15 @@ mod tests {
             Err(TokenError::Signature)
         );
         assert_eq!(verify(&key, "nope", now), Err(TokenError::Malformed));
+        assert_eq!(
+            verify(
+                &key,
+                "dwfs1.e30.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                now,
+            ),
+            Err(TokenError::Malformed),
+            "v1 tokens fail closed after the keyd authorization fix"
+        );
 
         let hex: String = SecretKey::generate()
             .to_bytes()

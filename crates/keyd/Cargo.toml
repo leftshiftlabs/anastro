@@ -32,9 +32,12 @@ zeroize = "1"
 rustix = { version = "1", features = ["mm", "process"] }
 
 [dev-dependencies]
+anastro-dwfs-control.workspace = true
 anastro-dwfs-engine.workspace = true
 async-trait = "0.1"
+ed25519-dalek = "3"
 http-body-util = "0.1"
+serde.workspace = true
 sqlx.workspace = true
 tower.workspace = true
 

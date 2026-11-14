@@ -1,7 +1,7 @@
 //! DWFS lease tokens (§13.10): what `apid` hands a runner with each lease, and
 //! what the runner shows the key provider (§13.13) and its peers (§13.8).
 //!
-//! A token is `dwfs1.<claims>.<signature>`, both base64url without padding:
+//! A token is `dwfs2.<claims>.<signature>`, both base64url without padding:
 //! the claims as JSON, and an Ed25519 signature over [`DOMAIN`] followed by
 //! the claims' bytes. `apid` issues them (`anastro_dwfs_control::token`). The signing key is the cluster secret
 //! `dwfs/lease_signing_key` (a 32-byte seed, hex), held by `apid` alone;
@@ -16,9 +16,9 @@ use uuid::Uuid;
 
 /// Prefixed to the claims before signing, so a signature over a token can't
 /// be mistaken for one over anything else the key might sign.
-pub const DOMAIN: &[u8] = b"anastro-dwfs-lease/1\n";
+pub const DOMAIN: &[u8] = b"anastro-dwfs-lease/2\n";
 
-const PREFIX: &str = "dwfs1.";
+const PREFIX: &str = "dwfs2.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -199,6 +199,11 @@ mod tests {
         );
         assert_eq!(verifier.verify(&forged, now), Err(LeaseError::BadSignature));
         assert_eq!(verifier.verify("x", now), Err(LeaseError::Malformed));
+        assert_eq!(
+            verifier.verify("dwfs1.e30.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", now),
+            Err(LeaseError::Malformed),
+            "v1 tokens fail closed after the keyd authorization fix"
+        );
         assert!(LeaseSigner::from_hex("abc").is_err());
     }
 }
