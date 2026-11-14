@@ -6,9 +6,11 @@
 # executable code. Parser documentation: https://ruby-doc.org/stdlib/libdoc/psych/rdoc/Psych.html
 
 require "fiddle"
+require "digest"
 require "open3"
 require "pathname"
 require "psych"
+require "timeout"
 
 # The checker runs on GitHub's Ubuntu runner. Use the POSIX openat(2) API,
 # which is also available on macOS, so every entry beneath .github is opened
@@ -31,6 +33,135 @@ module PosixOpenAt
     io = IO.new(fd, "rb", autoclose: true)
     io.close_on_exec = true
     io
+  end
+end
+
+class WorkflowResourceBudget
+  class Exceeded < StandardError; end
+
+  DEFAULT_LIMITS = {
+    yaml_files: 128,
+    candidate_bytes: 16 * 1024 * 1024,
+    directories: 256,
+    filesystem_entries: 4_096,
+    traversal_depth: 32,
+    yaml_documents: 128,
+    yaml_aliases: 64,
+    ast_nodes: 50_000,
+    scalar_bytes: 4 * 1024 * 1024,
+    errors: 128,
+    local_action_references: 128,
+    recursive_manifests: 64,
+    recursive_depth: 16,
+    git_object_reads: 256,
+    git_object_bytes: 16 * 1024 * 1024,
+    subprocesses: 96,
+    git_output_bytes: 16 * 1024 * 1024,
+    wall_seconds: 15
+  }.freeze
+
+  LABELS = {
+    yaml_files: "checked YAML file count",
+    candidate_bytes: "candidate YAML bytes",
+    directories: "directory count",
+    filesystem_entries: "filesystem entry count",
+    traversal_depth: "directory traversal depth",
+    yaml_documents: "YAML document count",
+    yaml_aliases: "YAML alias count",
+    ast_nodes: "aggregate YAML AST nodes",
+    scalar_bytes: "aggregate YAML scalar bytes",
+    errors: "reported error count",
+    local_action_references: "local-action reference count",
+    recursive_manifests: "recursive local-action manifest count",
+    recursive_depth: "recursive local-action depth",
+    git_object_reads: "Git object read count",
+    git_object_bytes: "Git object bytes",
+    subprocesses: "Git subprocess count",
+    git_output_bytes: "Git command output bytes",
+    wall_seconds: "wall-clock seconds",
+    cancellation: "cancellation"
+  }.freeze
+
+  attr_reader :limits, :failure_message
+
+  def initialize(limits = {})
+    unknown = limits.keys - DEFAULT_LIMITS.keys
+    raise ArgumentError, "unknown workflow resource limits: #{unknown.join(', ')}" unless unknown.empty?
+
+    @limits = DEFAULT_LIMITS.merge(limits).freeze
+    @limits.each do |name, value|
+      valid = name == :wall_seconds ? value.is_a?(Numeric) && value.positive? : value.is_a?(Integer) && value >= 0
+      raise ArgumentError, "invalid workflow resource limit #{name}=#{value.inspect}" unless valid
+    end
+    @counts = Hash.new(0)
+    @deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @limits.fetch(:wall_seconds)
+    @cancelled = false
+    @failure_message = nil
+  end
+
+  def consume(name, amount = 1)
+    check!
+    limit = @limits.fetch(name)
+    unless amount.is_a?(Integer) && amount >= 0
+      raise ArgumentError, "invalid workflow resource amount #{name}=#{amount.inspect}"
+    end
+
+    current = @counts.fetch(name, 0)
+    exceed!(name) if amount > limit - current
+    @counts[name] = current + amount
+  end
+
+  def observe(name, value)
+    check!
+    limit = @limits.fetch(name)
+    unless value.is_a?(Integer) && value >= 0
+      raise ArgumentError, "invalid workflow resource observation #{name}=#{value.inspect}"
+    end
+
+    exceed!(name) if value > limit
+  end
+
+  def remaining_seconds
+    check!
+    remaining = @deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    exceed!(:wall_seconds) unless remaining.positive?
+    remaining
+  end
+
+  def within_deadline
+    Timeout.timeout(remaining_seconds) { yield }
+  rescue Timeout::Error
+    exceed!(:wall_seconds)
+  end
+
+  def cancel!
+    @cancelled = true
+  end
+
+  def check!
+    raise Exceeded, @failure_message if @failure_message
+    exceed!(:cancellation) if @cancelled
+    exceed!(:wall_seconds) if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= @deadline
+  end
+
+  def failed?
+    !@failure_message.nil?
+  end
+
+  def count(name)
+    @counts.fetch(name, 0)
+  end
+
+  def fail_closed(errors)
+    errors.replace([@failure_message])
+  end
+
+  private
+
+  def exceed!(name)
+    limit = name == :cancellation ? 0 : @limits.fetch(name)
+    @failure_message ||= "resource budget exceeded: #{LABELS.fetch(name)} (limit #{limit})"
+    raise Exceeded, @failure_message
   end
 end
 
@@ -58,7 +189,12 @@ class RunCommandScanner
 
   DOWNLOAD_ERROR = "downloads a script or binary; vendor it or add explicit checksum validation to this checker"
   UNSAFE_ERROR = "cannot safely interpret run command"
-  CONTROL_PREFIXES = %w[! do elif else if then until while { }].freeze
+  EXIT_SEMANTICS_ERROR = "approved workflow commands must run directly with unchanged exit semantics"
+  SHELL_CONTROL_WORDS = %w[
+    ! . alias and begin builtin case coproc do done elif else end esac eval fi
+    for foreach function if in not or select source switch then time trap until
+    while { }
+  ].freeze
   STATIC_ASSIGNMENT_BUILTINS = %w[declare export local readonly typeset].freeze
   SHELL_EXECUTABLES = %w[
     ash bash bash.exe cmd cmd.exe csh dash elvish fish ksh mksh nu oil osh
@@ -76,6 +212,7 @@ class RunCommandScanner
   # workflows; adding a new one requires an explicit security review here.
   APPROVED_WORKFLOW_COMMANDS = [
     %w[./scripts/check-github-actions.sh],
+    %w[./scripts/check-pull-request-actions.sh],
     %w[ruby scripts/test-check-github-actions.rb],
     %w[cargo fmt --all --check],
     %w[cargo clippy --workspace --all-targets -- -D warnings],
@@ -93,6 +230,21 @@ class RunCommandScanner
     %w[git diff --exit-code src/api/cluster.d.ts],
     %w[git diff --exit-code ../api/openapi/agents.json src/anastrod/cluster.d.ts]
   ].map(&:freeze).freeze
+  APPROVED_WORKFLOW_PROGRAMS = (
+    APPROVED_WORKFLOW_COMMANDS.map { |command| command.map { |word| [:word, word].freeze }.freeze } +
+    [
+      [
+        [:word, "pnpm"], [:word, "codegen"], [:operator, "&&"],
+        [:word, "git"], [:word, "diff"], [:word, "--exit-code"],
+        [:word, "src/api/cluster.d.ts"]
+      ].map(&:freeze).freeze,
+      [
+        [:word, "pnpm"], [:word, "codegen"], [:operator, "&&"],
+        [:word, "git"], [:word, "diff"], [:word, "--exit-code"],
+        [:word, "../api/openapi/agents.json"], [:word, "src/anastrod/cluster.d.ts"]
+      ].map(&:freeze).freeze
+    ]
+  ).freeze
   SUDO_SHORT_OPTIONS_WITH_ARGUMENTS = %w[C D R T U a c g h p r t u].freeze
   SUDO_SHORT_OPTIONS_WITHOUT_ARGUMENTS = %w[A B E H K P S b k n].freeze
   SUDO_LONG_OPTIONS_WITH_ARGUMENTS = %w[
@@ -181,8 +333,9 @@ class RunCommandScanner
     ["podman", "play"] => { arguments: [], flags: [], terminal: %w[--help] }
   }.freeze
 
-  def initialize(digest_pattern)
+  def initialize(digest_pattern, approved_container_images = [])
     @digest_pattern = digest_pattern
+    @approved_container_images = approved_container_images
   end
 
   # This is deliberately a conservative static policy, not a shell emulator.
@@ -196,6 +349,10 @@ class RunCommandScanner
     syntax_issues << "GitHub expression expansion is outside the static run-command policy" if source.include?("${{")
     findings = syntax_issues.each_with_object([]) do |reason, matches|
       matches << "#{UNSAFE_ERROR}: #{reason}"
+    end
+
+    if shell_exit_control?(tokens) && !approved_workflow_program?(tokens)
+      findings << "#{UNSAFE_ERROR}: #{EXIT_SEMANTICS_ERROR}"
     end
 
     tokens.each do |token|
@@ -232,7 +389,7 @@ class RunCommandScanner
       when " ", "\t", "\r"
         index += 1
       when "\n"
-        tokens << Token.new(kind: :operator, value: ";")
+        tokens << Token.new(kind: :operator, value: "\n")
         index += 1
       when "#"
         index = source.index("\n", index) || source.length
@@ -459,6 +616,44 @@ class RunCommandScanner
     end
   end
 
+  def shell_exit_control?(tokens)
+    significant_tokens(tokens).any? do |token|
+      token.kind == :operator ||
+        (token.kind == :word && shell_control_word?(token.value))
+    end
+  end
+
+  def shell_control_word?(word)
+    raw = word.raw
+    SHELL_CONTROL_WORDS.include?(raw) || /\A!+\z/.match?(raw)
+  end
+
+  def approved_workflow_program?(tokens)
+    signature = significant_tokens(tokens).map do |token|
+      return false unless %i[word operator].include?(token.kind)
+
+      value = token.kind == :word ? token.value.resolve({}) : token.value
+      if token.kind == :word
+        return false unless value && token.value.unsafe_reasons.empty?
+      end
+
+      [token.kind, value]
+    end
+    APPROVED_WORKFLOW_PROGRAMS.include?(signature)
+  end
+
+  def significant_tokens(tokens)
+    first = 0
+    last = tokens.length
+    first += 1 while first < last && layout_newline?(tokens[first])
+    last -= 1 while last > first && layout_newline?(tokens[last - 1])
+    tokens[first...last]
+  end
+
+  def layout_newline?(token)
+    token.kind == :operator && token.value == "\n"
+  end
+
   def analyze_command(tokens, variables, findings)
     analyze_redirections(tokens, findings)
     words = command_words(tokens)
@@ -466,7 +661,6 @@ class RunCommandScanner
 
     values = words.map { |word| word.resolve(variables) }
     index = 0
-    index += 1 while CONTROL_PREFIXES.include?(values[index])
 
     assignments = []
     while index < words.length && assignment?(values[index])
@@ -914,7 +1108,14 @@ class RunCommandScanner
     if pull
       images = values[index..].to_a
       invalid_offset = images.index { |image| !image || !@digest_pattern.match?(image) }
-      return if !images.empty? && !invalid_offset
+      if !images.empty? && !invalid_offset
+        images.each do |image|
+          unless @approved_container_images.include?(image)
+            findings << "container image is not approved: #{image}"
+          end
+        end
+        return
+      end
 
       invalid_index = index + (invalid_offset || 0)
       display = values[invalid_index] || words[invalid_index]&.raw || "<dynamic or missing image>"
@@ -929,6 +1130,8 @@ class RunCommandScanner
     unless image && @digest_pattern.match?(image)
       display = image || words[index]&.raw || "<dynamic or missing image>"
       findings << "container operation may fetch an image without an immutable sha256 digest: #{display}"
+    else
+      findings << "container image is not approved: #{image}" unless @approved_container_images.include?(image)
     end
 
     return unless index + 1 < values.length
@@ -1027,7 +1230,10 @@ class RunCommandScanner
   end
 
   def validate_container_image(image, word, findings)
-    return if image && @digest_pattern.match?(image)
+    if image && @digest_pattern.match?(image)
+      findings << "container image is not approved: #{image}" unless @approved_container_images.include?(image)
+      return
+    end
 
     display = image || word&.raw || "<dynamic or missing image>"
     findings << "container operation may fetch an image without an immutable sha256 digest: #{display}"
@@ -1071,11 +1277,29 @@ class RunCommandScanner
 end
 
 class WorkflowSecurityChecker
+  TRUSTED_PR_WORKFLOW = ".github/workflows/pr-workflow-security.yml"
   YAML_EXTENSIONS = %w[.yaml .yml].freeze
   MAX_SOURCE_BYTES = 1024 * 1024
   MAX_AST_NODES = 10_000
   MAX_SCALAR_BYTES = 128 * 1024
   MAX_NESTING = 100
+  MAX_CHECKED_YAML_FILES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:yaml_files)
+  MAX_CANDIDATE_BYTES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:candidate_bytes)
+  MAX_DIRECTORIES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:directories)
+  MAX_FILESYSTEM_ENTRIES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:filesystem_entries)
+  MAX_TRAVERSAL_DEPTH = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:traversal_depth)
+  MAX_YAML_DOCUMENTS = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:yaml_documents)
+  MAX_YAML_ALIASES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:yaml_aliases)
+  MAX_TOTAL_AST_NODES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:ast_nodes)
+  MAX_TOTAL_SCALAR_BYTES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:scalar_bytes)
+  MAX_ERRORS = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:errors)
+  MAX_LOCAL_ACTION_REFERENCES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:local_action_references)
+  MAX_RECURSIVE_MANIFESTS = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:recursive_manifests)
+  MAX_RECURSIVE_DEPTH = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:recursive_depth)
+  MAX_GIT_OBJECT_READS = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:git_object_reads)
+  MAX_GIT_OBJECT_BYTES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:git_object_bytes)
+  MAX_GIT_SUBPROCESSES = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:subprocesses)
+  MAX_WALL_SECONDS = WorkflowResourceBudget::DEFAULT_LIMITS.fetch(:wall_seconds)
   SHA_40 = /\A[0-9a-fA-F]{40}\z/
   SHA_256_IMAGE = /@sha256:[0-9a-fA-F]{64}\z/
   EXACT_VERSION = /\A[0-9]+\.[0-9]+\.[0-9]+\z/
@@ -1088,6 +1312,72 @@ class WorkflowSecurityChecker
   REMOTE_ACTION = /\A([^\/@\s]+)\/([^\/@\s]+)((?:\/[^\/@\s]+)*)@([^@\s]+)\z/
   ACTION_PATH_SEGMENT = /\A[A-Za-z0-9_.-]+\z/
   WINDOWS_RESERVED_PATH_SEGMENT = /\A(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\z)/i
+  ActionInputPolicy = Struct.new(:literal_values, :expression_values, keyword_init: true)
+  ActionPolicy = Struct.new(:sha, :annotation, :step_keys, :inputs, keyword_init: true)
+  APPROVED_ACTIONS = {
+    "actions/checkout" => ActionPolicy.new(
+      sha: "11d5960a326750d5838078e36cf38b85af677262",
+      annotation: "v4.4.0",
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "persist-credentials" => ActionInputPolicy.new(
+          literal_values: ["false"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze
+    ).freeze,
+    "dtolnay/rust-toolchain" => ActionPolicy.new(
+      sha: "683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+      annotation: "master",
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "toolchain" => ActionInputPolicy.new(
+          literal_values: ["1.100.0"].freeze,
+          expression_values: [].freeze
+        ).freeze,
+        "components" => ActionInputPolicy.new(
+          literal_values: ["rustfmt, clippy"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze
+    ).freeze,
+    "swatinem/rust-cache" => ActionPolicy.new(
+      sha: "d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+      annotation: "v2.9.3",
+      step_keys: %w[uses].freeze,
+      inputs: {}.freeze
+    ).freeze,
+    "pnpm/action-setup" => ActionPolicy.new(
+      sha: "b906affcce14559ad1aafd4ab0e942779e9f58b1",
+      annotation: "v4.3.0",
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "version" => ActionInputPolicy.new(
+          literal_values: ["12.9.0"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze
+    ).freeze,
+    "actions/setup-node" => ActionPolicy.new(
+      sha: "49933ea5288caeca8642d1e84afbd3f7d6820020",
+      annotation: "v4.4.0",
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "node-version" => ActionInputPolicy.new(
+          literal_values: ["24.22.3"].freeze,
+          expression_values: [].freeze
+        ).freeze,
+        "cache" => ActionInputPolicy.new(
+          literal_values: ["pnpm"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze
+    ).freeze
+  }.freeze
+  # No remote container image is needed by the checked-in workflows. Keep the
+  # same allowlist for workflow containers and image-fetching run commands.
+  APPROVED_CONTAINER_IMAGES = [].freeze
+  APPROVED_DOCKER_ACTIONS = {}.freeze
   RUNTIME_VERSION_RULES = {
     "actions/setup-node" => ["node-version", "setup-node runtime"],
     "dtolnay/rust-toolchain" => ["toolchain", "Rust toolchain"]
@@ -1097,6 +1387,15 @@ class WorkflowSecurityChecker
     "macos-latest" => "macos",
     "windows-latest" => "windows"
   }.freeze
+  # Reusable workflows run outside the ordinary job runner policy. Keep the
+  # production allowlist empty until a concrete workflow, commit, and complete
+  # caller input set have been reviewed together.
+  APPROVED_REUSABLE_WORKFLOWS = {}.freeze
+  REUSABLE_WORKFLOW_JOB_KEYS = %w[
+    concurrency if name needs permissions secrets strategy uses with
+  ].freeze
+  REUSABLE_WORKFLOW_PATH = /\A\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml\z/
+  REUSABLE_ONLY_JOB_KEYS = %w[secrets uses with].freeze
   # A run step inherits workflow, job, and step env entries. None of the
   # repository's commands needs a caller-supplied variable, so keep this empty
   # until a concrete name and exact value have been reviewed together.
@@ -1114,23 +1413,28 @@ class WorkflowSecurityChecker
   ].freeze
   CONTAINER_ENVIRONMENT_PREFIXES = %w[DOCKER_ CONTAINER_ CONTAINERS_ PODMAN_].freeze
 
-  attr_reader :errors, :local_action_references, :scanned_sources
+  attr_reader :errors, :local_action_references, :scanned_sources, :budget
 
-  SourceFile = Struct.new(:path, :label, :source, :workflow, keyword_init: true)
+  SourceFile = Struct.new(:path, :label, :source, :workflow, :candidate_size, :budgeted, keyword_init: true)
+  ScannedSource = Struct.new(:label, :digest, keyword_init: true)
 
-  def initialize(root, repository_directory: nil)
+  def initialize(root, repository_directory: nil, budget: WorkflowResourceBudget.new)
     @root = Pathname(root).expand_path
     @repository_directory = repository_directory
+    @budget = budget
     @errors = []
     @local_action_references = []
+    @scanned_sources = []
   end
 
   def check
     files = discover_yaml_sources(@root.join(".github"))
-    @scanned_sources = files
     check_sources(files)
     validate_pinned_tree(files)
 
+    errors
+  rescue WorkflowResourceBudget::Exceeded
+    @budget.fail_closed(errors)
     errors
   ensure
     @directories&.reverse_each { |directory| close_directory(directory.stream) }
@@ -1143,15 +1447,23 @@ class WorkflowSecurityChecker
     add_error(".github/workflows contains no workflow files") if require_workflow && workflows.empty?
 
     files.each do |file|
-      parsed = parse(file.path, file.source)
+      @budget.check!
+      source = source_for(file)
+      next unless source
+
+      @scanned_sources << ScannedSource.new(label: file.label, digest: Digest::SHA256.hexdigest(source))
+      parsed = parse(file.path, source)
       next unless parsed
 
-      check_common(parsed)
+      check_common(parsed, workflow: file.workflow)
       if file.workflow
         check_workflow(parsed)
       else
         check_action_metadata(parsed)
       end
+    ensure
+      source = nil
+      parsed = nil
     end
 
     errors
@@ -1162,7 +1474,7 @@ class WorkflowSecurityChecker
   ParsedYaml = Struct.new(:path, :label, :source, :lines, :root, keyword_init: true)
   LocalActionReference = Struct.new(:path, :label, :line, keyword_init: true)
   Directory = Struct.new(:path, :label, :components, :stream, :parent, :name, :fingerprint, keyword_init: true)
-  YamlFile = Struct.new(:path, :label, :components, :parent, :name, :fingerprint, :source, :workflow, keyword_init: true)
+  YamlFile = Struct.new(:path, :label, :components, :parent, :name, :fingerprint, :size, :workflow, keyword_init: true)
   RemoteActionReference = Struct.new(:owner, :repository, :path, :ref, keyword_init: true) do
     def canonical_identity
       # GitHub owner and repository lookup is ASCII case-insensitive. Action
@@ -1196,7 +1508,15 @@ class WorkflowSecurityChecker
   end
 
   def walk_directory(directory, handle, files)
-    handle.stream.each_child.to_a.sort_by(&:b).each do |name|
+    @budget.check!
+    names = []
+    handle.stream.each_child do |name|
+      @budget.consume(:filesystem_entries)
+      names << name
+    end
+    names.sort_by!(&:b)
+    names.each do |name|
+      @budget.check!
       components = handle.components + [name]
       path = directory.join(name)
       stat = lstat_entry(path, label_for(components))
@@ -1232,6 +1552,9 @@ class WorkflowSecurityChecker
       add_error("#{label} is not a directory")
       return
     end
+
+    @budget.observe(:traversal_depth, components.length)
+    @budget.consume(:directories)
 
     io = open_relative(parent, name, path, label, expected)
     return unless io
@@ -1274,8 +1597,8 @@ class WorkflowSecurityChecker
     return unless io
 
     opened = io.stat
-    source = read_yaml_file(path, io, opened)
-    return unless source
+    @budget.consume(:yaml_files)
+    @budget.consume(:candidate_bytes, opened.size)
 
     YamlFile.new(
       path: path,
@@ -1284,11 +1607,37 @@ class WorkflowSecurityChecker
       parent: parent,
       name: name,
       fingerprint: fingerprint(opened),
-      source: source,
+      size: opened.size,
       workflow: components.length == 2 && components.first == "workflows"
     )
   rescue SystemCallError => error
     report_filesystem_error(label, error)
+    nil
+  ensure
+    io&.close unless io&.closed?
+  end
+
+  def source_for(file)
+    unless file.is_a?(YamlFile)
+      unless file.budgeted
+        @budget.consume(:yaml_files)
+        @budget.consume(:candidate_bytes, file.candidate_size || file.source.bytesize)
+      end
+      return file.source
+    end
+
+    io = PosixOpenAt.open(file.parent.stream.fileno, file.name)
+    opened = io.stat
+    unless fingerprint(opened) == file.fingerprint
+      add_error("#{file.label} changed or was replaced while it was opened")
+      return
+    end
+    read_yaml_file(file.path, io, opened)
+  rescue Errno::ELOOP
+    report_symlink(file.label)
+    nil
+  rescue SystemCallError => error
+    report_filesystem_error(file.label, error)
     nil
   ensure
     io&.close unless io&.closed?
@@ -1430,8 +1779,9 @@ class WorkflowSecurityChecker
   class ResourceLimitedTreeBuilder < Psych::TreeBuilder
     # libyaml creates each scalar string before calling this handler. The source
     # limit bounds that parser-level work; the event limits stop AST growth.
-    def initialize
-      super
+    def initialize(budget)
+      super()
+      @budget = budget
       @node_count = 0
       @nesting = 0
       @event_line = 0
@@ -1448,6 +1798,7 @@ class WorkflowSecurityChecker
     end
 
     def start_document(version, tag_directives, implicit)
+      @budget.consume(:yaml_documents)
       count_node
       super
     end
@@ -1456,11 +1807,13 @@ class WorkflowSecurityChecker
       if value.bytesize > MAX_SCALAR_BYTES
         limit!("scalar exceeds #{MAX_SCALAR_BYTES} bytes")
       end
+      @budget.consume(:scalar_bytes, value.bytesize)
       count_node
       super
     end
 
     def alias(anchor)
+      @budget.consume(:yaml_aliases)
       count_node
       super
     end
@@ -1491,6 +1844,7 @@ class WorkflowSecurityChecker
 
     def count_node
       @node_count += 1
+      @budget.consume(:ast_nodes)
       limit!("AST exceeds #{MAX_AST_NODES} nodes") if @node_count > MAX_AST_NODES
     end
 
@@ -1512,8 +1866,8 @@ class WorkflowSecurityChecker
       return
     end
 
-    builder = ResourceLimitedTreeBuilder.new
-    Psych::Parser.new(builder).parse(source, label)
+    builder = ResourceLimitedTreeBuilder.new(@budget)
+    @budget.within_deadline { Psych::Parser.new(builder).parse(source, label) }
     stream = builder.root
 
     unless stream.children.length == 1
@@ -1578,14 +1932,15 @@ class WorkflowSecurityChecker
     end
   end
 
-  def check_common(parsed)
+  def check_common(parsed, workflow: false)
+    reusable_job_uses = workflow ? reusable_workflow_use_nodes(parsed.root) : []
     each_mapping(parsed.root) do |mapping|
       mapping_pairs(mapping).each do |key, value|
         next unless key.is_a?(Psych::Nodes::Scalar)
 
         case key.value
         when "uses"
-          check_uses(parsed, key, value)
+          check_uses(parsed, key, value) unless reusable_job_uses.include?(value.object_id)
         when "image"
           check_container_image(parsed, value)
         when "container"
@@ -1600,16 +1955,34 @@ class WorkflowSecurityChecker
       end
 
       check_runtime_version(parsed, mapping)
-      check_checkout_inputs(parsed, mapping)
+      check_approved_action_step(parsed, mapping)
+    end
+  end
+
+  def reusable_workflow_use_nodes(root)
+    jobs = mapping_value(root, "jobs")
+    return [] unless jobs.is_a?(Psych::Nodes::Mapping)
+
+    mapping_pairs(jobs).each_with_object([]) do |(_job_key, job), uses|
+      next unless job.is_a?(Psych::Nodes::Mapping)
+
+      node = mapping_value(job, "uses")
+      uses << node.object_id if node
     end
   end
 
   def check_workflow(parsed)
     root = parsed.root
     triggers = workflow_triggers(root)
-    risky = triggers & %w[pull_request_target workflow_run]
+    risky = triggers & %w[pull_request pull_request_target workflow_run]
+    if parsed.label == TRUSTED_PR_WORKFLOW
+      unless triggers == ["pull_request_target"]
+        add_error("#{parsed.label} must use only pull_request_target")
+      end
+      risky -= ["pull_request_target"]
+    end
     unless risky.empty?
-      add_error("#{parsed.label} uses #{risky.join(' or ')}; add a narrowly scoped policy before enabling this trigger")
+      add_error("#{parsed.label} uses #{risky.join(' or ')}; candidate-controlled pull-request execution is not allowed")
     end
 
     permissions = mapping_value(root, "permissions")
@@ -1626,28 +1999,40 @@ class WorkflowSecurityChecker
     return unless jobs.is_a?(Psych::Nodes::Mapping)
 
     mapping_pairs(jobs).each do |job_key, job|
-      next unless job_key.is_a?(Psych::Nodes::Scalar) && job.is_a?(Psych::Nodes::Mapping)
+      next unless job_key.is_a?(Psych::Nodes::Scalar)
+
+      unless job.is_a?(Psych::Nodes::Mapping)
+        add_node_error(parsed, job, "job #{job_key.value.inspect} must be a mapping")
+        next
+      end
 
       job_permissions = mapping_value(job, "permissions")
       if job_permissions
         check_job_permissions(parsed, job_permissions, "job #{job_key.value.inspect}")
       end
 
-      check_job_run_steps(parsed, job_key, job, workflow_environment, workflow_defaults)
+      if mapping_value(job, "uses")
+        check_reusable_workflow_job(parsed, job_key, job)
+      else
+        check_ordinary_job(parsed, job_key, job, workflow_environment, workflow_defaults)
+      end
     end
   end
 
-  def check_job_run_steps(parsed, job_key, job, workflow_environment, workflow_defaults)
+  def check_ordinary_job(parsed, job_key, job, workflow_environment, workflow_defaults)
     location = "job #{job_key.value.inspect}"
+    mapping_pairs(job).each do |key, _value|
+      next unless key.is_a?(Psych::Nodes::Scalar) && REUSABLE_ONLY_JOB_KEYS.include?(key.value)
+
+      add_node_error(parsed, key, "#{location} mixes reusable-workflow key #{key.value.inspect} with an ordinary job")
+    end
+
+    runner_os = runner_os(parsed, mapping_value(job, "runs-on"), location)
     job_environment = read_environment(parsed, mapping_value(job, "env"), location)
     job_defaults = read_run_defaults(parsed, mapping_value(job, "defaults"), location)
     steps = mapping_value(job, "steps")
     return unless steps.is_a?(Psych::Nodes::Sequence)
 
-    run_steps = steps.children.select do |step|
-      step.is_a?(Psych::Nodes::Mapping) && mapping_value(step, "run")
-    end
-    runner_os = runner_os(parsed, mapping_value(job, "runs-on"), location) unless run_steps.empty?
     container = mapping_value(job, "container")
     effective_defaults = workflow_defaults.merge(job_defaults)
 
@@ -1674,6 +2059,118 @@ class WorkflowSecurityChecker
       check_effective_shell(parsed, run, shell, runner_os, !container.nil?, step_location)
       check_working_directory(parsed, working_directory, step_location) if working_directory
     end
+  end
+
+  def check_reusable_workflow_job(parsed, job_key, job)
+    location = "job #{job_key.value.inspect}"
+    mapping_pairs(job).each do |key, _value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+      next if REUSABLE_WORKFLOW_JOB_KEYS.include?(key.value)
+
+      add_node_error(parsed, key, "#{location} reusable workflow contains unsupported key #{key.value.inspect}")
+    end
+
+    uses = mapping_value(job, "uses")
+    workflow = reusable_workflow_reference(uses)
+    unless workflow
+      add_node_error(parsed, uses, "#{location} must use a statically identified remote reusable workflow")
+      return
+    end
+
+    identity = workflow.canonical_identity
+    policy = approved_reusable_workflows[identity]
+    unless policy && workflow.ref == policy.fetch(:sha)
+      add_node_error(
+        parsed,
+        uses,
+        "#{location} reusable workflow #{identity}@#{workflow.ref} is outside the approved identity and SHA policy"
+      )
+      return
+    end
+
+    check_reusable_permissions(parsed, job, policy, location)
+    check_reusable_secrets(parsed, job, policy, location)
+    check_reusable_inputs(parsed, job, policy, location)
+  end
+
+  def reusable_workflow_reference(node)
+    return unless node.is_a?(Psych::Nodes::Scalar)
+
+    reference = remote_action_reference(node.value)
+    return unless reference&.path && REUSABLE_WORKFLOW_PATH.match?(reference.path)
+    return unless SHA_40.match?(reference.ref)
+
+    reference
+  end
+
+  def approved_reusable_workflows
+    APPROVED_REUSABLE_WORKFLOWS
+  end
+
+  def check_reusable_permissions(parsed, job, policy, location)
+    permissions = mapping_value(job, "permissions")
+    unless permissions
+      return if policy.fetch(:inherit_permissions, false)
+
+      add_node_error(parsed, job, "#{location} reusable workflow must declare approved permissions instead of inheriting them")
+      return
+    end
+
+    check_reusable_mapping(
+      parsed,
+      permissions,
+      policy.fetch(:permissions, {}),
+      "#{location} reusable workflow permissions"
+    )
+  end
+
+  def check_reusable_secrets(parsed, job, policy, location)
+    secrets = mapping_value(job, "secrets")
+    approved = policy.fetch(:secrets, {})
+    return if secrets.nil? && approved.empty?
+
+    if secrets.is_a?(Psych::Nodes::Scalar) && secrets.value == "inherit"
+      return if policy.fetch(:inherit_secrets, false)
+
+      add_node_error(parsed, secrets, "#{location} reusable workflow must not inherit caller secrets")
+      return
+    end
+
+    check_reusable_mapping(
+      parsed,
+      secrets,
+      approved,
+      "#{location} reusable workflow secrets"
+    )
+  end
+
+  def check_reusable_inputs(parsed, job, policy, location)
+    inputs = mapping_value(job, "with")
+    approved = policy.fetch(:with, {})
+    return if inputs.nil? && approved.empty?
+
+    check_reusable_mapping(parsed, inputs, approved, "#{location} reusable workflow inputs")
+  end
+
+  def check_reusable_mapping(parsed, node, approved, location)
+    unless node.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, node, "#{location} must be a mapping that exactly matches the approved policy")
+      return
+    end
+
+    actual = {}
+    valid = true
+    mapping_pairs(node).each do |key, value|
+      unless key.is_a?(Psych::Nodes::Scalar) && value.is_a?(Psych::Nodes::Scalar)
+        add_node_error(parsed, value, "#{location} names and values must be static scalars")
+        valid = false
+        next
+      end
+      actual[key.value] = value.value
+    end
+    return if valid && actual == approved
+
+    add_node_error(parsed, node, "#{location} must exactly match the approved policy")
   end
 
   def read_run_defaults(parsed, defaults, location)
@@ -1768,9 +2265,10 @@ class WorkflowSecurityChecker
   end
 
   def check_declared_shell(parsed, shell, location)
-    unless shell.is_a?(Psych::Nodes::Scalar) && shell.value == "bash"
+    approved = shell.is_a?(Psych::Nodes::Scalar) && ["bash", "/bin/sh -eu {0}"].include?(shell.value)
+    unless approved
       value = shell.is_a?(Psych::Nodes::Scalar) ? shell.value.inspect : shell.class.name
-      add_node_error(parsed, shell, "#{location} uses unapproved shell #{value}; only the built-in bash shell is allowed")
+      add_node_error(parsed, shell, "#{location} uses unapproved shell #{value}")
     end
   end
 
@@ -1966,6 +2464,7 @@ class WorkflowSecurityChecker
         return
       end
 
+      @budget.consume(:local_action_references)
       @local_action_references << LocalActionReference.new(
         path: path,
         label: parsed.label,
@@ -1978,6 +2477,10 @@ class WorkflowSecurityChecker
       image = reference.delete_prefix("docker://")
       unless SHA_256_IMAGE.match?(image)
         add_node_error(parsed, value, "docker action must use an immutable sha256 digest: #{reference}")
+        return
+      end
+      unless APPROVED_DOCKER_ACTIONS.key?(image)
+        add_node_error(parsed, value, "docker action is not approved: #{reference}")
       end
       return
     end
@@ -1993,9 +2496,103 @@ class WorkflowSecurityChecker
       return
     end
 
-    return if version_annotation?(parsed, key, value)
+    policy = APPROVED_ACTIONS[action.canonical_identity]
+    unless policy
+      add_node_error(parsed, value, "action identity is not approved: #{action.canonical_identity}")
+      return
+    end
 
-    add_node_error(parsed, value, "pinned action needs an adjacent version comment")
+    unless action.ref == policy.sha
+      add_node_error(
+        parsed,
+        value,
+        "#{action.canonical_identity} must use approved commit SHA #{policy.sha}"
+      )
+      return
+    end
+
+    annotations = version_annotations(parsed, key, value)
+    if annotations.empty?
+      add_node_error(parsed, value, "pinned action needs an adjacent version comment")
+    elsif annotations != [policy.annotation]
+      add_node_error(
+        parsed,
+        value,
+        "#{action.canonical_identity} version annotation must be exactly #{policy.annotation.inspect}"
+      )
+    end
+  end
+
+  def check_approved_action_step(parsed, mapping)
+    uses = mapping_value(mapping, "uses")
+    return unless uses.is_a?(Psych::Nodes::Scalar)
+
+    action = remote_action_reference(uses.value)
+    return unless action
+
+    identity = action.canonical_identity
+    policy = APPROVED_ACTIONS[identity]
+    return unless policy
+
+    mapping_pairs(mapping).each do |key, _value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+      next if policy.step_keys.include?(key.value)
+
+      add_node_error(parsed, key, "#{identity} step contains unsupported key #{key.value.inspect}")
+    end
+
+    with = mapping_value(mapping, "with")
+    if policy.inputs.empty?
+      return unless with
+
+      add_node_error(parsed, with, "#{identity} does not allow a with mapping")
+      return
+    end
+
+    unless with.is_a?(Psych::Nodes::Mapping)
+      add_required_action_inputs_error(parsed, uses, identity, policy)
+      return
+    end
+
+    mapping_pairs(with).each do |key, _value|
+      next if key.is_a?(Psych::Nodes::Scalar) && policy.inputs.key?(key.value)
+
+      name = key.is_a?(Psych::Nodes::Scalar) ? key.value.inspect : "a non-scalar name"
+      add_node_error(parsed, key, "#{identity} input #{name} is not allowed")
+    end
+
+    valid = policy.inputs.all? do |name, input_policy|
+      input = mapping_value(with, name)
+      unless input.is_a?(Psych::Nodes::Scalar)
+        next false
+      end
+
+      if input.value.include?("${{")
+        if input_policy.expression_values.include?(input.value)
+          true
+        else
+          add_node_error(parsed, input, "#{identity} input #{name.inspect} uses an unapproved expression")
+          false
+        end
+      else
+        input_policy.literal_values.include?(input.value)
+      end
+    end
+
+    add_required_action_inputs_error(parsed, uses, identity, policy) unless valid
+  end
+
+  def add_required_action_inputs_error(parsed, node, identity, policy)
+    if identity == "actions/checkout"
+      add_node_error(parsed, node, "actions/checkout must set only persist-credentials: false")
+      return
+    end
+
+    summary = policy.inputs.map do |name, input_policy|
+      value = input_policy.literal_values.first || input_policy.expression_values.first
+      "#{name}: #{value.inspect}"
+    end.join(", ")
+    add_node_error(parsed, node, "#{identity} must set exactly #{summary}")
   end
 
   def self_repository_action_path(reference)
@@ -2008,39 +2605,6 @@ class WorkflowSecurityChecker
     return unless segments.all? { |segment| safe_action_path_segment?(segment) }
 
     segments.join("/")
-  end
-
-  def check_checkout_inputs(parsed, mapping)
-    uses = mapping_value(mapping, "uses")
-    return unless uses.is_a?(Psych::Nodes::Scalar)
-
-    action = remote_action_reference(uses.value)
-    return unless action&.canonical_identity == "actions/checkout"
-
-    mapping_pairs(mapping).each do |key, _value|
-      next unless key.is_a?(Psych::Nodes::Scalar)
-      next if %w[uses with].include?(key.value)
-
-      add_node_error(parsed, key, "actions/checkout step contains unsupported key #{key.value.inspect}")
-    end
-
-    with = mapping_value(mapping, "with")
-    unless with.is_a?(Psych::Nodes::Mapping)
-      add_node_error(parsed, uses, "actions/checkout must set only persist-credentials: false")
-      return
-    end
-
-    mapping_pairs(with).each do |key, _value|
-      unless key.is_a?(Psych::Nodes::Scalar) && key.value == "persist-credentials"
-        name = key.is_a?(Psych::Nodes::Scalar) ? key.value.inspect : "a non-scalar name"
-        add_node_error(parsed, key, "actions/checkout input #{name} is not allowed")
-      end
-    end
-
-    persist_credentials = mapping_value(with, "persist-credentials")
-    return if persist_credentials.is_a?(Psych::Nodes::Scalar) && persist_credentials.value == "false"
-
-    add_node_error(parsed, uses, "actions/checkout must set only persist-credentials: false")
   end
 
   def check_checkout_sequence(parsed, steps)
@@ -2066,21 +2630,26 @@ class WorkflowSecurityChecker
     end
   end
 
-  def version_annotation?(parsed, key, value)
+  def version_annotations(parsed, key, value)
+    annotations = []
     previous_line = key.start_line - 1
     if previous_line >= 0
       current_indent = parsed.lines.fetch(key.start_line, "")[/\A */].length
       text = parsed.lines.fetch(previous_line, "").delete_suffix("\n").delete_suffix("\r")
       match = /\A( *)#(.*)\z/.match(text)
-      return true if match && match[1].length == current_indent && version_annotation_text?(match[2])
+      if match && match[1].length == current_indent && version_annotation_text?(match[2])
+        annotations << match[2].strip
+      end
     end
 
     line_positions = [[key.start_line, 0], [value.start_line, 0]]
     line_positions << [value.end_line, value.end_column] unless BLOCK_SCALAR_STYLES.include?(value.style)
-    line_positions.uniq.any? do |line_number, start_column|
+    line_positions.group_by(&:first).each do |line_number, positions|
+      start_column = positions.map(&:last).min
       comment = yaml_comment(parsed.lines.fetch(line_number, ""), start_column)
-      comment && version_annotation_text?(comment)
+      annotations << comment.strip if comment && version_annotation_text?(comment)
     end
+    annotations
   end
 
   def version_annotation_text?(text)
@@ -2130,7 +2699,12 @@ class WorkflowSecurityChecker
 
     image = value.value.strip
     return if image == "Dockerfile" || image.start_with?("./")
-    return if SHA_256_IMAGE.match?(image)
+    if SHA_256_IMAGE.match?(image)
+      return if APPROVED_CONTAINER_IMAGES.include?(image)
+
+      add_node_error(parsed, value, "container image is not approved: #{image}")
+      return
+    end
 
     add_node_error(parsed, value, "container image must use an immutable sha256 digest: #{image}")
   end
@@ -2185,7 +2759,7 @@ class WorkflowSecurityChecker
     # `defaults.run` is a mapping. Only scalar `run` values execute commands.
     return unless value.is_a?(Psych::Nodes::Scalar)
 
-    RunCommandScanner.new(SHA_256_IMAGE).scan(value.value).each do |message|
+    RunCommandScanner.new(SHA_256_IMAGE, APPROVED_CONTAINER_IMAGES).scan(value.value).each do |message|
       add_node_error(parsed, value, message)
     end
   end
@@ -2231,14 +2805,15 @@ class WorkflowSecurityChecker
   end
 
   def add_error(message)
+    @budget.consume(:errors)
     @errors << message
   end
 end
 
-# GitHub selects workflow files from the checked-out commit. The index and
-# worktree are mutable process state, so the repository check parses blobs from
-# HEAD first, then requires the real index and the descriptor-pinned worktree
-# scan to agree with that commit.
+# Parse workflow and local-action blobs from an immutable commit. The ordinary
+# repository mode also requires the index and descriptor-pinned worktree to
+# agree with HEAD. The pull-request gate uses object-only mode with a temporary
+# bare repository and never gives candidate paths to the filesystem scanner.
 class RepositoryWorkflowSecurityChecker
   GIT = "/usr/bin/git"
   GIT_PATHSPEC = ":(literal).github"
@@ -2262,63 +2837,345 @@ class RepositoryWorkflowSecurityChecker
     "-c", "diff.trustExitCode=false"
   ].freeze
 
-  attr_reader :errors
+  class BatchGitObjectReader
+    class Error < StandardError; end
 
-  def initialize(root)
+    HEADER_LIMIT = 512
+
+    def initialize(command, budget)
+      @budget = budget
+      @budget.consume(:subprocesses)
+      @stdin, @stdout, @stderr, @wait_thread = Open3.popen3(
+        SAFE_ENV,
+        *command,
+        unsetenv_others: true
+      )
+      @stdin.binmode
+      @stdout.binmode
+      @stderr.binmode
+      @buffer = +"".b
+      @blob_info = {}
+      @closed = false
+    rescue SystemCallError => error
+      raise Error, "could not start bounded git cat-file: #{error.message}"
+    end
+
+    def read_blob(object)
+      object_id, type, size = blob_info(object)
+      return [size, +"".b] if size > WorkflowSecurityChecker::MAX_SOURCE_BYTES
+
+      write_command("contents #{object}\n")
+      content_id, content_type, content_size = parse_header(read_line)
+      unless [content_id, content_type, content_size] == [object_id, type, size]
+        raise Error, "Git returned inconsistent metadata for object #{object.inspect}"
+      end
+      content = read_exact(size)
+      terminator = read_exact(1)
+      raise Error, "Git returned an unterminated object #{object.inspect}" unless terminator == "\n"
+
+      [size, content]
+    end
+
+    def blob_size(object)
+      if @blob_info.key?(object)
+        size = @blob_info.fetch(object).last
+        @budget.consume(:git_object_reads)
+        @budget.consume(:git_object_bytes, size)
+        return size
+      end
+
+      blob_info(object).last
+    end
+
+    def object_type(object)
+      @budget.consume(:git_object_reads)
+      info = request_info(object)
+      info && info[1]
+    end
+
+    def close
+      return if @closed
+
+      @closed = true
+      @stdin.close unless @stdin.closed?
+      wait_for_exit
+    rescue IOError, SystemCallError
+      nil
+    ensure
+      @stdout&.close unless @stdout&.closed?
+      @stderr&.close unless @stderr&.closed?
+    end
+
+    private
+
+    def blob_info(object)
+      return @blob_info.fetch(object) if @blob_info.key?(object)
+
+      @budget.consume(:git_object_reads)
+      info = request_info(object)
+      raise Error, "Git object #{object.inspect} is missing" unless info
+
+      object_id, type, size = info
+      raise Error, "Git object #{object.inspect} has type #{type.inspect}, expected blob" unless type == "blob"
+
+      @budget.consume(:git_object_bytes, size)
+      @blob_info[object] = [object_id, type, size]
+    end
+
+    def request_info(object)
+      write_command("info #{object}\n")
+      line = read_line
+      return if line == "#{object} missing\n"
+
+      parse_header(line)
+    end
+
+    def parse_header(line)
+      match = /\A([0-9a-f]{40,64}) ([a-z]+) ([0-9]+)\n\z/.match(line)
+      raise Error, "Git returned invalid cat-file metadata" unless match
+
+      size = Integer(match[3], 10)
+      [match[1], match[2], size]
+    rescue ArgumentError
+      raise Error, "Git returned an invalid object size"
+    end
+
+    def write_command(command)
+      offset = 0
+      while offset < command.bytesize
+        @budget.check!
+        ready = IO.select(nil, [@stdin], nil, @budget.remaining_seconds)
+        unless ready
+          @budget.check!
+          next
+        end
+
+        written = @stdin.write_nonblock(command.byteslice(offset..), exception: false)
+        next if written == :wait_writable
+
+        offset += written
+      end
+      @stdin.flush
+    rescue Errno::EPIPE, IOError => error
+      raise Error, "git cat-file closed its input: #{error.message}"
+    end
+
+    def read_line
+      loop do
+        if (newline = @buffer.index("\n"))
+          raise Error, "Git cat-file metadata exceeds #{HEADER_LIMIT} bytes" if newline + 1 > HEADER_LIMIT
+
+          return @buffer.slice!(0, newline + 1)
+        end
+        raise Error, "Git cat-file metadata exceeds #{HEADER_LIMIT} bytes" if @buffer.bytesize >= HEADER_LIMIT
+
+        read_more
+      end
+    end
+
+    def read_exact(length)
+      output = +"".b
+      while output.bytesize < length
+        if @buffer.empty?
+          read_more([16 * 1024, length - output.bytesize].min)
+        end
+        take = [length - output.bytesize, @buffer.bytesize].min
+        output << @buffer.slice!(0, take)
+      end
+      output
+    end
+
+    def read_more(max_length = 16 * 1024)
+      loop do
+        @budget.check!
+        ready = IO.select([@stdout], nil, nil, @budget.remaining_seconds)
+        unless ready
+          @budget.check!
+          next
+        end
+
+        chunk = @stdout.read_nonblock(max_length, exception: false)
+        raise Error, "git cat-file ended unexpectedly: #{stderr_detail}" if chunk.nil?
+        next if chunk == :wait_readable
+
+        @budget.consume(:git_output_bytes, chunk.bytesize)
+        @buffer << chunk
+        return
+      end
+    end
+
+    def stderr_detail
+      detail = @stderr.read_nonblock(1024, exception: false)
+      return "no diagnostic" unless detail.is_a?(String) && !detail.empty?
+
+      detail.lines.first.to_s.strip
+    rescue IOError
+      "no diagnostic"
+    end
+
+    def wait_for_exit
+      return unless @wait_thread&.alive?
+
+      remaining = 0.2
+      unless @budget.failed?
+        begin
+          remaining = [@budget.remaining_seconds, remaining].min
+        rescue WorkflowResourceBudget::Exceeded
+          remaining = 0.2
+        end
+      end
+      @wait_thread.join(remaining)
+      return unless @wait_thread.alive?
+
+      Process.kill("TERM", @wait_thread.pid)
+      @wait_thread.join(0.2)
+      return unless @wait_thread.alive?
+
+      Process.kill("KILL", @wait_thread.pid)
+      @wait_thread.join(0.2)
+    rescue Errno::ESRCH
+      nil
+    end
+  end
+
+  CommittedYamlFile = Struct.new(:path, :label, :object, :workflow, :size, :budgeted, keyword_init: true)
+
+  attr_reader :errors, :budget
+
+  def initialize(root, git_dir: nil, commit: nil, object_only: false, budget: WorkflowResourceBudget.new)
     @root = Pathname(root).expand_path
+    @budget = budget
+    @requested_git_dir = git_dir && Pathname(git_dir).expand_path
+    @requested_commit = commit
+    @object_only = object_only
     @errors = []
   end
 
   def check
-    pin_repository_root
-    return errors unless prepare_repository
+    if @object_only
+      return errors unless prepare_object_repository
+    else
+      pin_repository_root
+      return errors unless prepare_repository
+    end
 
     sources = committed_yaml_sources
     local_actions = []
     if sources
-      committed_checker = WorkflowSecurityChecker.new(@root, repository_directory: method(:committed_directory?))
-      committed_checker.check_sources(sources)
+      committed_checker = WorkflowSecurityChecker.new(
+        @root,
+        repository_directory: method(:committed_directory?),
+        budget: @budget
+      )
+      sources.each do |entry|
+        source, size = read_blob(entry.object, entry.label)
+        next unless source
+
+        committed_checker.check_sources(
+          [WorkflowSecurityChecker::SourceFile.new(
+            path: entry.path,
+            label: entry.label,
+            source: source,
+            workflow: entry.workflow,
+            candidate_size: size,
+            budgeted: entry.budgeted
+          )],
+          require_workflow: false
+        )
+        source = nil
+      end
+      committed_checker.check_sources([], require_workflow: true) if sources.none?(&:workflow)
+      committed_sources = committed_checker.scanned_sources.dup
       validate_committed_local_actions(committed_checker)
       errors.concat(committed_checker.errors)
       local_actions = committed_checker.local_action_references
     end
 
-    check_index_agreement(local_actions)
-    worktree_checker = WorkflowSecurityChecker.new(@root, repository_directory: method(:committed_directory?))
-    errors.concat(worktree_checker.check)
-    compare_worktree_sources(sources, worktree_checker.scanned_sources) if sources
-    validate_repository_root
+    unless @object_only
+      check_index_agreement(local_actions)
+      worktree_checker = WorkflowSecurityChecker.new(
+        @root,
+        repository_directory: method(:committed_directory?),
+        budget: @budget
+      )
+      errors.concat(worktree_checker.check)
+      if @budget.failed?
+        @budget.fail_closed(errors)
+        return errors
+      end
+      compare_worktree_sources(committed_sources, worktree_checker.scanned_sources) if sources
+      validate_repository_root
+    end
     errors.uniq!
     errors
+  rescue WorkflowResourceBudget::Exceeded
+    @budget.fail_closed(errors)
+    errors
   rescue SystemCallError => error
-    errors << "repository could not be inspected safely: #{error.message}"
+    add_error("repository could not be inspected safely: #{error.message}")
     errors
   ensure
+    @object_reader&.close
     @root_directory&.close
   end
 
   private
 
+  def prepare_object_repository
+    unless @requested_git_dir && @requested_commit
+      errors << "object-only workflow check requires a Git directory and commit"
+      return false
+    end
+    unless File.executable?(GIT)
+      errors << "trusted Git executable is unavailable at #{GIT}"
+      return false
+    end
+    unless /\A[0-9a-f]{40,64}\z/.match?(@requested_commit)
+      errors << "candidate commit is not an immutable object name"
+      return false
+    end
+
+    git_dir_lstat = @requested_git_dir.lstat
+    unless git_dir_lstat.directory? && !git_dir_lstat.symlink?
+      errors << "candidate Git directory is not a trusted directory"
+      return false
+    end
+
+    @git_dir = @requested_git_dir
+    head_output, status = git("rev-parse", "--verify", "#{@requested_commit}^{commit}")
+    return git_failure("resolve candidate commit", head_output, status) unless status.success?
+
+    @head = head_output.chomp
+    unless @head == @requested_commit.downcase
+      errors << "candidate commit resolved to a different object"
+      return false
+    end
+    true
+  rescue SystemCallError => error
+    errors << "candidate Git directory could not be inspected safely: #{error.message}"
+    false
+  end
+
   def pin_repository_root
     root_lstat = @root.lstat
     if root_lstat.symlink?
-      errors << "repository root is a symlink"
+      add_error("repository root is a symlink")
       return
     end
     unless root_lstat.directory?
-      errors << "repository root is not a directory"
+      add_error("repository root is not a directory")
       return
     end
 
     @root_directory = Dir.open(@root.to_s)
     @root_fingerprint = fingerprint(directory_stat(@root_directory))
-    errors << "repository root changed while it was opened" unless fingerprint(root_lstat) == @root_fingerprint
+    add_error("repository root changed while it was opened") unless fingerprint(root_lstat) == @root_fingerprint
   end
 
   def prepare_repository
     return false unless @root_directory && errors.empty?
     unless File.executable?(GIT)
-      errors << "trusted Git executable is unavailable at #{GIT}"
+      add_error("trusted Git executable is unavailable at #{GIT}")
       return false
     end
 
@@ -2331,7 +3188,7 @@ class RepositoryWorkflowSecurityChecker
 
     @head = head_output.chomp
     unless /\A[0-9a-f]{40,64}\z/.match?(@head)
-      errors << "Git returned an invalid HEAD object name"
+      add_error("Git returned an invalid HEAD object name")
       return false
     end
     true
@@ -2347,142 +3204,165 @@ class RepositoryWorkflowSecurityChecker
 
       match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64})\t(.*)\z/m.match(record)
       unless match
-        errors << "HEAD contains an unparseable .github tree entry"
+        add_error("HEAD contains an unparseable .github tree entry")
         next
       end
 
       mode, type, object, path = match.captures
       unless path == ".github" || path.start_with?(".github/")
-        errors << "HEAD returned an entry outside .github: #{path.dump}"
+        add_error("HEAD returned an entry outside .github: #{path.dump}")
         next
       end
       unless type == "blob" && %w[100644 100755].include?(mode)
-        errors << "#{path.dump} has unsupported Git mode #{mode} and type #{type}"
+        add_error("#{path.dump} has unsupported Git mode #{mode} and type #{type}")
         next
       end
       next unless path.end_with?(".yaml", ".yml")
 
-      source = read_blob(object, path)
-      next unless source
-
       components = path.split("/", -1)
-      sources << WorkflowSecurityChecker::SourceFile.new(
+      sources << CommittedYamlFile.new(
         path: @root.join(path),
         label: path,
-        source: source,
+        object: object,
         workflow: components.length == 3 && components[0] == ".github" && components[1] == "workflows"
       )
     end
-    sources.sort_by { |source| source.label.b }
+    sources.sort_by! { |source| source.label.b }
+    sources.each do |source|
+      source.size = object_reader.blob_size(source.object)
+      @budget.consume(:yaml_files)
+      @budget.consume(:candidate_bytes, source.size)
+      source.budgeted = true
+    end
+    sources
+  rescue BatchGitObjectReader::Error => error
+    add_error("could not preflight HEAD YAML blobs: #{error.message}")
+    nil
   end
 
   def read_blob(object, path)
-    size_output, status = git("cat-file", "-s", object)
-    return git_failure("read #{path.dump} blob size", size_output, status) unless status.success?
-
-    size = Integer(size_output, 10)
+    size, output = object_reader.read_blob(object)
     if size > WorkflowSecurityChecker::MAX_SOURCE_BYTES
-      return "x" * (WorkflowSecurityChecker::MAX_SOURCE_BYTES + 1)
+      return ["x" * (WorkflowSecurityChecker::MAX_SOURCE_BYTES + 1), size]
     end
 
-    output, status = git("cat-file", "blob", object)
-    return git_failure("read #{path.dump} from HEAD", output, status) unless status.success?
     unless output.bytesize == size
-      errors << "#{path.dump} changed while its HEAD blob was read"
+      add_error("#{path.dump} changed while its HEAD blob was read")
       return
     end
-    output
-  rescue ArgumentError
-    errors << "Git returned an invalid blob size for #{path.dump}"
+    [output, size]
+  rescue BatchGitObjectReader::Error => error
+    add_error("could not read #{path.dump} from HEAD: #{error.message}")
     nil
   end
 
   def committed_directory?(path)
     return true if path == "."
 
-    @committed_directories ||= {}
-    return @committed_directories.fetch(path) if @committed_directories.key?(path)
+    object_reader.object_type("#{@head}:#{path}") == "tree"
+  rescue BatchGitObjectReader::Error => error
+    add_error("could not inspect committed directory #{path.dump}: #{error.message}")
+    false
+  end
 
-    output, status = git("cat-file", "-t", "#{@head}:#{path}")
-    @committed_directories[path] = status.success? && output == "tree\n"
+  def object_reader
+    @object_reader ||= BatchGitObjectReader.new(
+      [
+        GIT,
+        "--no-pager",
+        *GIT_CONFIG,
+        "--git-dir=#{@git_dir}",
+        "--work-tree=#{@root}",
+        "cat-file",
+        "--batch-command"
+      ],
+      @budget
+    )
   end
 
   def validate_committed_local_actions(checker)
     checked_paths = {}
-    index = 0
-    while index < checker.local_action_references.length
-      action = checker.local_action_references.fetch(index)
-      index += 1
-      next if checked_paths[action.path]
+    reference_index = 0
+    depth = 0
 
-      checked_paths[action.path] = true
-      label = action.path.empty? ? "$/" : "$/#{action.path}"
-      unless action.path.empty?
-        entry = head_tree_entry(action.path)
-        if entry.nil?
-          errors << "#{action.label}:#{action.line} local action #{label} does not exist in the workflow commit"
-          next
-        end
-        unless entry[0] == "040000" && entry[1] == "tree"
-          errors << "#{action.label}:#{action.line} local action #{label} is not a directory in the workflow commit"
-          next
-        end
-      end
+    while reference_index < checker.local_action_references.length
+      references = checker.local_action_references[reference_index..]
+      reference_index = checker.local_action_references.length
+      pending = references.reject { |action| checked_paths.key?(action.path) }
+      pending.each { |action| checked_paths[action.path] = true }
+      next if pending.empty?
 
-      entries = head_tree_entries(action.path)
+      depth += 1
+      @budget.observe(:recursive_depth, depth)
+      pending.each { @budget.consume(:recursive_manifests) }
+      entries = head_tree_entries_for(pending.map(&:path))
       next unless entries
 
-      entries.each do |mode, type, _object, path|
-        if mode == "120000"
-          errors << "#{action.label}:#{action.line} local action #{label} contains symlink #{path.dump}"
-        elsif mode == "160000" || type == "commit"
-          errors << "#{action.label}:#{action.line} local action #{label} contains nested repository #{path.dump}"
+      pending.each do |action|
+        label = action.path.empty? ? "$/" : "$/#{action.path}"
+        unless action.path.empty?
+          type = object_reader.object_type("#{@head}:#{action.path}")
+          if type.nil?
+            add_error("#{action.label}:#{action.line} local action #{label} does not exist in the workflow commit")
+            next
+          end
+          unless type == "tree"
+            add_error("#{action.label}:#{action.line} local action #{label} is not a directory in the workflow commit")
+            next
+          end
         end
-      end
 
-      manifests = %w[action.yml action.yaml].each_with_object([]) do |name, found|
-        path = action.path.empty? ? name : "#{action.path}/#{name}"
-        entry = head_tree_entry(path)
-        found << [path, entry] if entry
-      end
-      if manifests.empty?
-        errors << "#{action.label}:#{action.line} local action #{label} has no action.yml or action.yaml in the workflow commit"
-      elsif manifests.length > 1
-        errors << "#{action.label}:#{action.line} local action #{label} has both action.yml and action.yaml"
-      elsif !%w[100644 100755].include?(manifests.first[1][0]) || manifests.first[1][1] != "blob"
-        errors << "#{action.label}:#{action.line} local action manifest #{manifests.first[0].dump} is not a regular file"
-      else
-        manifest_path, manifest_entry = manifests.first
-        source = read_blob(manifest_entry[2], manifest_path)
-        if source
+        prefix = action.path.empty? ? "" : "#{action.path}/"
+        action_entries = entries.select { |_mode, _type, _object, path| path.start_with?(prefix) }
+        action_entries.each do |mode, type, _object, path|
+          if mode == "120000"
+            add_error("#{action.label}:#{action.line} local action #{label} contains symlink #{path.dump}")
+          elsif mode == "160000" || type == "commit"
+            add_error("#{action.label}:#{action.line} local action #{label} contains nested repository #{path.dump}")
+          end
+        end
+
+        manifests = %w[action.yml action.yaml].each_with_object([]) do |name, found|
+          path = "#{prefix}#{name}"
+          entry = action_entries.find { |_mode, _type, _object, candidate| candidate == path }
+          found << [path, entry] if entry
+        end
+        if manifests.empty?
+          add_error("#{action.label}:#{action.line} local action #{label} has no action.yml or action.yaml in the workflow commit")
+        elsif manifests.length > 1
+          add_error("#{action.label}:#{action.line} local action #{label} has both action.yml and action.yaml")
+        elsif !%w[100644 100755].include?(manifests.first[1][0]) || manifests.first[1][1] != "blob"
+          add_error("#{action.label}:#{action.line} local action manifest #{manifests.first[0].dump} is not a regular file")
+        else
+          manifest_path, manifest_entry = manifests.first
+          manifest_size = object_reader.blob_size(manifest_entry[2])
+          @budget.consume(:yaml_files)
+          @budget.consume(:candidate_bytes, manifest_size)
+          source, size = read_blob(manifest_entry[2], manifest_path)
+          next unless source
+
           checker.check_sources(
             [WorkflowSecurityChecker::SourceFile.new(
               path: @root.join(manifest_path),
               label: manifest_path,
               source: source,
-              workflow: false
+              workflow: false,
+              candidate_size: size,
+              budgeted: true
             )],
             require_workflow: false
           )
+          source = nil
         end
       end
     end
+  rescue BatchGitObjectReader::Error => error
+    add_error("could not inspect local actions in the workflow commit: #{error.message}")
   end
 
-  def head_tree_entry(path)
-    output, status = git("ls-tree", "-z", @head, "--", literal_pathspec(path))
-    return git_failure("inspect #{path.dump} in the workflow commit", output, status) unless status.success?
-
-    records = output.split("\0", -1).reject(&:empty?).each_with_object([]) do |record, parsed|
-      entry = parse_tree_entry(record)
-      parsed << entry if entry
-    end
-    records.find { |_mode, _type, _object, candidate| candidate == path }
-  end
-
-  def head_tree_entries(path)
+  def head_tree_entries_for(paths)
     arguments = ["ls-tree", "-r", "-z", "--full-tree", @head]
-    arguments.concat(["--", literal_pathspec(path)]) unless path.empty?
+    arguments.concat(["--", *paths.map { |path| literal_pathspec(path) }]) unless paths.include?("")
     output, status = git(*arguments)
     return git_failure("inspect local action tree", output, status) unless status.success?
 
@@ -2495,7 +3375,7 @@ class RepositoryWorkflowSecurityChecker
   def parse_tree_entry(record)
     match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64})\t(.*)\z/m.match(record)
     unless match
-      errors << "workflow commit contains an unparseable local action tree entry"
+      add_error("workflow commit contains an unparseable local action tree entry")
       return
     end
     match.captures
@@ -2521,19 +3401,19 @@ class RepositoryWorkflowSecurityChecker
     if !status.success?
       git_failure("find untracked .github files", output, status)
     elsif !output.empty?
-      errors << "worktree contains untracked files under .github"
+      add_error("worktree contains untracked files under .github")
     end
 
     output, status = git("ls-files", "--unmerged", "-z", "--", GIT_PATHSPEC)
     if !status.success?
       git_failure("find unmerged .github entries", output, status)
     elsif !output.empty?
-      errors << "Git index contains unmerged entries under .github"
+      add_error("Git index contains unmerged entries under .github")
     end
 
     sparse_output, sparse_status = git("config", "--bool", "--get", "core.sparseCheckout")
     if sparse_status.success? && sparse_output.chomp == "true"
-      errors << "sparse checkout is not supported by the workflow security check"
+      add_error("sparse checkout is not supported by the workflow security check")
     elsif !sparse_status.success? && sparse_status.exitstatus != 1
       git_failure("read sparse-checkout configuration", sparse_output, sparse_status)
     end
@@ -2559,17 +3439,17 @@ class RepositoryWorkflowSecurityChecker
       if !status.success?
         git_failure("find untracked files under local action #{label}", output, status)
       elsif !output.empty?
-        errors << "worktree contains untracked files under local action #{label}"
+        add_error("worktree contains untracked files under local action #{label}")
       end
     end
   end
 
   def compare_worktree_sources(committed, worktree)
-    committed_manifest = committed.to_h { |source| [source.label.b, source.source.b] }
-    worktree_manifest = worktree.to_h { |source| [source.label.b, source.source.b] }
+    committed_manifest = committed.to_h { |source| [source.label.b, source.digest] }
+    worktree_manifest = worktree.to_h { |source| [source.label.b, source.digest] }
     return if committed_manifest == worktree_manifest
 
-    errors << "descriptor-pinned worktree YAML under .github does not match HEAD"
+    add_error("descriptor-pinned worktree YAML under .github does not match HEAD")
   end
 
   def check_index_flags(flag, label)
@@ -2578,17 +3458,17 @@ class RepositoryWorkflowSecurityChecker
 
     entries = output.split("\0", -1)
     if entries.any? { |entry| !entry.empty? && entry.getbyte(0).between?(97, 122) }
-      errors << "Git index uses #{label} entries; a full checkout is required"
+      add_error("Git index uses #{label} entries; a full checkout is required")
     end
     if entries.any? { |entry| entry.start_with?("S ", "s ") }
-      errors << "Git index contains skip-worktree entries; sparse checkout is not supported"
+      add_error("Git index contains skip-worktree entries; sparse checkout is not supported")
     end
   end
 
   def check_clean_command(message, *arguments)
     output, status = git(*arguments)
     if status.exitstatus == 1
-      errors << message
+      add_error(message)
     elsif !status.success?
       git_failure(message, output, status)
     end
@@ -2598,10 +3478,10 @@ class RepositoryWorkflowSecurityChecker
     current = @root.lstat
     opened = directory_stat(@root_directory)
     unless fingerprint(current) == @root_fingerprint && fingerprint(opened) == @root_fingerprint
-      errors << "repository root changed or was replaced during workflow security check"
+      add_error("repository root changed or was replaced during workflow security check")
     end
   rescue Errno::ENOENT
-    errors << "repository root disappeared during workflow security check"
+    add_error("repository root disappeared during workflow security check")
   end
 
   def initial_git(*arguments)
@@ -2609,20 +3489,81 @@ class RepositoryWorkflowSecurityChecker
   end
 
   def git(*arguments)
-    run_git("--git-dir=#{@git_dir}", "--work-tree=#{@root}", *arguments)
+    repository_arguments = ["--git-dir=#{@git_dir}"]
+    repository_arguments << "--work-tree=#{@root}" unless @object_only
+    run_git(*repository_arguments, *arguments)
   end
 
   def run_git(*arguments)
-    stdout, stderr, status = Open3.capture3(
+    @budget.consume(:subprocesses)
+    stdout_read, stdout_write = IO.pipe
+    stderr_read, stderr_write = IO.pipe
+    pid = Process.spawn(
       SAFE_ENV,
       GIT,
       "--no-pager",
       *GIT_CONFIG,
       *arguments,
       unsetenv_others: true,
-      binmode: true
+      out: stdout_write,
+      err: stderr_write
     )
+    stdout_write.close
+    stderr_write.close
+    stdout = +"".b
+    stderr = +"".b
+    streams = { stdout_read => stdout, stderr_read => stderr }
+    until streams.empty?
+      ready = IO.select(streams.keys, nil, nil, @budget.remaining_seconds)
+      unless ready
+        @budget.check!
+        next
+      end
+
+      ready.first.each do |stream|
+        chunk = stream.read_nonblock(16 * 1024, exception: false)
+        if chunk.nil?
+          stream.close
+          streams.delete(stream)
+        elsif chunk != :wait_readable
+          @budget.consume(:git_output_bytes, chunk.bytesize)
+          streams.fetch(stream) << chunk
+        end
+      end
+    end
+    status = wait_for_process(pid)
+    waited = true
     [stdout, status.success? ? status : CommandStatus.new(status, stderr)]
+  ensure
+    stdout_write&.close unless stdout_write&.closed?
+    stderr_write&.close unless stderr_write&.closed?
+    stdout_read&.close unless stdout_read&.closed?
+    stderr_read&.close unless stderr_read&.closed?
+    terminate_process(pid) if pid && !waited
+  end
+
+  def wait_for_process(pid)
+    loop do
+      result, status = Process.wait2(pid, Process::WNOHANG)
+      return status if result
+
+      @budget.check!
+      IO.select(nil, nil, nil, [@budget.remaining_seconds, 0.01].min)
+    end
+  end
+
+  def terminate_process(pid)
+    Process.kill("TERM", pid)
+    20.times do
+      result, = Process.wait2(pid, Process::WNOHANG)
+      return if result
+
+      IO.select(nil, nil, nil, 0.01)
+    end
+    Process.kill("KILL", pid)
+    Process.waitpid(pid)
+  rescue Errno::ECHILD, Errno::ESRCH
+    nil
   end
 
   CommandStatus = Struct.new(:status, :stderr) do
@@ -2638,8 +3579,13 @@ class RepositoryWorkflowSecurityChecker
   def git_failure(action, output, status)
     detail = status.respond_to?(:stderr) ? status.stderr : output
     detail = detail.to_s.lines.first.to_s.strip
-    errors << "could not #{action}: Git exited #{status.exitstatus}#{detail.empty? ? "" : ": #{detail}"}"
+    add_error("could not #{action}: Git exited #{status.exitstatus}#{detail.empty? ? "" : ": #{detail}"}")
     nil
+  end
+
+  def add_error(message)
+    @budget.consume(:errors)
+    @errors << message
   end
 
   def directory_stat(directory)

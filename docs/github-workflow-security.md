@@ -1,0 +1,63 @@
+# GitHub pull request workflow security
+
+Pull requests do not run code from their branch. `.github/workflows/ci.yml`
+runs only after a push to `main`. The `PR workflow security` check runs from
+the protected `main` version of `.github/workflows/pr-workflow-security.yml`
+with `contents: read` and no repository secrets.
+
+The check reads the pull request number and exact head commit from GitHub's
+event file. It fetches `refs/pull/<number>/head` anonymously from the public
+repository into a new temporary bare Git object database, verifies that the
+fetched commit equals the event's head SHA, and parses candidate workflow and
+local-action blobs with the trusted base-branch checker. It never checks out,
+sources, or executes candidate files. The Git subprocesses ignore system and
+user configuration, attributes, hooks, replacement objects, alternate object
+databases, and the caller's environment. They use `/usr/bin/git` with a fixed
+`PATH`.
+
+The workflow, wrappers, checker, and tests listed in
+`PullRequestWorkflowSecurityChecker::PROTECTED_PATHS` must match `main` byte
+for byte and mode for mode. A pull request that changes, renames, or deletes
+one fails. Update those files only through the repository's audited ruleset
+bypass process, then rerun the live checker on `main`. Do not grant that bypass
+to ordinary contributors or automation that handles pull request content.
+
+The checker has closed allowlists for action identities, exact commit SHAs,
+version annotations, step keys, inputs, input values, expression contexts,
+runner labels, reusable workflows, Docker actions, and container images. The
+reusable-workflow, Docker-action, and container-image production allowlists are
+empty because no checked-in workflow needs them. Any future workflow feature
+must add a narrow policy and rejection tests before the workflow starts using
+it.
+
+## Required GitHub ruleset
+
+Create an active branch ruleset for the repository's default branch with
+these exact settings:
+
+- Target branch: `main`.
+- Require a pull request before merging.
+- Require status checks to pass before merging.
+- Required check name: `PR workflow security`, from this repository's GitHub
+  Actions integration.
+- Require branches to be up to date before merging.
+- Block force pushes and branch deletion.
+- Keep merge queues disabled until the repository has a separately reviewed
+  and secured `merge_group` design. The current workflow has no `merge_group`
+  trigger, so a queue would wait for a check that never runs.
+- Do not allow bypass for repository administrators, write-role users, or
+  ordinary GitHub Apps. Keep only the small audited group used to update the
+  protected files above.
+
+In the repository or organization GitHub Actions policy, explicitly allow the
+`pull_request_target` event for this repository. GitHub's default public-repo
+policy is scheduled to block that event starting December 2, 2026. Do not
+enable unsafe pull request checkout. This workflow fetches the candidate only
+into a bare object database and never executes it.
+
+GitHub stores rulesets outside this repository. The code cannot create or
+verify those settings with the read-only workflow token. Without the required
+check rule, a user who can merge may ignore a failed or missing check. The
+checker fails closed for stale event SHAs, non-`main` targets, private or
+unreachable pull request refs, candidate-controlled `pull_request` workflows,
+and any protected-file change, but the GitHub ruleset remains mandatory.

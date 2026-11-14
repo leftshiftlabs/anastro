@@ -7,7 +7,13 @@ require "tmpdir"
 require_relative "check-github-actions"
 
 class WorkflowSecurityCheckerTest < Minitest::Test
-  SHA = "a" * 40
+  CHECKOUT_SHA = "11d5960a326750d5838078e36cf38b85af677262"
+  SETUP_NODE_SHA = "49933ea5288caeca8642d1e84afbd3f7d6820020"
+  PNPM_ACTION_SHA = "b906affcce14559ad1aafd4ab0e942779e9f58b1"
+  RUST_TOOLCHAIN_SHA = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
+  RUST_CACHE_SHA = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+  SHA = CHECKOUT_SHA
+  UNAPPROVED_SHA = "a" * 40
   DIGEST = "b" * 64
   EVIL_WORKFLOW = <<~YAML.freeze
     name: hidden
@@ -34,7 +40,6 @@ class WorkflowSecurityCheckerTest < Minitest::Test
             - "uses": >-
                 actions/checkout@#{SHA}
               with: { "persist-credentials": false }
-            - { "uses": "docker://alpine@sha256:#{DIGEST}" }
     YAML
 
     assert_empty errors
@@ -49,13 +54,13 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         test:
           runs-on: ubuntu-latest
           steps:
-            - uses: owner/action@#{SHA} # v4.4.0
-            - { name: "literal # is quoted", "uses": "actions/cache@#{SHA}" } # v2.9.3
+            - { "uses": "Swatinem/rust-cache@#{RUST_CACHE_SHA}" } # v2.9.3
             - "uses": >- # master
-                dtolnay/rust-toolchain@#{SHA}
-              with: { "toolchain": "1.82.0" }
-            - "uses": "owner/action@\\
-                #{SHA}" # v1.2.3-rc.1+build.5
+                dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA}
+              with: { "toolchain": "1.100.0", "components": "rustfmt, clippy" }
+            - "uses": "pnpm/action-setup@\\
+                #{PNPM_ACTION_SHA}" # v4.3.0
+              with: { "version": "12.9.0" }
     YAML
 
     assert_empty errors
@@ -383,9 +388,9 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         test:
           runs-on: ubuntu-latest
           steps:
-            - { uses: "actions/setup-node@#{SHA}", with: { "node-version": "24" } } # v4
-            - uses: "dtolnay/rust-toolchain@#{SHA}" # master
-              with: { "toolchain": "stable" }
+            - { uses: "actions/setup-node@#{SETUP_NODE_SHA}", with: { "node-version": "24", "cache": "pnpm" } } # v4.4.0
+            - uses: "dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA}" # master
+              with: { "toolchain": "stable", "components": "rustfmt, clippy" }
     YAML
 
     assert_error errors, "setup-node runtime"
@@ -401,12 +406,12 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         test:
           runs-on: ubuntu-latest
           steps:
-            - { uses: "ACTIONS/setup-node@#{SHA}", with: { "node-version": "latest" } } # v4.4.0
-            - { uses: "actions/SETUP-NODE@#{SHA}", with: { "node-version": "24" } } # v4.4.0
-            - { uses: "AcTiOnS/SeTuP-NoDe@#{SHA}", with: { "node-version": "24.x" } } # v4.4.0
-            - { uses: "DTOLNAY/rust-toolchain@#{SHA}", with: { "toolchain": "stable" } } # master
-            - { uses: "dtolnay/RUST-TOOLCHAIN@#{SHA}", with: { "toolchain": "1.82" } } # master
-            - { uses: "DtOlNaY/RuSt-ToOlChAiN@#{SHA}", with: { "toolchain": "nightly" } } # master
+            - { uses: "ACTIONS/setup-node@#{SETUP_NODE_SHA}", with: { "node-version": "latest", "cache": "pnpm" } } # v4.4.0
+            - { uses: "actions/SETUP-NODE@#{SETUP_NODE_SHA}", with: { "node-version": "24", "cache": "pnpm" } } # v4.4.0
+            - { uses: "AcTiOnS/SeTuP-NoDe@#{SETUP_NODE_SHA}", with: { "node-version": "24.x", "cache": "pnpm" } } # v4.4.0
+            - { uses: "DTOLNAY/rust-toolchain@#{RUST_TOOLCHAIN_SHA}", with: { "toolchain": "stable", "components": "rustfmt, clippy" } } # master
+            - { uses: "dtolnay/RUST-TOOLCHAIN@#{RUST_TOOLCHAIN_SHA}", with: { "toolchain": "1.82", "components": "rustfmt, clippy" } } # master
+            - { uses: "DtOlNaY/RuSt-ToOlChAiN@#{RUST_TOOLCHAIN_SHA}", with: { "toolchain": "nightly", "components": "rustfmt, clippy" } } # master
     YAML
 
     assert_equal 3, errors.count { |error| error.include?("setup-node runtime") }
@@ -422,36 +427,39 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         test:
           runs-on: ubuntu-latest
           steps:
-            - { uses: "ACTIONS/setup-node@#{SHA}", with: { "node-version": "24.1.2" } } # v4.4.0
-            - { uses: "actions/SETUP-NODE@#{SHA}", with: { "node-version": "24.1.2" } } # v4.4.0
-            - { uses: "AcTiOnS/SeTuP-NoDe@#{SHA}", with: { "node-version": "24.1.2" } } # v4.4.0
-            - { uses: "DTOLNAY/rust-toolchain@#{SHA}", with: { "toolchain": "1.82.0" } } # master
-            - { uses: "dtolnay/RUST-TOOLCHAIN@#{SHA}", with: { "toolchain": "1.82.0" } } # master
-            - { uses: "DtOlNaY/RuSt-ToOlChAiN@#{SHA}", with: { "toolchain": "1.82.0" } } # master
+            - { uses: "ACTIONS/setup-node@#{SETUP_NODE_SHA}", with: { "node-version": "24.22.3", "cache": "pnpm" } } # v4.4.0
+            - { uses: "actions/SETUP-NODE@#{SETUP_NODE_SHA}", with: { "node-version": "24.22.3", "cache": "pnpm" } } # v4.4.0
+            - { uses: "AcTiOnS/SeTuP-NoDe@#{SETUP_NODE_SHA}", with: { "node-version": "24.22.3", "cache": "pnpm" } } # v4.4.0
+            - { uses: "DTOLNAY/rust-toolchain@#{RUST_TOOLCHAIN_SHA}", with: { "toolchain": "1.100.0", "components": "rustfmt, clippy" } } # master
+            - { uses: "dtolnay/RUST-TOOLCHAIN@#{RUST_TOOLCHAIN_SHA}", with: { "toolchain": "1.100.0", "components": "rustfmt, clippy" } } # master
+            - { uses: "DtOlNaY/RuSt-ToOlChAiN@#{RUST_TOOLCHAIN_SHA}", with: { "toolchain": "1.100.0", "components": "rustfmt, clippy" } } # master
     YAML
 
     assert_empty errors
   end
 
-  def test_action_identity_canonicalization_preserves_other_uses_namespaces
+  def test_action_allowlist_does_not_spill_into_other_uses_namespaces
     errors = check(<<~YAML)
-      name: identity boundaries
-      on: push
-      permissions: { contents: read }
-      jobs:
-        test:
-          uses: Actions/setup-node/.github/workflows/Release.YML@#{SHA} # v1.2.3
+    name: identity boundaries
+    on: push
+    permissions: { contents: read }
+    jobs:
+      test:
+        uses: Actions/setup-node/.github/workflows/Release.YML@#{SHA} # v1.2.3
+      steps:
+        runs-on: ubuntu-latest
         steps:
-          runs-on: ubuntu-latest
-          steps:
-            - uses: Actions/setup-node/Nested-Action@#{SHA} # v1.2.3
-            - uses: DTOLNAY/rust-toolchain/Nested-Action@#{SHA} # v1.2.3
-            - uses: $/Actions/setup-node
-            - uses: $/DTOLNAY/rust-toolchain
-            - uses: docker://alpine@sha256:#{DIGEST}
-    YAML
+          - uses: Actions/setup-node/Nested-Action@#{SHA} # v1.2.3
+          - uses: DTOLNAY/rust-toolchain/Nested-Action@#{SHA} # v1.2.3
+          - uses: $/Actions/setup-node
+          - uses: $/DTOLNAY/rust-toolchain
+          - uses: docker://alpine@sha256:#{DIGEST}
+  YAML
 
-    assert_empty errors
+    assert_equal 2, errors.count { |error| error.include?("action identity is not approved") }
+    assert_error errors, "docker action is not approved"
+    assert_error errors, "must use a statically identified remote reusable workflow"
+    refute errors.any? { |error| error.include?("self-repository action reference") }
   end
 
   def test_rejects_ambiguous_remote_action_authorities
@@ -539,26 +547,30 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       #{jobs}
     YAML
 
-    assert_equal references.length, errors.count { |error| error.include?("unsupported uses reference") }
+    assert_equal references.length,
+                 errors.count { |error| error.include?("must use a statically identified remote reusable workflow") }
   end
 
-  def test_accepts_portable_case_sensitive_nested_action_and_workflow_paths
+  def test_strict_portable_paths_do_not_bypass_closed_action_and_reusable_workflow_policies
     errors = check(<<~YAML)
-      name: portable nested paths
-      on: push
-      permissions: { contents: read }
-      jobs:
-        reusable:
-          uses: Owner/Repository/.github/workflows/Release_v1.yml@#{SHA} # v1.2.3
-        test:
-          runs-on: ubuntu-latest
-          steps:
-            - uses: Owner/Repository/.github/actions/Nested-Action_1@#{SHA} # v1.2.3
-            - uses: $/Actions/setup-node
-            - uses: docker://alpine@sha256:#{DIGEST}
-    YAML
+    name: portable nested paths
+    on: push
+    permissions: { contents: read }
+    jobs:
+      reusable:
+        uses: Owner/Repository/.github/workflows/Release_v1.yml@#{SHA} # v1.2.3
+      test:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: Owner/Repository/.github/actions/Nested-Action_1@#{SHA} # v1.2.3
+          - uses: $/Actions/setup-node
+          - uses: docker://alpine@sha256:#{DIGEST}
+  YAML
 
-    assert_empty errors
+    assert_equal 1, errors.count { |error| error.include?("action identity is not approved") }
+    assert_error errors, "docker action is not approved"
+    assert_equal 1, errors.count { |error| error.include?("outside the approved identity and SHA policy") }
+    refute errors.any? { |error| error.include?("self-repository action reference") }
   end
 
   def test_rejects_checkout_path_local_action_bypass_reproducer
@@ -600,6 +612,241 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     YAML
 
     assert_empty errors
+  end
+
+  def test_accepts_only_the_five_live_action_invocations
+    errors = check(<<~YAML)
+      name: live actions
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: actions/checkout@#{CHECKOUT_SHA} # v4.4.0
+              with: { persist-credentials: false }
+            - uses: dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA} # master
+              with: { toolchain: 1.100.0, components: "rustfmt, clippy" }
+            - uses: Swatinem/rust-cache@#{RUST_CACHE_SHA} # v2.9.3
+            - uses: pnpm/action-setup@#{PNPM_ACTION_SHA} # v4.3.0
+              with: { version: 12.9.0 }
+            - uses: actions/setup-node@#{SETUP_NODE_SHA} # v4.4.0
+              with: { node-version: 24.22.3, cache: pnpm }
+    YAML
+
+    assert_empty errors
+  end
+
+  def test_rejects_attacker_actions_and_unapproved_shas_despite_plausible_comments
+    errors = check(<<~YAML)
+      name: action identities
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: attacker-owned/checkout@#{UNAPPROVED_SHA} # v4.4.0
+              with: { persist-credentials: false }
+            - uses: actions/checkout@#{UNAPPROVED_SHA} # v4.4.0
+              with: { persist-credentials: false }
+    YAML
+
+    assert_error errors, "action identity is not approved: attacker-owned/checkout"
+    assert_error errors, "actions/checkout must use approved commit SHA #{CHECKOUT_SHA}"
+  end
+
+  def test_rejects_stale_and_conflicting_version_annotations
+    stale = check(<<~YAML)
+      name: stale annotation
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: actions/checkout@#{CHECKOUT_SHA} # v4.3.0
+              with: { persist-credentials: false }
+    YAML
+    assert_error stale, 'actions/checkout version annotation must be exactly "v4.4.0"'
+
+    conflicting = check(<<~YAML)
+      name: conflicting annotations
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            # v4.4.0
+            - uses: actions/checkout@#{CHECKOUT_SHA} # v4.3.0
+              with: { persist-credentials: false }
+    YAML
+    assert_error conflicting, 'actions/checkout version annotation must be exactly "v4.4.0"'
+  end
+
+  def test_rejects_every_unapproved_pnpm_action_setup_input
+    inputs = {
+      "run_install" => "true",
+      "standalone" => "true",
+      "dest" => "./attacker-bin",
+      "cache" => "true",
+      "package_json_file" => "attacker/package.json",
+      "Version" => "12.9.0",
+      "versıon" => "12.9.0"
+    }
+
+    inputs.each do |name, value|
+      errors = check(<<~YAML)
+        name: pnpm input
+        on: push
+        permissions: { contents: read }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: pnpm/action-setup@#{PNPM_ACTION_SHA} # v4.3.0
+                with:
+                  version: 12.9.0
+                  #{name}: #{value.dump}
+      YAML
+
+      assert_error errors, "pnpm/action-setup input #{name.inspect} is not allowed"
+    end
+  end
+
+  def test_rejects_every_unapproved_setup_node_network_or_auth_input
+    inputs = {
+      "mirror" => "https://attacker.example/node",
+      "mirror-token" => '${{ github.token }}',
+      "registry-url" => "https://attacker.example/npm",
+      "always-auth" => "true",
+      "check-latest" => "true",
+      "token" => '${{ secrets.NODE_TOKEN }}',
+      "node-version-file" => "attacker-version",
+      "cache-dependency-path" => "attacker-lock.yaml"
+    }
+
+    inputs.each do |name, value|
+      errors = check(<<~YAML)
+        name: setup node input
+        on: push
+        permissions: { contents: read }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/setup-node@#{SETUP_NODE_SHA} # v4.4.0
+                with:
+                  node-version: 24.22.3
+                  cache: pnpm
+                  #{name}: #{value.dump}
+      YAML
+
+      assert_error errors, "actions/setup-node input #{name.inspect} is not allowed"
+    end
+  end
+
+  def test_rejects_unapproved_action_expression_contexts_and_step_keys
+    expressions = [
+      '${{ secrets.ATTACKER }}',
+      '${{ github.token }}',
+      '${{ fromJSON(github.event.issue.body) }}'
+    ]
+    expressions.each do |expression|
+      errors = check(<<~YAML)
+        name: action expression
+        on: push
+        permissions: { contents: read }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: pnpm/action-setup@#{PNPM_ACTION_SHA} # v4.3.0
+                with: { version: #{expression.dump} }
+      YAML
+
+      assert_error errors, 'pnpm/action-setup input "version" uses an unapproved expression'
+    end
+
+    errors = check(<<~YAML)
+      name: action step keys
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - name: attacker controls
+              id: attacker
+              if: ${{ secrets.ATTACKER }}
+              continue-on-error: true
+              timeout-minutes: 1
+              uses: actions/setup-node@#{SETUP_NODE_SHA} # v4.4.0
+              with: { node-version: 24.22.3, cache: pnpm }
+    YAML
+
+    %w[name id if continue-on-error timeout-minutes].each do |key|
+      assert_error errors, "actions/setup-node step contains unsupported key #{key.inspect}"
+    end
+  end
+
+  def test_rejects_yaml_typed_structures_and_duplicate_action_inputs
+    ["true", "null", "[12.9.0]", "{ value: 12.9.0 }"].each do |value|
+      errors = check(<<~YAML)
+        name: typed input
+        on: push
+        permissions: { contents: read }
+        jobs:
+          test:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: pnpm/action-setup@#{PNPM_ACTION_SHA} # v4.3.0
+                with: { version: #{value} }
+      YAML
+
+      assert_error errors, "pnpm/action-setup must set exactly"
+    end
+
+    duplicate = check(<<~YAML)
+      name: duplicate input
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: pnpm/action-setup@#{PNPM_ACTION_SHA} # v4.3.0
+              with:
+                version: 12.9.0
+                version: 12.9.0
+    YAML
+    assert_error duplicate, 'duplicate mapping key "version"'
+  end
+
+  def test_rejects_unapproved_docker_actions_and_images_even_at_digests
+    errors = check(<<~YAML)
+      name: docker allowlists
+      on: push
+      permissions: { contents: read }
+      jobs:
+        action:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: docker://attacker.example/payload@sha256:#{DIGEST}
+        container:
+          runs-on: ubuntu-latest
+          container: attacker.example/build@sha256:#{DIGEST}
+          steps: []
+        command:
+          runs-on: ubuntu-latest
+          steps:
+            - run: docker pull attacker.example/tool@sha256:#{DIGEST}
+    YAML
+
+    assert_error errors, "docker action is not approved"
+    assert_error errors, "container image is not approved: attacker.example/build@sha256:#{DIGEST}"
+    assert_error errors, "container image is not approved: attacker.example/tool@sha256:#{DIGEST}"
   end
 
   def test_rejects_every_checkout_input_that_can_change_provenance
@@ -894,7 +1141,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_accepts_digest_pinned_static_docker_pull_equivalents
+  def test_rejects_unapproved_digest_pinned_static_docker_pull_equivalents
     image = "alpine@sha256:#{DIGEST}"
     commands = [
       %Q{docker "pull" "#{image}"},
@@ -904,7 +1151,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ]
 
     commands.each do |command|
-      assert_empty scan_command(command), "expected scanner to accept #{command.inspect}"
+      assert_scan_error command, "container image is not approved"
     end
   end
 
@@ -925,7 +1172,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_rejects_mutable_podman_pulls_and_accepts_digest_pinned_pulls
+  def test_rejects_mutable_and_unapproved_digest_pinned_pulls
     mutable_commands = [
       %q{podman pull alpine:latest},
       %q{podman image pull --arch amd64 alpine},
@@ -944,11 +1191,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %Q{podman image pull --arch amd64 #{image}}
     ]
     pinned_commands.each do |command|
-      assert_empty scan_command(command), "expected scanner to accept #{command.inspect}"
+      assert_scan_error command, "container image is not approved"
     end
   end
 
-  def test_accepts_digest_pinned_run_and_create_commands
+  def test_rejects_unapproved_digest_pinned_run_and_create_commands
     image = "registry.example.invalid/team/tool:release@sha256:#{DIGEST}"
     commands = [
       %Q{docker run --rm --platform linux/amd64 #{image}},
@@ -960,7 +1207,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ]
 
     commands.each do |command|
-      assert_empty scan_command(command), "expected scanner to accept #{command.inspect}"
+      assert_scan_error command, "container image is not approved"
     end
   end
 
@@ -976,12 +1223,12 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     image = "nginx@sha256:#{DIGEST}"
     pinned_commands = [
       %Q{docker service create --name web --with-registry-auth #{image}},
-      %Q{docker service update --image=#{image} --force web},
-      %q{docker service update --force web}
+      %Q{docker service update --image=#{image} --force web}
     ]
     pinned_commands.each do |command|
-      assert_empty scan_command(command), "expected scanner to accept #{command.inspect}"
+      assert_scan_error command, "container image is not approved"
     end
+    assert_empty scan_command(%q{docker service update --force web})
   end
 
   def test_validates_registry_images_resolved_by_manifest_commands
@@ -1003,7 +1250,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %Q{podman manifest add example.invalid/list:latest #{image}}
     ]
     pinned_commands.each do |command|
-      assert_empty scan_command(command), "expected scanner to accept #{command.inspect}"
+      assert_scan_error command, "container image is not approved"
     end
   end
 
@@ -1511,6 +1758,110 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
+  def test_rejects_negation_at_every_shell_grammar_level
+    commands = [
+      %q{! ./scripts/check-github-actions.sh},
+      %q{! ! ruby scripts/test-check-github-actions.rb},
+      %q{!! cargo fmt --all --check},
+      %q{! git diff --exit-code src/api/cluster.d.ts},
+      %q{cargo fmt --all --check; ! cargo fmt --all --check},
+      %q{cargo fmt --all --check && ! git diff --exit-code src/api/cluster.d.ts},
+      %q{! cargo fmt --all --check | cat},
+      %q{{ ! cargo fmt --all --check; }},
+      %q{( ! cargo fmt --all --check )},
+      %q{check() { ! cargo fmt --all --check; }; check},
+      %q{function check { ! cargo fmt --all --check; }; check},
+      %q{if ! cargo fmt --all --check; then :; fi},
+      %q{while ! cargo fmt --all --check; do :; done},
+      %q{until ! cargo fmt --all --check; do :; done},
+      %q{case value in value) ! cargo fmt --all --check;; esac},
+      "! \\" + "\n" + "cargo fmt --all --check"
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "approved workflow commands must run directly with unchanged exit semantics"
+    end
+
+    assert_scan_error %q{result=$( ! cargo fmt --all --check )}, "cannot safely interpret run command"
+  end
+
+  def test_rejects_negation_through_shell_variants
+    commands = [
+      %q{bash -c '! cargo fmt --all --check'},
+      %q{dash -c '! cargo fmt --all --check'},
+      %q{sh -c '! cargo fmt --all --check'},
+      %q{zsh -c '! cargo fmt --all --check'},
+      %q{pwsh -Command '! cargo fmt --all --check'}
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "cannot safely interpret run command"
+    end
+  end
+
+  def test_rejects_status_changing_control_forms_around_approved_commands
+    command = "cargo fmt --all --check"
+    commands = [
+      "#{command} && #{command}",
+      "#{command} || #{command}",
+      "#{command}; #{command}",
+      "#{command} &",
+      "#{command} | cat",
+      "#{command}\n#{command}",
+      "if #{command}; then :; fi",
+      "while #{command}; do :; done",
+      "until #{command}; do :; done",
+      "case value in value) #{command};; esac",
+      "{ #{command}; }",
+      "( #{command} )",
+      "coproc #{command}",
+      "time #{command}",
+      "trap '#{command}' EXIT; #{command}",
+      "eval '#{command}'",
+      "source <(printf '%s\\n' '#{command}')",
+      ". <(printf '%s\\n' '#{command}')",
+      "not #{command}",
+      "begin; #{command}; end",
+      "#{command}; and #{command}",
+      "#{command}; or #{command}"
+    ]
+
+    commands.each do |candidate|
+      assert_scan_error candidate, "approved workflow commands must run directly with unchanged exit semantics"
+    end
+  end
+
+  def test_negation_policy_handles_layout_comments_escapes_and_lookalikes
+    command = "cargo fmt --all --check"
+    commands = [
+      " \t!\t#{command}\r\n",
+      "# leading comment\r\n!\t#{command}\r\n",
+      "! # comment before the command\r\n#{command}\r\n",
+      "! \\\r\n\t#{command}",
+      "\\! #{command}",
+      "！ #{command}",
+      "ǃ #{command}",
+      "‼ #{command}"
+    ]
+
+    commands.each do |candidate|
+      assert_scan_error candidate, "cannot safely interpret run command"
+    end
+  end
+
+  def test_accepts_approved_commands_with_inert_layout
+    commands = [
+      "\t./scripts/check-github-actions.sh\t",
+      "ruby\tscripts/test-check-github-actions.rb\r\n",
+      "cargo  fmt\t--all --check # exact command\r\n",
+      "pnpm codegen\t&&\tgit diff --exit-code src/api/cluster.d.ts\r\n"
+    ]
+
+    commands.each do |command|
+      assert_empty scan_command(command), "expected inert layout to pass: #{command.inspect}"
+    end
+  end
+
   def test_accepts_every_live_workflow_run_command
     commands = [
       %q{./scripts/check-github-actions.sh},
@@ -1683,6 +2034,187 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     invented_label = check(workflow_with_run(runs_on: "ubuntu-attacker", step_lines: ["shell: bash"]))
     assert_error invented_label, "runner OS cannot be determined from runs-on"
+  end
+
+  def test_validates_runner_for_uses_only_and_empty_step_jobs
+    accepted = check(<<~YAML)
+      name: no run steps
+      on: push
+      permissions: { contents: read }
+      jobs:
+        uses-only:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+              with: { version: 12.9.0 }
+        empty-steps:
+          runs-on: macos-latest
+          steps: []
+        no-steps:
+          runs-on: windows-latest
+    YAML
+    assert_empty accepted
+
+    errors = check(<<~YAML)
+      name: accepted reproducer
+      on: push
+      permissions: { contents: read }
+      jobs:
+        exploit:
+          runs-on: [self-hosted, Linux]
+          steps:
+            - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+              with: { version: 12.9.0 }
+        empty-steps:
+          runs-on: Ubuntu-Latest
+          steps: []
+        no-steps:
+          runs-on: ubuntu-24.04
+    YAML
+
+    assert_equal 3, errors.count { |error| error.include?("runner OS cannot be determined from runs-on") }
+  end
+
+  def test_rejects_non_static_runner_forms_without_run_steps
+    runners = [
+      "[self-hosted, Linux]",
+      '"${{ matrix.os }}"',
+      "{ group: trusted, labels: ubuntu-latest }",
+      "Ubuntu-Latest",
+      "ubuntu-24.04",
+      "null"
+    ]
+
+    runners.each do |runs_on|
+      errors = check(<<~YAML)
+        name: runner forms
+        on: push
+        permissions: { contents: read }
+        jobs:
+          exploit:
+            runs-on: #{runs_on}
+            strategy:
+              matrix: { os: [ubuntu-latest] }
+            steps: []
+      YAML
+      assert_error errors, "runner OS cannot be determined from runs-on"
+    end
+  end
+
+  def test_validates_runner_for_service_and_container_only_jobs
+    errors = check(<<~YAML)
+      name: non-step execution
+      on: push
+      permissions: { contents: read }
+      jobs:
+        service-only:
+          runs-on: [self-hosted, Linux]
+          services:
+            database:
+              image: postgres@sha256:#{DIGEST}
+        container-only:
+          runs-on: { group: hosted, labels: ubuntu-latest }
+          container: alpine@sha256:#{DIGEST}
+    YAML
+
+    assert_equal 2, errors.count { |error| error.include?("runner OS cannot be determined from runs-on") }
+  end
+
+  def test_rejects_aliased_merged_and_duplicate_runner_declarations
+    errors = check(<<~YAML)
+      name: ambiguous runners
+      on: push
+      permissions: { contents: read }
+      runner: &runner ubuntu-latest
+      job-template: &job-template
+        runs-on: ubuntu-latest
+      jobs:
+        aliased:
+          runs-on: *runner
+          steps: []
+        merged:
+          <<: *job-template
+          steps: []
+        duplicate:
+          runs-on: ubuntu-latest
+          "runs-on": [self-hosted, Linux]
+          steps: []
+    YAML
+
+    assert_error errors, "YAML anchors are not supported"
+    assert_error errors, "YAML aliases are not supported"
+    assert_error errors, "YAML merge keys are not supported"
+    assert_error errors, 'duplicate mapping key "runs-on"'
+    assert_operator errors.count { |error| error.include?("runner OS cannot be determined from runs-on") }, :>=, 2
+  end
+
+  def test_accepts_only_an_explicitly_modeled_reusable_workflow_call
+    errors = check_with_reusable_workflows(<<~YAML, approved_reusable_workflows)
+      name: reusable workflow
+      on: push
+      permissions: { contents: read }
+      jobs:
+        release:
+          uses: Owner/Repository/.github/workflows/Release.yml@#{SHA} # v1.2.3
+          permissions: { contents: read }
+          with: { channel: stable }
+          secrets:
+            release-token: "${{ secrets.RELEASE_TOKEN }}"
+    YAML
+
+    assert_empty errors
+  end
+
+  def test_reusable_workflow_policy_rejects_identity_sha_values_and_inheritance
+    cases = {
+      "identity" => "uses: owner/other/.github/workflows/Release.yml@#{SHA} # v1.2.3\n      permissions: { contents: read }\n      with: { channel: stable }\n      secrets: { release-token: \"${{ secrets.RELEASE_TOKEN }}\" }",
+      "SHA" => "uses: owner/repository/.github/workflows/Release.yml@#{"b" * 40} # v1.2.3\n      permissions: { contents: read }\n      with: { channel: stable }\n      secrets: { release-token: \"${{ secrets.RELEASE_TOKEN }}\" }",
+      "permissions inheritance" => "uses: owner/repository/.github/workflows/Release.yml@#{SHA} # v1.2.3\n      with: { channel: stable }\n      secrets: { release-token: \"${{ secrets.RELEASE_TOKEN }}\" }",
+      "permissions values" => "uses: owner/repository/.github/workflows/Release.yml@#{SHA} # v1.2.3\n      permissions: { contents: none }\n      with: { channel: stable }\n      secrets: { release-token: \"${{ secrets.RELEASE_TOKEN }}\" }",
+      "secret inheritance" => "uses: owner/repository/.github/workflows/Release.yml@#{SHA} # v1.2.3\n      permissions: { contents: read }\n      with: { channel: stable }\n      secrets: inherit",
+      "secret values" => "uses: owner/repository/.github/workflows/Release.yml@#{SHA} # v1.2.3\n      permissions: { contents: read }\n      with: { channel: stable }\n      secrets: { release-token: \"${{ secrets.ATTACKER_TOKEN }}\" }",
+      "input values" => "uses: owner/repository/.github/workflows/Release.yml@#{SHA} # v1.2.3\n      permissions: { contents: read }\n      with: { channel: \"${{ matrix.channel }}\" }\n      secrets: { release-token: \"${{ secrets.RELEASE_TOKEN }}\" }"
+    }
+
+    cases.each do |label, body|
+      errors = check_with_reusable_workflows(<<~YAML, approved_reusable_workflows)
+        name: reusable workflow policy
+        on: push
+        permissions: { contents: read }
+        jobs:
+          release:
+            #{body.gsub("\n", "\n      ")}
+      YAML
+      refute_empty errors, label
+    end
+  end
+
+  def test_rejects_mixed_and_malformed_reusable_workflow_jobs
+    errors = check_with_reusable_workflows(<<~YAML, approved_reusable_workflows)
+      name: reusable workflow shapes
+      on: push
+      permissions: { contents: read }
+      jobs:
+        mixed:
+          uses: owner/repository/.github/workflows/Release.yml@#{SHA} # v1.2.3
+          permissions: { contents: read }
+          with: { channel: stable }
+          secrets: { release-token: "${{ secrets.RELEASE_TOKEN }}" }
+          runs-on: ubuntu-latest
+          steps: []
+        malformed:
+          uses: { workflow: owner/repository/.github/workflows/Release.yml, ref: "#{SHA}" }
+          permissions: { contents: read }
+        ordinary:
+          runs-on: ubuntu-latest
+          secrets: inherit
+          steps: []
+    YAML
+
+    assert_error errors, 'reusable workflow contains unsupported key "runs-on"'
+    assert_error errors, 'reusable workflow contains unsupported key "steps"'
+    assert_error errors, "must use a statically identified remote reusable workflow"
+    assert_error errors, 'mixes reusable-workflow key "secrets" with an ordinary job'
   end
 
   def test_defaults_merge_by_property_and_step_values_override_them
@@ -2186,6 +2718,185 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_error check("#{base_workflow}large: #{scalar}\n"), "exceeds YAML source limit"
   end
 
+  def test_aggregate_budget_accepts_exact_boundaries_and_rejects_one_over
+    counters = WorkflowResourceBudget::DEFAULT_LIMITS.keys - %i[traversal_depth recursive_depth wall_seconds]
+    counters.each do |name|
+      budget = WorkflowResourceBudget.new(name => 2)
+      2.times { budget.consume(name) }
+
+      error = assert_raises(WorkflowResourceBudget::Exceeded, name.to_s) { budget.consume(name) }
+      assert_includes error.message, WorkflowResourceBudget::LABELS.fetch(name)
+    end
+
+    %i[traversal_depth recursive_depth].each do |name|
+      budget = WorkflowResourceBudget.new(name => 2)
+      budget.observe(name, 2)
+
+      error = assert_raises(WorkflowResourceBudget::Exceeded, name.to_s) { budget.observe(name, 3) }
+      assert_includes error.message, WorkflowResourceBudget::LABELS.fetch(name)
+    end
+  end
+
+  def test_many_tiny_hardlinked_files_count_every_path_alias
+    Dir.mktmpdir("workflow-security-hardlinks") do |root|
+      original = File.join(root, ".github/workflows/000.yml")
+      write_yaml(root, ".github/workflows/000.yml", base_workflow)
+      3.times { |index| File.link(original, File.join(root, ".github/workflows/#{index + 1}.yml")) }
+
+      exact = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(yaml_files: 4)).check
+      assert_empty exact
+
+      File.link(original, File.join(root, ".github/workflows/4.yml"))
+      over = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(yaml_files: 4)).check
+      assert_equal ["resource budget exceeded: checked YAML file count (limit 4)"], over
+    end
+  end
+
+  def test_few_large_files_enforce_cumulative_candidate_bytes_at_the_boundary
+    Dir.mktmpdir("workflow-security-cumulative-bytes") do |root|
+      write_yaml(root, ".github/workflows/a.yml", pad_source(base_workflow, 6_000))
+      write_yaml(root, ".github/workflows/b.yml", pad_source(base_workflow, 6_000))
+
+      exact = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(candidate_bytes: 12_000)).check
+      assert_empty exact
+
+      write_yaml(root, ".github/workflows/b.yml", pad_source(base_workflow, 6_001))
+      over = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(candidate_bytes: 12_000)).check
+      assert_equal ["resource budget exceeded: candidate YAML bytes (limit 12000)"], over
+    end
+  end
+
+  def test_parser_aggregate_counters_do_not_reset_between_files
+    Dir.mktmpdir("workflow-security-parser-aggregates") do |root|
+      write_yaml(root, ".github/workflows/a.yml", base_workflow)
+      write_yaml(root, ".github/workflows/b.yml", base_workflow)
+      nodes = ast_node_count(base_workflow) * 2
+      scalars = scalar_byte_count(base_workflow) * 2
+
+      exact = WorkflowSecurityChecker.new(
+        root,
+        budget: WorkflowResourceBudget.new(ast_nodes: nodes, scalar_bytes: scalars, yaml_documents: 2)
+      ).check
+      assert_empty exact
+
+      node_error = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(ast_nodes: nodes - 1)).check
+      assert_equal ["resource budget exceeded: aggregate YAML AST nodes (limit #{nodes - 1})"], node_error
+
+      scalar_error = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(scalar_bytes: scalars - 1)).check
+      assert_equal ["resource budget exceeded: aggregate YAML scalar bytes (limit #{scalars - 1})"], scalar_error
+
+      document_error = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(yaml_documents: 1)).check
+      assert_equal ["resource budget exceeded: YAML document count (limit 1)"], document_error
+    end
+  end
+
+  def test_deep_directory_tree_enforces_depth_before_reading_yaml
+    Dir.mktmpdir("workflow-security-depth") do |root|
+      write_yaml(root, ".github/workflows/safe.yml", base_workflow)
+      FileUtils.mkdir_p(File.join(root, ".github/a/b/c"))
+      exact = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(traversal_depth: 3)).check
+      assert_empty exact
+
+      FileUtils.mkdir_p(File.join(root, ".github/a/b/c/d"))
+      over = WorkflowSecurityChecker.new(root, budget: WorkflowResourceBudget.new(traversal_depth: 3)).check
+      assert_equal ["resource budget exceeded: directory traversal depth (limit 3)"], over
+    end
+  end
+
+  def test_repeated_local_action_references_are_counted_before_deduplication
+    workflow = <<~YAML
+      name: repeated local actions
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+    YAML
+    reference = "          - uses: $/actions/fixture\n"
+
+    assert_empty check(workflow + (reference * WorkflowSecurityChecker::MAX_LOCAL_ACTION_REFERENCES))
+    assert_equal(
+      ["resource budget exceeded: local-action reference count (limit 128)"],
+      check(workflow + (reference * (WorkflowSecurityChecker::MAX_LOCAL_ACTION_REFERENCES + 1)))
+    )
+  end
+
+  def test_alias_bomb_and_many_errors_stop_with_one_fail_closed_error
+    aliases = (["*anchor"] * (WorkflowSecurityChecker::MAX_YAML_ALIASES + 1)).join(", ")
+    alias_errors = check("#{base_workflow}anchor: &anchor value\naliases: [#{aliases}]\n")
+    assert_equal ["resource budget exceeded: YAML alias count (limit 64)"], alias_errors
+
+    steps = (WorkflowSecurityChecker::MAX_ERRORS + 1).times.map do |index|
+      "          - uses: owner/action#{index}@mutable\n"
+    end.join
+    errors = check(<<~YAML + steps)
+      name: many errors
+      on: push
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+    YAML
+    assert_equal ["resource budget exceeded: reported error count (limit 128)"], errors
+  end
+
+  def test_129_file_64_mib_probe_is_rejected_before_any_source_read
+    Dir.mktmpdir("workflow-security-aggregate-probe") do |root|
+      directory = File.join(root, ".github/workflows")
+      FileUtils.mkdir_p(directory)
+      small, extra = 67_108_928.divmod(129)
+      129.times do |index|
+        path = File.join(directory, format("%03d.yml", index))
+        File.binwrite(path, base_workflow)
+        File.truncate(path, small + (index < extra ? 1 : 0))
+      end
+
+      reads = 0
+      trace = TracePoint.new(:call) do |event|
+        reads += 1 if event.defined_class == WorkflowSecurityChecker && event.method_id == :read_yaml_file
+      end
+      allocated_before = GC.stat.fetch(:total_allocated_objects)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      errors = trace.enable { WorkflowSecurityChecker.new(root).check }
+      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      allocated = GC.stat.fetch(:total_allocated_objects) - allocated_before
+
+      assert_equal ["resource budget exceeded: candidate YAML bytes (limit 16777216)"], errors
+      assert_equal 0, reads
+      assert_operator elapsed, :<, 2.0
+      assert_operator allocated, :<, 50_000
+    ensure
+      trace&.disable
+    end
+  end
+
+  def test_cancellation_and_wall_clock_timeout_fail_closed
+    Dir.mktmpdir("workflow-security-cancel") do |root|
+      write_yaml(root, ".github/workflows/safe.yml", base_workflow)
+      cancelled = WorkflowResourceBudget.new
+      cancelled.cancel!
+      assert_equal(
+        ["resource budget exceeded: cancellation (limit 0)"],
+        WorkflowSecurityChecker.new(root, budget: cancelled).check
+      )
+    end
+
+    with_git_repository do |root|
+      budget = WorkflowResourceBudget.new(wall_seconds: 0.01)
+      trace = TracePoint.new(:call) do |event|
+        next unless event.defined_class == RepositoryWorkflowSecurityChecker && event.method_id == :run_git
+
+        trace.disable { sleep 0.02 }
+      end
+      errors = trace.enable { RepositoryWorkflowSecurityChecker.new(root, budget: budget).check }
+      assert_equal ["resource budget exceeded: wall-clock seconds (limit 0.01)"], errors
+    ensure
+      trace&.disable
+    end
+  end
+
   def test_repository_check_accepts_a_clean_committed_checkout
     with_git_repository do |root|
       assert_empty RepositoryWorkflowSecurityChecker.new(root).check
@@ -2251,6 +2962,46 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       errors = RepositoryWorkflowSecurityChecker.new(root).check
 
       assert_error errors, "actions/fixture/action.yml:6 local action $/actions/child has no action.yml or action.yaml in the workflow commit"
+    end
+  end
+
+  def test_repository_check_bounds_cyclic_composite_actions_without_rechecking_them
+    with_git_repository(workflow: workflow_with_local_action("actions/a")) do |root|
+      write_yaml(root, "actions/a/action.yml", composite_action("actions/b"))
+      write_yaml(root, "actions/b/action.yml", composite_action("actions/a"))
+      git_commit(root)
+      budget = WorkflowResourceBudget.new
+
+      assert_empty RepositoryWorkflowSecurityChecker.new(root, budget: budget).check
+      assert_equal 2, budget.count(:recursive_manifests)
+    end
+  end
+
+  def test_repository_check_stops_at_recursive_manifest_depth_limit
+    with_git_repository(workflow: workflow_with_local_action("actions/a")) do |root|
+      write_yaml(root, "actions/a/action.yml", composite_action("actions/b"))
+      write_yaml(root, "actions/b/action.yml", composite_action("actions/c"))
+      write_yaml(root, "actions/c/action.yml", composite_action)
+      git_commit(root)
+      budget = WorkflowResourceBudget.new(recursive_depth: 2)
+
+      errors = RepositoryWorkflowSecurityChecker.new(root, budget: budget).check
+
+      assert_equal ["resource budget exceeded: recursive local-action depth (limit 2)"], errors
+    end
+  end
+
+  def test_repository_check_batches_git_blob_metadata_and_contents
+    with_git_repository do |root|
+      7.times do |index|
+        write_yaml(root, ".github/workflows/fixture-#{index}.yml", base_workflow)
+      end
+      git_commit(root)
+      budget = WorkflowResourceBudget.new
+
+      assert_empty RepositoryWorkflowSecurityChecker.new(root, budget: budget).check
+      assert_equal 8, budget.count(:git_object_reads)
+      assert_operator budget.count(:subprocesses), :<, 16
     end
   end
 
@@ -2475,14 +3226,10 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
-  def test_ci_runs_immutable_workflow_check_before_pr_controlled_tests
-    ci = File.read(File.join(__dir__, "..", ".github/workflows/ci.yml"))
-    workflow_security = ci[/^  workflow-security:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\z)/m, 1]
-    refute_nil workflow_security
-
-    run_steps = workflow_security.scan(/^      - run: (.+)$/).flatten
-    assert_equal "./scripts/check-github-actions.sh", run_steps.first
-    assert_equal "ruby scripts/test-check-github-actions.rb", run_steps.fetch(1)
+  def test_candidate_ci_has_no_pull_request_trigger
+    ci = File.binread(File.join(__dir__, "..", ".github/workflows/ci.yml"))
+    refute_match(/^  pull_request(?:_target)?:/m, ci)
+    assert_match(/^  push:\n    branches: \[main\]$/m, ci)
   end
 
   private
@@ -2526,6 +3273,17 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     YAML
   end
 
+  def composite_action(target = nil)
+    step = target ? "    - uses: $/#{target}\n" : "    []\n"
+    <<~YAML + step
+      name: composite
+      description: fixture
+      runs:
+        using: composite
+        steps:
+    YAML
+  end
+
   def write_action_manifest(root, relative_path, name: "fixture")
     write_yaml(root, relative_path, <<~YAML)
       name: #{name}
@@ -2542,10 +3300,28 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     check_tree { |root| write_yaml(root, ".github/workflows/fixture.yml", workflow) }
   end
 
-  def check_tree
+  def check_with_reusable_workflows(workflow, policies)
+    checker = Class.new(WorkflowSecurityChecker) do
+      define_method(:approved_reusable_workflows) { policies }
+    end
+    check_tree(checker: checker) { |root| write_yaml(root, ".github/workflows/fixture.yml", workflow) }
+  end
+
+  def approved_reusable_workflows
+    {
+      "owner/repository/.github/workflows/Release.yml" => {
+        sha: SHA,
+        permissions: { "contents" => "read" },
+        with: { "channel" => "stable" },
+        secrets: { "release-token" => "${{ secrets.RELEASE_TOKEN }}" }
+      }
+    }
+  end
+
+  def check_tree(checker: WorkflowSecurityChecker)
     Dir.mktmpdir("workflow-security-test") do |root|
       yield root
-      return WorkflowSecurityChecker.new(root).check
+      return checker.new(root).check
     end
   end
 
@@ -2647,6 +3423,18 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     count
   end
 
+  def scalar_byte_count(source)
+    bytes = 0
+    stack = [Psych.parse_stream(source)]
+    until stack.empty?
+      node = stack.pop
+      bytes += node.value.bytesize if node.is_a?(Psych::Nodes::Scalar)
+      children = node.respond_to?(:children) ? node.children : nil
+      children.each { |child| stack << child } if children
+    end
+    bytes
+  end
+
   def scan_command(command)
     RunCommandScanner.new(WorkflowSecurityChecker::SHA_256_IMAGE).scan(command)
   end
@@ -2657,6 +3445,6 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   end
 
   def assert_error(errors, message)
-    assert errors.any? { |error| error.include?(message) }, "expected #{message.inspect} in:\n#{errors.join("\n")}"
+    assert errors.any? { |error| error.b.include?(message.b) }, "expected #{message.inspect} in:\n#{errors.join("\n")}"
   end
 end
