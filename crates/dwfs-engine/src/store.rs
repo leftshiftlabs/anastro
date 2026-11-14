@@ -50,9 +50,10 @@ impl Store {
         cache_bytes: u64,
     ) -> Result<Arc<Self>> {
         let dir = state_dir.join("orgs").join(org.to_string());
-        for d in ["packs", "snap", "cache", "tmp"] {
+        for d in ["packs", "snap", "cache"] {
             fs::create_dir_all(dir.join(d))?;
         }
+        create_dir_all_durable(state_dir, &dir.join("tmp"))?;
         let mut local = HashMap::new();
         for e in fs::read_dir(dir.join("packs"))? {
             let e = e?;
@@ -431,6 +432,51 @@ pub(crate) fn sync_directory(dir: &File) -> Result<()> {
     Ok(())
 }
 
+/// Creates `path` and proves every directory entry from it through `root`.
+///
+/// The parent of each newly created directory is synced from the leaf upward.
+/// The proof deliberately includes entries that already exist: after a failed
+/// attempt, an existing name may still be absent after a crash.
+pub(crate) fn create_dir_all_durable(root: &Path, path: &Path) -> Result<()> {
+    path.strip_prefix(root).map_err(|_| {
+        Error::Other(format!(
+            "directory {} is outside durability root {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    let root_parent = directory_parent(root).ok_or_else(|| {
+        Error::Other(format!(
+            "durability root {} has no parent directory",
+            root.display()
+        ))
+    })?;
+
+    fs::create_dir_all(path)?;
+    let mut parent = directory_parent(path)
+        .ok_or_else(|| Error::Other(format!("directory {} has no parent", path.display())))?;
+    loop {
+        sync_dir(parent)?;
+        if parent == root_parent {
+            return Ok(());
+        }
+        parent = directory_parent(parent).ok_or_else(|| {
+            Error::Other(format!(
+                "directory {} does not descend from durability root {}",
+                path.display(),
+                root.display()
+            ))
+        })?;
+    }
+}
+
+fn directory_parent(path: &Path) -> Option<&Path> {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Some(Path::new(".")),
+        parent => parent,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DurabilityOp {
     FileSync,
@@ -644,6 +690,39 @@ fn parse_cache_name(name: &str) -> Option<EntryId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_directory_ancestry_retries_every_failed_barrier() {
+        use DurabilityOp::DirectorySync;
+
+        const BARRIERS: usize = 4;
+        for fail_at in 0..BARRIERS {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("state");
+            let nested = root.join("one").join("two").join("three");
+
+            let fault = DurabilityFault::after(fail_at);
+            assert!(matches!(
+                create_dir_all_durable(&root, &nested),
+                Err(Error::Io(_))
+            ));
+            assert_eq!(
+                fault.operations(),
+                vec![DirectorySync; fail_at + 1],
+                "failed barrier {fail_at}"
+            );
+            drop(fault);
+            assert!(nested.is_dir());
+
+            let retry = DurabilityFault::after(usize::MAX);
+            create_dir_all_durable(&root, &nested).unwrap();
+            assert_eq!(
+                retry.operations(),
+                vec![DirectorySync; BARRIERS],
+                "retry after failed barrier {fail_at} must re-prove existing names"
+            );
+        }
+    }
 
     #[test]
     fn durable_write_propagates_every_boundary_and_cleans_its_temporary() {

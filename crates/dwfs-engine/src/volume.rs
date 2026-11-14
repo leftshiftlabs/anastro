@@ -1572,7 +1572,7 @@ impl Volume {
         let vol_dir = branch.map(|b| o.state_dir.join("volumes").join(b.to_string()));
         let data = vol_dir
             .as_ref()
-            .map(|d| DataFiles::new(d.join("data")))
+            .map(|d| DataFiles::new(&o.state_dir, d.join("data")))
             .transpose()?;
         let node_cap = (o.cache.memory_bytes / 4 / 4096).max(64);
         let c = Ctx {
@@ -2963,6 +2963,19 @@ mod tests {
             base: Option<SnapshotId>,
             compact_journal_at: u64,
         ) -> Volume {
+            self.try_mount_with_base_and_compact_at(base, compact_journal_at)
+                .unwrap()
+        }
+
+        fn try_mount(&self) -> Result<Volume> {
+            self.try_mount_with_base_and_compact_at(None, DEFAULT_COMPACT_AT)
+        }
+
+        fn try_mount_with_base_and_compact_at(
+            &self,
+            base: Option<SnapshotId>,
+            compact_journal_at: u64,
+        ) -> Result<Volume> {
             Volume::mount(VolumeOptions {
                 state_dir: self.dir.path().to_owned(),
                 org: self.org,
@@ -2980,7 +2993,6 @@ mod tests {
                 owner: Owner::default(),
                 compact_journal_at,
             })
-            .unwrap()
         }
 
         fn journal_path(&self) -> PathBuf {
@@ -3093,6 +3105,37 @@ mod tests {
         assert_eq!(attr.perm, mode);
         assert_eq!(attr.size, bytes.len() as u64);
         assert_eq!(volume.read(attr.ino, 0, bytes.len() as u32).unwrap(), bytes);
+    }
+
+    #[test]
+    fn new_volume_retries_ancestry_before_the_first_journal_barrier() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let mount = TestMount::new();
+
+        // Store ancestry has four barriers. Fail during the separate nested
+        // volume ancestry so the retry starts with every name already present.
+        let fault = DurabilityFault::after(5);
+        assert!(matches!(mount.try_mount(), Err(Error::Io(_))));
+        assert_eq!(fault.operations(), vec![DirectorySync; 6]);
+        drop(fault);
+
+        let retry = DurabilityFault::after(usize::MAX);
+        let volume = mount.mount();
+        let operations = retry.operations();
+        drop(retry);
+
+        let first_journal_barrier = operations
+            .iter()
+            .position(|operation| *operation == FileSync)
+            .expect("a new journal must reach a file durability boundary");
+        assert_eq!(
+            &operations[..first_journal_barrier],
+            &[DirectorySync; 8],
+            "store and volume ancestry must be durable before the journal: {operations:?}"
+        );
+
+        drop(volume);
     }
 
     #[test]

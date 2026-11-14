@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -31,8 +31,8 @@ pub(crate) struct DataFiles {
 }
 
 impl DataFiles {
-    pub fn new(dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&dir)?;
+    pub fn new(state_dir: &Path, dir: PathBuf) -> Result<Self> {
+        crate::store::create_dir_all_durable(state_dir, &dir)?;
         let directory = File::open(&dir)?;
         Ok(Self {
             dir,
