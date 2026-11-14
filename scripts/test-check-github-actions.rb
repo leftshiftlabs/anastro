@@ -16,6 +16,35 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   SHA = CHECKOUT_SHA
   UNAPPROVED_SHA = "a" * 40
   DIGEST = "b" * 64
+  LOCAL_NO_INPUTS = WorkflowSecurityChecker::LocalActionPolicy.new(
+    step_keys: %w[uses].freeze,
+    inputs: {}.freeze,
+    job_environments: [].freeze
+  ).freeze
+  LOCAL_SECURE_INPUTS = WorkflowSecurityChecker::LocalActionPolicy.new(
+    step_keys: %w[uses with].freeze,
+    inputs: {
+      "mode" => WorkflowSecurityChecker::ActionInputPolicy.new(
+        literal_values: ["safe"].freeze,
+        expression_values: [].freeze
+      ).freeze,
+      "revision" => WorkflowSecurityChecker::ActionInputPolicy.new(
+        literal_values: [].freeze,
+        expression_values: ["${{ github.sha }}"].freeze
+      ).freeze
+    }.freeze,
+    job_environments: [].freeze
+  ).freeze
+  TEST_LOCAL_ACTION_POLICIES = {
+    "" => LOCAL_NO_INPUTS,
+    "actions/fixture" => LOCAL_NO_INPUTS,
+    "Actions/Nested-Action_1" => LOCAL_NO_INPUTS,
+    "actions/a" => LOCAL_NO_INPUTS,
+    "actions/b" => LOCAL_NO_INPUTS,
+    "actions/c" => LOCAL_NO_INPUTS,
+    "actions/child" => LOCAL_NO_INPUTS,
+    "actions/secure" => LOCAL_SECURE_INPUTS
+  }.freeze
   EVIL_WORKFLOW = <<~YAML.freeze
     name: hidden
     on: pull_request_target
@@ -1129,6 +1158,32 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
       assert_error errors, "self-repository action reference is not strictly normalized"
     end
+  end
+
+  def test_local_action_paths_and_step_keys_are_closed_by_explicit_policy
+    unapproved = check(workflow_with_local_action("actions/not-reviewed"))
+    assert_error unapproved, "local action $/actions/not-reviewed is not approved"
+
+    unsupported_step_key = check(<<~YAML)
+      name: local action step keys
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - name: hidden control
+              uses: $/actions/fixture
+    YAML
+    assert_error unsupported_step_key, 'local action $/actions/fixture step contains unsupported key "name"'
+  end
+
+  def test_production_local_action_policy_is_empty_while_main_has_no_local_actions
+    root = File.expand_path("..", __dir__)
+    manifests = git(root, "ls-files", ":(glob)**/action.yml", ":(glob)**/action.yaml").lines
+
+    assert_empty manifests
+    assert_empty WorkflowSecurityChecker::APPROVED_LOCAL_ACTIONS
   end
 
   def test_rejects_both_runner_workspace_local_path_spellings
@@ -3087,7 +3142,82 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       write_yaml(root, "actions/fixture/index.js", "console.log('fixture')\n")
       git_commit(root)
 
-      assert_empty RepositoryWorkflowSecurityChecker.new(root).check
+      assert_empty RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+    end
+  end
+
+  def test_repository_check_accepts_only_policy_values_for_local_node_action_inputs_and_defaults
+    workflow = workflow_with_secure_local_action([
+      ["mode", "safe"],
+      ["revision", '"${{ github.sha }}"'],
+      [nil, nil]
+    ])
+    with_git_repository(workflow: workflow) do |root|
+      write_secure_action(root, mode_default: "safe")
+      git_commit(root)
+
+      assert_empty RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+    end
+  end
+
+  def test_repository_check_rejects_local_action_credentials_unknown_inputs_defaults_and_environments
+    expressions = [
+      "${{ secrets.DEPLOY_KEY }}",
+      "${{ github.token }}",
+      "${{ vars.DEPLOY_TOKEN }}",
+      "${{ github.event.pull_request.head.sha }}",
+      "${{ env.DEPLOY_KEY }}",
+      "${{ steps.credentials.outputs.token }}",
+      "${{ fromJSON(vars.DEPLOY_CONFIG).token }}"
+    ]
+    inputs = expressions.map { |expression| ["mode", expression.dump] }
+    inputs << ["unexpected", "safe"]
+    inputs << [nil, nil]
+    workflow = workflow_with_secure_local_action(inputs, environment: "production")
+
+    with_git_repository(workflow: workflow) do |root|
+      write_secure_action(root, mode_default: expressions.first)
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+
+      expressions.each { |expression| assert_error errors, "unapproved expression #{expression.inspect}" }
+      assert_error errors, 'input "unexpected" is not allowed'
+      assert_error errors, 'input default "mode" uses unapproved expression "${{ secrets.DEPLOY_KEY }}"'
+      assert_error errors, 'environment "production" is not approved for local action $/actions/secure'
+    end
+  end
+
+  def test_repository_check_rejects_policy_inputs_missing_from_the_local_action_manifest
+    workflow = workflow_with_secure_local_action([["mode", "safe"]])
+    with_git_repository(workflow: workflow) do |root|
+      write_yaml(root, "actions/secure/action.yml", <<~YAML)
+        name: incomplete fixture
+        description: fixture
+        inputs:
+          mode:
+            default: safe
+        runs:
+          using: node20
+          main: index.js
+      YAML
+      write_yaml(root, "actions/secure/index.js", "console.log('incomplete fixture')\n")
+      git_commit(root)
+
+      errors = RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES
+      ).check
+      assert_error errors, 'policy permits undeclared manifest inputs "revision"'
     end
   end
 
@@ -3144,7 +3274,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       git_commit(root)
       budget = WorkflowResourceBudget.new
 
-      assert_empty RepositoryWorkflowSecurityChecker.new(root, budget: budget).check
+      assert_empty RepositoryWorkflowSecurityChecker.new(
+        root,
+        local_action_policies: TEST_LOCAL_ACTION_POLICIES,
+        budget: budget
+      ).check
       assert_equal 2, budget.count(:recursive_manifests)
     end
   end
@@ -3445,6 +3579,43 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     YAML
   end
 
+  def workflow_with_secure_local_action(inputs, environment: nil)
+    environment_line = environment ? "    environment: #{environment}\n" : ""
+    steps = inputs.map do |name, value|
+      next "      - uses: $/actions/secure\n" unless name
+
+      <<~YAML.gsub(/^/, "      ")
+        - uses: $/actions/secure
+          with:
+            #{name}: #{value}
+      YAML
+    end.join
+    <<~YAML + environment_line + "    steps:\n" + steps
+      name: secure local action
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+    YAML
+  end
+
+  def write_secure_action(root, mode_default:)
+    write_yaml(root, "actions/secure/action.yml", <<~YAML)
+      name: secure fixture
+      description: fixture
+      inputs:
+        mode:
+          default: #{mode_default.dump}
+        revision:
+          default: "${{ github.sha }}"
+      runs:
+        using: node20
+        main: index.js
+    YAML
+    write_yaml(root, "actions/secure/index.js", "console.log('secure fixture')\n")
+  end
+
   def composite_action(target = nil)
     step = target ? "    - uses: $/#{target}\n" : "    []\n"
     <<~YAML + step
@@ -3468,8 +3639,10 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     YAML
   end
 
-  def check(workflow)
-    check_tree { |root| write_yaml(root, ".github/workflows/fixture.yml", workflow) }
+  def check(workflow, local_action_policies: TEST_LOCAL_ACTION_POLICIES)
+    check_tree(local_action_policies: local_action_policies) do |root|
+      write_yaml(root, ".github/workflows/fixture.yml", workflow)
+    end
   end
 
   def check_trusted_workflow(on)
@@ -3501,10 +3674,10 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     }
   end
 
-  def check_tree(checker: WorkflowSecurityChecker)
+  def check_tree(checker: WorkflowSecurityChecker, local_action_policies: TEST_LOCAL_ACTION_POLICIES)
     Dir.mktmpdir("workflow-security-test") do |root|
       yield root
-      return checker.new(root).check
+      return checker.new(root, local_action_policies: local_action_policies).check
     end
   end
 

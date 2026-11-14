@@ -265,11 +265,19 @@ class PullRequestWorkflowSecurityChecker
 
   attr_reader :errors
 
-  def initialize(trusted_root:, trusted_commit:, candidate_git_dir:, candidate_commit:, budget: WorkflowResourceBudget.new)
+  def initialize(
+    trusted_root:,
+    trusted_commit:,
+    candidate_git_dir:,
+    candidate_commit:,
+    local_action_policies: WorkflowSecurityChecker::APPROVED_LOCAL_ACTIONS,
+    budget: WorkflowResourceBudget.new
+  )
     @trusted_root = Pathname(trusted_root).expand_path
     @trusted_commit = trusted_commit
     @candidate_git_dir = Pathname(candidate_git_dir).expand_path
     @candidate_commit = candidate_commit
+    @local_action_policies = local_action_policies
     @budget = budget
     @errors = []
   end
@@ -301,6 +309,7 @@ class PullRequestWorkflowSecurityChecker
         git_dir: @candidate_git_dir,
         commit: @candidate_commit,
         object_only: true,
+        local_action_policies: @local_action_policies,
         budget: @budget
       ).check
     )

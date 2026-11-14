@@ -40,6 +40,21 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       contents: read
     jobs: {}
   YAML
+  OBJECT_LOCAL_INPUTS = WorkflowSecurityChecker::LocalActionPolicy.new(
+    step_keys: %w[uses with].freeze,
+    inputs: {
+      "mode" => WorkflowSecurityChecker::ActionInputPolicy.new(
+        literal_values: ["safe"].freeze,
+        expression_values: [].freeze
+      ).freeze,
+      "revision" => WorkflowSecurityChecker::ActionInputPolicy.new(
+        literal_values: [].freeze,
+        expression_values: ["${{ github.sha }}"].freeze
+      ).freeze
+    }.freeze,
+    job_environments: [].freeze
+  ).freeze
+  OBJECT_LOCAL_ACTION_POLICIES = { "actions/secure" => OBJECT_LOCAL_INPUTS }.freeze
 
   def test_accepts_unchanged_trust_anchors_and_push_only_workflows
     with_candidate do |fixture|
@@ -175,6 +190,45 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       assert_error errors, ".github/workflows/.hidden.yml uses pull_request"
       assert_error errors, "actions/evil/action.yml"
       assert_error errors, "downloads a script or binary"
+    end
+  end
+
+  def test_object_only_checker_accepts_policy_values_for_local_action_inputs_and_defaults
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", secure_local_workflow([
+        ["mode", "safe"],
+        ["revision", '"${{ github.sha }}"'],
+        [nil, nil]
+      ]))
+      write_secure_action(fixture, mode_default: "safe")
+
+      assert_empty fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+    end
+  end
+
+  def test_object_only_checker_rejects_local_action_credentials_unknown_inputs_defaults_and_environments
+    expressions = [
+      "${{ secrets.DEPLOY_KEY }}",
+      "${{ github.token }}",
+      "${{ vars.DEPLOY_TOKEN }}",
+      "${{ github.event.pull_request.head.sha }}",
+      "${{ env.DEPLOY_KEY }}",
+      "${{ steps.credentials.outputs.token }}",
+      "${{ fromJSON(vars.DEPLOY_CONFIG).token }}"
+    ]
+    inputs = expressions.map { |expression| ["mode", expression.dump] }
+    inputs << ["unexpected", "safe"]
+    inputs << [nil, nil]
+
+    with_candidate do |fixture|
+      fixture.write(".github/workflows/ci.yml", secure_local_workflow(inputs, environment: "production"))
+      write_secure_action(fixture, mode_default: expressions.first)
+      errors = fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
+
+      expressions.each { |expression| assert_error errors, "unapproved expression #{expression.inspect}" }
+      assert_error errors, 'input "unexpected" is not allowed'
+      assert_error errors, 'input default "mode" uses unapproved expression "${{ secrets.DEPLOY_KEY }}"'
+      assert_error errors, 'environment "production" is not approved for local action $/actions/secure'
     end
   end
 
@@ -478,6 +532,43 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
   private
 
+  def secure_local_workflow(inputs, environment: nil)
+    environment_line = environment ? "    environment: #{environment}\n" : ""
+    steps = inputs.map do |name, value|
+      next "      - uses: $/actions/secure\n" unless name
+
+      <<~YAML.gsub(/^/, "      ")
+        - uses: $/actions/secure
+          with:
+            #{name}: #{value}
+      YAML
+    end.join
+    <<~YAML + environment_line + "    steps:\n" + steps
+      name: secure local action
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+    YAML
+  end
+
+  def write_secure_action(fixture, mode_default:)
+    fixture.write("actions/secure/action.yml", <<~YAML)
+      name: secure fixture
+      description: fixture
+      inputs:
+        mode:
+          default: #{mode_default.dump}
+        revision:
+          default: "${{ github.sha }}"
+      runs:
+        using: node20
+        main: index.js
+    YAML
+    fixture.write("actions/secure/index.js", "console.log('secure fixture')\n")
+  end
+
   class LocalTrustedGitObjects < TrustedGitObjects
     def run(*arguments)
       stdout, stderr, status = BoundedGitCommand.run(
@@ -635,17 +726,21 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       @candidate_commit = head
     end
 
-    def check_after_commit
+    def check_after_commit(**options)
       commit
-      check
+      check(**options)
     end
 
-    def check(budget: WorkflowResourceBudget.new)
+    def check(
+      budget: WorkflowResourceBudget.new,
+      local_action_policies: WorkflowSecurityChecker::APPROVED_LOCAL_ACTIONS
+    )
       PullRequestWorkflowSecurityChecker.new(
         trusted_root: root,
         trusted_commit: @trusted_commit,
         candidate_git_dir: git_dir,
         candidate_commit: @candidate_commit,
+        local_action_policies: local_action_policies,
         budget: budget
       ).check
     end

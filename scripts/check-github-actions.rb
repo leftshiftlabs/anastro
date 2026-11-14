@@ -1480,6 +1480,7 @@ class WorkflowSecurityChecker
   WINDOWS_RESERVED_PATH_SEGMENT = /\A(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\z)/i
   ActionInputPolicy = Struct.new(:literal_values, :expression_values, keyword_init: true)
   ActionPolicy = Struct.new(:sha, :annotation, :step_keys, :inputs, keyword_init: true)
+  LocalActionPolicy = Struct.new(:step_keys, :inputs, :job_environments, keyword_init: true)
   APPROVED_ACTIONS = {
     "actions/checkout" => ActionPolicy.new(
       sha: "11d5960a326750d5838078e36cf38b85af677262",
@@ -1540,6 +1541,11 @@ class WorkflowSecurityChecker
       }.freeze
     ).freeze
   }.freeze
+  # Local actions execute code from this repository with the caller's runner
+  # context. Approve each path separately, including its exact step keys,
+  # input names and values, and any environment-bound job names. An empty map
+  # is intentional while the committed workflows use no local actions.
+  APPROVED_LOCAL_ACTIONS = {}.freeze
   # No remote container image is needed by the checked-in workflows. Keep the
   # same allowlist for workflow containers and image-fetching run commands.
   APPROVED_CONTAINER_IMAGES = [].freeze
@@ -1584,9 +1590,15 @@ class WorkflowSecurityChecker
   SourceFile = Struct.new(:path, :label, :source, :workflow, :candidate_size, :budgeted, keyword_init: true)
   ScannedSource = Struct.new(:label, :digest, keyword_init: true)
 
-  def initialize(root, repository_directory: nil, budget: WorkflowResourceBudget.new)
+  def initialize(
+    root,
+    repository_directory: nil,
+    local_action_policies: APPROVED_LOCAL_ACTIONS,
+    budget: WorkflowResourceBudget.new
+  )
     @root = Pathname(root).expand_path
     @repository_directory = repository_directory
+    @local_action_policies = local_action_policies
     @budget = budget
     @errors = []
     @local_action_references = []
@@ -2189,6 +2201,8 @@ class WorkflowSecurityChecker
     steps = mapping_value(job, "steps")
     return unless steps.is_a?(Psych::Nodes::Sequence)
 
+    check_local_action_job_environment(parsed, job, steps, location)
+
     container = mapping_value(job, "container")
     effective_defaults = workflow_defaults.merge(job_defaults)
 
@@ -2474,6 +2488,8 @@ class WorkflowSecurityChecker
   end
 
   def check_action_metadata(parsed)
+    check_local_action_inputs(parsed)
+
     runs = mapping_value(parsed.root, "runs")
     return unless runs.is_a?(Psych::Nodes::Mapping)
 
@@ -2726,6 +2742,11 @@ class WorkflowSecurityChecker
     uses = mapping_value(mapping, "uses")
     return unless uses.is_a?(Psych::Nodes::Scalar)
 
+    if uses.value.start_with?("$/")
+      check_approved_local_action_step(parsed, mapping, uses)
+      return
+    end
+
     action = remote_action_reference(uses.value)
     return unless action
 
@@ -2779,6 +2800,163 @@ class WorkflowSecurityChecker
     end
 
     add_required_action_inputs_error(parsed, uses, identity, policy) unless valid
+  end
+
+  def check_approved_local_action_step(parsed, mapping, uses)
+    path = self_repository_action_path(uses.value)
+    return unless path
+
+    identity = path.empty? ? "$/" : "$/#{path}"
+    policy = @local_action_policies[path]
+    unless policy
+      add_node_error(parsed, uses, "local action #{identity} is not approved")
+      return
+    end
+
+    mapping_pairs(mapping).each do |key, _value|
+      next unless key.is_a?(Psych::Nodes::Scalar)
+      next if policy.step_keys.include?(key.value)
+
+      add_node_error(parsed, key, "local action #{identity} step contains unsupported key #{key.value.inspect}")
+    end
+
+    with = mapping_value(mapping, "with")
+    if policy.inputs.empty?
+      add_node_error(parsed, with, "local action #{identity} does not allow a with mapping") if with
+      return
+    end
+    return unless with
+
+    unless with.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, with, "local action #{identity} with must be a mapping")
+      return
+    end
+
+    mapping_pairs(with).each do |key, value|
+      unless key.is_a?(Psych::Nodes::Scalar) && policy.inputs.key?(key.value)
+        name = key.is_a?(Psych::Nodes::Scalar) ? key.value.inspect : "a non-scalar name"
+        add_node_error(parsed, key, "local action #{identity} input #{name} is not allowed")
+        next
+      end
+
+      check_local_action_input_value(parsed, value, identity, key.value, policy.inputs.fetch(key.value))
+    end
+  end
+
+  def check_local_action_input_value(parsed, value, identity, name, policy, context: "input")
+    unless value.is_a?(Psych::Nodes::Scalar)
+      add_node_error(parsed, value, "local action #{identity} #{context} #{name.inspect} must be a scalar")
+      return
+    end
+
+    approved = if value.value.include?("${{")
+                 policy.expression_values.include?(value.value)
+               else
+                 policy.literal_values.include?(value.value)
+               end
+    return if approved
+
+    kind = value.value.include?("${{") ? "expression" : "value"
+    add_node_error(
+      parsed,
+      value,
+      "local action #{identity} #{context} #{name.inspect} uses unapproved #{kind} #{value.value.inspect}"
+    )
+  end
+
+  def check_local_action_inputs(parsed)
+    action = referenced_local_action_for_manifest(parsed.label)
+    return unless action
+
+    identity = action.empty? ? "$/" : "$/#{action}"
+    policy = @local_action_policies[action]
+    return unless policy
+
+    inputs = mapping_value(parsed.root, "inputs")
+    if inputs.nil?
+      unless policy.inputs.empty?
+        add_node_error(parsed, parsed.root, "local action #{identity} policy permits inputs absent from its manifest")
+      end
+      return
+    end
+    unless inputs.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, inputs, "local action #{identity} inputs must be a mapping")
+      return
+    end
+
+    declared = []
+    mapping_pairs(inputs).each do |key, metadata|
+      unless key.is_a?(Psych::Nodes::Scalar) && policy.inputs.key?(key.value)
+        name = key.is_a?(Psych::Nodes::Scalar) ? key.value.inspect : "a non-scalar name"
+        add_node_error(parsed, key, "local action #{identity} manifest input #{name} is not allowed")
+        next
+      end
+      declared << key.value
+      unless metadata.is_a?(Psych::Nodes::Mapping)
+        add_node_error(parsed, metadata, "local action #{identity} manifest input #{key.value.inspect} must be a mapping")
+        next
+      end
+
+      default = mapping_value(metadata, "default")
+      next unless default
+
+      check_local_action_input_value(
+        parsed,
+        default,
+        identity,
+        key.value,
+        policy.inputs.fetch(key.value),
+        context: "input default"
+      )
+    end
+
+    missing = policy.inputs.keys - declared
+    return if missing.empty?
+
+    add_node_error(
+      parsed,
+      inputs,
+      "local action #{identity} policy permits undeclared manifest inputs #{missing.map(&:inspect).join(', ')}"
+    )
+  end
+
+  def referenced_local_action_for_manifest(label)
+    manifest = %r{\A(.+?)/(?:action\.ya?ml)\z}.match(label)
+    path = manifest ? manifest[1] : ("" if %w[action.yml action.yaml].include?(label))
+    return unless path
+    return path if @local_action_references.any? { |reference| reference.path == path }
+  end
+
+  def check_local_action_job_environment(parsed, job, steps, location)
+    local_actions = steps.children.each_with_object([]) do |step, actions|
+      next unless step.is_a?(Psych::Nodes::Mapping)
+
+      uses = mapping_value(step, "uses")
+      next unless uses.is_a?(Psych::Nodes::Scalar) && uses.value.start_with?("$/")
+
+      path = self_repository_action_path(uses.value)
+      actions << [path, @local_action_policies[path]] if path
+    end
+    return if local_actions.empty?
+
+    environment = mapping_value(job, "environment")
+    return unless environment
+
+    unless environment.is_a?(Psych::Nodes::Scalar) && !environment.value.include?("${{")
+      add_node_error(parsed, environment, "#{location} with local actions must use a statically approved environment")
+      return
+    end
+
+    local_actions.each do |path, policy|
+      next if policy&.job_environments&.include?(environment.value)
+
+      identity = path.empty? ? "$/" : "$/#{path}"
+      add_node_error(
+        parsed,
+        environment,
+        "#{location} environment #{environment.value.inspect} is not approved for local action #{identity}"
+      )
+    end
   end
 
   def add_required_action_inputs_error(parsed, node, identity, policy)
@@ -3278,12 +3456,20 @@ class RepositoryWorkflowSecurityChecker
 
   attr_reader :errors, :budget
 
-  def initialize(root, git_dir: nil, commit: nil, object_only: false, budget: WorkflowResourceBudget.new)
+  def initialize(
+    root,
+    git_dir: nil,
+    commit: nil,
+    object_only: false,
+    local_action_policies: WorkflowSecurityChecker::APPROVED_LOCAL_ACTIONS,
+    budget: WorkflowResourceBudget.new
+  )
     @root = Pathname(root).expand_path
     @budget = budget
     @requested_git_dir = git_dir && Pathname(git_dir).expand_path
     @requested_commit = commit
     @object_only = object_only
+    @local_action_policies = local_action_policies
     @errors = []
   end
 
@@ -3301,6 +3487,7 @@ class RepositoryWorkflowSecurityChecker
       committed_checker = WorkflowSecurityChecker.new(
         @root,
         repository_directory: method(:committed_directory?),
+        local_action_policies: @local_action_policies,
         budget: @budget
       )
       sources.each do |entry|
@@ -3332,6 +3519,7 @@ class RepositoryWorkflowSecurityChecker
       worktree_checker = WorkflowSecurityChecker.new(
         @root,
         repository_directory: method(:committed_directory?),
+        local_action_policies: @local_action_policies,
         budget: @budget
       )
       errors.concat(worktree_checker.check)
