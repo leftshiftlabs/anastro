@@ -2717,8 +2717,9 @@ impl Volume {
         st.commit_journal()
     }
 
-    /// `fsync` means locally durable (§13.6): the file's data, then the
-    /// journal.
+    /// `fsync` means locally durable (§13.6). The journal has one global
+    /// durability boundary, so all data it may describe must become durable
+    /// before that boundary, not only the requested inode's data.
     pub fn fsync(&self, ino: Ino) -> Result<()> {
         if self.branch.is_none() {
             return Ok(());
@@ -2727,7 +2728,10 @@ impl Volume {
         // Keep it through both durability boundaries so no journaled write can
         // appear after its data-file flush but before the journal flush.
         let mut st = self.state.write();
-        self.c.data()?.sync(ino)?;
+        // Validate the requested inode even when it has no dirty data. POSIX
+        // fsync must not report success for a stale or invalid file handle.
+        st.inode(&self.c, ino)?;
+        self.c.data()?.sync_all()?;
         if let Some(j) = &st.journal {
             j.lock().sync()?;
         }
@@ -3062,6 +3066,88 @@ mod tests {
         assert_eq!(attr.perm, mode);
         assert_eq!(attr.size, bytes.len() as u64);
         assert_eq!(volume.read(attr.ino, 0, bytes.len() as u32).unwrap(), bytes);
+    }
+
+    #[test]
+    fn fsync_clean_file_syncs_dirty_existing_file_before_global_journal() {
+        use DurabilityOp::FileSync;
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let clean = volume
+            .create(ROOT_INO, b"clean-a", Kind::File, 0o600)
+            .unwrap();
+        let dirty = volume
+            .create(ROOT_INO, b"dirty-b", Kind::File, 0o640)
+            .unwrap();
+        volume.write(dirty.ino, 0, b"old contents").unwrap();
+        volume.sync().unwrap();
+
+        let bytes = b"new contents that the journal must not overtake";
+        volume.write(dirty.ino, 0, bytes).unwrap();
+
+        let boundaries = DurabilityFault::after(usize::MAX);
+        volume.fsync(clean.ino).unwrap();
+        assert_eq!(
+            boundaries.operations(),
+            vec![FileSync, FileSync],
+            "dirty B data must sync before fsync(A) flushes the global journal"
+        );
+        drop(boundaries);
+
+        std::mem::forget(volume);
+        let reopened = mount.mount();
+        assert_local_file(&reopened, b"dirty-b", 0o640, bytes);
+    }
+
+    #[test]
+    fn fsync_clean_file_retries_new_recreated_file_dependencies() {
+        use DurabilityOp::{DirectorySync, FileSync};
+
+        let mount = TestMount::new();
+        let volume = mount.mount();
+        let clean = volume
+            .create(ROOT_INO, b"clean-a", Kind::File, 0o600)
+            .unwrap();
+        volume.sync().unwrap();
+
+        let removed = volume
+            .create(ROOT_INO, b"dirty-b", Kind::File, 0o600)
+            .unwrap();
+        volume.write(removed.ino, 0, b"removed bytes").unwrap();
+        volume.unlink(ROOT_INO, b"dirty-b").unwrap();
+        let recreated = volume
+            .create(ROOT_INO, b"dirty-b", Kind::File, 0o644)
+            .unwrap();
+        let bytes = b"replacement bytes";
+        volume.write(recreated.ino, 0, bytes).unwrap();
+
+        let data_failure = DurabilityFault::after(0);
+        assert!(matches!(volume.fsync(clean.ino), Err(Error::Io(_))));
+        assert_eq!(data_failure.operations(), vec![FileSync]);
+        drop(data_failure);
+
+        let directory_failure = DurabilityFault::on(DirectorySync);
+        assert!(matches!(volume.fsync(clean.ino), Err(Error::Io(_))));
+        assert_eq!(
+            directory_failure.operations(),
+            vec![FileSync, DirectorySync]
+        );
+        drop(directory_failure);
+
+        let retry = DurabilityFault::after(usize::MAX);
+        volume.fsync(clean.ino).unwrap();
+        assert_eq!(
+            retry.operations(),
+            vec![DirectorySync, FileSync],
+            "the recreated data file name must become durable before the journal"
+        );
+        drop(retry);
+
+        assert!(!mount.data_path(removed.ino).exists());
+        std::mem::forget(volume);
+        let reopened = mount.mount();
+        assert_local_file(&reopened, b"dirty-b", 0o644, bytes);
     }
 
     #[test]

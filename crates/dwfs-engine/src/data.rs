@@ -156,26 +156,6 @@ impl DataFiles {
         }
     }
 
-    pub fn sync(&self, ino: Ino) -> Result<()> {
-        let _syncing = self.syncing.lock();
-        if !self.unsynced.lock().remove(&ino) {
-            return Ok(());
-        }
-
-        let result = (|| {
-            if let Some(f) = self.file(ino, false)? {
-                crate::store::sync_file_data(&f)?;
-            }
-            self.sync_pending_creations()
-        })();
-        if result.is_err() {
-            // A writer may have inserted this inode again while the flush was
-            // in progress. HashSet::insert preserves that newer dirty mark.
-            self.unsynced.lock().insert(ino);
-        }
-        result
-    }
-
     pub fn sync_all(&self) -> Result<()> {
         let _syncing = self.syncing.lock();
         let inos: Vec<Ino> = self.unsynced.lock().drain().collect();
