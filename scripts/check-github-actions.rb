@@ -108,10 +108,127 @@ class RunCommandScanner
   SUDO_TERMINAL_OPTIONS = %w[
     --help --list --validate --version
   ].freeze
-  DOCKER_OPTIONS_WITH_ARGUMENTS = %w[
-    -H -c -l --config --context --host --log-level --tlscacert --tlscert --tlskey
+  CONTAINER_GLOBAL_OPTIONS = {
+    "docker" => {
+      arguments: %w[
+        -H -c -l --config --context --host --log-level --tlscacert --tlscert --tlskey
+      ],
+      flags: %w[-D --debug --tls --tlsverify],
+      terminal: %w[-v --help --version]
+    },
+    "podman" => {
+      arguments: %w[
+        -c --cgroup-manager --connection --conmon --db-backend --events-backend
+        --hooks-dir --identity --imagestore --log-level --module --network-cmd-path
+        --network-config-dir --out --root --runroot --runtime --runtime-flag --ssh
+        --storage-driver --storage-opt --tmpdir --url --volumepath
+      ],
+      flags: %w[-r --remote --syslog --transient-store],
+      terminal: %w[-v --help --version]
+    }
+  }.freeze
+  CONTAINER_IMAGE_OPTIONS = {
+    arguments: %w[
+      -a -c -e -h -l -m -p -u -v -w
+      --add-host --annotation --arch --attach --authfile --blkio-weight
+      --blkio-weight-device --cap-add --cap-drop --cgroup-parent --cgroupns
+      --cidfile --conmon-pidfile --cpu-count --cpu-percent --cpu-period
+      --cpu-quota --cpu-rt-period --cpu-rt-runtime --cpu-shares --cpus
+      --cpuset-cpus --cpuset-mems --creds --decryption-key --detach-keys
+      --device --device-cgroup-rule --device-read-bps --device-read-iops
+      --device-write-bps --device-write-iops --dns --dns-option --dns-search
+      --domainname --entrypoint --env --env-file --expose --gidmap --gpus
+      --group-add --health-cmd --health-interval --health-retries
+      --health-start-interval --health-start-period --health-timeout --hostname
+      --ip --ip6 --ipc --isolation --label --label-file --link --link-local-ip
+      --log-driver --log-opt --mac-address --memory --memory-reservation
+      --memory-swap --memory-swappiness --mount --name --network --network-alias
+      --os --oom-score-adj --pid --pids-limit --platform --policy --publish
+      --pull --restart --retry --retry-delay --runtime --security-opt --shm-size
+      --stop-signal --stop-timeout --storage-opt --sysctl --tmpfs --uidmap
+      --ulimit --user --userns --uts --variant --volume --volume-driver
+      --volumes-from --workdir
+    ],
+    flags: %w[
+      -d -i -P -q -t --all-tags --disable-content-trust --env-host
+      --init --interactive --no-healthcheck --oom-kill-disable
+      --preserve-fds --privileged --publish-all --quiet --read-only --replace
+      --rm --sig-proxy --tls-verify --tty
+    ],
+    terminal: %w[--help]
+  }.freeze
+  CONTAINER_EXECUTION_OVERRIDE_OPTIONS = %w[
+    -e --entrypoint --env --env-file --env-host
   ].freeze
-  DOCKER_PULL_OPTIONS_WITH_ARGUMENTS = %w[--platform].freeze
+  CONTAINER_PULL_OPTIONS = {
+    arguments: %w[
+      --arch --authfile --cert-dir --creds --decryption-key --os --platform
+      --policy --retry --retry-delay --variant
+    ],
+    flags: %w[
+      -a -q --all-tags --disable-content-trust --quiet --tls-verify
+    ],
+    terminal: %w[--help]
+  }.freeze
+  DOCKER_SERVICE_OPTIONS = {
+    arguments: %w[
+      -e -l -p
+      --cap-add --cap-drop --config --constraint --container-label
+      --credential-spec --dns --dns-option --dns-search --endpoint-mode
+      --entrypoint --env --env-file --generic-resource --group --health-cmd
+      --health-interval --health-retries --health-start-interval
+      --health-start-period --health-timeout --host --hostname --image
+      --isolation --label --limit-cpu --limit-memory --limit-pids --log-driver
+      --log-opt --max-concurrent --mode --mount --name --network
+      --oom-score-adj --placement-pref --publish --replicas
+      --replicas-max-per-node --reserve-cpu --reserve-memory --restart-condition
+      --restart-delay --restart-max-attempts --restart-window --rollback-delay
+      --rollback-failure-action --rollback-max-failure-ratio
+      --rollback-monitor --rollback-order --rollback-parallelism --secret
+      --stop-grace-period --stop-signal --sysctl --ulimit --update-delay
+      --update-failure-action --update-max-failure-ratio --update-monitor
+      --update-order --update-parallelism --user --workdir
+    ],
+    flags: %w[
+      -d -q -t --detach --force --init --no-healthcheck --no-resolve-image
+      --quiet --read-only --rollback --tty --with-registry-auth
+    ],
+    terminal: %w[--help]
+  }.freeze
+  CONTAINER_MANIFEST_OPTIONS = {
+    arguments: %w[--arch --authfile --cert-dir --creds --os --variant],
+    flags: %w[--all --amend --insecure --tls-verify --verbose],
+    terminal: %w[--help]
+  }.freeze
+  COMPOSE_GLOBAL_OPTIONS = {
+    arguments: %w[
+      -f -p --ansi --env-file --file --parallel --profile --progress
+      --project-directory --project-name
+    ],
+    flags: %w[--all-resources --compatibility --dry-run],
+    terminal: %w[--help --version]
+  }.freeze
+  COMPOSE_FETCHING_COMMANDS = %w[build create pull run up watch].freeze
+  INDIRECT_CONTAINER_COMMANDS = {
+    "docker" => [
+      %w[build], %w[builder build], %w[buildx bake], %w[buildx build],
+      %w[image build], %w[image import], %w[import], %w[stack deploy]
+    ],
+    "podman" => [
+      %w[auto-update], %w[build], %w[farm build], %w[image build],
+      %w[image import], %w[import], %w[kube play], %w[play kube]
+    ]
+  }.freeze
+  CONTAINER_GROUP_OPTIONS = {
+    ["docker", "builder"] => { arguments: [], flags: [], terminal: %w[--help] },
+    ["docker", "buildx"] => { arguments: %w[--builder --config], flags: %w[--debug], terminal: %w[--help] },
+    ["docker", "image"] => { arguments: [], flags: [], terminal: %w[--help] },
+    ["docker", "stack"] => { arguments: %w[--orchestrator], flags: [], terminal: %w[--help] },
+    ["podman", "farm"] => { arguments: %w[--connection], flags: [], terminal: %w[--help] },
+    ["podman", "image"] => { arguments: [], flags: [], terminal: %w[--help] },
+    ["podman", "kube"] => { arguments: [], flags: [], terminal: %w[--help] },
+    ["podman", "play"] => { arguments: [], flags: [], terminal: %w[--help] }
+  }.freeze
 
   def initialize(digest_pattern)
     @digest_pattern = digest_pattern
@@ -122,7 +239,7 @@ class RunCommandScanner
   # and understands command boundaries and common command prefixes. Syntax with
   # runtime command-forming semantics is rejected throughout the scalar instead
   # of being accepted based on whether its source happens to spell a blocked
-  # executable or Docker subcommand.
+  # executable or container subcommand.
   def scan(source)
     tokens, syntax_issues = lex(source)
     syntax_issues << "GitHub expression expansion is outside the static run-command policy" if source.include?("${{")
@@ -442,8 +559,9 @@ class RunCommandScanner
     case shell_basename(executable)
     when "curl", "wget"
       findings << DOWNLOAD_ERROR
-    when "docker"
-      analyze_docker(words, values, index + 1, findings)
+    when "docker", "docker.exe", "podman", "podman.exe", "podman-remote", "podman-remote.exe",
+         "docker-compose", "docker-compose.exe", "podman-compose", "podman-compose.exe"
+      analyze_container_command(executable_name, words, values, index + 1, findings)
     when "eval"
       findings << "#{UNSAFE_ERROR}: eval constructs commands at runtime"
     when *SHELL_EXECUTABLES
@@ -734,46 +852,294 @@ class RunCommandScanner
     nil
   end
 
-  def skip_options(values, index, options_with_arguments)
+  def skip_container_options(words, values, index, policy, command, findings)
     while index < values.length
       value = values[index]
-      return index unless value
-      return index + 1 if value == "--"
-      return index unless value.start_with?("-")
+      unless value
+        return index unless words[index]&.raw&.start_with?("-")
 
-      if options_with_arguments.include?(value)
-        index += 2
+        findings << "#{UNSAFE_ERROR}: #{command} has a dynamic or malformed option"
+        return
+      end
+      return index + 1 if value == "--"
+      return index unless value.start_with?("-") && value != "-"
+
+      if value.start_with?("--")
+        name = value.split("=", 2).first
+        return if policy.fetch(:terminal, []).include?(name)
+
+        if policy.fetch(:arguments).include?(name)
+          if value.include?("=")
+            index += 1
+          elsif index + 1 < values.length && values[index + 1]
+            index += 2
+          else
+            display = words[index]&.raw || value
+            findings << "#{UNSAFE_ERROR}: #{command} option #{display.inspect} is missing a static argument"
+            return
+          end
+        elsif policy.fetch(:flags).include?(name)
+          index += 1
+        else
+          findings << "#{UNSAFE_ERROR}: #{command} uses unsupported option #{value.inspect}"
+          return
+        end
       else
-        index += 1
+        next_index = skip_container_short_options(words, values, index, policy, command, findings)
+        return unless next_index
+
+        index = next_index
       end
     end
     index
   end
 
-  def analyze_docker(words, values, index, findings)
-    index = skip_options(values, index, DOCKER_OPTIONS_WITH_ARGUMENTS)
+  def skip_container_short_options(words, values, index, policy, command, findings)
+    value = values[index]
+    return if policy.fetch(:terminal, []).include?(value)
+
+    value[1..].each_char.with_index do |character, offset|
+      option = "-#{character}"
+      if policy.fetch(:flags).include?(option)
+        next
+      elsif policy.fetch(:arguments).include?(option)
+        return index + 1 if offset + 2 < value.length
+        return index + 2 if index + 1 < values.length && values[index + 1]
+
+        display = words[index]&.raw || value
+        findings << "#{UNSAFE_ERROR}: #{command} option #{display.inspect} is missing a static argument"
+        return
+      else
+        findings << "#{UNSAFE_ERROR}: #{command} uses unsupported option #{option.inspect}"
+        return
+      end
+    end
+    index + 1
+  end
+
+  def analyze_container_command(executable, words, values, index, findings)
+    normalized_executable = executable.delete_suffix(".exe")
+    compose = normalized_executable.end_with?("-compose")
+    cli = if compose
+            normalized_executable.delete_suffix("-compose")
+          elsif normalized_executable == "podman-remote"
+            "podman"
+          else
+            normalized_executable
+          end
+    unless CONTAINER_GLOBAL_OPTIONS.key?(cli)
+      findings << "#{UNSAFE_ERROR}: unsupported container CLI #{executable.inspect}"
+      return
+    end
+
+    unless compose
+      index = skip_container_options(words, values, index, CONTAINER_GLOBAL_OPTIONS.fetch(cli), cli, findings)
+      return unless index
+    end
+
+    if compose || values[index] == "compose"
+      analyze_compose_command(cli, words, values, compose ? index : index + 1, findings)
+      return
+    end
+
+    command_index = index
+    command = values[index]
+    unless command
+      findings << "#{UNSAFE_ERROR}: #{cli} subcommand is dynamic or missing"
+      return
+    end
+
+    path = [command]
+    if %w[container image].include?(command)
+      path << values[index + 1]
+      index += 1
+    end
+
+    if path == %w[pull] || path == %w[image pull]
+      analyze_container_image_operand(cli, path, words, values, index + 1, findings, pull: true)
+    elsif [%w[run], %w[create], %w[container run], %w[container create]].include?(path)
+      analyze_container_image_operand(cli, path, words, values, index + 1, findings)
+    elsif cli == "docker" && command == "service"
+      analyze_docker_service(words, values, command_index + 1, findings)
+    elsif command == "manifest"
+      analyze_container_manifest(cli, words, values, command_index + 1, findings)
+    elsif (indirect_path = indirect_container_path(cli, words, values, command_index, findings))
+      display = indirect_path.join(" ")
+      findings << "#{cli} #{display} may resolve images from external input; the workflow policy cannot verify immutable digests"
+    else
+      display = path.compact.join(" ")
+      findings << "#{UNSAFE_ERROR}: #{cli} subcommand #{display.inspect} is outside the approved container command policy"
+    end
+  end
+
+  def analyze_container_image_operand(cli, path, words, values, index, findings, pull: false)
+    command = "#{cli} #{path.join(" ")}"
+    policy = pull ? CONTAINER_PULL_OPTIONS : CONTAINER_IMAGE_OPTIONS
+    index = skip_container_options(words, values, index, policy, command, findings)
     return unless index
 
-    index += 1 if values[index] == "image"
-    unless values[index] == "pull"
-      subcommand = values[index] || words[index]&.raw || "<dynamic or missing subcommand>"
-      findings << "#{UNSAFE_ERROR}: docker subcommand #{subcommand.inspect} is outside the static command policy"
+    if pull
+      images = values[index..].to_a
+      invalid_offset = images.index { |image| !image || !@digest_pattern.match?(image) }
+      return if !images.empty? && !invalid_offset
+
+      invalid_index = index + (invalid_offset || 0)
+      display = values[invalid_index] || words[invalid_index]&.raw || "<dynamic or missing image>"
+      findings << "pulls a container image without an immutable sha256 digest: #{display}"
+      if invalid_offset&.positive?
+        findings << "#{UNSAFE_ERROR}: #{command} has unsupported trailing image operands"
+      end
       return
     end
 
-    index = skip_options(values, index + 1, DOCKER_PULL_OPTIONS_WITH_ARGUMENTS)
-    image = index && values[index]
-    if image && @digest_pattern.match?(image) && index + 1 == values.length
+    image = values[index]
+    unless image && @digest_pattern.match?(image)
+      display = image || words[index]&.raw || "<dynamic or missing image>"
+      findings << "container operation may fetch an image without an immutable sha256 digest: #{display}"
+    end
+
+    reject_container_execution_overrides(words, values, index, command, findings)
+  end
+
+  def reject_container_execution_overrides(words, values, image_index, command, findings)
+    option_index = values[0...image_index].find_index do |value|
+      next false unless value
+
+      name = value.start_with?("--") ? value.split("=", 2).first : value
+      CONTAINER_EXECUTION_OVERRIDE_OPTIONS.include?(name) || value.start_with?("-e") && value != "-e"
+    end
+    if option_index
+      display = words[option_index]&.raw || values[option_index]
+      findings << "#{UNSAFE_ERROR}: #{command} execution override #{display.inspect} is outside the approved container command policy"
+    end
+
+    return unless image_index + 1 < values.length
+
+    payload = words[(image_index + 1)..].map(&:raw).join(" ")
+    findings << "#{UNSAFE_ERROR}: #{command} payload #{payload.inspect} is outside the approved container command policy"
+  end
+
+  def analyze_compose_command(cli, words, values, index, findings)
+    command = "#{cli} compose"
+    index = skip_container_options(words, values, index, COMPOSE_GLOBAL_OPTIONS, command, findings)
+    return unless index
+
+    subcommand = values[index]
+    unless subcommand
+      findings << "#{UNSAFE_ERROR}: #{command} subcommand is dynamic or missing"
+      return
+    end
+    unless COMPOSE_FETCHING_COMMANDS.include?(subcommand)
+      findings << "#{UNSAFE_ERROR}: #{command} subcommand #{subcommand.inspect} is outside the approved container command policy"
       return
     end
 
-    if image && @digest_pattern.match?(image)
-      findings << "#{UNSAFE_ERROR}: docker pull has unsupported trailing arguments"
+    findings << "#{command} #{subcommand} may resolve images from external configuration; the workflow policy cannot verify immutable digests"
+  end
+
+  def analyze_docker_service(words, values, index, findings)
+    group_policy = { arguments: [], flags: [], terminal: %w[--help] }
+    index = skip_container_options(words, values, index, group_policy, "docker service", findings)
+    return unless index
+
+    subcommand = values[index]
+    unless %w[create update].include?(subcommand)
+      display = subcommand || "<dynamic or missing subcommand>"
+      findings << "#{UNSAFE_ERROR}: docker service subcommand #{display.inspect} is outside the approved container command policy"
       return
     end
 
-    display = image || words[index]&.raw || "<dynamic or missing image>"
-    findings << "pulls a container image without an immutable sha256 digest: #{display}"
+    options_start = index + 1
+    operand_index = skip_container_options(
+      words, values, options_start, DOCKER_SERVICE_OPTIONS, "docker service #{subcommand}", findings
+    )
+    return unless operand_index
+
+    if subcommand == "create"
+      validate_container_image(values[operand_index], words[operand_index], findings)
+      reject_container_execution_overrides(
+        words, values, operand_index, "docker service create", findings
+      )
+      return
+    end
+
+    image = nil
+    image_word = nil
+    (options_start...operand_index).each do |option_index|
+      value = values[option_index]
+      if value&.start_with?("--image=")
+        image = value.split("=", 2).last
+        image_word = words[option_index]
+      elsif value == "--image"
+        image = values[option_index + 1]
+        image_word = words[option_index + 1]
+      end
+    end
+    validate_container_image(image, image_word, findings) if image || image_word
+    option_index = values[options_start...operand_index].to_a.find_index do |value|
+      next false unless value
+
+      name = value.start_with?("--") ? value.split("=", 2).first : value
+      CONTAINER_EXECUTION_OVERRIDE_OPTIONS.include?(name) || value.start_with?("-e") && value != "-e"
+    end
+    if option_index
+      absolute_index = options_start + option_index
+      display = words[absolute_index]&.raw || values[absolute_index]
+      findings << "#{UNSAFE_ERROR}: docker service update execution override #{display.inspect} is outside the approved container command policy"
+    end
+  end
+
+  def analyze_container_manifest(cli, words, values, index, findings)
+    group_policy = { arguments: [], flags: [], terminal: %w[--help] }
+    index = skip_container_options(words, values, index, group_policy, "#{cli} manifest", findings)
+    return unless index
+
+    subcommand = values[index]
+    unless %w[add create inspect].include?(subcommand)
+      display = subcommand || "<dynamic or missing subcommand>"
+      findings << "#{UNSAFE_ERROR}: #{cli} manifest subcommand #{display.inspect} is outside the approved container command policy"
+      return
+    end
+
+    operand_index = skip_container_options(
+      words, values, index + 1, CONTAINER_MANIFEST_OPTIONS, "#{cli} manifest #{subcommand}", findings
+    )
+    return unless operand_index
+
+    if subcommand == "inspect"
+      validate_container_image(values[operand_index], words[operand_index], findings)
+      return
+    end
+
+    # create and add name a local destination first, followed by registry
+    # images whose manifests the CLI resolves.
+    ((operand_index + 1)...values.length).each do |image_index|
+      validate_container_image(values[image_index], words[image_index], findings)
+    end
+  end
+
+  def validate_container_image(image, word, findings)
+    return if image && @digest_pattern.match?(image)
+
+    display = image || word&.raw || "<dynamic or missing image>"
+    findings << "container operation may fetch an image without an immutable sha256 digest: #{display}"
+  end
+
+  def indirect_container_path(cli, words, values, index, findings)
+    candidates = INDIRECT_CONTAINER_COMMANDS.fetch(cli)
+    direct = candidates.find { |candidate| candidate.length == 1 && values[index] == candidate.first }
+    return direct if direct
+
+    group = values[index]
+    policy = CONTAINER_GROUP_OPTIONS[[cli, group]]
+    return unless policy
+
+    subcommand_index = skip_container_options(words, values, index + 1, policy, "#{cli} #{group}", findings)
+    return unless subcommand_index
+
+    candidates.find do |candidate|
+      candidate.length == 2 && candidate.first == group && candidate.last == values[subcommand_index]
+    end
   end
 
   def assignment?(value)
