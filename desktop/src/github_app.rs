@@ -19,6 +19,41 @@ use tauri::{AppHandle, Url};
 use tauri_plugin_opener::OpenerExt as _;
 use tokio::net::TcpListener;
 
+/// Where GitHub sends an account link back to in this app: the link opens
+/// in the system browser, and GitHub returns through this deep link.
+pub const LINK_RETURN: &str = "anastro://github/callback";
+
+/// GitHub's return from an account link, as the Settings page that finishes
+/// it in the app's window, which still holds the state the link began with.
+/// Any page can open this link, but without that state it finishes nothing.
+pub fn link_return(url: &Url) -> Option<String> {
+    if !url.as_str().starts_with(LINK_RETURN)
+        || url.scheme() != "anastro"
+        || url.host_str() != Some("github")
+        || url.path() != "/callback"
+    {
+        return None;
+    }
+    let one = |key: &str| {
+        let values: Vec<_> = url.query_pairs().filter(|(k, _)| k == key).collect();
+        match values.as_slice() {
+            [(_, v)]
+                if !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+            {
+                Some(v.to_string())
+            }
+            _ => None,
+        }
+    };
+    Some(format!(
+        "/settings?code={}&state={}",
+        one("code")?,
+        one("state")?
+    ))
+}
+
 #[tauri::command]
 pub async fn create_github_app(
     app: AppHandle,
@@ -235,6 +270,36 @@ mod tests {
                 StatusCode::FORBIDDEN
             );
             assert!(completed.lock().unwrap().is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn back(s: &str) -> Option<String> {
+        link_return(&Url::parse(s).unwrap())
+    }
+
+    #[test]
+    fn github_comes_back_to_the_account_settings() {
+        assert_eq!(
+            back("anastro://github/callback?code=4f1a&iss=https%3A%2F%2Fgithub.com%2Flogin%2Foauth&state=Ab-_9").as_deref(),
+            Some("/settings?code=4f1a&state=Ab-_9")
+        );
+        for url in [
+            "anastro://github/callback?code=4f1a",
+            "anastro://github/callback?state=st",
+            "anastro://github/callback?code=&state=st",
+            "anastro://github/callback?code=a&code=b&state=st",
+            "anastro://github/callback?code=a%26x%3D1&state=st",
+            "anastro://github/callback?code=a/..&state=st",
+            "anastro://github/other?code=a&state=st",
+            "anastro://projects/callback?code=a&state=st",
+            "https://github/callback?code=a&state=st",
+        ] {
+            assert_eq!(back(url), None, "{url}");
         }
     }
 }

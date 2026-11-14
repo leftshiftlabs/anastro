@@ -3,7 +3,13 @@ import { beforeEach, expect, test, vi } from "vitest";
 import type { GithubApp, GithubUserLink } from "@/api/types";
 import { choose, fakeApi, problem, renderApp, signedIn } from "@/test/fake-api";
 
-beforeEach(() => sessionStorage.clear());
+const native = vi.hoisted(() => ({ enabled: false, onReconnect: () => () => {}, onLink: () => () => {}, notify: () => {}, setWaiting: () => {} }));
+vi.mock("@/lib/desktop", () => ({ get desktop() { return native.enabled ? native : null; } }));
+
+beforeEach(() => {
+  native.enabled = false;
+  sessionStorage.clear();
+});
 
 const app: GithubApp = {
   app_id: 4242,
@@ -49,6 +55,22 @@ test("links your account from Settings → Account, and GitHub comes back there"
   fireEvent.click(screen.getByRole("button", { name: "Link GitHub account" }));
   await waitFor(() => expect(assign).toHaveBeenCalledWith("https://github.com/login/oauth/authorize?x"));
   expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: "https://anastro.example.com/settings" });
+  vi.unstubAllGlobals();
+});
+
+test("comes back to the desktop and phone apps through their deep link", async () => {
+  native.enabled = true;
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign, hostname: "0123abcd.anastro.localhost", port: "61091" });
+  const fake = fakeApi({
+    ...account,
+    "GET /v1/integrations/github/user": () => problem(404, "no GitHub account linked"),
+    "POST /v1/integrations/github/user/authorize": { url: "https://github.com/login/oauth/authorize?x", state: "us" },
+  });
+  renderApp("/settings");
+  fireEvent.click(await screen.findByRole("button", { name: "Link GitHub account" }));
+  await waitFor(() => expect(assign).toHaveBeenCalled());
+  expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: "anastro://github/callback" });
   vi.unstubAllGlobals();
 });
 

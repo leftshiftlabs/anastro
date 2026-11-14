@@ -407,7 +407,7 @@ fn open_link(app: &AppHandle, url: &Url) {
         show_window(app);
         return;
     }
-    if let Some(path) = link_path(url) {
+    if let Some(path) = github_app::link_return(url).or_else(|| link_path(url)) {
         go(app, path);
     }
 }

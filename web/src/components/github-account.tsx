@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
 import { githubAppQuery, githubUserEmailsQuery, githubUserQuery } from "@/api/queries";
 import type { GithubUserLink } from "@/api/types";
+import { desktop } from "@/lib/desktop";
 import { ago } from "@/lib/format";
 import { leaveFor, type Outcome, takePending } from "@/lib/github-return";
 import { report } from "@/routes/settings";
@@ -21,11 +22,14 @@ import { Spinner } from "./ui/spinner";
 const PAGE = "/settings";
 
 /**
- * Where GitHub sends the browser back. A local proxy (`anastroctl ui`, the
- * desktop app) has a new origin each run, but GitHub takes the app's
- * `http://127.0.0.1/callback` on any port, and the proxy relays it to PAGE.
+ * Where GitHub sends the browser back. The desktop and phone apps open GitHub
+ * in the system browser, so it comes back to them through a deep link, which
+ * they take to PAGE in their window. `anastroctl ui` has a new origin each
+ * run, but GitHub takes the app's `http://127.0.0.1/callback` on any port, and
+ * the proxy relays it to PAGE.
  */
 function returnTo(): string {
+  if (desktop) return "anastro://github/callback";
   const { hostname, port, origin } = window.location;
   const local = hostname === "localhost" || hostname.endsWith(".localhost");
   return local && port ? `http://127.0.0.1:${port}/callback` : `${origin}${PAGE}`;

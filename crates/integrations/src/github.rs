@@ -265,9 +265,13 @@ pub fn manifest(
     } else {
         m["hook_attributes"] = json!({ "url": "https://example.invalid/", "active": false });
     }
-    // `anastroctl github account link` listens on a loopback port: GitHub takes
-    // any port for a loopback callback.
-    let mut callbacks = vec![json!("http://127.0.0.1/callback")];
+    // `anastroctl github account link` and `anastroctl ui` listen on a
+    // loopback port: GitHub takes any port for a loopback callback. The
+    // desktop and phone apps come back through their deep link.
+    let mut callbacks = vec![
+        json!("http://127.0.0.1/callback"),
+        json!("anastro://github/callback"),
+    ];
     if let Some(ui) = ui_url {
         // The UI's GitHub settings finish installs: at the UI's own
         // hostname, ahead of `apid`'s setup page; on localhost only without
@@ -719,7 +723,10 @@ mod tests {
             false,
         );
         assert!(cli.get("setup_url").is_none());
-        assert_eq!(cli["callback_urls"], json!(["http://127.0.0.1/callback"]));
+        assert_eq!(
+            cli["callback_urls"],
+            json!(["http://127.0.0.1/callback", "anastro://github/callback"])
+        );
         let ui = manifest(
             "A",
             "https://github.com",
@@ -729,7 +736,7 @@ mod tests {
             false,
         );
         assert_eq!(ui["setup_url"], "http://localhost:7480/settings/github");
-        assert_eq!(ui["callback_urls"][1], "http://localhost:7480/settings");
+        assert_eq!(ui["callback_urls"][2], "http://localhost:7480/settings");
         assert_eq!(ui["hook_attributes"]["active"], false);
     }
 
