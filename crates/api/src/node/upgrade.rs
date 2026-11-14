@@ -2108,9 +2108,13 @@ async fn download(
         artifact_url = next;
         redirects += 1;
     };
-    let mut response = response
-        .error_for_status()
-        .map_err(|error| bad_gateway(format!("fetching {name}: {error}")))?;
+    if response.status() != StatusCode::OK {
+        return Err(bad_gateway(format!(
+            "fetching {name}: expected HTTP 200 OK, got {}",
+            response.status()
+        )));
+    }
+    let mut response = response;
     if let Some(length) = declared
         && length > max_bytes
     {
@@ -3628,10 +3632,14 @@ mod download_tests {
         )
     }
 
-    fn response(headers: &str, body: &[u8]) -> Vec<u8> {
-        let mut response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n").into_bytes();
+    fn response_with_status(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 {status}\r\n{headers}\r\n").into_bytes();
         response.extend_from_slice(body);
         response
+    }
+
+    fn response(headers: &str, body: &[u8]) -> Vec<u8> {
+        response_with_status("200 OK", headers, body)
     }
 
     async fn test_download(
@@ -3725,7 +3733,7 @@ mod download_tests {
     }
 
     #[tokio::test]
-    async fn accepts_an_artifact_at_the_exact_boundary() {
+    async fn accepts_http_200_at_the_exact_boundary() {
         let body = b"12345678";
         let (base, server) = raw_server(
             vec![(Duration::ZERO, response("Content-Length: 8\r\n", body))],
@@ -3745,6 +3753,32 @@ mod download_tests {
         drop(staged);
         assert!(partials(&release).is_empty());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_every_non_ok_terminal_status() {
+        for (code, status) in [
+            (101, "101 Switching Protocols"),
+            (204, "204 No Content"),
+            (206, "206 Partial Content"),
+            (300, "300 Multiple Choices"),
+            (304, "304 Not Modified"),
+            (305, "305 Use Proxy"),
+            (306, "306 Unused"),
+        ] {
+            let body = b"12345678";
+            let message = raw_rejection(response_with_status(
+                status,
+                "Content-Length: 8\r\nConnection: close\r\n",
+                body,
+            ))
+            .await;
+
+            assert!(
+                message.contains(&format!("expected HTTP 200 OK, got {code}")),
+                "status {status}: {message}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3849,6 +3883,41 @@ mod download_tests {
 
         assert_eq!(staged.read().unwrap(), body);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_allowed_redirect_status_is_accepted() {
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let redirect = response_with_status(
+                status,
+                "Location: /final\r\nContent-Length: 0\r\nConnection: close\r\n",
+                b"",
+            );
+            let body = b"12345678";
+            let (base, server) = raw_sequence_server(vec![
+                vec![(Duration::ZERO, redirect)],
+                vec![(
+                    Duration::ZERO,
+                    response("Content-Length: 8\r\nConnection: close\r\n", body),
+                )],
+            ])
+            .await;
+            let temp = tempfile::tempdir().unwrap();
+            let release = test_release(&temp);
+
+            let staged = test_download(&base, &release, &limits(), 1024)
+                .await
+                .unwrap();
+
+            assert_eq!(staged.read().unwrap(), body, "status {status}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
