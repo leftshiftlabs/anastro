@@ -995,7 +995,13 @@ in
         pkgs.e2fsprogs
         pkgs.coreutils
       ];
-      environment.RUST_LOG = "garage=info";
+      environment = {
+        RUST_LOG = "garage=info";
+        # systemd hands credentials over 0440 in a directory only this
+        # unit's user may enter; Garage takes anything but 0600 for
+        # world-readable and refuses to start.
+        GARAGE_ALLOW_WORLD_READABLE_SECRETS = "true";
+      };
       serviceConfig = hardening // {
         ExecStartPre = "+${anastrod} objects-prepare";
         ExecStart = "${lib.getExe garage} -c ${runDir}/garage/garage.toml server";
