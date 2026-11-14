@@ -1,9 +1,11 @@
 //! NFSv3 adapter. Listen only on loopback; a mount exports one leased volume.
 //! File handles use the engine's lineage, inode and generation fence.
-use anastro_dwfs_engine::model::{Kind, ROOT_INO};
+use anastro_dwfs_engine::model::{Kind, NAME_MAX, ROOT_INO};
 use anastro_dwfs_engine::volume::{Attr, RenameFlags, SetAttr};
 use anastro_dwfs_engine::{Errno, Error, Volume};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque, hash_map::RandomState};
+use std::hash::{BuildHasher, Hash};
+use std::sync::{Arc, Mutex};
 use zerofs_nfsserve::nfs::*;
 use zerofs_nfsserve::vfs::*;
 
@@ -12,6 +14,112 @@ use crate::mount_policy;
 pub struct Nfs {
     pub volume: Arc<Volume>,
     pub uid: u32,
+    cookies: Arc<Mutex<CookieCache>>,
+}
+
+const COOKIE_CACHE_ENTRIES: usize = READDIR_MAX_ENTRIES * 2;
+const COOKIE_CACHE_NAME_BYTES: usize = READDIR_MAX_RESPONSE_BYTES * 2;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DirCursor {
+    dir: u64,
+    name: Vec<u8>,
+}
+
+struct CookieCache {
+    cursors: HashMap<u64, DirCursor>,
+    insertion_order: VecDeque<u64>,
+    name_bytes: usize,
+    hash: RandomState,
+}
+
+impl Default for CookieCache {
+    fn default() -> Self {
+        Self {
+            cursors: HashMap::new(),
+            insertion_order: VecDeque::new(),
+            name_bytes: 0,
+            hash: RandomState::new(),
+        }
+    }
+}
+
+impl CookieCache {
+    fn resolve(&self, dir: u64, cookie: u64) -> Option<Vec<u8>> {
+        let cursor = self.cursors.get(&cookie)?;
+        (cursor.dir == dir).then(|| cursor.name.clone())
+    }
+
+    fn cookie_for(&mut self, dir: u64, name: &[u8]) -> u64 {
+        let cursor = DirCursor {
+            dir,
+            name: name.to_vec(),
+        };
+        let mut cookie = self.hash.hash_one(&cursor).max(1);
+        loop {
+            match self.cursors.get(&cookie) {
+                Some(existing) if existing == &cursor => return cookie,
+                Some(_) => cookie = cookie.wrapping_add(1).max(1),
+                None => break,
+            }
+        }
+        self.name_bytes = self.name_bytes.saturating_add(cursor.name.len());
+        self.cursors.insert(cookie, cursor);
+        self.insertion_order.push_back(cookie);
+        while self.cursors.len() > COOKIE_CACHE_ENTRIES || self.name_bytes > COOKIE_CACHE_NAME_BYTES
+        {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.cursors.remove(&oldest) {
+                self.name_bytes = self.name_bytes.saturating_sub(removed.name.len());
+            }
+        }
+        cookie
+    }
+}
+
+struct EnginePage {
+    entries: Vec<anastro_dwfs_engine::volume::DirEntry>,
+    end: bool,
+    first_name_too_large: bool,
+}
+
+fn bounded_engine_readdir(
+    after: Option<&[u8]>,
+    budget: ReadDirBudget,
+    read: impl FnOnce(Option<&[u8]>, usize) -> Result<Vec<anastro_dwfs_engine::volume::DirEntry>, Error>,
+) -> Result<EnginePage, Error> {
+    let limit = budget.max_entries.min(READDIR_MAX_ENTRIES);
+    if limit == 0 || budget.max_name_bytes == 0 {
+        return Ok(EnginePage {
+            entries: Vec::new(),
+            end: false,
+            first_name_too_large: true,
+        });
+    }
+    let mut entries = read(after, limit)?;
+    let engine_reached_end = entries.len() < limit;
+    let mut name_bytes = 0usize;
+    let mut keep = 0usize;
+    for entry in &entries {
+        let Some(next) = name_bytes.checked_add(entry.name.len()) else {
+            break;
+        };
+        if next > budget.max_name_bytes {
+            break;
+        }
+        name_bytes = next;
+        keep += 1;
+    }
+    let first_name_too_large = keep == 0 && !entries.is_empty();
+    let names_exhausted_budget = keep < entries.len();
+    entries.truncate(keep);
+    Ok(EnginePage {
+        entries,
+        end: engine_reached_end && !names_exhausted_budget,
+        first_name_too_large,
+    })
 }
 
 fn error(e: Error) -> nfsstat3 {
@@ -96,6 +204,14 @@ fn settings(s: sattr3) -> SetAttr {
     }
 }
 impl Nfs {
+    pub fn new(volume: Arc<Volume>, uid: u32) -> Self {
+        Self {
+            volume,
+            uid,
+            cookies: Arc::new(Mutex::new(CookieCache::default())),
+        }
+    }
+
     async fn io<T: Send + 'static>(
         &self,
         auth: &AuthContext,
@@ -109,6 +225,20 @@ impl Nfs {
             .await
             .map_err(|_| nfsstat3::NFS3ERR_SERVERFAULT)?
             .map_err(error)
+    }
+
+    async fn io_nfs<T: Send + 'static>(
+        &self,
+        auth: &AuthContext,
+        f: impl FnOnce(&Volume) -> Result<T, nfsstat3> + Send + 'static,
+    ) -> Result<T, nfsstat3> {
+        if auth.uid != self.uid && auth.uid != 0 {
+            return Err(nfsstat3::NFS3ERR_ACCES);
+        }
+        let volume = self.volume.clone();
+        tokio::task::spawn_blocking(move || f(&volume))
+            .await
+            .map_err(|_| nfsstat3::NFS3ERR_SERVERFAULT)?
     }
 }
 #[async_trait::async_trait]
@@ -252,31 +382,50 @@ impl NFSFileSystem for Nfs {
         a: &AuthContext,
         d: u64,
         after: u64,
-        max: usize,
+        budget: ReadDirBudget,
     ) -> Result<ReadDirResult, nfsstat3> {
-        self.io(a, move |v| {
-            let names = v.readdir(d, None, usize::MAX)?;
-            let start = if after == 0 {
-                0
-            } else {
-                usize::try_from(after).unwrap_or(usize::MAX)
-            };
-            if start > names.len() {
-                return Err(Errno::Inval.into());
+        let after = if after == 0 {
+            None
+        } else {
+            Some(
+                self.cookies
+                    .lock()
+                    .map_err(|_| nfsstat3::NFS3ERR_SERVERFAULT)?
+                    .resolve(d, after)
+                    .ok_or(nfsstat3::NFS3ERR_BAD_COOKIE)?,
+            )
+        };
+        let cookies = self.cookies.clone();
+        self.io_nfs(a, move |v| {
+            let page = bounded_engine_readdir(after.as_deref(), budget, |cursor, limit| {
+                v.readdir(d, cursor, limit)
+            })
+            .map_err(error)?;
+            if page.first_name_too_large {
+                return Err(nfsstat3::NFS3ERR_TOOSMALL);
             }
-            let end = (start + max.min(4096)).min(names.len());
             let mut entries = Vec::new();
-            for (i, e) in names[start..end].iter().enumerate() {
+            entries
+                .try_reserve(page.entries.len())
+                .map_err(|_| nfsstat3::NFS3ERR_SERVERFAULT)?;
+            let mut cache = cookies.lock().map_err(|_| nfsstat3::NFS3ERR_SERVERFAULT)?;
+            for e in page.entries {
+                if e.name.is_empty() {
+                    return Err(nfsstat3::NFS3ERR_INVAL);
+                }
+                if e.name.len() > NAME_MAX {
+                    return Err(nfsstat3::NFS3ERR_NAMETOOLONG);
+                }
                 entries.push(DirEntry {
                     fileid: e.ino,
-                    name: e.name.clone().into(),
-                    attr: attr(v.getattr(e.ino)?),
-                    cookie: (start + i + 1) as u64,
+                    cookie: cache.cookie_for(d, &e.name),
+                    name: e.name.into(),
+                    attr: attr(v.getattr(e.ino).map_err(error)?),
                 })
             }
             Ok(ReadDirResult {
                 entries,
-                end: end == names.len(),
+                end: page.end,
             })
         })
         .await
@@ -401,7 +550,7 @@ pub async fn mount(
         std::fs::read_dir(&path)?.next().is_none(),
         "mountpoint must be empty"
     );
-    let server = NFSTcpListener::bind("127.0.0.1:0".parse()?, Nfs { volume, uid })
+    let server = NFSTcpListener::bind("127.0.0.1:0".parse()?, Nfs::new(volume, uid))
         .await?
         .with_privileged_clients();
     let port = server.get_listen_port();
@@ -470,6 +619,7 @@ mod tests {
     use super::*;
     use anastro_dwfs_engine::crypto::{Key32, VolumeKeys};
     use anastro_dwfs_engine::{Mode, Owner, VolumeOptions};
+    use std::cell::Cell;
     use uuid::Uuid;
     fn volume(dir: &std::path::Path) -> Arc<Volume> {
         Arc::new(
@@ -500,6 +650,37 @@ mod tests {
             gids: vec![],
         }
     }
+
+    fn budget(max_entries: usize, max_name_bytes: usize) -> ReadDirBudget {
+        ReadDirBudget {
+            max_entries,
+            max_name_bytes,
+        }
+    }
+
+    async fn collect_names(nfs: &Nfs, page_entries: usize) -> Vec<Vec<u8>> {
+        let mut cookie = 0;
+        let mut names = Vec::new();
+        loop {
+            let page = nfs
+                .readdir(
+                    &auth(),
+                    ROOT_INO,
+                    cookie,
+                    budget(page_entries, READDIR_MAX_RESPONSE_BYTES),
+                )
+                .await
+                .unwrap();
+            if let Some(last) = page.entries.last() {
+                cookie = last.cookie;
+            }
+            names.extend(page.entries.into_iter().map(|entry| entry.name.0));
+            if page.end {
+                break;
+            }
+        }
+        names
+    }
     #[test]
     fn mount_request_contains_the_workspace_policy() {
         let options = nfs_mount_options(123);
@@ -514,10 +695,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let listener = NFSTcpListener::bind(
             "127.0.0.1:0".parse().unwrap(),
-            Nfs {
-                volume: volume(dir.path()),
-                uid: 501,
-            },
+            Nfs::new(volume(dir.path()), 501),
         )
         .await
         .unwrap()
@@ -546,10 +724,7 @@ mod tests {
     async fn operations_permissions_handles_and_readonly_fence() {
         let dir = tempfile::tempdir().unwrap();
         let vol = volume(dir.path());
-        let n = Nfs {
-            volume: vol.clone(),
-            uid: 501,
-        };
+        let n = Nfs::new(vol.clone(), 501);
         let id = n
             .create_exclusive(&auth(), ROOT_INO, &b"test".as_slice().into())
             .await
@@ -562,10 +737,7 @@ mod tests {
         let handle = n.id_to_fh(id);
         assert_eq!(n.fh_to_id(&handle).unwrap(), id);
         let other_dir = tempfile::tempdir().unwrap();
-        let other = Nfs {
-            volume: volume(other_dir.path()),
-            uid: 501,
-        };
+        let other = Nfs::new(volume(other_dir.path()), 501);
         assert!(matches!(
             other.fh_to_id(&handle),
             Err(nfsstat3::NFS3ERR_STALE)
@@ -589,5 +761,133 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(n.fh_to_id(&handle), Err(nfsstat3::NFS3ERR_STALE)));
+    }
+
+    #[test]
+    fn engine_enumeration_limit_is_never_unbounded() {
+        let observed = Cell::new(0usize);
+        let page = bounded_engine_readdir(None, budget(usize::MAX, usize::MAX), |_, limit| {
+            observed.set(limit);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(observed.get(), READDIR_MAX_ENTRIES);
+        assert!(page.entries.is_empty());
+        assert!(page.end);
+    }
+
+    #[tokio::test]
+    async fn paginates_a_directory_larger_than_the_server_page_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = volume(dir.path());
+        for index in 0..=READDIR_MAX_ENTRIES {
+            let name = format!("entry-{index:05}");
+            volume
+                .create(ROOT_INO, name.as_bytes(), Kind::File, 0o644)
+                .unwrap();
+        }
+        let nfs = Nfs::new(volume, 501);
+        let names = collect_names(&nfs, usize::MAX).await;
+        assert_eq!(names.len(), READDIR_MAX_ENTRIES + 1);
+        assert_eq!(names.first().unwrap(), b"entry-00000");
+        assert_eq!(names.last().unwrap(), b"entry-04096");
+    }
+
+    #[tokio::test]
+    async fn tiny_pages_retry_with_stable_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = volume(dir.path());
+        for name in [b"a", b"b", b"c", b"d"] {
+            volume.create(ROOT_INO, name, Kind::File, 0o644).unwrap();
+        }
+        let nfs = Nfs::new(volume, 501);
+        let first = nfs
+            .readdir(&auth(), ROOT_INO, 0, budget(1, 1))
+            .await
+            .unwrap();
+        let retry = nfs
+            .readdir(&auth(), ROOT_INO, 0, budget(1, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.entries[0].name.as_ref(),
+            retry.entries[0].name.as_ref()
+        );
+        assert_eq!(first.entries[0].cookie, retry.entries[0].cookie);
+        assert_eq!(
+            collect_names(&nfs, 1).await,
+            [b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn name_byte_budget_precedes_metadata_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = volume(dir.path());
+        for name in [b"aa".as_slice(), b"bbb", b"cccc"] {
+            volume.create(ROOT_INO, name, Kind::File, 0o644).unwrap();
+        }
+        let nfs = Nfs::new(volume, 501);
+        let page = nfs
+            .readdir(&auth(), ROOT_INO, 0, budget(100, 5))
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert!(!page.end);
+        assert!(matches!(
+            nfs.readdir(&auth(), ROOT_INO, 0, budget(100, 1)).await,
+            Err(nfsstat3::NFS3ERR_TOOSMALL)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cursor_survives_mutation_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = volume(dir.path());
+        for name in [b"a", b"c", b"e"] {
+            volume.create(ROOT_INO, name, Kind::File, 0o644).unwrap();
+        }
+        let nfs = Nfs::new(volume.clone(), 501);
+        let first = nfs
+            .readdir(&auth(), ROOT_INO, 0, budget(2, 100))
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_ref())
+                .collect::<Vec<_>>(),
+            [b"a".as_slice(), b"c"]
+        );
+        let cookie = first.entries.last().unwrap().cookie;
+        volume.create(ROOT_INO, b"b", Kind::File, 0o644).unwrap();
+        volume.create(ROOT_INO, b"d", Kind::File, 0o644).unwrap();
+        volume.unlink(ROOT_INO, b"c").unwrap();
+        let second = nfs
+            .readdir(&auth(), ROOT_INO, cookie, budget(10, 100))
+            .await
+            .unwrap();
+        assert_eq!(
+            second
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_ref())
+                .collect::<Vec<_>>(),
+            [b"d".as_slice(), b"e"]
+        );
+        assert!(second.end);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_and_near_overflow_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let nfs = Nfs::new(volume(dir.path()), 501);
+        for cookie in [1, u64::MAX - 1, u64::MAX] {
+            assert!(matches!(
+                nfs.readdir(&auth(), ROOT_INO, cookie, budget(1, 100)).await,
+                Err(nfsstat3::NFS3ERR_BAD_COOKIE)
+            ));
+        }
     }
 }

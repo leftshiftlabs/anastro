@@ -54,6 +54,19 @@ pub struct ReadDirResult {
     pub end: bool,
 }
 
+/// Work limits derived from the client's encoded-response budget.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReadDirBudget {
+    /// Maximum entries the filesystem may enumerate or return.
+    pub max_entries: usize,
+    /// Maximum aggregate filename bytes the filesystem may return.
+    pub max_name_bytes: usize,
+}
+
+/// Absolute per-request limits, including requests that advertise larger counts.
+pub const READDIR_MAX_ENTRIES: usize = 4_096;
+pub const READDIR_MAX_RESPONSE_BYTES: usize = 1 << 20;
+
 impl ReadDirSimpleResult {
     fn from_readdir_result(result: &ReadDirResult) -> ReadDirSimpleResult {
         let entries: Vec<DirEntrySimple> = result
@@ -92,10 +105,8 @@ pub enum VFSCapabilities {
 //
 /// readdir pagination
 /// ------------------
-/// We do not use cookie verifier. We just use the start_after.  The
-/// implementation should allow startat to start at any position. That is,
-/// the next query to readdir may be the last entry in the previous readdir
-/// response.
+/// The filesystem assigns opaque cookies and resolves a returned cookie on the
+/// next request. Cookie zero starts a new enumeration.
 //
 /// There is a wierd annoying thing about readdir that limits the number
 /// of bytes in the response (instead of the number of entries). The caller
@@ -221,18 +232,14 @@ pub trait NFSFileSystem: Sync {
 
     /// Returns the contents of a directory with pagination.
     /// Directory listing should be deterministic.
-    /// Up to max_entries may be returned, and start_after is used
-    /// to determine where to start returning entries from.
-    ///
-    /// For instance if the directory has entry with ids [1,6,2,11,8,9]
-    /// and start_after=6, readdir should returning 2,11,8,...
-    //
+    /// The returned entries and names must fit `budget`. `start_after` is an
+    /// opaque cookie previously returned by this method.
     async fn readdir(
         &self,
         auth: &AuthContext,
         dirid: fileid3,
         start_after: fileid3,
-        max_entries: usize,
+        budget: ReadDirBudget,
     ) -> Result<ReadDirResult, nfsstat3>;
 
     /// Simple version of readdir.
@@ -244,7 +251,17 @@ pub trait NFSFileSystem: Sync {
         count: usize,
     ) -> Result<ReadDirSimpleResult, nfsstat3> {
         Ok(ReadDirSimpleResult::from_readdir_result(
-            &self.readdir(auth, dirid, 0, count).await?,
+            &self
+                .readdir(
+                    auth,
+                    dirid,
+                    0,
+                    ReadDirBudget {
+                        max_entries: count.min(READDIR_MAX_ENTRIES),
+                        max_name_bytes: READDIR_MAX_RESPONSE_BYTES,
+                    },
+                )
+                .await?,
         ))
     }
 

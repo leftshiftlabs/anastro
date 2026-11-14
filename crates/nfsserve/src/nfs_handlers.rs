@@ -3,7 +3,9 @@
 use crate::context::RPCContext;
 use crate::nfs;
 use crate::rpc::*;
-use crate::vfs::{AuthContext, VFSCapabilities};
+use crate::vfs::{
+    AuthContext, ReadDirBudget, VFSCapabilities, READDIR_MAX_ENTRIES, READDIR_MAX_RESPONSE_BYTES,
+};
 use crate::xdr::*;
 use byteorder::{ReadBytesExt, WriteBytesExt};
 use num_derive::{FromPrimitive, ToPrimitive};
@@ -769,6 +771,52 @@ XDRStruct!(
     name_attributes,
     name_handle
 );
+
+const READDIR_TERMINATOR_BYTES: usize = 8;
+const READDIR_MIN_ENTRY_BYTES: usize = 24;
+const NFS3_MAX_NAME_BYTES: usize = 255;
+
+fn bounded_count(count: nfs::count3) -> usize {
+    usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .min(READDIR_MAX_RESPONSE_BYTES)
+}
+
+fn readdir_budget(
+    response_limit: usize,
+    response_prefix: usize,
+    dircount_limit: usize,
+) -> Option<ReadDirBudget> {
+    let response_bytes = response_limit
+        .checked_sub(response_prefix)?
+        .checked_sub(READDIR_TERMINATOR_BYTES)?;
+    let entry_bytes = response_bytes.min(dircount_limit);
+    let max_entries = (entry_bytes / READDIR_MIN_ENTRY_BYTES).min(READDIR_MAX_ENTRIES);
+    (max_entries > 0).then_some(ReadDirBudget {
+        max_entries,
+        max_name_bytes: entry_bytes,
+    })
+}
+
+fn encoded_dir_entry_bytes(name_len: usize) -> Option<usize> {
+    let padded_name = name_len.checked_add(3)? & !3;
+    8usize
+        .checked_add(4)?
+        .checked_add(padded_name)?
+        .checked_add(8)
+}
+
+fn write_readdir_error(
+    xid: u32,
+    stat: nfs::nfsstat3,
+    dir_attr: &nfs::post_op_attr,
+    output: &mut impl Write,
+) -> Result<(), anyhow::Error> {
+    make_success_reply(xid).serialize(output)?;
+    stat.serialize(output)?;
+    dir_attr.serialize(output)?;
+    Ok(())
+}
 /*
 
       READDIRPLUS3res NFSPROC3_READDIRPLUS(READDIRPLUS3args) = 17;
@@ -897,37 +945,35 @@ pub async fn nfsproc3_readdirplus(
         dir_attr.serialize(output)?;
         return Ok(());
     }*/
-    // subtract off the final entryplus* field (which must be false) and the eof
-    let max_bytes_allowed = args.maxcount as usize - 128;
-    // args.dircount is bytes of just fileid, name, cookie.
-    // This is hard to ballpark, so we just divide it by 16
-    let estimated_max_results = args.dircount / 16;
-    let max_dircount_bytes = args.dircount as usize;
+    let response_limit = bounded_count(args.maxcount);
+    let dircount_limit = bounded_count(args.dircount);
+    let mut response = Vec::new();
+    make_success_reply(xid).serialize(&mut response)?;
+    nfs::nfsstat3::NFS3_OK.serialize(&mut response)?;
+    dir_attr.serialize(&mut response)?;
+    dirversion.serialize(&mut response)?;
+    let Some(budget) = readdir_budget(response_limit, response.len(), dircount_limit) else {
+        return write_readdir_error(xid, nfs::nfsstat3::NFS3ERR_TOOSMALL, &dir_attr, output);
+    };
     let mut ctr = 0;
     match context
         .vfs
-        .readdir(
-            &auth_from_context(context),
-            dirid,
-            args.cookie,
-            estimated_max_results as usize,
-        )
+        .readdir(&auth_from_context(context), dirid, args.cookie, budget)
         .await
     {
         Ok(result) => {
-            // we count dir_count seperately as it is just a subset of fields
             let mut accumulated_dircount: usize = 0;
             let mut all_entries_written = true;
-
-            // this is a wrapper around a writer that also just counts the number of bytes
-            // written
-            let mut counting_output = crate::write_counter::WriteCounter::new(output);
-
-            make_success_reply(xid).serialize(&mut counting_output)?;
-            nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
-            dir_attr.serialize(&mut counting_output)?;
-            dirversion.serialize(&mut counting_output)?;
+            let had_entries = !result.entries.is_empty();
             for entry in result.entries {
+                if entry.name.is_empty() || entry.name.len() > NFS3_MAX_NAME_BYTES {
+                    return write_readdir_error(
+                        xid,
+                        nfs::nfsstat3::NFS3ERR_NAMETOOLONG,
+                        &dir_attr,
+                        output,
+                    );
+                }
                 let obj_attr = entry.attr;
                 let display_fileid = obj_attr.fileid;
                 let handle = nfs::post_op_fh3::handle(context.vfs.id_to_fh(entry.fileid));
@@ -946,25 +992,34 @@ pub async fn nfsproc3_readdirplus(
                 true.serialize(&mut write_cursor)?;
                 entry.serialize(&mut write_cursor)?;
                 write_cursor.flush()?;
-                let added_dircount = std::mem::size_of::<nfs::fileid3>()                   // fileid
-                                    + std::mem::size_of::<u32>() + entry.name.len()  // name
-                                    + std::mem::size_of::<nfs::cookie3>(); // cookie
+                let Some(added_dircount) = encoded_dir_entry_bytes(entry.name.len()) else {
+                    return write_readdir_error(
+                        xid,
+                        nfs::nfsstat3::NFS3ERR_SERVERFAULT,
+                        &dir_attr,
+                        output,
+                    );
+                };
                 let added_output_bytes = write_buf.len();
-                // check if we can write without hitting the limits
-                if added_output_bytes + counting_output.bytes_written() < max_bytes_allowed
-                    && added_dircount + accumulated_dircount < max_dircount_bytes
-                {
+                let output_fits = response
+                    .len()
+                    .checked_add(added_output_bytes)
+                    .and_then(|size| size.checked_add(READDIR_TERMINATOR_BYTES))
+                    .is_some_and(|size| size <= response_limit);
+                let dircount_fits = accumulated_dircount
+                    .checked_add(added_dircount)
+                    .is_some_and(|size| size <= dircount_limit);
+                if output_fits && dircount_fits {
                     trace!("  -- dirent {:?}", entry);
-                    // commit the entry
                     ctr += 1;
-                    counting_output.write_all(&write_buf)?;
-                    accumulated_dircount += added_dircount;
+                    response.write_all(&write_buf)?;
+                    accumulated_dircount = accumulated_dircount.saturating_add(added_dircount);
                     trace!(
                         "  -- lengths: {:?} / {:?} {:?} / {:?}",
                         accumulated_dircount,
-                        max_dircount_bytes,
-                        counting_output.bytes_written(),
-                        max_bytes_allowed
+                        dircount_limit,
+                        response.len(),
+                        response_limit
                     );
                 } else {
                     trace!(" -- insufficient space. truncating");
@@ -972,16 +1027,24 @@ pub async fn nfsproc3_readdirplus(
                     break;
                 }
             }
-            // false flag for the final entryplus* linked list
-            false.serialize(&mut counting_output)?;
-            // eof flag is only valid here if we wrote everything
+            if ctr == 0 && had_entries {
+                return write_readdir_error(
+                    xid,
+                    nfs::nfsstat3::NFS3ERR_TOOSMALL,
+                    &dir_attr,
+                    output,
+                );
+            }
+            false.serialize(&mut response)?;
             if all_entries_written {
                 debug!("  -- readdir eof {:?}", result.end);
-                result.end.serialize(&mut counting_output)?;
+                result.end.serialize(&mut response)?;
             } else {
                 debug!("  -- readdir eof {:?}", false);
-                false.serialize(&mut counting_output)?;
+                false.serialize(&mut response)?;
             }
+            debug_assert!(response.len() <= response_limit);
+            output.write_all(&response)?;
             debug!(
                 "readir {}, has_version {},  start at {}, flushing {} entries, complete {}",
                 dirid, has_version, args.cookie, ctr, all_entries_written
@@ -989,9 +1052,7 @@ pub async fn nfsproc3_readdirplus(
         }
         Err(stat) => {
             error!("readdir error {:?} --> {:?} ", xid, stat);
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            dir_attr.serialize(output)?;
+            write_readdir_error(xid, stat, &dir_attr, output)?;
         }
     };
     Ok(())
@@ -1035,36 +1096,34 @@ pub async fn nfsproc3_readdir(
     debug!(" -- Dir attr {:?}", dir_attr);
     debug!(" -- Dir version {:?}", dirversion);
     let has_version = args.cookieverf != nfs::cookieverf3::default();
-    // subtract off the final entryplus* field (which must be false) and the eof
-    let max_bytes_allowed = args.dircount as usize - 128;
-    // args.dircount is bytes of just fileid, name, cookie.
-    // This is hard to ballpark, so we just divide it by 16
-    let estimated_max_results = args.dircount / 16;
+    let response_limit = bounded_count(args.dircount);
+    let mut response = Vec::new();
+    make_success_reply(xid).serialize(&mut response)?;
+    nfs::nfsstat3::NFS3_OK.serialize(&mut response)?;
+    dir_attr.serialize(&mut response)?;
+    dirversion.serialize(&mut response)?;
+    let Some(budget) = readdir_budget(response_limit, response.len(), response_limit) else {
+        return write_readdir_error(xid, nfs::nfsstat3::NFS3ERR_TOOSMALL, &dir_attr, output);
+    };
     let mut ctr = 0;
     match context
         .vfs
-        .readdir(
-            &auth_from_context(context),
-            dirid,
-            args.cookie,
-            estimated_max_results as usize,
-        )
+        .readdir(&auth_from_context(context), dirid, args.cookie, budget)
         .await
     {
         Ok(result) => {
-            // we count dir_count seperately as it is just a subset of fields
             let mut accumulated_dircount: usize = 0;
             let mut all_entries_written = true;
-
-            // this is a wrapper around a writer that also just counts the number of bytes
-            // written
-            let mut counting_output = crate::write_counter::WriteCounter::new(output);
-
-            make_success_reply(xid).serialize(&mut counting_output)?;
-            nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
-            dir_attr.serialize(&mut counting_output)?;
-            dirversion.serialize(&mut counting_output)?;
+            let had_entries = !result.entries.is_empty();
             for entry in result.entries {
+                if entry.name.is_empty() || entry.name.len() > NFS3_MAX_NAME_BYTES {
+                    return write_readdir_error(
+                        xid,
+                        nfs::nfsstat3::NFS3ERR_NAMETOOLONG,
+                        &dir_attr,
+                        output,
+                    );
+                }
                 let entry = entry3 {
                     fileid: entry.fileid,
                     name: entry.name,
@@ -1077,22 +1136,30 @@ pub async fn nfsproc3_readdir(
                 true.serialize(&mut write_cursor)?;
                 entry.serialize(&mut write_cursor)?;
                 write_cursor.flush()?;
-                let added_dircount = std::mem::size_of::<nfs::fileid3>()                   // fileid
-                                    + std::mem::size_of::<u32>() + entry.name.len()  // name
-                                    + std::mem::size_of::<nfs::cookie3>(); // cookie
+                let Some(added_dircount) = encoded_dir_entry_bytes(entry.name.len()) else {
+                    return write_readdir_error(
+                        xid,
+                        nfs::nfsstat3::NFS3ERR_SERVERFAULT,
+                        &dir_attr,
+                        output,
+                    );
+                };
                 let added_output_bytes = write_buf.len();
-                // check if we can write without hitting the limits
-                if added_output_bytes + counting_output.bytes_written() < max_bytes_allowed {
+                let output_fits = response
+                    .len()
+                    .checked_add(added_output_bytes)
+                    .and_then(|size| size.checked_add(READDIR_TERMINATOR_BYTES))
+                    .is_some_and(|size| size <= response_limit);
+                if output_fits {
                     trace!("  -- dirent {:?}", entry);
-                    // commit the entry
                     ctr += 1;
-                    counting_output.write_all(&write_buf)?;
-                    accumulated_dircount += added_dircount;
+                    response.write_all(&write_buf)?;
+                    accumulated_dircount = accumulated_dircount.saturating_add(added_dircount);
                     trace!(
                         "  -- lengths: {:?} / {:?} / {:?}",
                         accumulated_dircount,
-                        counting_output.bytes_written(),
-                        max_bytes_allowed
+                        response.len(),
+                        response_limit
                     );
                 } else {
                     trace!(" -- insufficient space. truncating");
@@ -1100,16 +1167,24 @@ pub async fn nfsproc3_readdir(
                     break;
                 }
             }
-            // false flag for the final entryplus* linked list
-            false.serialize(&mut counting_output)?;
-            // eof flag is only valid here if we wrote everything
+            if ctr == 0 && had_entries {
+                return write_readdir_error(
+                    xid,
+                    nfs::nfsstat3::NFS3ERR_TOOSMALL,
+                    &dir_attr,
+                    output,
+                );
+            }
+            false.serialize(&mut response)?;
             if all_entries_written {
                 debug!("  -- readdir eof {:?}", result.end);
-                result.end.serialize(&mut counting_output)?;
+                result.end.serialize(&mut response)?;
             } else {
                 debug!("  -- readdir eof {:?}", false);
-                false.serialize(&mut counting_output)?;
+                false.serialize(&mut response)?;
             }
+            debug_assert!(response.len() <= response_limit);
+            output.write_all(&response)?;
             debug!(
                 "readir {}, has_version {},  start at {}, flushing {} entries, complete {}",
                 dirid, has_version, args.cookie, ctr, all_entries_written
@@ -1117,9 +1192,7 @@ pub async fn nfsproc3_readdir(
         }
         Err(stat) => {
             error!("readdir error {:?} --> {:?} ", xid, stat);
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            dir_attr.serialize(output)?;
+            write_readdir_error(xid, stat, &dir_attr, output)?;
         }
     };
     Ok(())
@@ -2520,6 +2593,407 @@ pub async fn nfsproc3_mknod<W: Write>(
     }
 
     Ok(())
+}
+
+#[allow(clippy::items_after_test_module)]
+#[cfg(test)]
+mod readdir_tests {
+    use super::*;
+    use crate::context::RPCContext;
+    use crate::transaction_tracker::TransactionTracker;
+    use crate::vfs::{DirEntry, NFSFileSystem, ReadDirResult};
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct DirectoryFs {
+        entry_count: usize,
+        name_len: usize,
+        calls: Mutex<Vec<(u64, ReadDirBudget)>>,
+    }
+
+    impl DirectoryFs {
+        fn new(entry_count: usize, name_len: usize) -> Self {
+            Self {
+                entry_count,
+                name_len,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl NFSFileSystem for DirectoryFs {
+        fn capabilities(&self) -> VFSCapabilities {
+            VFSCapabilities::ReadOnly
+        }
+        fn root_dir(&self) -> nfs::fileid3 {
+            1
+        }
+        async fn lookup(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+        ) -> Result<nfs::fileid3, nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn getattr(
+            &self,
+            _: &AuthContext,
+            id: nfs::fileid3,
+        ) -> Result<nfs::fattr3, nfs::nfsstat3> {
+            Ok(nfs::fattr3 {
+                ftype: nfs::ftype3::NF3DIR,
+                fileid: id,
+                ..Default::default()
+            })
+        }
+        async fn setattr(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: nfs::sattr3,
+        ) -> Result<nfs::fattr3, nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn read(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: u64,
+            _: u32,
+        ) -> Result<(Vec<u8>, bool), nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn write(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: u64,
+            _: &[u8],
+        ) -> Result<nfs::fattr3, nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn create(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+            _: nfs::sattr3,
+        ) -> Result<(nfs::fileid3, nfs::fattr3), nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn create_exclusive(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+        ) -> Result<nfs::fileid3, nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn mkdir(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+            _: &nfs::sattr3,
+        ) -> Result<(nfs::fileid3, nfs::fattr3), nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn remove(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+        ) -> Result<(), nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn rename(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+        ) -> Result<(), nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn readdir(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            cookie: nfs::cookie3,
+            budget: ReadDirBudget,
+        ) -> Result<ReadDirResult, nfs::nfsstat3> {
+            self.calls.lock().unwrap().push((cookie, budget));
+            let count = self.entry_count.min(budget.max_entries);
+            let entries = (0..count)
+                .map(|index| DirEntry {
+                    fileid: index as u64 + 2,
+                    name: vec![b'n'; self.name_len].into(),
+                    cookie: index as u64 + 1,
+                    attr: nfs::fattr3 {
+                        fileid: index as u64 + 2,
+                        ..Default::default()
+                    },
+                })
+                .collect();
+            Ok(ReadDirResult {
+                entries,
+                end: count == self.entry_count,
+            })
+        }
+        async fn symlink(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+            _: &nfs::nfspath3,
+            _: &nfs::sattr3,
+        ) -> Result<(nfs::fileid3, nfs::fattr3), nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn readlink(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+        ) -> Result<nfs::nfspath3, nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn mknod(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+            _: nfs::ftype3,
+            _: &nfs::sattr3,
+            _: Option<&nfs::specdata3>,
+        ) -> Result<(nfs::fileid3, nfs::fattr3), nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        async fn link(
+            &self,
+            _: &AuthContext,
+            _: nfs::fileid3,
+            _: nfs::fileid3,
+            _: &nfs::filename3,
+        ) -> Result<(), nfs::nfsstat3> {
+            Err(nfs::nfsstat3::NFS3ERR_NOTSUPP)
+        }
+        fn id_to_fh(&self, id: nfs::fileid3) -> nfs::nfs_fh3 {
+            nfs::nfs_fh3 {
+                data: id.to_be_bytes().to_vec(),
+            }
+        }
+        fn fh_to_id(&self, _: &nfs::nfs_fh3) -> Result<nfs::fileid3, nfs::nfsstat3> {
+            Ok(1)
+        }
+    }
+
+    fn context(fs: Arc<DirectoryFs>) -> RPCContext {
+        RPCContext {
+            local_port: 0,
+            client_addr: "test".into(),
+            auth: crate::rpc::auth_unix::default(),
+            vfs: fs,
+            mount_signal: None,
+            export_name: Arc::new("/".into()),
+            transaction_tracker: Arc::new(TransactionTracker::new(Duration::from_secs(1))),
+        }
+    }
+
+    fn response_status(response: &[u8]) -> nfs::nfsstat3 {
+        let mut input = std::io::Cursor::new(response);
+        let mut reply = crate::rpc::rpc_msg {
+            xid: 0,
+            body: crate::rpc::rpc_body::default(),
+        };
+        reply.deserialize(&mut input).unwrap();
+        let mut status = nfs::nfsstat3::NFS3_OK;
+        status.deserialize(&mut input).unwrap();
+        status
+    }
+
+    #[tokio::test]
+    async fn readdir_huge_count_is_bounded_before_vfs_and_encoding() {
+        let fs = Arc::new(DirectoryFs::new(READDIR_MAX_ENTRIES + 1, 255));
+        let args = READDIR3args {
+            dir: fs.id_to_fh(1),
+            cookie: u64::MAX,
+            cookieverf: [0; 8],
+            dircount: u32::MAX,
+        };
+        let mut input = Vec::new();
+        args.serialize(&mut input).unwrap();
+        let mut response = Vec::new();
+        nfsproc3_readdir(
+            7,
+            &mut std::io::Cursor::new(input),
+            &mut response,
+            &context(fs.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response_status(&response), nfs::nfsstat3::NFS3_OK));
+        assert!(response.len() <= READDIR_MAX_RESPONSE_BYTES);
+        let calls = fs.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, u64::MAX);
+        assert_eq!(calls[0].1.max_entries, READDIR_MAX_ENTRIES);
+        assert!(calls[0].1.max_name_bytes <= READDIR_MAX_RESPONSE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn readdirplus_caps_metadata_and_both_byte_counts() {
+        let fs = Arc::new(DirectoryFs::new(READDIR_MAX_ENTRIES + 1, 255));
+        let args = READDIRPLUS3args {
+            dir: fs.id_to_fh(1),
+            cookie: 0,
+            cookieverf: [0; 8],
+            dircount: u32::MAX,
+            maxcount: u32::MAX,
+        };
+        let mut input = Vec::new();
+        args.serialize(&mut input).unwrap();
+        let mut response = Vec::new();
+        nfsproc3_readdirplus(
+            8,
+            &mut std::io::Cursor::new(input),
+            &mut response,
+            &context(fs.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response_status(&response), nfs::nfsstat3::NFS3_OK));
+        assert!(response.len() <= READDIR_MAX_RESPONSE_BYTES);
+        assert_eq!(
+            fs.calls.lock().unwrap()[0].1.max_entries,
+            READDIR_MAX_ENTRIES
+        );
+    }
+
+    #[tokio::test]
+    async fn client_response_and_dircount_limits_apply_before_vfs_work() {
+        let fs = Arc::new(DirectoryFs::new(100, 1));
+        let args = READDIRPLUS3args {
+            dir: fs.id_to_fh(1),
+            cookie: 0,
+            cookieverf: [0; 8],
+            dircount: 48,
+            maxcount: 1_024,
+        };
+        let mut input = Vec::new();
+        args.serialize(&mut input).unwrap();
+        let mut response = Vec::new();
+        nfsproc3_readdirplus(
+            11,
+            &mut std::io::Cursor::new(input),
+            &mut response,
+            &context(fs.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response_status(&response), nfs::nfsstat3::NFS3_OK));
+        assert!(response.len() <= 1_024);
+        let calls = fs.calls.lock().unwrap();
+        assert_eq!(calls[0].1.max_entries, 2);
+        assert_eq!(calls[0].1.max_name_bytes, 48);
+    }
+
+    #[tokio::test]
+    async fn tiny_counts_return_toosmall_without_enumeration() {
+        for count in [0, 1, 23, 127] {
+            let fs = Arc::new(DirectoryFs::new(1, 1));
+            let args = READDIR3args {
+                dir: fs.id_to_fh(1),
+                cookie: 0,
+                cookieverf: [0; 8],
+                dircount: count,
+            };
+            let mut input = Vec::new();
+            args.serialize(&mut input).unwrap();
+            let mut response = Vec::new();
+            nfsproc3_readdir(
+                9,
+                &mut std::io::Cursor::new(input),
+                &mut response,
+                &context(fs.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                response_status(&response),
+                nfs::nfsstat3::NFS3ERR_TOOSMALL
+            ));
+            assert!(fs.calls.lock().unwrap().is_empty());
+        }
+        for maxcount in [0, 1, 23, 127] {
+            let fs = Arc::new(DirectoryFs::new(1, 1));
+            let args = READDIRPLUS3args {
+                dir: fs.id_to_fh(1),
+                cookie: 0,
+                cookieverf: [0; 8],
+                dircount: u32::MAX,
+                maxcount,
+            };
+            let mut input = Vec::new();
+            args.serialize(&mut input).unwrap();
+            let mut response = Vec::new();
+            nfsproc3_readdirplus(
+                12,
+                &mut std::io::Cursor::new(input),
+                &mut response,
+                &context(fs.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                response_status(&response),
+                nfs::nfsstat3::NFS3ERR_TOOSMALL
+            ));
+            assert!(fs.calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_pathological_names_with_a_protocol_error() {
+        let fs = Arc::new(DirectoryFs::new(1, 256));
+        let args = READDIR3args {
+            dir: fs.id_to_fh(1),
+            cookie: 0,
+            cookieverf: [0; 8],
+            dircount: 4_096,
+        };
+        let mut input = Vec::new();
+        args.serialize(&mut input).unwrap();
+        let mut response = Vec::new();
+        nfsproc3_readdir(
+            10,
+            &mut std::io::Cursor::new(input),
+            &mut response,
+            &context(fs),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            response_status(&response),
+            nfs::nfsstat3::NFS3ERR_NAMETOOLONG
+        ));
+    }
+
+    #[test]
+    fn budget_math_rejects_underflow_and_caps_near_overflow_counts() {
+        assert_eq!(readdir_budget(127, 120, 127), None);
+        assert_eq!(bounded_count(u32::MAX), READDIR_MAX_RESPONSE_BYTES);
+        assert_eq!(encoded_dir_entry_bytes(usize::MAX), None);
+        assert_eq!(
+            readdir_budget(usize::MAX, 0, usize::MAX)
+                .unwrap()
+                .max_entries,
+            READDIR_MAX_ENTRIES
+        );
+    }
 }
 
 pub async fn nfsproc3_link<W: Write>(
