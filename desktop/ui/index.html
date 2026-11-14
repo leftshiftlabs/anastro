@@ -257,7 +257,10 @@
           return setTimeout(poll, 1000);
         }
         if (s.state === "failed") {
-          $("title").textContent = `Couldn't reach ${at}`;
+          // Reached, but older than this app (anastroctl's ui::too_old).
+          $("title").textContent = /runs an older Anastro/.test(s.message)
+            ? `${at} needs an upgrade`
+            : `Couldn't reach ${at}`;
           $("detail").textContent = "";
           $("error").textContent = s.message;
           $("error").hidden = false;

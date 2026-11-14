@@ -22918,6 +22918,12 @@
           "version"
         ],
         "properties": {
+          "client_protocol": {
+            "type": "integer",
+            "format": "int32",
+            "description": "What the cluster's API offers its own clients (`anastroctl ui`, the\napps): raised when they come to need something an older cluster\nlacks, so one can say so rather than fail later. A cluster that\ndoesn't report it is older than the first ([`CLIENT_PROTOCOL`] 1).",
+            "minimum": 0
+          },
           "git_sha": {
             "type": [
               "string",

@@ -52,5 +52,6 @@ async fn version() -> Json<VersionInfo> {
     Json(VersionInfo {
         version: env!("CARGO_PKG_VERSION").into(),
         git_sha: option_env!("ANASTRO_GIT_SHA").map(Into::into),
+        client_protocol: anastro_api_types::CLIENT_PROTOCOL,
     })
 }

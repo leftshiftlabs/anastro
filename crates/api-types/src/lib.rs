@@ -45,7 +45,17 @@ pub struct Health {
 pub struct VersionInfo {
     pub version: String,
     pub git_sha: Option<String>,
+    /// What the cluster's API offers its own clients (`anastroctl ui`, the
+    /// apps): raised when they come to need something an older cluster
+    /// lacks, so one can say so rather than fail later. A cluster that
+    /// doesn't report it is older than the first ([`CLIENT_PROTOCOL`] 1).
+    #[serde(default)]
+    pub client_protocol: u32,
 }
+
+/// The client protocol this build's API serves, and its clients need.
+/// 1: browser sessions bound to the local UI proxy's randomized origin.
+pub const CLIENT_PROTOCOL: u32 = 1;
 
 /// RFC 9457 problem details.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

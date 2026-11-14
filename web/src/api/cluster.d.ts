@@ -7098,6 +7098,14 @@ export interface components {
             note?: string | null;
         };
         VersionInfo: {
+            /**
+             * Format: int32
+             * @description What the cluster's API offers its own clients (`anastroctl ui`, the
+             *     apps): raised when they come to need something an older cluster
+             *     lacks, so one can say so rather than fail later. A cluster that
+             *     doesn't report it is older than the first ([`CLIENT_PROTOCOL`] 1).
+             */
+            client_protocol?: number;
             git_sha?: string | null;
             version: string;
         };
