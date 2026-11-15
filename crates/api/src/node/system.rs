@@ -228,7 +228,7 @@ async fn service_logs(
     Path(name): Path<String>,
     Query(q): Query<LogsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
-    let unit = unit(&state, &name)?;
+    let unit = log_unit(&state, &name)?;
     let lines = q.lines.unwrap_or(100).min(MAX_LINES).to_string();
     let mut cmd = Command::new("journalctl");
     cmd.args([
@@ -295,6 +295,17 @@ fn parse_entry(line: &str) -> Option<LogEntry> {
         priority,
         message,
     })
+}
+
+/// A service's journal: one in the node's plan, or one every node runs that
+/// no plan lists, `machined` itself (its WAL-G, config and service work) and
+/// Garage's disk preparation. Only logs: these aren't restarted from here.
+fn log_unit<'a>(state: &'a NodeState, name: &str) -> Result<&'a str, ApiError> {
+    match name {
+        "machined" => Ok("anastro-machined.service"),
+        "garage-prepare" => Ok("anastro-garage-prepare.service"),
+        _ => unit(state, name),
+    }
 }
 
 fn unit<'a>(state: &'a NodeState, name: &str) -> Result<&'a str, ApiError> {
