@@ -18,7 +18,7 @@ import { TasksBanner } from "@/components/chat/plan";
 import { QuestionPanel } from "@/components/chat/question-panel";
 import type { ContextUsage } from "@/components/chat/context-meter";
 import { modelsQuery } from "@/components/chat/model-picker";
-import { QueuedMessages, type QueuedMessagesHandle } from "@/components/chat/queued-messages";
+import { QueuedMessages, type QueuedMessagesHandle, type SavingQueued } from "@/components/chat/queued-messages";
 import { ThreadActivityAnnouncer } from "@/components/chat/thread-activity-announcer";
 import { ThreadFindBar } from "@/components/chat/thread-find-bar";
 import { Timeline, type TimelineHandle } from "@/components/chat/timeline";
@@ -164,6 +164,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   const draftKey = edit ? `queued-edit:${threadId}:${edit.q.id}` : threadId;
   const queue = useRef<QueuedMessagesHandle>(null);
   const [sending, setSending] = useState<Sent[]>([]);
+  // Queued, until the thread lists it (T3 Code's optimistic queued turn, "Saving").
+  const [saving, setSaving] = useState<SavingQueued[]>([]);
   const beginEdit = (q: QueuedMessage) => {
     const key = `queued-edit:${threadId}:${q.id}`;
     setDraft(key, q.message);
@@ -265,12 +267,22 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               body: { message: m.text, mode: m.mode === "steer" ? "next_round" : m.mode, request_id, ...extra },
             }),
           );
-    // It shows at once, a steer waiting to be read, until the log has it (T3 Code's optimistic messages).
-    if (m.mode !== "queue") {
-      if (m.mode === "send") timeline.current?.sent();
-      const after = (entries.data?.entries ?? []).reduce((max, e) => Math.max(max, entryId(e)), 0);
-      setSending((s) => [...s, sent(request_id, after, { text: m.text, attachments: m.attachments, steer: m.mode !== "send" })]);
+    // It shows at once until the log has it (T3 Code's optimistic messages): a steer where it was sent,
+    // waiting to be read; a queued one in the queue, saving until the thread lists it.
+    if (m.mode === "queue") {
+      setSaving((s) => [...s, { id: request_id, message: m.text, files: m.attachments.map((a) => a.name) }]);
+      const done = () => setSaving((s) => s.filter((x) => x.id !== request_id));
+      return out.then(
+        () => qc.invalidateQueries({ queryKey: ["thread", threadId] }).finally(done),
+        (e: unknown) => {
+          done();
+          throw e;
+        },
+      );
     }
+    if (m.mode === "send") timeline.current?.sent();
+    const after = (entries.data?.entries ?? []).reduce((max, e) => Math.max(max, entryId(e)), 0);
+    setSending((s) => [...s, sent(request_id, after, { text: m.text, attachments: m.attachments, steer: m.mode !== "send", seen: shown })]);
     return out.then(refresh, (e: unknown) => {
       setSending((s) => s.filter((x) => x.id !== request_id));
       throw e;
@@ -567,6 +579,19 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
                       The model call failed, retrying {ago(live.generation.retry.at)}: {live.generation.retry.error}
                     </p>
                   )}
+                  <QueuedMessages
+                    ref={queue}
+                    queued={d.queued}
+                    saving={saving}
+                    editing={edit?.q.id ?? null}
+                    canSteer={busy(t.status)}
+                    steerShortcut={shortcutLabel("thread.steerQueuedMessage")}
+                    editShortcut={`${ALT}↑`}
+                    onEdit={beginEdit}
+                    onCancelEdit={endEdit}
+                    onSteer={(q) => queueOp(call(api.POST("/v1/threads/{id}/queue/{queued}/steer", queuePath(q))), "Steering")}
+                    onRemove={(q) => queueOp(call(api.DELETE("/v1/threads/{id}/queue/{queued}", queuePath(q))), "Removing from the queue")}
+                  />
                 </div>
               }
             />
@@ -608,21 +633,6 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               <>
                 {tasks && <TasksBanner steps={tasks} />}
                 {d.clear_pending && <ClearBanner onUndo={() => clear.mutate("undo")} undoing={clear.isPending} />}
-                <QueuedMessages
-                  ref={queue}
-                  queued={d.queued}
-                  editing={edit?.q.id ?? null}
-                  canSteer={busy(t.status)}
-                  steerShortcut={shortcutLabel("thread.steerQueuedMessage")}
-                  editShortcut={`${ALT}↑`}
-                  onEdit={beginEdit}
-                  onCancelEdit={endEdit}
-                  onSteer={(q) => queueOp(call(api.POST("/v1/threads/{id}/queue/{queued}/steer", queuePath(q))), "Steering")}
-                  onRemove={(q) => queueOp(call(api.DELETE("/v1/threads/{id}/queue/{queued}", queuePath(q))), "Removing from the queue")}
-                  onMove={(q, position) =>
-                    queueOp(call(api.PATCH("/v1/threads/{id}/queue/{queued}", { ...queuePath(q), body: { position } })), "Moving it in the queue")
-                  }
-                />
                 <SubagentApprovals parent={threadId} />
                 <ApprovalPanel
                   pending={pendingApprovals}

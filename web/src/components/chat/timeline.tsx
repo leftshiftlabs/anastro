@@ -734,7 +734,7 @@ function AnswerActions({ text, entry, at, actions }: { text: string; entry: numb
 }
 
 /** When a row happened, with the full date in a tooltip (T3 Code's timestamps). */
-function Stamp({ at, className }: { at: number; className?: string }) {
+export function Stamp({ at, className }: { at: number; className?: string }) {
   // The clock it reads by is a setting: shown again when it changes.
   useUi((s) => s.timestampFormat);
   return (

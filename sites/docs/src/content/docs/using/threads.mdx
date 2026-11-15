@@ -123,8 +123,8 @@ You can keep writing while the agent works. What happens to your message depends
 | Interrupt | `⌥↵` | Running commands get SIGINT, then SIGKILL after 5 seconds. What they left on disk is snapshotted, then the agent reads your message. |
 | Queue | `⌘↵` | The message waits until the current work is done. |
 
-**Settings → Interface → Follow-ups** swaps what `↵` and `⌘↵` do. Queued messages wait over the
-composer, where you can edit, reorder, remove them, or send one now as a steer.
+**Settings → Interface → Follow-ups** swaps what `↵` and `⌘↵` do. Queued messages wait at the end of the
+thread, dashed until they're sent, where you can edit or remove them, or send one now as a steer.
 
 ```sh
 anastroctl thread send <thread> "Also check the login test"          # starts work, or queues

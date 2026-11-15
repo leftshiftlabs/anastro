@@ -45,7 +45,8 @@ export function fakeApi(routes: Record<string, Reply>) {
         const m = r.method === req.method && url.pathname.match(r.re);
         if (!m) continue;
         const params = Object.fromEntries(r.names.map((n, i) => [n, decodeURIComponent(m[i + 1])]));
-        const body = typeof r.reply === "function" ? r.reply(call, params) : r.reply;
+        // A promise answers when it settles: a reply still on its way.
+        const body = await (typeof r.reply === "function" ? r.reply(call, params) : r.reply);
         if (body instanceof Response) return body;
         return new Response(body === undefined ? null : JSON.stringify(body), {
           status: body === undefined ? 204 : 200,

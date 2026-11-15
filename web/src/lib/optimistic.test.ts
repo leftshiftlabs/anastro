@@ -26,3 +26,17 @@ test("a message leaves once the log has it: one of yours after it was sent, sayi
   expect(unacknowledged([user(2, "again"), user(5, "something else")], [s])).toEqual([s]);
   expect(unacknowledged([user(2, "again"), user(6, "again")], [s])).toEqual([]);
 });
+
+test("a steer keeps the place it was sent at while the agent works on, after the rows the timeline had then", () => {
+  const text = (id: string, entry: number): Row => ({ kind: "text", id, entry, text: "…", streaming: entry === Number.MAX_SAFE_INTEGER });
+  const before = [user(4, "go"), text("text-at1", Number.MAX_SAFE_INTEGER)];
+  const s = sent("r1", 4, { text: "also lint", steer: true, attachments: [], seen: before });
+  // The answer streaming then is logged; another starts after it.
+  const later = [user(4, "go"), text("text-at1", 5), text("text-at2", Number.MAX_SAFE_INTEGER)];
+  expect(withSent(later, [s]).map((r) => r.id)).toEqual(["user-4", "text-at1", "sent-r1", "text-at2"]);
+  // A page of older rows loaded above doesn't move it.
+  expect(withSent([user(1, "old"), ...later], [s]).map((r) => r.id)).toEqual(["user-1", "user-4", "text-at1", "sent-r1", "text-at2"]);
+  // Without what it saw, at the end.
+  expect(withSent(later, [sent("r2", 4, { text: "x", steer: true, attachments: [] })]).at(-1)?.id).toBe("sent-r2");
+});
+

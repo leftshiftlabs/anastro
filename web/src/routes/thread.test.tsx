@@ -237,19 +237,31 @@ test("with ⌘Enter to send, Enter breaks the line", async () => {
   await waitFor(() => expect(api.find("POST", "/v1/threads/t1/messages")).toHaveLength(1));
 });
 
-test("a message shows as soon as it's sent, a steer waiting to be read; a queued one waits in the queue", async () => {
-  const api = setup("running");
+test("a message shows as soon as it's sent, a steer waiting to be read; a queued one in the queue, saving", async () => {
+  let reply: (v: unknown) => void = () => {};
+  const queued = fakeApi({
+    ...signedIn,
+    "GET /v1/threads/:id": thread({ status: "running" }, { pending_approvals: [approval] }),
+    "GET /v1/threads/:id/entries": entries,
+    "GET /v1/machines": [],
+    "POST /v1/threads/:id/steer": (c: { body: unknown }) =>
+      (c.body as { mode: string }).mode === "queue" ? new Promise((r) => (reply = r)) : { submission_id: 1 },
+  });
   renderApp("/projects/p1/threads/t1");
   const box = await screen.findByPlaceholderText(/Steer the agent/);
   fireEvent.change(box, { target: { value: "check CI too" } });
   fireEvent.keyDown(box, { key: "Enter" });
   expect(await screen.findByText("check CI too")).toBeInTheDocument();
   expect(screen.getByText("Steer · waiting to be read")).toBeInTheDocument();
-  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/steer")).toHaveLength(1));
+  await waitFor(() => expect(queued.find("POST", "/v1/threads/t1/steer")).toHaveLength(1));
   fireEvent.change(box, { target: { value: "then deploy" } });
   fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-  await waitFor(() => expect(api.find("POST", "/v1/threads/t1/steer")).toHaveLength(2));
-  expect(screen.queryByText("then deploy")).not.toBeInTheDocument();
+  const region = await screen.findByRole("region", { name: "1 queued message" });
+  expect(within(region).getByText("then deploy")).toBeInTheDocument();
+  expect(within(region).getByText("Saving")).toBeInTheDocument();
+  await waitFor(() => expect(queued.find("POST", "/v1/threads/t1/steer")).toHaveLength(2));
+  act(() => reply({ submission_id: 2 }));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "1 queued message" })).not.toBeInTheDocument());
 });
 
 test("with follow-ups set to queue, Enter queues while the thread works and ⌘Enter steers", async () => {
@@ -525,49 +537,50 @@ describe("queued messages", () => {
       ...more,
     });
 
-  test("wait on top of the composer, collapsible, to steer with now or remove", async () => {
+  test("wait at the end of the timeline, each dashed with Send now and Remove", async () => {
     const api = queueApi();
     renderApp("/projects/p1/threads/t1");
     const region = await screen.findByRole("region", { name: "2 queued messages" });
-    const first = within(region).getByRole("listitem", { name: "Queued message 1 of 2" });
+    const first = within(region).getByRole("listitem", { name: "Queued message 1 of 2, not sent" });
     expect(within(first).getByText("then deploy")).toBeInTheDocument();
-    expect(within(first).getByLabelText("notes.md")).toBeInTheDocument();
-    fireEvent.click(within(first).getByRole("button", { name: /Steer/ }));
+    expect(within(first).getByText("notes.md")).toBeInTheDocument();
+    fireEvent.click(within(first).getByRole("button", { name: "Send now" }));
     await waitFor(() => expect(api.find("POST", "/v1/threads/t1/queue/7/steer")).toHaveLength(1));
     fireEvent.click(within(first).getByRole("button", { name: "Remove queued message" }));
     await waitFor(() => expect(api.find("DELETE", "/v1/threads/t1/queue/7")).toHaveLength(1));
     expect(await screen.findByRole("region", { name: "1 queued message" })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Collapse queued messages" }));
-    expect(screen.queryByRole("listitem", { name: "Queued message 1 of 1" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Expand queued messages" }));
-    expect(screen.getByRole("listitem", { name: "Queued message 1 of 1" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Reorder/ })).not.toBeInTheDocument();
   });
 
-  test.each(["arrow keys", "touch menu"])("move queued messages with the grip's %s", async (input) => {
-    const api = queueApi();
+  test("a long queue shows its first two, and the rest on asking", async () => {
+    const four = [7, 8, 9, 10].map((id) => ({ id, message: `step ${id}`, attachments: [], created_at: "2026-01-01T00:00:00Z" }));
+    queueApi({ "GET /v1/threads/:id": thread({ status: "running" }, { queued: four }) });
     renderApp("/projects/p1/threads/t1");
-    const first = await screen.findByRole("listitem", { name: "Queued message 1 of 2" });
-    const grip = within(first).getByRole("button", { name: /Reorder queued message/ });
-    if (input === "arrow keys") fireEvent.keyDown(grip, { key: "ArrowDown" });
-    else {
-      fireEvent.click(grip);
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Move down" }));
-    }
-    await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/queue/7")).toHaveLength(1));
-    expect(api.find("PATCH", "/v1/threads/t1/queue/7")[0].body).toEqual({ position: 1 });
-    expect(await within(screen.getByRole("listitem", { name: "Queued message 1 of 2" })).findByText("and tell me")).toBeInTheDocument();
+    const region = await screen.findByRole("region", { name: "4 queued messages" });
+    expect(within(region).getAllByRole("listitem")).toHaveLength(2);
+    fireEvent.click(within(region).getByRole("button", { name: "Show all 4 queued" }));
+    expect(within(region).getAllByRole("listitem")).toHaveLength(4);
+    fireEvent.click(within(region).getByRole("button", { name: "Show fewer" }));
+    expect(within(region).getAllByRole("listitem")).toHaveLength(2);
+  });
+
+  test("Send now only while the thread works", async () => {
+    queueApi({ "GET /v1/threads/:id": thread({ status: "idle" }, { queued }) });
+    renderApp("/projects/p1/threads/t1");
+    const region = await screen.findByRole("region", { name: "2 queued messages" });
+    expect(within(region).queryByRole("button", { name: "Send now" })).not.toBeInTheDocument();
+    expect(within(region).getAllByRole("button", { name: "Edit queued message" })).toHaveLength(2);
   });
 
   test("edit in the composer, which updates the message and leaves your draft alone", async () => {
     const api = queueApi();
     renderApp("/projects/p1/threads/t1");
-    const first = await screen.findByRole("listitem", { name: "Queued message 1 of 2" });
+    const first = await screen.findByRole("listitem", { name: "Queued message 1 of 2, not sent" });
     act(() => useUi.getState().setDraft("t1", "my own draft"));
     fireEvent.click(within(first).getByRole("button", { name: "Edit queued message" }));
     const box = screen.getByRole("textbox", { name: "Message" });
     expect(box).toHaveValue("then deploy");
-    expect(screen.getByRole("listitem", { name: "Queued message 1 of 2" })).toHaveAttribute("aria-current", "true");
+    expect(screen.getByRole("listitem", { name: "Queued message 1 of 2, not sent" })).toHaveAttribute("aria-current", "true");
     // It keeps its attachment until you drop it.
     fireEvent.click(screen.getByRole("button", { name: "Remove notes.md" }));
     fireEvent.change(box, { target: { value: "then deploy to staging" } });
@@ -598,7 +611,7 @@ describe("queued messages", () => {
   test("one that started before you saved can't be updated", async () => {
     queueApi({ "PATCH /v1/threads/:id/queue/:queued": problem(409, "message 8 isn't queued any more: it has started") });
     renderApp("/projects/p1/threads/t1");
-    const second = await screen.findByRole("listitem", { name: "Queued message 2 of 2" });
+    const second = await screen.findByRole("listitem", { name: "Queued message 2 of 2, not sent" });
     fireEvent.click(within(second).getByRole("button", { name: "Edit queued message" }));
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
     expect(await screen.findByText("message 8 isn't queued any more: it has started")).toBeInTheDocument();
@@ -1023,37 +1036,20 @@ test("/model opens the model picker, /effort the traits, /compact compacts and /
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1"));
 });
 
-test("a thread's link pasted, or the thread dragged from the sidebar, goes in as a mention that opens it", async () => {
+// Dragged from the sidebar instead: sidebar.test.tsx, by pointer as dnd-kit drags.
+test("a thread's link pasted goes in as a mention that opens it", async () => {
   setup("idle", [machine()], {
     "GET /v1/threads": [thread().thread, thread({ id: "t2", title: "Release notes" }).thread],
   });
   const { router } = renderApp("/projects/p1/threads/t1");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
-  const link = await within(nav).findByRole("link", { name: /Release notes/ });
+  await within(nav).findByRole("link", { name: /Release notes/ });
   const box = screen.getByRole("textbox", { name: "Message" });
   const url = `${window.location.origin}/projects/p1/threads/t2`;
 
   fireEvent.change(box, { target: { value: "Like" } });
   fireEvent.paste(box, { clipboardData: { files: [], getData: () => `${url}?panel=files` } });
   expect(box).toHaveValue(`Like [Release notes](${url}) `);
-
-  fireEvent.change(box, { target: { value: "" } });
-  const data: Record<string, string> = {};
-  const dataTransfer = {
-    types: [] as string[],
-    setData: (type: string, value: string) => {
-      data[type] = value;
-      dataTransfer.types.push(type);
-    },
-    getData: (type: string) => data[type] ?? "",
-    dropEffect: "none",
-    effectAllowed: "none",
-  };
-  fireEvent.dragStart(link, { dataTransfer });
-  const chat = screen.getByText("The auth test fails ~1 in 10");
-  fireEvent.dragEnter(chat, { dataTransfer });
-  fireEvent.drop(chat, { dataTransfer });
-  expect(box).toHaveValue(`[Release notes](${url}) `);
 
   fireEvent.click(within(screen.getByLabelText("Context in this message")).getByRole("button", { name: "Thread Release notes" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/threads/t2"));
