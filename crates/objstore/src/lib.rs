@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use anastro_config::{Store, StoreProvider};
 use anyhow::{Context, bail};
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::local::LocalFileSystem;
 use object_store::prefix::PrefixStore;
 use uuid::Uuid;
@@ -134,18 +135,29 @@ impl Root {
     /// The store under its prefix, with the root credentials. A `read_only`
     /// store refuses every write.
     pub fn object_store(&self) -> anyhow::Result<Arc<dyn ObjectStore>> {
-        let store: Arc<dyn ObjectStore> = match self.config.provider {
+        Ok(self.object_store_with_pages()?.0)
+    }
+
+    /// The store and, for an S3-compatible provider, its single-request page
+    /// client. DWFS uses the latter so it can enforce request and work limits
+    /// without relying on `ObjectStore::list`'s internally paged stream.
+    pub fn object_store_with_pages(
+        &self,
+    ) -> anyhow::Result<(Arc<dyn ObjectStore>, Option<PageStore>)> {
+        let (store, pages): (Arc<dyn ObjectStore>, Option<PageStore>) = match self.config.provider {
             StoreProvider::Local => {
-                Arc::new(local(self.config.path.as_deref().with_context(|| {
-                    format!("storage.{} has no path", self.name)
-                })?)?)
+                let store =
+                    Arc::new(local(self.config.path.as_deref().with_context(|| {
+                        format!("storage.{} has no path", self.name)
+                    })?)?);
+                (store, None)
             }
             StoreProvider::R2 | StoreProvider::S3 | StoreProvider::Garage => {
                 let (Some(key), Some(secret)) = (&self.access_key_id, &self.secret_access_key)
                 else {
                     bail!("storage.{} has no credentials", self.name);
                 };
-                let s3 = s3(
+                let s3 = s3_client(
                     &self.s3_endpoint()?,
                     self.config.region(),
                     self.bucket()?,
@@ -154,14 +166,16 @@ impl Root {
                     secret,
                     None,
                 )?;
-                prefixed(s3, self.config.prefix())
+                let pages = PageStore::new(s3.clone(), self.config.prefix());
+                (prefixed(Arc::new(s3), self.config.prefix()), Some(pages))
             }
         };
-        Ok(if self.config.read_only {
+        let store = if self.config.read_only {
             Arc::new(ReadOnly::new(store))
         } else {
             store
-        })
+        };
+        Ok((store, pages))
     }
 
     pub(crate) fn bucket(&self) -> anyhow::Result<&str> {
@@ -192,6 +206,75 @@ impl Root {
             }),
             _ => bail!("storage.{} has no credentials", self.name),
         }
+    }
+}
+
+/// One response from an S3-compatible ListObjectsV2 request.
+#[derive(Debug)]
+pub struct ObjectPage {
+    pub objects: Vec<object_store::ObjectMeta>,
+    pub continuation: Option<String>,
+}
+
+/// A single-request listing client for the root store. The regular
+/// `ObjectStore` interface deliberately hides remote page boundaries; DWFS
+/// needs them to put a hard ceiling on requests and response metadata.
+#[derive(Debug, Clone)]
+pub struct PageStore {
+    store: AmazonS3,
+    prefix: String,
+}
+
+impl PageStore {
+    fn new(store: AmazonS3, prefix: &str) -> Self {
+        let prefix = object_store::path::Path::from(prefix).to_string();
+        Self {
+            store,
+            prefix: if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}/")
+            },
+        }
+    }
+
+    /// Make exactly one list request. `prefix` and returned object locations
+    /// are relative to the configured store prefix.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        continuation: Option<String>,
+        max_keys: usize,
+    ) -> anyhow::Result<ObjectPage> {
+        let full_prefix = format!("{}{prefix}", self.prefix);
+        let page = self
+            .store
+            .list_paginated(
+                Some(&full_prefix),
+                PaginatedListOptions {
+                    max_keys: Some(max_keys),
+                    page_token: continuation,
+                    ..PaginatedListOptions::default()
+                },
+            )
+            .await
+            .with_context(|| format!("listing {prefix}"))?;
+        let base = object_store::path::Path::from(self.prefix.trim_end_matches('/'));
+        let mut objects = page.result.objects;
+        for object in &mut objects {
+            if self.prefix.is_empty() {
+                continue;
+            }
+            let location = object.location.clone();
+            object.location = location
+                .prefix_match(&base)
+                .with_context(|| format!("listed object {} is outside the store prefix", location))?
+                .collect();
+        }
+        Ok(ObjectPage {
+            objects,
+            continuation: page.page_token,
+        })
     }
 }
 
@@ -286,6 +369,20 @@ pub(crate) fn s3(
     secret: &str,
     token: Option<&str>,
 ) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    Ok(Arc::new(s3_client(
+        endpoint, region, bucket, path_style, key, secret, token,
+    )?))
+}
+
+fn s3_client(
+    endpoint: &str,
+    region: &str,
+    bucket: &str,
+    path_style: bool,
+    key: &str,
+    secret: &str,
+    token: Option<&str>,
+) -> anyhow::Result<AmazonS3> {
     let mut b = AmazonS3Builder::new()
         .with_endpoint(endpoint)
         .with_region(region)
@@ -297,7 +394,7 @@ pub(crate) fn s3(
     if let Some(token) = token {
         b = b.with_token(token);
     }
-    Ok(Arc::new(b.build()?))
+    Ok(b.build()?)
 }
 
 fn prefixed(store: Arc<dyn ObjectStore>, prefix: &str) -> Arc<dyn ObjectStore> {

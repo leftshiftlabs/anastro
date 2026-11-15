@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common::*;
 use dwfs_control::catalog::{self, Error, Target};
-use dwfs_control::store::{MemoryStore, ObjectMeta, ObjectStore};
+use dwfs_control::store::{MemoryStore, ObjectMeta, ObjectPage, ObjectStore};
 use sqlx::{Connection, PgPool};
 use tokio::sync::Barrier;
 
@@ -50,8 +50,8 @@ impl HeadGate {
 
 #[async_trait]
 impl ObjectStore for HeadGate {
-    async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
-        self.store.get(key).await
+    async fn get_limited(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>> {
+        self.store.get_limited(key, max).await
     }
 
     async fn get_range(&self, key: &str, start: u64, end: u64) -> anyhow::Result<Bytes> {
@@ -65,8 +65,13 @@ impl ObjectStore for HeadGate {
         Ok(meta)
     }
 
-    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
-        self.store.list(prefix).await
+    async fn list_page(
+        &self,
+        prefix: &str,
+        continuation: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<ObjectPage> {
+        self.store.list_page(prefix, continuation, limit).await
     }
 
     async fn put(&self, key: &str, bytes: Bytes) -> anyhow::Result<()> {

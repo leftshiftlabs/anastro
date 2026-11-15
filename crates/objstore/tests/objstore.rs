@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,9 +9,9 @@ use anastro_objstore::{
     Minter, ObjectStoreExt, Root, TempCredentials, migrate, pack_key, put_presigned, reader,
     test_store,
 };
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use axum::routing::post;
+use axum::routing::{get, post};
 use bytes::Bytes;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -151,6 +152,78 @@ async fn serve(app: axum::Router) -> String {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
     format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn garage_page_store_uses_one_bounded_request_per_page() {
+    type ListQueries = Arc<Mutex<Vec<HashMap<String, String>>>>;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let queries: ListQueries = Arc::new(Mutex::new(Vec::new()));
+    let api = serve(
+        axum::Router::new()
+            .route(
+                "/{*path}",
+                get(
+                    |State(queries): State<ListQueries>,
+                     Query(query): Query<HashMap<String, String>>| async move {
+                        queries.lock().unwrap().push(query.clone());
+                        let (key, continuation) = if query.contains_key("continuation-token") {
+                            ("tenant/o/b", "")
+                        } else {
+                            (
+                                "tenant/o/a",
+                                "<NextContinuationToken>next</NextContinuationToken>",
+                            )
+                        };
+                        (
+                            [("content-type", "application/xml")],
+                            format!(
+                                "<ListBucketResult><Contents><Key>{key}</Key><Size>1</Size>\
+                                 <LastModified>2026-01-01T00:00:00Z</LastModified><ETag>x</ETag>\
+                                 </Contents>{continuation}</ListBucketResult>"
+                            ),
+                        )
+                    },
+                ),
+            )
+            .with_state(queries.clone()),
+    )
+    .await;
+    let cfg = store(
+        r#"
+        provider = "garage"
+        prefix = "tenant/"
+        "#,
+    );
+    let root = Root::garage(
+        "workspaces",
+        &cfg,
+        &anastro_objstore::garage::GatewayKey::new(b"0123456789abcdef0123456789abcdef"),
+    )
+    .with_gateway(&api);
+    let (_, pages) = root.object_store_with_pages().unwrap();
+    let pages = pages.unwrap();
+
+    let first = pages.list_page("o/", None, 2).await.unwrap();
+    assert_eq!(first.objects[0].location.as_ref(), "o/a");
+    assert_eq!(first.continuation.as_deref(), Some("next"));
+    let second = pages.list_page("o/", first.continuation, 2).await.unwrap();
+    assert_eq!(second.objects[0].location.as_ref(), "o/b");
+    assert_eq!(second.continuation, None);
+
+    let queries = queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    for query in queries.iter() {
+        assert_eq!(query.get("list-type").map(String::as_str), Some("2"));
+        assert_eq!(query.get("prefix").map(String::as_str), Some("tenant/o/"));
+        assert_eq!(query.get("max-keys").map(String::as_str), Some("2"));
+    }
+    assert!(!queries[0].contains_key("continuation-token"));
+    assert_eq!(
+        queries[1].get("continuation-token").map(String::as_str),
+        Some("next")
+    );
 }
 
 #[tokio::test]

@@ -28,7 +28,7 @@ use crate::ids::{ObjectId, PackId, SnapshotId, pack_key};
 use crate::mark::{self, Node};
 use crate::repack::{self, RepackPolicy};
 use crate::restore;
-use crate::store::ObjectStore;
+use crate::store::{EnumerationBudget, ObjectStore, list_bounded};
 
 /// Held for a whole pass, so two `schedd`s never collect at once.
 pub const GC_LOCK: i64 = 0x6477_6673_2d67_6300;
@@ -442,16 +442,19 @@ async fn collect_org(
     report.unlocated_objects = marks.len() - located;
 
     // 4. Packs: sizes from the store, live bytes from the mark.
-    let listed: HashMap<String, (u64, OffsetDateTime)> = store
-        .list(&format!("o/{org}/packs/"))
-        .await
-        .context("listing packs")?
-        .into_iter()
-        .filter_map(|m| match crate::ids::parse_key(&m.key) {
-            Some(crate::ids::Key::Pack(_, p)) => Some((p.to_string(), (m.size, m.last_modified))),
-            _ => None,
-        })
-        .collect();
+    let listed: HashMap<String, (u64, OffsetDateTime)> = list_bounded(
+        store,
+        &format!("o/{org}/packs/"),
+        EnumerationBudget::default(),
+    )
+    .await
+    .context("listing packs")?
+    .into_iter()
+    .filter_map(|m| match crate::ids::parse_key(&m.key) {
+        Some(crate::ids::Key::Pack(_, p)) => Some((p.to_string(), (m.size, m.last_modified))),
+        _ => None,
+    })
+    .collect();
     let packs: Vec<(String, i64, String)> = {
         let mut conn = db.read().await?;
         sqlx::query_as("select id, size, state from dwfs.packs where org_id = $1")

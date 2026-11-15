@@ -13,7 +13,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::gc::GcOptions;
-use crate::store::{Bucket, Credentials, ObjectStore};
+use crate::store::{Bucket, Credentials, LocalStore, ObjectStore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DwfsConfig {
@@ -72,7 +72,20 @@ impl DwfsConfig {
     }
 
     pub fn object_store(&self, secrets: &Path) -> anyhow::Result<Arc<dyn ObjectStore>> {
-        Ok(Arc::new(Bucket(self.root(secrets)?.object_store()?)))
+        if self.store.provider == anastro_config::StoreProvider::Local {
+            let root = self
+                .store
+                .path
+                .as_deref()
+                .context("local workspaces store has no path")?;
+            let prefix = anastro_objstore::object_store::path::Path::parse(self.store.prefix())
+                .context("local workspaces store has an invalid prefix")?;
+            return Ok(Arc::new(
+                LocalStore::new(Path::new(root).join(prefix.to_string()))
+                    .with_read_only(self.store.read_only),
+            ));
+        }
+        Bucket::from_root(&self.root(secrets)?)
     }
 
     /// Runners' credentials and presigned PUTs (§12.3).

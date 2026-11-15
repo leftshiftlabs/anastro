@@ -22,7 +22,7 @@ use crate::catalog::{self, Error, Lease, Result};
 use crate::format::{self, FOOTER_LEN, SnapshotObject};
 use crate::ids::{Key, ObjectId, PackId, SnapshotId, pack_key, parse_key, snapshot_key};
 use crate::mark;
-use crate::store::ObjectStore;
+use crate::store::{EnumerationBudget, ObjectStore, list_bounded};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RestoreState {
@@ -116,7 +116,9 @@ pub async fn reindex(
         since: Some(since),
         ..ReindexReport::default()
     };
-    let objects = store.list("o/").await.context("listing the store")?;
+    let objects = list_bounded(store, "o/", EnumerationBudget::default())
+        .await
+        .context("listing the store")?;
     let mut orgs: HashMap<Uuid, bool> = HashMap::new();
     let mut snapshots = Vec::new();
     for obj in objects.iter().filter(|o| o.last_modified >= since) {
