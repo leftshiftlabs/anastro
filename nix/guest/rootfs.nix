@@ -1,5 +1,9 @@
 # The guest image's root: an erofs image of a few packages' closure, with
-# `/usr/bin` linking their binaries and anastro-guest as init. Read-only:
+# `/usr/bin` linking their binaries and anastro-guest as init: the tools an
+# agent reaches for without asking (Python and uv, Node, a C toolchain,
+# ripgrep, jq and the like), nix-ld for binaries built for other Linuxes, and
+# the image's own nixpkgs, so `nix shell nixpkgs#…` fetches no nixpkgs first.
+# Read-only:
 # init lays a writable overlay over it (crates/guest/src/init.rs), whose
 # upper layer is on the machine's disk, so what Nix adds to /nix stays there.
 {
@@ -38,6 +42,46 @@
   which,
   sqlite,
   xz,
+  stdenv,
+  path,
+  nix-ld,
+  python3,
+  uv,
+  nodejs,
+  gcc,
+  gnumake,
+  pkg-config,
+  ripgrep,
+  fd,
+  jq,
+  tree,
+  file,
+  gnupatch,
+  zip,
+  unzip,
+  bzip2,
+  zstd,
+  wget,
+  rsync,
+  lsof,
+  iproute2,
+  netcat-openbsd,
+  dnsutils,
+  openssh,
+  git-lfs,
+  tmux,
+  vim,
+  nano,
+  zlib,
+  openssl,
+  attr,
+  acl,
+  libssh,
+  libxml2,
+  libsodium,
+  util-linux,
+  libffi,
+  expat,
   # What a Nix environment adds (§14.2): each package's `bin` joins `/usr/bin`.
   extraPackages ? [ ],
   firmware ? [ ],
@@ -102,6 +146,69 @@ let
       <include>${fontsConfBase}</include>
     </fontconfig>
   '';
+  # Binaries built for other Linuxes (a prebuilt wheel's or npm package's, uv's
+  # Python, an installer's) ask for the usual loader: nix-ld, which runs them
+  # with the image's glibc and these libraries (NixOS's nix-ld defaults, but
+  # systemd), named by NIX_LD and NIX_LD_LIBRARY_PATH (crates/guest/src/agent.rs).
+  nixLdLibs = buildEnv {
+    name = "anastro-nix-ld-libs";
+    paths = map lib.getLib [
+      stdenv.cc.cc
+      zlib
+      zstd
+      bzip2
+      xz
+      openssl
+      curl
+      attr
+      acl
+      libssh
+      libxml2
+      libsodium
+      util-linux
+      libffi
+      expat
+      ncurses
+    ];
+    pathsToLink = [ "/lib" ];
+    ignoreCollisions = true;
+  };
+  fhsLoader =
+    if stdenv.hostPlatform.isx86_64 then
+      "lib64/ld-linux-x86-64.so.2"
+    else if stdenv.hostPlatform.isAarch64 then
+      "lib/ld-linux-aarch64.so.1"
+    else
+      throw "no FHS loader path for ${stdenv.hostPlatform.system}";
+  # The image's nixpkgs, which the registry names `nixpkgs` (nixConf).
+  nixpkgsSrc = builtins.path {
+    name = "source";
+    inherit path;
+  };
+  # Locked by its NAR hash, so Nix takes the path as it is in the store
+  # rather than copying it there again for every evaluation.
+  registry =
+    runCommand "registry.json"
+      {
+        nativeBuildInputs = [
+          nix
+          jq
+        ];
+      }
+      ''
+        jq -n --arg path ${nixpkgsSrc} --arg narHash "$(nix-hash --type sha256 --sri ${nixpkgsSrc})" '{
+          version: 2,
+          flakes: [{
+            from: { type: "indirect", id: "nixpkgs" },
+            to: { type: "path", path: $path, narHash: $narHash }
+          }]
+        }' > $out
+      '';
+  # No pip outside a virtualenv: it would write into the store.
+  pipHint = writeShellScriptBin "pip" ''
+    echo "pip: not installed system-wide. Use uv: uv venv && uv pip install <pkg>, or uv run --with <pkg> <cmd>." >&2
+    exit 1
+  '';
   env = buildEnv {
     name = "anastro-guest-env";
     paths = [
@@ -131,6 +238,41 @@ let
       procps
       which
       xz
+      # mount, umount, lsblk, findmnt and the like; after coreutils and procps,
+      # whose kill and the rest win a collision.
+      (lib.getBin util-linux)
+      # What an agent reaches for: languages, a toolchain, search, archives,
+      # network and debugging tools, editors.
+      python3
+      uv
+      pipHint
+      (writeShellScriptBin "pip3" ''exec ${pipHint}/bin/pip "$@"'')
+      nodejs
+      gcc
+      gnumake
+      pkg-config
+      ripgrep
+      fd
+      jq
+      tree
+      file
+      gnupatch
+      zip
+      unzip
+      bzip2
+      zstd
+      wget
+      rsync
+      (lib.getBin sqlite)
+      lsof
+      iproute2
+      netcat-openbsd
+      dnsutils
+      openssh
+      git-lfs
+      tmux
+      vim
+      nano
     ]
     ++ extraPackages;
     pathsToLink = [
@@ -160,6 +302,10 @@ let
       cacert
       fontsConf
       gitHooks
+      nixLdLibs
+      nix-ld
+      nixpkgsSrc
+      registry
     ]
     ++ firmware;
   };
@@ -188,6 +334,7 @@ let
     cores = 0
     ssl-cert-file = /etc/ssl/certs/ca-certificates.crt
     nix-path = nixpkgs=flake:nixpkgs
+    flake-registry =
   '';
   # The agent's environment (crates/guest/src/agent.rs) has these already;
   # this is for a login shell started without it.
@@ -195,9 +342,11 @@ let
     PS1='\u@\h:\w\$ '
     export GIT_CONFIG_SYSTEM=/etc/gitconfig
     export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    export NIX_LD=/usr/lib/nix-ld/ld.so NIX_LD_LIBRARY_PATH=/usr/lib/nix-ld/lib
+    export UV_PYTHON_PREFERENCE=only-managed
     case ":$PATH:" in
       *:/nix/var/nix/profiles/default/bin:*) ;;
-      *) export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH" ;;
+      *) export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH" ;;
     esac
     for f in /etc/profile.d/*.sh; do
       [ -r "$f" ] && . "$f"
@@ -230,6 +379,13 @@ runCommand "anastro-guest-rootfs.img"
     cp ${closure}/registration $root/etc/nix/registration
     ln -s ${env} $root/nix/var/nix/gcroots/anastro-guest-env
     ln -s ${cacert} $root/nix/var/nix/gcroots/cacert
+    ln -s ${nixLdLibs} $root/nix/var/nix/gcroots/nix-ld-libs
+    ln -s ${nix-ld} $root/nix/var/nix/gcroots/nix-ld
+    ln -s ${nixpkgsSrc} $root/nix/var/nix/gcroots/nixpkgs
+    mkdir -p $root/usr/lib/nix-ld $root/$(dirname ${fhsLoader})
+    ln -s ${stdenv.cc.bintools.dynamicLinker} $root/usr/lib/nix-ld/ld.so
+    ln -s ${nixLdLibs}/lib $root/usr/lib/nix-ld/lib
+    ln -s ${nix-ld}/libexec/nix-ld $root/${fhsLoader}
     ln -s ${env}/bin $root/usr/bin
     ln -s ${env}/share/terminfo $root/usr/share/terminfo
     ln -s usr/bin $root/bin
@@ -242,6 +398,7 @@ runCommand "anastro-guest-rootfs.img"
     mkdir -p $root/etc/anastro
     ln -s ${gitHooks} $root/etc/anastro/git-hooks
     cp ${nixConf} $root/etc/nix/nix.conf
+    cp ${registry} $root/etc/nix/registry.json
     ln -s ${fontsConf} $root/etc/fonts/fonts.conf
     printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/var/empty:/bin/false\n' > $root/etc/passwd
     printf 'root:x:0:\ntty:x:5:\nnogroup:x:65534:\n' > $root/etc/group

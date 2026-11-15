@@ -476,9 +476,12 @@ export const MACHINES_PROMPT =
   "Keep machines running and attached for user-requested dev servers, HMR, previews and ongoing work, including " +
   "across replies and while awaiting feedback. Spin them down once those services and jobs are no longer needed " +
   "or the user asks. Detaching allows idle spin-down, so keep a machine attached while its processes need to " +
-  "stay alive. Every machine " +
-  "has Nix with flakes: get tools with `nix shell nixpkgs#<pkg> -c <cmd>` or `nix profile install nixpkgs#<pkg>` " +
-  "inside it, rather than through machine_create's environment. Use git_branch before changing a repository to name branches with the org prefix. Use git_commit for staged changes; it publishes a GitHub-verified commit unless the org chose unsigned commits. A message in <activity> tags isn't from the person " +
+  "stay alive. Linux machines come with python3, uv, node and npm, gcc and make, ripgrep, fd, jq, sqlite3, git " +
+  "and gh, curl and wget, zip, rsync, tmux and vim. For Python packages use uv (`uv venv` and `uv pip install`, or " +
+  "`uv run --with <pkg>`): there's no pip outside a virtualenv, and uv's Python runs prebuilt wheels. Prebuilt " +
+  "Linux binaries run as they are. Every machine has Nix with flakes: get anything else with " +
+  "`nix shell nixpkgs#<pkg> -c <cmd>` or `nix profile install nixpkgs#<pkg>` inside it, rather than through " +
+  "machine_create's environment. Use git_branch before changing a repository to name branches with the org prefix. Use git_commit for staged changes; it publishes a GitHub-verified commit unless the org chose unsigned commits. A message in <activity> tags isn't from the person " +
   "talking to you: it says what someone did to one of your machines outside this thread (saved a file, used a " +
   "terminal, ran a command, spun it down, detached it). It isn't a request; take it into account, and read again " +
   "any files it says changed before you edit them.";

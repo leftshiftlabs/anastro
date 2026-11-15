@@ -186,6 +186,24 @@ async fn checks(vm: &TestVm, workspace: &std::path::Path) -> anyhow::Result<()> 
     );
     println!("ok nix, its database, a build");
 
+    // The tools an agent reaches for, a C program built and run, one built for
+    // another Linux's loader run through nix-ld, and `nixpkgs#…` from the
+    // image's own nixpkgs, with no network.
+    let r = vm
+        .exec(cmd(
+            "for t in python3 uv node npm npx gcc cc make pkg-config rg fd jq tree file patch zip unzip bzip2 zstd \
+               wget rsync sqlite3 lsof ip ss nc dig ssh git-lfs tmux vim nano; do command -v $t >/dev/null || echo missing $t; done \
+             && python3 -c 'import ssl, sqlite3, venv; print(\"python\")' && node -e 'console.log(\"node\")' \
+             && printf '#include <stdio.h>\\nint main(void){puts(\"c\");}\\n' > /tmp/c.c && cc -o /tmp/c /tmp/c.c && /tmp/c \
+             && cc -o /tmp/fhs /tmp/c.c -Wl,--dynamic-linker=/$(cd / && ls lib64/ld-linux-x86-64.so.2 lib/ld-linux-aarch64.so.1 2>/dev/null) \
+             && /tmp/fhs && test -e \"$NIX_LD_LIBRARY_PATH/libstdc++.so.6\" \
+             && { pip install x 2>&1; true; } | grep -q 'uv pip install' && echo pip \
+             && nix eval --offline --raw nixpkgs#hello.pname && echo",
+        ))
+        .await?;
+    ensure!(r.stdout == "python\nnode\nc\nc\npip\nhello\n" && r.code == Some(0), "{r:?}");
+    println!("ok an agent's tools, a C build, nix-ld, the image's nixpkgs");
+
     // As if the disk's database had taken another image, with a path that
     // image had and this one hasn't.
     let r = vm

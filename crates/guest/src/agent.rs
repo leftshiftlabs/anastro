@@ -1307,7 +1307,7 @@ fn base_env() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         (
             "PATH",
-            "/root/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin",
+            "/root/.local/bin:/root/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin",
         ),
         ("HOME", "/root"),
         ("USER", "root"),
@@ -1316,6 +1316,11 @@ fn base_env() -> BTreeMap<&'static str, &'static str> {
         ("LANG", "C.UTF-8"),
         ("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
         ("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
+        // nix-ld runs binaries built for other Linuxes with these (rootfs.nix).
+        ("NIX_LD", "/usr/lib/nix-ld/ld.so"),
+        ("NIX_LD_LIBRARY_PATH", "/usr/lib/nix-ld/lib"),
+        // uv's own Python, which runs prebuilt wheels through nix-ld.
+        ("UV_PYTHON_PREFERENCE", "only-managed"),
     ])
 }
 
