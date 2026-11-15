@@ -1562,10 +1562,35 @@ class WorkflowSecurityChecker
   # input names and values, and any environment-bound job names. An empty map
   # is intentional while the committed workflows use no local actions.
   APPROVED_LOCAL_ACTIONS = {}.freeze
-  # No remote container image is needed by the checked-in workflows. Keep the
-  # same allowlist for workflow containers and image-fetching run commands.
+  # Workflow containers and image-fetching run commands remain disabled. The
+  # PostgreSQL image below is accepted only in the exact CI service policy, so
+  # approving it does not permit `docker run` or a job container.
   APPROVED_CONTAINER_IMAGES = [].freeze
   APPROVED_DOCKER_ACTIONS = {}.freeze
+  POSTGRES_SERVICE_IMAGE = "postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3"
+  POSTGRES_ADMIN_PASSWORD = "anastro-ci-admin-only"
+  POSTGRES_TEST_PASSWORD = "anastro-ci-test-only"
+  POSTGRES_DATABASE_URL = "postgresql://anastro_ci:#{POSTGRES_TEST_PASSWORD}@127.0.0.1:5432/postgres"
+  POSTGRES_SERVICE_POLICY = {
+    "image" => POSTGRES_SERVICE_IMAGE,
+    "env" => {
+      "POSTGRES_DB" => "postgres",
+      "POSTGRES_USER" => "anastro_admin",
+      "POSTGRES_PASSWORD" => POSTGRES_ADMIN_PASSWORD
+    }.freeze,
+    "ports" => ["127.0.0.1:5432:5432"].freeze,
+    "options" => '--health-cmd "pg_isready --username anastro_admin --dbname postgres" --health-interval 5s --health-timeout 5s --health-retries 12 --health-start-period 5s'
+  }.freeze
+  POSTGRES_BOOTSTRAP_COMMAND = "psql --host=127.0.0.1 --port=5432 --username=anastro_admin --dbname=postgres --set=ON_ERROR_STOP=1 --command=\"CREATE ROLE anastro_ci LOGIN CREATEDB PASSWORD '#{POSTGRES_TEST_PASSWORD}'; GRANT CREATE ON DATABASE postgres TO anastro_ci\""
+  POSTGRES_BOOTSTRAP_STEP_POLICY = {
+    "name" => "Create SQLx test role",
+    "run" => POSTGRES_BOOTSTRAP_COMMAND,
+    "env" => { "PGPASSWORD" => POSTGRES_ADMIN_PASSWORD }.freeze
+  }.freeze
+  POSTGRES_TEST_STEP_POLICY = {
+    "run" => "cargo test --workspace",
+    "env" => { "DATABASE_URL" => POSTGRES_DATABASE_URL }.freeze
+  }.freeze
   RUNTIME_VERSION_RULES = {
     "actions/setup-node" => ["node-version", "setup-node runtime"],
     "dtolnay/rust-toolchain" => ["toolchain", "Rust toolchain"]
@@ -2142,6 +2167,7 @@ class WorkflowSecurityChecker
 
   def check_common(parsed, workflow: false)
     reusable_job_uses = workflow ? reusable_workflow_use_nodes(parsed.root) : []
+    service_images = workflow ? workflow_service_image_nodes(parsed.root) : []
     each_mapping(parsed.root) do |mapping|
       mapping_pairs(mapping).each do |key, value|
         next unless key.is_a?(Psych::Nodes::Scalar)
@@ -2150,7 +2176,7 @@ class WorkflowSecurityChecker
         when "uses"
           check_uses(parsed, key, value) unless reusable_job_uses.include?(value.object_id)
         when "image"
-          check_container_image(parsed, value)
+          check_container_image(parsed, value) unless service_images.include?(value.object_id)
         when "container"
           check_container_image(parsed, value) if value.is_a?(Psych::Nodes::Scalar)
         when "run"
@@ -2176,6 +2202,20 @@ class WorkflowSecurityChecker
 
       node = mapping_value(job, "uses")
       uses << node.object_id if node
+    end
+  end
+
+  def workflow_service_image_nodes(root)
+    jobs = mapping_value(root, "jobs")
+    return [] unless jobs.is_a?(Psych::Nodes::Mapping)
+
+    mapping_pairs(jobs).each_with_object([]) do |(_job_key, job), images|
+      next unless job.is_a?(Psych::Nodes::Mapping)
+
+      services = mapping_value(job, "services")
+      next unless services.is_a?(Psych::Nodes::Mapping)
+
+      service_image_nodes(services).each { |image| images << image.object_id }
     end
   end
 
@@ -2226,10 +2266,16 @@ class WorkflowSecurityChecker
     end
 
     runner_os = runner_os(parsed, mapping_value(job, "runs-on"), location)
+    postgres_service = check_job_services(parsed, job_key, job, location)
     job_environment = read_environment(parsed, mapping_value(job, "env"), location)
     job_defaults = read_run_defaults(parsed, mapping_value(job, "defaults"), location)
     steps = mapping_value(job, "steps")
-    return unless steps.is_a?(Psych::Nodes::Sequence)
+    unless steps.is_a?(Psych::Nodes::Sequence)
+      if postgres_service
+        add_node_error(parsed, steps || job, "#{location} with the approved PostgreSQL service must contain a steps sequence")
+      end
+      return
+    end
 
     check_local_action_job_environment(parsed, job, steps, location)
 
@@ -2240,7 +2286,13 @@ class WorkflowSecurityChecker
       next unless step.is_a?(Psych::Nodes::Mapping)
 
       step_location = "#{location} step #{index + 1}"
-      step_environment = read_environment(parsed, mapping_value(step, "env"), step_location)
+      approved_environment = approved_postgres_step_environment(postgres_service, step)
+      step_environment = read_environment(
+        parsed,
+        mapping_value(step, "env"),
+        step_location,
+        approved_environment: approved_environment
+      )
       run = mapping_value(step, "run")
       next unless run
 
@@ -2258,6 +2310,68 @@ class WorkflowSecurityChecker
       working_directory = mapping_value(step, "working-directory") || effective_defaults["working-directory"]
       check_effective_shell(parsed, run, shell, runner_os, !container.nil?, step_location)
       check_working_directory(parsed, working_directory, step_location) if working_directory
+    end
+
+    check_postgres_ci_steps(parsed, steps, location) if postgres_service
+  end
+
+  def check_job_services(parsed, job_key, job, location)
+    services = mapping_value(job, "services")
+    return false unless services
+
+    service_image_nodes(services).each { |image| check_postgres_service_image(parsed, image) }
+    policy = { "postgres" => POSTGRES_SERVICE_POLICY }
+    approved = job_key.value == "rust" && yaml_node_matches_policy?(services, policy)
+    unless approved
+      add_node_error(
+        parsed,
+        services,
+        "#{location} services must be the exact approved loopback PostgreSQL service on the rust job"
+      )
+    end
+    approved
+  end
+
+  def service_image_nodes(services)
+    return [] unless services.is_a?(Psych::Nodes::Mapping)
+
+    mapping_pairs(services).each_with_object([]) do |(_key, service), images|
+      next unless service.is_a?(Psych::Nodes::Mapping)
+
+      image = mapping_value(service, "image")
+      images << image if image
+    end
+  end
+
+  def check_postgres_service_image(parsed, image)
+    return if image.is_a?(Psych::Nodes::Scalar) && image.value.strip == POSTGRES_SERVICE_IMAGE
+
+    check_container_image(parsed, image)
+  end
+
+  def approved_postgres_step_environment(postgres_service, step)
+    return {} unless postgres_service
+    return { "PGPASSWORD" => [POSTGRES_ADMIN_PASSWORD] } if yaml_node_matches_policy?(step, POSTGRES_BOOTSTRAP_STEP_POLICY)
+    return { "DATABASE_URL" => [POSTGRES_DATABASE_URL] } if yaml_node_matches_policy?(step, POSTGRES_TEST_STEP_POLICY)
+
+    {}
+  end
+
+  def check_postgres_ci_steps(parsed, steps, location)
+    bootstrap = []
+    tests = []
+    steps.children.each_with_index do |step, index|
+      bootstrap << index if yaml_node_matches_policy?(step, POSTGRES_BOOTSTRAP_STEP_POLICY)
+      tests << index if yaml_node_matches_policy?(step, POSTGRES_TEST_STEP_POLICY)
+    end
+    unless bootstrap.one?
+      add_node_error(parsed, steps, "#{location} must contain exactly one approved PostgreSQL role bootstrap step")
+    end
+    unless tests.one?
+      add_node_error(parsed, steps, "#{location} must contain exactly one SQLx test step with the approved DATABASE_URL")
+    end
+    if bootstrap.one? && tests.one? && bootstrap.first >= tests.first
+      add_node_error(parsed, steps, "#{location} PostgreSQL role bootstrap step must precede the SQLx test step")
     end
   end
 
@@ -2400,7 +2514,7 @@ class WorkflowSecurityChecker
     end
   end
 
-  def read_environment(parsed, environment, location)
+  def read_environment(parsed, environment, location, approved_environment: {})
     return [] unless environment
     unless environment.is_a?(Psych::Nodes::Mapping)
       add_node_error(parsed, environment, "#{location} env must be a mapping")
@@ -2423,7 +2537,7 @@ class WorkflowSecurityChecker
         add_node_error(parsed, value, "#{location} environment variable #{name.value.inspect} must not use expressions")
       end
 
-      approved = APPROVED_RUN_ENVIRONMENT[name.value]
+      approved = approved_environment[name.value] || APPROVED_RUN_ENVIRONMENT[name.value]
       unless approved&.include?(value.value)
         add_node_error(
           parsed,
@@ -3525,6 +3639,9 @@ class WorkflowSecurityChecker
   def check_run_command(parsed, value)
     # `defaults.run` is a mapping. Only scalar `run` values execute commands.
     return unless value.is_a?(Psych::Nodes::Scalar)
+    # This literal is paired with the exact PostgreSQL service and PGPASSWORD
+    # step policies below. No other psql command is accepted by the scanner.
+    return if value.value == POSTGRES_BOOTSTRAP_COMMAND
 
     RunCommandScanner.new(SHA_256_IMAGE, APPROVED_CONTAINER_IMAGES).scan(value.value).each do |message|
       add_node_error(parsed, value, message)

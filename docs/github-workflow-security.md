@@ -25,10 +25,14 @@ to ordinary contributors or automation that handles pull request content.
 The checker has closed allowlists for action identities, exact commit SHAs,
 version annotations, step keys, inputs, input values, expression contexts,
 runner labels, reusable workflows, Docker actions, and container images. The
-reusable-workflow, Docker-action, and container-image production allowlists are
-empty because no checked-in workflow needs them. Any future workflow feature
-must add a narrow policy and rejection tests before the workflow starts using
-it.
+reusable-workflow, Docker-action, job-container, and run-command image
+allowlists are empty. The Rust job has one separate service policy for a
+digest-pinned PostgreSQL image, fixed test-only credentials, a loopback-only
+port, and an exact health check. Its admin password is available only to the
+step that creates a `LOGIN CREATEDB` test role and grants it `CREATE` on the
+single SQLx bookkeeping database. The test role's URL is available only to
+`cargo test --workspace`. Any future workflow feature must add a narrow policy
+and rejection tests before the workflow starts using it.
 
 Workflow triggers are also closed. Ordinary workflows must use exactly `push`
 with `branches: [main]`. The protected

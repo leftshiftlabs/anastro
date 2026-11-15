@@ -21,6 +21,21 @@ jobs:
 
   rust:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+        env:
+          POSTGRES_DB: postgres
+          POSTGRES_USER: anastro_admin
+          POSTGRES_PASSWORD: anastro-ci-admin-only
+        ports:
+          - "127.0.0.1:5432:5432"
+        options: >-
+          --health-cmd "pg_isready --username anastro_admin --dbname postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 5s
     env:
       # Keep workspace debug artifacts within the hosted runner's disk budget.
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -29,6 +44,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Create SQLx test role
+        run: >-
+          psql --host=127.0.0.1 --port=5432 --username=anastro_admin --dbname=postgres
+          --set=ON_ERROR_STOP=1
+          --command="CREATE ROLE anastro_ci LOGIN CREATEDB PASSWORD 'anastro-ci-test-only';
+          GRANT CREATE ON DATABASE postgres TO anastro_ci"
+        env:
+          PGPASSWORD: anastro-ci-admin-only
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.100.0
@@ -44,6 +67,8 @@ jobs:
       # Spec drift is a build failure (§5.3).
       - run: cargo xtask codegen --check
       - run: cargo test --workspace
+        env:
+          DATABASE_URL: postgresql://anastro_ci:anastro-ci-test-only@127.0.0.1:5432/postgres
 
   web:
     runs-on: ubuntu-latest

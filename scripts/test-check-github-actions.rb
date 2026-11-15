@@ -2161,6 +2161,58 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_empty errors
   end
 
+  def test_accepts_only_the_exact_rust_postgres_service_and_scoped_credentials
+    assert_empty check(postgres_workflow)
+  end
+
+  def test_rejects_mutable_or_unapproved_postgres_service_images
+    mutable = postgres_workflow.sub(WorkflowSecurityChecker::POSTGRES_SERVICE_IMAGE, "postgres:17.6-bookworm")
+    assert_error check(mutable), "container image must use an immutable sha256 digest"
+
+    other_digest = postgres_workflow.sub(WorkflowSecurityChecker::POSTGRES_SERVICE_IMAGE, "postgres:17.6-bookworm@sha256:#{'a' * 64}")
+    assert_error check(other_digest), "container image is not approved"
+  end
+
+  def test_rejects_broader_postgres_service_network_health_and_environment
+    cases = {
+      '"127.0.0.1:5432:5432"' => "5432:5432",
+      "--health-retries 12" => "--health-retries 12 --privileged",
+      "POSTGRES_PASSWORD: anastro-ci-admin-only" => "POSTGRES_PASSWORD: ${{ github.token }}",
+      "        options: >-" => "        privileged: true\n        options: >-"
+    }
+    cases.each do |original, replacement|
+      changed = postgres_workflow.sub(original, replacement)
+      refute_equal postgres_workflow, changed, "fixture mutation did not match #{original.inspect}"
+      assert_error check(changed), "services must be the exact approved loopback PostgreSQL service"
+    end
+
+    wrong_job = postgres_workflow.sub("  rust:\n", "  other:\n")
+    assert_error check(wrong_job), "services must be the exact approved loopback PostgreSQL service on the rust job"
+  end
+
+  def test_postgres_image_approval_does_not_enable_job_containers_or_docker_run
+    image = WorkflowSecurityChecker::POSTGRES_SERVICE_IMAGE
+    job_container = workflow_with_run(job_lines: ["container: #{image}"])
+    assert_error check(job_container), "container image is not approved"
+
+    docker_run = workflow_with_run(run: "docker run #{image}")
+    assert_error check(docker_run), "container image is not approved"
+  end
+
+  def test_rejects_postgres_credentials_outside_the_exact_bootstrap_and_test_steps
+    misplaced_url = workflow_with_run(step_lines: ["env:", "  DATABASE_URL: #{WorkflowSecurityChecker::POSTGRES_DATABASE_URL}"])
+    assert_error check(misplaced_url), 'environment variable "DATABASE_URL"='
+
+    changed_url = postgres_workflow.sub(WorkflowSecurityChecker::POSTGRES_DATABASE_URL, "postgresql://anastro_ci:changed@127.0.0.1:5432/postgres")
+    assert_error check(changed_url), 'environment variable "DATABASE_URL"='
+
+    changed_admin = postgres_workflow.sub("PGPASSWORD: anastro-ci-admin-only", "PGPASSWORD: changed")
+    assert_error check(changed_admin), 'environment variable "PGPASSWORD"="changed"'
+
+    missing_bootstrap = postgres_workflow.sub(/      - name: Create SQLx test role\n.*?          PGPASSWORD: anastro-ci-admin-only\n/m, "")
+    assert_error check(missing_bootstrap), "must contain exactly one approved PostgreSQL role bootstrap step"
+  end
+
   def test_rejects_other_cargo_profile_environment_values
     {
       "CARGO_PROFILE_DEV_DEBUG" => "1",
@@ -4825,6 +4877,44 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   end
 
   private
+
+  def postgres_workflow
+    <<~YAML
+      name: postgres service
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        rust:
+          runs-on: ubuntu-latest
+          services:
+            postgres:
+              image: #{WorkflowSecurityChecker::POSTGRES_SERVICE_IMAGE}
+              env:
+                POSTGRES_DB: postgres
+                POSTGRES_USER: anastro_admin
+                POSTGRES_PASSWORD: anastro-ci-admin-only
+              ports:
+                - "127.0.0.1:5432:5432"
+              options: >-
+                --health-cmd "pg_isready --username anastro_admin --dbname postgres"
+                --health-interval 5s
+                --health-timeout 5s
+                --health-retries 12
+                --health-start-period 5s
+          steps:
+            - name: Create SQLx test role
+              run: >-
+                psql --host=127.0.0.1 --port=5432 --username=anastro_admin --dbname=postgres
+                --set=ON_ERROR_STOP=1
+                --command="CREATE ROLE anastro_ci LOGIN CREATEDB PASSWORD 'anastro-ci-test-only';
+                GRANT CREATE ON DATABASE postgres TO anastro_ci"
+              env:
+                PGPASSWORD: anastro-ci-admin-only
+            - run: cargo test --workspace
+              env:
+                DATABASE_URL: #{WorkflowSecurityChecker::POSTGRES_DATABASE_URL}
+    YAML
+  end
 
   def workflow_with_run(runs_on: "ubuntu-latest", workflow_lines: [], job_lines: [], step_lines: [], run: "ruby scripts/test-check-github-actions.rb")
     lines = [
