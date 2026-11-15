@@ -122,6 +122,16 @@ pub struct ProjectRepo {
     pub added_at: OffsetDateTime,
 }
 
+/// A repository one of the org's installations covers, which a project can
+/// add.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AvailableRepo {
+    /// `owner/name`.
+    pub repo: String,
+    pub installation_id: i64,
+    pub private: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AddRepo {
     /// `owner/name`.

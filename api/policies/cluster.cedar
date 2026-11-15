@@ -471,6 +471,10 @@ permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", r
 permit (principal, action == Action::"list_api_tokens", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_available_repos:project:owner")
+permit (principal, action == Action::"list_available_repos", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("list_cluster_secrets:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"list_cluster_secrets", resource);
 

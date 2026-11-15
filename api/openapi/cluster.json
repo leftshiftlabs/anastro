@@ -9926,6 +9926,56 @@
         ]
       }
     },
+    "/v1/projects/{project}/repos/available": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The repositories the org's installations cover, which the project can\nadd, as GitHub reports them now.",
+        "operationId": "list_available_repos",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AvailableRepo"
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
     "/v1/projects/{project}/repos/{owner}/{name}": {
       "delete": {
         "tags": [
@@ -15219,6 +15269,28 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "AvailableRepo": {
+        "type": "object",
+        "description": "A repository one of the org's installations covers, which a project can\nadd.",
+        "required": [
+          "repo",
+          "installation_id",
+          "private"
+        ],
+        "properties": {
+          "installation_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "private": {
+            "type": "boolean"
+          },
+          "repo": {
+            "type": "string",
+            "description": "`owner/name`."
           }
         }
       },

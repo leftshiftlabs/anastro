@@ -798,6 +798,30 @@ async fn replacing_the_github_app_clears_old_installations(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn projects_list_the_repositories_they_can_add(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    // Another org's installation stays out of the list.
+    c.github.install(88, "other", &["other/thing"]);
+    let available = format!("/v1/projects/{}/repos/available", c.project);
+    let (status, _) = c.call(Method::GET, &available, c.bob.1, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "project owners only");
+    let list = c.ok(Method::GET, &available, c.alice, None).await;
+    assert_eq!(
+        list,
+        json!([
+            { "repo": "acme/api", "installation_id": 77, "private": true },
+            { "repo": "acme/web", "installation_id": 77, "private": true },
+        ])
+    );
+    let minted = c.github.minted();
+    assert_eq!(minted.len(), 1);
+    assert!(minted[0].repositories.is_empty());
+    assert_eq!(minted[0].permissions, json!({ "metadata": "read" }));
+    assert_eq!(c.github.revoked(), [minted[0].token.clone()]);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn require_user_access_checks_github(pool: PgPool) {
     let mut c = Cluster::new(pool).await;
     let state = AppState {

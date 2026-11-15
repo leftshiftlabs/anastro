@@ -8,9 +8,9 @@ use std::sync::Arc;
 use anastro_api_types::Problem;
 use anastro_api_types::integrations::{
     AddRepo, AppConversion, AppManifest, AppManifestRequest, AuthorizeRequest, AuthorizeUrl,
-    CommitSigning, GitAuthor, GitCommitter, GitSettings, GithubApp, GithubCommitEmail,
-    GithubInstallation, GithubUserLink, ImportApp, InstallUrl, LinkInstallation, LinkUser,
-    ProjectRepo, UpdateGithubUser,
+    AvailableRepo, CommitSigning, GitAuthor, GitCommitter, GitSettings, GithubApp,
+    GithubCommitEmail, GithubInstallation, GithubUserLink, ImportApp, InstallUrl, LinkInstallation,
+    LinkUser, ProjectRepo, UpdateGithubUser,
 };
 use anastro_db::Db;
 use anastro_db::integrations::{self as store, MachineContext, Purpose};
@@ -52,6 +52,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(unlink_github_installation))
         .routes(routes!(install_github_app))
         .routes(routes!(list_project_repos, add_project_repo))
+        .routes(routes!(list_available_repos))
         .routes(routes!(remove_project_repo))
         .routes(routes!(start_github_user_link))
         .routes(routes!(
@@ -695,6 +696,47 @@ async fn list_project_repos(
             .map(repo_body)
             .collect(),
     ))
+}
+
+/// The repositories the org's installations cover, which the project can
+/// add, as GitHub reports them now.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{project}/repos/available",
+    tag = "integrations",
+    operation_id = "list_available_repos",
+    extensions(
+        ("x-roles" = json!(["project:owner"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = Uuid, Path)),
+    responses((status = 200, body = Vec<AvailableRepo>), (status = 502, body = Problem))
+)]
+async fn list_available_repos(
+    State(state): State<AppState>,
+    Extension(project): Extension<Resource>,
+) -> Result<Json<Vec<AvailableRepo>>, ApiError> {
+    let (i, db) = integrations(&state)?;
+    let app = i.app(db).await?;
+    let api = &i.github()?.api;
+    let mut out = Vec::new();
+    for inst in store::installations(db, Some(project.org))
+        .await?
+        .into_iter()
+        .filter(|r| r.removed_at.is_none() && r.suspended_at.is_none())
+    {
+        let repos = api
+            .installation_repos(&app.key, inst.id as u64)
+            .await
+            .map_err(github_error)?;
+        out.extend(repos.into_iter().map(|r| AvailableRepo {
+            repo: r.full_name,
+            installation_id: inst.id,
+            private: r.private,
+        }));
+    }
+    out.sort_by_key(|r| r.repo.to_ascii_lowercase());
+    Ok(Json(out))
 }
 
 /// Add a repository from the org's installations, read-only or read-write.

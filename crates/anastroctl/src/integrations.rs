@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 use anastro_api_types::integrations::{
-    AppManifest, AuthorizeUrl, GitSettings, GithubApp, GithubCommitEmail, GithubInstallation,
-    GithubUserLink, InstallUrl, OpConnection, OpItem, OpItemFields, ProjectRepo, ProjectSecrets,
-    SecretApproval, SecretBinding, SecretSave, SecretSettings,
+    AppManifest, AuthorizeUrl, AvailableRepo, GitSettings, GithubApp, GithubCommitEmail,
+    GithubInstallation, GithubUserLink, InstallUrl, OpConnection, OpItem, OpItemFields,
+    ProjectRepo, ProjectSecrets, SecretApproval, SecretBinding, SecretSave, SecretSettings,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -136,6 +136,8 @@ pub enum ReposCmd {
     /// The project's repositories (the default).
     #[command(alias = "ls")]
     List,
+    /// What the org's installations cover, which the project can add.
+    Available,
     /// Add `owner/repo` from the org's installations.
     Add {
         repo: String,
@@ -738,6 +740,20 @@ pub async fn repos(
                     "{:<40} {:<6} {}",
                     r.repo,
                     if r.write { "write" } else { "read" },
+                    r.installation_id
+                );
+            }
+        }
+        ReposCmd::Available => {
+            let list: Vec<AvailableRepo> = session
+                .call(None, Method::GET, &format!("{base}/available"), None)
+                .await?;
+            println!("{:<40} {:<8} INSTALLATION", "REPO", "VISIBILITY");
+            for r in list {
+                println!(
+                    "{:<40} {:<8} {}",
+                    r.repo,
+                    if r.private { "private" } else { "public" },
                     r.installation_id
                 );
             }

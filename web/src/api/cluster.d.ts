@@ -2940,6 +2940,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/projects/{project}/repos/available": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The repositories the org's installations cover, which the project can
+         *     add, as GitHub reports them now.
+         */
+        get: operations["list_available_repos"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/projects/{project}/repos/{owner}/{name}": {
         parameters: {
             query?: never;
@@ -4358,6 +4378,17 @@ export interface components {
         AuthorizeUrl: {
             state: string;
             url: string;
+        };
+        /**
+         * @description A repository one of the org's installations covers, which a project can
+         *     add.
+         */
+        AvailableRepo: {
+            /** Format: int64 */
+            installation_id: number;
+            private: boolean;
+            /** @description `owner/name`. */
+            repo: string;
         };
         BackupStatus: {
             archiver?: components["schemas"]["WalArchiver"] | null;
@@ -13989,6 +14020,35 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_available_repos: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AvailableRepo"][];
+                };
+            };
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

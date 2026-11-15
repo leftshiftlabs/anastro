@@ -113,6 +113,7 @@ impl FakeGithub {
             .route("/repos/{owner}/{repo}/installation", get(repo_installation))
             .route("/repos/{owner}/{repo}", get(user_repo))
             .route("/installation/token", delete(revoke))
+            .route("/installation/repositories", get(installation_repos))
             .route("/users/{login}", get(bot))
             .route("/repos/{owner}/{repo}/pulls", post(create_pull))
             .route(
@@ -359,6 +360,30 @@ async fn access_token(
         })),
     )
         .into_response()
+}
+
+async fn installation_repos(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> Response {
+    let token = bearer(&h);
+    let s = s.lock().unwrap();
+    let Some(inst) = s
+        .minted
+        .iter()
+        .find(|m| m.token == token && !s.revoked.contains(&m.token))
+        .map(|m| m.installation)
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        )
+            .into_response();
+    };
+    let repositories: Vec<Value> = s
+        .repos
+        .iter()
+        .filter(|(_, id)| **id == inst)
+        .map(|(r, _)| json!({ "full_name": r, "private": true }))
+        .collect();
+    Json(json!({ "total_count": repositories.len(), "repositories": repositories })).into_response()
 }
 
 async fn revoke(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> Response {

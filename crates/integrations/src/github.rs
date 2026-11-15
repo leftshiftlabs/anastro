@@ -151,6 +151,15 @@ pub struct Installation {
     pub suspended_at: Option<OffsetDateTime>,
 }
 
+/// A repository an installation covers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Repo {
+    /// `owner/name`.
+    pub full_name: String,
+    #[serde(default)]
+    pub private: bool,
+}
+
 /// What an installation token may do, on one repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -476,6 +485,43 @@ impl Github {
             .await?
             .unwrap_or_default();
         decode(&path, v)
+    }
+
+    /// Every repository an installation covers, read with a metadata-only
+    /// token that is revoked afterwards.
+    pub async fn installation_repos(&self, key: &AppKey, installation: u64) -> Result<Vec<Repo>> {
+        let path = format!("/app/installations/{installation}/access_tokens");
+        let body = json!({ "permissions": { "metadata": "read" } });
+        let v = self
+            .call(reqwest::Method::POST, &path, Auth::App(key), Some(body))
+            .await?
+            .unwrap_or_default();
+        let token: InstallationToken = decode(&path, v)?;
+        let listed = self.repos_with(&token.token).await;
+        let _ = self.revoke_token(&token.token).await;
+        listed
+    }
+
+    async fn repos_with(&self, token: &str) -> Result<Vec<Repo>> {
+        #[derive(Deserialize)]
+        struct Page {
+            repositories: Vec<Repo>,
+        }
+        let mut out = Vec::new();
+        for page in 1.. {
+            let batch: Page = self
+                .get(
+                    &format!("/installation/repositories?per_page=100&page={page}"),
+                    Auth::Token(token),
+                )
+                .await?;
+            let last = batch.repositories.len() < 100;
+            out.extend(batch.repositories);
+            if last {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Revoke an installation token before it expires.
