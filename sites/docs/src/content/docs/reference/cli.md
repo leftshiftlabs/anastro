@@ -2567,6 +2567,7 @@ anastroctl cluster [OPTIONS] <COMMAND>
 
 | Command | Description |
 | --- | --- |
+| [`init`](#anastroctl-cluster-init) | Start a config repo: a single-node cluster from the quickstart's example. |
 | [`validate`](#anastroctl-cluster-validate) | Validate anastro.toml and every node file. |
 | [`config`](#anastroctl-cluster-config) | A node's config: as the repo renders it, signed, or as the node runs it. |
 | [`apply`](#anastroctl-cluster-apply) | Sign each node's config from the repo and apply it, one node at a time. |
@@ -2593,6 +2594,26 @@ Operator options, accepted before or after the subcommand:
 | `--operator-key <OPERATOR_KEY>` | Key that signs configs (default: operator.key next to the client file). Env: `ANASTRO_OPERATOR_KEY`. |
 | `--identity <IDENTITY>` | age identity that decrypts secrets.age (default: age.key next to the client file). Env: `ANASTRO_AGE_IDENTITY`. |
 | `--as-operator` | Reach nodes with the operator key instead of this device's key. Nodes admit their config's operator keys as admins on the node API, so this works before anyone has logged in, or with the cluster's database down. |
+
+## anastroctl cluster init
+
+Start a config repo: a single-node cluster from the quickstart's example.
+
+Writes anastro.toml and nodes/&lt;node&gt;.toml with this computer's operator key and age recipient (creating them if there are none), generates the cluster's secrets into secrets.age, and validates the result.
+
+```sh
+anastroctl cluster init [OPTIONS] [PATH]
+```
+
+| Argument | Description |
+| --- | --- |
+| `[PATH]` | Where to write it (default: the current directory). |
+
+| Option | Description |
+| --- | --- |
+| `--name <NAME>` | The cluster's name (default: the directory's). |
+| `--node <NODE>` | The node's name. Default: `node1`. |
+| `--cidr <CIDR>` | The LAN the node is on, as a CIDR (default: the example's 10.10.0.0/24). |
 
 ## anastroctl cluster validate
 

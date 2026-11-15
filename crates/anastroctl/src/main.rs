@@ -8,6 +8,7 @@ mod etcd_pki;
 mod fs;
 mod fs_mount;
 mod inference;
+mod init;
 mod integrations;
 mod machines;
 mod mcp;
@@ -267,6 +268,24 @@ enum AccountCmd {
 
 #[derive(Subcommand)]
 enum ClusterCmd {
+    /// Start a config repo: a single-node cluster from the quickstart's example.
+    ///
+    /// Writes anastro.toml and nodes/<node>.toml with this computer's operator
+    /// key and age recipient (creating them if there are none), generates the
+    /// cluster's secrets into secrets.age, and validates the result.
+    Init {
+        /// Where to write it (default: the current directory).
+        path: Option<PathBuf>,
+        /// The cluster's name (default: the directory's).
+        #[arg(long)]
+        name: Option<String>,
+        /// The node's name.
+        #[arg(long, default_value = "node1")]
+        node: String,
+        /// The LAN the node is on, as a CIDR (default: the example's 10.10.0.0/24).
+        #[arg(long)]
+        cidr: Option<String>,
+    },
     /// Validate anastro.toml and every node file.
     Validate,
     /// A node's config: as the repo renders it, signed, or as the node runs it.
@@ -876,6 +895,50 @@ struct Ctx {
     as_operator: bool,
 }
 
+/// Generates the cluster's own secrets `bundle` lacks, printing each. False if
+/// there were none to add.
+fn bundle_init(repo: &Repo, bundle: &mut secrets::Bundle) -> anyhow::Result<bool> {
+    let mut added: Vec<String> = secrets::init(bundle)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    added.extend(etcd_pki::provision(repo, bundle, false)?);
+    added.extend(secrets::init_garage(repo, bundle)?);
+    for path in &added {
+        println!("generated {path}");
+    }
+    Ok(!added.is_empty())
+}
+
+/// Validates anastro.toml and every node file, printing each. False if any
+/// failed.
+fn validate(repo: &Repo) -> anyhow::Result<bool> {
+    let mut failed = false;
+    let mut report = |label: &str, cfg: anastro_config::Config| {
+        let issues = anastro_config::validate(&cfg);
+        if issues.is_empty() {
+            println!("ok    {label}");
+        } else {
+            failed = true;
+            for issue in issues {
+                println!("error {label}: {issue}");
+            }
+        }
+    };
+    report("anastro.toml", repo.cluster_config()?);
+    let mut nodes = Vec::new();
+    for node in repo.node_names()? {
+        let cfg = repo.node_config(&node)?;
+        report(&format!("nodes/{node}.toml"), cfg.clone());
+        nodes.push((node, cfg));
+    }
+    for issue in anastro_config::validate_nodes(nodes.iter().map(|(n, c)| (n.as_str(), c))) {
+        failed = true;
+        println!("error {issue}");
+    }
+    Ok(!failed)
+}
+
 impl Ctx {
     async fn open(&self, as_operator: bool) -> anyhow::Result<Session> {
         let who = if as_operator {
@@ -1143,34 +1206,49 @@ async fn account(ctx: &Ctx, session: &Session, cmd: AccountCmd) -> anyhow::Resul
 
 async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
     match cmd {
-        ClusterCmd::Validate => {
-            let repo = Repo::load(&ctx.dir)?;
-            let mut failed = false;
-            let mut report = |label: &str, cfg: anastro_config::Config| {
-                let issues = anastro_config::validate(&cfg);
-                if issues.is_empty() {
-                    println!("ok    {label}");
-                } else {
-                    failed = true;
-                    for issue in issues {
-                        println!("error {label}: {issue}");
-                    }
-                }
-            };
-            report("anastro.toml", repo.cluster_config()?);
-            let mut nodes = Vec::new();
-            for node in repo.node_names()? {
-                let cfg = repo.node_config(&node)?;
-                report(&format!("nodes/{node}.toml"), cfg.clone());
-                nodes.push((node, cfg));
+        ClusterCmd::Init {
+            path,
+            name,
+            node,
+            cidr,
+        } => {
+            let dir = path.unwrap_or_else(|| ctx.dir.clone());
+            init::write(init::Init {
+                dir: &dir,
+                name,
+                node: node.clone(),
+                cidr,
+                operator_public: config::load_or_create_operator_key(&ctx.operator_key)?
+                    .public()
+                    .to_string(),
+                recipient: secrets::identity_recipient(&ctx.identity)?,
+            })?;
+            let repo = Repo::load(&dir)?;
+            let mut bundle = secrets::load(&repo, &secrets::identity(&ctx.identity)?)?;
+            bundle_init(&repo, &mut bundle)?;
+            secrets::save(&repo, &bundle)?;
+            println!(
+                "wrote anastro.toml, nodes/{node}.toml and {} in {}",
+                secrets::BUNDLE,
+                dir.display()
+            );
+            if !validate(&repo)? {
+                return Ok(ExitCode::FAILURE);
             }
-            for issue in anastro_config::validate_nodes(nodes.iter().map(|(n, c)| (n.as_str(), c)))
-            {
-                failed = true;
-                println!("error {issue}");
-            }
-            Ok(exit(!failed))
+            println!(
+                "\nNext: set [network.private] cidr if it isn't your LAN, then boot the node from the\n\
+                 installer and follow https://docs.anastro.dev/start/quickstart/#3-install-the-node.\n\
+                 Keep {} safe: the operator key controls the cluster, and the age identity\n\
+                 is the only way to open {}.",
+                ctx.operator_key
+                    .parent()
+                    .unwrap_or(&ctx.operator_key)
+                    .display(),
+                secrets::BUNDLE
+            );
+            Ok(ExitCode::SUCCESS)
         }
+        ClusterCmd::Validate => Ok(exit(!validate(&Repo::load(&ctx.dir)?)?)),
         ClusterCmd::Config { cmd } => match cmd {
             ConfigCmd::Render { node } => {
                 let cfg = Repo::load(&ctx.dir)?.node_config(&node)?;
@@ -1353,18 +1431,9 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             match cmd {
                 BundleCmd::Rekey { .. } => unreachable!(),
                 BundleCmd::Init => {
-                    let mut added: Vec<String> = secrets::init(&mut bundle)?
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect();
-                    added.extend(etcd_pki::provision(&repo, &mut bundle, false)?);
-                    added.extend(secrets::init_garage(&repo, &mut bundle)?);
-                    if added.is_empty() {
+                    if !bundle_init(&repo, &mut bundle)? {
                         println!("nothing to add");
                         return Ok(ExitCode::SUCCESS);
-                    }
-                    for path in added {
-                        println!("generated {path}");
                     }
                 }
                 BundleCmd::RenewEtcd => {

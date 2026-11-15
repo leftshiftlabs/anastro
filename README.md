@@ -55,21 +55,15 @@ unsigned local VM experiment, start with:
 nix develop
 cargo install --path crates/anastroctl
 nix build .#nixosConfigurations.dev-node-x86_64.config.system.build.developmentIso
-cp -r examples/single-node ~/my-cluster
+anastroctl cluster init ~/my-cluster --cidr <your LAN, e.g. 10.10.0.0/24>
 cd ~/my-cluster
-operator_key="$(anastroctl cluster key operator)"
-sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$operator_key/" anastro.toml
-rm anastro.toml.bak
-anastroctl cluster key age
 ```
 
-Set `[secrets] recipients` to the printed age recipient, set the private LAN CIDR, and set
-`install_disk` in `nodes/node1.toml` to the target disk. For this development image only, add
-`[node.boot] secure_boot = false` to that node file. Then:
+`cluster init` fills in your operator key and age recipient, generates `secrets.age`, and
+validates the repo. Set `install_disk` in `nodes/node1.toml` to the target disk. For this
+development image only, add `[node.boot] secure_boot = false` to that node file. Then:
 
 ```sh
-anastroctl cluster bundle init
-anastroctl cluster validate
 # Boot the installer and read its ticket from the console.
 anastroctl node inspect <ticket>
 anastroctl cluster apply -n node1 --maintenance <ticket>

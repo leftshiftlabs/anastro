@@ -52,37 +52,25 @@ Contributors can run a whole cluster in local VMs with one command. See
 
 ## 2. Write the cluster's config
 
-A cluster is described by a config repository: `anastro.toml`, one file per node under `nodes/`,
-and `secrets.age`, the encrypted secrets bundle. Start from the single-node example.
+A cluster is described by a config repository: `anastroctl cluster init` writes a single-node one.
 
 <Steps>
 
-1. Copy the example into a new repository:
+1. Create the repository, with `--cidr` set to the LAN the node is on:
 
    ```sh
-   cp -r examples/single-node ~/my-cluster
+   anastroctl cluster init ~/my-cluster --cidr 10.10.0.0/24
    cd ~/my-cluster && git init
    ```
 
-   Each file's first line (`#:schema https://anastro.dev/schema/…`) gives editors with
+   This writes `anastro.toml`, `nodes/node1.toml`, and `secrets.age`, the encrypted secrets
+   bundle. The config gets your operator key and your age recipient, both created in
+   `~/.config/anastro/` the first time, and a random cluster ID. The bundle gets the cluster's
+   own secrets (database passwords, encryption keys, the recovery key). Then the result is
+   validated. Each file's first line (`#:schema https://anastro.dev/schema/…`) gives editors with
    [Taplo](https://taplo.tamasfe.dev) or Even Better TOML completion and validation for it.
 
-2. Create a unique operator key, put its public half into the copied config, and create your age
-   identity. The example contains an invalid placeholder, so no node can start from an unedited
-   copy. The private keys stay in `~/.config/anastro/`.
-
-   ```sh
-   operator_key="$(anastroctl cluster key operator)"
-   sed -i.bak "s/GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR/$operator_key/" anastro.toml
-   rm anastro.toml.bak
-   anastroctl cluster key age          # prints your age recipient
-   ```
-
-3. In `anastro.toml`, set `[secrets] recipients` to your age recipient and
-   `[network.private] cidr` to the node's LAN. Do not copy an operator key from documentation or
-   another cluster.
-
-   If you built the development installer, add this to `nodes/node1.toml`:
+2. If you built the development installer, add this to `nodes/node1.toml`:
 
    ```toml
    [node.boot]
@@ -90,14 +78,6 @@ and `secrets.age`, the encrypted secrets bundle. Start from the single-node exam
    ```
 
    Production nodes keep the default `true` and use the signed installer.
-
-4. Generate the cluster's own secrets (database passwords, encryption keys, the recovery key)
-   into `secrets.age`, and check the repository:
-
-   ```sh
-   anastroctl cluster bundle init
-   anastroctl cluster validate
-   ```
 
 </Steps>
 
