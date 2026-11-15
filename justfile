@@ -130,6 +130,30 @@ app:
 # Rebuild and install both the CLI and the desktop app.
 local: cli app
 
+# Before building a release: what has broken a rollout before. The node image (system closure)
+# and the guest image build for `arch`, including the kernel config check and the Nix vendoring of
+# git dependencies; the Rust tests (the guest's on Linux run in CI); and the apps' library for iOS,
+# which the Mac build doesn't compile. `just preflight x86_64` needs an x86_64 Linux builder.
+preflight arch="aarch64":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "preflight: node system ({{arch}}, the KVM lane's, without production keys)"
+    nix build --no-link -L .#legacyPackages.{{arch}}-linux.kvmE2e.node
+    echo "preflight: guest image ({{arch}})"
+    nix build --no-link -L .#legacyPackages.{{arch}}-linux.guest.base
+    echo "preflight: config and release tests"
+    cargo test -q -p anastro-config
+    echo "preflight: the iOS app's library"
+    if [ "$(uname)" = Darwin ]; then
+      pnpm install --frozen-lockfile --filter @anastro/web >/dev/null
+      pnpm --filter @anastro/web build >/dev/null 2>&1
+      (cd desktop && SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path) \
+        cargo check -q --lib --target aarch64-apple-ios --features tauri/custom-protocol)
+    else
+      echo "  skipped: needs macOS and Xcode"
+    fi
+    echo "preflight: ok"
+
 # The iOS app (desktop/gen/apple): `just ios` in a simulator, `just ios build` for one. Needs Xcode
 # and a simulator runtime matching its SDK (`cargo install tauri-cli`).
 ios *args="dev":
