@@ -56,6 +56,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
             with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
           - run: cargo install --locked cargo-deny@0.20.2
           - run: ./scripts/check-rustsec.sh
+          - run: python3 scripts/test-check-rustsec-2024-0429.py
           - run: cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories
           - run: cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories
           - run: cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml
@@ -94,6 +95,31 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
   def test_accepts_unchanged_trust_anchors_and_push_only_workflows
     with_candidate do |fixture|
       assert_empty fixture.check
+    end
+  end
+
+  def test_object_only_checker_rejects_rustsec_negative_test_command_mutations
+    command = "      - run: python3 scripts/test-check-rustsec-2024-0429.py\n"
+    preceding_command = "      - run: ./scripts/check-rustsec.sh\n"
+    mutations = {
+      omission: PUSH_WORKFLOW.sub(command, ""),
+      duplication: PUSH_WORKFLOW.sub(command, command * 2),
+      reordering: PUSH_WORKFLOW.sub(preceding_command + command, command + preceding_command)
+    }
+
+    mutations.each do |mutation, workflow|
+      with_candidate do |fixture|
+        fixture.write(".github/workflows/ci.yml", workflow)
+        errors = fixture.check_after_commit
+
+        assert_error errors, '"rust-security" steps must match the reviewed pinned sequence without extras'
+        if mutation == :reordering
+          assert_error errors, '"rust-security" run commands must match the reviewed order without extras'
+        else
+          assert_error errors,
+                       '"rust-security" must run "python3 scripts/test-check-rustsec-2024-0429.py" exactly once'
+        end
+      end
     end
   end
 
