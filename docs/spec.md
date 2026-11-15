@@ -2303,7 +2303,7 @@ anastro/
 └── docs/
 ```
 
-The TOML schema is generated from the Rust config types and published as JSON Schema so editors (Taplo / Even Better TOML) give autocompletion and inline validation for `anastro.toml`, with a second schema for `nodes/<name>.toml`, which merge onto it and so require nothing. `.taplo.toml` maps each to its files.
+The TOML schema is generated from the Rust config types and published as JSON Schema so editors (Taplo / Even Better TOML) give autocompletion and inline validation for `anastro.toml`, with a second schema for `nodes/<name>.toml`, which merge onto it and so require nothing. `.taplo.toml` maps each to its files. The landing site serves both at `https://anastro.dev/schema/<name>.json`, for config repos outside this one.
 
 ### 16.3 Testing
 
