@@ -76,6 +76,7 @@ import {
   snoozePresets,
   wakeLabel,
 } from "@/lib/thread-list";
+import { sidebarMachines } from "@/lib/machine-list";
 import { cn } from "@/lib/utils";
 import { openCommandPalette } from "./command-palette";
 import { openAddProject } from "./add-project";
@@ -681,7 +682,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
         ))}
         {projects.length === 0 && <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Add a project to group related threads.</li>}
       </ul>
-      {project && <Machines project={project} />}
+      {project && <Machines project={project} threads={threads?.data} now={now} days={days} />}
       {shelves.settled.length > 0 && (
         <ul aria-label="Settled threads" className="mt-auto space-y-0.5 pt-3">
           {renderShelf("settled", "Settled")}
@@ -1140,11 +1141,12 @@ function SearchResults({ project, query, onClose }: { project: Project; query: s
   );
 }
 
-function Machines({ project }: { project: Project }) {
+/** The project's machines, but not those of threads you've settled (or that are archived): they're on the Machines page. */
+function Machines({ project, threads, now, days }: { project: Project; threads: Thread[] | undefined; now: number; days: number | null }) {
   const machines = useQuery(machinesQuery({ project: project.id }));
-  const list = (machines.data ?? []).filter((m) => m.state !== "destroyed");
+  const { shown: list, settled } = sidebarMachines(machines.data ?? [], threads, now, days);
   const inspect = useUi((s) => s.inspect);
-  if (list.length === 0) return null;
+  if (list.length === 0 && settled.length === 0) return null;
   return (
     <section className="mt-4">
       <div className="flex h-7 items-center px-2.5 text-xs font-medium text-sidebar-muted-foreground">
@@ -1163,6 +1165,13 @@ function Machines({ project }: { project: Project }) {
             </button>
           </li>
         ))}
+        {settled.length > 0 && (
+          <li>
+            <Link to="/machines" search={{ project: project.id }} className={cn(row, "h-7 text-xs text-sidebar-muted-foreground hover:text-foreground")}>
+              {settled.length} on settled threads
+            </Link>
+          </li>
+        )}
       </ul>
     </section>
   );
