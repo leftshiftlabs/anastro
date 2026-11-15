@@ -220,6 +220,7 @@ CRATES = {
             "auth": "tests/auth.rs",
             "auth_flow_admission": "tests/auth_flow_admission.rs",
             "hardware": "tests/hardware.rs",
+            "mcp": "tests/mcp.rs",
             "migrate": "tests/migrate.rs",
             "object_quota": "tests/object_quota.rs",
             "orgs": "tests/orgs.rs",
