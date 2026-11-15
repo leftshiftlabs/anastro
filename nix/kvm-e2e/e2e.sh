@@ -18,7 +18,7 @@
 #                                boot the nodes, run test.sh, remove the nodes;
 #                                with --smoke only its first machine's boot,
 #                                checkpoint and restore (minutes, not 90)
-#   e2e.sh up [--dev] [--local-store|--garage-store]
+#   e2e.sh up [--dev] [--local-store|--garage-store] [--smoke]
 #                                boot the nodes and leave them running
 #   e2e.sh test                  run test.sh against the running nodes (once per up)
 #   e2e.sh shell [-n node] [cmd...]  a root shell (or a command) in node1 (or node)
@@ -138,7 +138,7 @@ root_image() {
 # filesystem.store names the directory instead; test.sh reads which from
 # /anastro-e2e/store.
 seed() {
-  local store=$1 node public
+  local store=$1 smoke=$2 node public file
   mkdir -p "$share/seeds"
   public=$(host_ctl --operator-key "$state/operator.key" cluster key operator)
   rm -rf "${share:?}/repo"
@@ -153,9 +153,13 @@ seed() {
   fi
   # The smoke run starts one small machine: workers that fit a laptop's
   # Colima (8 GiB), where the full lane's 6G with Postgres's share doesn't.
-  if [ -n "${E2E_SMOKE:-}" ]; then
-    sed -i.bak 's/^max_memory = "6G"$/max_memory = "3G"/' "$share"/repo/nodes/*.toml
-    rm "$share"/repo/nodes/*.toml.bak
+  if [ "$smoke" = 1 ]; then
+    for file in "$share"/repo/nodes/*.toml; do
+      grep -q '^max_memory = "6G"$' "$file" || die "no 6G worker limit in $file"
+      sed -i.bak 's/^max_memory = "6G"$/max_memory = "3G"/' "$file"
+      rm "$file.bak"
+      grep -q '^max_memory = "3G"$' "$file" || die "couldn't lower the worker limit in $file"
+    done
   fi
   # The garage store's gateway key and Garage's secrets (§12.5), in this
   # copy's bundle only.
@@ -163,6 +167,7 @@ seed() {
     host_ctl --identity "$root/nix/dev/age.key" -C "$share/repo" cluster bundle init >/dev/null
   fi
   echo "$store" >"$share/store"
+  echo "$smoke" >"$share/smoke"
   for node in "${nodes[@]}"; do
     host_ctl -C "$share/repo" --operator-key "$state/operator.key" \
       cluster config sign -n "$node" -o "$share/seeds/$node.json" >/dev/null
@@ -238,12 +243,13 @@ boot() {
 }
 
 up() {
-  local dev=0 store=s3 a node
+  local dev=0 store=s3 smoke=0 a node
   for a in "$@"; do
     case "$a" in
     --dev) dev=1 ;;
     --local-store) store=local ;;
     --garage-store) store=garage ;;
+    --smoke) smoke=1 ;;
     *) die "unknown option $a" ;;
     esac
   done
@@ -252,7 +258,7 @@ up() {
   build "$dev"
   sync_store
   root_image
-  seed "$store"
+  seed "$store" "$smoke"
   docker network inspect "$net" >/dev/null 2>&1 ||
     docker network create --subnet "$subnet" "$net" >/dev/null
   # A fresh store each time, like the nodes' own state (down removed it).
@@ -311,7 +317,7 @@ clean)
   for a in "$@"; do
     case "$a" in
     --keep) keep=1 ;;
-    --smoke) export E2E_SMOKE=1 ;;
+    --smoke) opts+=("$a") ;;
     *) opts+=("$a") ;;
     esac
   done

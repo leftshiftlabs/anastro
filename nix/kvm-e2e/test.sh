@@ -75,6 +75,7 @@ vm_units() { on systemctl list-units --plain --no-legend 'anastro-vm-*' | awk '{
 # The workspaces store e2e.sh chose: s3 (RustFS on the node), local, or
 # garage (Garage on node1, read here with its own key, past the gateway).
 store_kind=$(on cat /anastro-e2e/store 2>/dev/null || echo s3)
+smoke=$(on cat /anastro-e2e/smoke 2>/dev/null || echo 0)
 local_store=/var/lib/anastro-objects/workspaces
 # `store_keys <prefix>`: the keys of the workspaces store's objects under a
 # prefix ending in `/`, as the store's root credentials see them.
@@ -124,6 +125,7 @@ on sh -c "anastroctl --anastroconfig $laptop login --name laptop > /tmp/login.ou
 waiter=$!
 wait_for 30 "a login code" on grep -q 'device approve' /tmp/login.out
 login_code=$(on awk '/device approve/ { print $NF }' /tmp/login.out)
+[[ "$login_code" =~ ^[A-Z0-9]{3}-[A-Z0-9]{3}$ ]] || fail "invalid login code in /tmp/login.out"
 ctl account device approve "$login_code"
 wait "$waiter"
 expect 0 "$(on cat /tmp/login.code)" "anastroctl login"
@@ -170,23 +172,34 @@ run ctl machine exec m1 'awk '\''$2 == "/workspace" { print $4 }'\'' /proc/mount
 expect 0 "$code" "reading the guest workspace's mount options"
 contains nodev "$out" "the guest workspace mount options"
 
-# E2E_SMOKE (e2e.sh --smoke): only what has broken a release before, in
+# `e2e.sh --smoke`: only what has broken a release before, in
 # minutes: the services start, a machine boots and mounts its workspace, a
 # checkpoint reaches the store, and a restore brings its files back.
-if [ -n "${E2E_SMOKE:-}" ]; then
+if [ "$smoke" = 1 ]; then
   step "smoke: committing calls checkpoint into the $store_kind store"
   run ctl machine exec m1 'echo one > /workspace/version'
   expect 0 "$code" "writing version one"
   one=$(fs_of fs_after "$err")
-  [ -n "$one" ] || fail "no fs_after in: $err"
+  [[ "$one" =~ ^[0-9a-f]{64}$ ]] || fail "invalid first fs_after in: $err"
   run ctl machine exec m1 'echo two > /workspace/version'
+  expect 0 "$code" "writing version two"
   two=$(fs_of fs_after "$err")
-  [ -n "$two" ] && [ "$two" != "$one" ] || fail "the second call's fs_after: $err"
-  wait_for 60 "$two portable" sh -c "docker exec $c anastroctl --anastroconfig $client machine history m1 | grep -q '^$two  *portable'"
-  grep -qE '^o/[^/]+/packs/[0-9a-f]{64}$' <<<"$(store_keys o/)" || fail "no packs in the store"
+  [[ "$two" =~ ^[0-9a-f]{64}$ ]] && [ "$two" != "$one" ] || fail "the second call's fs_after: $err"
+  history_has_portable() {
+    ctl machine history m1 | awk -v want="$1" '$1 == want && $2 == "portable" { found=1 } END { exit !found }'
+  }
+  wait_for 60 "$one portable" history_has_portable "$one"
+  wait_for 60 "$two portable" history_has_portable "$two"
+  keys=$(store_keys o/)
+  grep -qE "^o/[^/]+/snap/$one\$" <<<"$keys" || fail "no snapshot object for $one in the store"
+  grep -qE "^o/[^/]+/snap/$two\$" <<<"$keys" || fail "no snapshot object for $two in the store"
+  grep -qE '^o/[^/]+/packs/[0-9a-f]{64}$' <<<"$keys" || fail "no packs in the store"
   step "smoke: a restore brings the earlier snapshot's files back"
   ctl machine restore m1 "$one"
-  wait_for 180 "m1 remounted at $one" sh -c "docker exec $c anastroctl --anastroconfig $client machine exec m1 --no-commit 'cat /workspace/version' 2>/dev/null | grep -qx one"
+  restored_version_one() {
+    ctl machine exec m1 --no-commit 'cat /workspace/version' 2>/dev/null | grep -qx one
+  }
+  wait_for 180 "m1 remounted at $one" restored_version_one
   step "smoke: ok"
   exit 0
 fi

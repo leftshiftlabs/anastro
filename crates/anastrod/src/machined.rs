@@ -343,17 +343,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             proof_file: args.hostagent_proof.clone(),
         }
         .spawn();
-        crate::relay::spawn_nodes_file(
-            store.clone(),
-            args.run_dir.join(services::RELAY_NODES),
-            None,
-        );
+        crate::relay::spawn_nodes_file(store.clone(), args.run_dir.join(services::RELAY_NODES));
         // The gateway admits this node, whose forwarder it serves locally,
         // whether or not its config is pinned to endpoints yet (§12.5).
-        crate::relay::spawn_nodes_file(
+        // Pass the private identity so relay.rs derives the endpoint instead
+        // of accepting an ID from configuration or a command-line argument.
+        crate::relay::spawn_objects_nodes_file(
             store.clone(),
             args.run_dir.join(services::OBJECTS_NODES),
-            Some(id.to_string()),
+            &key,
         );
         crate::relay::spawn_storage_nodes_file(
             store.clone(),

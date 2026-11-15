@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_api::node::ConfigStore;
-use anastro_iroh_transport::{Denied, EndpointId, Enrolled, Relay, Vouch, write_atomic};
+use anastro_iroh_transport::{Denied, EndpointId, Enrolled, Relay, SecretKey, Vouch, write_atomic};
 use anyhow::Context;
 
 #[derive(clap::Args)]
@@ -71,16 +71,35 @@ fn vouched_by(nodes: Enrolled, denied: Option<Denied>) -> Vouch {
 
 /// Keep `path` listing the endpoints of the nodes the running config names,
 /// for the relay (§11.4). A control-plane node's config names every node.
-/// With `this`, that endpoint too, whatever the config names: the node itself.
-pub fn spawn_nodes_file(store: Arc<ConfigStore>, path: PathBuf, this: Option<String>) {
+pub fn spawn_nodes_file(store: Arc<ConfigStore>, path: PathBuf) {
+    spawn_nodes_file_inner(store, path, None);
+}
+
+/// Keep the objects gateway's allowlist. Its local forwarder is admitted even
+/// before the signed config pins endpoints. Derive that exception from the
+/// node's private identity rather than accepting a caller-supplied string.
+pub fn spawn_objects_nodes_file(store: Arc<ConfigStore>, path: PathBuf, key: &SecretKey) {
+    spawn_nodes_file_inner(store, path, Some(key.public()));
+}
+
+fn nodes(
+    signed: Option<&anastro_api_types::SignedConfig>,
+    this: Option<EndpointId>,
+) -> BTreeSet<String> {
+    let mut ids: BTreeSet<String> = signed
+        .into_iter()
+        .flat_map(|signed| signed.endpoints.values().cloned())
+        .collect();
+    ids.extend(this.map(|id| id.to_string()));
+    ids
+}
+
+fn spawn_nodes_file_inner(store: Arc<ConfigStore>, path: PathBuf, this: Option<EndpointId>) {
     tokio::spawn(async move {
         let mut last = None;
         loop {
-            let mut ids: BTreeSet<String> = store
-                .signed()
-                .map(|s| s.endpoints.into_values().collect())
-                .unwrap_or_default();
-            ids.extend(this.clone());
+            let signed = store.signed();
+            let ids = nodes(signed.as_ref(), this);
             if last.as_ref() != Some(&ids) {
                 let text = format!(
                     "# The nodes the signed config names, rendered by machined (§11.4)\n{}",
@@ -173,6 +192,29 @@ mod tests {
         assert!(!vouch(&host, "garbage"));
         let stranger = vouched_by(Enrolled::fixed([SecretKey::generate().public()]), None);
         assert!(!stranger(&host, &token), "a node the config doesn't name");
+    }
+
+    #[test]
+    fn objects_allowlist_adds_only_the_key_derived_local_identity() {
+        let local = SecretKey::generate();
+        let outsider = SecretKey::generate().public();
+        let unpinned = anastro_api_types::SignedConfig {
+            config: String::new(),
+            issued_at: 1,
+            signer: String::new(),
+            signature: String::new(),
+            endpoints: Default::default(),
+        };
+
+        let relay = nodes(Some(&unpinned), None);
+        assert!(
+            relay.is_empty(),
+            "the general relay keeps signed-config admission"
+        );
+
+        let objects = nodes(Some(&unpinned), Some(local.public()));
+        assert_eq!(objects, BTreeSet::from([local.public().to_string()]));
+        assert!(!objects.contains(&outsider.to_string()));
     }
 
     #[test]

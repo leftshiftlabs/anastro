@@ -851,17 +851,40 @@ fn validate_cluster(
             );
         }
     }
-    anyhow::ensure!(health["status"] == "healthy", "cluster is not healthy");
+    let status = health["status"]
+        .as_str()
+        .context("cluster health has no string status")?;
+    let count = |name: &str| {
+        health
+            .get(name)
+            .and_then(Value::as_u64)
+            .with_context(|| format!("cluster health has no unsigned {name}"))
+    };
+    // Garage 2.1 renamed storageNodesOk to storageNodesUp. The node image
+    // pins Garage 2.5, so an older response is not a compatible shape.
+    let known = count("knownNodes")?;
+    let connected = count("connectedNodes")?;
+    let storage = count("storageNodes")?;
+    let storage_up = count("storageNodesUp")?;
+    let partitions = count("partitions")?;
+    let partitions_quorum = count("partitionsQuorum")?;
+    let partitions_all_ok = count("partitionsAllOk")?;
+
+    anyhow::ensure!(status == "healthy", "cluster is not healthy");
+    anyhow::ensure!(connected <= known, "connected node count is inconsistent");
+    anyhow::ensure!(storage_up == storage, "a storage peer is unavailable");
+    anyhow::ensure!(partitions > 0, "cluster reports no partitions");
+    anyhow::ensure!(
+        partitions_quorum == partitions,
+        "a partition lacks write quorum"
+    );
+    anyhow::ensure!(
+        partitions_all_ok == partitions,
+        "a partition lacks all replicas"
+    );
     if !expected_nodes.is_empty() {
         let expected = expected_nodes.len() as u64;
-        anyhow::ensure!(
-            health["storageNodes"].as_u64() == Some(expected),
-            "storage node count differs"
-        );
-        anyhow::ensure!(
-            health["storageNodesUp"].as_u64() == Some(expected),
-            "a storage peer is unavailable"
-        );
+        anyhow::ensure!(storage == expected, "storage node count differs");
     }
     Ok(())
 }
@@ -1519,7 +1542,16 @@ mod tests {
                 ],
                 "stagedRoleChanges": []
             }),
-            json!({"status":"healthy", "storageNodes":2, "storageNodesUp":2}),
+            json!({
+                "status":"healthy",
+                "knownNodes":2,
+                "connectedNodes":2,
+                "storageNodes":2,
+                "storageNodesUp":2,
+                "partitions":256,
+                "partitionsQuorum":256,
+                "partitionsAllOk":256
+            }),
         )
     }
 
@@ -1536,6 +1568,50 @@ mod tests {
         health["status"] = json!("degraded");
         health["storageNodesUp"] = json!(1);
         assert!(super::validate_cluster(&expected, &layout, &health).is_err());
+    }
+
+    #[test]
+    fn incomplete_or_legacy_health_is_not_ready() {
+        let (expected, layout, health) = cluster();
+        for missing in [
+            "status",
+            "knownNodes",
+            "connectedNodes",
+            "storageNodes",
+            "storageNodesUp",
+            "partitions",
+            "partitionsQuorum",
+            "partitionsAllOk",
+        ] {
+            let mut incomplete = health.clone();
+            incomplete.as_object_mut().unwrap().remove(missing);
+            assert!(
+                super::validate_cluster(&expected, &layout, &incomplete).is_err(),
+                "missing {missing}"
+            );
+        }
+
+        let mut legacy = health;
+        legacy["storageNodesOk"] = legacy["storageNodesUp"].take();
+        assert!(super::validate_cluster(&expected, &layout, &legacy).is_err());
+    }
+
+    #[test]
+    fn malformed_or_stale_health_is_not_ready() {
+        let (expected, layout, health) = cluster();
+
+        let mut malformed = health.clone();
+        malformed["storageNodesUp"] = json!("2");
+        assert!(super::validate_cluster(&expected, &layout, &malformed).is_err());
+
+        let mut stale = health.clone();
+        stale["storageNodes"] = json!(1);
+        stale["storageNodesUp"] = json!(1);
+        assert!(super::validate_cluster(&expected, &layout, &stale).is_err());
+
+        let mut incomplete_partitions = health;
+        incomplete_partitions["partitionsAllOk"] = json!(255);
+        assert!(super::validate_cluster(&expected, &layout, &incomplete_partitions).is_err());
     }
 
     #[test]
