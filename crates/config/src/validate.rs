@@ -415,6 +415,14 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    if cfg.threads.archive_after_settled != "off" {
+        duration(
+            "threads.archive_after_settled",
+            &cfg.threads.archive_after_settled,
+            &mut err,
+        );
+    }
+
     for (path, value) in [
         (
             "postgres.upgrade.max_write_pause",

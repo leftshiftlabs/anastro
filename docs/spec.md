@@ -337,6 +337,7 @@ steer_grace               = "5s"        # SIGINT → SIGKILL for interrupt-mode 
 
 [threads]
 default_access = "supervised"           # or "full"
+archive_after_settled = "14d"           # once everyone has it settled; "off" never
 
 [machines]                              # §14.2
 idle_spin_down        = "15m"           # checkpoint and stop a machine with no activity
@@ -2068,7 +2069,7 @@ A thread is shared by everyone in its project, but where it sits in your list is
 
 - **Activity.** A thread's `last_activity_at` is when its run state last changed (it started or stopped working, waited on someone, failed), or when it was created: in practice its latest reply. Its `latest_entry` is the newest entry on its current branch.
 - **Pinned** threads stay at the top, in the order you give them (`pin_order`, lowest first); a new pin goes after your others. Pinned threads never settle by themselves.
-- **Settled** threads are done for now. You settle one by hand (`settled_at`), which also wakes it if snoozed, and it stays settled **until its next activity**, which un-settles it. Un-settling one by hand (`unsettled_at`) keeps it from settling by itself, again until its next activity. A thread idle for some days (7 by default, 1 to 90, or never; a setting of each browser, as T3 Code's `sidebarAutoSettleAfterDays` is) settles by itself unless it's pinned, un-settled since its last activity, or set never to (`auto_settle: false`); a snooze that ended counts as activity.
+- **Settled** threads are done for now. You settle one by hand (`settled_at`), which also wakes it if snoozed, and it stays settled **until its next activity**, which un-settles it. Un-settling one by hand (`unsettled_at`) keeps it from settling by itself, again until its next activity. A thread idle for some days (7 by default, 1 to 90, or never; a setting of each browser, as T3 Code's `sidebarAutoSettleAfterDays` is) settles by itself unless it's pinned, un-settled since its last activity, or set never to (`auto_settle: false`); a snooze that ended counts as activity. Once everyone with a thread in their sidebar (a member with their own state of it) has had it settled for `[threads] archive_after_settled` (14 days by default, `"off"` for never), `apid` archives it, which spins its machines down and, `[machines] destroy_after_archive` later, destroys the ones it made (§14.2). Settling by hand counts from when you did; being left to settle by itself counts from the thread's last activity, since the browser's days aren't known to the server; pinned, snoozed or un-settled, it stays. Only idle or failed top-level threads are archived this way, not sub-agents or side chats.
 - **Snoozed** threads are out of the way until `snoozed_until`, which un-settles them; one that starts waiting on a person, or fails, shows again before then. Once the time passes the thread "woke" until you look at it.
 - **Unread.** Opening a thread marks it seen up to its newest entry (`last_seen_entry`), and so does its work stopping while you look, or coming back to its tab; it's unread when it has a newer entry, which shows as "Done" in the list. A thread you've never opened isn't unread. Mark unread sets you back one entry.
 

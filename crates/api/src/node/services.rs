@@ -728,6 +728,12 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         if let Some(grace) = &cfg.pidurable.steer_grace {
             apid_env.push(("ANASTRO_STEER_GRACE", grace.clone()));
         }
+        if cfg.threads.archive_after_settled != "off" {
+            apid_env.push((
+                "ANASTRO_ARCHIVE_AFTER_SETTLED",
+                cfg.threads.archive_after_settled.clone(),
+            ));
+        }
         let (host, port) = AGENTS_LISTEN.split_once(':').expect("host:port");
         let mut env = vec![
             ("ANASTRO_AGENTS_HOST", host.to_owned()),

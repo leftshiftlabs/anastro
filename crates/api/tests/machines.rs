@@ -4732,3 +4732,90 @@ async fn archived_cleanup_waits_for_workstation_recovery(pool: PgPool) {
         [id]
     );
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn threads_everyone_settled_long_enough_are_archived(pool: PgPool) {
+    let c = Cluster::new(pool, None).await;
+    let thread = c.thread().await;
+    let attached = c.create(json!({"thread": thread})).await;
+    sqlx::query("update threads.threads set created_at = now() - interval '30 days' where id = $1")
+        .bind(thread)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let mut tx = c.pool.begin().await.unwrap();
+    let bob = anastro_db::auth::create_user(&mut tx, "bob", None)
+        .await
+        .unwrap();
+    // Not a member: their state of it doesn't count.
+    let carol = anastro_db::auth::create_user(&mut tx, "carol", None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query(
+        "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'viewer')",
+    )
+    .bind(c.project)
+    .bind(bob)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let set = |user: Uuid, sql: &'static str| {
+        let pool = c.pool.clone();
+        async move {
+            sqlx::query("insert into threads.thread_user_state (user_id, thread_id) values ($1, $2) on conflict do nothing")
+                .bind(user)
+                .bind(thread)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "update threads.thread_user_state set {sql} where user_id = $1 and thread_id = $2"
+            )))
+            .bind(user)
+            .bind(thread)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let after = Duration::from_secs(14 * 24 * 3600);
+    let due = || anastro_db::threads::archive_settled(&c.db, after);
+
+    set(c.alice_id, "settled_at = now() - interval '20 days'").await;
+    set(bob, "auto_settle = false").await;
+    set(carol, "auto_settle = false").await;
+    assert_eq!(due().await.unwrap(), None, "bob never lets it settle");
+
+    set(bob, "auto_settle = true, pinned_at = now()").await;
+    assert_eq!(due().await.unwrap(), None, "bob pinned it");
+
+    set(
+        bob,
+        "pinned_at = null, snoozed_until = now() + interval '1 day'",
+    )
+    .await;
+    assert_eq!(due().await.unwrap(), None, "bob snoozed it");
+
+    set(bob, "snoozed_until = null").await;
+    // Inactive this long, a thread left to auto-settle counts as settled;
+    // settling it by hand counts from then.
+    set(
+        c.alice_id,
+        "auto_settle = false, settled_at = now() - interval '3 days'",
+    )
+    .await;
+    assert_eq!(due().await.unwrap(), None, "alice settled it too recently");
+
+    set(c.alice_id, "settled_at = now() - interval '20 days'").await;
+    assert_eq!(due().await.unwrap(), Some(thread));
+    assert_eq!(due().await.unwrap(), None, "archived once");
+    let t = anastro_db::threads::get(&c.db, thread)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(t.archived_at.is_some());
+    let m = c.machine(&attached["id"]).await;
+    assert!(m["thread"].is_null());
+    assert_eq!(m["desired_state"], "stopped");
+}

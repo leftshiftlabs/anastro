@@ -51,6 +51,9 @@ pub struct AppState {
     /// `[pidurable] steer_grace`: how long a bash call whose caller went away
     /// has between SIGINT and SIGKILL (§14.6). Default 5 s.
     pub steer_grace: Option<std::time::Duration>,
+    /// `[threads] archive_after_settled`: archive a thread once everyone has
+    /// had it settled this long (§14.13). None: never.
+    pub archive_after_settled: Option<std::time::Duration>,
     /// How long a terminal with input since its last checkpoint goes quiet
     /// (no input or output) before a thread's machine is checkpointed and
     /// the thread told what changed (§14.5); a busy one is checkpointed at

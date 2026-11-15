@@ -120,6 +120,7 @@ steer_grace               = "5s"        # SIGINT → SIGKILL for interrupt-mode 
 
 [threads]
 default_access = "supervised"           # or "full"
+archive_after_settled = "14d"           # once everyone has it settled; "off" never
 
 [machines]                              # §14.2
 idle_spin_down        = "15m"           # checkpoint and stop a machine with no activity

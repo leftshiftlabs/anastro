@@ -635,11 +635,29 @@ pub enum PiDatabase {
     External,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Threads {
     #[serde(default)]
     pub default_access: AccessMode,
+    /// Archive a thread once everyone with it in their sidebar has had it
+    /// settled this long (§14.13), which spins its machines down; `"off"`
+    /// never does.
+    #[serde(default = "archive_after_settled")]
+    pub archive_after_settled: String,
+}
+
+fn archive_after_settled() -> String {
+    "14d".into()
+}
+
+impl Default for Threads {
+    fn default() -> Self {
+        Self {
+            default_access: AccessMode::default(),
+            archive_after_settled: archive_after_settled(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

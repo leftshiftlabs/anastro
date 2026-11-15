@@ -132,7 +132,8 @@
     "threads": {
       "$ref": "#/$defs/Threads",
       "default": {
-        "default_access": "supervised"
+        "default_access": "supervised",
+        "archive_after_settled": "14d"
       }
     },
     "machines": {
@@ -1070,6 +1071,11 @@
         "default_access": {
           "$ref": "#/$defs/AccessMode",
           "default": "supervised"
+        },
+        "archive_after_settled": {
+          "description": "Archive a thread once everyone with it in their sidebar has had it\nsettled this long (§14.13), which spins its machines down; `\"off\"`\nnever does.",
+          "type": "string",
+          "default": "14d"
         }
       },
       "additionalProperties": false

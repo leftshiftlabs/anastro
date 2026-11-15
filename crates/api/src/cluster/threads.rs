@@ -1298,6 +1298,44 @@ async fn archive_thread(
     Ok(Json(detail(&t, Some(live))))
 }
 
+/// Archive the threads everyone has had settled `[threads]
+/// archive_after_settled` (§14.13), as `archive_thread` would.
+pub async fn archive_settled(state: &AppState, after: std::time::Duration) -> Result<(), ApiError> {
+    let db = db(state)?;
+    for _ in 0..32 {
+        let Some(id) = db_threads::archive_settled(db, after).await? else {
+            break;
+        };
+        anastro_db::limit_recovery::cancel(db, id).await?;
+        tracing::info!(thread = %id, "archived a settled thread");
+        // Only idle and failed threads are due, so there's no work to stop;
+        // the sidecar still has to refuse new messages.
+        if let Err(e) = sidecar(state)?.client.archive(&id).await {
+            tracing::warn!(thread = %id, error = %e, "telling the sidecar a settled thread is archived");
+        }
+    }
+    Ok(())
+}
+
+pub fn spawn_archive_settled(state: AppState) {
+    let Some(after) = state.archive_after_settled else {
+        return;
+    };
+    if state.db.is_none() || state.agents.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Err(e) = archive_settled(&state, after).await {
+                tracing::warn!(error = %e, "archiving settled threads");
+            }
+        }
+    });
+}
+
 /// Take a thread out of the archive (§14.2): it's idle, and its next message
 /// starts work again.
 #[utoipa::path(

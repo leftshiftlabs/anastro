@@ -222,6 +222,11 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_STEER_GRACE", value_parser = duration)]
     steer_grace: Option<Duration>,
 
+    /// `[threads] archive_after_settled`: archive threads everyone has had
+    /// settled this long. Unset: never.
+    #[arg(long, env = "ANASTRO_ARCHIVE_AFTER_SETTLED", value_parser = duration)]
+    archive_after_settled: Option<Duration>,
+
     /// `[auth]` as `machined` renders it, with the OIDC client secrets
     /// (§18.9). Without it: passkeys at localhost, no OIDC, default lifetimes.
     #[arg(long, env = "ANASTRO_AUTH_CONFIG")]
@@ -382,6 +387,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         // The filesystem is on wherever machined gives apid the lease key.
         workspaces: args.dwfs_lease_key_file.is_some(),
         steer_grace: args.steer_grace,
+        archive_after_settled: args.archive_after_settled,
         integrations: integrations(&args)?,
         node_name: args.node_name.clone(),
         secrets: args
@@ -398,6 +404,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     anastro_api::cluster::integrations::spawn(state.clone());
     anastro_api::cluster::activity::spawn(state.clone());
     anastro_api::cluster::limit_recovery::spawn(state.clone());
+    anastro_api::cluster::threads::spawn_archive_settled(state.clone());
     let app = anastro_api::app(
         state.clone(),
         ServeOptions {

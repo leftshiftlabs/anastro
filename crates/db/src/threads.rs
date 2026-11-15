@@ -264,6 +264,58 @@ pub async fn archive(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
     Ok(done)
 }
 
+/// Archive one top-level thread that isn't working and that everyone who has
+/// it in their sidebar has had settled for `after` (§14.13): settled by hand
+/// that long ago, or left to auto-settle and inactive that long. Pinning,
+/// snoozing or un-settling keeps it. Its machines are detached and spun down,
+/// as archiving by hand does. None when no thread is due.
+pub async fn archive_settled(
+    db: &Db,
+    after: std::time::Duration,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "select t.id from threads.threads t left join pi.threads p on p.thread_id = t.id \
+         cross join lateral (select greatest(t.created_at, p.updated_at) as active, \
+           now() - make_interval(secs => $1) as cutoff) a \
+         where t.archived_at is null and t.spawned_by is null and t.side_of is null \
+           and coalesce(p.status, 'idle') in ('idle', 'failed') and a.active < a.cutoff \
+           and not exists (select from threads.thread_user_state s \
+             join auth.users u on u.id = s.user_id and u.disabled_at is null \
+             join auth.projects pr on pr.id = t.project_id \
+             where s.thread_id = t.id \
+               and (exists (select from auth.project_members pm where pm.project_id = pr.id and pm.user_id = u.id) \
+                 or exists (select from auth.org_members om where om.org_id = pr.org_id and om.user_id = u.id)) \
+               and not coalesce((s.snoozed_until is null or s.snoozed_until < a.cutoff) \
+                 and ((s.settled_at >= a.active and s.settled_at < a.cutoff) \
+                   or (s.auto_settle and s.pinned_at is null \
+                     and (s.unsettled_at is null or s.unsettled_at < a.active))), false)) \
+         order by a.active limit 1 for update of t skip locked",
+    )
+    .bind(after.as_secs_f64())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    sqlx::query("update threads.threads set archived_at = now() where id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    revoke(&mut tx, id).await?;
+    crate::machines::archive_thread_machines(&mut tx, id, "apid:settled").await?;
+    emit_event(
+        &mut *tx,
+        "thread.archived",
+        &format!("thread:{id}"),
+        serde_json::json!({ "by": null, "settled_for_secs": after.as_secs() }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(id))
+}
+
 /// Delete a thread: its tokens and checkpoint links go with it, and threads
 /// forked from it forget where they came from. The event keeps what it was.
 pub async fn delete(db: &Db, id: Uuid, by: Uuid) -> Result<bool, sqlx::Error> {
