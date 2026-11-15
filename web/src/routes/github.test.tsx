@@ -135,7 +135,7 @@ test("the desktop app submits the manifest through its browser handoff and displ
   fireEvent.click(screen.getByRole("switch", { name: "Administration" }));
   fireEvent.click(screen.getByRole("button", { name: "Continue on GitHub" }));
   await waitFor(() => expect(native.createGithubApp).toHaveBeenCalledWith({
-    name: "Anastro acme", github_org: "acme", administration: true,
+    name: "Anastro acme", github_org: "acme", administration: true, public: true,
     redirect_url: `${window.location.origin}/settings/github`, ui_url: window.location.origin,
   }));
   expect(await screen.findByRole("button", { name: /Waiting for GitHub/ })).toBeDisabled();
@@ -235,6 +235,46 @@ test("an install links to the org it began in", async () => {
   renderApp("/settings/github?installation_id=7&setup_action=install&state=is");
   expect(await screen.findByTestId("github-outcome")).toHaveTextContent("Installed on acme and linked to the org.");
   expect(fake.find("POST", "/v1/orgs/o2/github/installations")[0]!.body).toEqual({ installation_id: 7, state: "is" });
+});
+
+test("an install in the system browser finishes when the app is back in front", async () => {
+  native.enabled = true;
+  let linked: GithubInstallation[] = [];
+  const fake = fakeApi({
+    ...configured,
+    "POST /v1/orgs/:org/github/install": { url: "https://github.com/apps/anastro-acme/installations/new?state=is", state: "is" },
+    "POST /v1/orgs/:org/github/installations/claim": () => ({ linked }),
+  });
+  renderApp("/settings/github");
+  fireEvent.click(await screen.findByRole("button", { name: "Install on GitHub" }));
+  await waitFor(() => expect(native.openExternal).toHaveBeenCalledWith("https://github.com/apps/anastro-acme/installations/new?state=is"));
+  expect(await screen.findByTestId("github-installing")).toHaveTextContent("come back here");
+
+  // GitHub has nothing yet: still waiting.
+  await waitFor(() => expect(fake.find("POST", "/v1/orgs/o2/github/installations/claim").length).toBeGreaterThan(0));
+  expect(fake.find("POST", "/v1/orgs/o2/github/installations/claim")[0]!.body).toEqual({ state: "is" });
+  expect(screen.getByTestId("github-installing")).toBeInTheDocument();
+
+  linked = [installation({ id: 9, account: "leftshift" })];
+  fireEvent(window, new Event("focus"));
+  expect(await screen.findByTestId("github-claimed")).toHaveTextContent("Installed on leftshift and linked to the org.");
+  expect(screen.queryByTestId("github-installing")).toBeNull();
+  expect(sessionStorage.getItem("anastro.github.installing")).toBeNull();
+});
+
+test("in a browser, GitHub opens in a new tab and a spent state ends the wait", async () => {
+  const tab = { opener: {} as unknown, location: { href: "" }, close: vi.fn() };
+  vi.stubGlobal("open", vi.fn(() => tab));
+  fakeApi({
+    ...configured,
+    "POST /v1/orgs/:org/github/install": { url: "https://github.com/apps/anastro-acme/installations/new?state=is", state: "is" },
+    "POST /v1/orgs/:org/github/installations/claim": () => problem(400, "unknown or expired state: install again"),
+  });
+  renderApp("/settings/github");
+  fireEvent.click(await screen.findByRole("button", { name: "Install on GitHub" }));
+  await waitFor(() => expect(tab.location.href).toBe("https://github.com/apps/anastro-acme/installations/new?state=is"));
+  expect(tab.opener).toBeNull();
+  await waitFor(() => expect(screen.queryByTestId("github-installing")).toBeNull());
 });
 
 test("says how to turn GitHub on when the cluster has it off", async () => {

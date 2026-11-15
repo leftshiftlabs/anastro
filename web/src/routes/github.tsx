@@ -5,7 +5,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { CircleAlert, CircleCheck, ExternalLink, FolderGit2, GitBranch, GitCommitHorizontal, Plus, Power, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
 import {
   allInstallationsQuery,
@@ -30,7 +30,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ago } from "@/lib/format";
 import { desktop } from "@/lib/desktop";
-import { leaveFor, type Outcome, remember, takePending } from "@/lib/github-return";
+import { forgetInstall, installing, type Installing, leaveFor, type Outcome, remember, rememberInstall, takePending } from "@/lib/github-return";
 import { useCurrent } from "@/lib/org";
 import { report, SettingsPage } from "./settings";
 
@@ -245,6 +245,7 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose(): void }) {
   const [owner, setOwner] = useState("");
   const [name, setName] = useState("Anastro");
   const [administration, setAdministration] = useState(false);
+  const [everyone, setEveryone] = useState(true);
   const start = useMutation({
     mutationFn: async () => {
       const body = {
@@ -253,6 +254,7 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose(): void }) {
         github_org: owner.trim() || undefined,
         name: name.trim() || undefined,
         administration,
+        public: everyone,
       };
       if (desktop) {
         const app = await desktop.createGithubApp(body);
@@ -299,9 +301,19 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose(): void }) {
             <Field label="Name" hint="Unique on GitHub. Commits it makes show as <name>[bot].">
               <Input aria-label="Name" value={name} onChange={(e) => setName(e.target.value)} />
             </Field>
-            <Field label="GitHub organization (optional)" hint="Owns the app. Empty: your own GitHub account does.">
+            <Field label="GitHub organization (optional)" hint="Owns the app. Empty: your own GitHub account does. Whoever owns it can always install it.">
               <Input aria-label="GitHub organization" font="mono" placeholder="acme" value={owner} onChange={(e) => setOwner(e.target.value)} />
             </Field>
+            <label className="flex items-start justify-between gap-4 text-sm">
+              <span className="space-y-1">
+                <span className="block font-medium">Other accounts can install it</span>
+                <span className="block text-xs text-muted-foreground">
+                  So it reaches repositories beyond its owner&apos;s, such as your organizations&apos;. Off, GitHub lets only the owner install it.
+                  Either way an installation reaches Anastro only through an install an org admin started.
+                </span>
+              </span>
+              <Switch aria-label="Other accounts can install it" checked={everyone} onCheckedChange={setEveryone} />
+            </label>
             <label className="flex items-start justify-between gap-4 text-sm">
               <span className="space-y-1">
                 <span className="block font-medium">Administration</span>
@@ -426,10 +438,29 @@ function Installations({ org, app, clusterAdmin }: { org: Org; app: GithubApp; c
   const installations = useQuery(orgInstallationsQuery(org.id));
   const all = useQuery({ ...allInstallationsQuery, enabled: clusterAdmin });
   const refresh = () => void qc.invalidateQueries({ queryKey: ["github", "installations"] });
+  const claim = useClaim(org);
   const install = useMutation({
-    mutationFn: () => call(api.POST("/v1/orgs/{org}/github/install", { params: { path: { org: org.id } } })),
-    onSuccess: (r) => leaveFor(r.url, { kind: "install", state: r.state, org: org.id }),
-    onError: report("Installing the app"),
+    mutationFn: (_tab: Window | null) => call(api.POST("/v1/orgs/{org}/github/install", { params: { path: { org: org.id } } })),
+    onSuccess: (r, tab) => {
+      const pending = { kind: "install" as const, state: r.state, org: org.id };
+      claim.start({ state: r.state, org: org.id, at: Date.now() });
+      // GitHub opens beside this page (in the desktop and phone apps, in the
+      // system browser), which finishes the install when it's back in front.
+      if (tab) {
+        remember(pending);
+        tab.opener = null;
+        tab.location.href = r.url;
+      } else if (desktop) {
+        remember(pending);
+        desktop.openExternal(r.url);
+      } else {
+        leaveFor(r.url, pending);
+      }
+    },
+    onError: (e, tab) => {
+      tab?.close();
+      report("Installing the app")(e);
+    },
   });
   const link = useMutation({
     mutationFn: (id: number) =>
@@ -455,12 +486,38 @@ function Installations({ org, app, clusterAdmin }: { org: Org; app: GithubApp; c
       description={`The GitHub accounts ${org.name}'s projects can take repositories from. Install ${app.name} on an organization or user, and pick its repositories there.`}
       headerAction={
         admin && (
-          <Button size="xs" disabled={install.isPending} onClick={() => install.mutate()}>
+          <Button size="xs" disabled={install.isPending} onClick={() => install.mutate(desktop ? null : window.open("", "_blank"))}>
             {install.isPending ? <Spinner /> : <Plus />} Install on GitHub
           </Button>
         )
       }
     >
+      {claim.installing && (
+        <SettingsRow
+          data-testid="github-installing"
+          title="Finishing the install"
+          description={
+            claim.error ??
+            "Install the app on GitHub, then come back here: Anastro links the installation to the org."
+          }
+          control={
+            <>
+              <Button size="xs" variant="outline" disabled={claim.checking} onClick={() => claim.check()}>
+                {claim.checking && <Spinner />} Check now
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => claim.cancel()}>
+                Cancel
+              </Button>
+            </>
+          }
+        />
+      )}
+      {claim.outcome && (
+        <Alert variant="success" role="status" data-testid="github-claimed">
+          <CircleCheck />
+          <AlertDescription>{claim.outcome}</AlertDescription>
+        </Alert>
+      )}
       {installations.isPending ? (
         <SettingsLoading rows={1} />
       ) : installations.isError ? (
@@ -541,6 +598,94 @@ function Installations({ org, app, clusterAdmin }: { org: Org; app: GithubApp; c
         ))}
     </SettingsSection>
   );
+}
+
+/** How often to ask while an install is under way and the page is in front. */
+const CLAIM_EVERY_MS = 10_000;
+
+/**
+ * Finish an install whose setup redirect can't come back here: when the page
+ * is in front again, ask the cluster to link what the install made, which
+ * your linked GitHub account vouches for.
+ */
+function useClaim(org: Org) {
+  const qc = useQueryClient();
+  const [current, setCurrent] = useState<Installing | undefined>(() => installing(org.id));
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string>();
+  const [outcome, setOutcome] = useState<string>();
+  const busy = useRef(false);
+  useEffect(() => setCurrent(installing(org.id)), [org.id]);
+
+  const stop = useCallback(() => {
+    forgetInstall();
+    setCurrent(undefined);
+    setError(undefined);
+  }, []);
+
+  const check = useCallback(async () => {
+    const i = installing(org.id);
+    if (!i) {
+      setCurrent(undefined);
+      return;
+    }
+    if (busy.current) return;
+    busy.current = true;
+    setChecking(true);
+    try {
+      const r = await call(
+        api.POST("/v1/orgs/{org}/github/installations/claim", { params: { path: { org: i.org } }, body: { state: i.state } }),
+      );
+      setError(undefined);
+      if (r.linked.length > 0) {
+        stop();
+        setOutcome(`Installed on ${r.linked.map((l) => l.account).join(", ")} and linked to the org.`);
+        void qc.invalidateQueries({ queryKey: ["github"] });
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 400) {
+        // Spent (GitHub's redirect linked it) or expired.
+        stop();
+        void qc.invalidateQueries({ queryKey: ["github"] });
+      } else {
+        setError(errorMessage(e));
+      }
+    } finally {
+      busy.current = false;
+      setChecking(false);
+    }
+  }, [org.id, qc, stop]);
+
+  useEffect(() => {
+    if (!current) return;
+    const inFront = () => document.visibilityState === "visible" && void check();
+    document.addEventListener("visibilitychange", inFront);
+    window.addEventListener("focus", inFront);
+    const offReconnect = desktop?.onReconnect(inFront);
+    const timer = window.setInterval(inFront, CLAIM_EVERY_MS);
+    inFront();
+    return () => {
+      document.removeEventListener("visibilitychange", inFront);
+      window.removeEventListener("focus", inFront);
+      offReconnect?.();
+      window.clearInterval(timer);
+    };
+  }, [current, check]);
+
+  return {
+    installing: !!current,
+    checking,
+    error,
+    outcome,
+    start(i: Installing) {
+      rememberInstall(i);
+      setOutcome(undefined);
+      setError(undefined);
+      setCurrent(i);
+    },
+    check: () => void check(),
+    cancel: stop,
+  };
 }
 
 const authors = [
