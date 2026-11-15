@@ -19,7 +19,7 @@ use anastro_agent_proto::CheckpointLink;
 use anastro_agent_proto::dwfsd::{MountRequest, UPSTREAM_DWFS, UPSTREAM_KEY};
 use anastro_api::dwfs::DwfsState;
 use anastro_api::dwfs_app;
-use anastro_api_types::dwfs::{LeaseMode, SnapshotState, TempCredentials};
+use anastro_api_types::dwfs::{LeaseMode, PresignPuts, SnapshotState, TempCredentials};
 use anastro_db::{Db, PgPool};
 use anastro_dwfs_engine::Volume;
 use anastro_dwfs_engine::model::{Kind, ROOT_INO};
@@ -27,6 +27,7 @@ use anastro_dwfsd::control::{ControlPlane, Upstream};
 use anastro_dwfsd::runner::Runner;
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use axum::Router;
+use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::response::IntoResponse;
 use common::{Direct, settings};
@@ -102,10 +103,15 @@ fn upstream(
     let app = Router::new().fallback(move |req: Request| {
         let (dwfs, keyd, peers, block) = (dwfs.clone(), keyd.clone(), peers.clone(), block.clone());
         async move {
-            let (mut parts, body) = req.into_parts();
+            let (mut parts, mut body) = req.into_parts();
             let path = parts.uri.path().to_owned();
             if path.ends_with("/presign") && block.load(Ordering::SeqCst) {
-                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                let bytes = to_bytes(body, 1 << 20).await.unwrap();
+                let presign: PresignPuts = serde_json::from_slice(&bytes).unwrap();
+                if !presign.packs.is_empty() {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                body = Body::from(bytes);
             }
             let (app, rest) = if let Some(route) = path.strip_prefix("/dwfs-peer/1/") {
                 let (ticket, rest) = route.split_once('/').unwrap();

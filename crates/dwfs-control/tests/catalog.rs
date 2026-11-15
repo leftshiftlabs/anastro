@@ -464,7 +464,7 @@ async fn new_epoch_finishes_inherited_upload_duty_after_handoff(pool: PgPool) {
         "target",
         target.id,
         &first,
-        Some(&store),
+        &store,
     )
     .await;
     assert!(matches!(interrupted, Err(Error::Conflict(_))));
@@ -478,7 +478,7 @@ async fn new_epoch_finishes_inherited_upload_duty_after_handoff(pool: PgPool) {
             "source",
             source.id,
             &first,
-            Some(&store),
+            &store,
         )
         .await,
         Err(Error::Conflict(_))
@@ -490,7 +490,7 @@ async fn new_epoch_finishes_inherited_upload_duty_after_handoff(pool: PgPool) {
             "target",
             target.id,
             &first,
-            Some(&store),
+            &store,
         )
         .await
         .unwrap()
@@ -501,7 +501,7 @@ async fn new_epoch_finishes_inherited_upload_duty_after_handoff(pool: PgPool) {
             "target",
             target.id,
             &first,
-            Some(&store),
+            &store,
         )
         .await
         .unwrap(),
@@ -513,7 +513,7 @@ async fn new_epoch_finishes_inherited_upload_duty_after_handoff(pool: PgPool) {
             "target",
             target.id,
             &head,
-            Some(&store),
+            &store,
         )
         .await
         .unwrap()
@@ -532,7 +532,7 @@ async fn new_epoch_finishes_inherited_upload_duty_after_handoff(pool: PgPool) {
             "target",
             target.id,
             &head,
-            Some(&store),
+            &store,
         )
         .await,
         Err(Error::Conflict(_))
@@ -572,7 +572,7 @@ async fn inherited_upload_duty_rejects_wrong_branch_epoch_and_concurrent_handoff
             "other",
             wrong_branch.id,
             &snapshot,
-            Some(&store),
+            &store,
         )
         .await,
         Err(Error::Forbidden(_))
@@ -590,7 +590,7 @@ async fn inherited_upload_duty_rejects_wrong_branch_epoch_and_concurrent_handoff
             "target",
             target.id,
             &snapshot,
-            Some(&store),
+            &store,
         )
         .await,
         Err(Error::Forbidden(_))

@@ -321,6 +321,32 @@ impl Store {
         )))
     }
 
+    /// Publishes a sealed snapshot object before its catalog commit. The
+    /// bounded snapshot metadata is authenticated by the catalog; packs stay
+    /// on the background replication path. Idempotent and content-addressed.
+    pub async fn publish_snapshot(&self, id: &SnapshotId, sink: &dyn ObjectSink) -> Result<()> {
+        let remote = self
+            .remote
+            .as_ref()
+            .ok_or_else(|| Error::Other("no workspaces store configured".into()))?;
+        self.read_snapshot(id)?;
+        let snapshot = open_regular(&self.snap_path(id), SNAPSHOT_WIRE_MAX)?;
+        let bytes = read_bounded(&snapshot, SNAPSHOT_WIRE_MAX)?;
+        let object = SnapshotObject::parse_for_id(*id, &bytes)?;
+        if let Some(parent) = object.header.parent
+            && !remote.exists(&ObjectKey::Snapshot(parent)).await?
+        {
+            return Err(Error::Other(format!(
+                "publish parent {parent} before snapshot {id}"
+            )));
+        }
+        let key = ObjectKey::Snapshot(*id);
+        if !remote.exists(&key).await? {
+            sink.put(&key, Bytes::from(bytes)).await?;
+        }
+        Ok(())
+    }
+
     /// Uploads a sealed snapshot (§13.7 replication, steps 1 and 3): every
     /// pack its manifest lists that the store lacks, then the snapshot
     /// object. Idempotent and resumable: everything is content-addressed.

@@ -1314,3 +1314,36 @@ fn snapshots_upload_in_order() {
     env.upload(&v, &s2);
     env.upload(&v, &s2);
 }
+
+#[test]
+fn snapshot_metadata_publishes_before_packs() {
+    let env = Env::new();
+    let v = env.rw("a", Uuid::new_v4(), 1, None);
+    let f = v.create(ROOT_INO, b"a", Kind::File, 0o644).unwrap();
+    v.write(f.ino, 0, &vec![7; BLOCK_SIZE as usize * 2])
+        .unwrap();
+    let snapshot = v.checkpoint().unwrap().snapshot_id;
+    let remote = env.remote();
+
+    env.rt
+        .block_on(v.store().publish_snapshot(&snapshot, &remote))
+        .unwrap();
+    assert!(
+        env.rt
+            .block_on(remote.exists(&ObjectKey::Snapshot(snapshot)))
+            .unwrap()
+    );
+    let object = v.store().read_snapshot(&snapshot).unwrap();
+    assert!(object.manifest.packs.iter().all(|pack| {
+        !env.rt
+            .block_on(remote.exists(&ObjectKey::Pack(*pack)))
+            .unwrap()
+    }));
+
+    env.upload(&v, &snapshot);
+    assert!(object.manifest.packs.iter().all(|pack| {
+        env.rt
+            .block_on(remote.exists(&ObjectKey::Pack(*pack)))
+            .unwrap()
+    }));
+}

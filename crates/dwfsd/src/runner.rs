@@ -5,10 +5,11 @@
 //!
 //! A checkpoint is the flush barrier (`syncfs()` on the mount, after the
 //! host agent's guest `sync`), the seal, and the head CAS with the
-//! checkpoint link; uploading, `RegisterLocations` and `MarkPortable`
-//! follow in the background, so a checkpoint costs no upload (§13.11:
-//! portability arrives later). A forced move resumes from the last Portable
-//! snapshot, which is how far back that lag reaches.
+//! checkpoint link. The bounded snapshot object is published before that CAS
+//! so the catalog can authenticate it; pack uploads, `RegisterLocations` and
+//! `MarkPortable` follow in the background (§13.11: portability arrives
+//! later). A forced move resumes from the last Portable snapshot, which is
+//! how far back that lag reaches.
 //!
 //! An unmount takes the mount away, checkpoints and keeps the lease until
 //! the uploads are done (at most [`DRAIN`]), so a graceful move never loses
@@ -744,6 +745,11 @@ impl Runner {
         snap: SnapshotId,
         link: Option<CheckpointLink>,
     ) -> Result<(), RunError> {
+        m.vol
+            .store()
+            .publish_snapshot(&snap, m.sink.as_ref())
+            .await
+            .map_err(|e| RunError::upstream("publishing snapshot", e.into()))?;
         let (lease, org) = {
             let l = m.lease.read().expect("lease");
             (l.id, l.org)
