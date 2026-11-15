@@ -926,12 +926,12 @@ async fn add_mcp_server(
         created_by: principal.user(),
         created_at: now(),
     };
-    if !store::add_server(db, &s).await? {
+    let Some(s) = store::add_server(db, &s).await? else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!("the org already has an MCP server named {}", s.name),
         ));
-    }
+    };
     tracing::info!(server = %s.id, name = s.name, auth = s.auth, "added an MCP server");
     Ok((StatusCode::CREATED, Json(view(&s, None))))
 }

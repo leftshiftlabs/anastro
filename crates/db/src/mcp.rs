@@ -63,14 +63,15 @@ pub async fn server(db: &Db, id: Uuid) -> Result<Option<Server>, sqlx::Error> {
         .await
 }
 
-/// Add a server; `false` if the org already has one by that name.
-pub async fn add_server(db: &Db, s: &Server) -> Result<bool, sqlx::Error> {
+/// Add a server, returning it as stored; `None` if the org already has one by that name.
+pub async fn add_server(db: &Db, s: &Server) -> Result<Option<Server>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let added = sqlx::query(
+    let added: Option<Server> = sqlx::query_as(
         "insert into integrations.mcp_servers (id, org_id, name, url, auth, projects, wrapped_dek, \
          ciphertext, probe, created_by, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-         on conflict (org_id, name) do nothing",
+         on conflict (org_id, name) do nothing returning id, org_id, name, url, auth, projects, \
+         wrapped_dek, ciphertext, probe, created_by, created_at",
     )
     .bind(s.id)
     .bind(s.org_id)
@@ -83,11 +84,9 @@ pub async fn add_server(db: &Db, s: &Server) -> Result<bool, sqlx::Error> {
     .bind(&s.probe)
     .bind(s.created_by)
     .bind(s.created_at)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
-    if added {
+    .fetch_optional(&mut *tx)
+    .await?;
+    if added.is_some() {
         emit_event(
             &mut *tx,
             "mcp.server_added",
