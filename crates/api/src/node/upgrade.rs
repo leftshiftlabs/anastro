@@ -1164,13 +1164,17 @@ fn verify_secure_ancestor(directory: &OwnedFd, path: &Path) -> anyhow::Result<()
     Ok(())
 }
 
-fn verify_private_directory(directory: &OwnedFd, mode: u32, what: &str) -> anyhow::Result<()> {
+fn verify_private_directory(
+    directory: &OwnedFd,
+    mode: rustix::fs::RawMode,
+    what: &str,
+) -> anyhow::Result<()> {
     verify_private_directory_mode(directory, &[mode], what)
 }
 
 fn verify_private_directory_mode(
     directory: &OwnedFd,
-    modes: &[u32],
+    modes: &[rustix::fs::RawMode],
     what: &str,
 ) -> anyhow::Result<()> {
     use rustix::fs::FileType;
@@ -1185,7 +1189,7 @@ fn verify_private_directory_mode(
         "{what} has an untrusted owner"
     );
     anyhow::ensure!(
-        modes.contains(&(u32::from(stat.st_mode) & 0o7777)),
+        modes.contains(&(stat.st_mode & 0o7777)),
         "{what} has an unsafe mode {:o}",
         stat.st_mode & 0o7777,
     );
@@ -1302,17 +1306,12 @@ fn verify_staged_artifact(
 fn reflink(destination: &OwnedFd, source: &OwnedFd) -> anyhow::Result<bool> {
     match rustix::fs::ioctl_ficlone(destination, source) {
         Ok(()) => Ok(true),
-        Err(error)
-            if matches!(
-                error,
-                rustix::io::Errno::XDEV
-                    | rustix::io::Errno::NOTSUP
-                    | rustix::io::Errno::INVAL
-                    | rustix::io::Errno::NOSYS
-            ) =>
-        {
-            Ok(false)
-        }
+        Err(
+            rustix::io::Errno::XDEV
+            | rustix::io::Errno::NOTSUP
+            | rustix::io::Errno::INVAL
+            | rustix::io::Errno::NOSYS,
+        ) => Ok(false),
         Err(error) => Err(error).context("reflinking a sysupdate artifact"),
     }
 }
