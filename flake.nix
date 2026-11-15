@@ -186,6 +186,9 @@
           ANASTRO_FIXTURE_CLANG = lib.getExe pkgs.llvmPackages.clang-unwrapped;
           packages = [
             pkgs.rustup
+            pkgs.cargo-deny
+            pkgs.pkg-config
+            pkgs.glib
             pkgs.cargo-nextest
             pkgs.sqlx-cli
             pkgs.just
@@ -201,6 +204,12 @@
             pkgs.lld
             pkgs.osslsigncode
             postgresql
+          ]
+          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.webkitgtk_4_1
+            pkgs.gtk3
+            pkgs.librsvg
+            pkgs.libayatana-appindicator
           ];
           shellHook = ''
             export ANASTRO_DATABASE_URL="postgres:///anastro?host=$PWD/.data/pg&user=anastro"

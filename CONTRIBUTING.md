@@ -44,8 +44,11 @@ Whole clusters on your machine: `just cluster up ha` (QEMU VMs) or `just kvm-clu
 
 - After changing an API or a config type, run `just codegen` and commit the generated files
   (`api/openapi/`, `api/policies/`, `schema/`, the TypeScript clients). CI fails on drift.
-- Before you push, run `just check`: formatting, clippy, the codegen drift check, and the Rust,
-  web and sidecar tests, as CI does.
+- Before you push, run `just check`: the RustSec and cargo-deny gates, a locked compile of the
+  separate desktop workspace, formatting, clippy, the codegen drift check, and the Rust, web and
+  sidecar tests, as CI does. The Nix development shell supplies the desktop libraries. On Ubuntu
+  outside Nix, install `pkg-config`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`,
+  `libayatana-appindicator3-dev`, `librsvg2-dev`, and `libxdo-dev` first.
 - With Bazel installed (`bazelisk`, in the dev shell), `just bazel-test` and `just bazel-check`
   run the Rust and web checks from a cache every worktree shares, and `just iso <arch>` makes a
   dev image without the Nix build of the Rust. After changing a `Cargo.toml` or a lockfile, run

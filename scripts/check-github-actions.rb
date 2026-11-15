@@ -370,14 +370,18 @@ class RunCommandScanner
   APPROVED_WORKFLOW_COMMANDS = [
     %w[./scripts/check-github-actions.sh],
     %w[./scripts/check-pull-request-actions.sh],
-    %w[./scripts/check-rustsec-2024-0429.sh],
+    %w[./scripts/check-rustsec.sh],
+    %w[./scripts/check-cargo-cache-size.sh],
     %w[ruby scripts/test-check-github-actions.rb],
     %w[cargo fmt --all --check],
     %w[cargo clippy --workspace --all-targets -- -D warnings],
     %w[cargo install --locked cargo-deny@0.20.2],
     %w[cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories],
     %w[cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories],
+    %w[cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml],
     %w[cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression],
+    %w[sudo apt-get update],
+    %w[sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config],
     %w[cargo xtask codegen --check],
     %w[cargo test --workspace],
     %w[pnpm install --frozen-lockfile --filter @anastro/web],
@@ -836,6 +840,11 @@ class RunCommandScanner
       end
       return
     end
+
+    # Privileged setup is allowed only when the complete wrapper and payload
+    # match one reviewed command. The ordinary wrapper path stays fail-closed.
+    full_command = values[index..]
+    return if assignments.empty? && APPROVED_WORKFLOW_COMMANDS.include?(full_command)
 
     unless assignments.empty?
       findings << "#{UNSAFE_ERROR}: command-scoped environment assignments are outside the static command policy"
@@ -1527,8 +1536,21 @@ class WorkflowSecurityChecker
     "swatinem/rust-cache" => ActionPolicy.new(
       sha: "d1527c8f67ef9af357290475d4af4b0fab8f12e0",
       annotation: "v2.9.3",
-      step_keys: %w[uses].freeze,
-      inputs: {}.freeze
+      step_keys: %w[uses with].freeze,
+      inputs: {
+        "shared-key" => ActionInputPolicy.new(
+          literal_values: ["rust-registry"].freeze,
+          expression_values: [].freeze
+        ).freeze,
+        "cache-targets" => ActionInputPolicy.new(
+          literal_values: ["false"].freeze,
+          expression_values: [].freeze
+        ).freeze,
+        "cache-bin" => ActionInputPolicy.new(
+          literal_values: ["false"].freeze,
+          expression_values: [].freeze
+        ).freeze
+      }.freeze
     ).freeze,
     "pnpm/action-setup" => ActionPolicy.new(
       sha: "b906affcce14559ad1aafd4ab0e942779e9f58b1",
@@ -1597,6 +1619,7 @@ class WorkflowSecurityChecker
   }.freeze
   APPROVED_RUNNER_OS = {
     "ubuntu-latest" => "linux",
+    "ubuntu-24.04" => "linux",
     "macos-latest" => "macos",
     "windows-latest" => "windows"
   }.freeze
@@ -1613,7 +1636,8 @@ class WorkflowSecurityChecker
   # values exact so profile settings cannot turn into compiler or linker hooks.
   APPROVED_RUN_ENVIRONMENT = {
     "CARGO_PROFILE_DEV_DEBUG" => ["0"].freeze,
-    "CARGO_PROFILE_TEST_DEBUG" => ["0"].freeze
+    "CARGO_PROFILE_TEST_DEBUG" => ["0"].freeze,
+    "CARGO_INCREMENTAL" => ["0"].freeze
   }.freeze
   # These are repository directories used by the live workflows. Each entry is
   # also required to be a directory in the pinned commit, so a symlink cannot
@@ -1627,6 +1651,34 @@ class WorkflowSecurityChecker
     XDG_CONFIG_DIRS XDG_CONFIG_HOME XDG_DATA_DIRS XDG_DATA_HOME XDG_RUNTIME_DIR
   ].freeze
   CONTAINER_ENVIRONMENT_PREFIXES = %w[DOCKER_ CONTAINER_ CONTAINERS_ PODMAN_].freeze
+  REQUIRED_RUST_SECURITY_JOB = "rust-security"
+  REQUIRED_RUST_SECURITY_RUN_COMMANDS = [
+    "sudo apt-get update",
+    "sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev " \
+      "libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config",
+    "cargo install --locked cargo-deny@0.20.2",
+    "./scripts/check-rustsec.sh",
+    "cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories",
+    "cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories",
+    "cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml",
+    "cargo test --locked --release --manifest-path desktop/Cargo.toml " \
+      "--package anastro-glib-variant-str-iter-regression",
+    "./scripts/check-cargo-cache-size.sh"
+  ].freeze
+  REQUIRED_RUST_SECURITY_ENVIRONMENT = {
+    "CARGO_PROFILE_DEV_DEBUG" => "0",
+    "CARGO_PROFILE_TEST_DEBUG" => "0",
+    "CARGO_INCREMENTAL" => "0"
+  }.freeze
+  REQUIRED_RUST_SECURITY_STEPS = [
+    ["uses", "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"],
+    ["run", REQUIRED_RUST_SECURITY_RUN_COMMANDS[0]],
+    ["run", REQUIRED_RUST_SECURITY_RUN_COMMANDS[1]],
+    ["uses", "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8"],
+    ["uses", "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"],
+    *REQUIRED_RUST_SECURITY_RUN_COMMANDS.drop(2).map { |command| ["run", command] }
+  ].map(&:freeze).freeze
+  REQUIRED_RUST_SECURITY_JOB_KEYS = %w[runs-on env steps].freeze
 
   attr_reader :errors, :local_action_dependencies, :local_action_references,
               :local_node_executables, :scanned_sources, :budget
@@ -2236,6 +2288,8 @@ class WorkflowSecurityChecker
     jobs = mapping_value(root, "jobs")
     return unless jobs.is_a?(Psych::Nodes::Mapping)
 
+    check_required_rust_security_job(parsed, jobs) if parsed.label == ".github/workflows/ci.yml"
+
     mapping_pairs(jobs).each do |job_key, job|
       next unless job_key.is_a?(Psych::Nodes::Scalar)
 
@@ -2254,6 +2308,119 @@ class WorkflowSecurityChecker
       else
         check_ordinary_job(parsed, job_key, job, workflow_environment, workflow_defaults)
       end
+    end
+  end
+
+  def check_required_rust_security_job(parsed, jobs)
+    matches = mapping_pairs(jobs).select do |key, _job|
+      key.is_a?(Psych::Nodes::Scalar) && key.value == REQUIRED_RUST_SECURITY_JOB
+    end
+    unless matches.one?
+      add_error(
+        "#{parsed.label} must contain exactly one #{REQUIRED_RUST_SECURITY_JOB.inspect} job"
+      )
+      return
+    end
+
+    _job_key, job = matches.first
+    unless job.is_a?(Psych::Nodes::Mapping)
+      add_node_error(parsed, job, "job #{REQUIRED_RUST_SECURITY_JOB.inspect} must be a mapping")
+      return
+    end
+
+    mapping_pairs(job).each do |key, _value|
+      next if key.is_a?(Psych::Nodes::Scalar) && REQUIRED_RUST_SECURITY_JOB_KEYS.include?(key.value)
+
+      name = key.is_a?(Psych::Nodes::Scalar) ? key.value.inspect : "a non-scalar key"
+      add_node_error(
+        parsed,
+        key,
+        "job #{REQUIRED_RUST_SECURITY_JOB.inspect} contains bypass-capable or unsupported key #{name}"
+      )
+    end
+
+    runs_on = mapping_value(job, "runs-on")
+    unless runs_on.is_a?(Psych::Nodes::Scalar) && runs_on.value == "ubuntu-24.04"
+      add_node_error(
+        parsed,
+        runs_on || job,
+        "job #{REQUIRED_RUST_SECURITY_JOB.inspect} must run on ubuntu-24.04"
+      )
+    end
+
+    environment = mapping_value(job, "env")
+    actual_environment = if environment.is_a?(Psych::Nodes::Mapping)
+      mapping_pairs(environment).each_with_object({}) do |(key, value), found|
+        next unless key.is_a?(Psych::Nodes::Scalar) && value.is_a?(Psych::Nodes::Scalar)
+
+        found[key.value] = value.value
+      end
+    end
+    unless actual_environment == REQUIRED_RUST_SECURITY_ENVIRONMENT
+      add_node_error(
+        parsed,
+        environment || job,
+        "job #{REQUIRED_RUST_SECURITY_JOB.inspect} environment must exactly disable debug info and incremental builds"
+      )
+    end
+
+    steps = mapping_value(job, "steps")
+    unless steps.is_a?(Psych::Nodes::Sequence)
+      add_node_error(parsed, steps || job, "job #{REQUIRED_RUST_SECURITY_JOB.inspect} must contain steps")
+      return
+    end
+
+    run_steps = steps.children.each_with_object([]) do |step, found|
+      next unless step.is_a?(Psych::Nodes::Mapping)
+
+      run = mapping_value(step, "run")
+      found << [step, run] if run.is_a?(Psych::Nodes::Scalar)
+    end
+    actual_commands = run_steps.map { |_step, run| run.value }
+
+    actual_steps = steps.children.map do |step|
+      next ["invalid", nil] unless step.is_a?(Psych::Nodes::Mapping)
+
+      run = mapping_value(step, "run")
+      uses = mapping_value(step, "uses")
+      if run.is_a?(Psych::Nodes::Scalar) && uses.nil?
+        ["run", run.value]
+      elsif uses.is_a?(Psych::Nodes::Scalar) && run.nil?
+        ["uses", uses.value]
+      else
+        ["invalid", nil]
+      end
+    end
+    unless actual_steps == REQUIRED_RUST_SECURITY_STEPS
+      add_error(
+        "#{parsed.label} #{REQUIRED_RUST_SECURITY_JOB.inspect} steps must match the reviewed pinned sequence without extras"
+      )
+    end
+
+    REQUIRED_RUST_SECURITY_RUN_COMMANDS.each do |command|
+      count = actual_commands.count(command)
+      add_error("#{parsed.label} #{REQUIRED_RUST_SECURITY_JOB.inspect} must run #{command.inspect} exactly once") unless count == 1
+    end
+
+    unless actual_commands == REQUIRED_RUST_SECURITY_RUN_COMMANDS
+      add_error(
+        "#{parsed.label} #{REQUIRED_RUST_SECURITY_JOB.inspect} run commands must match the reviewed order without extras"
+      )
+    end
+
+    run_steps.each do |step, run|
+      next unless REQUIRED_RUST_SECURITY_RUN_COMMANDS.include?(run.value)
+
+      keys = mapping_pairs(step).each_with_object([]) do |(key, _value), found|
+        found << key.value if key.is_a?(Psych::Nodes::Scalar)
+      end
+      next if keys == ["run"]
+
+      add_node_error(
+        parsed,
+        step,
+        "required Rust security step #{run.value.inspect} must contain only run"
+      )
     end
   end
 

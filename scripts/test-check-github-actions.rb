@@ -92,7 +92,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         test:
           runs-on: ubuntu-latest
           steps:
-            - { "uses": "Swatinem/rust-cache@#{RUST_CACHE_SHA}" } # v2.9.3
+            - uses: Swatinem/rust-cache@#{RUST_CACHE_SHA} # v2.9.3
+              with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
             - "uses": >- # master
                 dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA}
               with: { "toolchain": "1.100.0", "components": "rustfmt, clippy" }
@@ -803,6 +804,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
             - uses: dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA} # master
               with: { toolchain: 1.100.0, components: "rustfmt, clippy" }
             - uses: Swatinem/rust-cache@#{RUST_CACHE_SHA} # v2.9.3
+              with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
             - uses: pnpm/action-setup@#{PNPM_ACTION_SHA} # v4.3.0
               with: { version: 12.9.0 }
             - uses: actions/setup-node@#{SETUP_NODE_SHA} # v4.4.0
@@ -2070,7 +2072,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{cargo fmt --all --check},
       %q{cargo clippy --workspace --all-targets -- -D warnings},
       %q{cargo install --locked cargo-deny@0.20.2},
-      %q{./scripts/check-rustsec-2024-0429.sh},
+      %q{./scripts/check-rustsec.sh},
+      %q{./scripts/check-cargo-cache-size.sh},
+      %q{sudo apt-get update},
+      %q{sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config},
+      %q{cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml},
       %q{cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression},
       %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories},
       %q{cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories},
@@ -2103,10 +2109,17 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{cargo deny --locked --all-features --manifest-path Cargo.toml check advisories},
       %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings},
       %q{cargo deny --locked --all-features --manifest-path crates/api/Cargo.toml check -D warnings advisories},
-      %q{./scripts/check-rustsec-2024-0429.sh --skip-hash},
+      %q{./scripts/check-rustsec-2024-0429.sh},
+      %q{./scripts/check-rustsec.sh --skip-hash},
+      %q{cargo check --workspace --all-targets --manifest-path desktop/Cargo.toml},
+      %q{cargo check --locked --workspace --manifest-path desktop/Cargo.toml},
+      %q{cargo check --locked --workspace --all-targets --manifest-path Cargo.toml},
       %q{cargo test --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression},
       %q{cargo test --locked --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression},
-      %q{cargo test --locked --release --manifest-path desktop/Cargo.toml --package glib}
+      %q{cargo test --locked --release --manifest-path desktop/Cargo.toml --package glib},
+      %q{apt-get update},
+      %q{sudo apt-get upgrade},
+      %q{sudo apt-get install --yes --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev}
     ]
 
     commands.each do |command|
@@ -2154,7 +2167,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       job_lines: [
         "env:",
         '  CARGO_PROFILE_DEV_DEBUG: "0"',
-        '  CARGO_PROFILE_TEST_DEBUG: "0"'
+        '  CARGO_PROFILE_TEST_DEBUG: "0"',
+        '  CARGO_INCREMENTAL: "0"'
       ]
     ))
 
@@ -2217,6 +2231,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     {
       "CARGO_PROFILE_DEV_DEBUG" => "1",
       "CARGO_PROFILE_TEST_DEBUG" => "line-tables-only",
+      "CARGO_INCREMENTAL" => "1",
       "CARGO_PROFILE_RELEASE_DEBUG" => "0"
     }.each do |name, value|
       errors = check(workflow_with_run(step_lines: ["env:", "  #{name}: #{value.inspect}"]))
@@ -2371,7 +2386,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
           runs-on: Ubuntu-Latest
           steps: []
         no-steps:
-          runs-on: ubuntu-24.04
+          runs-on: ubuntu-22.04
     YAML
 
     assert_equal 3, errors.count { |error| error.include?("runner OS cannot be determined from runs-on") }
@@ -2383,7 +2398,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       '"${{ matrix.os }}"',
       "{ group: trusted, labels: ubuntu-latest }",
       "Ubuntu-Latest",
-      "ubuntu-24.04",
+      "ubuntu-22.04",
       "null"
     ]
 
@@ -4852,7 +4867,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ci = File.binread(File.join(__dir__, "..", ".github/workflows/ci.yml"))
 
     assert_equal 1, ci.scan("cargo install --locked cargo-deny@0.20.2").length
-    assert_equal 1, ci.scan("./scripts/check-rustsec-2024-0429.sh").length
+    assert_equal 1, ci.scan("./scripts/check-rustsec.sh").length
+    assert_equal 2, ci.scan("./scripts/check-cargo-cache-size.sh").length
+    assert_equal 1, ci.scan(
+      "cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml"
+    ).length
     assert_equal 1, ci.scan(
       "cargo test --locked --release --manifest-path desktop/Cargo.toml " \
       "--package anastro-glib-variant-str-iter-regression"
@@ -4863,6 +4882,70 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_equal 1, ci.scan(
       "cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories"
     ).length
+  end
+
+  def test_required_rust_security_job_accepts_only_the_reviewed_gate
+    assert_empty check_ci(rust_security_workflow)
+  end
+
+  def test_required_rust_security_job_rejects_every_command_omission
+    WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS.each do |omitted|
+      commands = WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS.reject { |command| command == omitted }
+      errors = check_ci(rust_security_workflow(commands: commands))
+
+      assert_error errors, "must run #{omitted.inspect} exactly once"
+    end
+  end
+
+  def test_required_rust_security_job_rejects_duplicates_and_reordering
+    commands = WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS
+    duplicate = check_ci(rust_security_workflow(commands: [commands.first, *commands]))
+    reordered = check_ci(rust_security_workflow(commands: commands.reverse))
+
+    assert_error duplicate, "must run #{commands.first.inspect} exactly once"
+    assert_error reordered, "run commands must match the reviewed order without extras"
+  end
+
+  def test_required_rust_security_job_rejects_step_and_job_bypasses
+    command = WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS.first
+    %w[if continue-on-error].each do |key|
+      workflow = rust_security_workflow.sub(
+        "      - run: #{command}\n",
+        "      - run: #{command}\n        #{key}: false\n"
+      )
+      errors = check_ci(workflow)
+
+      assert_error errors, "required Rust security step #{command.inspect} must contain only run"
+    end
+
+    %w[if needs strategy continue-on-error].each do |key|
+      errors = check_ci(rust_security_workflow(job_lines: ["#{key}: false"]))
+      assert_error errors, "contains bypass-capable or unsupported key #{key.inspect}"
+    end
+  end
+
+  def test_required_rust_security_job_rejects_action_omissions_and_reordering
+    workflow = rust_security_workflow
+    checkout = "      - uses: actions/checkout@#{CHECKOUT_SHA} # v4.4.0\n" \
+      "        with: { persist-credentials: false }\n"
+    toolchain = "      - uses: dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA} # master\n" \
+      "        with: { toolchain: 1.100.0, components: \"rustfmt, clippy\" }\n"
+
+    omitted = check_ci(workflow.sub(checkout, ""))
+    reordered = check_ci(workflow.sub(checkout, "").sub(toolchain, checkout + toolchain))
+
+    assert_error omitted, "steps must match the reviewed pinned sequence without extras"
+    assert_error reordered, "steps must match the reviewed pinned sequence without extras"
+  end
+
+  def test_required_rust_security_job_requires_disk_budget_environment
+    errors = check_ci(rust_security_workflow.sub("      CARGO_INCREMENTAL: \"0\"\n", ""))
+    assert_error errors, "environment must exactly disable debug info and incremental builds"
+  end
+
+  def test_required_rust_security_job_requires_the_pinned_linux_runner
+    errors = check_ci(rust_security_workflow(runs_on: "ubuntu-latest"))
+    assert_error errors, 'job "rust-security" must run on ubuntu-24.04'
   end
 
   def test_advisory_policy_has_no_exceptions_and_covers_transitive_findings
@@ -4913,6 +4996,44 @@ class WorkflowSecurityCheckerTest < Minitest::Test
             - run: cargo test --workspace
               env:
                 DATABASE_URL: #{WorkflowSecurityChecker::POSTGRES_DATABASE_URL}
+    YAML
+  end
+
+  def rust_security_workflow(
+    commands: WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS,
+    runs_on: "ubuntu-24.04",
+    job_lines: []
+  )
+    steps = [
+      "      - uses: actions/checkout@#{CHECKOUT_SHA} # v4.4.0",
+      "        with: { persist-credentials: false }"
+    ]
+    commands.each do |command|
+      steps << "      - run: #{command}"
+      next unless command == WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS[1]
+
+      steps.concat([
+        "      - uses: dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA} # master",
+        '        with: { toolchain: 1.100.0, components: "rustfmt, clippy" }',
+        "      - uses: Swatinem/rust-cache@#{RUST_CACHE_SHA} # v2.9.3",
+        "        with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }"
+      ])
+    end
+    steps = steps.join("\n")
+    <<~YAML
+      name: ci
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        rust-security:
+          runs-on: #{runs_on}
+          env:
+            CARGO_PROFILE_DEV_DEBUG: "0"
+            CARGO_PROFILE_TEST_DEBUG: "0"
+            CARGO_INCREMENTAL: "0"
+      #{job_lines.map { |line| "    #{line}" }.join("\n")}
+          steps:
+      #{steps}
     YAML
   end
 
@@ -5047,6 +5168,10 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     check_tree(local_action_policies: local_action_policies) do |root|
       write_yaml(root, ".github/workflows/fixture.yml", workflow)
     end
+  end
+
+  def check_ci(workflow)
+    check_tree { |root| write_yaml(root, ".github/workflows/ci.yml", workflow) }
   end
 
   def check_trusted_workflow(on)

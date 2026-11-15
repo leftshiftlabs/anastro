@@ -38,7 +38,29 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
         branches: [main]
     permissions:
       contents: read
-    jobs: {}
+    jobs:
+      rust-security:
+        runs-on: ubuntu-24.04
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        steps:
+          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+            with: { persist-credentials: false }
+          - run: sudo apt-get update
+          - run: sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config
+          - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+            with: { toolchain: 1.100.0, components: "rustfmt, clippy" }
+          - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+            with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
+          - run: cargo install --locked cargo-deny@0.20.2
+          - run: ./scripts/check-rustsec.sh
+          - run: cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories
+          - run: cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories
+          - run: cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml
+          - run: cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression
+          - run: ./scripts/check-cargo-cache-size.sh
   YAML
   OBJECT_LOCAL_INPUTS = WorkflowSecurityChecker::LocalActionPolicy.new(
     step_keys: %w[uses with].freeze,
@@ -208,7 +230,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
   def test_object_only_checker_accepts_policy_values_for_local_action_inputs_and_defaults
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", secure_local_workflow([
+      fixture.write(".github/workflows/fixture.yml", secure_local_workflow([
         ["mode", "safe"],
         ["revision", '"${{ github.sha }}"'],
         ["OPTIONAL", '""'],
@@ -223,7 +245,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
   def test_object_only_checker_rejects_mixed_case_token_default_when_with_is_omitted
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", secure_local_workflow([[nil, nil]]))
+      fixture.write(".github/workflows/fixture.yml", secure_local_workflow([[nil, nil]]))
       fixture.write("actions/secure/action.yml", <<~YAML)
         name: bypass fixture
         description: fixture
@@ -250,7 +272,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
   def test_object_only_checker_accepts_canonical_input_names_and_resolved_empty_inputs
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", secure_local_workflow([
+      fixture.write(".github/workflows/fixture.yml", secure_local_workflow([
         ["MODE", "safe"],
         ["Optional", '""'],
         [nil, nil]
@@ -291,7 +313,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
     root_keys.each do |root_key|
       with_candidate do |fixture|
-        fixture.write(".github/workflows/ci.yml", secure_local_workflow([["mode", "safe"]]))
+        fixture.write(".github/workflows/fixture.yml", secure_local_workflow([["mode", "safe"]]))
         fixture.write("actions/secure/action.yml", <<~YAML)
           name: confusable fixture
           description: fixture
@@ -323,7 +345,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     ).freeze
 
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", local_action_workflow("actions/secure"))
+      fixture.write(".github/workflows/fixture.yml", local_action_workflow("actions/secure"))
       fixture.write("actions/secure/action.yml", <<~YAML)
         name: long s reproduction
         description: fixture
@@ -355,7 +377,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     ).freeze
 
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", local_action_workflow("actions/parent"))
+      fixture.write(".github/workflows/fixture.yml", local_action_workflow("actions/parent"))
       fixture.write("actions/parent/action.yml", composite_action_manifest("actions/child"))
       fixture.write("actions/child/action.yml", <<~YAML)
         name: nested long s
@@ -386,7 +408,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       "actions/b" => OBJECT_NO_INPUTS
     }
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", local_action_workflow("actions/a"))
+      fixture.write(".github/workflows/fixture.yml", local_action_workflow("actions/a"))
       fixture.write("actions/a/action.yml", composite_action_manifest("actions/b"))
       fixture.write("actions/b/action.yml", composite_action_manifest("actions/a"))
 
@@ -413,7 +435,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
     with_candidate do |fixture|
       steps = paths.map { |path| "      - uses: $/#{path}\n" }.join
-      fixture.write(".github/workflows/ci.yml", <<~YAML + steps)
+      fixture.write(".github/workflows/fixture.yml", <<~YAML + steps)
         name: supported local action runtimes
         on: { push: { branches: [main] } }
         permissions: { contents: read }
@@ -464,7 +486,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
     with_candidate do |fixture|
       steps = paths.map { |path| "      - uses: $/#{path}\n" }.join
-      fixture.write(".github/workflows/ci.yml", <<~YAML + steps)
+      fixture.write(".github/workflows/fixture.yml", <<~YAML + steps)
         name: rejected local action runtimes
         on: { push: { branches: [main] } }
         permissions: { contents: read }
@@ -511,7 +533,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
     with_candidate do |fixture|
       steps = paths.map { |path| "      - uses: $/#{path}\n" }.join
-      fixture.write(".github/workflows/ci.yml", <<~YAML + steps)
+      fixture.write(".github/workflows/fixture.yml", <<~YAML + steps)
         name: runtime spelling
         on: { push: { branches: [main] } }
         permissions: { contents: read }
@@ -554,7 +576,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
     with_candidate do |fixture|
       steps = paths.reject { |path| path == "actions/b" }.map { |path| "      - uses: $/#{path}\n" }.join
-      fixture.write(".github/workflows/ci.yml", <<~YAML + steps)
+      fixture.write(".github/workflows/fixture.yml", <<~YAML + steps)
         name: runtime dispatch
         on: { push: { branches: [main] } }
         permissions: { contents: read }
@@ -655,7 +677,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
     manifests.each do |expected, manifest|
       with_candidate do |fixture|
-        fixture.write(".github/workflows/ci.yml", secure_local_workflow([["mode", "safe"]]))
+        fixture.write(".github/workflows/fixture.yml", secure_local_workflow([["mode", "safe"]]))
         fixture.write("actions/secure/action.yml", manifest)
         fixture.write("actions/secure/index.js", "console.log('fixture')\n")
 
@@ -667,7 +689,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
   def test_object_only_checker_rejects_invalid_utf8_action_manifest_root
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", local_action_workflow("actions/secure"))
+      fixture.write(".github/workflows/fixture.yml", local_action_workflow("actions/secure"))
       fixture.write_binary(
         "actions/secure/action.yml",
         "name: invalid UTF-8\ninput\xFFs: {}\nruns: { using: node20, main: index.js }\n".b
@@ -681,7 +703,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
   def test_object_only_checker_rejects_case_folded_input_and_metadata_duplicates
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", <<~YAML)
+      fixture.write(".github/workflows/fixture.yml", <<~YAML)
         name: duplicate inputs
         on: { push: { branches: [main] } }
         permissions: { contents: read }
@@ -738,7 +760,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     inputs << [nil, nil]
 
     with_candidate do |fixture|
-      fixture.write(".github/workflows/ci.yml", secure_local_workflow(inputs, environment: "production"))
+      fixture.write(".github/workflows/fixture.yml", secure_local_workflow(inputs, environment: "production"))
       write_secure_action(fixture, mode_default: expressions.first)
       errors = fixture.check_after_commit(local_action_policies: OBJECT_LOCAL_ACTION_POLICIES)
 
@@ -1039,7 +1061,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       PullRequestWorkflowSecurityChecker::PROTECTED_PATHS.each do |path|
         fixture.write(path, replacement)
       end
-      fixture.write(".github/workflows/ci.yml", <<~YAML)
+      fixture.write(".github/workflows/fixture.yml", <<~YAML)
         name: combined bypass
         on: pull_request
         permissions: { contents: read }
