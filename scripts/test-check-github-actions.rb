@@ -2123,6 +2123,29 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
+  def test_accepts_exact_cargo_profile_environment
+    errors = check(workflow_with_run(
+      job_lines: [
+        "env:",
+        '  CARGO_PROFILE_DEV_DEBUG: "0"',
+        '  CARGO_PROFILE_TEST_DEBUG: "0"'
+      ]
+    ))
+
+    assert_empty errors
+  end
+
+  def test_rejects_other_cargo_profile_environment_values
+    {
+      "CARGO_PROFILE_DEV_DEBUG" => "1",
+      "CARGO_PROFILE_TEST_DEBUG" => "line-tables-only",
+      "CARGO_PROFILE_RELEASE_DEBUG" => "0"
+    }.each do |name, value|
+      errors = check(workflow_with_run(step_lines: ["env:", "  #{name}: #{value.inspect}"]))
+      assert_error errors, "environment variable #{name.inspect}=#{value.inspect} is outside the approved run environment policy"
+    end
+  end
+
   def test_rejects_unmodeled_environment_on_uses_only_steps
     errors = check(<<~YAML)
       name: action environment

@@ -1579,10 +1579,12 @@ class WorkflowSecurityChecker
   ].freeze
   REUSABLE_WORKFLOW_PATH = /\A\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml\z/
   REUSABLE_ONLY_JOB_KEYS = %w[secrets uses with].freeze
-  # A run step inherits workflow, job, and step env entries. None of the
-  # repository's commands needs a caller-supplied variable, so keep this empty
-  # until a concrete name and exact value have been reviewed together.
-  APPROVED_RUN_ENVIRONMENT = {}.freeze
+  # A run step inherits workflow, job, and step env entries. Keep the allowed
+  # values exact so profile settings cannot turn into compiler or linker hooks.
+  APPROVED_RUN_ENVIRONMENT = {
+    "CARGO_PROFILE_DEV_DEBUG" => ["0"].freeze,
+    "CARGO_PROFILE_TEST_DEBUG" => ["0"].freeze
+  }.freeze
   # These are repository directories used by the live workflows. Each entry is
   # also required to be a directory in the pinned commit, so a symlink cannot
   # redirect a run step outside GITHUB_WORKSPACE.
