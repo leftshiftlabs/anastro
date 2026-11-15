@@ -92,7 +92,9 @@ export function rows(items: Item[], running: boolean): Row[] {
         break;
       case "assistant": {
         if (item.model) {
-          const to = { model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
+          // A streaming answer has no effort until it's logged: it's the last one's unless its model changed.
+          const effort = item.effort ?? (item.streaming && config?.model === item.model ? config.effort : undefined);
+          const to = { model: item.model, ...(effort ? { effort } : {}) };
           if (config && (config.model !== to.model || config.effort !== to.effort)) {
             if (asked === undefined) flush();
             out.splice(asked ?? out.length, 0, { kind: "switch", id: `switch-${item.at ?? item.id}`, entry: item.id, from: config, to });

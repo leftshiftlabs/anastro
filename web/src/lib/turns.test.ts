@@ -177,6 +177,15 @@ test("a model or effort switch shows before the message that asked for it, namin
   expect(switchLabel({ model: "a", effort: "high" }, { model: "b" })).toBe("a high → b no effort");
 });
 
+test("a streaming answer, which has no effort until it's logged, isn't a switch", () => {
+  const answer = (id: number, model: string, effort?: string, streaming?: true): Item =>
+    ({ kind: "assistant", id, text: "ok", thinking: "", tools: [], model, ...(effort ? { effort } : {}), ...(streaming ? { streaming } : {}) });
+  const kinds = (last: Item) => rows([{ kind: "user", id: 1, text: "a" }, answer(2, "gpt-5", "off"), { kind: "user", id: 3, text: "b" }, last], true);
+  expect(kinds(answer(4, "gpt-5", undefined, true)).some((r) => r.kind === "switch")).toBe(false);
+  const switched = kinds(answer(4, "claude-opus", undefined, true)).filter((r) => r.kind === "switch");
+  expect(switched.map((r) => switchLabel(r.from, r.to))).toEqual(["gpt-5 off → claude-opus no effort"]);
+});
+
 test("tool call visibility: hide successful keeps failures, hide all keeps thoughts, zen keeps each turn's last answer", () => {
   const ok = bash("ok", "ls");
   const bad: ToolCall = { ...bash("bad", "make"), result: { entry: 0, isError: true, text: "boom" } };
