@@ -2069,6 +2069,9 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{ruby scripts/test-check-github-actions.rb},
       %q{cargo fmt --all --check},
       %q{cargo clippy --workspace --all-targets -- -D warnings},
+      %q{cargo install --locked cargo-deny@0.20.2},
+      %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories},
+      %q{cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories},
       %q{cargo xtask codegen --check},
       %q{cargo test --workspace},
       %q{pnpm install --frozen-lockfile --filter @anastro/web},
@@ -2085,6 +2088,23 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     commands.each do |command|
       assert_empty scan_command(command), "expected live workflow command to pass: #{command.inspect}"
+    end
+  end
+
+  def test_rejects_unpinned_unlocked_or_incomplete_advisory_commands
+    commands = [
+      %q{cargo install --locked cargo-deny},
+      %q{cargo install cargo-deny@0.20.2},
+      %q{cargo install --locked cargo-deny@0.20.1},
+      %q{cargo deny --all-features --manifest-path Cargo.toml check -D warnings advisories},
+      %q{cargo deny --locked --manifest-path Cargo.toml check -D warnings advisories},
+      %q{cargo deny --locked --all-features --manifest-path Cargo.toml check advisories},
+      %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings},
+      %q{cargo deny --locked --all-features --manifest-path crates/api/Cargo.toml check -D warnings advisories}
+    ]
+
+    commands.each do |command|
+      assert_scan_error command, "cannot safely interpret run command"
     end
   end
 
@@ -4768,6 +4788,29 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ci = File.binread(File.join(__dir__, "..", ".github/workflows/ci.yml"))
     refute_match(/^  pull_request(?:_target)?:/m, ci)
     assert_match(/^  push:\n    branches: \[main\]$/m, ci)
+  end
+
+  def test_candidate_ci_runs_the_pinned_locked_advisory_gate_for_both_workspaces
+    ci = File.binread(File.join(__dir__, "..", ".github/workflows/ci.yml"))
+
+    assert_equal 1, ci.scan("cargo install --locked cargo-deny@0.20.2").length
+    assert_equal 1, ci.scan(
+      "cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories"
+    ).length
+    assert_equal 1, ci.scan(
+      "cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories"
+    ).length
+  end
+
+  def test_advisory_policy_has_no_exceptions_and_covers_transitive_findings
+    expected = <<~TOML
+      [advisories]
+      ignore = []
+      unmaintained = "all"
+      unsound = "all"
+    TOML
+
+    assert_equal expected, File.binread(File.join(__dir__, "..", "deny.toml"))
   end
 
   private

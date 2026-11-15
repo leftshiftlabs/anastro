@@ -1,0 +1,4 @@
+[advisories]
+ignore = []
+unmaintained = "all"
+unsound = "all"
