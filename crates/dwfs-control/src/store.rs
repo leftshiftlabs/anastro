@@ -997,6 +997,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_enumeration_rejects_empty_continued_page() {
+        let store = ScriptedStore::pages([ObjectPage {
+            objects: Vec::new(),
+            continuation: Some("unearned-next-page".into()),
+        }]);
+        let error = list_bounded(&store, "o/", EnumerationBudget::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, EnumerationError::EmptyContinuedPage { .. }));
+        assert_eq!(store.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn bounded_enumeration_rejects_oversized_metadata_before_retaining_it() {
         let mut object = listed_meta("o/a");
         object.metadata_bytes = 9_000;

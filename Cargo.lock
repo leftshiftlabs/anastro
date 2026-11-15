@@ -631,6 +631,8 @@ dependencies = [
  "blake3",
  "bytes",
  "futures",
+ "http",
+ "hyper",
  "object_store",
  "reqwest",
  "ring",

@@ -7,6 +7,7 @@
 //! plane: `schedd` collects garbage with them, `apid` mints and presigns with
 //! them. Runners only ever hold a [`TempCredentials`] and [`PresignedPut`]s.
 
+mod bounded_http;
 mod check;
 pub mod garage;
 mod mint;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 
 use anastro_config::{Store, StoreProvider};
 use anyhow::{Context, bail};
+use object_store::ClientOptions;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::local::LocalFileSystem;
@@ -29,6 +31,14 @@ pub use check::{Migrated, migrate, test_store};
 pub use mint::Minter;
 pub use object_store::{self, ObjectStore, ObjectStoreExt};
 pub use readonly::ReadOnly;
+
+/// The largest encoded or decoded ListObjectsV2 response accepted from a
+/// remote S3-compatible service. Eight MiB covers 1,000 maximum-length S3
+/// keys even after XML entity escaping, plus the fixed per-object fields. The
+/// transport applies this before the XML collector can reserve or buffer it.
+pub const LIST_RESPONSE_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+const LIST_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// An org's objects in the workspaces store (§12.2).
 pub fn org_prefix(org: Uuid) -> String {
@@ -247,6 +257,10 @@ impl PageStore {
         max_keys: usize,
     ) -> anyhow::Result<ObjectPage> {
         let full_prefix = format!("{}{prefix}", self.prefix);
+        anyhow::ensure!(
+            (1..=1_000).contains(&max_keys),
+            "ListObjectsV2 max-keys must be between 1 and 1000"
+        );
         let page = self
             .store
             .list_paginated(
@@ -383,6 +397,31 @@ fn s3_client(
     secret: &str,
     token: Option<&str>,
 ) -> anyhow::Result<AmazonS3> {
+    s3_client_with_list_policy(
+        endpoint,
+        region,
+        bucket,
+        path_style,
+        key,
+        secret,
+        token,
+        LIST_RESPONSE_BODY_LIMIT,
+        LIST_RESPONSE_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn s3_client_with_list_policy(
+    endpoint: &str,
+    region: &str,
+    bucket: &str,
+    path_style: bool,
+    key: &str,
+    secret: &str,
+    token: Option<&str>,
+    list_response_limit: usize,
+    request_timeout: std::time::Duration,
+) -> anyhow::Result<AmazonS3> {
     let mut b = AmazonS3Builder::new()
         .with_endpoint(endpoint)
         .with_region(region)
@@ -390,7 +429,15 @@ fn s3_client(
         .with_access_key_id(key)
         .with_secret_access_key(secret)
         .with_virtual_hosted_style_request(!path_style)
-        .with_allow_http(endpoint.starts_with("http://"));
+        .with_allow_http(endpoint.starts_with("http://"))
+        .with_client_options(
+            ClientOptions::new()
+                .with_timeout(request_timeout)
+                .with_allow_http(endpoint.starts_with("http://")),
+        )
+        .with_http_connector(bounded_http::ListResponseConnector::new(
+            list_response_limit,
+        ));
     if let Some(token) = token {
         b = b.with_token(token);
     }
