@@ -233,6 +233,7 @@ dependencies = [
  "parking_lot",
  "postcard",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -303,14 +304,17 @@ dependencies = [
  "anyhow",
  "axum",
  "bytes",
+ "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",
  "iroh",
  "iroh-relay",
+ "rustix",
  "tokio",
  "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

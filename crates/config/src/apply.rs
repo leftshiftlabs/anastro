@@ -113,16 +113,7 @@ fn listed(path: &str) -> Option<Mode> {
 }
 
 pub fn mode(path: &str) -> Mode {
-    MODES
-        .iter()
-        .filter(|(prefix, _)| {
-            path == *prefix
-                || path
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('.'))
-        })
-        .max_by_key(|(prefix, _)| prefix.len())
-        .map_or(Mode::Reboot, |(_, mode)| *mode)
+    listed(path).unwrap_or(Mode::Reboot)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
