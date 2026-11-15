@@ -16,6 +16,9 @@ export type FakeMachine = {
   host?: string | null;
   thread?: string | null;
   head?: string | null;
+  environment?: unknown;
+  capabilities?: string[];
+  resources?: { cpus: number; memory_bytes: number; disk_bytes: number };
 };
 type FakeBash = {
   exit_code: number | null;

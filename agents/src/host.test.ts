@@ -132,6 +132,29 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(JSON.stringify(results[1])).toContain("ran pnpm test");
   });
 
+  it("forks a machine from a snapshot of its workspace, with its environment and size", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const resources = { cpus: 4, memory_bytes: 8 * 2 ** 30, disk_bytes: 40 * 2 ** 30 };
+    const environment = { kind: "nix", flake: "github:acme/envs#node" };
+    const running = { id: crypto.randomUUID(), name: "setup", project: PROJECT, state: "running", thread, head: "snap-old", environment, resources };
+    const stopped = { id: crypto.randomUUID(), name: "idle", project: PROJECT, state: "stopped", thread, head: "snap-head", environment, resources };
+    fake.machines.set(running.id, running);
+    fake.machines.set(stopped.id, stopped);
+    const h = host(fake, new Map([[thread, [
+      fauxAssistantMessage(fauxToolCall("machine_create", { name: "a", fork: "setup" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("machine_create", { name: "b", fork: "idle", cpus: 1 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "fork it" });
+    await settled(h, thread);
+    const creates = fake.calls.filter((c) => c.method === "POST" && c.path === "/v1/machines");
+    expect(fake.calls.filter((c) => c.path.endsWith("/checkpoint")).map((c) => c.path)).toEqual([`/v1/machines/${running.id}/checkpoint`]);
+    expect(creates[0]!.body).toMatchObject({ name: "a", from: expect.stringMatching(/^snap-\d+$/), environment, ...resources });
+    expect(creates[0]!.body).not.toMatchObject({ from: "snap-old" });
+    expect(creates[1]!.body).toMatchObject({ name: "b", from: "snap-head", environment, cpus: 1, memory_bytes: resources.memory_bytes });
+  });
+
   it("runs Git workflow tools through the attached machine with quoted arguments", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();

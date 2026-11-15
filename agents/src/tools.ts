@@ -202,9 +202,18 @@ export function machineTools(deps: ToolDeps): Extension {
       name: "machine_create",
       description:
         "Create a machine (a sandbox with its own workspace) in this thread's project and attach it to this thread. " +
+        "Only when no machine attached to this thread will do (machine_list): a spun-down one resumes on next use with what was installed and saved on it. " +
+        "For a parallel workstream, fork a machine that's already set up rather than cloning and setting up again. " +
         "Spin it down when no work or service still needs it; keep requested dev servers, HMR and ongoing jobs running.",
       parameters: obj({
         name: opt(str()),
+        fork: opt(
+          str({
+            description:
+              "Machine ID or name to fork: the new machine starts from a snapshot of its /workspace taken now, with its environment and size " +
+              "unless given here. Only /workspace is copied; packages installed with Nix outside it are not.",
+          }),
+        ),
         environment: opt(
           str({
             description:
@@ -218,13 +227,25 @@ export function machineTools(deps: ToolDeps): Extension {
         disk_gib: opt(int({ description: "default 20" })),
       }),
       execute: run(async (a, info, cluster, api, context) => {
-        const environment = a.environment === "macos" ? { kind: "macos" as const } : a.environment === "base" ? { kind: "base" as const } : a.environment ? { kind: "nix" as const, flake: a.environment } : undefined;
+        let environment = a.environment === "macos" ? { kind: "macos" as const } : a.environment === "base" ? { kind: "base" as const } : a.environment ? { kind: "nix" as const, flake: a.environment } : undefined;
+        let fork: { from: string; capabilities?: string[]; cpus: number; memory_bytes: number; disk_bytes: number } | undefined;
+        if (a.fork !== undefined) {
+          const id = await resolve(cluster, info, a.fork, context);
+          const source = await unwrap(await cluster.GET("/v1/machines/{id}", { params: { path: { id } }, signal: context.abortSignal }));
+          const from = source.state === "running"
+            ? (await unwrap(await cluster.POST("/v1/machines/{id}/checkpoint", { params: { path: { id } }, headers: headers(info, api), signal: context.abortSignal }))).fs_id
+            : source.head;
+          if (!from) throw new ToolError(`${source.name} has no snapshot to fork yet`);
+          environment ??= source.environment;
+          fork = { from, ...(source.capabilities ? { capabilities: source.capabilities } : {}), ...source.resources };
+        }
         const m = await unwrap(
           await cluster.POST("/v1/machines", {
             body: {
               project: info.project,
               thread: info.thread,
               name: a.name,
+              ...fork,
               ...(environment ? { environment } : {}),
               ...(a.capabilities !== undefined ? { capabilities: a.capabilities } : {}),
               ...(a.cpus !== undefined ? { cpus: a.cpus } : {}),
@@ -443,7 +464,13 @@ export function machineTools(deps: ToolDeps): Extension {
 /** The system prompt section that tells the agent how to treat machines (§14.3). */
 export const MACHINES_PROMPT =
   "You work on machines: sandboxes with their own workspace. A new thread has none; create one with " +
-  "machine_create, or attach an unattached one, when you need to run anything. Every committing bash call " +
+  "machine_create, or attach an unattached one, when you need to run anything. Reuse the machines already attached " +
+  "to this thread for follow-up requests, even a new topic, and even when spun down (they resume on next use with " +
+  "the tools you installed and the files you saved): name the machine in your call and it starts again. Create " +
+  "another only for parallel work, a different environment or capabilities, or a clean machine the user asks for. " +
+  "For parallel workstreams on the same code, set up one machine (clone, install dependencies) and then fork it " +
+  "(machine_create with fork) for each, rather than cloning and installing on every new machine. " +
+  "Name machines for the thread's work, not one step of it. Every committing bash call " +
   "snapshots the machine's files. Before finishing a task, save any results you still need and use machine_spin_down " +
   "on machines whose work is complete and that have no service or job still needed by the user or another agent. " +
   "Keep machines running and attached for user-requested dev servers, HMR, previews and ongoing work, including " +
