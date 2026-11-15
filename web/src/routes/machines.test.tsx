@@ -234,20 +234,9 @@ test("macOS creates inherit project capabilities unless explicitly cleared", asy
   expect(api.find("POST", "/v1/machines")[0].body).toMatchObject({ environment: { kind: "macos" }, capabilities: [] });
 });
 
-test("project defaults are saved separately and thread machines can be kept", async () => {
-  const api = setup({
-    "GET /v1/projects/:project/machine-defaults": { environment: { kind: "macos" }, capabilities: ["xcode"] },
-    "PUT /v1/projects/:project/machine-defaults": { environment: { kind: "macos" }, capabilities: ["xcode", "ios-simulator"] },
-    "PUT /v1/machines/:id/retention": { ...attached, retained: true },
-  });
+test("thread machines can be kept", async () => {
+  const api = setup({ "PUT /v1/machines/:id/retention": { ...attached, retained: true } });
   renderApp("/machines?project=p1");
-  fireEvent.click(await screen.findByRole("button", { name: "Machine defaults" }));
-  const dialog = await screen.findByRole("dialog");
-  const caps = await within(dialog).findByRole("textbox", { name: "Default capabilities" });
-  fireEvent.change(caps, { target: { value: "xcode, ios-simulator" } });
-  fireEvent.click(within(dialog).getByRole("button", { name: "Save defaults" }));
-  await waitFor(() => expect(api.find("PUT", "/v1/projects/p1/machine-defaults")).toHaveLength(1));
-  expect(api.find("PUT", "/v1/projects/p1/machine-defaults")[0].body).toEqual({ environment: { kind: "macos" }, capabilities: ["xcode", "ios-simulator"] });
   const row = await screen.findByTestId("machine-auth-repro");
   fireEvent.click(within(row).getByRole("button", { name: "Keep after archive" }));
   await waitFor(() => expect(api.find("PUT", "/v1/machines/m1/retention")).toHaveLength(1));

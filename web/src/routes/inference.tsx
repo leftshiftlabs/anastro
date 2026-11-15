@@ -5,6 +5,7 @@ import { ApiError, api, call, errorMessage } from "@/api/client";
 import { inferenceAccountsQuery, inferenceLoginQuery, inferenceUsageQuery, membersQuery, projectInferenceQuery } from "@/api/queries";
 import type { InferenceAccount, InferenceLogin, Org, Project, TestResult, UsageEntry } from "@/api/types";
 import { Confirm } from "@/components/confirm";
+import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { Choice, CodeBox, CopyButton, Meter } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { ErrorOrStepUp, inlineStepUp } from "@/components/step-up";
@@ -96,7 +97,9 @@ function Inference({ org }: { org: Org }) {
       {accounts.isSuccess && (accounts.data.length > 0 || (usage.data ?? []).length > 0) && (
         <Usage accounts={accounts.data} entries={usage.data} error={usage.error} all={all} setAll={admin ? setAll : undefined} />
       )}
-      {accounts.isSuccess && <MachineTokens />}
+      {accounts.isSuccess && (
+        <ProjectSettingsLinks description="Each project decides in its settings whether agents inside its machines may use these accounts with a machine token. Off until a project owner turns it on." />
+      )}
       {!admin && list.length > 0 && (
         <p className="px-4 text-xs text-muted-foreground">Owners and admins of {org.name} link, re-authenticate and remove accounts.</p>
       )}
@@ -105,19 +108,15 @@ function Inference({ org }: { org: Org }) {
   );
 }
 
-/** Per project: agents inside its machines may call the gateway with a machine token (§17.4). */
-function MachineTokens() {
-  const { projects } = useCurrent();
-  if (projects.length === 0) return null;
+/** A project's machine tokens (§17.4): agents inside its machines may call the gateway. */
+export function MachineTokens({ project }: { project: Project }) {
   return (
     <SettingsSection
       title="Agents in machines"
       icon={<Cpu className="size-4 text-muted-foreground" />}
-      description="Let agents you run inside a project's machines use these accounts. Each machine gets OPENAI_API_KEY and ANTHROPIC_API_KEY, a token that works only from inside it, with base URLs to the gateway. Off until a project owner turns it on."
+      description="Let agents you run inside this project's machines use the org's inference accounts. Each machine gets OPENAI_API_KEY and ANTHROPIC_API_KEY, a token that works only from inside it, with base URLs to the gateway."
     >
-      {projects.map((p) => (
-        <MachineTokensRow key={p.id} project={p} />
-      ))}
+      <MachineTokensRow project={project} />
     </SettingsSection>
   );
 }
@@ -141,7 +140,7 @@ function MachineTokensRow({ project }: { project: Project }) {
         : undefined;
   return (
     <SettingsRow
-      title={project.display_name}
+      title="Machine tokens"
       description={description}
       data-testid={`machine-tokens-${project.name}`}
       control={

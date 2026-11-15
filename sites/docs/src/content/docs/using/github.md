@@ -10,7 +10,8 @@ accounts, each project picks the repositories it uses, and machines get a token 
 at a time, minted when git asks and gone within the hour. No long-lived GitHub credential is ever in
 a machine.
 
-All of it is in the web UI under **Settings → GitHub**, and in `anastroctl github`.
+The app and its installations are in the web UI under **Settings → GitHub**, and each project's
+repositories are in its own settings; both are also in `anastroctl github` and `anastroctl project repo`.
 
 ## Register the app
 
@@ -65,10 +66,13 @@ links the installation: **Settings → GitHub** lists installations no org has, 
 
 ## Give a project its repositories
 
-A project owner picks repositories from the org's installations, read-only or read-write, under
-**Repositories** in **Settings → GitHub**, or:
+A project owner picks repositories from the org's installations, read-only or read-write. In the
+web UI, open the project's menu in the sidebar, choose **Project settings**, and under
+**Repositories** use **Add repository**: it lists what the org's installations cover. If a
+repository is missing, add it to the installation on GitHub. Or:
 
 ```sh
+anastroctl project repo --project api available          # what the installations cover
 anastroctl project repo --project api add acme/api --write
 anastroctl project repo --project api add acme/docs
 anastroctl project repo --project api                  # list them

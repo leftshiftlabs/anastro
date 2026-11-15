@@ -52,16 +52,14 @@ const configured = {
   "GET /v1/orgs/:org/git": git,
 };
 
-test("shows the app, the org's installations and each project's repositories", async () => {
+test("shows the app, the org's installations and links to each project's repositories", async () => {
   fakeApi(configured);
   renderApp("/settings/github");
   expect(await screen.findByTestId("github-app")).toHaveTextContent("Anastro acme");
   expect(screen.getByTestId("github-app")).toHaveTextContent("commits as anastro-acme[bot]");
   expect(await screen.findByTestId("installation-acme")).toHaveTextContent("Organization · selected repositories");
   expect(await screen.findByTestId("unclaimed-stray")).toHaveTextContent("No org");
-  const repos = await screen.findByRole("list", { name: `${ios.name} repositories` });
-  expect(repos).toHaveTextContent("acme/ios");
-  expect(repos).toHaveTextContent("Read-write");
+  expect(screen.getByRole("link", { name: `${ios.name} settings` })).toHaveAttribute("href", `/projects/${ios.id}/settings`);
   // Your own account is on Settings → Account.
   expect(screen.queryByRole("button", { name: "Link GitHub account" })).toBeNull();
 });
@@ -173,7 +171,7 @@ test("removing the app requires confirmation and allows creating a replacement",
   const { queryClient } = renderApp("/settings/github");
   queryClient.setQueryData(["project", "other", "repos"], [{ repo: "acme/old" }]);
   const row = await screen.findByTestId("github-app");
-  await screen.findByRole("list", { name: `${ios.name} repositories` });
+  await screen.findByRole("link", { name: `${ios.name} settings` });
   fireEvent.click(within(row).getByRole("button", { name: "Remove" }));
   let dialog = await screen.findByRole("dialog", { name: "Remove Anastro acme?" });
   expect(dialog).toHaveTextContent("everyone's linked GitHub accounts");
@@ -237,25 +235,6 @@ test("an install links to the org it began in", async () => {
   renderApp("/settings/github?installation_id=7&setup_action=install&state=is");
   expect(await screen.findByTestId("github-outcome")).toHaveTextContent("Installed on acme and linked to the org.");
   expect(fake.find("POST", "/v1/orgs/o2/github/installations")[0]!.body).toEqual({ installation_id: 7, state: "is" });
-});
-
-test("a project owner adds and removes repositories", async () => {
-  const fake = fakeApi({
-    ...configured,
-    "POST /v1/projects/:project/repos": (c: Call) => ({ ...(c.body as object), installation_id: 7, added_at: "2026-01-04T00:00:00Z" }),
-    "DELETE /v1/projects/:project/repos/:owner/:name": undefined,
-  });
-  renderApp("/settings/github");
-  const row = await screen.findByTestId(`repos-${ios.name}`);
-  const input = within(row).getByRole("textbox", { name: `Add a repository to ${ios.name}` });
-  fireEvent.change(input, { target: { value: "acme/web" } });
-  fireEvent.click(within(row).getByRole("switch", { name: "Read-write" }));
-  fireEvent.click(within(row).getByRole("button", { name: "Add" }));
-  await waitFor(() => expect(fake.find("POST", "/v1/projects/p2/repos")[0]?.body).toEqual({ repo: "acme/web", write: false }));
-
-  fireEvent.click(await within(row).findByRole("button", { name: "Remove acme/ios" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
-  await waitFor(() => expect(fake.find("DELETE", "/v1/projects/p2/repos/acme/ios")).toHaveLength(1));
 });
 
 test("says how to turn GitHub on when the cluster has it off", async () => {

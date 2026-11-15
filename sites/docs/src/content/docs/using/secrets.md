@@ -62,8 +62,8 @@ mode = "0600"
 
 ## Bind secrets to a project
 
-A project owner binds each name to a field of a 1Password item. In **Settings → Secrets**, **Bind
-secret** on the project (or **Bind** beside a name a machine asked for) lets you pick a vault, an
+A project owner binds each name to a field of a 1Password item. In the project's settings (its
+menu in the sidebar → **Project settings**), **Bind secret** under **Secrets** (or **Bind** beside a name a machine asked for) lets you pick a vault, an
 item and one of its fields, by name; values are never shown. From a terminal, browse names and
 references to find it:
 
@@ -75,7 +75,7 @@ anastroctl project secret list --project api       # bindings, when each was las
 anastroctl project secret unbind --project api STRIPE_KEY
 ```
 
-`project secret list` and **Settings → Secrets** also show names a machine asked for that nothing is bound
+`project secret list` and the project's settings also show names a machine asked for that nothing is bound
 to ("this project needs …"). A machine also gets every binding in its project that its
 `.dwfs.toml` doesn't declare, as an environment variable of that name.
 
@@ -87,7 +87,7 @@ to ("this project needs …"). A machine also gets every binding in its project 
 
 ## Approve a machine's use
 
-Machines waiting for approval show in **Settings → Secrets**, with **Approve** and **Deny**. From
+Machines waiting for approval show in the project's settings, with **Approve** and **Deny**. From
 the CLI:
 
 ```sh
@@ -140,7 +140,7 @@ The value is scrubbed from the machine's output from that moment. The new item i
 `<project> · <NAME>` and tagged with the project, machine and thread.
 
 Whether agents may save, and whether each save needs approval (the default), is a project setting:
-**Agents save secrets** on the project in **Settings → Secrets**, where saves waiting for approval
+**Agents save secrets** under **Secrets** in the project's settings, where saves waiting for approval
 show with the command that made them and **Save to 1Password**, **Change** (to save it under another
 name or into another vault) or **Reject**. Or:
 

@@ -7,7 +7,6 @@ import { useMachineAction } from "@/api/machines";
 import { hostsQuery, machinesQuery, membersQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Machine, MachineState, Project } from "@/api/types";
 import { MachineActions } from "@/components/machine";
-import { MachineDefaults } from "@/components/machine-defaults";
 import { NewMachine } from "@/components/new-machine";
 import { Choice, PageHeader } from "@/components/page";
 import { PlacementNotice } from "@/components/placement";
@@ -65,7 +64,6 @@ export function Machines({ search, setSearch }: { search: MachinesSearch; setSea
   return (
     <>
       <PageHeader title="Machines" context={project ? project.display_name : org ? `all of ${org.name}` : undefined}>
-        {(project ?? current) && <MachineDefaults project={(project ?? current)!} />}
         <NewMachine projects={projects} project={project ?? current} />
         <TerminalDrawerToggle />
       </PageHeader>

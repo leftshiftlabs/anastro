@@ -24,6 +24,7 @@ import {
   PlusIcon,
   SearchIcon,
   ServerIcon,
+  Settings2Icon,
   SettingsIcon,
   ShieldQuestionIcon,
   SquarePenIcon,
@@ -372,6 +373,9 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
               <MenuPopup align="end">
                 <MenuItem onClick={() => setRenaming(project.display_name)}>
                   <PencilIcon /> Rename project
+                </MenuItem>
+                <MenuItem onClick={() => void navigate({ to: "/projects/$projectId/settings", params: { projectId: project.id } })}>
+                  <Settings2Icon /> Project settings
                 </MenuItem>
                 <MenuSeparator />
                 <MenuItem variant="destructive" onClick={() => setDeleting(true)}>

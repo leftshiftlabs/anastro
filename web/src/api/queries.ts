@@ -319,6 +319,21 @@ export const projectReposQuery = (project: string) =>
     retry: false,
   });
 
+export const availableReposQuery = (project: string) =>
+  queryOptions({
+    queryKey: ["project", project, "repos", "available"],
+    queryFn: () => call(api.GET("/v1/projects/{project}/repos/available", { params: { path: { project } } })),
+    retry: false,
+    staleTime: 60_000,
+  });
+
+export const projectMembersQuery = (project: string) =>
+  queryOptions({
+    queryKey: ["project", project, "members"],
+    queryFn: () => call(api.GET("/v1/projects/{project}/members", { params: { path: { project } } })),
+    retry: false,
+  });
+
 // 1Password (§19.4): the org's connections and your personal ones, and the
 // binding picker's items and fields (names and references, never values).
 export const opConnectionsQuery = (org: string) =>

@@ -137,7 +137,8 @@ anastroctl inference token revoke <id>
 ## Agents inside machines
 
 A project can let programs inside its machines use the gateway too, for an agent you run in a
-terminal. A project owner turns it on under **Settings → Inference → Agents in machines**, or:
+terminal. A project owner turns it on under **Agents in machines** in the project's settings (its menu in the
+sidebar → **Project settings**), or:
 
 ```sh
 anastroctl project set --project <project> --machine-tokens true

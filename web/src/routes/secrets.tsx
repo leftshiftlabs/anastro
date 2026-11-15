@@ -1,15 +1,16 @@
 // Settings → Secrets, after T3 Code's SecretsSettings (MIT; see
 // THIRD_PARTY_NOTICES.md): the org's 1Password connections and your
-// personal ones (§19.4), and for each project its secret bindings (§19.5),
-// the names its machines asked for that aren't bound, the machines waiting
-// for a binding's approval, and what agents saved (§19.7). Never values.
+// personal ones (§19.4). Each project's secret bindings (§19.5), the names its
+// machines asked for that aren't bound, the machines waiting for a binding's
+// approval, and what agents saved (§19.7) are in its settings. Never values.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Link2, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
-import { opConnectionsQuery, opItemQuery, opItemsQuery, orgsQuery, projectsQuery } from "@/api/queries";
+import { opConnectionsQuery, opItemQuery, opItemsQuery } from "@/api/queries";
 import type { BindingApproval, OpConnection, Org, Project, ProjectSecrets as Secrets, SecretSave } from "@/api/types";
 import { Confirm } from "@/components/confirm";
+import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { Choice, CodeBox } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { ErrorOrStepUp, inlineStepUp } from "@/components/step-up";
@@ -36,15 +37,6 @@ const NO_VAULT = "-";
 
 export function SecretSettings() {
   const { org } = useCurrent();
-  const projects = useQuery(projectsQuery);
-  const orgs = useQuery(orgsQuery).data ?? [];
-  // Every project you can see, the current org's first.
-  const shown = (projects.data ?? [])
-    .flatMap((p) => {
-      const o = orgs.find((o) => o.id === p.org_id);
-      return o ? [{ project: p, org: o }] : [];
-    })
-    .sort((a, b) => Number(b.org.id === org?.id) - Number(a.org.id === org?.id));
   return (
     <SettingsPage title="Secrets">
       {org ? (
@@ -54,21 +46,7 @@ export function SecretSettings() {
           <SettingsLoading />
         </SettingsSection>
       )}
-      {projects.isPending ? (
-        <SettingsSection title="Projects">
-          <SettingsLoading />
-        </SettingsSection>
-      ) : projects.isError ? (
-        <SettingsSection title="Projects">
-          <SettingsEmpty>{errorMessage(projects.error)}</SettingsEmpty>
-        </SettingsSection>
-      ) : shown.length === 0 ? (
-        <SettingsSection title="Projects">
-          <SettingsEmpty>No projects yet.</SettingsEmpty>
-        </SettingsSection>
-      ) : (
-        shown.map(({ project, org: o }) => <ProjectSecrets key={project.id} org={o} project={project} current={o.id === org?.id} />)
-      )}
+      <ProjectSettingsLinks description="Each project binds its own secrets, approves machines' requests and decides whether agents save new ones, in its settings." />
     </SettingsPage>
   );
 }
@@ -340,7 +318,8 @@ function VaultsDialog({ org, connection: c, onClose }: { org: Org; connection: O
   );
 }
 
-function ProjectSecrets({ org, project, current }: { org: Org; project: Project; current: boolean }) {
+/** A project's secret bindings, approvals and agents' saves (§19.5–§19.7). */
+export function ProjectSecrets({ org, project }: { org: Org; project: Project }) {
   const qc = useQueryClient();
   const connections = useQuery(opConnectionsQuery(org.id)).data ?? [];
   const path = { params: { path: { project: project.id } } };
@@ -367,7 +346,8 @@ function ProjectSecrets({ org, project, current }: { org: Org; project: Project;
   return (
     <>
       <SettingsSection
-        title={current ? project.display_name : `${org.name} / ${project.display_name}`}
+        title="Secrets"
+        icon={<KeyRound className="size-4 text-muted-foreground" />}
         description={pending.length ? `${pending.length} waiting for approval` : undefined}
         headerAction={
           <Button size="xs" variant="outline" disabled={connections.length === 0} onClick={() => setBinding({ name: "" })}>
@@ -408,7 +388,7 @@ function ProjectSecrets({ org, project, current }: { org: Org; project: Project;
             {secrets.data.bindings.length === 0 && secrets.data.needed.length === 0 && pending.length === 0 && (
               <SettingsEmpty>
                 {connections.length === 0
-                  ? `No secrets bound. Connect 1Password${current ? " above" : ` for ${org.name}`} to bind some.`
+                  ? `No secrets bound. Connect 1Password for ${org.name} in Settings → Secrets to bind some.`
                   : "No secrets bound or asked for."}
               </SettingsEmpty>
             )}

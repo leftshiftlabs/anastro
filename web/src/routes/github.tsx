@@ -1,6 +1,6 @@
-// Settings → GitHub (§19.1): the cluster's GitHub App, the org's
-// installations of it, and which repositories each project's machines may
-// clone and push. Your own linked account is on Settings → Account. GitHub
+// Settings → GitHub (§19.1): the cluster's GitHub App and the org's
+// installations of it; each project picks its repositories in its own
+// settings. Your own linked account is on Settings → Account. GitHub
 // sends the browser back here from the app's manifest flow and an install.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
@@ -12,11 +12,11 @@ import {
   githubAppQuery,
   orgInstallationsQuery,
   gitSettingsQuery,
-  projectReposQuery,
   whoamiQuery,
 } from "@/api/queries";
-import type { GitSettings as Git, GithubApp, GithubInstallation, Org, Project } from "@/api/types";
+import type { GitSettings as Git, GithubApp, GithubInstallation, Org } from "@/api/types";
 import { Confirm } from "@/components/confirm";
+import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { Choice, CodeBox } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { ErrorOrStepUp } from "@/components/step-up";
@@ -68,7 +68,7 @@ export function GithubSettings() {
           {app.data && org && (
             <>
               <Installations org={org} app={app.data} clusterAdmin={clusterAdmin} />
-              <Repositories org={org} />
+              <ProjectSettingsLinks description="Each project picks the repositories its machines can clone and push to from these installations, in its settings." />
             </>
           )}
         </>
@@ -540,109 +540,6 @@ function Installations({ org, app, clusterAdmin }: { org: Org; app: GithubApp; c
           />
         ))}
     </SettingsSection>
-  );
-}
-
-function Repositories({ org }: { org: Org }) {
-  const { projects } = useCurrent();
-  const inOrg = projects.filter((p) => p.org_id === org.id);
-  return (
-    <SettingsSection
-      title="Repositories"
-      icon={<GitBranch className="size-4 text-muted-foreground" />}
-      description="What each project's machines can clone, and push to when it's read-write. Project owners choose them from the installations above."
-    >
-      {inOrg.length === 0 ? <SettingsEmpty>No projects in {org.name} yet.</SettingsEmpty> : inOrg.map((p) => <ProjectRepos key={p.id} project={p} />)}
-    </SettingsSection>
-  );
-}
-
-function ProjectRepos({ project }: { project: Project }) {
-  const qc = useQueryClient();
-  const repos = useQuery(projectReposQuery(project.id));
-  const [repo, setRepo] = useState("");
-  const [write, setWrite] = useState(true);
-  const key = projectReposQuery(project.id).queryKey;
-  const add = useMutation({
-    mutationFn: () => call(api.POST("/v1/projects/{project}/repos", { params: { path: { project: project.id } }, body: { repo: repo.trim(), write } })),
-    onSuccess: () => {
-      setRepo("");
-      void qc.invalidateQueries({ queryKey: key });
-    },
-  });
-  const remove = useMutation({
-    mutationFn: (full: string) => {
-      const [owner, name] = full.split("/");
-      return call(api.DELETE("/v1/projects/{project}/repos/{owner}/{name}", { params: { path: { project: project.id, owner: owner!, name: name! } } }));
-    },
-    onSuccess: () => void qc.invalidateQueries({ queryKey: key }),
-    onError: report("Removing the repository"),
-  });
-  const valid = /^[\w.-]+\/[\w.-]+$/.test(repo.trim());
-  return (
-    <SettingsRow title={project.name} data-testid={`repos-${project.name}`}>
-      <div className="mt-2 space-y-2">
-        {repos.isPending ? (
-          <Spinner />
-        ) : repos.isError ? (
-          <p className="text-xs text-muted-foreground">{errorMessage(repos.error)}</p>
-        ) : repos.data.length === 0 ? (
-          <p className="text-xs text-muted-foreground">No repositories: its machines can't reach GitHub.</p>
-        ) : (
-          <ul className="space-y-1" aria-label={`${project.display_name} repositories`}>
-            {repos.data.map((r) => (
-              <li key={r.repo} className="flex items-center gap-2 text-sm">
-                <span className="truncate font-mono">{r.repo}</span>
-                <Badge variant={r.write ? "info" : "outline"} size="sm">
-                  {r.write ? "Read-write" : "Read-only"}
-                </Badge>
-                <span className="text-xs text-muted-foreground">added {ago(r.added_at)}</span>
-                <Confirm
-                  title={`Remove ${r.repo} from ${project.display_name}?`}
-                  description="Machines' next git requests for it fail, and the tokens they hold for it are revoked."
-                  action="Remove"
-                  onConfirm={() => remove.mutate(r.repo)}
-                  trigger={
-                    <Button size="icon-xs" variant="ghost-destructive" className="ms-auto" aria-label={`Remove ${r.repo}`}>
-                      <Trash2 />
-                    </Button>
-                  }
-                />
-              </li>
-            ))}
-          </ul>
-        )}
-        <form
-          className="flex flex-wrap items-center gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (valid) add.mutate();
-          }}
-        >
-          <Input
-            aria-label={`Add a repository to ${project.display_name}`}
-            font="mono"
-            size="sm"
-            className="w-64"
-            placeholder="owner/name"
-            value={repo}
-            onChange={(e) => {
-              setRepo(e.target.value);
-              add.reset();
-            }}
-          />
-          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Switch size="sm" aria-label="Read-write" checked={write} onCheckedChange={setWrite} />
-            Read-write
-          </label>
-          <Button size="xs" type="submit" variant="outline" disabled={!valid || add.isPending}>
-            {add.isPending && <Spinner />}
-            Add
-          </Button>
-        </form>
-        {add.isError && <ErrorOrStepUp error={add.error} retry={() => add.mutate()} />}
-      </div>
-    </SettingsRow>
   );
 }
 

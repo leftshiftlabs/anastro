@@ -25,6 +25,7 @@ import { InferenceSettings } from "./routes/inference";
 import { McpSettings, type McpSearch } from "./routes/mcp";
 import { MemberSettings } from "./routes/members";
 import { OrgSettings } from "./routes/org";
+import { ProjectSettings } from "./routes/project-settings";
 import {
   AccountSettings,
   ArchivedThreadSettings,
@@ -126,6 +127,16 @@ const projectRoute = createRoute({
     const { projectId } = projectRoute.useParams();
     const project = useProject(projectId);
     return project ? <NewThread project={project} /> : <Loading />;
+  },
+});
+
+const projectSettingsRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/projects/$projectId/settings",
+  component: function ProjectSettingsPage() {
+    const { projectId } = projectSettingsRoute.useParams();
+    const project = useProject(projectId);
+    return project ? <ProjectSettings key={project.id} project={project} /> : <Loading />;
   },
 });
 
@@ -241,6 +252,7 @@ const routeTree = rootRoute.addChildren([
     newThreadLinkRoute,
     oneOffRoute,
     projectRoute,
+    projectSettingsRoute,
     threadRoute,
     machinesRoute,
     fleetRoute,

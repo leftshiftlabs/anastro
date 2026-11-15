@@ -57,9 +57,8 @@ anastroctl project member --project api remove alice
 A project's members must be members of its org. Removing someone from the org removes them from its
 projects.
 
-:::note[Not yet]
-Managing project members in the web UI. Use `anastroctl project member list --project <project>`.
-:::
+In the web UI, a project's members are under **Members** in its settings (its menu in the sidebar →
+**Project settings**), where owners add org members, change roles and remove people.
 
 ## Invite people
 

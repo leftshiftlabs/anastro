@@ -980,6 +980,7 @@ anastroctl project repo [OPTIONS] [COMMAND]
 | Command | Description |
 | --- | --- |
 | [`list`](#anastroctl-project-repo-list) | The project's repositories (the default). |
+| [`available`](#anastroctl-project-repo-available) | What the org's installations cover, which the project can add. |
 | [`add`](#anastroctl-project-repo-add) | Add `owner/repo` from the org's installations. |
 | [`remove`](#anastroctl-project-repo-remove) | Remove a repository; credentials minted for it are revoked. |
 
@@ -993,6 +994,18 @@ The project's repositories (the default).
 
 ```sh
 anastroctl project repo list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project repo available
+
+What the org's installations cover, which the project can add.
+
+```sh
+anastroctl project repo available [OPTIONS]
 ```
 
 | Option | Description |
@@ -2796,6 +2809,7 @@ anastroctl cluster bundle [OPTIONS] <COMMAND>
 | [`init`](#anastroctl-cluster-bundle-init) | Generate the cluster's own secrets the bundle lacks. |
 | [`renew-etcd`](#anastroctl-cluster-bundle-renew-etcd) | Renew etcd peer certificates under the cluster CA. Unseal each node afterwards. |
 | [`etcd-ca`](#anastroctl-cluster-bundle-etcd-ca) | Roll the etcd CA in stages; unseal every node between stages. |
+| [`rotate-garage`](#anastroctl-cluster-bundle-rotate-garage) | Rotate every Garage credential and advance its anti-replay generation. |
 | [`set`](#anastroctl-cluster-bundle-set) | Set a secret, from stdin or a prompt. |
 | [`list`](#anastroctl-cluster-bundle-list) | Secret paths in the bundle. Never values. |
 | [`delete`](#anastroctl-cluster-bundle-delete) | Remove a secret. |
@@ -2830,6 +2844,16 @@ anastroctl cluster bundle etcd-ca [OPTIONS] <PHASE>
 | Argument | Description |
 | --- | --- |
 | `<PHASE>` | One of `prepare`, `activate`, `finish`. |
+
+## anastroctl cluster bundle rotate-garage
+
+Rotate every Garage credential and advance its anti-replay generation.
+
+Commit the bundle, then unseal all storage nodes promptly. Garage S3 keys overlap for at most five minutes; RPC rotation can briefly pause replicated writes until a quorum has the new secret.
+
+```sh
+anastroctl cluster bundle rotate-garage [OPTIONS]
+```
 
 ## anastroctl cluster bundle set
 
