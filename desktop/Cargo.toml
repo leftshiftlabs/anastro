@@ -70,6 +70,9 @@ tempfile = "3"
 # As the main workspace patches them (../Cargo.toml).
 netwatch = { path = "../crates/netwatch" }
 zerofs_nfsserve = { path = "../crates/nfsserve" }
+# i18n-config 0.4.8 uses the archived basic-toml crate. Upstream replaced it
+# with toml after RUSTSEC-2026-0374; pin that unreleased fix until it ships.
+i18n-config = { git = "https://github.com/kellpossible/cargo-i18n.git", rev = "2ce7b1dfe9a8cc224288bf50cbc2a67a6de863c4" }
 
 [profile.release]
 lto = true
