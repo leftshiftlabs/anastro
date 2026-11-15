@@ -7,13 +7,15 @@ use anastro_api::dwfs::{DwfsState, ThreadLinks};
 use anastro_api::dwfs_app;
 use anastro_api_types::dwfs::{LeaseMode, TempCredentials};
 use anastro_db::{Db, PgPool};
+use anastro_dwfs_engine::crypto::{Key32, MetaKeys};
+use anastro_dwfs_engine::snapshot::{RefManifest, RootRef, SnapshotBody};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use dwfs_control::catalog::{self, LeaseTiming};
-use dwfs_control::ids::SnapshotId;
-use dwfs_control::store::{Credentials, Presigned};
+use dwfs_control::ids::{SnapshotId, snapshot_key};
+use dwfs_control::store::{Credentials, MemoryStore, Presigned};
 use dwfs_control::token::{self, LeaseSigner};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -22,6 +24,31 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 struct ExactCredentials;
+
+fn snapshot_object(parent: Option<&SnapshotId>, epoch: i64, seed: u8) -> (SnapshotId, Vec<u8>) {
+    let body = SnapshotBody {
+        root: RootRef {
+            id: anastro_dwfs_engine::ids::NodeId([seed; 32]),
+            loc: None,
+        },
+        next_ino: 2,
+        sealed_at_ns: 0,
+        org: Uuid::nil(),
+        lineage: Uuid::nil(),
+        branch: None,
+        prefetch: Vec::new(),
+    };
+    let parent = parent.map(|id| id.as_str().parse().unwrap());
+    let meta = MetaKeys::new(&Key32::from_bytes([7; 32]));
+    let (id, bytes) = anastro_dwfs_engine::snapshot::build(
+        &meta,
+        parent,
+        epoch as u64,
+        &RefManifest::default(),
+        &body,
+    );
+    (id.to_hex().parse().unwrap(), bytes)
+}
 
 #[async_trait::async_trait]
 impl Credentials for ExactCredentials {
@@ -79,12 +106,13 @@ async fn call(
 async fn runners_lease_commit_and_locate(pool: PgPool) {
     let db = Db::from(pool.clone());
     let signer = Arc::new(LeaseSigner::new(SecretKey::generate()));
+    let store = Arc::new(MemoryStore::new());
     let app = dwfs_app(DwfsState {
         db: db.clone(),
         signer: Some(signer.clone()),
         timing: LeaseTiming::default(),
         credentials: None,
-        store: None,
+        store: Some(store.clone()),
         links: None,
     });
     let runner = SecretKey::generate().public();
@@ -175,7 +203,8 @@ async fn runners_lease_commit_and_locate(pool: PgPool) {
     let lease_id = lease["id"].as_str().unwrap().to_owned();
 
     // The head CAS: ok, then a stale parent conflicts.
-    let s1 = SnapshotId::of(b"s1");
+    let (s1, bytes) = snapshot_object(None, 1, 1);
+    store.insert_at(&snapshot_key(org, &s1), bytes, OffsetDateTime::now_utc());
     let commit = |snap: &SnapshotId, parent: Option<&SnapshotId>| {
         json!({
             "lease": lease_id,
@@ -199,7 +228,8 @@ async fn runners_lease_commit_and_locate(pool: PgPool) {
         (StatusCode::OK, Some("ok")),
         "{r}"
     );
-    let s2 = SnapshotId::of(b"s2");
+    let (s2, bytes) = snapshot_object(None, 1, 2);
+    store.insert_at(&snapshot_key(org, &s2), bytes, OffsetDateTime::now_utc());
     let (_, r) = call(
         &app,
         Method::POST,
@@ -334,11 +364,13 @@ async fn read_only_api_rechecks_expiry_and_revocation(pool: PgPool) {
     let ws = catalog::create_workspace(&mut db.write().await.unwrap(), org, "ro-api")
         .await
         .unwrap();
-    let snapshot = SnapshotId::of(b"ro-api");
+    let (snapshot, bytes) = snapshot_object(None, 1, 3);
+    let verified = dwfs_control::format::SnapshotObject::decode(&bytes).unwrap();
     sqlx::query(
         "insert into dwfs.snapshots \
-         (id, org_id, lineage_id, workspace_id, branch_id, epoch, state, format_version, manifest_key, portable_at) \
-         values ($1, $2, $3, $4, $5, 1, 'portable', '1.0', $6, now())",
+         (id, org_id, lineage_id, workspace_id, branch_id, epoch, state, format_version, manifest_key, portable_at, \
+          verified_at, verified_object_size, verified_object_digest, verified_manifest_digest, verified_body_digest) \
+         values ($1, $2, $3, $4, $5, 1, 'portable', '1.0', $6, now(), now(), $7, $8, $9, $10)",
     )
     .bind(snapshot.as_str())
     .bind(org)
@@ -346,6 +378,10 @@ async fn read_only_api_rechecks_expiry_and_revocation(pool: PgPool) {
     .bind(ws.workspace)
     .bind(ws.branch)
     .bind(format!("o/{org}/snap/{snapshot}"))
+    .bind(verified.object_size as i64)
+    .bind(verified.object_digest)
+    .bind(verified.manifest_digest)
+    .bind(verified.body_digest)
     .execute(&pool)
     .await
     .unwrap();
@@ -472,12 +508,13 @@ async fn read_only_api_rechecks_expiry_and_revocation(pool: PgPool) {
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn commits_write_checkpoint_links(pool: PgPool) {
     let db = Db::from(pool.clone());
+    let store = Arc::new(MemoryStore::new());
     let app = dwfs_app(DwfsState {
         db: db.clone(),
         signer: Some(Arc::new(LeaseSigner::new(SecretKey::generate()))),
         timing: LeaseTiming::default(),
         credentials: None,
-        store: None,
+        store: Some(store.clone()),
         links: Some(Arc::new(ThreadLinks)),
     });
     let runner = SecretKey::generate().public();
@@ -528,7 +565,8 @@ async fn commits_write_checkpoint_links(pool: PgPool) {
     )
     .await;
     let machine = Uuid::now_v7();
-    let s1 = SnapshotId::of(b"s1");
+    let (s1, bytes) = snapshot_object(None, 1, 4);
+    store.insert_at(&snapshot_key(org, &s1), bytes, OffsetDateTime::now_utc());
     let commit = |entry: &str, thread: Uuid| {
         json!({
             "lease": lease["id"],
