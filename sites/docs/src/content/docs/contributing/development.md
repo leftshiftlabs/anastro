@@ -162,7 +162,7 @@ just codegen
 ```
 
 That runs `cargo xtask codegen` (`api/openapi/{cluster,node,dwfs,maintenance}.json`,
-`api/policies/*`, `schema/anastro.config.schema.json`), then the web UI's and the sidecar's
+`api/policies/*`, `schema/anastro.{config,node}.schema.json`), then the web UI's and the sidecar's
 codegen (`web/src/api/cluster.d.ts`, `api/openapi/agents.json`,
 `agents/src/anastrod/cluster.d.ts`). Commit the generated files with the change; CI fails on
 drift.
@@ -211,7 +211,7 @@ web/               the web UI: Vite, React 19, TanStack Router and Query, Tailwi
 agents/            the Pi Durable sidecar (Node, Hono + zod-openapi)
 api/openapi/       committed OpenAPI documents
 api/policies/      Cedar schemas and policies generated from the documents' x-roles
-schema/            JSON Schema for anastro.toml
+schema/            JSON Schemas for anastro.toml and node files
 examples/          config repos: prod (3 control-plane nodes) and single-node
 docs/spec.md       the design spec
 sites/             docs, landing page and brand assets

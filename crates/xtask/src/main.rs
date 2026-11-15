@@ -59,6 +59,10 @@ fn codegen(check: bool) -> anyhow::Result<()> {
             "schema/anastro.config.schema.json",
             json(anastro_config::json_schema())?,
         ),
+        (
+            "schema/anastro.node.schema.json",
+            json(anastro_config::node_json_schema())?,
+        ),
     ];
 
     let mut drift = Vec::new();

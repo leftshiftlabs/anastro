@@ -1,5 +1,11 @@
 # Editor completion/validation for anastro.toml and node files (§16.2).
 [[rule]]
-include = ["**/anastro.toml", "**/nodes/*.toml"]
+include = ["**/anastro.toml"]
 [rule.schema]
 path = "./schema/anastro.config.schema.json"
+
+# Node files are merged onto anastro.toml: the same keys, none required.
+[[rule]]
+include = ["**/nodes/*.toml"]
+[rule.schema]
+path = "./schema/anastro.node.schema.json"

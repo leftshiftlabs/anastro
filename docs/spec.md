@@ -2295,7 +2295,7 @@ anastro/
 ├── web/                          # Vite + React UI
 ├── desktop/                      # the desktop app (Tauri; its own Cargo workspace, §15.6)
 ├── api/openapi/                  # cluster.json, node.json, dwfs.json, agents.json (committed, CI-checked)
-├── schema/anastro.config.schema.json
+├── schema/                       # anastro.config.schema.json, anastro.node.schema.json (node files: same keys, none required)
 ├── nix/
 │   ├── modules/                  # NixOS modules per role + Postgres HA, WAL-G, cloudflared
 │   ├── image/                    # repart, UKI, verity, ISO/PXE/raw
@@ -2303,7 +2303,7 @@ anastro/
 └── docs/
 ```
 
-The TOML schema is generated from the Rust config types and published as JSON Schema so editors (Taplo / Even Better TOML) give autocompletion and inline validation for `anastro.toml`.
+The TOML schema is generated from the Rust config types and published as JSON Schema so editors (Taplo / Even Better TOML) give autocompletion and inline validation for `anastro.toml`, with a second schema for `nodes/<name>.toml`, which merge onto it and so require nothing. `.taplo.toml` maps each to its files.
 
 ### 16.3 Testing
 

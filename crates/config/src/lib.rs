@@ -266,10 +266,31 @@ pub fn merge(base: &mut toml::Table, over: toml::Table) {
     }
 }
 
-/// JSON Schema for `anastro.toml` (and node files), for editor tooling.
+/// JSON Schema for `anastro.toml`, for editor tooling.
 pub fn json_schema() -> serde_json::Value {
     let mut schema =
         serde_json::to_value(schemars::schema_for!(Config)).expect("schema serializes");
     schema["title"] = "anastro.toml".into();
+    schema
+}
+
+/// JSON Schema for `nodes/<name>.toml`. A node file is deep-merged onto
+/// `anastro.toml` ([`merge`]), so it takes the same keys but needs none.
+pub fn node_json_schema() -> serde_json::Value {
+    fn unrequire(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.get("required").is_some_and(|r| r.is_array()) {
+                    o.remove("required");
+                }
+                o.values_mut().for_each(unrequire);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(unrequire),
+            _ => {}
+        }
+    }
+    let mut schema = json_schema();
+    unrequire(&mut schema);
+    schema["title"] = "nodes/<name>.toml".into();
     schema
 }

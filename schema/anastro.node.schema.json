@@ -1,0 +1,1903 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "nodes/<name>.toml",
+  "description": "Effective configuration: `anastro.toml` merged with `nodes/<name>.toml`.",
+  "type": "object",
+  "properties": {
+    "cluster": {
+      "$ref": "#/$defs/Cluster"
+    },
+    "api": {
+      "$ref": "#/$defs/Api",
+      "default": {
+        "public_hostname": null,
+        "ui_hostname": null
+      }
+    },
+    "cloudflare": {
+      "$ref": "#/$defs/Cloudflare",
+      "default": {
+        "enabled": false,
+        "tunnel_token": null,
+        "routes": [],
+        "healthz_watchdog": true
+      }
+    },
+    "iroh": {
+      "$ref": "#/$defs/Iroh",
+      "default": {
+        "relays": [],
+        "run_relay": false
+      }
+    },
+    "network": {
+      "$ref": "#/$defs/Network",
+      "default": {
+        "private": null,
+        "wireguard": {
+          "enabled": false
+        }
+      }
+    },
+    "postgres": {
+      "$ref": "#/$defs/Postgres",
+      "default": {
+        "mode": "auto",
+        "synchronous": "quorum",
+        "max_connections": 200,
+        "memory": "auto",
+        "extensions": [],
+        "upgrade": {
+          "max_write_pause": "5s",
+          "rollback_window": "24h",
+          "auto_cutover": false
+        },
+        "settings": {}
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Store"
+      },
+      "default": {}
+    },
+    "storage_nodes": {
+      "description": "Every node with the `storage` role. Filled in from the node files when\nrendering a node's config, like `network.private.members`: Garage's\nnodes find each other, and every node that uses a `garage` store finds\nits gateways, through them (§12.5).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/StorageNode"
+      }
+    },
+    "backup": {
+      "$ref": "#/$defs/Backup",
+      "default": {
+        "enabled": false,
+        "store": null,
+        "policy": {
+          "base_backup": "daily 03:15",
+          "retain_full": 7,
+          "pitr_window": "7d",
+          "encryption_key": null
+        },
+        "verify": {
+          "enabled": false,
+          "schedule": null
+        }
+      }
+    },
+    "filesystem": {
+      "$ref": "#/$defs/Filesystem",
+      "default": {
+        "enabled": false,
+        "store": null,
+        "pack_size": null,
+        "keys": {
+          "provider": "builtin"
+        },
+        "leases": {
+          "ttl": "60s",
+          "renew_every": "15s",
+          "pause_after": "30s"
+        },
+        "gc": {
+          "schedule": "daily 04:30",
+          "grace": "24h",
+          "delete_after": "7d",
+          "orphan_retention": "30d"
+        },
+        "repack": {
+          "min_live_ratio": 0.5,
+          "small_pack": null
+        },
+        "peers": {
+          "enabled": true,
+          "hedge_after": "50ms"
+        }
+      }
+    },
+    "pidurable": {
+      "$ref": "#/$defs/PiDurable",
+      "default": {
+        "enabled": false,
+        "database": "builtin",
+        "dsn": null,
+        "inline_payload_max": null,
+        "payload_store": null,
+        "compacted_event_retention": null,
+        "rolled_back_retention": null,
+        "steer_grace": null
+      }
+    },
+    "threads": {
+      "$ref": "#/$defs/Threads",
+      "default": {
+        "default_access": "supervised",
+        "archive_after_settled": "14d"
+      }
+    },
+    "machines": {
+      "$ref": "#/$defs/Machines",
+      "default": {
+        "idle_spin_down": "15m",
+        "destroy_after_archive": "7d",
+        "history": {
+          "keep_last": 50,
+          "keep_age": "30d"
+        },
+        "drain": {
+          "parallel": 2,
+          "max_pause": "1s",
+          "timeout": "30m",
+          "on_no_capacity": "wait",
+          "rebalance": true
+        },
+        "nix": {
+          "substituters": [
+            "https://cache.nixos.org"
+          ],
+          "trusted_public_keys": [
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+          ]
+        }
+      }
+    },
+    "inference": {
+      "$ref": "#/$defs/Inference",
+      "default": {
+        "enabled": false,
+        "account_kinds": [],
+        "token_ttl": {},
+        "policy": {
+          "on_limit": "pause",
+          "allow_machine_tokens": false,
+          "default_daily_budget": {}
+        }
+      }
+    },
+    "ui": {
+      "$ref": "#/$defs/Ui",
+      "default": {
+        "enabled": true
+      }
+    },
+    "auth": {
+      "$ref": "#/$defs/Auth",
+      "default": {
+        "passkeys": true,
+        "session_idle": "2h",
+        "session_max": "7d",
+        "step_up": "5m",
+        "api_token_max_ttl": "90d",
+        "trusted_proxies": [],
+        "oidc": [],
+        "cloudflare_access": {
+          "enabled": false,
+          "team_domain": "",
+          "audience": null
+        }
+      }
+    },
+    "integrations": {
+      "$ref": "#/$defs/Integrations",
+      "default": {
+        "github": {
+          "enabled": false,
+          "require_user_access": false
+        },
+        "onepassword": {
+          "enabled": false,
+          "connect_url": ""
+        },
+        "mcp": {
+          "allow_private": false
+        }
+      }
+    },
+    "git": {
+      "$ref": "#/$defs/Git",
+      "default": {
+        "enforce_branch_prefix": false
+      }
+    },
+    "secrets": {
+      "$ref": "#/$defs/Secrets",
+      "default": {
+        "unseal": [],
+        "recipients": [],
+        "store": true
+      }
+    },
+    "observability": {
+      "$ref": "#/$defs/Observability",
+      "default": {
+        "otlp_endpoint": null,
+        "otlp_headers": {}
+      }
+    },
+    "upgrade": {
+      "$ref": "#/$defs/Upgrade",
+      "default": {
+        "image": null,
+        "channel": null,
+        "auto": false,
+        "window": null,
+        "download": {
+          "max_artifact_bytes": 17179869184,
+          "max_release_bytes": 34359738368,
+          "max_manifest_bytes": 1048576,
+          "min_free_bytes": 1073741824,
+          "connect_timeout": "10s",
+          "first_byte_timeout": "30s",
+          "idle_timeout": "30s",
+          "total_timeout": "1h",
+          "max_redirects": 3,
+          "max_concurrent": 2,
+          "max_headers": 64,
+          "max_header_bytes": 32768
+        }
+      }
+    },
+    "node": {
+      "description": "Present only in node files / effective node config.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Node"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "Cluster": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "control_plane": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "operator_keys": {
+          "description": "Public keys (hex, as `anastroctl cluster key operator` prints them) whose\nsignatures nodes accept on new configs (§4.4). Checked against the config a\nnode runs, so a config can rotate them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "Api": {
+      "type": "object",
+      "properties": {
+        "public_hostname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ui_hostname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Cloudflare": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "tunnel_token": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CloudflareRoute"
+          },
+          "default": []
+        },
+        "healthz_watchdog": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "SecretRef": {
+      "description": "Reference to a cluster secret, e.g. \"secret:storage/backups/access_key_id\"",
+      "type": "string",
+      "pattern": "^secret:[a-z0-9_-]+(/[a-z0-9_-]+)*$"
+    },
+    "CloudflareRoute": {
+      "type": "object",
+      "properties": {
+        "hostname": {
+          "type": "string"
+        },
+        "service": {
+          "$ref": "#/$defs/RouteService"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RouteService": {
+      "type": "string",
+      "enum": [
+        "api",
+        "ui"
+      ]
+    },
+    "Iroh": {
+      "type": "object",
+      "properties": {
+        "relays": {
+          "description": "Extra relays not run by control-plane nodes, e.g. fallback hosts with\n`roles = [\"relay\"]` (§11.3).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "run_relay": {
+          "description": "Every control-plane node runs `anastrod relay`, reachable at its\n`node.iroh.relay_url` (§11.3).",
+          "type": "boolean",
+          "default": false
+        },
+        "control_plane_relays": {
+          "description": "Each control-plane node's `node.iroh.relay_url`. Filled in from the\nnode files when rendering a node's config, like\n`network.private.members`: a worker's host agent reaches the control\nplane through them (§11.4).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Network": {
+      "type": "object",
+      "properties": {
+        "private": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrivateNetwork"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wireguard": {
+          "$ref": "#/$defs/Wireguard",
+          "default": {
+            "enabled": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PrivateNetwork": {
+      "type": "object",
+      "properties": {
+        "cidr": {
+          "type": "string"
+        },
+        "members": {
+          "description": "Each control-plane node's private address. Filled in from the node files\nwhen rendering a node's config: a node receives only its own config, but\netcd, Patroni and `apid` need to reach every member.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Wireguard": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "Postgres": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/PostgresMode",
+          "default": "auto"
+        },
+        "synchronous": {
+          "$ref": "#/$defs/SyncMode",
+          "default": "quorum"
+        },
+        "max_connections": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 200
+        },
+        "memory": {
+          "type": "string",
+          "default": "auto"
+        },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "upgrade": {
+          "$ref": "#/$defs/PostgresUpgrade",
+          "default": {
+            "max_write_pause": "5s",
+            "rollback_window": "24h",
+            "auto_cutover": false
+          }
+        },
+        "settings": {
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "PostgresMode": {
+      "type": "string",
+      "enum": [
+        "single",
+        "ha",
+        "auto"
+      ]
+    },
+    "SyncMode": {
+      "type": "string",
+      "enum": [
+        "off",
+        "quorum",
+        "all"
+      ]
+    },
+    "PostgresUpgrade": {
+      "type": "object",
+      "properties": {
+        "max_write_pause": {
+          "type": "string"
+        },
+        "rollback_window": {
+          "type": "string"
+        },
+        "auto_cutover": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Store": {
+      "description": "A named object store (§12.1), referenced by `backup.store`,\n`filesystem.store` and `pidurable.payload_store`.",
+      "type": "object",
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/StoreProvider"
+        },
+        "account_id": {
+          "description": "`r2`: the Cloudflare account the bucket is in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bucket": {
+          "description": "`r2`, `s3`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prefix": {
+          "description": "`r2`, `s3`: every object goes under it, e.g. `pg/`. Ends with `/`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "`s3`: the service endpoint, e.g. `https://s3.us-east-1.amazonaws.com`\n(default: AWS's for `region`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "description": "`s3`: the bucket's region (default `us-east-1`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path_style": {
+          "description": "`s3`: address the bucket in the path (`<endpoint>/<bucket>/…`) rather\nthan the host name. Default true, which Garage, SeaweedFS and MinIO\nneed; AWS takes either.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sts_role_arn": {
+          "description": "`s3`: the role runners' read-only credentials are minted from, with\nSTS `AssumeRole` and a session policy (§12.3). Required for the\nworkspaces store.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Directory for `provider = \"local\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "access_key_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "secret_access_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "temp_credentials": {
+          "description": "How runners' read-only credentials are minted (§12.3).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TempCredentials"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "replication": {
+          "description": "`garage`: copies of every object, each in another storage node's zone\n(§12.5). Default 3.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "org_quota_bytes": {
+          "description": "`garage`: stored bytes each organization may own. Default 100 GiB.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "read_only": {
+          "description": "Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the\nstore it copied from. No feature may use it.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StoreProvider": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "r2",
+            "s3",
+            "local"
+          ]
+        },
+        {
+          "description": "Garage on the cluster's `storage` nodes, behind Anastro's gateway\n(§12.5).",
+          "type": "string",
+          "const": "garage"
+        }
+      ]
+    },
+    "TempCredentials": {
+      "type": "object",
+      "properties": {
+        "api_token": {
+          "description": "`r2`: a Cloudflare API token that may create R2 temporary access\ncredentials for the bucket.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_ttl": {
+          "description": "The longest a runner's credentials last, however long its lease.",
+          "type": "string",
+          "default": "1h"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StorageNode": {
+      "description": "A node with the `storage` role, as other nodes see it (§12.5).",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "Its private address, the first of its first interface's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relay_url": {
+          "description": "Its `node.iroh.relay_url`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone": {
+          "description": "Its `node.storage.zone`, default its name.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Backup": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "store": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy": {
+          "$ref": "#/$defs/BackupPolicy",
+          "default": {
+            "base_backup": "daily 03:15",
+            "retain_full": 7,
+            "pitr_window": "7d",
+            "encryption_key": null
+          }
+        },
+        "verify": {
+          "$ref": "#/$defs/BackupVerify",
+          "default": {
+            "enabled": false,
+            "schedule": null
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "BackupPolicy": {
+      "type": "object",
+      "properties": {
+        "base_backup": {
+          "type": "string"
+        },
+        "retain_full": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "pitr_window": {
+          "type": "string"
+        },
+        "encryption_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BackupVerify": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "schedule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Filesystem": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "store": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pack_size": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PackSize"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "keys": {
+          "$ref": "#/$defs/FilesystemKeys",
+          "default": {
+            "provider": "builtin"
+          }
+        },
+        "leases": {
+          "$ref": "#/$defs/Leases",
+          "default": {
+            "ttl": "60s",
+            "renew_every": "15s",
+            "pause_after": "30s"
+          }
+        },
+        "gc": {
+          "$ref": "#/$defs/Gc",
+          "default": {
+            "schedule": "daily 04:30",
+            "grace": "24h",
+            "delete_after": "7d",
+            "orphan_retention": "30d"
+          }
+        },
+        "repack": {
+          "$ref": "#/$defs/Repack",
+          "default": {
+            "min_live_ratio": 0.5,
+            "small_pack": null
+          }
+        },
+        "peers": {
+          "$ref": "#/$defs/Peers",
+          "default": {
+            "enabled": true,
+            "hedge_after": "50ms"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PackSize": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "max": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FilesystemKeys": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/KeyProvider",
+          "default": "builtin"
+        }
+      },
+      "additionalProperties": false
+    },
+    "KeyProvider": {
+      "type": "string",
+      "enum": [
+        "builtin"
+      ]
+    },
+    "Leases": {
+      "type": "object",
+      "properties": {
+        "ttl": {
+          "type": "string"
+        },
+        "renew_every": {
+          "type": "string"
+        },
+        "pause_after": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Gc": {
+      "type": "object",
+      "properties": {
+        "schedule": {
+          "type": "string"
+        },
+        "grace": {
+          "type": "string"
+        },
+        "delete_after": {
+          "type": "string"
+        },
+        "orphan_retention": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Repack": {
+      "type": "object",
+      "properties": {
+        "min_live_ratio": {
+          "type": "number",
+          "format": "double"
+        },
+        "small_pack": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SmallPack"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SmallPack": {
+      "type": "object",
+      "properties": {
+        "below": {
+          "type": "string"
+        },
+        "older_than": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Peers": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "hedge_after": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PiDurable": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "database": {
+          "$ref": "#/$defs/PiDatabase",
+          "default": "builtin"
+        },
+        "dsn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inline_payload_max": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload_store": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compacted_event_retention": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rolled_back_retention": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steer_grace": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PiDatabase": {
+      "type": "string",
+      "enum": [
+        "builtin",
+        "external"
+      ]
+    },
+    "Threads": {
+      "type": "object",
+      "properties": {
+        "default_access": {
+          "$ref": "#/$defs/AccessMode",
+          "default": "supervised"
+        },
+        "archive_after_settled": {
+          "description": "Archive a thread once everyone with it in their sidebar has had it\nsettled this long (§14.13), which spins its machines down; `\"off\"`\nnever does.",
+          "type": "string",
+          "default": "14d"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AccessMode": {
+      "type": "string",
+      "enum": [
+        "supervised",
+        "full"
+      ]
+    },
+    "Machines": {
+      "type": "object",
+      "properties": {
+        "idle_spin_down": {
+          "description": "Stop a running machine with no command, terminal or service activity\nfor this long (§14.2). `schedd` reads it.",
+          "type": "string"
+        },
+        "destroy_after_archive": {
+          "type": "string"
+        },
+        "history": {
+          "$ref": "#/$defs/MachineHistory",
+          "default": {
+            "keep_last": 50,
+            "keep_age": "30d"
+          }
+        },
+        "drain": {
+          "$ref": "#/$defs/MachineDrain",
+          "default": {
+            "parallel": 2,
+            "max_pause": "1s",
+            "timeout": "30m",
+            "on_no_capacity": "wait",
+            "rebalance": true
+          }
+        },
+        "nix": {
+          "$ref": "#/$defs/MachineNix",
+          "default": {
+            "substituters": [
+              "https://cache.nixos.org"
+            ],
+            "trusted_public_keys": [
+              "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "MachineHistory": {
+      "type": "object",
+      "properties": {
+        "keep_last": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "keep_age": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MachineDrain": {
+      "description": "How a node that reboots is drained of its machines (§9.6).",
+      "type": "object",
+      "properties": {
+        "parallel": {
+          "description": "Live moves at a time per draining host.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_pause": {
+          "description": "Longest a machine may be paused in a live move.",
+          "type": "string"
+        },
+        "timeout": {
+          "description": "For the whole drain; the rollout halts after it.",
+          "type": "string"
+        },
+        "on_no_capacity": {
+          "$ref": "#/$defs/OnNoCapacity"
+        },
+        "rebalance": {
+          "description": "After a rollout, even out hosts with live moves.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OnNoCapacity": {
+      "oneOf": [
+        {
+          "description": "Hold the drain until the machines fit elsewhere, up to `timeout`.",
+          "type": "string",
+          "const": "wait"
+        },
+        {
+          "description": "Checkpoint and stop what doesn't fit.",
+          "type": "string",
+          "const": "stop"
+        }
+      ]
+    },
+    "MachineNix": {
+      "description": "Where host agents fetch machines' Nix environments from (§14.2). Hosts\nbuild nothing: an environment must be in one of these caches, signed by\none of these keys.",
+      "type": "object",
+      "properties": {
+        "substituters": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "trusted_public_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Inference": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "account_kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "token_ttl": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "policy": {
+          "$ref": "#/$defs/InferencePolicy",
+          "default": {
+            "on_limit": "pause",
+            "allow_machine_tokens": false,
+            "default_daily_budget": {}
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "InferencePolicy": {
+      "type": "object",
+      "properties": {
+        "on_limit": {
+          "$ref": "#/$defs/OnLimit",
+          "default": "pause"
+        },
+        "allow_machine_tokens": {
+          "type": "boolean",
+          "default": false
+        },
+        "default_daily_budget": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "OnLimit": {
+      "type": "string",
+      "enum": [
+        "pause",
+        "fallback"
+      ]
+    },
+    "Ui": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Auth": {
+      "description": "Web sign-in (§18.2, §18.9).",
+      "type": "object",
+      "properties": {
+        "passkeys": {
+          "type": "boolean",
+          "default": true
+        },
+        "session_idle": {
+          "description": "A web session ends after this long unused.",
+          "type": "string",
+          "default": "2h"
+        },
+        "session_max": {
+          "description": "And this long after it started, however busy.",
+          "type": "string",
+          "default": "7d"
+        },
+        "step_up": {
+          "description": "How recent a passkey or OIDC sign-in must be for sensitive actions.",
+          "type": "string",
+          "default": "5m"
+        },
+        "api_token_max_ttl": {
+          "description": "The longest an API token may last (§18.4).",
+          "type": "string",
+          "default": "90d"
+        },
+        "trusted_proxies": {
+          "description": "Direct reverse-proxy addresses whose `X-Forwarded-For` chain may name\nthe client for authentication-flow admission control. Forwarding\nheaders from every other peer are ignored.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ip"
+          },
+          "default": []
+        },
+        "oidc": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OidcProvider"
+          },
+          "default": []
+        },
+        "cloudflare_access": {
+          "$ref": "#/$defs/CloudflareAccess",
+          "default": {
+            "enabled": false,
+            "team_domain": "",
+            "audience": null
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "OidcProvider": {
+      "description": "An OpenID Connect provider users sign in with (§18.2).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "1–40 lowercase letters, digits and inner dashes.",
+          "type": "string"
+        },
+        "issuer": {
+          "type": "string"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "client_secret": {
+          "$ref": "#/$defs/SecretRef"
+        },
+        "allowed_domains": {
+          "description": "Email domains whose verified addresses sign in as the user with that\nemail, or provision one. Empty: an identity signs in only once its\nuser has linked it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "org": {
+          "description": "The org this provider's users join with `auto_provision.role`, and\nwhere `org:*` role mappings apply.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "auto_provision": {
+          "description": "Create users for verified emails in `allowed_domains` that have none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutoProvision"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "group_claim": {
+          "description": "The ID token claim listing the user's groups. Default `groups`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "role_mappings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoleMapping"
+          },
+          "default": []
+        },
+        "trust_email": {
+          "description": "Count the provider's emails as verified when its ID tokens don't say\n(`email_verified` absent; `false` still isn't). Only for providers\nthat verify every address they hand out.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "AutoProvision": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "description": "Their role in the provider's `org`. Default `member`.",
+          "type": "string",
+          "default": "member"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RoleMapping": {
+      "description": "Members of `group` get `role` (`org:<role>` in the provider's org, or\n`cluster:<role>`) when they sign in.",
+      "type": "object",
+      "properties": {
+        "group": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CloudflareAccess": {
+      "description": "Browsers behind Cloudflare Access sign in with its assertion (§18.2).",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "team_domain": {
+          "description": "The Access team's domain, `<team>.cloudflareaccess.com`: its keys are\nat `https://<team_domain>/cdn-cgi/access/certs`.",
+          "type": "string",
+          "default": ""
+        },
+        "audience": {
+          "description": "The Access application's audience (AUD) tag.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Integrations": {
+      "type": "object",
+      "properties": {
+        "github": {
+          "$ref": "#/$defs/GithubIntegration",
+          "default": {
+            "enabled": false,
+            "require_user_access": false
+          }
+        },
+        "onepassword": {
+          "$ref": "#/$defs/OnePasswordIntegration",
+          "default": {
+            "enabled": false,
+            "connect_url": ""
+          }
+        },
+        "mcp": {
+          "$ref": "#/$defs/McpIntegration",
+          "default": {
+            "allow_private": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "GithubIntegration": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "require_user_access": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "OnePasswordIntegration": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "connect_url": {
+          "type": "string",
+          "default": ""
+        },
+        "cache": {
+          "description": "How long resolved values live: `machine`, for the machine's current\nstart only (§19.8), the only choice.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpIntegration": {
+      "description": "`[integrations.mcp]` (§19.9).",
+      "type": "object",
+      "properties": {
+        "allow_private": {
+          "description": "Let MCP servers, and the authorization servers they name, be at\nloopback, link-local, private and CGNAT addresses and the cluster's\nown networks, which `apid` otherwise refuses. For dev clusters.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "Git": {
+      "description": "`[git]` (§19.8).",
+      "type": "object",
+      "properties": {
+        "enforce_branch_prefix": {
+          "description": "A git proxy on each host rejects pushes outside the branch prefix.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "Secrets": {
+      "type": "object",
+      "properties": {
+        "unseal": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnsealMethod"
+          },
+          "default": []
+        },
+        "recipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "store": {
+          "description": "The cluster secret store (§8.2): each control-plane node with the KEK\n(`secrets/kek`) runs `secretd`, and `anastroctl cluster secret` reaches it.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "UnsealMethod": {
+      "type": "string",
+      "enum": [
+        "tpm2",
+        "quorum",
+        "manual"
+      ]
+    },
+    "Observability": {
+      "type": "object",
+      "properties": {
+        "otlp_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "otlp_headers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretRef"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "Upgrade": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "auto": {
+          "type": "boolean",
+          "default": false
+        },
+        "window": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "download": {
+          "$ref": "#/$defs/ReleaseDownload",
+          "default": {
+            "max_artifact_bytes": 17179869184,
+            "max_release_bytes": 34359738368,
+            "max_manifest_bytes": 1048576,
+            "min_free_bytes": 1073741824,
+            "connect_timeout": "10s",
+            "first_byte_timeout": "30s",
+            "idle_timeout": "30s",
+            "total_timeout": "1h",
+            "max_redirects": 3,
+            "max_concurrent": 2,
+            "max_headers": 64,
+            "max_header_bytes": 32768
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReleaseDownload": {
+      "description": "Resource limits for downloading and staging an OS release.",
+      "type": "object",
+      "properties": {
+        "max_artifact_bytes": {
+          "description": "Maximum bytes in one UKI or raw partition image.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 17179869184
+        },
+        "max_release_bytes": {
+          "description": "Maximum bytes read across the manifest, signature, and all artifacts.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 34359738368
+        },
+        "max_manifest_bytes": {
+          "description": "Maximum bytes in `SHA256SUMS`, its signature, or signed-image metadata.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 1048576
+        },
+        "min_free_bytes": {
+          "description": "Free space kept on the staging filesystem while downloading.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 1073741824
+        },
+        "connect_timeout": {
+          "description": "Maximum time to establish a connection.",
+          "type": "string",
+          "default": "10s"
+        },
+        "first_byte_timeout": {
+          "description": "Maximum time from a request until its response headers arrive.",
+          "type": "string",
+          "default": "30s"
+        },
+        "idle_timeout": {
+          "description": "Maximum time between reads from a response body.",
+          "type": "string",
+          "default": "30s"
+        },
+        "total_timeout": {
+          "description": "Maximum time for the complete release download and verification.",
+          "type": "string",
+          "default": "1h"
+        },
+        "max_redirects": {
+          "description": "Maximum same-origin redirects per artifact.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 3
+        },
+        "max_concurrent": {
+          "description": "Maximum artifact downloads in flight at once.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 2
+        },
+        "max_headers": {
+          "description": "Maximum response header count.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 64
+        },
+        "max_header_bytes": {
+          "description": "Maximum combined response header bytes.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 32768
+        }
+      },
+      "additionalProperties": false
+    },
+    "Node": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Role"
+          }
+        },
+        "install_disk": {
+          "type": "string"
+        },
+        "storage": {
+          "$ref": "#/$defs/NodeStorage",
+          "default": {
+            "postgres_disk": null,
+            "objects_disk": null,
+            "zone": null,
+            "capacity": null
+          }
+        },
+        "network": {
+          "$ref": "#/$defs/NodeNetwork",
+          "default": {
+            "interfaces": []
+          }
+        },
+        "boot": {
+          "$ref": "#/$defs/NodeBoot",
+          "default": {
+            "secure_boot": true
+          }
+        },
+        "iroh": {
+          "$ref": "#/$defs/NodeIroh",
+          "default": {
+            "relay_url": null
+          }
+        },
+        "worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeWorker"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Role": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "controlplane",
+            "worker"
+          ]
+        },
+        {
+          "description": "Runs Garage and the gateway for a `garage` workspaces store (§12.5).",
+          "type": "string",
+          "const": "storage"
+        }
+      ]
+    },
+    "NodeStorage": {
+      "type": "object",
+      "properties": {
+        "postgres_disk": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "objects_disk": {
+          "description": "`storage` role: the disk Garage keeps its data and metadata on.\nUnset, a directory on `EPHEMERAL` (single-node clusters only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "zone": {
+          "description": "`storage` role: this node's failure domain; Garage keeps each copy of\nan object in a different zone. Default the node's name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capacity": {
+          "description": "`storage` role: how much of `objects_disk` Garage may use, a share\n(`80%`) or an amount (`2TB`). Default 90%.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeNetwork": {
+      "type": "object",
+      "properties": {
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Interface"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "Interface": {
+      "type": "object",
+      "properties": {
+        "match": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "dhcp": {
+          "type": "boolean",
+          "default": true
+        },
+        "addresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "gateway": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeBoot": {
+      "type": "object",
+      "properties": {
+        "secure_boot": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeIroh": {
+      "type": "object",
+      "properties": {
+        "relay_url": {
+          "description": "This node's home relay: the only relay its endpoint registers with, so its\naddress is static (node ID + this URL) and needs no discovery (§11.3).\nWith `iroh.run_relay` it is this node's own relay; otherwise one of `iroh.relays`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeWorker": {
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "description": "Worker capabilities, e.g. xcode or ios-simulator.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "devices": {
+          "description": "Exclusive VFIO devices: gpu:<name> or usb:<name> to a PCI sysfs path.\nUSB assigns an entire controller, never a host USB device node.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "max_cpu": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_memory": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vm_disk": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "taints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "warm_pools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WarmPool"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "WarmPool": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
