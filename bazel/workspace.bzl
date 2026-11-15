@@ -218,6 +218,7 @@ CRATES = {
             "auth": "tests/auth.rs",
             "auth_flow_admission": "tests/auth_flow_admission.rs",
             "migrate": "tests/migrate.rs",
+            "object_quota": "tests/object_quota.rs",
             "orgs": "tests/orgs.rs",
             "pause": "tests/pause.rs",
             "secrets": "tests/secrets.rs",
@@ -344,6 +345,7 @@ CRATES = {
             "//crates/api:anastro_api",
             "//crates/db:anastro_db",
             "//crates/dwfs-control:dwfs_control",
+            "//crates/dwfs-engine:anastro_dwfs_engine",
             "//crates/guest:anastro_guest",
             "//crates/iroh-transport:anastro_iroh_transport"
         ],
@@ -504,6 +506,8 @@ CRATES = {
         "declared_features": [],
         "deps": [
             "//crates/config:anastro_config",
+            "//crates/db:anastro_db",
+            "//crates/dwfs-engine:anastro_dwfs_engine",
             "//crates/iroh-transport:anastro_iroh_transport",
             "//crates/objstore:anastro_objstore"
         ],
