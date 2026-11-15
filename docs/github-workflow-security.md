@@ -28,6 +28,14 @@ fails. Update those files only through the repository's audited ruleset bypass
 process, then rerun the live checker on `main`. Do not grant that bypass to
 ordinary contributors or automation that handles pull request content.
 
+The root `rust-toolchain.toml` is protected with its mode and object identity.
+The absent legacy `rust-toolchain` fallback and portable case, Unicode, and
+path aliases are protected as a namespace. The production checker also
+requires the exact reviewed TOML. Its required action input and
+`RUSTUP_TOOLCHAIN` value share the same `1.100.0` constant. The environment
+override takes precedence over directory and file overrides, including nested
+ones, for every Cargo call made by the security job.
+
 The `rust-security` job runs the RustSec source checks, negative tests, both
 locked cargo-deny scans, the exact optimized regression, and the Cargo cache
 size gate before any candidate-controlled build script or proc macro can run.

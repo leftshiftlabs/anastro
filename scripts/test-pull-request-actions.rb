@@ -45,6 +45,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
+          RUSTUP_TOOLCHAIN: "1.100.0"
         steps:
           - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
             with: { persist-credentials: false }
@@ -185,6 +186,92 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
+  def test_rust_toolchain_path_override_change_and_deletion_are_rejected
+    path = "rust-toolchain.toml"
+
+    with_candidate do |fixture|
+      fixture.write(path, "[toolchain]\npath = \"./candidate-toolchain\"\n")
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{path.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.delete(path)
+      assert_error fixture.check_after_commit, "candidate deletes protected path #{path.inspect}"
+    end
+  end
+
+  def test_repository_checker_rejects_toolchain_drift_without_pr_path_policy
+    with_candidate do |fixture|
+      fixture.write("rust-toolchain.toml", "[toolchain]\npath = \"./candidate-toolchain\"\n")
+      fixture.commit
+      errors = RepositoryWorkflowSecurityChecker.new(
+        fixture.root,
+        git_dir: fixture.git_dir,
+        commit: fixture.head,
+        object_only: true
+      ).check
+
+      assert_error errors, "HEAD rust-toolchain.toml must pin Rust 1.100.0"
+    end
+  end
+
+  def test_rust_toolchain_symlink_gitlink_and_mode_replacements_are_rejected
+    path = "rust-toolchain.toml"
+
+    with_candidate do |fixture|
+      fixture.delete(path)
+      fixture.symlink("candidate-toolchain.toml", path)
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{path.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.delete(path)
+      fixture.git("add", "--all")
+      fixture.git("update-index", "--add", "--cacheinfo", "160000,#{fixture.head},#{path}")
+      fixture.git("commit", "--quiet", "-m", "replace toolchain with gitlink")
+      fixture.refresh_candidate_commit
+      assert_error fixture.check, "candidate modifies protected path #{path.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.chmod(path, 0o755)
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{path.inspect}"
+    end
+  end
+
+  def test_legacy_and_portable_rust_toolchain_aliases_are_rejected
+    aliases = [
+      "rust-toolchain",
+      "Rust-Toolchain.toml",
+      "ｒｕｓｔ－ｔｏｏｌｃｈａｉｎ．ｔｏｍｌ",
+      ".\\rust-toolchain"
+    ]
+
+    aliases.each do |path|
+      with_candidate do |fixture|
+        fixture.git("config", "core.ignoreCase", "false")
+        source = File.join(fixture.root, "toolchain-alias-source")
+        File.write(source, "[toolchain]\npath = \"candidate\"\n")
+        object = fixture.git("hash-object", "-w", source).strip
+        fixture.git("update-index", "--add", "--cacheinfo", "100644,#{object},#{path}")
+        fixture.git("commit", "--quiet", "-m", "add toolchain alias")
+        fixture.refresh_candidate_commit
+
+        assert_error fixture.check, "candidate adds protected path #{path.inspect}"
+      end
+    end
+  end
+
+  def test_renaming_trusted_toolchain_to_legacy_fallback_is_rejected
+    with_candidate do |fixture|
+      fixture.rename("rust-toolchain.toml", "rust-toolchain")
+      errors = fixture.check_after_commit
+
+      assert_error errors, 'candidate deletes protected path "rust-toolchain.toml"'
+      assert_error errors, 'candidate adds protected path "rust-toolchain"'
+    end
+  end
+
   def test_desktop_build_script_mutation_exploit_is_rejected_from_candidate_objects
     exploit = <<~RUST
       use std::fs;
@@ -270,14 +357,27 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
-  def test_build_script_policy_matches_every_repository_package_manifest
+  def test_workspace_namespace_and_build_policy_match_every_repository_package
     repository_root = File.expand_path("..", __dir__)
-    manifests = Dir.glob(File.join(repository_root, "crates", "*", "Cargo.toml"))
-    manifests << File.join(repository_root, "desktop", "Cargo.toml")
-    manifests.map! { |path| path.delete_prefix("#{repository_root}/") }
+    crate_children = Dir.children(File.join(repository_root, "crates"))
+      .map { |name| "crates/#{name}" }
+      .sort
+    assert_equal PullRequestWorkflowSecurityChecker::RUST_SECURITY_CRATE_CHILDREN.sort,
+                 crate_children
 
-    assert_equal manifests.sort,
-                 PullRequestWorkflowSecurityChecker::RUST_SECURITY_PACKAGE_BUILDS.keys.sort
+    crate_manifests = crate_children.map { |path| "#{path}/Cargo.toml" }
+    package_manifests = PullRequestWorkflowSecurityChecker::RUST_SECURITY_PACKAGE_BUILDS.keys
+    assert_equal crate_manifests.sort,
+                 package_manifests.grep(%r{\Acrates/}).sort
+    assert_equal ["desktop/Cargo.toml"],
+                 package_manifests.grep_v(%r{\Acrates/}).sort
+
+    crate_children.each do |path|
+      absolute = File.join(repository_root, path)
+      assert File.directory?(absolute), path
+      refute File.symlink?(absolute), path
+      assert File.file?(File.join(absolute, "Cargo.toml")), path
+    end
 
     PullRequestWorkflowSecurityChecker::RUST_SECURITY_PACKAGE_BUILDS.each do |manifest, policy|
       source = File.binread(File.join(repository_root, manifest))
@@ -299,6 +399,101 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       .sort
     assert_equal PullRequestWorkflowSecurityChecker::RUST_SECURITY_EXISTING_BUILD_SCRIPTS.sort,
                  existing
+  end
+
+  def test_only_the_audited_root_workspace_uses_a_wildcard_member
+    repository_root = File.expand_path("..", __dir__)
+    workspace_members = Dir.glob(File.join(repository_root, "**", "Cargo.toml"))
+      .each_with_object({}) do |absolute, found|
+        source = File.binread(absolute)
+        workspace = source[/^\[workspace\]\s*$\n(.*?)(?=^\[|\z)/m, 1]
+        next if workspace.nil?
+
+        relative = absolute.delete_prefix("#{repository_root}/")
+        found[relative] = workspace[/^members\s*=\s*(\[[^\]]*\])/m, 1]
+      end
+
+    assert_equal ["crates/*"], workspace_members.fetch("Cargo.toml").scan(/"([^"]*\*)"/).flatten
+    assert_equal '["security-tests/glib-variant-str-iter"]',
+                 workspace_members.fetch("desktop/Cargo.toml")
+    assert_empty workspace_members.reject { |path, _members| path == "Cargo.toml" }
+      .values.compact.grep(/\*/)
+
+    root_source = File.binread(File.join(repository_root, "Cargo.toml"))
+    assert_match(
+      /^exclude = \["crates\/netwatch", "crates\/nfsserve", "third_party\/yrs"\]$/,
+      root_source
+    )
+  end
+
+  def test_candidate_cannot_add_a_workspace_package_with_any_build_policy
+    variants = {
+      implicit: ["[package]\nname = \"candidate-implicit\"\nversion = \"0.1.0\"\n", "build.rs"],
+      explicit: ["[package]\nname = \"candidate-explicit\"\nversion = \"0.1.0\"\nbuild = \"payload.rs\"\n", "payload.rs"],
+      disabled: ["[package]\nname = \"candidate-disabled\"\nversion = \"0.1.0\"\nbuild = false\n", "build.rs"]
+    }
+
+    variants.each do |name, (manifest, build_path)|
+      with_candidate do |fixture|
+        path = "crates/candidate-#{name}"
+        fixture.write("#{path}/Cargo.toml", manifest)
+        fixture.write("#{path}/#{build_path}", "fn main() {}\n")
+        fixture.write("#{path}/src/lib.rs", "pub fn candidate() {}\n")
+
+        assert_error fixture.check_after_commit,
+                     "candidate adds protected workspace path #{path.inspect}"
+      end
+    end
+  end
+
+  def test_workspace_package_delete_and_rename_are_rejected
+    with_candidate do |fixture|
+      fixture.delete("crates/api")
+      assert_error fixture.check_after_commit,
+                   'candidate deletes protected workspace path "crates/api"'
+    end
+
+    with_candidate do |fixture|
+      fixture.rename("crates/api", "crates/api-renamed")
+      errors = fixture.check_after_commit
+      assert_error errors, 'candidate deletes protected workspace path "crates/api"'
+      assert_error errors, 'candidate adds protected workspace path "crates/api-renamed"'
+    end
+  end
+
+  def test_workspace_package_tree_cannot_become_a_symlink_or_submodule
+    with_candidate do |fixture|
+      fixture.delete("crates/api")
+      fixture.symlink("candidate-api", "crates/api")
+      assert_error fixture.check_after_commit,
+                   'candidate changes protected workspace path type "crates/api"'
+    end
+
+    with_candidate do |fixture|
+      fixture.commit_gitlink("crates/api")
+      assert_error fixture.check,
+                   'candidate changes protected workspace path type "crates/api"'
+    end
+  end
+
+  def test_workspace_package_case_and_unicode_aliases_are_rejected
+    ["crates/API", "crates/\u{ff41}pi"].each do |path|
+      with_candidate do |fixture|
+        fixture.commit_index_file(
+          "#{path}/Cargo.toml",
+          "[package]\nname = \"alias\"\nversion = \"0.1.0\"\n"
+        )
+        assert_error fixture.check,
+                     "candidate adds protected workspace path #{path.b.inspect}"
+      end
+    end
+  end
+
+  def test_source_edit_inside_an_existing_workspace_package_is_allowed
+    with_candidate do |fixture|
+      fixture.write("crates/api/src/lib.rs", "pub fn benign_source_edit() {}\n")
+      assert_empty fixture.check_after_commit
+    end
   end
 
   def test_candidate_cannot_add_a_rustsec_check_beneath_the_wrapper_glob
@@ -1687,7 +1882,11 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
           write("#{path}/.trusted", "trusted #{path}\n")
           write("#{path}/.trusted-sibling", "trusted sibling #{path}\n")
         else
-          contents = path == ".github/workflows/pr-workflow-security.yml" ? TRUSTED_WORKFLOW : "trusted #{path}\n"
+          contents = case path
+          when ".github/workflows/pr-workflow-security.yml" then TRUSTED_WORKFLOW
+          when "rust-toolchain.toml" then WorkflowSecurityChecker::TRUSTED_RUST_TOOLCHAIN_TOML
+          else "trusted #{path}\n"
+          end
           write(path, contents)
         end
       end
@@ -1770,6 +1969,21 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
     def refresh_candidate_commit
       @candidate_commit = head
+    end
+
+    def commit_gitlink(path)
+      object = head
+      git("rm", "--quiet", "-r", "--cached", "--", path)
+      git("update-index", "--add", "--cacheinfo", "160000,#{object},#{path}")
+      git("commit", "--quiet", "-m", "candidate gitlink")
+      refresh_candidate_commit
+    end
+
+    def commit_index_file(path, contents)
+      blob = git_with_input("hash-object", "-w", "--stdin", stdin_data: contents).strip
+      git("update-index", "--add", "--cacheinfo", "100644,#{blob},#{path}")
+      git("commit", "--quiet", "-m", "candidate index entry")
+      refresh_candidate_commit
     end
 
     def commit_node_executable_mode(mode)

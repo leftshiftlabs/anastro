@@ -13,7 +13,7 @@
 #                         (pnpm-lock.yaml)
 # Checked: a BUILD.bazel in every workspace crate, and bazel/third_party's
 # once_cell at Cargo.lock's version. Said: Bazel's pinned Rust differing
-# from the stable rustc on PATH (rust-toolchain.toml follows stable).
+# from the repository rustc selected by rust-toolchain.toml.
 
 set -euo pipefail
 
@@ -47,8 +47,8 @@ for crate in $(cargo metadata --format-version 1 --no-deps --locked |
   [ -f "$crate/BUILD.bazel" ] || fail "$crate has no BUILD.bazel; give it one that calls cargo_package() (docs/bazel.md)"
 done
 
-# rust-toolchain.toml follows stable, so Cargo's compiler moves on its own;
-# Bazel's is pinned. Said, not failed: the two differ until someone moves it.
+# Cargo and CI use the version pinned in rust-toolchain.toml. Bazel has its own
+# pin. Said, not failed: the two differ until someone moves it.
 bazel_rust=$(sed -n 's/^    versions = \["\(.*\)"\],$/\1/p' MODULE.bazel | sort -u)
 path_rust=$(rustc --version 2>/dev/null | awk '{print $2}')
 if [ -n "$path_rust" ] && [ "$bazel_rust" != "$path_rust" ]; then

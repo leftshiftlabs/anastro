@@ -2286,7 +2286,9 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       "DYLD_LIBRARY_PATH" => "./lib",
       "RUSTC_WRAPPER" => "./payload",
       "RUSTFLAGS" => "-C linker=./payload",
+      "CARGO" => "./candidate-cargo",
       "CARGO_HOME" => "./cargo-home",
+      "RUSTUP_TOOLCHAIN" => "./candidate-toolchain",
       "GIT_EXTERNAL_DIFF" => "./payload",
       "GIT_CONFIG_GLOBAL" => "./payload.gitconfig",
       "NPM_CONFIG_USERCONFIG" => "./payload.npmrc",
@@ -4643,7 +4645,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       budget = WorkflowResourceBudget.new
 
       assert_empty RepositoryWorkflowSecurityChecker.new(root, budget: budget).check
-      assert_equal 8, budget.count(:git_object_reads)
+      assert_equal 10, budget.count(:git_object_reads)
       assert_operator budget.count(:subprocesses), :<, 16
     end
   end
@@ -4893,6 +4895,18 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_equal 1, ci.scan(
       "cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories"
     ).length
+    assert_equal 1, ci.scan('RUSTUP_TOOLCHAIN: "1.100.0"').length
+  end
+
+  def test_repository_toolchain_action_and_security_environment_share_one_pin
+    version = WorkflowSecurityChecker::RUST_TOOLCHAIN_VERSION
+    policy = WorkflowSecurityChecker::APPROVED_ACTIONS.fetch("dtolnay/rust-toolchain")
+    source = File.binread(File.join(__dir__, "..", "rust-toolchain.toml"))
+
+    assert_equal WorkflowSecurityChecker::TRUSTED_RUST_TOOLCHAIN_TOML, source
+    assert_equal [version], policy.inputs.fetch("toolchain").literal_values
+    assert_equal version,
+                 WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_ENVIRONMENT.fetch("RUSTUP_TOOLCHAIN")
   end
 
   def test_required_rust_security_job_accepts_only_the_reviewed_gate
@@ -4979,7 +4993,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
   def test_required_rust_security_job_rejects_step_and_job_bypasses
     command = WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS.first
-    %w[if continue-on-error].each do |key|
+    %w[if continue-on-error env shell working-directory].each do |key|
       workflow = rust_security_workflow.sub(
         "      - run: #{command}\n",
         "      - run: #{command}\n        #{key}: false\n"
@@ -5011,7 +5025,17 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
   def test_required_rust_security_job_requires_disk_budget_environment
     errors = check_ci(rust_security_workflow.sub("      CARGO_INCREMENTAL: \"0\"\n", ""))
-    assert_error errors, "environment must exactly disable debug info and incremental builds"
+    assert_error errors, "environment must exactly pin Rust and disable debug info and incremental builds"
+  end
+
+  def test_required_rust_security_job_requires_trusted_rustup_toolchain
+    missing = check_ci(rust_security_workflow.sub("      RUSTUP_TOOLCHAIN: \"1.100.0\"\n", ""))
+    changed = check_ci(
+      rust_security_workflow.sub('RUSTUP_TOOLCHAIN: "1.100.0"', 'RUSTUP_TOOLCHAIN: "candidate"')
+    )
+
+    assert_error missing, "environment must exactly pin Rust"
+    assert_error changed, 'environment variable "RUSTUP_TOOLCHAIN"="candidate"'
   end
 
   def test_required_rust_security_job_requires_the_pinned_linux_runner
@@ -5125,6 +5149,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
             CARGO_PROFILE_DEV_DEBUG: "0"
             CARGO_PROFILE_TEST_DEBUG: "0"
             CARGO_INCREMENTAL: "0"
+            RUSTUP_TOOLCHAIN: "1.100.0"
       #{job_lines.map { |line| "    #{line}" }.join("\n")}
           steps:
       #{steps}
@@ -5308,6 +5333,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     Dir.mktmpdir("workflow-security-repository") do |root|
       git(root, "init", "--quiet")
       write_yaml(root, ".github/workflows/fixture.yml", workflow)
+      write_yaml(root, "rust-toolchain.toml", WorkflowSecurityChecker::TRUSTED_RUST_TOOLCHAIN_TOML)
       git_commit(root)
       yield root
     end

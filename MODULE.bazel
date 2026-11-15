@@ -23,8 +23,8 @@ single_version_override(
 )
 
 # The compiler for macOS (Apple silicon and Intel) and Linux (x86-64 and
-# arm64). rust-toolchain.toml follows stable; scripts/bazel-sync.sh --check fails
-# when this falls behind the stable rustc on PATH. With checksums the
+# arm64). rust-toolchain.toml pins Cargo's compiler; scripts/bazel-sync.sh
+# reports when this differs. With checksums the
 # unpacked toolchain is shared between output bases (one per worktree).
 _RUST_SHA256S = {
     "cargo-1.95.0-aarch64-apple-darwin.tar.xz": "6c2ffed8e1ac9cf4dc9e80f282a869a6b237a153e7c55cca039d33de29d80aaf",

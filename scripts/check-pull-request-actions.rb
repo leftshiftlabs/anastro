@@ -179,6 +179,24 @@ class TrustedGitObjects
     entries
   end
 
+  def tree_root_entries(commit)
+    output = run("ls-tree", "-z", commit)
+    entries = {}
+    output.split("\0", -1).reject(&:empty?).each do |record|
+      match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64})\t([^\/]*)\z/m.match(record)
+      raise "Git returned an invalid root tree entry" unless match
+
+      mode, type, object, name = match.captures
+      utf8_name = name.dup.force_encoding(Encoding::UTF_8)
+      name = utf8_name if utf8_name.valid_encoding?
+      raise "Git returned multiple root entries for #{name.inspect}" if entries.key?(name)
+
+      consume_tree_path(name)
+      entries[name] = [mode, type, object]
+    end
+    entries
+  end
+
   def fetch_pull_request(repository, number)
     unless /\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+\z/.match?(repository)
       raise "repository has an invalid GitHub identity"
@@ -289,6 +307,38 @@ class PullRequestWorkflowSecurityChecker
   # one. The value records Cargo's build setting for each package manifest.
   # `:implicit` means Cargo auto-discovers build.rs, `:disabled` means
   # `build = false`, and a String is an explicit custom-build target.
+  # Keep the namespace independent from the manifest map. The production
+  # correspondence test requires an audited update to both lists.
+  RUST_SECURITY_CRATE_CHILDREN = %w[
+    crates/agent-proto
+    crates/agents-client
+    crates/anastroctl
+    crates/anastrod
+    crates/api-types
+    crates/api
+    crates/config
+    crates/db
+    crates/dwfs-control
+    crates/dwfs-engine
+    crates/dwfs-frontends
+    crates/dwfsd
+    crates/fakehost
+    crates/guest
+    crates/hardware
+    crates/hostagent
+    crates/inference
+    crates/integrations
+    crates/iroh-transport
+    crates/keyd
+    crates/netwatch
+    crates/nfsserve
+    crates/objects
+    crates/objstore
+    crates/scheduler
+    crates/secretd
+    crates/telemetry
+    crates/xtask
+  ].freeze
   RUST_SECURITY_PACKAGE_BUILDS = {
     "crates/agent-proto/Cargo.toml" => :implicit,
     "crates/agents-client/Cargo.toml" => :implicit,
@@ -304,6 +354,7 @@ class PullRequestWorkflowSecurityChecker
     "crates/dwfsd/Cargo.toml" => :implicit,
     "crates/fakehost/Cargo.toml" => :implicit,
     "crates/guest/Cargo.toml" => :implicit,
+    "crates/hardware/Cargo.toml" => :implicit,
     "crates/hostagent/Cargo.toml" => :implicit,
     "crates/inference/Cargo.toml" => :implicit,
     "crates/integrations/Cargo.toml" => :implicit,
@@ -358,6 +409,7 @@ class PullRequestWorkflowSecurityChecker
       Cargo.lock
       deny.toml
       desktop/Cargo.lock
+      rust-toolchain.toml
       scripts/check-cargo-cache-size.sh
       scripts/run-rustsec-2024-0429-regression.sh
       scripts/rustsec_2024_0429.py
@@ -421,8 +473,10 @@ class PullRequestWorkflowSecurityChecker
       end
     end
 
+    compare_cargo_workspace_namespace(trusted, candidate)
     compare_rustsec_check_namespace(trusted, candidate)
     compare_cargo_build_scripts(trusted, candidate)
+    compare_rustup_toolchain_namespace(trusted, candidate)
 
     errors.concat(
       RepositoryWorkflowSecurityChecker.new(
@@ -445,6 +499,37 @@ class PullRequestWorkflowSecurityChecker
   end
 
   private
+
+  def compare_cargo_workspace_namespace(trusted, candidate)
+    expected_paths = RUST_SECURITY_CRATE_CHILDREN.to_h { |path| [path, true] }
+    trusted_children = trusted.tree_children(@trusted_commit, "crates")
+    candidate_children = candidate.tree_children(@candidate_commit, "crates")
+
+    (trusted_children.keys | candidate_children.keys | expected_paths.keys).sort.each do |path|
+      trusted_entry = trusted_children[path]
+      candidate_entry = candidate_children[path]
+      unless expected_paths.key?(path)
+        errors << if trusted_entry.nil?
+          "candidate adds protected workspace path #{path.inspect}"
+        else
+          "trusted base has an unaudited workspace path #{path.inspect}"
+        end
+        next
+      end
+
+      if trusted_entry.nil?
+        errors << "trusted base is missing protected workspace path #{path.inspect}"
+      elsif trusted_entry.first(2) != ["040000", "tree"]
+        errors << "trusted base changes protected workspace path type #{path.inspect}"
+      elsif candidate_entry.nil?
+        errors << "candidate deletes protected workspace path #{path.inspect}"
+      elsif candidate_entry.first(2) != trusted_entry.first(2)
+        # Ignore the tree object ID. Source edits below an admitted package are
+        # expected, but replacing its directory with a blob or gitlink is not.
+        errors << "candidate changes protected workspace path type #{path.inspect}"
+      end
+    end
+  end
 
   def compare_rustsec_check_namespace(trusted, candidate)
     expected = trusted.tree_children(@trusted_commit, "scripts").select do |path, _entry|
@@ -479,6 +564,27 @@ class PullRequestWorkflowSecurityChecker
       elsif trusted_entry != candidate_entry
         errors << "candidate modifies protected path #{path.inspect}"
       end
+    end
+  end
+
+  def compare_rustup_toolchain_namespace(trusted, candidate)
+    expected = rustup_toolchain_entries(trusted.tree_root_entries(@trusted_commit))
+    actual = rustup_toolchain_entries(candidate.tree_root_entries(@candidate_commit))
+
+    (expected.keys | actual.keys).sort_by(&:b).each do |path|
+      if !expected.key?(path)
+        errors << "candidate adds protected path #{path.inspect}"
+      elsif !actual.key?(path)
+        errors << "candidate deletes protected path #{path.inspect}"
+      elsif actual[path] != expected[path]
+        errors << "candidate modifies protected path #{path.inspect}"
+      end
+    end
+  end
+
+  def rustup_toolchain_entries(entries)
+    entries.select do |path, _entry|
+      WorkflowSecurityChecker.rustup_toolchain_override_name(path)
     end
   end
 end

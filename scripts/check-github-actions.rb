@@ -1507,6 +1507,14 @@ class WorkflowSecurityChecker
   ActionInputPolicy = Struct.new(:literal_values, :expression_values, keyword_init: true)
   ActionPolicy = Struct.new(:sha, :annotation, :step_keys, :inputs, keyword_init: true)
   LocalActionPolicy = Struct.new(:step_keys, :inputs, :job_environments, keyword_init: true)
+  RUST_TOOLCHAIN_VERSION = "1.100.0"
+  RUSTUP_TOOLCHAIN_OVERRIDE_NAMES = %w[rust-toolchain rust-toolchain.toml].freeze
+  TRUSTED_RUST_TOOLCHAIN_TOML = <<~TOML.freeze
+    [toolchain]
+    channel = "#{RUST_TOOLCHAIN_VERSION}"
+    components = ["rustfmt", "clippy"]
+    targets = ["aarch64-unknown-linux-musl"]
+  TOML
   APPROVED_ACTIONS = {
     "actions/checkout" => ActionPolicy.new(
       sha: "11d5960a326750d5838078e36cf38b85af677262",
@@ -1525,7 +1533,7 @@ class WorkflowSecurityChecker
       step_keys: %w[uses with].freeze,
       inputs: {
         "toolchain" => ActionInputPolicy.new(
-          literal_values: ["1.100.0"].freeze,
+          literal_values: [RUST_TOOLCHAIN_VERSION].freeze,
           expression_values: [].freeze
         ).freeze,
         "components" => ActionInputPolicy.new(
@@ -1619,7 +1627,8 @@ class WorkflowSecurityChecker
   APPROVED_RUN_ENVIRONMENT = {
     "CARGO_PROFILE_DEV_DEBUG" => ["0"].freeze,
     "CARGO_PROFILE_TEST_DEBUG" => ["0"].freeze,
-    "CARGO_INCREMENTAL" => ["0"].freeze
+    "CARGO_INCREMENTAL" => ["0"].freeze,
+    "RUSTUP_TOOLCHAIN" => [RUST_TOOLCHAIN_VERSION].freeze
   }.freeze
   # These are repository directories used by the live workflows. Each entry is
   # also required to be a directory in the pinned commit, so a symlink cannot
@@ -1650,7 +1659,8 @@ class WorkflowSecurityChecker
   REQUIRED_RUST_SECURITY_ENVIRONMENT = {
     "CARGO_PROFILE_DEV_DEBUG" => "0",
     "CARGO_PROFILE_TEST_DEBUG" => "0",
-    "CARGO_INCREMENTAL" => "0"
+    "CARGO_INCREMENTAL" => "0",
+    "RUSTUP_TOOLCHAIN" => RUST_TOOLCHAIN_VERSION
   }.freeze
   REQUIRED_RUST_SECURITY_STEPS = [
     ["uses", "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"],
@@ -1663,6 +1673,21 @@ class WorkflowSecurityChecker
 
   attr_reader :errors, :local_action_dependencies, :local_action_references,
               :local_node_executables, :scanned_sources, :budget
+
+  def self.rustup_toolchain_override_name(name)
+    utf8 = name.dup.force_encoding(Encoding::UTF_8)
+    return unless utf8.valid_encoding?
+
+    portable = utf8.unicode_normalize(:nfkc).downcase.tr("\\", "/")
+    segments = portable.split("/", -1)
+    segments.shift while segments.first == "."
+    return unless segments.length == 1
+
+    canonical = segments.first
+    canonical if RUSTUP_TOOLCHAIN_OVERRIDE_NAMES.include?(canonical)
+  rescue Encoding::CompatibilityError, Encoding::InvalidByteSequenceError
+    nil
+  end
 
   SourceFile = Struct.new(
     :path, :label, :source, :workflow, :candidate_size, :budgeted, :local_action_path,
@@ -2341,7 +2366,7 @@ class WorkflowSecurityChecker
       add_node_error(
         parsed,
         environment || job,
-        "job #{REQUIRED_RUST_SECURITY_JOB.inspect} environment must exactly disable debug info and incremental builds"
+        "job #{REQUIRED_RUST_SECURITY_JOB.inspect} environment must exactly pin Rust and disable debug info and incremental builds"
       )
     end
 
@@ -4164,6 +4189,7 @@ class RepositoryWorkflowSecurityChecker
     end
 
     sources = committed_yaml_sources
+    validate_committed_rust_toolchain
     local_actions = []
     if sources
       committed_checker = WorkflowSecurityChecker.new(
@@ -4317,6 +4343,45 @@ class RepositoryWorkflowSecurityChecker
       return
     end
     @head_tree
+  end
+
+  def validate_committed_rust_toolchain
+    tree = head_tree_object
+    return unless tree
+
+    overrides = raw_tree_entries(tree).select do |_mode, name, _object|
+      WorkflowSecurityChecker.rustup_toolchain_override_name(name)
+    end
+    overrides.each do |_mode, name, _object|
+      canonical = WorkflowSecurityChecker.rustup_toolchain_override_name(name)
+      next if name == "rust-toolchain.toml"
+
+      add_error(
+        "HEAD contains untrusted rustup toolchain override #{name.dump} " \
+        "(portable identity #{canonical.inspect})"
+      )
+    end
+
+    trusted = overrides.find { |_mode, name, _object| name == "rust-toolchain.toml" }
+    unless trusted
+      add_error("HEAD is missing the trusted rust-toolchain.toml override")
+      return
+    end
+
+    mode, _name, object = trusted
+    unless mode == "100644"
+      add_error("HEAD rust-toolchain.toml must be a non-executable regular file")
+      return
+    end
+
+    source, = read_blob(object, "rust-toolchain.toml")
+    return unless source
+    return if source == WorkflowSecurityChecker::TRUSTED_RUST_TOOLCHAIN_TOML
+
+    add_error(
+      "HEAD rust-toolchain.toml must pin Rust #{WorkflowSecurityChecker::RUST_TOOLCHAIN_VERSION} " \
+      "with the reviewed components and targets"
+    )
   end
 
   def committed_yaml_sources
