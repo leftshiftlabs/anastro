@@ -14,7 +14,7 @@ for manifest in Cargo.toml desktop/Cargo.toml; do
   metadata="$metadata_dir/${manifest//\//-}.json"
   cargo metadata --locked --format-version 1 --manifest-path "$manifest" >"$metadata"
 
-  python3 - "$repo_root" "$manifest" "$metadata" <<'PY'
+  python3 -I - "$repo_root" "$manifest" "$metadata" <<'PY'
 import json
 from pathlib import Path
 import sys

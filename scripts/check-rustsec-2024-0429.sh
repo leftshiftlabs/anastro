@@ -24,4 +24,4 @@ cargo metadata \
   --manifest-path desktop/Cargo.toml \
   >"$metadata"
 
-python3 scripts/rustsec_2024_0429.py "$metadata" .
+python3 -I scripts/rustsec_2024_0429.py "$metadata" .

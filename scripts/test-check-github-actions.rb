@@ -2073,7 +2073,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{cargo clippy --workspace --all-targets -- -D warnings},
       %q{cargo install --locked cargo-deny@0.20.2},
       %q{./scripts/check-rustsec.sh},
-      %q{python3 scripts/test-check-rustsec-2024-0429.py},
+      %q{python3 -I scripts/test-check-rustsec-2024-0429.py},
       %q{./scripts/check-cargo-cache-size.sh},
       %q{sudo apt-get update},
       %q{sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config},
@@ -4873,7 +4873,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_equal 1, ci.scan(
       "cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml"
     ).length
-    assert_equal 1, ci.scan("python3 scripts/test-check-rustsec-2024-0429.py").length
+    assert_equal 1, ci.scan("python3 -I scripts/test-check-rustsec-2024-0429.py").length
     assert_equal 1, ci.scan(
       "cargo test --locked --release --manifest-path desktop/Cargo.toml " \
       "--package anastro-glib-variant-str-iter-regression"

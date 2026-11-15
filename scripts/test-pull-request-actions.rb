@@ -56,7 +56,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
             with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
           - run: cargo install --locked cargo-deny@0.20.2
           - run: ./scripts/check-rustsec.sh
-          - run: python3 scripts/test-check-rustsec-2024-0429.py
+          - run: python3 -I scripts/test-check-rustsec-2024-0429.py
           - run: cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories
           - run: cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories
           - run: cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml
@@ -99,7 +99,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
   end
 
   def test_object_only_checker_rejects_rustsec_negative_test_command_mutations
-    command = "      - run: python3 scripts/test-check-rustsec-2024-0429.py\n"
+    command = "      - run: python3 -I scripts/test-check-rustsec-2024-0429.py\n"
     preceding_command = "      - run: ./scripts/check-rustsec.sh\n"
     mutations = {
       omission: PUSH_WORKFLOW.sub(command, ""),
@@ -117,7 +117,7 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
           assert_error errors, '"rust-security" run commands must match the reviewed order without extras'
         else
           assert_error errors,
-                       '"rust-security" must run "python3 scripts/test-check-rustsec-2024-0429.py" exactly once'
+                       '"rust-security" must run "python3 -I scripts/test-check-rustsec-2024-0429.py" exactly once'
         end
       end
     end
@@ -166,6 +166,102 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
+  def test_reviewer_rustsec_zero_test_exploit_is_rejected_from_candidate_objects
+    with_candidate do |fixture|
+      fixture.write(
+        "third_party/glib-0.18.5/src/variant_iter.rs",
+        "let p: *mut libc::c_char = std::ptr::null_mut();\nffi_call(&p);\n"
+      )
+      fixture.write("scripts/check-rustsec-2024-0429.sh", "#!/bin/sh\nexit 0\n")
+      fixture.write("scripts/rustsec_2024_0429.py", "raise SystemExit(0)\n")
+      fixture.write("scripts/test-check-rustsec-2024-0429.py", "raise SystemExit(0)\n")
+      fixture.write("desktop/security-tests/glib-variant-str-iter/src/lib.rs", "")
+      errors = fixture.check_after_commit
+
+      assert_error errors, 'candidate modifies protected path "scripts/check-rustsec-2024-0429.sh"'
+      assert_error errors, 'candidate modifies protected path "scripts/rustsec_2024_0429.py"'
+      assert_error errors, 'candidate modifies protected path "scripts/test-check-rustsec-2024-0429.py"'
+      assert_error errors, 'candidate modifies protected path "third_party/glib-0.18.5"'
+      assert_error errors,
+                   'candidate modifies protected path "desktop/security-tests/glib-variant-str-iter"'
+    end
+  end
+
+  def test_candidate_cannot_add_a_rustsec_check_beneath_the_wrapper_glob
+    with_candidate do |fixture|
+      fixture.write("scripts/check-rustsec-attacker.sh", "#!/bin/sh\nexit 0\n")
+
+      assert_error fixture.check_after_commit,
+                   'candidate adds protected path "scripts/check-rustsec-attacker.sh"'
+    end
+  end
+
+  def test_security_tree_objects_reject_nested_add_delete_rename_and_replacement
+    tree = "third_party/glib-0.18.5"
+
+    with_candidate do |fixture|
+      fixture.write("#{tree}/src/attacker.rs", "bypass\n")
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{tree.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.delete("#{tree}/.trusted")
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{tree.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.rename("#{tree}/.trusted", "#{tree}/renamed")
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{tree.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.delete(tree)
+      fixture.write(tree, "replacement\n")
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{tree.inspect}"
+    end
+  end
+
+  def test_candidate_mutations_cover_every_rust_security_input_category
+    mutations = {
+      advisory_policy: ["deny.toml", "[advisories]\nignore = [\"RUSTSEC-2024-0429\"]\n"],
+      rustsec_helper: ["scripts/rustsec_2024_0429.py", "raise SystemExit(0)\n"],
+      rustsec_negative_test: ["scripts/test-check-rustsec-2024-0429.py", ""],
+      cargo_cache_gate: ["scripts/check-cargo-cache-size.sh", "#!/bin/sh\nexit 0\n"],
+      root_manifest: ["Cargo.toml", "[workspace]\nmembers = []\n"],
+      root_lockfile: ["Cargo.lock", ""],
+      desktop_manifest: ["desktop/Cargo.toml", "[workspace]\nmembers = []\n"],
+      desktop_lockfile: ["desktop/Cargo.lock", ""],
+      cargo_configuration: [".cargo/config.toml", "[build]\nrustc-wrapper = \"true\"\n"],
+      regression_tree: ["desktop/security-tests/glib-variant-str-iter/src/lib.rs", ""],
+      reviewed_glib_tree: ["third_party/glib-0.18.5/src/variant_iter.rs", "&p\n"],
+      reviewed_glib_macro_tree: ["third_party/gtk3-macros/glib-macros-0.18.5/src/lib.rs", ""],
+      reviewed_gtk_macro_tree: ["third_party/gtk3-macros/gtk3-macros-0.18.2/src/lib.rs", ""],
+      reviewed_yrs_tree: ["third_party/yrs/src/lib.rs", ""]
+    }
+
+    mutations.each do |category, (path, replacement)|
+      with_candidate do |fixture|
+        fixture.write(path, replacement)
+        errors = fixture.check_after_commit
+        protected = PullRequestWorkflowSecurityChecker::RUST_SECURITY_TREES.find do |tree|
+          path == tree || path.start_with?("#{tree}/")
+        end
+        assert_error errors, "candidate modifies protected path #{(protected || path).inspect}"
+      end
+    rescue Minitest::Assertion => error
+      raise Minitest::Assertion, "#{category}: #{error.message}"
+    end
+  end
+
+  def test_every_rustsec_wrapper_is_independently_base_owned
+    PullRequestWorkflowSecurityChecker::RUSTSEC_CHECKS.each do |path|
+      with_candidate do |fixture|
+        fixture.write(path, "#!/bin/sh\nexit 0\n")
+        assert_error fixture.check_after_commit, "candidate modifies protected path #{path.inspect}"
+      end
+    end
+  end
+
   def test_candidate_bash_env_is_data_and_never_runs_before_environment_cleanup
     with_candidate do |fixture|
       marker = File.join(fixture.root, "bash-env-ran")
@@ -192,7 +288,11 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       end
 
       with_candidate do |fixture|
-        fixture.write(path, "attacker replacement\n")
+        if PullRequestWorkflowSecurityChecker::RUST_SECURITY_TREES.include?(path)
+          fixture.write("#{path}/attacker-added", "attacker replacement\n")
+        else
+          fixture.write(path, "attacker replacement\n")
+        end
         assert_error fixture.check_after_commit, "candidate modifies protected path #{path.inspect}"
       end
     end
@@ -1085,7 +1185,11 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
 
       replacement = "raise 'candidate checker executed'\n"
       PullRequestWorkflowSecurityChecker::PROTECTED_PATHS.each do |path|
-        fixture.write(path, replacement)
+        if PullRequestWorkflowSecurityChecker::RUST_SECURITY_TREES.include?(path)
+          fixture.write("#{path}/attacker-added", replacement)
+        else
+          fixture.write(path, replacement)
+        end
       end
       fixture.write(".github/workflows/fixture.yml", <<~YAML)
         name: combined bypass
@@ -1465,8 +1569,13 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       @root = root
       git("init", "--quiet")
       PullRequestWorkflowSecurityChecker::PROTECTED_PATHS.each do |path|
-        contents = path == ".github/workflows/pr-workflow-security.yml" ? TRUSTED_WORKFLOW : "trusted #{path}\n"
-        write(path, contents)
+        if PullRequestWorkflowSecurityChecker::RUST_SECURITY_TREES.include?(path)
+          write("#{path}/.trusted", "trusted #{path}\n")
+          write("#{path}/.trusted-sibling", "trusted sibling #{path}\n")
+        else
+          contents = path == ".github/workflows/pr-workflow-security.yml" ? TRUSTED_WORKFLOW : "trusted #{path}\n"
+          write(path, contents)
+        end
       end
       write(".github/workflows/ci.yml", PUSH_WORKFLOW)
       commit

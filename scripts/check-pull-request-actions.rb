@@ -159,6 +159,26 @@ class TrustedGitObjects
     entries
   end
 
+  def tree_children(commit, path)
+    entry = tree_entries(commit, [path])[path]
+    return {} if entry.nil? || entry[1] != "tree"
+
+    output = run("ls-tree", "-z", entry[2])
+    entries = {}
+    output.split("\0", -1).reject(&:empty?).each do |record|
+      match = /\A([0-7]{6}) ([a-z]+) ([0-9a-f]{40,64})\t([^\/]*)\z/m.match(record)
+      raise "Git returned an invalid protected-directory entry" unless match
+
+      mode, type, object, name = match.captures
+      child = "#{path}/#{name}"
+      raise "Git returned multiple entries for #{child.inspect}" if entries.key?(child)
+
+      consume_tree_path(child)
+      entries[child] = [mode, type, object]
+    end
+    entries
+  end
+
   def fetch_pull_request(repository, number)
     unless /\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+\z/.match?(repository)
       raise "repository has an invalid GitHub identity"
@@ -253,7 +273,7 @@ class TrustedGitObjects
 end
 
 class PullRequestWorkflowSecurityChecker
-  PROTECTED_PATHS = %w[
+  WORKFLOW_TRUST_ANCHORS = %w[
     .github/workflows/pr-workflow-security.yml
     scripts/check-github-actions.rb
     scripts/check-github-actions.sh
@@ -262,6 +282,80 @@ class PullRequestWorkflowSecurityChecker
     scripts/test-check-github-actions.rb
     scripts/test-pull-request-actions.rb
   ].freeze
+
+  # Cargo metadata, cargo-deny, and the release regression all consume these
+  # manifests. Keep their dependency graph base-owned so a candidate cannot
+  # make the security job inspect a different graph from the reviewed one.
+  RUST_SECURITY_MANIFESTS = %w[
+    Cargo.toml
+    crates/agent-proto/Cargo.toml
+    crates/agents-client/Cargo.toml
+    crates/anastroctl/Cargo.toml
+    crates/anastrod/Cargo.toml
+    crates/api-types/Cargo.toml
+    crates/api/Cargo.toml
+    crates/config/Cargo.toml
+    crates/db/Cargo.toml
+    crates/dwfs-control/Cargo.toml
+    crates/dwfs-engine/Cargo.toml
+    crates/dwfs-frontends/Cargo.toml
+    crates/dwfsd/Cargo.toml
+    crates/fakehost/Cargo.toml
+    crates/guest/Cargo.toml
+    crates/hostagent/Cargo.toml
+    crates/inference/Cargo.toml
+    crates/integrations/Cargo.toml
+    crates/iroh-transport/Cargo.toml
+    crates/keyd/Cargo.toml
+    crates/netwatch/Cargo.toml
+    crates/nfsserve/Cargo.toml
+    crates/objects/Cargo.toml
+    crates/objstore/Cargo.toml
+    crates/scheduler/Cargo.toml
+    crates/secretd/Cargo.toml
+    crates/telemetry/Cargo.toml
+    crates/xtask/Cargo.toml
+    desktop/Cargo.toml
+  ].freeze
+
+  RUSTSEC_CHECKS = %w[
+    scripts/check-rustsec.sh
+    scripts/check-rustsec-2024-0370.sh
+    scripts/check-rustsec-2024-0429.sh
+    scripts/check-rustsec-2024-0436.sh
+    scripts/check-rustsec-2026-0215.sh
+    scripts/check-rustsec-2026-0370-0372.sh
+    scripts/check-rustsec-2026-0374.sh
+  ].freeze
+
+  RUST_SECURITY_FILES = (
+    RUST_SECURITY_MANIFESTS +
+    RUSTSEC_CHECKS +
+    %w[
+      Cargo.lock
+      deny.toml
+      desktop/Cargo.lock
+      scripts/check-cargo-cache-size.sh
+      scripts/rustsec_2024_0429.py
+      scripts/test-check-rustsec-2024-0429.py
+    ]
+  ).freeze
+
+  # Comparing a directory's tree object covers every descendant, including
+  # additions, deletions, renames, modes, symlinks, and nested substitutions.
+  RUST_SECURITY_TREES = %w[
+    .cargo
+    desktop/security-tests/glib-variant-str-iter
+    third_party/glib-0.18.5
+    third_party/gtk3-macros/glib-macros-0.18.5
+    third_party/gtk3-macros/gtk3-macros-0.18.2
+    third_party/yrs
+  ].freeze
+
+  PROTECTED_PATHS = (
+    WORKFLOW_TRUST_ANCHORS + RUST_SECURITY_FILES + RUST_SECURITY_TREES
+  ).uniq.freeze
+  RUSTSEC_CHECK_NAME = /\Acheck-rustsec(?:-[^\/]*)?\.sh\z/
 
   attr_reader :errors
 
@@ -303,6 +397,8 @@ class PullRequestWorkflowSecurityChecker
       end
     end
 
+    compare_rustsec_check_namespace(trusted, candidate)
+
     errors.concat(
       RepositoryWorkflowSecurityChecker.new(
         @trusted_root,
@@ -321,6 +417,27 @@ class PullRequestWorkflowSecurityChecker
   rescue SystemCallError, RuntimeError => error
     errors << "pull request could not be inspected safely: #{error.message}"
     errors
+  end
+
+  private
+
+  def compare_rustsec_check_namespace(trusted, candidate)
+    expected = trusted.tree_children(@trusted_commit, "scripts").select do |path, _entry|
+      RUSTSEC_CHECK_NAME.match?(File.basename(path))
+    end
+    actual = candidate.tree_children(@candidate_commit, "scripts").select do |path, _entry|
+      RUSTSEC_CHECK_NAME.match?(File.basename(path))
+    end
+
+    (expected.keys | actual.keys).sort.each do |path|
+      if !expected.key?(path)
+        errors << "candidate adds protected path #{path.inspect}"
+      elsif !actual.key?(path)
+        errors << "candidate deletes protected path #{path.inspect}"
+      elsif actual[path] != expected[path]
+        errors << "candidate modifies protected path #{path.inspect}"
+      end
+    end
   end
 end
 
