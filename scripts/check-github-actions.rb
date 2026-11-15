@@ -2294,7 +2294,9 @@ class WorkflowSecurityChecker
     jobs = mapping_value(root, "jobs")
     return unless jobs.is_a?(Psych::Nodes::Mapping)
 
-    check_required_rust_security_job(parsed, jobs) if parsed.label == ".github/workflows/ci.yml"
+    if parsed.label == ".github/workflows/ci.yml"
+      check_required_rust_security_job(parsed, jobs, workflow_defaults)
+    end
 
     mapping_pairs(jobs).each do |job_key, job|
       next unless job_key.is_a?(Psych::Nodes::Scalar)
@@ -2317,7 +2319,7 @@ class WorkflowSecurityChecker
     end
   end
 
-  def check_required_rust_security_job(parsed, jobs)
+  def check_required_rust_security_job(parsed, jobs, workflow_defaults)
     matches = mapping_pairs(jobs).select do |key, _job|
       key.is_a?(Psych::Nodes::Scalar) && key.value == REQUIRED_RUST_SECURITY_JOB
     end
@@ -2367,6 +2369,18 @@ class WorkflowSecurityChecker
         parsed,
         environment || job,
         "job #{REQUIRED_RUST_SECURITY_JOB.inspect} environment must exactly pin Rust and disable debug info and incremental builds"
+      )
+    end
+
+    # The exact job-key and run-step policies below reject job defaults and
+    # step-local working directories. Workflow defaults are the remaining
+    # inheritance path into these trusted-looking commands.
+    working_directory = workflow_defaults["working-directory"]
+    if working_directory
+      add_node_error(
+        parsed,
+        working_directory,
+        "job #{REQUIRED_RUST_SECURITY_JOB.inspect} run steps must execute from the repository root and must not inherit workflow defaults.run.working-directory"
       )
     end
 

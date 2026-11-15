@@ -5009,6 +5009,51 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     end
   end
 
+  def test_required_rust_security_job_rejects_working_directory_overrides_at_every_scope
+    inherited = check_ci(rust_security_workflow(
+      workflow_lines: ["defaults:", "  run:", "    working-directory: agents"]
+    ))
+    assert_error inherited,
+                 'job "rust-security" run steps must execute from the repository root and must not inherit workflow defaults.run.working-directory'
+
+    job_local = check_ci(rust_security_workflow(
+      job_lines: ["defaults:", "  run:", "    working-directory: agents"]
+    ))
+    assert_error job_local, 'job "rust-security" contains bypass-capable or unsupported key "defaults"'
+
+    command = WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS.first
+    step_local = check_ci(rust_security_workflow.sub(
+      "      - run: #{command}\n",
+      "      - run: #{command}\n        Working-Directory: agents\n"
+    ))
+    assert_error step_local, "required Rust security step #{command.inspect} must contain only run"
+  end
+
+  def test_required_rust_security_working_directory_override_cannot_hide_in_yaml_shapes
+    duplicate = check_ci(rust_security_workflow(
+      workflow_lines: [
+        "defaults:",
+        "  run:",
+        "    working-directory: agents",
+        "    working-directory: ."
+      ]
+    ))
+    assert_error duplicate, 'duplicate mapping key "working-directory"'
+    assert_error duplicate, "must not inherit workflow defaults.run.working-directory"
+
+    aliased = check_ci(rust_security_workflow(
+      workflow_lines: [
+        "defaults:",
+        "  run: &run-defaults",
+        "    working-directory: agents",
+        "copied-defaults: *run-defaults"
+      ]
+    ))
+    assert_error aliased, "YAML anchors are not supported"
+    assert_error aliased, "YAML aliases are not supported"
+    assert_error aliased, "must not inherit workflow defaults.run.working-directory"
+  end
+
   def test_required_rust_security_job_rejects_action_omissions_and_reordering
     workflow = rust_security_workflow
     checkout = "      - uses: actions/checkout@#{CHECKOUT_SHA} # v4.4.0\n" \
@@ -5122,7 +5167,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   def rust_security_workflow(
     commands: WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS,
     runs_on: "ubuntu-24.04",
-    job_lines: []
+    job_lines: [],
+    workflow_lines: []
   )
     steps = [
       "      - uses: actions/checkout@#{CHECKOUT_SHA} # v4.4.0",
@@ -5142,6 +5188,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       name: ci
       on: { push: { branches: [main] } }
       permissions: { contents: read }
+      #{workflow_lines.join("\n")}
       jobs:
         rust-security:
           runs-on: #{runs_on}

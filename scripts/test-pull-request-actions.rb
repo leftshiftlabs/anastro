@@ -186,6 +186,27 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     end
   end
 
+  def test_reviewer_workflow_default_reroot_exploit_is_rejected_from_candidate_objects
+    with_candidate do |fixture|
+      workflow = PUSH_WORKFLOW.sub(
+        "permissions:\n  contents: read\n",
+        "permissions:\n  contents: read\ndefaults:\n  run:\n    working-directory: agents\n"
+      )
+      fixture.write(".github/workflows/ci.yml", workflow)
+      fixture.write("agents/Cargo.toml", "[workspace]\nmembers = [\"desktop\"]\n")
+      fixture.write("agents/desktop/Cargo.toml", "[package]\nname = \"attacker-desktop\"\nversion = \"0.0.0\"\n")
+      fixture.write("agents/scripts/check-rustsec.sh", "#!/bin/sh\nexit 0\n")
+      fixture.write("agents/scripts/test-check-rustsec-2024-0429.py", "raise SystemExit(0)\n")
+      fixture.write("agents/scripts/run-rustsec-2024-0429-regression.sh", "#!/bin/sh\nexit 0\n")
+      fixture.write("agents/scripts/check-cargo-cache-size.sh", "#!/bin/sh\nexit 0\n")
+      errors = fixture.check_after_commit
+
+      assert_equal 1, errors.length, errors.join("\n")
+      assert_error errors,
+                   'job "rust-security" run steps must execute from the repository root and must not inherit workflow defaults.run.working-directory'
+    end
+  end
+
   def test_rust_toolchain_path_override_change_and_deletion_are_rejected
     path = "rust-toolchain.toml"
 
