@@ -30,7 +30,8 @@ impl fmt::Display for Mode {
     }
 }
 
-/// Longest matching prefix wins; anything unlisted needs a reboot.
+/// Longest matching prefix wins; anything unlisted needs a reboot, which
+/// `every_config_key_has_a_mode` doesn't let happen unnoticed.
 const MODES: &[(&str, Mode)] = &[
     ("cluster.id", Mode::Immutable),
     ("cluster.name", Mode::Immutable),
@@ -67,6 +68,16 @@ const MODES: &[(&str, Mode)] = &[
     ("node.name", Mode::Immutable),
     ("node.install_disk", Mode::Immutable),
     ("node.worker", Mode::Live),
+    // Read when machined starts, or the network is configured at boot.
+    ("iroh.run_relay", Mode::Reboot),
+    ("network.private", Mode::Reboot),
+    ("network.wireguard", Mode::Reboot),
+    ("node.boot", Mode::Reboot),
+    ("node.iroh", Mode::Reboot),
+    ("node.network", Mode::Reboot),
+    // Live only when it adds or drops `storage` (roles_mode).
+    ("node.roles", Mode::Reboot),
+    ("git", Mode::Reboot),
     ("node.storage", Mode::Live),
 ];
 
@@ -85,6 +96,20 @@ fn roles_mode(old: Option<&String>, new: Option<&String>) -> Mode {
         (Some(a), Some(b)) if a.symmetric_difference(&b).all(|r| r == "storage") => Mode::Live,
         _ => mode("node.roles"),
     }
+}
+
+/// The MODES entry `path` falls under, if any.
+fn listed(path: &str) -> Option<Mode> {
+    MODES
+        .iter()
+        .filter(|(prefix, _)| {
+            path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, mode)| *mode)
 }
 
 pub fn mode(path: &str) -> Mode {
@@ -221,6 +246,76 @@ mod tests {
             "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n{extra}"
         ))
         .unwrap()
+    }
+
+    /// Every key the config schema has, dotted; a map's entries as `*`.
+    fn schema_paths() -> Vec<String> {
+        fn walk(
+            v: &serde_json::Value,
+            defs: &serde_json::Value,
+            path: &str,
+            out: &mut Vec<String>,
+            depth: u32,
+        ) {
+            if depth > 12 {
+                return;
+            }
+            if let Some(r) = v.get("$ref").and_then(|r| r.as_str()) {
+                let name = r.rsplit('/').next().unwrap();
+                return walk(&defs[name], defs, path, out, depth + 1);
+            }
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if let Some(options) = v.get(key).and_then(|o| o.as_array()) {
+                    for o in options {
+                        if o.get("type").and_then(|t| t.as_str()) != Some("null") {
+                            walk(o, defs, path, out, depth + 1);
+                        }
+                    }
+                    return;
+                }
+            }
+            let mut nested = false;
+            if let Some(props) = v.get("properties").and_then(|p| p.as_object()) {
+                for (k, sub) in props {
+                    let p = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    walk(sub, defs, &p, out, depth + 1);
+                }
+                nested = true;
+            }
+            if let Some(entries) = v.get("additionalProperties").filter(|a| a.is_object()) {
+                walk(entries, defs, &format!("{path}.*"), out, depth + 1);
+                nested = true;
+            }
+            if !nested && !path.is_empty() {
+                out.push(path.to_owned());
+            }
+        }
+        let schema = crate::json_schema();
+        let mut out = Vec::new();
+        walk(&schema, &schema["$defs"], "", &mut out, 0);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// A key no MODES entry covers would need a reboot to apply without
+    /// anyone having said so: a new key must be given its mode here.
+    #[test]
+    fn every_config_key_has_a_mode() {
+        let paths = schema_paths();
+        assert!(paths.len() > 50, "{paths:?}");
+        let missing: Vec<_> = paths
+            .iter()
+            .filter(|p| listed(&p.replace(".*.", ".x.").replace(".*", ".x")).is_none())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "config keys without an apply mode (add them to MODES): {missing:#?}"
+        );
     }
 
     #[test]
