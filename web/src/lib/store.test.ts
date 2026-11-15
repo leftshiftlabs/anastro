@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { activateAccountStorage, clearSensitiveAccountState } from "./account-storage";
-import { DRAWER_HEIGHT, drawerOf, useUi } from "./store";
+import { accountUiState, DRAWER_HEIGHT, drawerOf, sanitizeAccountUiState, useUi } from "./store";
 
 const TEST_CLUSTER = "c_store";
 const TEST_USER = "00000000-0000-4000-8000-000000000010";
@@ -126,4 +126,14 @@ test("each thread keeps its terminal drawer, shown or not, how tall and on which
   expect(drawerOf(useUi.getState())).toEqual({ open: true, height: 400, machine: "m2" });
   useUi.getState().toggleDrawer();
   expect(drawerOf(useUi.getState()).open).toBe(false);
+});
+
+test("the sidebar's folders you opened or closed are the account's, and only true or false", () => {
+  expect(sanitizeAccountUiState({ folders: { p1: false, p2: true, p3: "yes", p4: null } }).folders).toEqual({ p1: false, p2: true });
+  expect(sanitizeAccountUiState({}).folders).toEqual({});
+  useUi.getState().setFolder("p-private", false);
+  expect(accountUiState().folders).toMatchObject({ "p-private": false });
+  // Project IDs are the account's: the browser-wide record never has them.
+  expect(localStorage.getItem("anastro.ui") ?? "").not.toContain("p-private");
+  useUi.setState({ folders: {} });
 });

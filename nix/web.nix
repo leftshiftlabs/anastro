@@ -49,7 +49,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     };
     inherit pnpm;
     fetcherVersion = 5;
-    hash = "sha256-sJ7aGTGgl718MZ+/7AQwfo+jUkUg7UliiV3lAerFoRM=";
+    hash = "sha256-YWEtwFzTaGFO1ocOwuDiOr6RX4k9AQ1ui8AoofLNww4=";
   };
 
   nativeBuildInputs = [

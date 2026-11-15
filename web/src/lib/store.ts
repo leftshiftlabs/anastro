@@ -239,6 +239,8 @@ type Ui = {
   drafts: Record<string, string>;
   /** The model picker's favorites, as `account/model` (T3 Code's favorite models). */
   favoriteModels: string[];
+  /** The sidebar's project folders you opened or closed, by project ID; one not here is open (T3 Code's projectExpandedById). */
+  folders: Record<string, boolean>;
   /** Desktop notifications when a thread finishes or needs you, while the tab is in the background; off until you turn them on. */
   notifications: boolean;
   /** What Enter does while the thread works; ⌘Enter does the other (T3 Code's follow-up behavior, §14.6). */
@@ -269,6 +271,7 @@ type Ui = {
   setAutoSettleDays(days: number | null): void;
   setOrg(org: string): void;
   setLastProject(project: string): void;
+  setFolder(project: string, open: boolean): void;
   setTheme(theme: "dark" | "light"): void;
   /** Show a thread's panel (none: the panel outside threads) as it was left. */
   showThread(thread?: string): void;
@@ -375,7 +378,7 @@ function restore(p: ThreadPanel | undefined): Shown & Pick<ThreadPanel, "width" 
   };
 }
 
-export type AccountUiState = Pick<Ui, "org" | "lastProject" | "threads" | "drawers" | "favoriteModels">;
+export type AccountUiState = Pick<Ui, "org" | "lastProject" | "threads" | "drawers" | "favoriteModels" | "folders">;
 
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -443,11 +446,14 @@ export function sanitizeAccountUiState(value: unknown): AccountUiState {
     threads,
     drawers,
     favoriteModels: Array.isArray(source.favoriteModels) ? source.favoriteModels.filter((key): key is string => typeof key === "string") : [],
+    folders: object(source.folders)
+      ? Object.fromEntries(Object.entries(source.folders).filter((e): e is [string, boolean] => typeof e[1] === "boolean"))
+      : {},
   };
 }
 
 export function accountUiState(s = useUi.getState()): AccountUiState {
-  return { org: s.org, lastProject: s.lastProject, threads: s.threads, drawers: s.drawers, favoriteModels: s.favoriteModels };
+  return { org: s.org, lastProject: s.lastProject, threads: s.threads, drawers: s.drawers, favoriteModels: s.favoriteModels, folders: s.folders };
 }
 
 /** Replace every account-derived UI field at the account identity boundary. */
@@ -463,6 +469,7 @@ export function replaceAccountUiState(value?: unknown) {
     panel: { ...current.panel, width, maximized },
     drawers: state.drawers,
     favoriteModels: state.favoriteModels,
+    folders: state.folders,
     fileLine: undefined,
     actions: 0,
   }));
@@ -506,6 +513,7 @@ export const useUi = create<Ui>()(
         drawers: {},
         drafts: {},
         favoriteModels: [],
+        folders: {},
         notifications: false,
         setNotifications: (notifications) => set({ notifications }),
         sidebar: { open: true, width: SIDEBAR_WIDTH },
@@ -538,6 +546,7 @@ export const useUi = create<Ui>()(
           })),
         setOrg: (org) => set({ org }),
         setLastProject: (lastProject) => set({ lastProject }),
+        setFolder: (project, open) => set((s) => (s.folders[project] === open ? s : { folders: { ...s.folders, [project]: open } })),
         setTheme: (theme) => set({ theme }),
         showThread: (thread) =>
           set((s) => {

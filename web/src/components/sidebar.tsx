@@ -1,3 +1,18 @@
+import {
+  DndContext,
+  type DragEndEvent,
+  type DragMoveEvent,
+  DragOverlay,
+  type DragStartEvent,
+  MeasuringStrategy,
+  type Modifier,
+  PointerSensor,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
+import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-kit/modifiers";
+import { type AnimateLayoutChanges, defaultAnimateLayoutChanges, SortableContext, type SortingStrategy, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -38,6 +53,7 @@ import { api, call, errorMessage, isStepUp } from "@/api/client";
 import { machinesQuery, threadQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Project, Thread, ThreadMatch } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
+import { collisionDetection, type DropSection, dropTarget, type DropVerb, dropVerb, itemId, listItems, type Marker, markerId, planDrop } from "@/lib/sidebar-drag";
 import { threadMention, threadUrl } from "@/lib/composer-menu";
 import { desktop } from "@/lib/desktop";
 import { clearSensitiveAccountState } from "@/lib/account-storage";
@@ -106,9 +122,6 @@ import { Mark } from "@/components/mark";
 
 const row =
   "flex w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
-
-/** A pinned row dragged onto another, to reorder them (T3 Code's Sidebar.drag.ts). */
-const THREAD_TYPE = "application/x-anastro-thread";
 
 /** The widest the sidebar may be: room for the chat beside it (T3 Code's threadSidebarWidth.ts). */
 const maxWidth = () => Math.max(MIN_SIDEBAR, window.innerWidth - MIN_MAIN);
@@ -292,7 +305,8 @@ function UndoNotice() {
   );
 }
 
-function ProjectFolder({ project, open, children }: { project: Project; open: boolean; children?: ReactNode }) {
+/** A project's folder (T3 Code's SidebarProjectFolderHeader): its chevron opens and closes it, its name goes into the project. */
+function ProjectFolder({ project, current, open, onOpen, children }: { project: Project; current: boolean; open: boolean; onOpen(open: boolean): void; children?: ReactNode }) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -307,7 +321,7 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
     mutationFn: () => call(api.DELETE("/v1/projects/{project}", { params: { path: { project: project.id } } })),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["projects"] });
-      if (open) void navigate({ to: "/" });
+      if (current) void navigate({ to: "/" });
     },
     // A fresh sign-in, if it wants one, is asked for by the prompt (§18.2).
     onError: (e) => !isStepUp(e) && notify(`Failed to delete the project: ${errorMessage(e)}`),
@@ -340,15 +354,23 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
           <Link
             to="/projects/$projectId"
             params={{ projectId: project.id }}
-            className={cn(row, "group h-8 pe-14 max-md:h-11 max-md:pe-24")}
+            className={cn(row, "group h-8 ps-8 pe-14 max-md:h-11 max-md:pe-24")}
             onDoubleClick={() => setRenaming(project.display_name)}
           >
-            <ChevronRightIcon
-              className={cn("size-3.5 shrink-0 text-sidebar-muted-foreground transition-transform duration-150", open && "rotate-90")}
-            />
             <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
             <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">{project.display_name}</span>
           </Link>
+        )}
+        {renaming === null && (
+          <button
+            type="button"
+            aria-label={`${open ? "Close" : "Open"} ${project.display_name}`}
+            aria-expanded={open}
+            onClick={() => onOpen(!open)}
+            className="absolute inset-y-0 left-1 flex w-7 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform duration-150", open && "rotate-90")} />
+          </button>
         )}
         {renaming === null && (
           <span className="absolute inset-y-0 right-1 flex items-center gap-0.5 opacity-0 max-md:opacity-100 focus-within:opacity-100 group-hover/project-folder:opacity-100 pointer-coarse:opacity-100">
@@ -387,7 +409,7 @@ function ProjectFolder({ project, open, children }: { project: Project; open: bo
           </span>
         )}
       </div>
-      {open && children}
+      {children}
       <ConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
@@ -455,17 +477,17 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
   const selected = useThreadSelection((s) => s.ids);
   const now = useNow(list);
   const allShelves = shelve(list, now, days);
-  const inProject = (t: Thread) => t.project === project?.id;
-  const shelves = {
-    pinned: allShelves.pinned.filter(inProject),
-    active: allShelves.active.filter(inProject),
-    working: allShelves.working.filter(inProject),
-    snoozed: allShelves.snoozed.filter(inProject),
-    settled: allShelves.settled,
-  };
+  // Each project folder opens and closes on its own, and stays so (T3 Code's projectExpandedById); going into a
+  // project opens its folder, and nothing closes on its own.
+  const folders = useUi((s) => s.folders);
+  const setFolder = useUi((s) => s.setFolder);
+  useEffect(() => {
+    if (project && !project.one_off_for) setFolder(project.id, true);
+  }, [project, setFolder]);
   const [settledShown, setSettledShown] = useState(SETTLED_INITIAL);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
-  const [dragging, setDragging] = useState<string | null>(null);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const compact = useCompact();
   // A row's context menu (T3 Code's thread actions), where it was opened.
   const [menu, setMenu] = useState<{ threads: Thread[]; x: number; y: number } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -473,16 +495,33 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
 
   // A closed shelf still shows the thread you're on (T3 Code's routeThreadOnly).
   const shown = (shelf: Shelf, ts: Thread[]) => (open[shelf] ? ts : ts.filter((t) => t.id === threadId));
-  const settledRows = shown("settled", shelves.settled.slice(0, settledShown));
-  if (!settledRows.some((t) => t.id === threadId)) settledRows.push(...shelves.settled.filter((t) => t.id === threadId));
+  const settledRows = shown("settled", allShelves.settled.slice(0, settledShown));
+  if (!settledRows.some((t) => t.id === threadId)) settledRows.push(...allShelves.settled.filter((t) => t.id === threadId));
+  // The one-off threads show while you're in them; each project's while its folder is open, and closed, the thread you're on.
+  const groups: Folder[] = [...(project?.one_off_for ? [project] : []), ...projects].map((p) => {
+    const mine = (ts: Thread[]) => ts.filter((t) => t.project === p.id);
+    const sh = { pinned: mine(allShelves.pinned), active: mine(allShelves.active), working: mine(allShelves.working), snoozed: mine(allShelves.snoozed) };
+    const isOpen = !!p.one_off_for || (folders[p.id] ?? true);
+    const keep = (ts: Thread[]) => (isOpen ? ts : ts.filter((t) => t.id === threadId));
+    const as = (section: Section) => (thread: Thread) => ({ thread, section });
+    const rows = [
+      ...keep(sh.pinned).map(as("pinned")),
+      ...keep(sh.active).map(as("active")),
+      ...keep(shown("working", sh.working)).map(as("working")),
+      ...keep(shown("snoozed", sh.snoozed)).map(as("snoozed")),
+    ];
+    return { project: p, open: isOpen, shelves: sh, rows, query: queries[scopedProjects.findIndex((x) => x.id === p.id)] };
+  });
   const order: { thread: Thread; section: Section }[] = [
-    ...shelves.pinned.map((thread) => ({ thread, section: "pinned" as const })),
-    ...shelves.active.map((thread) => ({ thread, section: "active" as const })),
-    ...shown("working", shelves.working).map((thread) => ({ thread, section: "working" as const })),
-    ...shown("snoozed", shelves.snoozed).map((thread) => ({ thread, section: "snoozed" as const })),
+    ...groups.flatMap((g) => g.rows),
     ...settledRows.map((thread) => ({ thread, section: "settled" as const })),
   ];
   const ids = order.map((r) => r.thread.id);
+  const listed = listItems(
+    groups.filter((g) => g.open).map((g) => ({ project: g.project.id, rows: g.rows, working: g.shelves.working.length > 0, snoozed: g.shelves.snoozed.length > 0 })),
+    settledRows,
+  );
+  const inList = new Set(listed.flatMap((i) => (i.kind === "thread" ? [i.id] : [])));
 
   const rename = useMutation({
     mutationFn: ({ id, title }: { id: string; title: string }) => call(api.PATCH("/v1/threads/{id}", { params: { path: { id } }, body: { title } })),
@@ -500,17 +539,78 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
     }
   };
 
-  /** Put `id` among the pins before `before` (or last), renumbering those whose place changed. */
-  const placePin = (id: string, before: string | null) => {
-    if (!list.some((t) => t.id === id && t.project === project?.id)) return;
-    const pins = shelves.pinned.map((t) => t.id).filter((x) => x !== id);
-    pins.splice(before ? Math.max(0, pins.indexOf(before)) : pins.length, 0, id);
-    pins.forEach((pid, i) => {
-      const t = list.find((x) => x.id === pid);
-      if (!t || (t.pinned && t.pin_order === i)) return;
-      void patchThread(qc, cached(qc, t), { pinned: true, pin_order: i }).catch((e) => notify(`Failed to reorder pinned threads: ${errorMessage(e)}`));
-    });
+  // Dragging rows (T3 Code's sidebar drag): among the sections to pin, unpin, settle, un-settle or wake
+  // them, and out of the list onto the chat to mention them.
+  const sectionOf = (id: string) => order.find((r) => r.thread.id === id)?.section;
+  const pinsOf = (pid: string | null) => allShelves.pinned.filter((t) => t.project === pid);
+  const valid = (activeId: string, overId: string) => {
+    const t = list.find((x) => x.id === activeId);
+    const from = sectionOf(activeId);
+    const target = dropTarget(listed, activeId, overId);
+    if (!t || !from || !target) return false;
+    // A thread stays in its own project's folder.
+    if (target.section !== "settled" && t.project !== target.project) return false;
+    return planDrop(t, from, target, pinsOf(target.project)) !== null;
   };
+  const drop = (activeId: string, overId: string) => {
+    const t = list.find((x) => x.id === activeId);
+    const from = sectionOf(activeId);
+    const target = dropTarget(listed, activeId, overId);
+    if (!t || !from || !target || !valid(activeId, overId)) return;
+    const plan = planDrop(t, from, target, pinsOf(target.project))!;
+    for (const { id, pin_order } of plan.renumber) {
+      const x = list.find((y) => y.id === id);
+      if (x) void patchThread(qc, cached(qc, x), { pinned: true, pin_order }).catch((e) => notify(`Failed to reorder pinned threads: ${errorMessage(e)}`));
+    }
+    if (plan.patch) void actions.change([t], plan.patch);
+  };
+  /** What a drop onto the chat mentions: the dragged thread, or every selected one with it. */
+  const mentions = (id: string) => {
+    const sel = useThreadSelection.getState().ids;
+    const threads = sel.includes(id) ? list.filter((x) => sel.includes(x.id)) : list.filter((x) => x.id === id);
+    return threads.map((x) => threadMention(x.title || "Untitled", threadUrl(window.location.origin, x.project, x.id))).join(" ");
+  };
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: DRAG_DISTANCE } }));
+  const out = useRef<ChatDrop | null>(null);
+  const onDragStart = (e: DragStartEvent) => {
+    const id = String(e.active.id);
+    const from = sectionOf(id);
+    if (!from) return;
+    const down = e.activatorEvent instanceof PointerEvent ? e.activatorEvent : null;
+    const start = down ? { x: down.clientX, y: down.clientY } : null;
+    // The row's sides are the list's: past them is out over the chat.
+    const rect = down?.target instanceof Element ? down.target.closest("li")?.getBoundingClientRect() : undefined;
+    out.current?.cancel();
+    out.current = start && rect ? chatDrop(mentions(id), start, { left: rect.left, right: rect.right }) : null;
+    const sel = useThreadSelection.getState().ids;
+    const t = list.find((x) => x.id === id);
+    const target = from === "working" || from === "snoozed" ? null : from;
+    setDrag({ id, from, target, targetProject: target && target !== "settled" ? (t?.project ?? null) : null, out: false, count: sel.includes(id) ? sel.length : 1 });
+  };
+  const onDragMove = (_e: DragMoveEvent) => {
+    const o = out.current?.move() ?? false;
+    setDrag((d) => (d && d.out !== o ? { ...d, out: o } : d));
+  };
+  const onDragOver = (e: { active: { id: string | number }; over: { id: string | number } | null }) => {
+    const target = e.over && valid(String(e.active.id), String(e.over.id)) ? dropTarget(listed, String(e.active.id), String(e.over.id)) : null;
+    const section = target?.section ?? null;
+    const targetProject = target?.project ?? null;
+    setDrag((d) => (d && (d.target !== section || d.targetProject !== targetProject) ? { ...d, target: section, targetProject } : d));
+  };
+  const onDragEnd = (e: DragEndEvent) => {
+    const chat = out.current;
+    out.current = null;
+    setDrag(null);
+    swallowClick();
+    if (chat?.drop()) return;
+    if (e.over) drop(String(e.active.id), String(e.over.id));
+  };
+  const onDragCancel = () => {
+    out.current?.cancel();
+    out.current = null;
+    setDrag(null);
+  };
+  const dragged = drag && list.find((x) => x.id === drag.id);
 
   const discardDraft = (t: Thread) => {
     const ui = useUi.getState();
@@ -579,16 +679,12 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
       selected={selected.includes(t.id)}
       draft={!!drafts[t.id]?.trim() || !!files[t.id]?.length}
       renaming={renaming?.id === t.id ? renaming.title : null}
-      dragging={dragging}
+      dragging={!!drag}
+      draggable={!compact && renaming?.id !== t.id && inList.has(t.id)}
       onRename={(title) => setRenaming({ id: t.id, title })}
       onCommitRename={commitRename}
       onCancelRename={() => setRenaming(null)}
       onPick={(range) => pick(t.id, ids, range)}
-      onDragging={setDragging}
-      onDropOn={(id) => {
-        setDragging(null);
-        if (section === "pinned" && id !== t.id) placePin(id, t.id);
-      }}
       onContextMenu={(x, y) => {
         const sel = useThreadSelection.getState().ids;
         const threads = sel.includes(t.id) && sel.length > 1 ? list.filter((x) => sel.includes(x.id)) : [t];
@@ -601,24 +697,41 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
     />
   );
 
-  const renderShelf = (shelf: Shelf, label: string) => {
-    const all = shelves[shelf];
-    if (all.length === 0) return null;
-    const rows = order.filter((r) => r.section === shelf);
+  const renderShelf = (shelf: Shelf, label: string, g?: Folder) => {
+    const all = g && shelf !== "settled" ? g.shelves[shelf] : allShelves.settled;
+    if (all.length === 0 && !(shelf === "settled" && drag)) return null;
+    const rows = g ? g.rows.filter((r) => r.section === shelf) : order.filter((r) => r.section === shelf);
     const more = shelf === "settled" && open.settled ? all.length - settledRows.length : 0;
     return (
       <li key={shelf} className="list-none">
+        <SortableMarker marker={`${shelf}-header`} project={g?.project.id}>
         <button
           type="button"
           aria-expanded={open[shelf]}
           onClick={() => setShelf(shelf, !open[shelf])}
-          className={cn("flex h-8 max-md:h-11 w-full cursor-pointer items-center gap-2 rounded-md pe-2 text-left text-xs font-medium text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70", shelf === "settled" ? "ps-2.5" : "ps-9")}
+          className={cn(
+            "flex h-8 max-md:h-11 w-full cursor-pointer items-center gap-2 rounded-md pe-2 text-left text-xs font-medium text-sidebar-muted-foreground outline-none hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+            shelf === "settled" ? "ps-2.5" : "ps-9",
+            shelf === "settled" && drag && "text-sidebar-foreground",
+            shelf === "settled" && drag?.target === "settled" && "text-primary hover:text-primary",
+          )}
         >
           <span className="min-w-0 truncate">{label}</span>
           <span aria-hidden className={cn("h-px min-w-2 flex-1 bg-sidebar-border/50", shelf !== "settled" && "invisible")} />
           <span className="font-normal tabular-nums">{all.length}</span>
           <ChevronDownIcon aria-hidden className={cn("size-3 shrink-0 transition-transform", !open[shelf] && "-rotate-90")} />
         </button>
+        </SortableMarker>
+        {shelf === "settled" && (
+          <ul>
+            <Placeholder
+              marker="settled-placeholder"
+              label="Settled"
+              hint={!!drag && (rows.length === 0 || (drag.from === "settled" && rows.length === 1 && drag.target !== null && drag.target !== "settled"))}
+              target={drag?.target === "settled"}
+            />
+          </ul>
+        )}
         {rows.length > 0 && <ul className="space-y-0.5">{rows.map(renderRow)}</ul>}
         {more > 0 && (
           <button
@@ -634,40 +747,59 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
     );
   };
 
-  const projectThreads = !project ? null : threads?.isPending ? (
-    <div className="py-1 ps-9 pe-2"><Rows n={2} /></div>
-  ) : threads?.isError ? (
-    <p className="ps-9 text-xs text-sidebar-muted-foreground">{threads.error.message}</p>
-  ) : (
-    <ul className="mt-0.5 space-y-0.5" aria-label={project.one_off_for ? "One-off threads" : `${project.display_name} threads`}>
-      {order.filter((r) => r.section === "pinned" || r.section === "active").map(renderRow)}
-      {dragging && shelves.pinned.length === 0 && (
-        <li
-          className="mx-0.5 flex h-9 items-center justify-center rounded-md border border-dashed border-sidebar-foreground/25 text-xs text-sidebar-foreground/80"
-          onDragOver={(e) => e.dataTransfer.types.includes(THREAD_TYPE) && e.preventDefault()}
-          onDrop={(e) => {
-            const id = e.dataTransfer.getData(THREAD_TYPE);
-            setDragging(null);
-            if (id) placePin(id, null);
-          }}
-        >
-          Pinned
-        </li>
-      )}
-      {threads?.data?.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
-      {SHELVES.map(({ shelf, label }) => renderShelf(shelf, label))}
-    </ul>
-  );
+  const threadsOf = (g: Folder | undefined) => {
+    if (!g) return null;
+    const { project: p, query } = g;
+    if (!g.open) return g.rows.length > 0 && <ul className="mt-0.5 space-y-0.5" aria-label={`${p.display_name} threads`}>{g.rows.map(renderRow)}</ul>;
+    if (query?.isPending) return <div className="py-1 ps-9 pe-2"><Rows n={2} /></div>;
+    if (query?.isError) return <p className="ps-9 text-xs text-sidebar-muted-foreground">{query.error.message}</p>;
+    const here = (section: DropSection) => drag?.target === section && drag.targetProject === p.id;
+    const active = g.shelves.active;
+    return (
+      <ul className="mt-0.5 space-y-0.5" aria-label={p.one_off_for ? "One-off threads" : `${p.display_name} threads`}>
+        {/* One list, so a row that changes section stays the same element. */}
+        {[
+          <Boundary key="pinned-header" marker="pinned-header" project={p.id} label="Pinned" visible={!!drag} target={here("pinned")} />,
+          ...g.rows.filter((r) => r.section === "pinned").map(renderRow),
+          <Boundary key="pinned-divider" marker="pinned-divider" project={p.id} label="Active" visible={!!drag} target={here("active")} />,
+          <Placeholder
+            key="active-placeholder"
+            marker="active-placeholder"
+            project={p.id}
+            label="Active"
+            hint={!!drag && (active.length === 0 || (drag.from === "active" && active.length === 1 && active[0].id === drag.id && !here("active")))}
+            target={here("active")}
+          />,
+          ...g.rows.filter((r) => r.section === "active").map(renderRow),
+        ]}
+        {query?.data?.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
+        {SHELVES.map(({ shelf, label }) => renderShelf(shelf, label, g))}
+      </ul>
+    );
+  };
+  const groupOf = (id: string | undefined) => groups.find((g) => g.project.id === id);
 
   return (
-    <>
+    <DndContext
+      sensors={sensors}
+      accessibility={ACCESSIBILITY}
+      collisionDetection={collisionDetection((overId) => !!drag && valid(drag.id, overId))}
+      measuring={MEASURING}
+      autoScroll={drag?.out ? false : AUTO_SCROLL}
+      onDragStart={onDragStart}
+      onDragMove={onDragMove}
+      onDragOver={onDragOver}
+      onDragEnd={onDragEnd}
+      onDragCancel={onDragCancel}
+    >
+      <SortableContext items={listed.map(itemId)} strategy={drag?.out || drag?.from === "working" ? stationary : verticalListSortingStrategy}>
       <ul className="mb-3 space-y-0.5">
         <li>
           <Link to="/one-off" className={cn(row, "h-8 max-md:h-11 text-sm font-medium")}>
             <SquarePenIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
             One-off threads
           </Link>
-          {project?.id === oneOffProject?.id && projectThreads}
+          {project?.id === oneOffProject?.id && threadsOf(groupOf(project?.id))}
         </li>
       </ul>
       <div className="relative flex h-7 shrink-0 max-md:h-11 items-center justify-between px-2.5 text-xs font-medium text-sidebar-muted-foreground">
@@ -676,14 +808,14 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
       </div>
       <ul className="space-y-0.5">
         {projects.map((p) => (
-          <ProjectFolder key={p.id} project={p} open={p.id === project?.id}>
-            {p.id === project?.id && projectThreads}
+          <ProjectFolder key={p.id} project={p} current={p.id === project?.id} open={folders[p.id] ?? true} onOpen={(o) => setFolder(p.id, o)}>
+            {threadsOf(groupOf(p.id))}
           </ProjectFolder>
         ))}
         {projects.length === 0 && <li className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">Add a project to group related threads.</li>}
       </ul>
       {project && <Machines project={project} threads={threads?.data} now={now} days={days} />}
-      {shelves.settled.length > 0 && (
+      {(allShelves.settled.length > 0 || drag) && (
         <ul aria-label="Settled threads" className="mt-auto space-y-0.5 pt-3">
           {renderShelf("settled", "Settled")}
         </ul>
@@ -701,7 +833,211 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
         </MenuPopup>
       </Menu>
       {actions.dialogs}
-    </>
+      </SortableContext>
+      <DragOverlay className="pointer-events-none" dropAnimation={drag?.out ? null : DROP_ANIMATION} modifiers={drag?.out ? undefined : MODIFIERS}>
+        {drag && dragged ? (
+          drag.out ? (
+            <ChatDragGhost title={dragged.title || "Untitled"} count={drag.count} />
+          ) : (
+            <DraggedRow thread={dragged} section={drag.from} verb={dropVerb(drag.from, drag.target)} />
+          )
+        ) : null}
+      </DragOverlay>
+    </DndContext>
+  );
+}
+
+/** A drag in the sidebar: the row, the section it left and the one a drop puts it in, and whether it's out over the chat. */
+type Drag = { id: string; from: Section; target: DropSection | null; targetProject: string | null; out: boolean; count: number };
+
+/** A project's threads as its folder lists them. */
+type Folder = {
+  project: Project;
+  open: boolean;
+  shelves: Record<"pinned" | "active" | "working" | "snoozed", Thread[]>;
+  rows: { thread: Thread; section: Section }[];
+  query: ReturnType<typeof useQueries<ReturnType<typeof threadsQuery>[]>>[number] | undefined;
+};
+
+const DRAG_DISTANCE = 6;
+// dnd-kit's 20% edge zone at full speed runs the list away while the pointer rests near the bottom (T3 Code's).
+const AUTO_SCROLL = { threshold: { x: 0, y: 0.05 }, acceleration: 3 };
+const MODIFIERS: Modifier[] = [restrictToVerticalAxis, restrictToFirstScrollableAncestor];
+// Boundaries open and shelves appear once a drag starts, so the rows are measured as it goes.
+const MEASURING = { droppable: { strategy: MeasuringStrategy.Always } };
+const DROP_ANIMATION = { duration: 150, easing: "ease-out" };
+// Rows drag by pointer only and the dragged row says what a drop does, so dnd-kit's live region and its
+// keyboard instructions go to a node outside the page, rather than adding a status region to it.
+const ACCESSIBILITY = { container: typeof document === "undefined" ? undefined : document.createElement("div") };
+/** Out over the chat, the rows go back to their places. */
+const stationary: SortingStrategy = () => null;
+// Sortable owns drag transforms; replaying the new order after a drop would animate it twice (T3 Code's animateSidebarLayoutChanges).
+const animateLayoutChanges: AnimateLayoutChanges = (args) => (args.isSorting ? defaultAnimateLayoutChanges(args) : false);
+const NOT_DRAGGABLE = { draggable: true } as const;
+const DRAGGABLE = { draggable: false } as const;
+
+type ChatDrop = { move(): boolean; drop(): boolean; cancel(): void };
+
+/** The mention as a drag's data: the browser's DataTransfer, or where there's none, what the chat reads of one. */
+function transfer(mention: string): Pick<DataTransfer, "types" | "getData" | "setData" | "dropEffect" | "effectAllowed"> {
+  if (typeof DataTransfer === "function") {
+    const data = new DataTransfer();
+    data.setData(MENTION_TYPE, mention);
+    data.effectAllowed = "move";
+    return data;
+  }
+  const data = new Map([[MENTION_TYPE, mention]]);
+  return {
+    get types() {
+      return [...data.keys()];
+    },
+    getData: (type) => data.get(type) ?? "",
+    setData: (type, value) => void data.set(type, value),
+    dropEffect: "move",
+    effectAllowed: "move",
+  };
+}
+
+/** Releasing a dragged row on its own link must not follow it. */
+function swallowClick() {
+  const stop = (e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  window.addEventListener("click", stop, { capture: true, once: true });
+  setTimeout(() => window.removeEventListener("click", stop, { capture: true }), 0);
+}
+
+/**
+ * A row dragged sideways out of the list is a mention for the chat (T3 Code's
+ * thread context drag): what's under the pointer gets the drag events a native
+ * drag of the mention would give it, so the chat's drop zone takes it as one.
+ */
+function chatDrop(mention: string, start: { x: number; y: number }, list: { left: number; right: number }): ChatDrop {
+  const data = transfer(mention);
+  let point = start;
+  let over: Element | null = null;
+  const track = (e: PointerEvent) => (point = { x: e.clientX, y: e.clientY });
+  window.addEventListener("pointermove", track, true);
+  const fire = (el: Element, type: string) => {
+    const e = new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: point.x, clientY: point.y });
+    Object.defineProperty(e, "dataTransfer", { value: data });
+    el.dispatchEvent(e);
+  };
+  const outside = () => point.x < list.left || point.x > list.right;
+  const leave = () => {
+    if (over) fire(over, "dragleave");
+    over = null;
+  };
+  const done = () => {
+    window.removeEventListener("pointermove", track, true);
+    leave();
+  };
+  return {
+    move() {
+      if (!outside()) {
+        leave();
+        return false;
+      }
+      const el = document.elementFromPoint?.(point.x, point.y) ?? null;
+      if (el !== over) {
+        leave();
+        if (el) fire(el, "dragenter");
+        over = el;
+      }
+      if (over) fire(over, "dragover");
+      return true;
+    },
+    drop() {
+      const el = outside() ? over : null;
+      over = null;
+      if (el) fire(el, "drop");
+      done();
+      return outside();
+    },
+    cancel: done,
+  };
+}
+
+/** A place in the list that isn't a thread: a section's edge, which a drag lands rows against (T3 Code's SortableSidebarMarker). */
+function SortableMarker({ marker, project, li, className, children }: { marker: Marker; project?: string; li?: boolean; className?: string; children?: ReactNode }) {
+  const { setNodeRef, transform, transition } = useSortable({ id: markerId(marker, project), disabled: NOT_DRAGGABLE, animateLayoutChanges });
+  const Tag = li ? "li" : "div";
+  return (
+    <Tag ref={setNodeRef} data-testid={markerId(marker, project)} className={cn(li && "list-none", className)} style={{ transform: CSS.Translate.toString(transform), transition }}>
+      {children}
+    </Tag>
+  );
+}
+
+/** Where pins end and active threads start, named while a row is dragged (T3 Code's SidebarDragBoundary). */
+function Boundary({ marker, project, label, visible, target }: { marker: Marker; project?: string; label: string; visible: boolean; target: boolean }) {
+  return (
+    <SortableMarker li marker={marker} project={project} className="pointer-events-none">
+      {visible && (
+        <div className="flex h-5 items-center gap-2 ps-9 pe-2">
+          <span className={cn("shrink-0 text-xs font-medium", target ? "text-primary" : "text-sidebar-foreground/80")}>{label}</span>
+          <span aria-hidden className={cn("h-px flex-1", target ? "bg-primary/50" : "bg-sidebar-foreground/25")} />
+        </div>
+      )}
+    </SortableMarker>
+  );
+}
+
+/** An empty section's place to drop a row in (T3 Code's SidebarSectionPlaceholder). */
+function Placeholder({ marker, project, label, hint, target }: { marker: Marker; project?: string; label: string; hint: boolean; target: boolean }) {
+  return (
+    <SortableMarker li marker={marker} project={project}>
+      {hint && (
+        <div
+          className={cn(
+            "mx-0.5 flex h-9 items-center justify-center rounded-md border border-dashed border-sidebar-foreground/25 text-xs text-sidebar-foreground/80",
+            target && "border-primary/40 bg-primary/5 text-primary",
+          )}
+        >
+          {label}
+        </div>
+      )}
+    </SortableMarker>
+  );
+}
+
+const VERBS: Record<DropVerb, { icon: typeof PinIcon; label: string }> = {
+  pin: { icon: PinIcon, label: "Pin" },
+  unpin: { icon: PinOffIcon, label: "Unpin" },
+  settle: { icon: CircleCheckIcon, label: "Settle" },
+  unsettle: { icon: Undo2Icon, label: "Un-settle" },
+  wake: { icon: AlarmClockOffIcon, label: "Wake" },
+};
+
+/** The row under the pointer while it's dragged, saying what dropping it does (T3 Code's drop verb badge). */
+function DraggedRow({ thread, section, verb }: { thread: Thread; section: Section; verb: DropVerb | null }) {
+  const v = verb && VERBS[verb];
+  return (
+    <div
+      data-dragged-row={thread.id}
+      className={cn(
+        "flex h-9 max-md:min-h-11 w-full cursor-grabbing items-center gap-2 rounded-md bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active pe-2.5 text-sidebar-foreground shadow-lg",
+        section === "settled" ? "ps-2.5" : "ps-9",
+      )}
+    >
+      <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{thread.title || "Untitled"}</span>
+      {v && (
+        <span role="status" className="pointer-events-none inline-flex h-5 shrink-0 items-center gap-1 rounded-sm border border-primary/40 bg-primary/10 px-1.5 text-2xs font-medium text-primary">
+          <v.icon aria-hidden className="size-3" />
+          {v.label}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Out over the chat, what follows the pointer: the thread, or how many (T3 Code's thread context drag ghost). */
+function ChatDragGhost({ title, count }: { title: string; count: number }) {
+  return (
+    <div className="pointer-events-none inline-flex max-w-64 items-center gap-1.5 rounded-full border bg-popover px-3 py-1.5 text-xs font-medium text-popover-foreground shadow-lg">
+      <span className="truncate">{count > 1 ? `${count} threads` : title}</span>
+    </div>
   );
 }
 
@@ -797,14 +1133,14 @@ type RowProps = {
   draft: boolean;
   /** The title being typed, while renaming. */
   renaming: string | null;
-  /** The thread being dragged, if any. */
-  dragging: string | null;
+  /** A row is being dragged. */
+  dragging: boolean;
+  /** It may be dragged: to another section, or onto the chat. */
+  draggable: boolean;
   onRename(title: string): void;
   onCommitRename(): void;
   onCancelRename(): void;
   onPick(range: boolean): void;
-  onDragging(id: string | null): void;
-  onDropOn(id: string): void;
   onContextMenu(x: number, y: number): void;
   onAction(id: "pin" | "unpin" | "settle" | "unsettle" | "wake"): void;
   onSnooze(until: string): void;
@@ -816,7 +1152,7 @@ function ThreadRow(p: RowProps) {
   const t = p.thread;
   const compact = useCompact();
   const [snoozing, setSnoozing] = useState(false);
-  const [over, setOver] = useState(false);
+  const sortable = useSortable({ id: t.id, disabled: p.draggable && !compact ? DRAGGABLE : NOT_DRAGGABLE, animateLayoutChanges });
   const press = useRef<{ x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
   const held = useRef(false);
   const cancelPress = () => {
@@ -829,25 +1165,15 @@ function ThreadRow(p: RowProps) {
   const status = p.active && shownStatus?.label === "Done" ? null : shownStatus;
   const Icon = status && STATUS_ICONS[status.label];
   const title = t.title || "Untitled";
-  const pinnedRow = p.section === "pinned";
   const recede = p.section === "settled" && !p.active;
   return (
     <li
-      className={cn("group/sidebar-row relative list-none", over && "before:absolute before:inset-x-2 before:-top-px before:h-0.5 before:rounded-full before:bg-primary")}
-      onDragOver={(e) => {
-        if (!pinnedRow || !e.dataTransfer.types.includes(THREAD_TYPE) || p.dragging === t.id) return;
-        e.preventDefault();
-        setOver(true);
-      }}
-      onDragLeave={() => setOver(false)}
-      onDrop={(e) => {
-        setOver(false);
-        const id = e.dataTransfer.getData(THREAD_TYPE);
-        if (id) {
-          e.preventDefault();
-          p.onDropOn(id);
-        }
-      }}
+      ref={sortable.setNodeRef}
+      data-thread-item={t.id}
+      // The pointer drags it (T3 Code's SortableThreadRow); where it was stays open as the place it lands.
+      {...sortable.listeners}
+      style={{ transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition }}
+      className={cn("group/sidebar-row relative list-none", sortable.isDragging && "opacity-40")}
     >
       {p.renaming !== null ? (
         <div className={cn("flex h-9 items-center gap-2 rounded-md bg-sidebar-row-active pe-2.5", p.section === "settled" ? "ps-2.5" : "ps-9")}>
@@ -866,27 +1192,15 @@ function ThreadRow(p: RowProps) {
           />
         </div>
       ) : (
-        <Tooltip disabled={compact || snoozing || !!p.dragging}>
+        <Tooltip disabled={compact || snoozing || p.dragging}>
           <TooltipTrigger
             delay={700}
             render={
               <Link
                 to="/projects/$projectId/threads/$threadId"
                 params={{ projectId: t.project, threadId: t.id }}
-                draggable={!compact}
-                // Dragged into a chat, a mention of it (T3 Code's thread drop); among the pins, a new place.
-                onDragStart={(e) => {
-                  // Touch holds open actions; native link dragging would interrupt them.
-                  if (press.current || held.current) {
-                    e.preventDefault();
-                    return;
-                  }
-                  e.dataTransfer.setData(MENTION_TYPE, threadMention(title, threadUrl(window.location.origin, t.project, t.id)));
-                  e.dataTransfer.setData(THREAD_TYPE, t.id);
-                  e.dataTransfer.effectAllowed = "all";
-                  p.onDragging(t.id);
-                }}
-                onDragEnd={() => p.onDragging(null)}
+                // The sidebar drags it, not the browser's link drag.
+                draggable={false}
                 onTouchStart={(e) => {
                   cancelPress();
                   held.current = false;

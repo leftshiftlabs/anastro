@@ -6,7 +6,7 @@ import { useUi } from "@/lib/store";
 import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { notify } from "./notices";
 import { useStepUp } from "./step-up";
-import { type Call, FakeEventSource, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
+import { api as apiServer, type Call, FakeEventSource, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
 test("the mobile thread actions button opens its menu without opening the thread", async () => {
   fakeApi({ ...signedIn, "GET /v1/threads": [thread({ title: "Review mobile layout" }).thread] });
@@ -371,7 +371,43 @@ test("a row's buttons settle, pin and snooze it; ⌘Z undoes the settle", async 
   expect(Math.abs(until - (Date.now() + 3_600_000))).toBeLessThan(60_000);
 });
 
-test("pinned rows reorder by dragging one onto another", async () => {
+/**
+ * Lays the sidebar's sortable rows and markers out top to bottom, 36px apart, in
+ * the order the page has them, as dnd-kit measures them.
+ */
+function layOut(nav: HTMLElement) {
+  const nodes = () => [...nav.querySelectorAll<HTMLElement>('li.group\\/sidebar-row, [data-testid^="sidebar-marker-"]')];
+  const real = Element.prototype.getBoundingClientRect;
+  return vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const el = this as HTMLElement;
+    // A browser's rect includes the translation dnd-kit gives a row as others make way, which it takes off again.
+    const shift = Number(/translate3d\([^,]+,\s*(-?[\d.]+)px/.exec(el.style.transform)?.[1] ?? 0);
+    // The dragged row's overlay starts where the row is.
+    const dragged = el.dataset.draggedRow;
+    if (dragged) {
+      const row = nav.querySelector<HTMLElement>(`li[data-thread-item="${dragged}"]`);
+      return new DOMRect(0, row ? nodes().indexOf(row) * 36 : 0, 240, 36);
+    }
+    const i = nodes().indexOf(el);
+    return i < 0 ? real.call(this) : new DOMRect(0, i * 36 + shift, 240, 36);
+  });
+}
+
+/** Drag `row` with the pointer by `dy`, in steps, and let go. */
+async function dragBy(row: HTMLElement, dy: number, dx = 0) {
+  const li = row.closest("li")!;
+  const y = li.getBoundingClientRect().top + 18;
+  fireEvent.pointerDown(li, { clientX: 100, clientY: y, isPrimary: true, button: 0, pointerId: 1 });
+  // dnd-kit follows the pointer on the element it went down on.
+  for (let step = 1; step <= 4; step++) {
+    fireEvent.pointerMove(li, { clientX: 100 + (dx * step) / 4, clientY: y + (dy * step) / 4, isPrimary: true, pointerId: 1 });
+    await act(async () => {});
+  }
+  fireEvent.pointerUp(li, { clientX: 100 + dx, clientY: y + dy, isPrimary: true, pointerId: 1 });
+  await act(async () => {});
+}
+
+test("pinned rows reorder by dragging one past another", async () => {
   const api = threadsApi([
     thread({ id: "t1", title: "First", pinned: true, pin_order: 0 }).thread,
     thread({ id: "t2", title: "Second", pinned: true, pin_order: 1 }).thread,
@@ -379,20 +415,135 @@ test("pinned rows reorder by dragging one onto another", async () => {
   renderApp("/projects/p1");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
   const second = await within(nav).findByRole("link", { name: /Second/ });
-  const first = within(nav).getByRole("link", { name: /First/ });
-  const data = new Map<string, string>();
-  const dataTransfer = {
-    setData: (k: string, v: string) => data.set(k, v),
-    getData: (k: string) => data.get(k) ?? "",
-    get types() {
-      return [...data.keys()];
-    },
-  };
-  fireEvent.dragStart(second, { dataTransfer });
-  fireEvent.dragOver(first.closest("li")!, { dataTransfer });
-  fireEvent.drop(first.closest("li")!, { dataTransfer });
+  expect(second).toHaveAttribute("draggable", "false");
+  const spy = layOut(nav);
+  try {
+    await dragBy(second, -36);
+  } finally {
+    spy.mockRestore();
+  }
   await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[0]?.body).toEqual({ pinned: true, pin_order: 0 }));
   expect(api.find("PATCH", "/v1/threads/t1/state")[0]?.body).toEqual({ pinned: true, pin_order: 1 });
+});
+
+test("a row dragged into another section pins, unpins or settles it, and says so while dragged", async () => {
+  const api = threadsApi([
+    thread({ id: "t1", title: "Pinned one", pinned: true, pin_order: 0 }).thread,
+    thread({ id: "t2", title: "Active one" }).thread,
+  ]);
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const active = await within(nav).findByRole("link", { name: /Active one/ });
+  const spy = layOut(nav);
+  try {
+    // Layout: Pinned label, Pinned one, Active label, Active placeholder, Active one, then the settled shelf once dragging.
+    const li = active.closest("li")!;
+    const y = li.getBoundingClientRect().top + 18;
+    fireEvent.pointerDown(li, { clientX: 100, clientY: y, isPrimary: true, button: 0, pointerId: 1 });
+    for (const dy of [-10, -40, -80, -110]) {
+      fireEvent.pointerMove(li, { clientX: 100, clientY: y + dy, isPrimary: true, pointerId: 1 });
+      await act(async () => {});
+    }
+    expect(within(nav).getByTestId("sidebar-marker-p1:pinned-header")).toHaveTextContent("Pinned");
+    expect(within(nav).getByRole("status")).toHaveTextContent("Pin");
+    fireEvent.pointerUp(li, { clientX: 100, clientY: y - 110, isPrimary: true, pointerId: 1 });
+    await act(async () => {});
+    await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[0]?.body).toEqual({ pinned: true, pin_order: 0 }));
+
+    await waitFor(() => expect(within(nav).queryByTestId("sidebar-marker-settled-header")).not.toBeInTheDocument());
+    // Back down past the Active label, onto the empty Active list: unpinned.
+    await dragBy(within(nav).getByRole("link", { name: /Pinned one/ }), 72);
+    await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/state").map((c) => c.body)).toContainEqual({ pinned: false }));
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("a row dragged onto the settled shelf settles; a working one stays", async () => {
+  useUi.setState({ shelves: { working: true, snoozed: false, settled: false } });
+  const api = threadsApi([
+    thread({ id: "t1", title: "Busy one", status: "running" }).thread,
+    thread({ id: "t2", title: "Idle one" }).thread,
+  ]);
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const idle = await within(nav).findByRole("link", { name: /Idle one/ });
+  const spy = layOut(nav);
+  try {
+    await dragBy(within(nav).getByRole("link", { name: /Busy one/ }), 400);
+    expect(api.find("PATCH", "/v1/threads/t1/state")).toHaveLength(0);
+    await dragBy(idle, 400);
+  } finally {
+    spy.mockRestore();
+  }
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[0]?.body).toEqual({ settled: true }));
+});
+
+test("a row dragged out of the list onto the chat goes in as a mention", async () => {
+  vi.stubGlobal("EventSource", FakeEventSource);
+  threadsApi([thread({ id: "t1", title: "Open thread" }).thread, thread({ id: "t2", title: "Release notes" }).thread]);
+  renderApp("/projects/p1/threads/t1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const li = (await within(nav).findByRole("link", { name: /Release notes/ })).closest("li")!;
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  const spy = layOut(nav);
+  // jsdom does no layout: past the sidebar's 240px is the composer.
+  document.elementFromPoint = (x: number) => (x > 240 ? box : nav);
+  try {
+    const y = li.getBoundingClientRect().top + 18;
+    fireEvent.pointerDown(li, { clientX: 100, clientY: y, isPrimary: true, button: 0, pointerId: 1 });
+    for (const x of [110, 200, 400, 600]) {
+      fireEvent.pointerMove(li, { clientX: x, clientY: y, isPrimary: true, pointerId: 1 });
+      await act(async () => {});
+    }
+    expect(screen.getByText("Drop to mention in chat")).toBeInTheDocument();
+    fireEvent.pointerUp(li, { clientX: 600, clientY: y, isPrimary: true, pointerId: 1 });
+    await act(async () => {});
+  } finally {
+    delete (document as { elementFromPoint?: unknown }).elementFromPoint;
+    spy.mockRestore();
+  }
+  expect(box).toHaveValue(`[Release notes](${window.location.origin}/projects/p1/threads/t2) `);
+  expect(screen.queryByText("Drop to mention in chat")).not.toBeInTheDocument();
+});
+
+test("project folders open and close on their own and stay so", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/projects": [apiServer, { ...apiServer, id: "p3", name: "web-app", display_name: "web-app" }],
+    "GET /v1/threads": (c: Call) =>
+      c.query.get("project") === "p1" ? [thread({ id: "t1", title: "Server work" }).thread] : c.query.get("project") === "p3" ? [thread({ id: "t3", project: "p3", title: "Web work" }).thread] : [],
+  });
+  const { router } = renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  // Every folder lists its threads, not only the project you're in.
+  expect(await within(nav).findByRole("link", { name: /Server work/ })).toBeInTheDocument();
+  expect(await within(nav).findByRole("link", { name: /Web work/ })).toBeInTheDocument();
+
+  fireEvent.click(within(nav).getByRole("button", { name: "Close web-app" }));
+  expect(within(nav).queryByRole("link", { name: /Web work/ })).not.toBeInTheDocument();
+  expect(useUi.getState().folders).toEqual({ p1: true, p3: false });
+  // Going to another project doesn't close the one you left.
+  await act(() => router.navigate({ to: "/projects/$projectId", params: { projectId: "p3" } }));
+  expect(await within(nav).findByRole("link", { name: /Web work/ })).toBeInTheDocument();
+  expect(within(nav).getByRole("link", { name: /Server work/ })).toBeInTheDocument();
+  expect(useUi.getState().folders.p3).toBe(true);
+
+  fireEvent.click(within(nav).getByRole("button", { name: "Close api-server" }));
+  expect(within(nav).queryByRole("link", { name: /Server work/ })).not.toBeInTheDocument();
+  fireEvent.click(within(nav).getByRole("button", { name: "Open api-server" }));
+  expect(within(nav).getByRole("link", { name: /Server work/ })).toBeInTheDocument();
+});
+
+test("a closed folder still lists the thread you're on", async () => {
+  vi.stubGlobal("EventSource", FakeEventSource);
+  threadsApi([thread({ id: "t1", title: "Open thread" }).thread, thread({ id: "t2", title: "Other thread" }).thread]);
+  renderApp("/projects/p1/threads/t1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  expect(await within(nav).findByRole("link", { name: /Other thread/ })).toBeInTheDocument();
+  fireEvent.click(within(nav).getByRole("button", { name: "Close api-server" }));
+  expect(within(nav).getByRole("link", { name: /Open thread/ })).toBeInTheDocument();
+  expect(within(nav).queryByRole("link", { name: /Other thread/ })).not.toBeInTheDocument();
 });
 
 test("double-click renames a row in place; an unsent draft shows and can be discarded", async () => {
