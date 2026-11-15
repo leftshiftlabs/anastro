@@ -625,6 +625,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "No store access",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-roles": [

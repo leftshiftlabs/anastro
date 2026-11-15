@@ -6,7 +6,7 @@
 //! a caller already in a transaction (a thread's tool call writing its
 //! checkpoint link, §14.5) gets a savepoint inside its own.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anastro_api_types::dwfs::{CheckpointLink, CommitOutcome, LeaseMode, SnapshotState};
@@ -18,6 +18,11 @@ use uuid::Uuid;
 use crate::ids::{ObjectId, PackId, SnapshotId, org_prefix};
 use crate::store::ObjectStore;
 use crate::token::LeaseClaims;
+
+/// Bounds one `RegisterLocations` call before any store read or catalog write.
+pub const MAX_REGISTER_LOCATIONS: usize = 5_000;
+pub const MAX_REGISTER_PACKS: usize = 16;
+pub const MAX_REGISTER_BYTES: u64 = 128 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -1541,8 +1546,8 @@ pub async fn providers(
 }
 
 /// Note uploads of these packs: each refreshes the pack's timestamp, so GC's
-/// grace protects it (§13.12), and brings a tombstoned pack back. Fails for a
-/// pack GC is deleting right now.
+/// grace protects it (§13.12), and brings a tombstoned or superseded pack
+/// back. Fails for a pack GC is deleting right now.
 pub async fn touch_packs(conn: &mut PgConnection, org: Uuid, packs: &[PackId]) -> Result<()> {
     if packs.is_empty() {
         return Ok(());
@@ -1550,9 +1555,10 @@ pub async fn touch_packs(conn: &mut PgConnection, org: Uuid, packs: &[PackId]) -
     let ids: Vec<&str> = packs.iter().map(PackId::as_str).collect();
     let deleting: Vec<(String,)> = sqlx::query_as(
         "insert into dwfs.packs (org_id, id) select $1, unnest($2::text[]) \
-         on conflict (org_id, id) do update set written_at = now(), \
-             state = case when dwfs.packs.state = 'tombstoned' then 'live' else dwfs.packs.state end, \
-             state_changed_at = case when dwfs.packs.state = 'tombstoned' then now() else dwfs.packs.state_changed_at end \
+         on conflict (org_id, id) do update \
+         set written_at = greatest(clock_timestamp(), dwfs.packs.written_at + interval '1 microsecond'), \
+             state = case when dwfs.packs.state in ('tombstoned', 'superseded') then 'live' else dwfs.packs.state end, \
+             state_changed_at = case when dwfs.packs.state in ('tombstoned', 'superseded') then now() else dwfs.packs.state_changed_at end \
          returning id, state",
     )
     .bind(org)
@@ -1570,42 +1576,216 @@ pub async fn touch_packs(conn: &mut PgConnection, org: Uuid, packs: &[PackId]) -
     Ok(())
 }
 
-/// `RegisterLocations` (§13.7 step 2). An ID that already has a location
-/// keeps it, unless that pack is on its way out.
+/// `RegisterLocations` (§13.7 step 2). The RW lease is the capability to add
+/// org-wide dedup locations. Each tuple must match the authenticated index of
+/// a pack already stored under that org. Exact retries are idempotent; a live
+/// location cannot be replaced.
 pub async fn register_locations(
     conn: &mut PgConnection,
+    store: &dyn ObjectStore,
     runner: &str,
     lease: Uuid,
     locations: &[Location],
 ) -> Result<()> {
+    if locations.is_empty() {
+        return Err(Error::Invalid("locations must not be empty".into()));
+    }
+    if locations.len() > MAX_REGISTER_LOCATIONS {
+        return Err(Error::Invalid(format!(
+            "at most {MAX_REGISTER_LOCATIONS} locations per registration"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(locations.len());
+    let mut by_pack: HashMap<&PackId, Vec<&Location>> = HashMap::new();
+    let mut declared_bytes = 0u64;
+    for location in locations {
+        if !seen.insert(location.id) {
+            return Err(Error::Invalid(format!(
+                "duplicate object ID {}",
+                location.id
+            )));
+        }
+        if location.len == 0 {
+            return Err(Error::Invalid("location len must be positive".into()));
+        }
+        let end = location
+            .offset
+            .checked_add(u64::from(location.len))
+            .ok_or_else(|| Error::Invalid("location range overflows".into()))?;
+        if end > anastro_dwfs_engine::limits::PACK_WIRE_MAX {
+            return Err(Error::Invalid(
+                "location range exceeds the pack limit".into(),
+            ));
+        }
+        declared_bytes = declared_bytes
+            .checked_add(u64::from(location.len))
+            .ok_or_else(|| Error::Invalid("location byte total overflows".into()))?;
+        if declared_bytes > MAX_REGISTER_BYTES {
+            return Err(Error::Invalid(format!(
+                "locations describe more than {MAX_REGISTER_BYTES} bytes"
+            )));
+        }
+        by_pack.entry(&location.pack).or_default().push(location);
+    }
+    if by_pack.len() > MAX_REGISTER_PACKS {
+        return Err(Error::Invalid(format!(
+            "at most {MAX_REGISTER_PACKS} packs per registration"
+        )));
+    }
+
     let l = held_lease(conn, runner, lease, true).await?;
-    let mut seen = HashSet::new();
-    let locations: Vec<&Location> = locations.iter().filter(|l| seen.insert(l.id)).collect();
-    let mut packs: Vec<PackId> = locations.iter().map(|l| l.pack.clone()).collect();
+    if !current(conn, &l).await? {
+        return Err(Error::Fenced);
+    }
+    let branch = l.branch.expect("an RW lease has a branch");
+    let mut packs: Vec<PackId> = by_pack.keys().map(|pack| (*pack).clone()).collect();
     packs.sort();
-    packs.dedup();
+
+    // Match the branch-before-lease order used by acquisition and fencing.
+    // Keep the pack rows locked from before store verification through the
+    // location commit, so GC cannot delete an object after we authenticate it.
     let mut tx = conn.begin().await?;
+    let epoch: i64 = sqlx::query_scalar("select epoch from dwfs.branches where id = $1 for share")
+        .bind(branch)
+        .fetch_one(&mut *tx)
+        .await?;
+    if epoch != l.epoch {
+        return Err(Error::Fenced);
+    }
+    let row: Option<LeaseRow> = sqlx::query_as(concat!(
+        "select",
+        lease_columns!(),
+        "from dwfs.leases where id = $1 and runner = $2 for update"
+    ))
+    .bind(lease)
+    .bind(runner)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let locked = row
+        .map(crate::catalog::lease)
+        .ok_or(Error::NotFound("lease"))?;
+    if !same_lease_identity(&l, &locked) {
+        return Err(Error::Forbidden(
+            "the lease changed while locations were verified".into(),
+        ));
+    }
+    let fresh = held_lease(&mut tx, runner, lease, true).await?;
+    if fresh.epoch != epoch {
+        return Err(Error::Fenced);
+    }
     touch_packs(&mut tx, l.org, &packs).await?;
-    let ids: Vec<Vec<u8>> = locations.iter().map(|l| l.id.0.to_vec()).collect();
-    let pack_ids: Vec<&str> = locations.iter().map(|l| l.pack.as_str()).collect();
-    let offsets: Vec<i64> = locations
+
+    let mut pack_sizes = HashMap::with_capacity(by_pack.len());
+    let mut stored_bytes = 0u64;
+    for pack in by_pack.keys() {
+        let key = crate::ids::pack_key(l.org, pack);
+        let meta = store
+            .head(&key)
+            .await
+            .map_err(Error::Store)?
+            .ok_or_else(|| Error::Invalid(format!("pack {pack} is not in the lease's org")))?;
+        if meta.size > anastro_dwfs_engine::limits::PACK_WIRE_MAX {
+            return Err(Error::Invalid(format!(
+                "pack {pack} exceeds the pack limit"
+            )));
+        }
+        stored_bytes = stored_bytes
+            .checked_add(meta.size)
+            .ok_or_else(|| Error::Invalid("pack byte total overflows".into()))?;
+        if stored_bytes > MAX_REGISTER_BYTES {
+            return Err(Error::Invalid(format!(
+                "registration reads more than {MAX_REGISTER_BYTES} pack bytes"
+            )));
+        }
+        pack_sizes.insert((*pack).clone(), meta.size);
+    }
+
+    for (pack, requested) in &by_pack {
+        let key = crate::ids::pack_key(l.org, pack);
+        let bytes = store
+            .get_limited(&key, anastro_dwfs_engine::limits::PACK_WIRE_MAX)
+            .await
+            .map_err(Error::Store)?
+            .ok_or_else(|| {
+                Error::Invalid(format!("pack {pack} disappeared during registration"))
+            })?;
+        if bytes.len() as u64 != pack_sizes[*pack] {
+            return Err(Error::Conflict(format!(
+                "pack {pack} changed during registration"
+            )));
+        }
+        let entries = crate::format::pack_index(pack, &bytes)
+            .map_err(|e| Error::Invalid(format!("pack {pack}: {e}")))?;
+        let mut wanted: HashMap<ObjectId, (u64, u32)> = requested
+            .iter()
+            .map(|location| (location.id, (location.offset, location.len)))
+            .collect();
+        let mut matched = HashSet::with_capacity(wanted.len());
+        for entry in entries {
+            if matched.contains(&entry.id) {
+                return Err(Error::Invalid(format!(
+                    "object {} occurs more than once in pack {pack}",
+                    entry.id
+                )));
+            }
+            if let Some(expected) = wanted.get(&entry.id).copied() {
+                matched.insert(entry.id);
+                if expected != (entry.offset, entry.len) {
+                    return Err(Error::Invalid(format!(
+                        "location for {} does not match pack {pack}",
+                        entry.id
+                    )));
+                }
+                wanted.remove(&entry.id);
+            }
+        }
+        if let Some(id) = wanted.keys().next() {
+            return Err(Error::Invalid(format!("object {id} is not in pack {pack}")));
+        }
+    }
+
+    for (pack, size) in &pack_sizes {
+        let size = i64::try_from(*size).map_err(invalid)?;
+        let changed = sqlx::query(
+            "update dwfs.packs set size = $3 where org_id = $1 and id = $2 and (size = 0 or size = $3)",
+        )
+        .bind(l.org)
+        .bind(pack.as_str())
+        .bind(size)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            return Err(Error::Conflict(format!(
+                "pack {pack} has a conflicting verified size"
+            )));
+        }
+    }
+    // Every registration takes location row locks in the same order.
+    let mut ordered: Vec<&Location> = locations.iter().collect();
+    ordered.sort_unstable_by_key(|location| location.id);
+    let ids: Vec<Vec<u8>> = ordered.iter().map(|l| l.id.0.to_vec()).collect();
+    let pack_ids: Vec<&str> = ordered.iter().map(|l| l.pack.as_str()).collect();
+    let offsets: Vec<i64> = ordered
         .iter()
         .map(|l| i64::try_from(l.offset).map_err(invalid))
         .collect::<Result<_>>()?;
-    let lens: Vec<i32> = locations
+    let lens: Vec<i32> = ordered
         .iter()
         .map(|l| match i32::try_from(l.len) {
             Ok(n) if n > 0 => Ok(n),
             _ => Err(Error::Invalid("len must be 1..2^31".into())),
         })
         .collect::<Result<_>>()?;
-    sqlx::query(
+    let changed = sqlx::query(
         "insert into dwfs.locations (org_id, id, pack_id, \"offset\", len) \
          select $1, * from unnest($2::bytea[], $3::text[], $4::int8[], $5::int4[]) \
          on conflict (org_id, id) do update \
              set pack_id = excluded.pack_id, \"offset\" = excluded.\"offset\", len = excluded.len \
-           where exists (select from dwfs.packs p where p.org_id = dwfs.locations.org_id \
-                           and p.id = dwfs.locations.pack_id and p.state <> 'live')",
+           where (dwfs.locations.pack_id, dwfs.locations.\"offset\", dwfs.locations.len) = \
+                 (excluded.pack_id, excluded.\"offset\", excluded.len) \
+              or exists (select from dwfs.packs p where p.org_id = dwfs.locations.org_id \
+                          and p.id = dwfs.locations.pack_id and p.state <> 'live')",
     )
     .bind(l.org)
     .bind(&ids)
@@ -1613,7 +1793,13 @@ pub async fn register_locations(
     .bind(&offsets)
     .bind(&lens)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if changed != ordered.len() as u64 {
+        return Err(Error::Conflict(
+            "an object already has a different live location".into(),
+        ));
+    }
     tx.commit().await?;
     Ok(())
 }

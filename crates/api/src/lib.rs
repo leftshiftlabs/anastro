@@ -182,6 +182,7 @@ pub fn dwfs_app(state: dwfs::DwfsState) -> Router {
     router
         .route_layer(axum::middleware::from_fn_with_state(policies, dwfs::gate))
         .with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::max(2 << 20))
         .layer(TraceLayer::new_for_http())
 }
 

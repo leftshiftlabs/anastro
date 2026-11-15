@@ -239,7 +239,7 @@ async fn gc_keeps_what_engine_snapshots_reach(pool: PgPool) {
                         .upload(&sealed.snapshot_id, &env.remote())
                         .await
                         .unwrap();
-                    let locations: Vec<Location> = up
+                    let mut locations: Vec<Location> = up
                         .locations
                         .iter()
                         .map(|l| Location {
@@ -250,9 +250,18 @@ async fn gc_keeps_what_engine_snapshots_reach(pool: PgPool) {
                         })
                         .collect();
                     let mut conn = db.write().await.unwrap();
-                    catalog::register_locations(&mut conn, "r", lease.id, &locations)
+                    let ids: Vec<ObjectId> = locations.iter().map(|location| location.id).collect();
+                    let existing = catalog::lookup_locations(&mut conn, "r", lease.id, &ids)
                         .await
                         .unwrap();
+                    let existing: std::collections::HashSet<ObjectId> =
+                        existing.into_iter().map(|location| location.id).collect();
+                    locations.retain(|location| !existing.contains(&location.id));
+                    if !locations.is_empty() {
+                        catalog::register_locations(&mut conn, &store, "r", lease.id, &locations)
+                            .await
+                            .unwrap();
+                    }
                     let r = catalog::commit_snapshot(
                         &mut conn,
                         "r",

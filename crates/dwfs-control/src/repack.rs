@@ -138,6 +138,7 @@ pub async fn run(
 ) -> anyhow::Result<Option<Repacked>> {
     let mut data: Vec<(ObjectId, EntryKind, bytes::Bytes)> = Vec::new();
     let mut old = Vec::new();
+    let mut versions = HashMap::new();
     for p in group {
         let Some(ids) = live.get(p.id.as_str()) else {
             continue;
@@ -163,10 +164,13 @@ pub async fn run(
             ));
         }
         old.push(p.id.to_string());
+        versions.insert(p.id.to_string(), p.written_at);
     }
     if data.is_empty() {
         return Ok(None);
     }
+    old.sort();
+    old.dedup();
     let refs: Vec<(ObjectId, EntryKind, &[u8])> = data
         .iter()
         .map(|(id, k, b)| (*id, *k, b.as_ref()))
@@ -190,6 +194,24 @@ pub async fn run(
     let live_bytes: i64 = index.iter().map(|e| i64::from(e.len)).sum();
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    // RegisterLocations locks packs before locations. Match that order so an
+    // exact registration retry cannot deadlock with repacking the same pack.
+    let locked: Vec<(String, OffsetDateTime)> = sqlx::query_as(
+        "select id, written_at from dwfs.packs \
+          where org_id = $1 and id = any($2) and state = 'live' \
+          order by id for update",
+    )
+    .bind(org)
+    .bind(&old)
+    .fetch_all(&mut *tx)
+    .await?;
+    anyhow::ensure!(
+        locked.len() == old.len()
+            && locked
+                .iter()
+                .all(|(id, written_at)| versions.get(id) == Some(written_at)),
+        "a source pack changed while it was repacked"
+    );
     sqlx::query(
         "insert into dwfs.packs (org_id, id, size, live_bytes) values ($1, $2, $3, $4) \
          on conflict (org_id, id) do update set state = 'live', written_at = now(), live_bytes = excluded.live_bytes",

@@ -105,7 +105,7 @@ impl ControlPlane for Workstation {
     async fn register(&self, req: &RegisterLocations) -> anyhow::Result<()> {
         self.call(
             Method::POST,
-            "/v1/locations/register",
+            "/v1/locations",
             Some(serde_json::to_value(req)?),
         )
         .await

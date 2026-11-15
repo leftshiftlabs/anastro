@@ -91,7 +91,7 @@ pub async fn upload_pack(
         })
         .collect();
     let mut conn = db.write().await.unwrap();
-    catalog::register_locations(&mut conn, &lease.runner, lease.id, &locations)
+    catalog::register_locations(&mut conn, store, &lease.runner, lease.id, &locations)
         .await
         .unwrap();
     sqlx::query("update dwfs.packs set written_at = $3 where org_id = $1 and id = $2")

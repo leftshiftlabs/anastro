@@ -602,6 +602,7 @@ async fn adopt_orphan(
         (status = 204, description = "Registered"),
         (status = 400, body = Problem),
         (status = 409, description = "A pack is being deleted: upload it again shortly", body = Problem),
+        (status = 503, description = "No store access", body = Problem),
     )
 )]
 async fn register_locations(
@@ -610,6 +611,12 @@ async fn register_locations(
     Json(req): Json<RegisterLocations>,
 ) -> Result<StatusCode, ApiError> {
     let runner = runner(&p)?;
+    if req.locations.len() > catalog::MAX_REGISTER_LOCATIONS {
+        return Err(bad(format!(
+            "at most {} locations per registration",
+            catalog::MAX_REGISTER_LOCATIONS
+        )));
+    }
     let locations: Vec<catalog::Location> = req
         .locations
         .iter()
@@ -622,8 +629,12 @@ async fn register_locations(
             })
         })
         .collect::<Result<_, ApiError>>()?;
+    let store = state
+        .store
+        .clone()
+        .ok_or_else(|| unavailable("access to the workspaces store"))?;
     let mut conn = state.db.write().await?;
-    catalog::register_locations(&mut conn, runner, req.lease, &locations).await?;
+    catalog::register_locations(&mut conn, store.as_ref(), runner, req.lease, &locations).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

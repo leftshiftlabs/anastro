@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use anastro_agent_proto::dwfsd::{HandedOver, Mount, MountRequest};
 use anastro_agent_proto::{CheckpointLink, Checkpointed, WorkspaceSpec};
-use anastro_api_types::dwfs::{self as api, CommitOutcome, CommitSnapshot, RegisterLocations};
+use anastro_api_types::dwfs::{
+    self as api, CommitOutcome, CommitSnapshot, LookupLocations, RegisterLocations,
+};
 use anastro_dwfs_engine::crypto::{KeyKind, KeyProvider, UnwrapRequest, VolumeKeys};
 use anastro_dwfs_engine::ids::SnapshotId;
 use anastro_dwfs_engine::pack::PackSize;
@@ -42,6 +44,8 @@ use crate::store::{self, Access, Keyd, LeaseCell, Locations, PresignedPuts, Rene
 /// How long an unmounted volume keeps its lease to finish uploading.
 pub const DRAIN: Duration = Duration::from_secs(600);
 const LOCATIONS_PER_CALL: usize = 5000;
+// 64-byte hex IDs plus JSON framing must stay below apid's 2 MiB body limit.
+const LOCATIONS_PER_LOOKUP: usize = 20_000;
 
 /// How a volume reaches the kernel: FUSE on Linux ([`crate::fuse`]).
 pub trait Frontend: Send + Sync {
@@ -1126,7 +1130,7 @@ impl Runner {
     async fn replicate(&self, m: &Mounted, s: SnapshotId) -> anyhow::Result<()> {
         let up = m.vol.store().upload(&s, m.sink.as_ref()).await?;
         let lease = lease_id(&m.lease);
-        let locations: Vec<api::Location> = up
+        let mut locations: Vec<api::Location> = up
             .locations
             .iter()
             .map(|l| api::Location {
@@ -1136,13 +1140,27 @@ impl Runner {
                 len: l.len,
             })
             .collect();
-        for chunk in locations.chunks(LOCATIONS_PER_CALL) {
-            self.cp
-                .register(&RegisterLocations {
+        let mut existing = std::collections::HashSet::new();
+        for chunk in locations.chunks(LOCATIONS_PER_LOOKUP) {
+            let found = self
+                .cp
+                .lookup(&LookupLocations {
                     lease,
-                    locations: chunk.to_vec(),
+                    ids: chunk.iter().map(|location| location.id.clone()).collect(),
                 })
                 .await?;
+            existing.extend(found.locations.into_iter().map(|location| location.id));
+        }
+        locations.retain(|location| !existing.contains(&location.id));
+        for pack in locations.chunk_by(|a, b| a.pack == b.pack) {
+            for chunk in pack.chunks(LOCATIONS_PER_CALL) {
+                self.cp
+                    .register(&RegisterLocations {
+                        lease,
+                        locations: chunk.to_vec(),
+                    })
+                    .await?;
+            }
         }
         self.cp.mark_portable(&s.to_string(), lease).await
     }

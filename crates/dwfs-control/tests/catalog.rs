@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use common::*;
 use dwfs_control::catalog::{self, Error, Target};
+use dwfs_control::format::{EntryKind, encode_pack};
+use dwfs_control::ids::{PackId, pack_key};
 use dwfs_control::store::{MemoryStore, ObjectMeta, ObjectPage, ObjectStore};
 use sqlx::{Connection, PgPool};
 use tokio::sync::Barrier;
@@ -451,6 +453,314 @@ async fn forced_moves_resume_at_the_last_portable_snapshot(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(n, 1);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn location_registration_serializes_with_fencing(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = Arc::new(MemoryStore::new());
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a"]).await;
+    let lease = acquire(&db, "a", ws.branch).await.unwrap();
+    let (pack, bytes, index) =
+        encode_pack(&[(oid(1), EntryKind::Block, b"authenticated ciphertext")]);
+    store.insert_at(&pack_key(org, &pack), bytes, long_ago());
+    let locations = vec![catalog::Location {
+        id: index[0].id,
+        pack,
+        offset: index[0].offset,
+        len: index[0].len,
+    }];
+    let gated = HeadGate::new(store, 1);
+    let register_locations = locations.clone();
+    let register = {
+        let db = db.clone();
+        let gated = gated.clone();
+        tokio::spawn(async move {
+            let mut conn = db.write().await.unwrap();
+            catalog::register_locations(
+                &mut conn,
+                gated.as_ref(),
+                "a",
+                lease.id,
+                &register_locations,
+            )
+            .await
+        })
+    };
+    gated.entered.wait().await;
+    let mut fence = {
+        let db = db.clone();
+        let mut conn = db.write().await.unwrap();
+        tokio::spawn(async move { catalog::fence_branch(&mut conn, ws.branch).await })
+    };
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut fence)
+            .await
+            .is_err(),
+        "fencing must wait for registration's branch lock"
+    );
+    gated.resume.wait().await;
+    register.await.unwrap().unwrap();
+    fence.await.unwrap().unwrap();
+    let count: i64 = sqlx::query_scalar("select count(*) from dwfs.locations where org_id = $1")
+        .bind(org)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let mut conn = db.write().await.unwrap();
+    assert!(matches!(
+        catalog::register_locations(&mut conn, gated.store.as_ref(), "a", lease.id, &locations)
+            .await,
+        Err(Error::Fenced | Error::Conflict(_))
+    ));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn location_registration_revives_a_superseded_pack_before_gc_can_claim_it(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = Arc::new(MemoryStore::new());
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["a"]).await;
+    let lease = acquire(&db, "a", ws.branch).await.unwrap();
+    let (pack, bytes, index) =
+        encode_pack(&[(oid(1), EntryKind::Block, b"authenticated ciphertext")]);
+    let key = pack_key(org, &pack);
+    store.insert_at(&key, bytes, long_ago());
+    sqlx::query(
+        "insert into dwfs.packs (org_id, id, state, state_changed_at, written_at) \
+         values ($1, $2, 'superseded', now() - interval '1 hour', now() - interval '1 hour')",
+    )
+    .bind(org)
+    .bind(pack.as_str())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let locations = vec![catalog::Location {
+        id: index[0].id,
+        pack: pack.clone(),
+        offset: index[0].offset,
+        len: index[0].len,
+    }];
+    let gated = HeadGate::new(store.clone(), 1);
+    let register = {
+        let db = db.clone();
+        let gated = gated.clone();
+        tokio::spawn(async move {
+            let mut conn = db.write().await.unwrap();
+            catalog::register_locations(&mut conn, gated.as_ref(), "a", lease.id, &locations).await
+        })
+    };
+    gated.entered.wait().await;
+    let mut delete = {
+        let db = db.clone();
+        let store = store.clone();
+        let pack = pack.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let mut conn = db.write().await.unwrap();
+            let claimed: Option<(String,)> = sqlx::query_as(
+                "update dwfs.packs set state = 'deleting', state_changed_at = now() \
+                 where org_id = $1 and id = $2 and state in ('tombstoned', 'superseded') returning id",
+            )
+            .bind(org)
+            .bind(pack.as_str())
+            .fetch_optional(&mut *conn)
+            .await
+            .unwrap();
+            if claimed.is_some() {
+                store.delete(&key).await.unwrap();
+            }
+            claimed.is_some()
+        })
+    };
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut delete)
+            .await
+            .is_err(),
+        "GC's claim must wait for registration's pack-row lock"
+    );
+    gated.resume.wait().await;
+    register.await.unwrap().unwrap();
+    assert!(!delete.await.unwrap(), "a revived pack must not be claimed");
+    assert!(store.head(&key).await.unwrap().is_some());
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn location_registration_authenticates_and_commits_atomically(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org_a = org(&db).await;
+    let ws_a = workspace(&db, org_a, &["a"]).await;
+    let lease_a = acquire(&db, "a", ws_a.branch).await.unwrap();
+    let org_b = org(&db).await;
+    let ws_b = workspace(&db, org_b, &["b"]).await;
+    let lease_b = acquire(&db, "b", ws_b.branch).await.unwrap();
+
+    let data = [
+        b"first ciphertext".as_slice(),
+        b"second ciphertext".as_slice(),
+    ];
+    let (pack, bytes, index) = encode_pack(&[
+        (oid(1), EntryKind::Block, data[0]),
+        (oid(2), EntryKind::Block, data[1]),
+    ]);
+    store.insert_at(&pack_key(org_a, &pack), bytes.clone(), long_ago());
+    let locations: Vec<catalog::Location> = index
+        .iter()
+        .map(|entry| catalog::Location {
+            id: entry.id,
+            pack: pack.clone(),
+            offset: entry.offset,
+            len: entry.len,
+        })
+        .collect();
+
+    let mut wrong = locations.clone();
+    wrong[1].len += 1;
+    let mut conn = db.write().await.unwrap();
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "a", lease_a.id, &wrong).await,
+        Err(Error::Invalid(_))
+    ));
+    let count: i64 = sqlx::query_scalar("select count(*) from dwfs.locations where org_id = $1")
+        .bind(org_a)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "a rejected batch must not register its valid prefix"
+    );
+    let count: i64 = sqlx::query_scalar("select count(*) from dwfs.packs where org_id = $1")
+        .bind(org_a)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "a rejected batch must not touch its packs");
+
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "b", lease_b.id, &locations).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "stranger", lease_a.id, &locations).await,
+        Err(Error::NotFound("lease"))
+    ));
+    assert!(matches!(
+        catalog::register_locations(
+            &mut conn,
+            &store,
+            "a",
+            lease_a.id,
+            &[locations[0].clone(), locations[0].clone()],
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+
+    let mut zero = locations[0].clone();
+    zero.len = 0;
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "a", lease_a.id, &[zero]).await,
+        Err(Error::Invalid(_))
+    ));
+    let mut overflow = locations[0].clone();
+    overflow.offset = u64::MAX;
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "a", lease_a.id, &[overflow]).await,
+        Err(Error::Invalid(_))
+    ));
+    let oversized = vec![locations[0].clone(); catalog::MAX_REGISTER_LOCATIONS + 1];
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "a", lease_a.id, &oversized).await,
+        Err(Error::Invalid(_))
+    ));
+
+    let too_many_bytes: Vec<catalog::Location> = (0..129)
+        .map(|n| catalog::Location {
+            id: oid(10_000 + n),
+            pack: PackId::of(b"aggregate-limit"),
+            offset: 0,
+            len: 1 << 20,
+        })
+        .collect();
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "a", lease_a.id, &too_many_bytes).await,
+        Err(Error::Invalid(_))
+    ));
+
+    let bad_pack = PackId::of(b"wrong identity");
+    store.insert_at(&pack_key(org_a, &bad_pack), bytes, long_ago());
+    let mut unauthenticated = locations[0].clone();
+    unauthenticated.pack = bad_pack;
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "a", lease_a.id, &[unauthenticated],).await,
+        Err(Error::Invalid(_))
+    ));
+
+    catalog::register_locations(&mut conn, &store, "a", lease_a.id, &locations)
+        .await
+        .unwrap();
+    catalog::register_locations(&mut conn, &store, "a", lease_a.id, &locations)
+        .await
+        .unwrap();
+    let verified_size: i64 =
+        sqlx::query_scalar("select size from dwfs.packs where org_id = $1 and id = $2")
+            .bind(org_a)
+            .bind(pack.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        verified_size,
+        store
+            .head(&pack_key(org_a, &pack))
+            .await
+            .unwrap()
+            .unwrap()
+            .size as i64
+    );
+
+    let (conflicting_pack, conflicting_bytes, conflicting_index) =
+        encode_pack(&[(oid(1), EntryKind::Block, b"different ciphertext")]);
+    store.insert_at(
+        &pack_key(org_a, &conflicting_pack),
+        conflicting_bytes,
+        long_ago(),
+    );
+    let conflicting = catalog::Location {
+        id: conflicting_index[0].id,
+        pack: conflicting_pack,
+        offset: conflicting_index[0].offset,
+        len: conflicting_index[0].len,
+    };
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "a", lease_a.id, &[conflicting]).await,
+        Err(Error::Conflict(_))
+    ));
+    let stored: (String, i64, i32) = sqlx::query_as(
+        "select pack_id, \"offset\", len from dwfs.locations where org_id = $1 and id = $2",
+    )
+    .bind(org_a)
+    .bind(oid(1).0.to_vec())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        (
+            pack.to_string(),
+            locations[0].offset as i64,
+            locations[0].len as i32
+        )
+    );
+    catalog::fence_branch(&mut conn, ws_a.branch).await.unwrap();
+    assert!(matches!(
+        catalog::register_locations(&mut conn, &store, "a", lease_a.id, &locations).await,
+        Err(Error::Fenced | Error::Conflict(_))
+    ));
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

@@ -254,6 +254,37 @@ async fn round_trip(pool: PgPool, store: &str, secrets: &[(&str, &str)]) {
         .iter()
         .map(|l| json!({"id": hex(&l.id), "pack": l.pack_id.to_hex(), "offset": l.offset, "len": l.len}))
         .collect();
+    let mut wrong = locations.clone();
+    wrong[0]["len"] = json!(wrong[0]["len"].as_u64().unwrap() + 1);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/v1/locations",
+        runner,
+        json!({"lease": lease_id, "locations": wrong}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/v1/locations",
+        runner,
+        json!({"lease": lease_id, "locations": [locations[0].clone(), locations[0].clone()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/v1/locations",
+        runner,
+        json!({"lease": lease_id, "locations": locations.clone()}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
     let (status, body) = call(
         &app,
         Method::POST,

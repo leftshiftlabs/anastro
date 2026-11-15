@@ -250,20 +250,28 @@ async fn runners_lease_commit_and_locate(pool: PgPool) {
         Method::POST,
         "/v1/locations",
         Some(runner),
+        Some(json!({"lease": lease_id, "locations": [{"id": "not-an-id", "pack": pack, "offset": 0, "len": 10}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/v1/locations",
+        Some(runner),
+        Some(json!({"lease": lease_id, "locations": [{"id": "11".repeat(32), "pack": "x".repeat((2 << 20) + 1), "offset": 0, "len": 10}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/v1/locations",
+        Some(runner),
         Some(json!({"lease": lease_id, "locations": [{"id": id, "pack": pack, "offset": 0, "len": 10}]})),
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let (status, found) = call(
-        &app,
-        Method::POST,
-        "/v1/locations/lookup",
-        Some(runner),
-        Some(json!({"lease": lease_id, "ids": [id, "33".repeat(32)]})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(found["locations"].as_array().unwrap().len(), 1);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
     // No credential issuer or store wired: those calls say so.
     let (status, _) = call(
