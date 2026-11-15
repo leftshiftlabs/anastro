@@ -18,6 +18,7 @@ rustPlatform.buildRustPackage {
       ../../Cargo.toml
       ../../Cargo.lock
       ../../crates
+      ../../third_party/yrs
     ];
   };
   cargoLock = {
@@ -27,6 +28,7 @@ rustPlatform.buildRustPackage {
     outputHashes = {
       "age-0.12.1" = "sha256-CNYGypRocOTPj454fLOr0xGA2zFj54PKPEC6opGE9f4=";
       "crypto-glue-0.2.2" = "sha256-doxb2V82wg+LvrTZb0nlq1FksXCcMPm6Fr6fzIPqf58=";
+      "i18n-config-0.4.8" = "sha256-ujGHZLORc4e5lXu7i10jtBKS/Hcipuz3mwZ4+V+pJ9k=";
       "oauth2-5.1.0" = "sha256-v2ABZ678/202yQrZJJ658x2ftsWj7vGyKuLtf5WnLN4=";
       "openidconnect-4.1.0" = "sha256-kb9SXJaw722XHCxDWAQ4a2h132C/KVCpF0E+Hdt+SUM=";
     };

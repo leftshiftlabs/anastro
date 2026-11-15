@@ -30,6 +30,9 @@ let
         ../Cargo.toml
         ../Cargo.lock
         ../crates
+        # anastroctl cluster init writes it out.
+        ../examples/single-node
+        ../third_party/yrs
         # The agents client is generated from it at build time (§14.9).
         ../api/openapi/agents.json
       ];
@@ -51,8 +54,8 @@ let
   # The third-party crates alone, built from Cargo.lock with the workspace's
   # own sources stubbed out: a derivation of their own, so an edit to the
   # workspace rebuilds only its crates, and a change to the web UI none.
-  # crates/netwatch is a patched dependency (Cargo.toml's [patch]), not one
-  # of ours: it stays real.
+  # crates/netwatch and third_party/yrs are patched dependencies (Cargo.toml's
+  # [patch]), not ours: they stay real.
   cargoArtifacts = craneLib.buildDepsOnly (
     common
     // {
@@ -69,6 +72,13 @@ let
               fileset = ../crates/netwatch;
             }
           } $out/crates/netwatch
+          rm -rf $out/third_party/yrs
+          cp -r ${
+            fs.toSource {
+              root = ../third_party/yrs;
+              fileset = ../third_party/yrs;
+            }
+          } $out/third_party/yrs
         '';
       };
     }

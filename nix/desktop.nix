@@ -33,6 +33,9 @@ craneLib.buildPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../crates
+      # anastroctl cluster init writes it out.
+      ../examples/single-node
+      ../third_party
       ../api/openapi/agents.json
       (fs.difference ../desktop (fs.maybeMissing ../desktop/target))
     ];
