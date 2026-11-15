@@ -27,15 +27,21 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
-tauri-plugin-deep-link = "2"
-tauri-plugin-opener = "2"
+# Keep one deep-link source with the single-instance git pin below; Cargo
+# rejects two native plugins with the same links key from different sources.
+tauri-plugin-deep-link = { git = "https://github.com/tauri-apps/plugins-workspace.git", rev = "1dba01713786ffbfd960745e73486541ffe93f33" }
+# The released plugin still uses zbus 5 on Linux. Pin the zbus 6 port linked
+# from upstream issue #3716 until Tauri publishes it.
+tauri-plugin-opener = { git = "https://github.com/distronode-corporation/plugins-workspace.git", rev = "d7038d66b54c33aee8cef4cd881ef2a85464cf91" }
 tokio = { version = "1", features = ["net", "sync", "rt-multi-thread", "macros", "time"] }
 toml = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 notify-rust = "4"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+# The released plugin still uses zbus 5 on Linux. Pin upstream PR #3759 until
+# Tauri publishes its zbus 6 migration.
+tauri-plugin-single-instance = { git = "https://github.com/tauri-apps/plugins-workspace.git", rev = "1dba01713786ffbfd960745e73486541ffe93f33", features = ["deep-link"] }
 
 # The proxy's HTTP credentials, answered inside WKWebView (src/http_auth.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
