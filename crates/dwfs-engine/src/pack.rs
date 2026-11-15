@@ -183,7 +183,7 @@ pub fn parse_index(bytes: &[u8], footer: &Footer) -> Result<Vec<IndexEntry>> {
     let mut entries = Vec::with_capacity(count);
     let mut seen = HashSet::with_capacity(count);
     let mut next_offset = MAGIC.len() as u64;
-    for c in bytes.chunks_exact(INDEX_ENTRY_LEN) {
+    for c in bytes.as_chunks::<INDEX_ENTRY_LEN>().0 {
         let e = IndexEntry {
             kind: EntryKind::from_u8(c[0]).ok_or_else(|| Error::corrupt("pack entry kind"))?,
             id: c[1..33].try_into().unwrap(),
@@ -401,6 +401,24 @@ mod tests {
             count: u32::MAX,
         };
         assert!(footer.index_len().is_err());
+
+        let footer = Footer {
+            index_offset: 9,
+            count: 1,
+        };
+        let valid_entry = {
+            let mut bytes = Vec::with_capacity(INDEX_ENTRY_LEN);
+            bytes.push(EntryKind::Block.to_u8());
+            bytes.extend_from_slice(&[1; 32]);
+            bytes.extend_from_slice(&8u64.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes
+        };
+        assert!(parse_index(&valid_entry, &footer).is_ok());
+        let mut with_trailing_byte = valid_entry.clone();
+        with_trailing_byte.push(0);
+        assert!(parse_index(&with_trailing_byte, &footer).is_err());
+        assert!(parse_index(&valid_entry[..INDEX_ENTRY_LEN - 1], &footer).is_err());
 
         let entry = |offset: u64, len: u32, id: u8| {
             let mut bytes = Vec::with_capacity(INDEX_ENTRY_LEN);
