@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 # netwatch 0.19.3 with a failed rebind retried (crates/netwatch/src/udp.rs,
 # `UdpSocket::rebind`), not ours to lint or test.
-exclude = ["crates/netwatch", "crates/nfsserve"]
+exclude = ["crates/netwatch", "crates/nfsserve", "third_party/yrs"]
 
 [workspace.package]
 version = "0.1.0"
@@ -77,6 +77,9 @@ lto = true
 codegen-units = 1
 
 [patch.crates-io]
+# yrs 0.28.1 still exposes the unmaintained smallstr crate. This reviewed copy
+# keeps its SmallVec-backed storage while removing RUSTSEC-2026-0215.
+yrs = { path = "third_party/yrs" }
 zerofs_nfsserve = { path = "crates/nfsserve" }
 # i18n-config 0.4.8 uses the archived basic-toml crate. Upstream replaced it
 # with toml after RUSTSEC-2026-0374; pin that unreleased fix until it ships.
