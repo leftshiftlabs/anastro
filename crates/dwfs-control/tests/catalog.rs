@@ -69,10 +69,11 @@ impl ObjectStore for FlipStore {
             key: key.into(),
             size: self.first.len() as u64,
             last_modified: time::OffsetDateTime::UNIX_EPOCH,
+            metadata_bytes: key.len() + std::mem::size_of::<ObjectMeta>(),
         }))
     }
 
-    async fn list(&self, _: &str) -> anyhow::Result<Vec<ObjectMeta>> {
+    async fn list_page(&self, _: &str, _: Option<&str>, _: usize) -> anyhow::Result<ObjectPage> {
         anyhow::bail!("unused")
     }
 
