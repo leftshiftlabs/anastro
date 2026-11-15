@@ -14,7 +14,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use dwfs_control::catalog::{self, LeaseTiming};
-use dwfs_control::ids::{SnapshotId, snapshot_key};
+use dwfs_control::format::{EntryKind, encode_pack};
+use dwfs_control::ids::{ObjectId, SnapshotId, pack_key, snapshot_key};
 use dwfs_control::store::{Credentials, MemoryStore, Presigned};
 use dwfs_control::token::{self, LeaseSigner};
 use http_body_util::BodyExt;
@@ -293,17 +294,35 @@ async fn runners_lease_commit_and_locate(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let object: ObjectId = id.parse().unwrap();
+    let (pack, bytes, index) = encode_pack(&[(object, EntryKind::Block, b"ciphertext")]);
+    store.insert_at(&pack_key(org, &pack), bytes, OffsetDateTime::now_utc());
     let (status, _) = call(
         &app,
         Method::POST,
         "/v1/locations",
         Some(runner),
-        Some(json!({"lease": lease_id, "locations": [{"id": id, "pack": pack, "offset": 0, "len": 10}]})),
+        Some(json!({"lease": lease_id, "locations": [{
+            "id": id,
+            "pack": pack,
+            "offset": index[0].offset,
+            "len": index[0].len,
+        }]})),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, found) = call(
+        &app,
+        Method::POST,
+        "/v1/locations/lookup",
+        Some(runner),
+        Some(json!({"lease": lease_id, "ids": [id, "33".repeat(32)]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found["locations"].as_array().unwrap().len(), 1);
 
-    // No credential issuer or store wired: those calls say so.
+    // No credential issuer is wired: presigning says so.
     let (status, _) = call(
         &app,
         Method::POST,
