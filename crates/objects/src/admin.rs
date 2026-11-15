@@ -859,7 +859,7 @@ fn validate_cluster(
             "storage node count differs"
         );
         anyhow::ensure!(
-            health["storageNodesOk"].as_u64() == Some(expected),
+            health["storageNodesUp"].as_u64() == Some(expected),
             "a storage peer is unavailable"
         );
     }
@@ -1519,7 +1519,7 @@ mod tests {
                 ],
                 "stagedRoleChanges": []
             }),
-            json!({"status":"healthy", "storageNodes":2, "storageNodesOk":2}),
+            json!({"status":"healthy", "storageNodes":2, "storageNodesUp":2}),
         )
     }
 
@@ -1534,7 +1534,7 @@ mod tests {
     fn network_partition_is_not_ready() {
         let (expected, layout, mut health) = cluster();
         health["status"] = json!("degraded");
-        health["storageNodesOk"] = json!(1);
+        health["storageNodesUp"] = json!(1);
         assert!(super::validate_cluster(&expected, &layout, &health).is_err());
     }
 
