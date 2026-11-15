@@ -2098,6 +2098,10 @@ async fn readiness_check(
                     "-qAt",
                     "--host",
                     plan.pg_socket(),
+                    // Patroni's pg_hba admits only postgres over the socket
+                    // (its OS user maps to that role).
+                    "--username",
+                    "postgres",
                     "--dbname",
                     "anastro",
                     "--command",
