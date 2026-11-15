@@ -69,30 +69,35 @@ pkgs.writeShellScriptBin "anastro-provision-tart-guest" ''
   /usr/bin/install -d /nix/var/nix/gcroots
   /bin/ln -sfn ${runtime} /nix/var/nix/gcroots/anastro-tart-runtime
   /bin/ln -sfn ${gitConfig} /nix/var/nix/gcroots/anastro-tart-gitconfig
-  /usr/bin/install -d -m 700 /Users/anastro/workspace /Users/anastro/Library/Logs/anastro
-  /usr/sbin/chown anastro:staff /Users/anastro/workspace /Users/anastro/Library/Logs/anastro
+  /usr/bin/install -d -m 700 /Users/anastro/workspace /Users/anastro/Library/Caches/anastro/browser
+  /usr/sbin/chown anastro:staff /Users/anastro/workspace /Users/anastro/Library/Caches/anastro /Users/anastro/Library/Caches/anastro/browser
   /bin/cat > /var/lib/anastro-guest/guest.sb <<'PROFILE'
   (version 1)
   (allow default)
   (deny file-read* file-write* (subpath "/var/root"))
-  (deny process-exec (literal "/usr/bin/sudo") (literal "/usr/bin/su"))
+  (deny process-fork)
+  (deny process-exec)
+  (allow process-exec (literal "${guestAgent}/bin/anastro-guest"))
   PROFILE
-  # The agent creates its own socket in a private subdirectory. SSH root
-  # connects to it, while all machine commands run as the non-admin user.
+  # The privileged agent creates its socket in a root-owned directory. The
+  # SSH forward arrives as root. Production process requests fail closed;
+  # files created through the agent are assigned to anastro.
   /usr/bin/install -d -m 700 /var/lib/anastro-guest/agent
-  /usr/sbin/chown anastro:staff /var/lib/anastro-guest/agent
-  /bin/cat > /Library/LaunchDaemons/dev.anastro.guest.plist <<'PLIST'
+  /usr/sbin/chown root:wheel /var/lib/anastro-guest/agent
+  /bin/cat > /Library/LaunchDaemons/dev.anastro.guest.plist <<PLIST
   <?xml version="1.0" encoding="UTF-8"?>
   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
   <plist version="1.0"><dict>
     <key>Label</key><string>dev.anastro.guest</string>
-    <key>UserName</key><string>anastro</string>
     <key>ProgramArguments</key><array>
       <string>/usr/bin/sandbox-exec</string><string>-f</string><string>/var/lib/anastro-guest/guest.sb</string>
       <string>${guestAgent}/bin/anastro-guest</string><string>--listen</string><string>/var/lib/anastro-guest/agent/guest.sock</string>
+      <string>--trusted-peer-uid</string><string>0</string>
+      <string>--workspace-owner</string><string>$user_uid</string><string>$user_gid</string>
     </array>
+    <key>Umask</key><integer>63</integer>
     <key>KeepAlive</key><true/><key>RunAtLoad</key><true/>
-    <key>StandardErrorPath</key><string>/Users/anastro/Library/Logs/anastro/guest.log</string>
+    <key>StandardErrorPath</key><string>/var/log/anastro-guest.log</string>
   </dict></plist>
   PLIST
   /bin/cat > /Library/LaunchDaemons/dev.anastro.dwfsd.plist <<PLIST

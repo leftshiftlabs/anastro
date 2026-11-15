@@ -33,8 +33,10 @@ only. Migration 0047 belongs to this feature; 0046 and 0065 through 0069 are pre
 - Privileged guest sockets and the Seatbelt profile live under root-controlled
   `/var/lib/anastro-guest`. A root-owned directory under a user-owned home is
   insufficient because its parent allows replacement.
-- The macOS guest agent supports commands, terminals, environment secrets,
-  file operations and foreground-process reporting without Linux `/proc`.
+- The privileged macOS guest agent keeps descriptor-confined file operations,
+  but production commands, terminals and browsers fail closed until the guest
+  has a backend that can contain every descendant. Standalone test fixtures
+  remain the only uncontained exception.
 
 ## T3 Code references
 

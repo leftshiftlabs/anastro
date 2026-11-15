@@ -5,10 +5,10 @@
 //! `cgroup.kill` reaches descendants after double-fork, reparenting, or
 //! `setsid(2)`. The requested program sees its group as the root of a private
 //! cgroup namespace and has no `CAP_SYS_ADMIN`, so root inside the guest cannot
-//! move itself to an ancestor. macOS guests keep process groups as their inner
-//! control. A Tart VM is dedicated to one machine and remains the outer
-//! containment boundary, so stopping that VM removes every process even when
-//! a process has left its original group.
+//! move itself to an ancestor. macOS has no equivalent per-operation backend
+//! in this crate. Production macOS guests therefore reject commands, terminals,
+//! and browsers before spawning them. The standalone test fixture may run
+//! without containment because it is not a production listener.
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -39,6 +39,8 @@ pub const BROWSER_PROCESS_LIMIT: usize = 256;
 pub struct Containments {
     #[cfg(target_os = "linux")]
     root: Option<Arc<LinuxRoot>>,
+    #[cfg(target_os = "macos")]
+    test_fixture: bool,
 }
 
 /// One process tree's kernel containment.
@@ -64,6 +66,8 @@ struct LinuxGroup {
 
 #[cfg(target_os = "linux")]
 const ENV_PREFIX: &str = "ANASTRO_GUEST_TARGET_ENV_";
+#[cfg(target_os = "macos")]
+const MACOS_UNAVAILABLE: &str = "complete descendant process containment is unavailable on macOS";
 
 impl Containments {
     #[cfg(test)]
@@ -71,6 +75,8 @@ impl Containments {
         Self {
             #[cfg(target_os = "linux")]
             root: None,
+            #[cfg(target_os = "macos")]
+            test_fixture: true,
         }
     }
 
@@ -94,8 +100,8 @@ impl Containments {
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = (test_fixture, aggregate_limit);
-            Ok(Self {})
+            let _ = aggregate_limit;
+            Ok(Self { test_fixture })
         }
     }
 
@@ -129,7 +135,11 @@ impl Containments {
         #[cfg(target_os = "macos")]
         {
             let _ = (name, limit);
-            Ok(Containment {})
+            if self.test_fixture {
+                Ok(Containment {})
+            } else {
+                Err(MACOS_UNAVAILABLE.into())
+            }
         }
     }
 }
@@ -546,4 +556,57 @@ fn kill_wait_remove(path: &Path) -> anyhow::Result<()> {
         kill_wait_remove(&child)?;
     }
     std::fs::remove_dir(path).with_context(|| format!("removing {}", path.display()))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use std::sync::Arc;
+
+    use super::{Containments, MACOS_UNAVAILABLE};
+    use crate::session::{
+        BROWSER_SESSION_LIMIT, Control, EXEC_SESSION_LIMIT, Kind, Session, Sessions,
+        TERMINAL_SESSION_LIMIT,
+    };
+
+    #[test]
+    fn production_process_operations_fail_closed_without_accumulating_capacity() {
+        let containments = Containments::new(false, 1_000).expect("create containment policy");
+        let sessions = Sessions::default();
+
+        // Repeat beyond every persistent quota. Admission must fail before a
+        // command exists, and each failed admission must return its permit.
+        for (kind, limit, prefix) in [
+            (Kind::Exec, EXEC_SESSION_LIMIT, "exec"),
+            (Kind::Terminal, TERMINAL_SESSION_LIMIT, "terminal"),
+        ] {
+            for attempt in 0..=limit {
+                let result: Result<(Arc<Session>, ()), String> = sessions.start(
+                    &format!("{prefix}-{attempt}"),
+                    kind,
+                    || -> Result<(Arc<dyn Control>, ()), String> {
+                        let _containment = containments.session()?;
+                        unreachable!("production macOS cannot create a process containment")
+                    },
+                );
+                assert_eq!(result.err().as_deref(), Some(MACOS_UNAVAILABLE));
+            }
+        }
+        for _ in 0..=BROWSER_SESSION_LIMIT {
+            let permit = sessions
+                .acquire_browser()
+                .expect("browser permit is returned");
+            assert_eq!(
+                containments.browser().err().as_deref(),
+                Some(MACOS_UNAVAILABLE)
+            );
+            drop(permit);
+        }
+    }
+
+    #[test]
+    fn standalone_test_fixture_is_the_only_uncontained_exception() {
+        let containments = Containments::new(true, 1_000).expect("create fixture policy");
+        containments.session().expect("fixture session");
+        containments.browser().expect("fixture browser");
+    }
 }

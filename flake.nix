@@ -111,7 +111,10 @@
 
         vmTests = import ./nix/tests { inherit pkgs; };
         vmChecks = lib.mapAttrs' (n: t: lib.nameValuePair "vm-${n}" t) vmTests;
-        linuxChecks = vmChecks // {
+        portableChecks = {
+          macos-guest-security = pkgs.callPackage ./nix/tests/macos-guest-security.nix { };
+        };
+        linuxChecks = vmChecks // portableChecks // {
           secureboot-release-input = pkgs.runCommand "secureboot-release-input-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
             python3 ${./nix/tests/secureboot-release-input.py} ${./nix/secureboot-release-input.py}
             touch $out
@@ -121,6 +124,7 @@
         requiredLinuxChecks = [
           "secureboot-release-input"
           "sysupdate-path-swap"
+          "macos-guest-security"
         ];
         missingLinuxChecks = lib.filter (name: !(builtins.hasAttr name linuxChecks)) requiredLinuxChecks;
         guest = import ./nix/guest { inherit pkgs; };
@@ -172,7 +176,7 @@
 
         # Linux runs the VM tests plus standalone regressions as ordinary checks;
         # on macOS, run VM tests with `just vm-test` and skip Linux-only checks.
-        checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+        checks = portableChecks // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
           assert lib.assertMsg (missingLinuxChecks == [ ])
             "required Linux flake checks missing: ${lib.concatStringsSep ", " missingLinuxChecks}";
           linuxChecks

@@ -20,17 +20,35 @@ fn main() -> anyhow::Result<()> {
             println!("anastro-guest {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        ["--listen", path] => Listen::Unix(path.into()),
         ["--listen", path, "--test-workspace", workspace] => Listen::TestUnix {
             socket: path.into(),
             workspace: workspace.into(),
         },
+        #[cfg(target_os = "macos")]
+        [
+            "--listen",
+            path,
+            "--trusted-peer-uid",
+            trusted_peer_uid,
+            "--workspace-owner",
+            uid,
+            gid,
+        ] => Listen::Unix {
+            socket: path.into(),
+            trusted_peer_uid: trusted_peer_uid.parse()?,
+            workspace_owner: anastro_guest::workspace_io::WorkspaceOwner {
+                uid: uid.parse()?,
+                gid: gid.parse()?,
+            },
+        },
+        #[cfg(target_os = "linux")]
+        ["--listen", path] => Listen::Unix(path.into()),
         #[cfg(target_os = "linux")]
         [] if std::process::id() == 1 => anastro_guest::init::run(),
         #[cfg(target_os = "linux")]
         [] => Listen::Vsock(VSOCK_PORT),
         _ => anyhow::bail!(
-            "usage: anastro-guest [--listen <unix socket> [--test-workspace <directory>]]"
+            "usage: anastro-guest [--listen <unix socket> --trusted-peer-uid <uid> --workspace-owner <uid> <gid> | --listen <unix socket> --test-workspace <directory>]"
         ),
     };
     tokio::runtime::Builder::new_multi_thread()

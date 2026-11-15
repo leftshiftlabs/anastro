@@ -9,6 +9,7 @@ use anastro_agent_proto::{FileWritten, WriteFile};
 use data_encoding::BASE64;
 use sha2::{Digest, Sha256};
 
+use crate::workspace_io::WorkspaceOwner;
 use crate::workspace_root::WorkspaceRoot;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -32,15 +33,34 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// without symlinks. The new contents go to a file beside it and are atomically
 /// installed with its mode, so nothing reads half a save.
 pub fn write(root: &WorkspaceRoot, req: &WriteFile) -> io::Result<Outcome> {
-    write_with(root, req, crate::workspace_io::write_file_if_hash)
+    write_owned(root, req, None)
 }
 
-type CompareAndWrite =
-    fn(&WorkspaceRoot, &str, &str, &[u8]) -> anyhow::Result<crate::workspace_io::ConditionalWrite>;
+pub fn write_owned(
+    root: &WorkspaceRoot,
+    req: &WriteFile,
+    owner: Option<WorkspaceOwner>,
+) -> io::Result<Outcome> {
+    write_with(
+        root,
+        req,
+        owner,
+        crate::workspace_io::write_file_if_hash_owned,
+    )
+}
+
+type CompareAndWrite = fn(
+    &WorkspaceRoot,
+    &str,
+    &str,
+    &[u8],
+    Option<WorkspaceOwner>,
+) -> anyhow::Result<crate::workspace_io::ConditionalWrite>;
 
 fn write_with(
     root: &WorkspaceRoot,
     req: &WriteFile,
+    owner: Option<WorkspaceOwner>,
     compare_and_write: CompareAndWrite,
 ) -> io::Result<Outcome> {
     let rel = Path::new(&req.path);
@@ -54,7 +74,7 @@ fn write_with(
         .decode(req.content.as_bytes())
         .map_err(|e| invalid(format!("the contents aren't base64: {e}")))?;
     if let Some(expected) = &req.expected_sha256 {
-        return match compare_and_write(root, &req.path, expected, &data) {
+        return match compare_and_write(root, &req.path, expected, &data, owner) {
             Ok(crate::workspace_io::ConditionalWrite::Written) => {
                 Ok(Outcome::Written(FileWritten {
                     sha256: sha256_hex(&data),
@@ -70,7 +90,7 @@ fn write_with(
             ))),
         };
     }
-    crate::workspace_io::write_file_unconditionally(root, &req.path, &data)
+    crate::workspace_io::write_file_unconditionally_owned(root, &req.path, &data, owner)
         .map_err(anyhow_to_io)?;
     Ok(Outcome::Written(FileWritten {
         sha256: sha256_hex(&data),
@@ -127,6 +147,7 @@ mod tests {
         path: &str,
         expected: &str,
         data: &[u8],
+        _owner: Option<WorkspaceOwner>,
     ) -> anyhow::Result<crate::workspace_io::ConditionalWrite> {
         crate::workspace_io::write_file_if_hash_with_root_for_test(
             root,
@@ -139,7 +160,7 @@ mod tests {
 
     fn write_for_test(root: &Path, request: &WriteFile) -> io::Result<Outcome> {
         let root = WorkspaceRoot::open_fixture(root).map_err(anyhow_to_io)?;
-        write_with(&root, request, compare_for_test)
+        write_with(&root, request, None, compare_for_test)
     }
 
     fn write_unconditional_for_test(root: &Path, request: &WriteFile) -> io::Result<Outcome> {

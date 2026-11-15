@@ -1,7 +1,9 @@
 //! The guest agent: one [`GuestRequest`] per connection from the host agent
-//! (§14). Commands run as `bash -lc` in the workspace, each in a process group
-//! for interactive signals and, on Linux, a cgroup for its complete descendant
-//! tree. A steer's `interrupt` is SIGINT to the group, then SIGKILL after
+//! (§14). Linux commands run as `bash -lc` in the workspace, each in a process
+//! group for interactive signals and a cgroup for its complete descendant tree.
+//! macOS production listeners reject process creation because this crate has no
+//! equivalent descendant-containment backend. A steer's `interrupt` is SIGINT
+//! to the group, then SIGKILL after
 //! `steer_grace` (§14.6), both sent by the host. Cleanup kills the cgroup too,
 //! so changing session or parent cannot outlive the command. The environment
 //! a process gets is a fixed base plus what the request carries: secrets reach
@@ -14,6 +16,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -39,6 +43,7 @@ use crate::session::{
     self, BoxFuture, CHILD_PROCESS_LIMIT, Control, End, Kind, STDERR, STDOUT, Session, Sessions,
 };
 use crate::text::Utf8Stream;
+use crate::workspace_io::WorkspaceOwner;
 use crate::workspace_root::WorkspaceRoot;
 
 /// Where the host's `virtiofsd` share with the tag `workspace` is mounted.
@@ -607,8 +612,17 @@ impl std::fmt::Display for WorkspaceFilesystemError {
 pub enum Listen {
     #[cfg(target_os = "linux")]
     Vsock(u32),
-    /// For tests outside a VM.
+    /// A standalone production-like listener for Linux development.
+    #[cfg(target_os = "linux")]
     Unix(PathBuf),
+    /// The macOS production listener, with the transport and workspace owner
+    /// identities explicit.
+    #[cfg(target_os = "macos")]
+    Unix {
+        socket: PathBuf,
+        trusted_peer_uid: u32,
+        workspace_owner: WorkspaceOwner,
+    },
     /// A standalone test agent with a descriptor-pinned ordinary directory.
     /// Production launchers never use this variant.
     TestUnix { socket: PathBuf, workspace: PathBuf },
@@ -632,11 +646,26 @@ struct HandlerState {
     operations: Operations,
     responses: Responses,
     in_vm: bool,
+    workspace_owner: Option<WorkspaceOwner>,
 }
 
 pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     let sessions = Sessions::default();
     let test_fixture = matches!(&listen, Listen::TestUnix { .. });
+    #[cfg(target_os = "macos")]
+    let workspace_owner = match &listen {
+        Listen::Unix {
+            trusted_peer_uid,
+            workspace_owner,
+            ..
+        } => {
+            validate_macos_identities(*trusted_peer_uid, *workspace_owner)?;
+            Some(*workspace_owner)
+        }
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    let workspace_owner = None;
     let process_limit = CHILD_PROCESS_LIMIT * SESSION_PROCESS_LIMIT + BROWSER_PROCESS_LIMIT;
     let containment = Containments::new(test_fixture, process_limit)?;
     let browser = Arc::new(Browser::new(
@@ -652,7 +681,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         Listen::Vsock(_) | Listen::Unix(_) => WorkspaceRoot::open_production(Path::new(WORKSPACE))?,
         #[cfg(not(target_os = "linux"))]
-        Listen::Unix(_) => WorkspaceRoot::open_production(Path::new(WORKSPACE))?,
+        Listen::Unix { .. } => WorkspaceRoot::open_production(Path::new(WORKSPACE))?,
     };
     let ingress = Ingress::default();
     let operations = Operations::default();
@@ -684,6 +713,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
         operations,
         responses,
         in_vm,
+        workspace_owner,
     };
     match listen {
         #[cfg(target_os = "linux")]
@@ -710,12 +740,34 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
                 });
             }
         }
-        Listen::Unix(path) => {
-            let _ = std::fs::remove_file(&path);
-            let listener = tokio::net::UnixListener::bind(&path)?;
+        #[cfg(target_os = "linux")]
+        Listen::Unix(socket) => {
+            let _ = std::fs::remove_file(&socket);
+            let listener = tokio::net::UnixListener::bind(&socket)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                let Ok(peer) = unix_ingress_peer(&stream) else {
+                let Ok(peer) = unix_ingress_peer(&stream, None) else {
+                    continue;
+                };
+                let Ok(connection) = handler.ingress.try_connection(peer) else {
+                    continue;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    handle(stream, connection, handler).await;
+                });
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Listen::Unix {
+            socket,
+            trusted_peer_uid,
+            ..
+        } => {
+            let listener = bind_production_unix(&socket)?;
+            loop {
+                let (stream, _) = listener.accept().await?;
+                let Ok(peer) = unix_ingress_peer(&stream, Some(trusted_peer_uid)) else {
                     continue;
                 };
                 let Ok(connection) = handler.ingress.try_connection(peer) else {
@@ -732,7 +784,7 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
             let listener = tokio::net::UnixListener::bind(&socket)?;
             loop {
                 let (stream, _) = listener.accept().await?;
-                let Ok(peer) = unix_ingress_peer(&stream) else {
+                let Ok(peer) = unix_ingress_peer(&stream, None) else {
                     continue;
                 };
                 let Ok(connection) = handler.ingress.try_connection(peer) else {
@@ -747,12 +799,116 @@ pub async fn serve(listen: Listen) -> anyhow::Result<()> {
     }
 }
 
-fn unix_ingress_peer(stream: &tokio::net::UnixStream) -> io::Result<IngressPeer> {
+fn unix_ingress_peer(
+    stream: &tokio::net::UnixStream,
+    trusted_peer_uid: Option<u32>,
+) -> io::Result<IngressPeer> {
+    ensure_cloexec(stream)?;
     let credentials = stream.peer_cred()?;
+    authorize_unix_peer(trusted_peer_uid, credentials.uid())?;
     Ok(IngressPeer::Unix {
         pid: credentials.pid(),
         uid: credentials.uid(),
     })
+}
+
+fn ensure_cloexec(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
+    let flags = rustix::io::fcntl_getfd(fd)?;
+    if !flags.contains(rustix::io::FdFlags::CLOEXEC) {
+        rustix::io::fcntl_setfd(fd, flags | rustix::io::FdFlags::CLOEXEC)?;
+    }
+    if !rustix::io::fcntl_getfd(fd)?.contains(rustix::io::FdFlags::CLOEXEC) {
+        return Err(io::Error::other("Unix socket is inheritable"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn bind_production_unix(socket: &Path) -> io::Result<tokio::net::UnixListener> {
+    if rustix::process::getuid().as_raw() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the production macOS guest listener must run as root",
+        ));
+    }
+    bind_secure_unix(socket, 0)
+}
+
+#[cfg(target_os = "macos")]
+fn bind_secure_unix(socket: &Path, owner_uid: u32) -> io::Result<tokio::net::UnixListener> {
+    let parent = socket
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Unix socket has no parent"))?;
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    if !parent_metadata.file_type().is_dir()
+        || parent_metadata.uid() != owner_uid
+        || parent_metadata.mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket parent is not protected by its owner",
+        ));
+    }
+
+    match std::fs::symlink_metadata(socket) {
+        Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == owner_uid => {
+            std::fs::remove_file(socket)?;
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to replace an untrusted Unix socket path",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    let result = (|| {
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        let metadata = std::fs::symlink_metadata(socket)?;
+        if !metadata.file_type().is_socket()
+            || metadata.uid() != owner_uid
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "bound Unix socket identity changed",
+            ));
+        }
+        ensure_cloexec(&listener)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(socket);
+    }
+    result.map(|()| listener)
+}
+
+fn authorize_unix_peer(trusted_peer_uid: Option<u32>, actual_uid: u32) -> io::Result<()> {
+    if trusted_peer_uid.is_some_and(|expected| expected != actual_uid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted Unix peer",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn validate_macos_identities(
+    trusted_peer_uid: u32,
+    workspace_owner: WorkspaceOwner,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        trusted_peer_uid == 0,
+        "the trusted macOS transport peer must be root"
+    );
+    anyhow::ensure!(
+        workspace_owner.uid != 0 && workspace_owner.gid != 0,
+        "the macOS workspace owner must be unprivileged"
+    );
+    Ok(())
 }
 
 pub fn log(msg: impl std::fmt::Display) {
@@ -775,6 +931,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
         operations,
         responses,
         in_vm,
+        workspace_owner,
     } = state;
     let (mut r, w) = tokio::io::split(stream);
     let mut w = ResponseWriter::new(w, responses);
@@ -919,7 +1076,8 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 match permit
                     .run(move || {
                         let _body_bytes = body_bytes;
-                        crate::files::write(&workspace_root, &req).map_err(anyhow::Error::from)
+                        crate::files::write_owned(&workspace_root, &req, workspace_owner)
+                            .map_err(anyhow::Error::from)
                     })
                     .await
                 {
@@ -1000,7 +1158,13 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(
                 match permit
                     .run(move || {
                         let _body_bytes = body_bytes;
-                        crate::workspace_io::write_file(&workspace_root, &path, mode, &content)
+                        crate::workspace_io::write_file_owned(
+                            &workspace_root,
+                            &path,
+                            mode,
+                            &content,
+                            workspace_owner,
+                        )
                     })
                     .await
                 {
@@ -1755,8 +1919,8 @@ mod tests {
         IngressPeer, OperationClass, Operations, PTY_INPUT_QUEUE, Pty, PtyCommand, TerminalWriter,
         WORKSPACE_FILESYSTEM_LIMIT, WORKSPACE_READ_RESPONSE_BYTES, WORKSPACE_READ_RESPONSE_LIMIT,
         WorkspaceFilesystem, WorkspaceFilesystemError, WorkspaceReadResponseError,
-        WorkspaceReadResponses, WorkspaceRoot, handle, read_workspace_bounded, run_pty_writer,
-        sync_workspace,
+        WorkspaceReadResponses, WorkspaceRoot, authorize_unix_peer, handle, read_workspace_bounded,
+        run_pty_writer, sync_workspace,
     };
     use crate::browser::Browser;
     use crate::containment::Containments;
@@ -1791,6 +1955,81 @@ mod tests {
         fn drop(&mut self) {
             self.open();
         }
+    }
+
+    #[test]
+    fn production_unix_peer_must_match_the_trusted_uid() {
+        assert!(authorize_unix_peer(Some(0), 0).is_ok());
+        let error = authorize_unix_peer(Some(0), 501).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(authorize_unix_peer(None, 501).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn production_macos_identities_cannot_weaken_the_boundary() {
+        use crate::workspace_io::WorkspaceOwner;
+
+        let owner = WorkspaceOwner { uid: 501, gid: 20 };
+        super::validate_macos_identities(0, owner).unwrap();
+        assert!(super::validate_macos_identities(501, owner).is_err());
+        assert!(super::validate_macos_identities(0, WorkspaceOwner { uid: 0, gid: 0 }).is_err());
+        assert!(super::validate_macos_identities(0, WorkspaceOwner { uid: 501, gid: 0 }).is_err());
+    }
+
+    #[tokio::test]
+    async fn accepted_unix_stream_is_made_close_on_exec_before_use() {
+        let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+        rustix::io::fcntl_setfd(&stream, rustix::io::FdFlags::empty()).unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        super::unix_ingress_peer(&stream, Some(uid)).unwrap();
+        assert!(
+            rustix::io::fcntl_getfd(&stream)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn production_socket_path_is_private_and_never_replaces_other_entries() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.path().join("guest.sock");
+        let uid = rustix::process::getuid().as_raw();
+        let listener = super::bind_secure_unix(&socket, uid).unwrap();
+        let metadata = std::fs::symlink_metadata(&socket).unwrap();
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.uid(), uid);
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert!(
+            rustix::io::fcntl_getfd(&listener)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+
+        let victim = directory.path().join("victim");
+        std::fs::write(&victim, b"preserved").unwrap();
+        std::os::unix::fs::symlink(&victim, &socket).unwrap();
+        let error = super::bind_secure_unix(&socket, uid).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserved");
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = super::bind_secure_unix(&socket, uid).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!socket.exists());
     }
 
     struct PendingWriter {
@@ -2014,6 +2253,7 @@ mod tests {
                 operations: Operations::default(),
                 responses: Responses::default(),
                 in_vm: false,
+                workspace_owner: None,
             },
         )
         .await;

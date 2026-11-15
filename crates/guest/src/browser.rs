@@ -116,6 +116,10 @@ impl Browser {
     }
 
     async fn start(&self) -> Result<Running, String> {
+        // Authorize process creation before probing binaries or touching the
+        // profile. Production macOS rejects here because it cannot contain a
+        // complete descendant tree.
+        let containment = self.containment.browser()?;
         let path_var = self
             .env
             .iter()
@@ -137,7 +141,6 @@ impl Browser {
         ] {
             let _ = std::fs::remove_file(self.profile.join(stale));
         }
-        let containment = self.containment.browser()?;
         let mut child = containment
             .command(&binary, &self.env)
             .args(args(&self.profile))
@@ -179,7 +182,13 @@ impl Browser {
 }
 
 fn read_port_file(path: &Path) -> Option<(u16, String)> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let file = std::fs::File::from(file);
     let mut bytes = Vec::with_capacity(BROWSER_PATH_MAX + 1);
     file.take((BROWSER_PATH_MAX + 1) as u64)
         .read_to_end(&mut bytes)
@@ -240,6 +249,26 @@ fn parse_port_file(s: &str) -> Option<(u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn production_macos_denies_before_touching_the_browser_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("profile");
+        let containment =
+            Containments::new(false, crate::containment::BROWSER_PROCESS_LIMIT).unwrap();
+        let browser = Browser::new(
+            &profile,
+            vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            containment,
+        );
+
+        let Err(error) = browser.connect().await else {
+            panic!("production macOS unexpectedly authorized a browser");
+        };
+        assert!(error.contains("descendant process containment"), "{error}");
+        assert!(!profile.exists());
+    }
 
     #[test]
     fn port_file() {

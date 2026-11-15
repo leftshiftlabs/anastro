@@ -11,6 +11,13 @@ use sha2::{Digest, Sha256};
 
 use crate::workspace_root::WorkspaceRoot;
 
+/// The unprivileged account that owns files created by the privileged agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceOwner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// A file secret, inside the workspace, with its mode from the start.
 pub fn write_file(
     workspace: &WorkspaceRoot,
@@ -18,15 +25,25 @@ pub fn write_file(
     mode: u32,
     value: &str,
 ) -> anyhow::Result<()> {
-    with_secret_parent(workspace, rel, true, |parent, name| {
-        write_file_at(parent, name, mode, value)
+    write_file_owned(workspace, rel, mode, value, None)
+}
+
+pub fn write_file_owned(
+    workspace: &WorkspaceRoot,
+    rel: &str,
+    mode: u32,
+    value: &str,
+    owner: Option<WorkspaceOwner>,
+) -> anyhow::Result<()> {
+    with_secret_parent(workspace, rel, true, owner, |parent, name| {
+        write_file_at(parent, name, mode, value, owner)
     })
 }
 
 /// Remove a file secret without resolving any part of its recorded path through
 /// a symlink.
 pub fn remove_file(workspace: &WorkspaceRoot, rel: &str) -> anyhow::Result<()> {
-    with_secret_parent(workspace, rel, false, remove_file_at)
+    with_secret_parent(workspace, rel, false, None, remove_file_at)
 }
 
 /// Open each parent from the descriptor for the one before it. Once opened, a
@@ -36,6 +53,7 @@ fn with_secret_parent<T>(
     workspace: &WorkspaceRoot,
     rel: &str,
     create: bool,
+    owner: Option<WorkspaceOwner>,
     operation: impl FnOnce(&std::os::fd::OwnedFd, &str) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     use anyhow::Context;
@@ -59,14 +77,17 @@ fn with_secret_parent<T>(
                 if create
                     && e.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
             {
-                match rustix::fs::mkdirat(&parent, *component, Mode::from(0o777)) {
-                    Ok(()) => {}
+                let created = match rustix::fs::mkdirat(&parent, *component, Mode::from(0o777)) {
+                    Ok(()) => true,
                     // The machine may have created the entry after openat.
-                    Err(e) if e == rustix::io::Errno::EXIST => {}
+                    Err(e) if e == rustix::io::Errno::EXIST => false,
                     Err(e) => return Err(e).context("creating a secret file directory"),
-                }
+                };
                 parent = open_directory_component(workspace, &parent, component)
                     .context("opening a newly created secret file directory")?;
+                if created {
+                    set_owner(&parent, owner)?;
+                }
             }
             Err(e) => return Err(e).context("opening a secret file directory"),
         }
@@ -116,6 +137,7 @@ fn write_file_at(
     name: &str,
     mode: u32,
     value: &str,
+    owner: Option<WorkspaceOwner>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use rustix::fs::{AtFlags, Mode, OFlags};
@@ -135,6 +157,7 @@ fn write_file_at(
             Mode::from_bits_truncate(mode as _),
         )
         .context("creating a temporary secret file")?;
+        set_owner(&fd, owner).context("setting a secret file's owner")?;
         rustix::fs::fchmod(&fd, Mode::from_bits_truncate(mode as _))
             .context("setting a secret file's mode")?;
         let mut file = std::fs::File::from(fd);
@@ -160,7 +183,7 @@ fn remove_file_at(parent: &std::os::fd::OwnedFd, name: &str) -> anyhow::Result<(
 /// Read a bounded regular file through opened directories, never through a
 /// symlink out of the workspace.
 pub fn read_file(workspace: &WorkspaceRoot, rel: &str, max: usize) -> anyhow::Result<Vec<u8>> {
-    with_secret_parent(workspace, rel, false, |parent, name| {
+    with_secret_parent(workspace, rel, false, None, |parent, name| {
         let (fd, stat) = open_regular_at(workspace, parent, name)?;
         read_bounded(fd, &stat, max)
     })
@@ -183,7 +206,16 @@ pub fn write_file_unconditionally(
     rel: &str,
     data: &[u8],
 ) -> anyhow::Result<()> {
-    write_file_unconditionally_inner(workspace, rel, data, || {}, || {})
+    write_file_unconditionally_owned(workspace, rel, data, None)
+}
+
+pub fn write_file_unconditionally_owned(
+    workspace: &WorkspaceRoot,
+    rel: &str,
+    data: &[u8],
+    owner: Option<WorkspaceOwner>,
+) -> anyhow::Result<()> {
+    write_file_unconditionally_inner(workspace, rel, data, owner, || {}, || {})
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -205,13 +237,14 @@ fn write_file_unconditionally_for_test(
     after_commit: impl FnOnce(),
 ) -> anyhow::Result<()> {
     let workspace = WorkspaceRoot::open_fixture(workspace)?;
-    write_file_unconditionally_inner(&workspace, rel, data, after_lookup, after_commit)
+    write_file_unconditionally_inner(&workspace, rel, data, None, after_lookup, after_commit)
 }
 
 fn write_file_unconditionally_inner<AfterLookup: FnOnce(), AfterCommit: FnOnce()>(
     workspace: &WorkspaceRoot,
     rel: &str,
     data: &[u8],
+    owner: Option<WorkspaceOwner>,
     after_lookup: AfterLookup,
     after_commit: AfterCommit,
 ) -> anyhow::Result<()> {
@@ -230,7 +263,14 @@ fn write_file_unconditionally_inner<AfterLookup: FnOnce(), AfterCommit: FnOnce()
 
     after_lookup();
     let mode = initial.as_ref().map_or(0o666, permission_mode);
-    let (temporary, replacement) = create_editor_temporary(&parent, mode, initial.is_some(), data)?;
+    let replacement_owner = owner.map(|default| {
+        initial.as_ref().map_or(default, |stat| WorkspaceOwner {
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+        })
+    });
+    let (temporary, replacement) =
+        create_editor_temporary(&parent, mode, initial.is_some(), data, replacement_owner)?;
 
     let commit = if initial.is_some() {
         exchange(&parent, temporary.as_str(), &name)
@@ -416,6 +456,7 @@ fn create_editor_temporary(
     mode: u32,
     preserve_mode: bool,
     data: &[u8],
+    owner: Option<WorkspaceOwner>,
 ) -> anyhow::Result<(String, Stat)> {
     static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..128 {
@@ -433,6 +474,7 @@ fn create_editor_temporary(
         };
         let identity = rustix::fs::fstat(&fd).context("identifying a temporary editor file")?;
         let result: anyhow::Result<Stat> = (|| {
+            set_owner(&fd, owner).context("setting an editor file's owner")?;
             let mut file = std::fs::File::from(fd);
             file.write_all(data)?;
             if preserve_mode {
@@ -513,6 +555,16 @@ pub fn write_file_if_hash(
     expected: &str,
     data: &[u8],
 ) -> anyhow::Result<ConditionalWrite> {
+    write_file_if_hash_owned(workspace, rel, expected, data, None)
+}
+
+pub fn write_file_if_hash_owned(
+    workspace: &WorkspaceRoot,
+    rel: &str,
+    expected: &str,
+    data: &[u8],
+    owner: Option<WorkspaceOwner>,
+) -> anyhow::Result<ConditionalWrite> {
     write_file_if_hash_inner(
         workspace,
         rel,
@@ -520,6 +572,7 @@ pub fn write_file_if_hash(
         data,
         ConditionalWriteOptions {
             max: WRITE_HASH_MAX,
+            owner,
             after_hash: || {},
             after_exchange: || {},
         },
@@ -541,6 +594,7 @@ pub fn write_file_if_hash_on_fixture(
         data,
         ConditionalWriteOptions {
             max: WRITE_HASH_MAX,
+            owner: None,
             after_hash: || {},
             after_exchange: || {},
         },
@@ -565,6 +619,7 @@ pub(crate) fn write_file_if_hash_for_test(
         data,
         ConditionalWriteOptions {
             max,
+            owner: None,
             after_hash,
             after_exchange,
         },
@@ -586,6 +641,7 @@ pub(crate) fn write_file_if_hash_with_root_for_test(
         data,
         ConditionalWriteOptions {
             max,
+            owner: None,
             after_hash: || {},
             after_exchange: || {},
         },
@@ -594,6 +650,7 @@ pub(crate) fn write_file_if_hash_with_root_for_test(
 
 struct ConditionalWriteOptions<AfterHash, AfterExchange> {
     max: usize,
+    owner: Option<WorkspaceOwner>,
     after_hash: AfterHash,
     after_exchange: AfterExchange,
 }
@@ -607,10 +664,11 @@ fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
 ) -> anyhow::Result<ConditionalWrite> {
     let ConditionalWriteOptions {
         max,
+        owner,
         after_hash,
         after_exchange,
     } = options;
-    with_secret_parent(workspace, rel, false, |parent, name| {
+    with_secret_parent(workspace, rel, false, None, |parent, name| {
         let parent_stat = rustix::fs::fstat(parent)?;
         let (fd, initial) = match open_regular_at_for_write(workspace, parent, name) {
             Ok(opened) => opened,
@@ -628,7 +686,12 @@ fn write_file_if_hash_inner<AfterHash: FnOnce(), AfterExchange: FnOnce()>(
         }
 
         after_hash();
-        let (temporary, replacement) = create_write_temporary(parent, &initial, data)?;
+        let replacement_owner = owner.map(|_| WorkspaceOwner {
+            uid: initial.st_uid,
+            gid: initial.st_gid,
+        });
+        let (temporary, replacement) =
+            create_write_temporary(parent, &initial, data, replacement_owner)?;
         if let Err(error) = exchange(parent, temporary.as_str(), name) {
             let _ = rustix::fs::unlinkat(parent, temporary.as_str(), AtFlags::empty());
             return Err(error).context("atomically exchanging the compared file");
@@ -742,6 +805,7 @@ fn create_write_temporary(
     parent: &OwnedFd,
     original: &Stat,
     data: &[u8],
+    owner: Option<WorkspaceOwner>,
 ) -> anyhow::Result<(String, Stat)> {
     static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..128 {
@@ -758,6 +822,7 @@ fn create_write_temporary(
             Err(error) => return Err(error).context("creating a temporary saved file"),
         };
         let result: anyhow::Result<Stat> = (|| {
+            set_owner(&fd, owner).context("setting a saved file's owner")?;
             let mut file = std::fs::File::from(fd);
             file.write_all(data)?;
             rustix::fs::fchmod(
@@ -775,6 +840,17 @@ fn create_write_temporary(
         }
     }
     anyhow::bail!("cannot allocate a unique temporary saved-file name")
+}
+
+fn set_owner(fd: &impl std::os::fd::AsFd, owner: Option<WorkspaceOwner>) -> anyhow::Result<()> {
+    if let Some(owner) = owner {
+        rustix::fs::fchown(
+            fd,
+            Some(rustix::fs::Uid::from_raw(owner.uid)),
+            Some(rustix::fs::Gid::from_raw(owner.gid)),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -800,7 +876,7 @@ fn ensure_path_points_to(
     expected_parent: &Stat,
     expected_target: &Stat,
 ) -> anyhow::Result<()> {
-    with_secret_parent(workspace, rel, false, |parent, name| {
+    with_secret_parent(workspace, rel, false, None, |parent, name| {
         same_object(expected_parent, &rustix::fs::fstat(parent)?)
             .context("write target parent changed while committing")?;
         let target = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -919,7 +995,7 @@ fn open_regular_at_darwin(
 fn read_file_for_test(workspace: &Path, rel: &str, max: usize) -> anyhow::Result<Vec<u8>> {
     let workspace = WorkspaceRoot::open_fixture(workspace)?;
     #[cfg(target_os = "macos")]
-    return with_secret_parent(&workspace, rel, false, |parent, name| {
+    return with_secret_parent(&workspace, rel, false, None, |parent, name| {
         let (fd, stat) = open_regular_at_darwin(&workspace, parent, name)?;
         read_bounded(fd, &stat, max)
     });
@@ -1020,6 +1096,47 @@ mod tests {
     }
 
     #[test]
+    fn privileged_writer_assigns_the_workspace_owner_without_losing_atomicity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = fixture(workspace.path());
+        let owner = WorkspaceOwner {
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
+        };
+
+        write_file_owned(&root, "nested/secret", 0o600, "secret", Some(owner)).unwrap();
+        write_file_unconditionally_owned(&root, "editor", b"first", Some(owner)).unwrap();
+        std::fs::write(workspace.path().join("conditional"), b"old").unwrap();
+        assert_eq!(
+            write_file_if_hash_owned(
+                &root,
+                "conditional",
+                &crate::files::sha256_hex(b"old"),
+                b"new",
+                Some(owner),
+            )
+            .unwrap(),
+            ConditionalWrite::Written
+        );
+
+        for relative in ["nested", "nested/secret", "editor", "conditional"] {
+            let metadata = std::fs::symlink_metadata(workspace.path().join(relative)).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), (owner.uid, owner.gid));
+        }
+        assert_eq!(
+            std::fs::read(workspace.path().join("editor")).unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join("conditional")).unwrap(),
+            b"new"
+        );
+        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 3);
+    }
+
+    #[test]
     fn every_operation_stays_on_the_pinned_root_after_path_replacement() {
         let parent = tempfile::tempdir().unwrap();
         let workspace_path = parent.path().join("workspace");
@@ -1111,7 +1228,7 @@ mod tests {
         let path = workspace.path().join("input");
         std::fs::write(&path, vec![b'x'; 1024]).unwrap();
         let root = fixture(workspace.path());
-        with_secret_parent(&root, "input", false, |parent, name| {
+        with_secret_parent(&root, "input", false, None, |parent, name| {
             let (fd, stat) = open_regular_at(&root, parent, name)?;
             std::fs::OpenOptions::new()
                 .append(true)
@@ -1186,7 +1303,7 @@ mod tests {
         std::fs::write(workspace.join("parent/input"), b"original").unwrap();
         let root = fixture(&workspace);
 
-        with_secret_parent(&root, "parent/input", false, |parent, name| {
+        with_secret_parent(&root, "parent/input", false, None, |parent, name| {
             let (fd, stat) = open_regular_at_darwin(&root, parent, name)?;
             std::fs::rename(workspace.join("parent"), workspace.join("old-parent"))?;
             std::fs::create_dir(workspace.join("parent"))?;
@@ -1207,7 +1324,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("input"), b"contents").unwrap();
         let root = fixture(workspace.path());
-        with_secret_parent(&root, "input", false, |parent, name| {
+        with_secret_parent(&root, "input", false, None, |parent, name| {
             let (fd, _) = open_regular_at_darwin(&root, parent, name)?;
             let flags = rustix::io::fcntl_getfd(&fd)?;
             anyhow::ensure!(flags.contains(rustix::io::FdFlags::CLOEXEC));
