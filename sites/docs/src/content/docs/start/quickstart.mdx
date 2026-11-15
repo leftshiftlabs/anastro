@@ -64,6 +64,9 @@ and `secrets.age`, the encrypted secrets bundle. Start from the single-node exam
    cd ~/my-cluster && git init
    ```
 
+   Each file's first line (`#:schema https://anastro.dev/schema/…`) gives editors with
+   [Taplo](https://taplo.tamasfe.dev) or Even Better TOML completion and validation for it.
+
 2. Create a unique operator key, put its public half into the copied config, and create your age
    identity. The example contains an invalid placeholder, so no node can start from an unedited
    copy. The private keys stay in `~/.config/anastro/`.

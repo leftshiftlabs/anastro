@@ -1,3 +1,4 @@
+#:schema https://anastro.dev/schema/anastro.node.schema.json
 # nodes/w1.toml: a worker-only node (§2.3). It runs machines and nothing of
 # the control plane; its host agent registers with the control-plane nodes,
 # through their relays when it can't reach them directly (§11.4).

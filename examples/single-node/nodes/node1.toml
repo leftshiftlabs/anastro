@@ -1,3 +1,4 @@
+#:schema https://anastro.dev/schema/anastro.node.schema.json
 [node]
 name         = "node1"
 roles        = ["controlplane", "worker"]

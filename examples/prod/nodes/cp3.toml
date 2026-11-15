@@ -1,3 +1,4 @@
+#:schema https://anastro.dev/schema/anastro.node.schema.json
 # nodes/cp3.toml
 [node]
 name         = "cp3"

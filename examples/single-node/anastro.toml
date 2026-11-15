@@ -1,3 +1,4 @@
+#:schema https://anastro.dev/schema/anastro.config.schema.json
 # A single converged node: control plane, Postgres and machines on one box.
 # The starting point for https://docs.anastro.dev/start/quickstart/.
 [cluster]

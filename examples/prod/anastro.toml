@@ -1,3 +1,4 @@
+#:schema https://anastro.dev/schema/anastro.config.schema.json
 # anastro.toml — committed to git. Contains NO secret values.
 
 [cluster]
