@@ -1828,6 +1828,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/machines/{id}/browser/pages/{target}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One page's DevTools WebSocket, for a DevTools frontend: `target` is a
+         *     page's target ID from `Target.getTargets` on the browser's socket. Each
+         *     connection is a session of its own, so any number can be open at once.
+         *     Starts the browser if it isn't running. Counts as activity.
+         */
+        get: operations["machine_browser_page"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/machines/{id}/checkpoint": {
         parameters: {
             query?: never;
@@ -11487,6 +11509,61 @@ export interface operations {
             };
             /** @description No workspace, the machine is starting or going, or its lease was fenced */
             409: {
+    machine_browser_page: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                target: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to the WebSocket */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not a target ID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The machine isn't running, or has no browser */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
                 headers: {
                     [name: string]: unknown;
                 };

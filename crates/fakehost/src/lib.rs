@@ -1037,7 +1037,8 @@ struct TerminalQuery {
     offset: Option<u64>,
 }
 
-/// A browser whose DevTools socket answers every command with its method.
+/// A browser whose DevTools sockets answer every command with its method
+/// and the socket's path.
 async fn browser(
     State(host): State<FakeHost>,
     Path(id): Path<Uuid>,
@@ -1056,13 +1057,22 @@ async fn browser(
         use tokio_tungstenite::tungstenite::Message;
         let Ok(upgraded) = on.await else { return };
         let io = hyper_util::rt::TokioIo::new(upgraded);
-        let Ok(mut ws) = tokio_tungstenite::accept_async(io).await else {
+        let mut path = String::new();
+        // Tungstenite's callback type, not ours, has the large error.
+        #[allow(clippy::result_large_err)]
+        let record = |req: &tokio_tungstenite::tungstenite::handshake::server::Request, res| {
+            path = req.uri().path().to_owned();
+            Ok(res)
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(io, record).await else {
             return;
         };
         while let Some(Ok(Message::Text(t))) = ws.next().await {
             let cmd: serde_json::Value = serde_json::from_str(t.as_str()).unwrap_or_default();
-            let answer =
-                serde_json::json!({ "id": cmd["id"], "result": { "method": cmd["method"] } });
+            let answer = serde_json::json!({
+                "id": cmd["id"],
+                "result": { "method": cmd["method"], "path": path },
+            });
             if ws.send(Message::text(answer.to_string())).await.is_err() {
                 break;
             }

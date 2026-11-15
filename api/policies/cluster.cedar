@@ -670,6 +670,14 @@ when { resource has project_editor && principal in resource.project_editor };
 permit (principal, action == Action::"machine_diff", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("machine_browser_page:project:editor")
+permit (principal, action == Action::"machine_browser_page", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("machine_browser_page:thread:project:editor")
+permit (principal is Thread, action == Action::"machine_browser_page", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
 @id("machine_diff:thread:project:viewer")
 permit (principal is Thread, action == Action::"machine_diff", resource)
 when { resource has project_viewer && principal in resource.project_viewer };

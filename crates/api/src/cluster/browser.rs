@@ -5,6 +5,12 @@
 //! both ways: the agent's browser tools and the web UI's view of the browser
 //! are clients of the same browser.
 //!
+//! `/v1/machines/{id}/browser/pages/{target}` is one page's own DevTools
+//! WebSocket instead, which is what a DevTools frontend speaks to. Chromium
+//! gives every connection a session of its own on the page, so DevTools open
+//! on several devices at once all see its console, and a pause, step or
+//! resume from any of them is the page's for all.
+//!
 //! The browser is started by the first connection and runs while the machine
 //! does. A live move ends the socket (the machine's browser goes on, on its
 //! new host); clients connect again.
@@ -29,6 +35,7 @@ use crate::auth::{Principal, Resource};
 use crate::{ApiError, AppState};
 
 const PATH: &str = "/v1/machines/{id}/browser";
+const PAGE_PATH: &str = "/v1/machines/{id}/browser/pages/{target}";
 
 /// Screenshots and screencast frames are a few MiB at most; a page's DOM
 /// or a big evaluation's result can be more.
@@ -47,15 +54,19 @@ struct Binding {
 }
 
 pub fn router() -> OpenApiRouter<AppState> {
-    let mut router = OpenApiRouter::new().routes(routes!(browser));
-    if let Some(item) = router.get_openapi_mut().paths.paths.get_mut(PATH) {
-        item.extensions = Some(Extensions::from_iter([(
-            "x-websocket",
-            serde_json::json!({
-                "client": { "text": "a Chrome DevTools Protocol command" },
-                "server": { "text": "a Chrome DevTools Protocol response or event" },
-            }),
-        )]));
+    let mut router = OpenApiRouter::new()
+        .routes(routes!(browser))
+        .routes(routes!(page));
+    for path in [PATH, PAGE_PATH] {
+        if let Some(item) = router.get_openapi_mut().paths.paths.get_mut(path) {
+            item.extensions = Some(Extensions::from_iter([(
+                "x-websocket",
+                serde_json::json!({
+                    "client": { "text": "a Chrome DevTools Protocol command" },
+                    "server": { "text": "a Chrome DevTools Protocol response or event" },
+                }),
+            )]));
+        }
     }
     router
 }
@@ -86,6 +97,58 @@ async fn browser(
     Path(id): Path<Uuid>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    bridge(app, principal, resource, id, None, ws).await
+}
+
+/// One page's DevTools WebSocket, for a DevTools frontend: `target` is a
+/// page's target ID from `Target.getTargets` on the browser's socket. Each
+/// connection is a session of its own, so any number can be open at once.
+/// Starts the browser if it isn't running. Counts as activity.
+#[utoipa::path(
+    get,
+    path = "/v1/machines/{id}/browser/pages/{target}",
+    tag = "machines",
+    operation_id = "machine_browser_page",
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "machine", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), ("target" = String, Path)),
+    responses(
+        (status = 101, description = "Switching to the WebSocket"),
+        (status = 400, description = "Not a target ID", body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "The machine isn't running, or has no browser", body = Problem),
+        (status = 503, body = Problem),
+    )
+)]
+async fn page(
+    State(app): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((id, target)): Path<(Uuid, String)>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    if !target_id(&target) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "not a target ID"));
+    }
+    bridge(app, principal, resource, id, Some(target), ws).await
+}
+
+/// Chromium's target IDs: 32 hex digits. Nothing else reaches the path.
+fn target_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The browser's socket, or with `page`, that page's.
+async fn bridge(
+    app: AppState,
+    principal: Principal,
+    resource: Resource,
+    id: Uuid,
+    page: Option<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
     let db = database(&app)?;
     let m = machine_for(db, &principal, id).await?;
     if m.host_id.is_none() || m.state != "running" {
@@ -95,7 +158,11 @@ async fn browser(
         ));
     }
     let host = Host::of(&app, &m).await?;
-    let (stream, path) = host.browser(id).await?;
+    let (stream, browser) = host.browser(id).await?;
+    let path = match page {
+        Some(target) => format!("/devtools/page/{target}"),
+        None => browser,
+    };
     // Chromium checks the Host header of a DevTools connection: it must be
     // an IP address or localhost.
     let (devtools, _) = tokio_tungstenite::client_async(format!("ws://127.0.0.1{path}"), stream)
@@ -204,4 +271,15 @@ async fn authorized(app: &AppState, authorization: &LiveAuthorization, binding: 
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn target_ids() {
+        assert!(super::target_id("0B1C2D3E4F5A6B7C8D9E0F1A2B3C4D5E"));
+        assert!(!super::target_id("0B1C2D3E4F5A6B7C8D9E0F1A2B3C4D5"));
+        assert!(!super::target_id("../../browser/0b1c2d3e4f5a6b7c8d"));
+        assert!(!super::target_id("0B1C2D3E4F5A6B7C8D9E0F1A2B3C4D5%"));
+    }
 }

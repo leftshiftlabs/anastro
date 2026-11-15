@@ -5127,6 +5127,93 @@
         }
       }
     },
+    "/v1/machines/{id}/browser/pages/{target}": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "One page's DevTools WebSocket, for a DevTools frontend: `target` is a\npage's target ID from `Target.getTargets` on the browser's socket. Each\nconnection is a session of its own, so any number can be open at once.\nStarts the browser if it isn't running. Counts as activity.",
+        "operationId": "machine_browser_page",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to the WebSocket"
+          },
+          "400": {
+            "description": "Not a target ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The machine isn't running, or has no browser",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      },
+      "x-websocket": {
+        "client": {
+          "text": "a Chrome DevTools Protocol command"
+        },
+        "server": {
+          "text": "a Chrome DevTools Protocol response or event"
+        }
+      }
+    },
     "/v1/machines/{id}/checkpoint": {
       "post": {
         "tags": [

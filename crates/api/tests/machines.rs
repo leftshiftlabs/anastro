@@ -958,8 +958,57 @@ async fn the_browser_is_its_devtools_socket_through_the_host(pool: PgPool) {
     let answer: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
     assert_eq!(
         answer,
-        json!({ "id": 7, "result": { "method": "Target.getTargets" } })
+        json!({ "id": 7, "result": { "method": "Target.getTargets", "path": "/devtools/browser/fake" } })
     );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_page_is_its_own_devtools_socket_for_each_client(pool: PgPool) {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let c = Cluster::new(pool, None).await;
+    let cp1 = cp_node(&c.db, "cp1").await;
+    let host = c.host("cp1", &cp1).await;
+    let m = c.create(json!({ "name": "web" })).await;
+    c.pass().await;
+    host.heartbeat().await.unwrap();
+    host.heartbeat().await.unwrap();
+    let id = m["id"].as_str().unwrap();
+    let target = "0B1C2D3E4F5A6B7C8D9E0F1A2B3C4D5E";
+
+    let open = |url: String| {
+        let (client, server) = tokio::io::duplex(64 << 10);
+        tokio::spawn(anastro_iroh_transport::serve_http(
+            server,
+            Peer(c.alice),
+            c.api.clone(),
+        ));
+        async move { tokio_tungstenite::client_async(url, client).await }
+    };
+    // Two devices' DevTools on the same page at once, each its own socket.
+    let url = format!("ws://anastro/v1/machines/{id}/browser/pages/{target}");
+    let (mut a, _) = open(url.clone()).await.unwrap();
+    let (mut b, _) = open(url).await.unwrap();
+    for (n, ws) in [(1, &mut a), (2, &mut b)] {
+        ws.send(Message::text(format!(
+            r#"{{"id":{n},"method":"Runtime.enable"}}"#
+        )))
+        .await
+        .unwrap();
+        let Message::Text(t) = ws.next().await.unwrap().unwrap() else {
+            panic!("not text")
+        };
+        let answer: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+        assert_eq!(
+            answer,
+            json!({ "id": n, "result": { "method": "Runtime.enable", "path": format!("/devtools/page/{target}") } })
+        );
+    }
+
+    // Nothing but a target ID reaches the browser's path.
+    let bad = format!("ws://anastro/v1/machines/{id}/browser/pages/..%2F..%2Fbrowser%2Ffake");
+    assert!(open(bad).await.is_err());
 }
 
 async fn open_browser_socket(
@@ -1008,7 +1057,7 @@ async fn browser_command_works(
     };
     assert_eq!(
         serde_json::from_str::<Value>(text.as_str()).unwrap(),
-        json!({ "id": id, "result": { "method": "Target.getTargets" } })
+        json!({ "id": id, "result": { "method": "Target.getTargets", "path": "/devtools/browser/fake" } })
     );
 }
 
