@@ -365,6 +365,169 @@ async fn mark_portable_rejects_snapshot_owned_by_another_tenant(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn new_epoch_finishes_inherited_upload_duty_after_handoff(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["source", "target", "successor"]).await;
+    let source = acquire(&db, "source", ws.branch).await.unwrap();
+    let (first, first_outcome) = commit(&db, &store, &source, None, &[oid(1)], &[]).await;
+    let (head, head_outcome) = commit(&db, &store, &source, Some(&first), &[oid(2)], &[]).await;
+    assert_eq!(first_outcome, CommitOutcome::Ok);
+    assert_eq!(head_outcome, CommitOutcome::Ok);
+
+    catalog::release_lease(&mut db.write().await.unwrap(), "source", source.id)
+        .await
+        .unwrap();
+    let target = acquire(&db, "target", ws.branch).await.unwrap();
+    assert_eq!(target.epoch, source.epoch + 1);
+    assert_eq!(target.snapshot.as_ref(), Some(&head));
+
+    // Process death or an object-store outage after lease transfer must leave
+    // the sealed snapshot retryable under the same destination lease.
+    let first_key = dwfs_control::ids::snapshot_key(org, &first);
+    let first_object = store.get(&first_key).await.unwrap().unwrap();
+    store.delete(&first_key).await.unwrap();
+    let interrupted = catalog::mark_portable(
+        &mut db.write().await.unwrap(),
+        "target",
+        target.id,
+        &first,
+        Some(&store),
+    )
+    .await;
+    assert!(matches!(interrupted, Err(Error::Conflict(_))));
+    assert_eq!(portable_event_count(&db, &first).await, 0);
+    store.put(&first_key, first_object).await.unwrap();
+
+    // The released source cannot replay its old lease after ownership moved.
+    assert!(matches!(
+        catalog::mark_portable(
+            &mut db.write().await.unwrap(),
+            "source",
+            source.id,
+            &first,
+            Some(&store),
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+
+    assert!(
+        catalog::mark_portable(
+            &mut db.write().await.unwrap(),
+            "target",
+            target.id,
+            &first,
+            Some(&store),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !catalog::mark_portable(
+            &mut db.write().await.unwrap(),
+            "target",
+            target.id,
+            &first,
+            Some(&store),
+        )
+        .await
+        .unwrap(),
+        "an exact replay is idempotent"
+    );
+    assert!(
+        catalog::mark_portable(
+            &mut db.write().await.unwrap(),
+            "target",
+            target.id,
+            &head,
+            Some(&store),
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(portable_event_count(&db, &first).await, 1);
+    assert_eq!(portable_event_count(&db, &head).await, 1);
+
+    catalog::release_lease(&mut db.write().await.unwrap(), "target", target.id)
+        .await
+        .unwrap();
+    let successor = acquire(&db, "successor", ws.branch).await.unwrap();
+    assert_eq!(successor.epoch, target.epoch + 1);
+    assert!(matches!(
+        catalog::mark_portable(
+            &mut db.write().await.unwrap(),
+            "target",
+            target.id,
+            &head,
+            Some(&store),
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn inherited_upload_duty_rejects_wrong_branch_epoch_and_concurrent_handoff(pool: PgPool) {
+    let db = Db::from(pool);
+    let store = MemoryStore::new();
+    let org = org(&db).await;
+    let ws = workspace(&db, org, &["source", "target", "other"]).await;
+    let source = acquire(&db, "source", ws.branch).await.unwrap();
+    let (snapshot, outcome) = commit(&db, &store, &source, None, &[oid(1)], &[]).await;
+    assert_eq!(outcome, CommitOutcome::Ok);
+    catalog::release_lease(&mut db.write().await.unwrap(), "source", source.id)
+        .await
+        .unwrap();
+    let target = acquire(&db, "target", ws.branch).await.unwrap();
+
+    assert!(matches!(
+        acquire(&db, "other", ws.branch).await,
+        Err(Error::LeaseHeld { .. })
+    ));
+
+    let other_branch = catalog::create_branch(
+        &mut db.write().await.unwrap(),
+        &snapshot,
+        Some(ws.workspace),
+    )
+    .await
+    .unwrap();
+    let wrong_branch = acquire(&db, "other", other_branch.id).await.unwrap();
+    assert!(matches!(
+        catalog::mark_portable(
+            &mut db.write().await.unwrap(),
+            "other",
+            wrong_branch.id,
+            &snapshot,
+            Some(&store),
+        )
+        .await,
+        Err(Error::Forbidden(_))
+    ));
+
+    sqlx::query("update dwfs.snapshots set epoch = $2 where id = $1")
+        .bind(snapshot.as_str())
+        .bind(target.epoch + 1)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog::mark_portable(
+            &mut db.write().await.unwrap(),
+            "target",
+            target.id,
+            &snapshot,
+            Some(&store),
+        )
+        .await,
+        Err(Error::Forbidden(_))
+    ));
+    assert_eq!(portable_event_count(&db, &snapshot).await, 0);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn leases_epochs_and_the_head_cas(pool: PgPool) {
     let db = Db::from(pool);
     let store = MemoryStore::new();

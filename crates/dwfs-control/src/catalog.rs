@@ -1226,9 +1226,10 @@ pub async fn commit_snapshot(
 }
 
 /// `MarkPortable`: the snapshot's packs, ref manifest and object are in the
-/// store. Never before its parent (§13.7). With a store, the snapshot object
-/// must be there. Returns whether it changed; a Sealed snapshot that becomes
-/// Portable emits `snapshot.portable` (§13.11).
+/// store. The current writer may finish upload duty inherited with its lease's
+/// starting head. Never before the parent (§13.7). With a store, the snapshot
+/// object must be there. Returns whether it changed; a Sealed snapshot that
+/// becomes Portable emits `snapshot.portable` (§13.11).
 pub async fn mark_portable(
     conn: &mut PgConnection,
     runner: &str,
@@ -1238,7 +1239,7 @@ pub async fn mark_portable(
 ) -> Result<bool> {
     let l = held_lease(conn, runner, lease, true).await?;
     let snap = get_snapshot(conn, snapshot).await?;
-    validate_portable_owner(&l, &snap)?;
+    validate_portable_owner(conn, &l, &snap).await?;
     if !current(conn, &l).await? {
         return Err(Error::Fenced);
     }
@@ -1320,7 +1321,7 @@ pub async fn mark_portable(
             "the snapshot changed while it was checked".into(),
         ));
     }
-    validate_portable_owner(&fresh_lease, &fresh)?;
+    validate_portable_owner(&mut tx, &fresh_lease, &fresh).await?;
     if fresh.portable {
         if fresh.state != SnapshotState::Portable {
             return Err(Error::Conflict("the snapshot state is inconsistent".into()));
@@ -1378,13 +1379,46 @@ pub async fn mark_portable(
     Ok(true)
 }
 
-fn validate_portable_owner(lease: &Lease, snapshot: &Snapshot) -> Result<()> {
+async fn validate_portable_owner(
+    conn: &mut PgConnection,
+    lease: &Lease,
+    snapshot: &Snapshot,
+) -> Result<()> {
     if snapshot.org != lease.org
         || snapshot.workspace != lease.workspace
         || snapshot.lineage != lease.lineage
         || snapshot.branch != lease.branch
-        || snapshot.epoch != lease.epoch
+        || snapshot.epoch > lease.epoch
     {
+        return Err(Error::Forbidden(
+            "the snapshot does not belong to the lease".into(),
+        ));
+    }
+    if snapshot.epoch == lease.epoch {
+        return Ok(());
+    }
+
+    // A graceful handoff leaves committed snapshots stamped with the source
+    // epoch. The next RW lease records the inherited head in `snapshot_id`;
+    // only that head and its ancestors carry upload duty into the new epoch.
+    let Some(inherited_head) = &lease.snapshot else {
+        return Err(Error::Forbidden(
+            "the snapshot does not belong to the lease".into(),
+        ));
+    };
+    let inherited: bool = sqlx::query_scalar(
+        "with recursive ancestors(id, parent) as ( \
+             select id, parent from dwfs.snapshots where id = $1 \
+             union \
+             select s.id, s.parent from dwfs.snapshots s \
+             join ancestors a on s.id = a.parent \
+         ) select exists(select from ancestors where id = $2)",
+    )
+    .bind(inherited_head.as_str())
+    .bind(snapshot.id.as_str())
+    .fetch_one(conn)
+    .await?;
+    if !inherited {
         return Err(Error::Forbidden(
             "the snapshot does not belong to the lease".into(),
         ));

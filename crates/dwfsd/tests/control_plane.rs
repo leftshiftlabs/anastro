@@ -291,6 +291,12 @@ async fn workspace(pool: PgPool, handoff: bool) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(portable(c1.snapshot.clone()).await);
+    let locations_before_handoff: i64 =
+        sqlx::query_scalar("select count(*) from dwfs.locations where org_id = $1")
+            .bind(org)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
 
     if handoff {
         let ha = Uuid::now_v7();
@@ -368,6 +374,24 @@ async fn workspace(pool: PgPool, handoff: bool) {
             portable(last.snapshot.clone()).await,
             "target completed inherited upload duty"
         );
+        let locations_after_handoff: i64 =
+            sqlx::query_scalar("select count(*) from dwfs.locations where org_id = $1")
+                .bind(org)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            locations_after_handoff > locations_before_handoff,
+            "target registered the transferred snapshot's authenticated pack index"
+        );
+        let (snapshot_epoch, snapshot_state): (i64, String) =
+            sqlx::query_as("select epoch, state from dwfs.snapshots where id = $1")
+                .bind(&last.snapshot)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(snapshot_epoch, 1, "handoff preserves the source epoch");
+        assert_eq!(snapshot_state, "portable");
         sqlx::query("update machines.machines set move_to=null,move_from=null where id=$1")
             .bind(machine)
             .execute(&pool)
