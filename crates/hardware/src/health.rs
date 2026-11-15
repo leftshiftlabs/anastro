@@ -132,9 +132,8 @@ pub fn disk_health(disk: &str, j: &serde_json::Value) -> DiskHealth {
         data_written_bytes: u(&nvme["data_units_written"]).map(|n| n * 512_000),
         ..Default::default()
     };
-    let read_anything = d.smart_passed.is_some()
-        || d.critical_warning.is_some()
-        || d.reallocated_sectors.is_some();
+    let read_anything =
+        d.smart_passed.is_some() || d.critical_warning.is_some() || d.reallocated_sectors.is_some();
     if !read_anything {
         let msg = j["smartctl"]["messages"]
             .as_array()
@@ -156,12 +155,14 @@ pub fn disk_health(disk: &str, j: &serde_json::Value) -> DiskHealth {
         );
     }
     if let Some(w) = d.critical_warning.filter(|w| *w != 0) {
-        flag(HardwareStatus::Failing, format!("NVMe critical warning {w:#x}"));
+        flag(
+            HardwareStatus::Failing,
+            format!("NVMe critical warning {w:#x}"),
+        );
     }
-    if let (Some(spare), Some(threshold)) = (
-        d.available_spare_pct,
-        u(&nvme["available_spare_threshold"]),
-    ) && spare < threshold
+    if let (Some(spare), Some(threshold)) =
+        (d.available_spare_pct, u(&nvme["available_spare_threshold"]))
+        && spare < threshold
     {
         flag(
             HardwareStatus::Failing,

@@ -810,6 +810,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/cluster/hardware": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every node's hardware: CPU, memory, disks and GPUs in short, health, and
+         *     benchmark scores against the cluster's median (higher is better). With
+         *     `details`, each node's full report too.
+         */
+        get: operations["list_node_hardware"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/cluster/nodes": {
         parameters: {
             query?: never;
@@ -821,6 +842,47 @@ export interface paths {
         get: operations["list_nodes"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/nodes/{node}/hardware": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One node's hardware report in full: facts, disk health (SMART), memory
+         *     errors, the last benchmark and its scores.
+         */
+        get: operations["get_node_hardware"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/cluster/nodes/{node}/hardware/benchmark": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask a node to benchmark its CPU, memory and volumes (a minute or two; its
+         *     `benchmark_status` follows it). A node running machines refuses unless
+         *     `force`: the benchmark slows them, and they skew it.
+         */
+        post: operations["benchmark_node"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1035,7 +1097,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Every registered host agent, with what its machines take. */
+        /**
+         * Every registered host agent, with what its machines take, and its
+         *     node's hardware in short: health and benchmark scores (§2.4).
+         */
         get: operations["list_hosts"];
         put?: never;
         post?: never;
@@ -4490,6 +4555,32 @@ export interface components {
             /** Format: int32 */
             signal?: number | null;
         };
+        Benchmark: {
+            cpu: components["schemas"]["CpuBenchmark"];
+            /** Format: int64 */
+            duration_ms: number;
+            /** @description `HardwareReport::fingerprint` when it ran. */
+            fingerprint: string;
+            memory: components["schemas"]["MemoryBenchmark"];
+            /** Format: date-time */
+            started_at: string;
+            /** Format: int32 */
+            version: number;
+            volumes?: components["schemas"]["VolumeBenchmark"][];
+        };
+        /** @enum {string} */
+        BenchmarkState: "idle" | "running" | "refused" | "failed";
+        BenchmarkStatus: {
+            message?: string | null;
+            /**
+             * Format: date-time
+             * @description The last request `machined` took, so it isn't taken twice.
+             */
+            request?: string | null;
+            state: components["schemas"]["BenchmarkState"];
+            /** Format: date-time */
+            updated_at?: string | null;
+        };
         BindSecret: {
             approval?: components["schemas"]["BindingApproval"];
             /**
@@ -4575,6 +4666,60 @@ export interface components {
         };
         /** @enum {string} */
         ConnectionStatus: "active" | "broken";
+        /** @description A fixed integer workload (fill, sort and sum 1 MiB), the same everywhere. */
+        CpuBenchmark: {
+            /**
+             * Format: double
+             * @description Rounds a second on every thread.
+             */
+            multi_thread: number;
+            /**
+             * Format: double
+             * @description Rounds a second on one thread.
+             */
+            single_thread: number;
+            /** Format: int32 */
+            threads: number;
+        };
+        CpuFacts: {
+            /** @description `x86_64` or `aarch64`. */
+            arch: string;
+            /**
+             * Format: int32
+             * @description Physical cores, all sockets.
+             */
+            cores: number;
+            /** Format: int32 */
+            efficiency_cores?: number | null;
+            /**
+             * @description The instruction set extensions that matter for placement, e.g.
+             *     `avx2`, `avx512f`, `amx_tile`, `sha_ni`, `sve2`.
+             */
+            features?: string[];
+            /** Format: int64 */
+            l2_kib?: number | null;
+            /** Format: int64 */
+            l3_kib?: number | null;
+            /** Format: int32 */
+            max_mhz?: number | null;
+            model: string;
+            /** Format: int32 */
+            numa_nodes: number;
+            /**
+             * Format: int32
+             * @description Apple silicon and hybrid x86: performance and efficiency cores.
+             */
+            performance_cores?: number | null;
+            /** Format: int32 */
+            sockets: number;
+            /**
+             * Format: int32
+             * @description Hardware threads, all sockets.
+             */
+            threads: number;
+            /** @description `intel`, `amd`, `apple`, `arm`, ... */
+            vendor: string;
+        };
         /** @description A new API token (§18.2): personal, or a service account's. */
         CreateApiToken: {
             /** @description What it's for, e.g. `ci`. Default: `token`. */
@@ -4830,6 +4975,47 @@ export interface components {
         DeviceLoginStatus: "pending" | "approved" | "expired";
         /** @enum {string} */
         DiffSide: "LEFT" | "RIGHT";
+        DiskFacts: {
+            firmware?: string | null;
+            kind: components["schemas"]["DiskKind"];
+            model?: string | null;
+            /** @description `nvme0n1`, `sda`. */
+            name: string;
+            /** @description The roles whose volumes are on it. */
+            roles?: string[];
+            serial?: string | null;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        DiskHealth: {
+            /** Format: int64 */
+            available_spare_pct?: number | null;
+            /** Format: int64 */
+            critical_warning?: number | null;
+            /** Format: int64 */
+            data_written_bytes?: number | null;
+            disk: string;
+            /** Format: int64 */
+            media_errors?: number | null;
+            /** Format: int64 */
+            pending_sectors?: number | null;
+            /**
+             * Format: int64
+             * @description NVMe: the share of its rated endurance used; can pass 100.
+             */
+            percentage_used?: number | null;
+            /** Format: int64 */
+            power_on_hours?: number | null;
+            /** Format: int64 */
+            reallocated_sectors?: number | null;
+            reasons?: string[];
+            smart_passed?: boolean | null;
+            status: components["schemas"]["HardwareStatus"];
+            /** Format: int64 */
+            temperature_c?: number | null;
+        };
+        /** @enum {string} */
+        DiskKind: "nvme" | "ssd" | "hdd" | "virtual" | "unknown";
         /** @description `POST /v1/hosts/{host}/drain`. */
         DrainHost: {
             /**
@@ -5171,6 +5357,17 @@ export interface components {
             /** @description The GitHub profile's name, else the login. */
             profile_name: string;
         };
+        GpuFacts: {
+            /** Format: int32 */
+            cores?: number | null;
+            driver?: string | null;
+            /** Format: int64 */
+            memory_bytes?: number | null;
+            name: string;
+            pci_address?: string | null;
+            /** @description `nvidia`, `amd`, `intel`, `apple`, or the PCI vendor ID. */
+            vendor: string;
+        };
         /** @description One stop in a review guide: a place in the change, and what to see there. */
         GuideStop: {
             /** Format: int64 */
@@ -5181,6 +5378,81 @@ export interface components {
             /** Format: int64 */
             start_line?: number | null;
             title: string;
+        };
+        HardwareFacts: {
+            cpu: components["schemas"]["CpuFacts"];
+            disks?: components["schemas"]["DiskFacts"][];
+            gpus?: components["schemas"]["GpuFacts"][];
+            memory: components["schemas"]["MemoryFacts"];
+            network?: components["schemas"]["NicFacts"][];
+            system: components["schemas"]["SystemFacts"];
+            /** @description The filesystems the node's roles keep their data on. */
+            volumes?: components["schemas"]["Volume"][];
+        };
+        HardwareHealth: {
+            /** Format: date-time */
+            checked_at?: string | null;
+            /**
+             * Format: int64
+             * @description Times the CPU throttled for heat since boot, all packages.
+             */
+            cpu_throttle_events?: number | null;
+            disks?: components["schemas"]["DiskHealth"][];
+            /**
+             * Format: int64
+             * @description ECC errors the kernel counted (EDAC), when it has a memory controller
+             *     driver.
+             */
+            memory_corrected_errors?: number | null;
+            /** Format: int64 */
+            memory_uncorrected_errors?: number | null;
+            reasons?: string[];
+            /** @description The worst of the parts'. */
+            status: components["schemas"]["HardwareStatus"];
+        };
+        /** @description One node's report, as `machined` keeps it (`/run/anastro/hardware.json`). */
+        HardwareReport: {
+            benchmark?: components["schemas"]["Benchmark"] | null;
+            /** @description `benchmark` is missing, or ran on other hardware or another version. */
+            benchmark_stale?: boolean;
+            benchmark_status?: components["schemas"]["BenchmarkStatus"];
+            /**
+             * @description What a worker derives from it for placement, e.g. `cpu:avx512f`,
+             *     `disk:nvme`, `mem:ecc`.
+             */
+            capabilities?: string[];
+            /** Format: date-time */
+            collected_at: string;
+            facts: components["schemas"]["HardwareFacts"];
+            /** @description What identifies this hardware: CPU, memory modules and disks. */
+            fingerprint: string;
+            health: components["schemas"]["HardwareHealth"];
+            node: string;
+        };
+        /** @enum {string} */
+        HardwareStatus: "unknown" | "ok" | "warn" | "failing";
+        /** @description The short form, for lists and agents choosing a host. */
+        HardwareSummary: {
+            benchmark_stale?: boolean;
+            /** @description `AMD Ryzen 9 7950X, 16 cores / 32 threads, 5.7 GHz`. */
+            cpu: string;
+            /** @description One line per volume: `vm_disk: NVMe Samsung 990 PRO 2TB, 1.2 TiB free`. */
+            disks: string[];
+            gpus?: string[];
+            health: components["schemas"]["HardwareStatus"];
+            health_reasons?: string[];
+            /** @description `64 GiB DDR5-5600 ECC`. */
+            memory: string;
+            /**
+             * @description Each measure over the cluster's median for it, higher is better (a
+             *     latency's inverse): `cpu_single`, `cpu_multi`, `memory_bandwidth`,
+             *     `memory_latency`, and per volume role `<role>_seq_read`,
+             *     `<role>_rand_read`, `<role>_fsync`. Only measures two or more nodes
+             *     have.
+             */
+            scores?: {
+                [key: string]: number;
+            };
         };
         Health: {
             database: components["schemas"]["ComponentStatus"];
@@ -5197,6 +5469,7 @@ export interface components {
             cordoned: boolean;
             endpoint_id: string;
             free?: components["schemas"]["MachineResources"] | null;
+            hardware?: components["schemas"]["HardwareSummary"] | null;
             /** Format: uuid */
             id: string;
             inventory?: components["schemas"]["HostInventory"] | null;
@@ -5743,6 +6016,49 @@ export interface components {
             /** Format: uuid */
             user_id: string;
         };
+        MemoryBenchmark: {
+            /**
+             * Format: double
+             * @description Copy bandwidth on every thread, GB/s read plus written (as STREAM).
+             */
+            copy_gbs: number;
+            /**
+             * Format: double
+             * @description A dependent random load, beyond the caches.
+             */
+            latency_ns: number;
+        };
+        MemoryFacts: {
+            ecc?: boolean | null;
+            /** @description `DDR5`, `LPDDR5`, ... (from the modules, as root). */
+            kind?: string | null;
+            modules?: components["schemas"]["MemoryModule"][];
+            /**
+             * Format: int32
+             * @description The fastest configured speed among the modules, in MT/s.
+             */
+            speed_mts?: number | null;
+            /** Format: int64 */
+            total_bytes: number;
+        };
+        MemoryModule: {
+            /**
+             * Format: int32
+             * @description The speed it runs at, MT/s.
+             */
+            configured_mts?: number | null;
+            kind?: string | null;
+            locator: string;
+            manufacturer?: string | null;
+            part?: string | null;
+            /** Format: int64 */
+            size_bytes: number;
+            /**
+             * Format: int32
+             * @description Rated speed, MT/s.
+             */
+            speed_mts?: number | null;
+        };
         /** @enum {string} */
         MergeMethod: "merge" | "squash" | "rebase";
         Model: {
@@ -5800,6 +6116,29 @@ export interface components {
              *     other host the scheduler finds room on.
              */
             selector?: string | null;
+        };
+        NicFacts: {
+            driver?: string | null;
+            name: string;
+            /**
+             * Format: int32
+             * @description Negotiated link speed; unset while down or unknown.
+             */
+            speed_mbps?: number | null;
+            up: boolean;
+        };
+        /** @description A node's hardware in the cluster API. */
+        NodeHardware: {
+            /**
+             * Format: date-time
+             * @description A benchmark is asked for and not taken yet.
+             */
+            benchmark_requested_at?: string | null;
+            node: string;
+            report?: components["schemas"]["HardwareReport"] | null;
+            /** Format: date-time */
+            reported_at: string;
+            summary: components["schemas"]["HardwareSummary"];
         };
         NodeInfo: {
             endpoint_id: string;
@@ -6749,6 +7088,19 @@ export interface components {
             /** Format: int64 */
             submission_id: number;
         };
+        SystemFacts: {
+            bios?: string | null;
+            board?: string | null;
+            kernel?: string | null;
+            os: string;
+            product?: string | null;
+            vendor?: string | null;
+            /**
+             * @description The hypervisor the node itself runs under (`kvm`, `vmware`, ...);
+             *     unset on bare metal.
+             */
+            virtualized?: string | null;
+        };
         /** @description Taking the live branch stops its machine until the workstation unmounts. */
         TakeoverMount: {
             /** @description Must be exactly `take over <machine UUID>`. */
@@ -7159,6 +7511,48 @@ export interface components {
         };
         /** @enum {string} */
         ViewedState: "viewed" | "unviewed" | "dismissed";
+        /** @description A role's data and the filesystem holding it. */
+        Volume: {
+            /** @description The disks it's on, by `DiskFacts::name`. */
+            disks?: string[];
+            filesystem?: string | null;
+            /** Format: int64 */
+            free_bytes: number;
+            path: string;
+            /** @description `system` (EPHEMERAL), `vm_disk`, `postgres` or `objects`. */
+            role: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        VolumeBenchmark: {
+            /**
+             * @description The test bypassed the page cache (`O_DIRECT`); without it, reads are
+             *     the cache's.
+             */
+            direct: boolean;
+            error?: string | null;
+            /**
+             * Format: double
+             * @description A 4 KiB write and `fsync`, one at a time: what a database commit waits.
+             */
+            fsync_p50_us?: number | null;
+            /** Format: double */
+            fsync_p99_us?: number | null;
+            path: string;
+            /**
+             * Format: double
+             * @description 4 KiB at queue depth 32.
+             */
+            rand_read_iops?: number | null;
+            /** Format: double */
+            rand_write_iops?: number | null;
+            /** @description The roles on this filesystem. */
+            roles: string[];
+            /** Format: double */
+            seq_read_mbs?: number | null;
+            /** Format: double */
+            seq_write_mbs?: number | null;
+        };
         /** @enum {string} */
         WaitingOn: "approval" | "question";
         WalArchiver: {
@@ -8776,6 +9170,28 @@ export interface operations {
             };
         };
     };
+    list_node_hardware: {
+        parameters: {
+            query?: {
+                /** @description Include each node's full report, not just its summary. */
+                details?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeHardware"][];
+                };
+            };
+        };
+    };
     list_nodes: {
         parameters: {
             query?: never;
@@ -8791,6 +9207,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NodeInfo"][];
+                };
+            };
+        };
+    };
+    get_node_hardware: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The node's name */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeHardware"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    benchmark_node: {
+        parameters: {
+            query?: {
+                /** @description Run even while machines run on the node; they slow it, and it them. */
+                force?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The node's name */
+                node: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Asked; the node takes it within half a minute */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeHardware"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

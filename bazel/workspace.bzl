@@ -88,6 +88,7 @@ CRATES = {
             "//crates/db:anastro_db",
             "//crates/dwfs-control:dwfs_control",
             "//crates/dwfsd:anastro_dwfsd",
+            "//crates/hardware:anastro_hardware",
             "//crates/hostagent:anastro_hostagent",
             "//crates/inference:anastro_inference",
             "//crates/integrations:anastro_integrations",
@@ -120,6 +121,7 @@ CRATES = {
             "//crates/config:anastro_config",
             "//crates/db:anastro_db",
             "//crates/dwfs-control:dwfs_control",
+            "//crates/hardware:anastro_hardware",
             "//crates/inference:anastro_inference",
             "//crates/integrations:anastro_integrations",
             "//crates/iroh-transport:anastro_iroh_transport",
@@ -217,6 +219,7 @@ CRATES = {
         "tests": {
             "auth": "tests/auth.rs",
             "auth_flow_admission": "tests/auth_flow_admission.rs",
+            "hardware": "tests/hardware.rs",
             "migrate": "tests/migrate.rs",
             "object_quota": "tests/object_quota.rs",
             "orgs": "tests/orgs.rs",
@@ -416,6 +419,8 @@ CRATES = {
         "declared_features": [],
         "deps": [
             "//crates/agent-proto:anastro_agent_proto",
+            "//crates/api-types:anastro_api_types",
+            "//crates/hardware:anastro_hardware",
             "//crates/iroh-transport:anastro_iroh_transport"
         ],
         "dev_deps": [
@@ -528,6 +533,7 @@ CRATES = {
             "//crates/config:anastro_config",
             "//crates/db:anastro_db",
             "//crates/dwfs-engine:anastro_dwfs_engine",
+            "//crates/hardware:anastro_hardware",
             "//crates/iroh-transport:anastro_iroh_transport",
             "//crates/objstore:anastro_objstore"
         ],

@@ -5,6 +5,7 @@ pub mod api_tokens;
 pub mod auth;
 pub mod control;
 pub mod enrollments;
+pub mod hardware;
 pub mod inference;
 pub mod integrations;
 pub mod leader;

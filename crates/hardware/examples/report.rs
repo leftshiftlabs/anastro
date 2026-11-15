@@ -14,8 +14,7 @@ async fn main() {
         .collect();
     let mut r = local("local", &roles).await;
     if run {
-        r.benchmark =
-            Some(bench::run(&r.fingerprint, r.facts.memory.total_bytes, &roles).await);
+        r.benchmark = Some(bench::run(&r.fingerprint, r.facts.memory.total_bytes, &roles).await);
         r.benchmark_stale = false;
     }
     println!("{}", serde_json::to_string_pretty(&r).unwrap());

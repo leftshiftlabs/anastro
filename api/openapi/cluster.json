@@ -1993,6 +1993,43 @@
         ]
       }
     },
+    "/v1/cluster/hardware": {
+      "get": {
+        "tags": [
+          "cluster"
+        ],
+        "summary": "Every node's hardware: CPU, memory, disks and GPUs in short, health, and\nbenchmark scores against the cluster's median (higher is better). With\n`details`, each node's full report too.",
+        "operationId": "list_node_hardware",
+        "parameters": [
+          {
+            "name": "details",
+            "in": "query",
+            "description": "Include each node's full report, not just its summary.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/NodeHardware"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
     "/v1/cluster/nodes": {
       "get": {
         "tags": [
@@ -2016,6 +2053,102 @@
         },
         "x-roles": [
           "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/cluster/nodes/{node}/hardware": {
+      "get": {
+        "tags": [
+          "cluster"
+        ],
+        "summary": "One node's hardware report in full: facts, disk health (SMART), memory\nerrors, the last benchmark and its scores.",
+        "operationId": "get_node_hardware",
+        "parameters": [
+          {
+            "name": "node",
+            "in": "path",
+            "description": "The node's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeHardware"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:viewer"
+        ]
+      }
+    },
+    "/v1/cluster/nodes/{node}/hardware/benchmark": {
+      "post": {
+        "tags": [
+          "cluster"
+        ],
+        "summary": "Ask a node to benchmark its CPU, memory and volumes (a minute or two; its\n`benchmark_status` follows it). A node running machines refuses unless\n`force`: the benchmark slows them, and they skew it.",
+        "operationId": "benchmark_node",
+        "parameters": [
+          {
+            "name": "node",
+            "in": "path",
+            "description": "The node's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Run even while machines run on the node; they slow it, and it them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Asked; the node takes it within half a minute",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeHardware"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "cluster:operator"
         ]
       }
     },
@@ -2526,7 +2659,7 @@
         "tags": [
           "hosts"
         ],
-        "summary": "Every registered host agent, with what its machines take.",
+        "summary": "Every registered host agent, with what its machines take, and its\nnode's hardware in short: health and benchmark scores (§2.4).",
         "operationId": "list_hosts",
         "responses": {
           "200": {
@@ -15547,6 +15680,90 @@
           }
         }
       },
+      "Benchmark": {
+        "type": "object",
+        "required": [
+          "version",
+          "fingerprint",
+          "started_at",
+          "duration_ms",
+          "cpu",
+          "memory"
+        ],
+        "properties": {
+          "cpu": {
+            "$ref": "#/components/schemas/CpuBenchmark"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "`HardwareReport::fingerprint` when it ran."
+          },
+          "memory": {
+            "$ref": "#/components/schemas/MemoryBenchmark"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VolumeBenchmark"
+            }
+          }
+        }
+      },
+      "BenchmarkState": {
+        "type": "string",
+        "enum": [
+          "idle",
+          "running",
+          "refused",
+          "failed"
+        ]
+      },
+      "BenchmarkStatus": {
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last request `machined` took, so it isn't taken twice."
+          },
+          "state": {
+            "$ref": "#/components/schemas/BenchmarkState"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "BindSecret": {
         "type": "object",
         "required": [
@@ -15772,6 +15989,127 @@
           "active",
           "broken"
         ]
+      },
+      "CpuBenchmark": {
+        "type": "object",
+        "description": "A fixed integer workload (fill, sort and sum 1 MiB), the same everywhere.",
+        "required": [
+          "single_thread",
+          "multi_thread",
+          "threads"
+        ],
+        "properties": {
+          "multi_thread": {
+            "type": "number",
+            "format": "double",
+            "description": "Rounds a second on every thread."
+          },
+          "single_thread": {
+            "type": "number",
+            "format": "double",
+            "description": "Rounds a second on one thread."
+          },
+          "threads": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "CpuFacts": {
+        "type": "object",
+        "required": [
+          "vendor",
+          "model",
+          "arch",
+          "sockets",
+          "cores",
+          "threads",
+          "numa_nodes"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string",
+            "description": "`x86_64` or `aarch64`."
+          },
+          "cores": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Physical cores, all sockets.",
+            "minimum": 0
+          },
+          "efficiency_cores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "features": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The instruction set extensions that matter for placement, e.g.\n`avx2`, `avx512f`, `amx_tile`, `sha_ni`, `sve2`."
+          },
+          "l2_kib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "l3_kib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_mhz": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string"
+          },
+          "numa_nodes": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "performance_cores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Apple silicon and hybrid x86: performance and efficiency cores.",
+            "minimum": 0
+          },
+          "sockets": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "threads": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hardware threads, all sockets.",
+            "minimum": 0
+          },
+          "vendor": {
+            "type": "string",
+            "description": "`intel`, `amd`, `apple`, `arm`, ..."
+          }
+        }
       },
       "CreateApiToken": {
         "type": "object",
@@ -16511,6 +16849,162 @@
         "enum": [
           "LEFT",
           "RIGHT"
+        ]
+      },
+      "DiskFacts": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind",
+          "size_bytes"
+        ],
+        "properties": {
+          "firmware": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DiskKind"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "`nvme0n1`, `sda`."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The roles whose volumes are on it."
+          },
+          "serial": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "DiskHealth": {
+        "type": "object",
+        "required": [
+          "disk",
+          "status"
+        ],
+        "properties": {
+          "available_spare_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "critical_warning": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "data_written_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "disk": {
+            "type": "string"
+          },
+          "media_errors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "pending_sectors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "percentage_used": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "NVMe: the share of its rated endurance used; can pass 100.",
+            "minimum": 0
+          },
+          "power_on_hours": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reallocated_sectors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "smart_passed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/HardwareStatus"
+          },
+          "temperature_c": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "DiskKind": {
+        "type": "string",
+        "enum": [
+          "nvme",
+          "ssd",
+          "hdd",
+          "virtual",
+          "unknown"
         ]
       },
       "DrainHost": {
@@ -17434,6 +17928,50 @@
           }
         }
       },
+      "GpuFacts": {
+        "type": "object",
+        "required": [
+          "vendor",
+          "name"
+        ],
+        "properties": {
+          "cores": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "driver": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memory_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "pci_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vendor": {
+            "type": "string",
+            "description": "`nvidia`, `amd`, `intel`, `apple`, or the PCI vendor ID."
+          }
+        }
+      },
       "GuideStop": {
         "type": "object",
         "description": "One stop in a review guide: a place in the change, and what to see there.",
@@ -17469,6 +18007,162 @@
             "minimum": 0
           },
           "title": {
+            "type": "string"
+          }
+        }
+      },
+      "HardwareFacts": {
+        "type": "object",
+        "required": [
+          "system",
+          "cpu",
+          "memory"
+        ],
+        "properties": {
+          "cpu": {
+            "$ref": "#/components/schemas/CpuFacts"
+          },
+          "disks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiskFacts"
+            }
+          },
+          "gpus": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GpuFacts"
+            }
+          },
+          "memory": {
+            "$ref": "#/components/schemas/MemoryFacts"
+          },
+          "network": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NicFacts"
+            }
+          },
+          "system": {
+            "$ref": "#/components/schemas/SystemFacts"
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Volume"
+            },
+            "description": "The filesystems the node's roles keep their data on."
+          }
+        }
+      },
+      "HardwareHealth": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "cpu_throttle_events": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Times the CPU throttled for heat since boot, all packages.",
+            "minimum": 0
+          },
+          "disks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiskHealth"
+            }
+          },
+          "memory_corrected_errors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "ECC errors the kernel counted (EDAC), when it has a memory controller\ndriver.",
+            "minimum": 0
+          },
+          "memory_uncorrected_errors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "status": {
+            "$ref": "#/components/schemas/HardwareStatus",
+            "description": "The worst of the parts'."
+          }
+        }
+      },
+      "HardwareReport": {
+        "type": "object",
+        "description": "One node's report, as `machined` keeps it (`/run/anastro/hardware.json`).",
+        "required": [
+          "node",
+          "collected_at",
+          "facts",
+          "health",
+          "fingerprint"
+        ],
+        "properties": {
+          "benchmark": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Benchmark",
+                "description": "The last benchmark, if one ran on this hardware."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "benchmark_stale": {
+            "type": "boolean",
+            "description": "`benchmark` is missing, or ran on other hardware or another version."
+          },
+          "benchmark_status": {
+            "$ref": "#/components/schemas/BenchmarkStatus"
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What a worker derives from it for placement, e.g. `cpu:avx512f`,\n`disk:nvme`, `mem:ecc`."
+          },
+          "collected_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "facts": {
+            "$ref": "#/components/schemas/HardwareFacts"
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "What identifies this hardware: CPU, memory modules and disks."
+          },
+          "health": {
+            "$ref": "#/components/schemas/HardwareHealth"
+          },
+          "node": {
             "type": "string"
           }
         }
@@ -19080,6 +19774,119 @@
           }
         }
       },
+      "MemoryBenchmark": {
+        "type": "object",
+        "required": [
+          "copy_gbs",
+          "latency_ns"
+        ],
+        "properties": {
+          "copy_gbs": {
+            "type": "number",
+            "format": "double",
+            "description": "Copy bandwidth on every thread, GB/s read plus written (as STREAM)."
+          },
+          "latency_ns": {
+            "type": "number",
+            "format": "double",
+            "description": "A dependent random load, beyond the caches."
+          }
+        }
+      },
+      "MemoryFacts": {
+        "type": "object",
+        "required": [
+          "total_bytes"
+        ],
+        "properties": {
+          "ecc": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`DDR5`, `LPDDR5`, ... (from the modules, as root)."
+          },
+          "modules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryModule"
+            }
+          },
+          "speed_mts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The fastest configured speed among the modules, in MT/s.",
+            "minimum": 0
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MemoryModule": {
+        "type": "object",
+        "required": [
+          "locator",
+          "size_bytes"
+        ],
+        "properties": {
+          "configured_mts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The speed it runs at, MT/s.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "locator": {
+            "type": "string"
+          },
+          "manufacturer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "part": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "speed_mts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Rated speed, MT/s.",
+            "minimum": 0
+          }
+        }
+      },
       "MergeMethod": {
         "type": "string",
         "enum": [
@@ -19212,6 +20019,76 @@
               "null"
             ],
             "description": "The host to move to, by node name or host ID. Default: whichever\nother host the scheduler finds room on."
+          }
+        }
+      },
+      "NicFacts": {
+        "type": "object",
+        "required": [
+          "name",
+          "up"
+        ],
+        "properties": {
+          "driver": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "speed_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Negotiated link speed; unset while down or unknown.",
+            "minimum": 0
+          },
+          "up": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NodeHardware": {
+        "type": "object",
+        "description": "A node's hardware in the cluster API.",
+        "required": [
+          "node",
+          "reported_at",
+          "summary"
+        ],
+        "properties": {
+          "benchmark_requested_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "A benchmark is asked for and not taken yet."
+          },
+          "node": {
+            "type": "string"
+          },
+          "report": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HardwareReport",
+                "description": "Everything collected; in lists only with `details`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reported_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/HardwareSummary"
           }
         }
       },
@@ -21949,6 +22826,54 @@
           }
         }
       },
+      "SystemFacts": {
+        "type": "object",
+        "required": [
+          "os"
+        ],
+        "properties": {
+          "bios": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "board": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kernel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "os": {
+            "type": "string"
+          },
+          "product": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vendor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "virtualized": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The hypervisor the node itself runs under (`kvm`, `vmware`, ...);\nunset on bare metal."
+          }
+        }
+      },
       "TakeoverMount": {
         "type": "object",
         "description": "Taking the live branch stops its machine until the workstation unmounts.",
@@ -23113,6 +24038,122 @@
           "unviewed",
           "dismissed"
         ]
+      },
+      "Volume": {
+        "type": "object",
+        "description": "A role's data and the filesystem holding it.",
+        "required": [
+          "role",
+          "path",
+          "size_bytes",
+          "free_bytes"
+        ],
+        "properties": {
+          "disks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The disks it's on, by `DiskFacts::name`."
+          },
+          "filesystem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "free_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "description": "`system` (EPHEMERAL), `vm_disk`, `postgres` or `objects`."
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "VolumeBenchmark": {
+        "type": "object",
+        "required": [
+          "roles",
+          "path",
+          "direct"
+        ],
+        "properties": {
+          "direct": {
+            "type": "boolean",
+            "description": "The test bypassed the page cache (`O_DIRECT`); without it, reads are\nthe cache's."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fsync_p50_us": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "A 4 KiB write and `fsync`, one at a time: what a database commit waits."
+          },
+          "fsync_p99_us": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "path": {
+            "type": "string"
+          },
+          "rand_read_iops": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "4 KiB at queue depth 32."
+          },
+          "rand_write_iops": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The roles on this filesystem."
+          },
+          "seq_read_mbs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "seq_write_mbs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
       },
       "WaitingOn": {
         "type": "string",

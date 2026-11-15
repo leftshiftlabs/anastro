@@ -72,6 +72,7 @@ async fn callers_are_identified_from_the_snapshot() {
             reset: None,
             bootstrap_admin: None,
             alerts: Default::default(),
+            hardware: None,
         },
         Identities::Snapshot(rx),
     );
@@ -167,6 +168,7 @@ async fn admins_name_the_first_admin_and_no_one_else_does() {
             reset: None,
             bootstrap_admin: Some(file.clone()),
             alerts: Default::default(),
+            hardware: None,
         },
         Identities::Snapshot(rx),
     );

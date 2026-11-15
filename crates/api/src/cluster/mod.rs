@@ -8,6 +8,7 @@ mod browser;
 mod enrollments;
 mod exec;
 mod fs;
+mod hardware;
 mod hosts;
 pub mod inference;
 pub mod integrations;
@@ -72,6 +73,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(tokens::router())
         .merge(crate::mcp_server::oauth_router())
         .merge(nodes::router())
+        .merge(hardware::router())
         .merge(operations::router())
         .merge(orgs::router())
         .merge(inference::router())

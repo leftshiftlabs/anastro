@@ -397,6 +397,7 @@ impl FakeHost {
                     memory_bytes: self.inventory.memory_bytes.saturating_sub(used.1),
                     disk_bytes: self.inventory.disk_bytes,
                 },
+                hardware: None,
             }
         };
         let resp: HeartbeatResponse = self.call("/v1/agent/heartbeat", &hb).await?;

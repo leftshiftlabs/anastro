@@ -7,6 +7,7 @@ mod drain;
 mod etcd_pki;
 mod fs;
 mod fs_mount;
+mod hardware;
 mod inference;
 mod init;
 mod integrations;
@@ -425,6 +426,11 @@ enum ClusterCmd {
     Storage {
         #[command(subcommand)]
         cmd: StorageCmd,
+    },
+    /// Every node's hardware, health and benchmarks (§2.4).
+    Hardware {
+        #[command(subcommand)]
+        cmd: hardware::HardwareCmd,
     },
     /// Worker hosts: cordon, drain, rebalance (§9.6).
     #[command(alias = "hosts")]
@@ -1525,6 +1531,12 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             };
             session.close().await;
             result.map(exit)
+        }
+        ClusterCmd::Hardware { cmd } => {
+            let session = ctx.session().await?;
+            let result = hardware::run(&session, cmd).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
         }
         ClusterCmd::Host { cmd } => {
             let session = ctx.session().await?;

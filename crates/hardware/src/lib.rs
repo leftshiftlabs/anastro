@@ -413,7 +413,8 @@ impl Collector {
         };
         let roles = (o.roles)();
         let f = facts(&sys, &dmi, &roles).await;
-        let h = health::collect(&sys, &f).await;
+        // Health (smartctl) can take a while: the first round checks it.
+        let h = HardwareHealth::default();
         let cached = std::fs::read(&o.cache_path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Cache>(&b).ok())
@@ -585,6 +586,7 @@ impl Collector {
 
     pub fn spawn(self: Arc<Self>) {
         tokio::spawn(async move {
+            self.refresh_health().await;
             let mut facts_at = tokio::time::Instant::now();
             let mut health_at = tokio::time::Instant::now();
             let mut enrolled = false;
@@ -613,8 +615,7 @@ impl Collector {
 mod tests {
     use super::*;
     use anastro_api_types::hardware::{
-        CpuBenchmark, CpuFacts, DiskFacts, MemoryBenchmark, MemoryFacts, Volume,
-        VolumeBenchmark,
+        CpuBenchmark, CpuFacts, DiskFacts, MemoryBenchmark, MemoryFacts, Volume, VolumeBenchmark,
     };
 
     fn facts() -> HardwareFacts {
@@ -693,11 +694,23 @@ mod tests {
     fn a_benchmark_of_other_hardware_is_stale() {
         let f = facts();
         let fp = fingerprint(&f);
-        let r = report("a", f.clone(), Default::default(), Some(bench(&fp, 1.0, 1.0)), Default::default());
+        let r = report(
+            "a",
+            f.clone(),
+            Default::default(),
+            Some(bench(&fp, 1.0, 1.0)),
+            Default::default(),
+        );
         assert!(!r.benchmark_stale);
         let mut other = f.clone();
         other.disks[0].serial = Some("another".into());
-        let r = report("a", other, Default::default(), Some(bench(&fp, 1.0, 1.0)), Default::default());
+        let r = report(
+            "a",
+            other,
+            Default::default(),
+            Some(bench(&fp, 1.0, 1.0)),
+            Default::default(),
+        );
         assert!(r.benchmark_stale);
         let mut old = bench(&fp, 1.0, 1.0);
         old.version = BENCHMARK_VERSION - 1;
@@ -709,9 +722,19 @@ mod tests {
         let f = facts();
         let fp = fingerprint(&f);
         let mk = |node: &str, cpu, fsync| {
-            report(node, f.clone(), Default::default(), Some(bench(&fp, cpu, fsync)), Default::default())
+            report(
+                node,
+                f.clone(),
+                Default::default(),
+                Some(bench(&fp, cpu, fsync)),
+                Default::default(),
+            )
         };
-        let (a, b, c) = (mk("a", 100.0, 20.0), mk("b", 200.0, 40.0), mk("c", 400.0, 80.0));
+        let (a, b, c) = (
+            mk("a", 100.0, 20.0),
+            mk("b", 200.0, 40.0),
+            mk("c", 400.0, 80.0),
+        );
         let lone = report("d", f.clone(), Default::default(), None, Default::default());
         let s = scores(&[&a, &b, &c, &lone]);
         assert_eq!(s["a"]["cpu_single"], 0.5);

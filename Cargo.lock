@@ -187,6 +187,7 @@ dependencies = [
  "anastro-dwfs-control",
  "anastro-dwfs-engine",
  "anastro-fakehost",
+ "anastro-hardware",
  "anastro-inference",
  "anastro-integrations",
  "anastro-iroh-transport",
@@ -483,7 +484,9 @@ name = "anastro-hostagent"
 version = "0.1.0"
 dependencies = [
  "anastro-agent-proto",
+ "anastro-api-types",
  "anastro-guest",
+ "anastro-hardware",
  "anastro-iroh-transport",
  "anyhow",
  "axum",
@@ -621,6 +624,7 @@ dependencies = [
  "anastro-config",
  "anastro-db",
  "anastro-dwfs-engine",
+ "anastro-hardware",
  "anastro-iroh-transport",
  "anastro-objstore",
  "anyhow",
@@ -793,6 +797,7 @@ dependencies = [
  "anastro-db",
  "anastro-dwfs-control",
  "anastro-dwfsd",
+ "anastro-hardware",
  "anastro-hostagent",
  "anastro-inference",
  "anastro-integrations",

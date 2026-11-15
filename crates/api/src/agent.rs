@@ -174,10 +174,36 @@ async fn heartbeat(
     let caller = peer(caller)?;
     let db = crate::cluster::db(&state)?;
     match machines::heartbeat(db, &caller.to_string(), &hb, HEARTBEAT_INTERVAL_SECS).await? {
-        Beat::Ok(resp) => Ok(Json(resp)),
+        Beat::Ok(mut resp) => {
+            if let Err(e) = hardware_beat(db, &hb, &mut resp).await {
+                tracing::warn!(host = %hb.host_id, error = %e, "the host's hardware report");
+            }
+            Ok(Json(resp))
+        }
         Beat::Unknown => Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "not a registered host agent; register again",
         )),
     }
+}
+
+/// Publish the node's hardware report the host agent passed on, and pass
+/// back a benchmark asked of the node (§2.4). Only for the host's own node.
+async fn hardware_beat(
+    db: &anastro_db::Db,
+    hb: &Heartbeat,
+    resp: &mut HeartbeatResponse,
+) -> Result<(), sqlx::Error> {
+    let Some((node, requested, force)) = anastro_db::hardware::for_host(db, hb.host_id).await?
+    else {
+        return Ok(());
+    };
+    if let Some(report) = &hb.hardware {
+        anastro_db::hardware::publish(db, &node, report).await?;
+    }
+    resp.benchmark = requested.map(|requested_at| anastro_agent_proto::BenchmarkAsk {
+        requested_at,
+        force,
+    });
+    Ok(())
 }

@@ -17,6 +17,7 @@ anastro-inference.workspace = true
 anastro-integrations.workspace = true
 anastro-dwfs-control.workspace = true
 anastro-iroh-transport.workspace = true
+anastro-hardware.workspace = true
 anastro-objstore.workspace = true
 anastro-secretd.workspace = true
 anastro-keyd.workspace = true

@@ -11,6 +11,7 @@ anastro-agents-client.workspace = true
 anastro-api.workspace = true
 anastro-api-types.workspace = true
 anastro-config.workspace = true
+anastro-hardware.workspace = true
 anastro-db.workspace = true
 anastro-inference.workspace = true
 anastro-integrations.workspace = true

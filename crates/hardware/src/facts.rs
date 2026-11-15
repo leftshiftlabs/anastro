@@ -446,11 +446,7 @@ pub fn memory_modules(dmi: &str) -> Vec<MemoryModule> {
         let Some(size) = f.get("Size").and_then(|s| dmi_size(s)) else {
             continue;
         };
-        let text = |k: &str| {
-            f.get(k)
-                .map(|v| v.to_string())
-                .filter(|v| !placeholder(v))
-        };
+        let text = |k: &str| f.get(k).map(|v| v.to_string()).filter(|v| !placeholder(v));
         let kind = text("Type").filter(|t| !matches!(t.as_str(), "RAM" | "Other" | "DRAM"));
         out.push(MemoryModule {
             locator: text("Locator").unwrap_or_default(),
@@ -699,7 +695,11 @@ async fn gpus(sys: &Sys) -> Vec<GpuFacts> {
         && let Some(smi) = nvidia_smi().await
     {
         for g in out.iter_mut().filter(|g| g.vendor == "nvidia") {
-            let addr = g.pci_address.clone().unwrap_or_default().to_ascii_lowercase();
+            let addr = g
+                .pci_address
+                .clone()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             if let Some((name, mem)) = smi.get(&addr) {
                 g.name.clone_from(name);
                 g.memory_bytes = Some(*mem);
@@ -789,9 +789,8 @@ pub async fn macos(roles: &[RoleDir]) -> HardwareFacts {
     let num = |v: Option<String>| v.and_then(|v| v.parse::<u64>().ok());
     let hw = profiler("SPHardwareDataType").await;
     let hw = hw.as_ref().and_then(|v| v["SPHardwareDataType"].get(0));
-    let s = |v: Option<&serde_json::Value>, k: &str| {
-        v.and_then(|v| v[k].as_str()).map(str::to_owned)
-    };
+    let s =
+        |v: Option<&serde_json::Value>, k: &str| v.and_then(|v| v[k].as_str()).map(str::to_owned);
     let model = sysctl("machdep.cpu.brand_string")
         .await
         .or_else(|| s(hw, "chip_type"))
@@ -942,7 +941,10 @@ mod tests {
         assert_eq!(c.vendor, "intel");
         assert_eq!(c.model, "Intel(R) Xeon(R) Gold 6338 CPU @ 2.00GHz");
         assert_eq!(c.threads, 2);
-        assert_eq!(c.features, ["avx", "avx2", "aes", "sha_ni", "avx512f", "avx512bw"]);
+        assert_eq!(
+            c.features,
+            ["avx", "avx2", "aes", "sha_ni", "avx512f", "avx512bw"]
+        );
     }
 
     #[test]
@@ -951,7 +953,10 @@ mod tests {
             "processor\t: 0\nFeatures\t: fp asimd aes sha2 atomics sve\nCPU implementer\t: 0x41\nCPU part\t: 0xd0c\n",
             "aarch64",
         );
-        assert_eq!((c.vendor.as_str(), c.model.as_str()), ("arm", "Neoverse N1"));
+        assert_eq!(
+            (c.vendor.as_str(), c.model.as_str()),
+            ("arm", "Neoverse N1")
+        );
         assert_eq!(c.features, ["aes", "asimd", "sha2", "sve", "atomics"]);
         let apple = cpu_from_cpuinfo(
             "processor\t: 0\nCPU implementer\t: 0x61\nCPU part\t: 0x039\n",
@@ -972,7 +977,10 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].size_bytes, 32 << 30);
         assert_eq!(m[0].kind.as_deref(), Some("DDR5"));
-        assert_eq!((m[0].speed_mts, m[0].configured_mts), (Some(5600), Some(4800)));
+        assert_eq!(
+            (m[0].speed_mts, m[0].configured_mts),
+            (Some(5600), Some(4800))
+        );
         assert_eq!(m[0].part.as_deref(), Some("M321R4GA3BB6-CQKET"));
         assert_eq!(m[1].size_bytes, 8 << 30);
         assert_eq!(m[1].kind, None);
@@ -1010,9 +1018,18 @@ mod tests {
             std::fs::write(p, v).unwrap();
         };
         for (cpu, core) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
-            w(&format!("sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id"), "0\n");
-            w(&format!("sys/devices/system/cpu/cpu{cpu}/topology/core_id"), &format!("{core}\n"));
-            w(&format!("sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq"), "5700000\n");
+            w(
+                &format!("sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id"),
+                "0\n",
+            );
+            w(
+                &format!("sys/devices/system/cpu/cpu{cpu}/topology/core_id"),
+                &format!("{core}\n"),
+            );
+            w(
+                &format!("sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq"),
+                "5700000\n",
+            );
         }
         w("sys/devices/system/cpu/cpu0/cache/index2/level", "2");
         w("sys/devices/system/cpu/cpu0/cache/index2/type", "Unified");
@@ -1023,7 +1040,10 @@ mod tests {
         w("sys/devices/system/node/node0/cpulist", "0-3");
         w("sys/block/nvme0n1/size", "3907029168");
         w("sys/block/nvme0n1/queue/rotational", "0");
-        w("sys/block/nvme0n1/device/model", "Samsung SSD 990 PRO 2TB\n");
+        w(
+            "sys/block/nvme0n1/device/model",
+            "Samsung SSD 990 PRO 2TB\n",
+        );
         w("sys/block/nvme0n1/device/serial", "S7KHNJ0X123456\n");
         w("sys/block/sda/size", "1000");
         w("sys/block/sda/queue/rotational", "1");
@@ -1056,7 +1076,10 @@ mod tests {
         assert_eq!(d[0].model.as_deref(), Some("Samsung SSD 990 PRO 2TB"));
         let n = nics(&sys);
         assert_eq!(n.len(), 1);
-        assert_eq!((n[0].name.as_str(), n[0].speed_mbps, n[0].up), ("eth0", Some(2500), true));
+        assert_eq!(
+            (n[0].name.as_str(), n[0].speed_mbps, n[0].up),
+            ("eth0", Some(2500), true)
+        );
     }
 
     #[test]

@@ -355,6 +355,14 @@ pub struct BenchmarkRequest {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct HardwareListQuery {
+    /// Include each node's full report, not just its summary.
+    #[serde(default)]
+    pub details: bool,
+}
+
 /// A node's hardware in the cluster API.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NodeHardware {
@@ -362,7 +370,9 @@ pub struct NodeHardware {
     #[serde(with = "time::serde::rfc3339")]
     pub reported_at: OffsetDateTime,
     pub summary: HardwareSummary,
-    pub report: HardwareReport,
+    /// Everything collected; in lists only with `details`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<HardwareReport>,
     /// A benchmark is asked for and not taken yet.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub benchmark_requested_at: Option<OffsetDateTime>,

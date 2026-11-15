@@ -517,6 +517,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
+    // The storage node's hardware report (§2.4): on a storage-only node,
+    // this is the service that reaches the database.
+    tokio::spawn(anastro_db::hardware::publish_loop(
+        db.clone(),
+        None,
+        anastro_hardware::REPORT.into(),
+        anastro_hardware::OBJECTS_REQUEST.into(),
+    ));
     let mut gateway = Gateway::new_accounted(
         &args.store,
         key,

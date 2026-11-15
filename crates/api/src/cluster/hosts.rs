@@ -83,7 +83,8 @@ pub(super) async fn find(db: &Db, host: &str) -> Result<db::Host, ApiError> {
     found.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no host {host:?}")))
 }
 
-/// Every registered host agent, with what its machines take.
+/// Every registered host agent, with what its machines take, and its
+/// node's hardware in short: health and benchmark scores (§2.4).
 #[utoipa::path(
     get,
     path = "/v1/hosts",
@@ -95,11 +96,16 @@ pub(super) async fn find(db: &Db, host: &str) -> Result<db::Host, ApiError> {
 async fn list_hosts(State(state): State<AppState>) -> Result<Json<Vec<Host>>, ApiError> {
     let db = database(&state)?;
     let single = db::converged_only(db).await?;
+    let mut hardware = super::hardware::summaries(db).await?;
     Ok(Json(
         db::list_hosts(db)
             .await?
             .into_iter()
-            .map(|h| host(h, single))
+            .map(|h| {
+                let mut h = host(h, single);
+                h.hardware = hardware.remove(&h.node);
+                h
+            })
             .collect(),
     ))
 }
@@ -118,10 +124,9 @@ async fn get_host(
     Path(id): Path<String>,
 ) -> Result<Json<Host>, ApiError> {
     let db = database(&state)?;
-    Ok(Json(host(
-        find(db, &id).await?,
-        db::converged_only(db).await?,
-    )))
+    let mut h = host(find(db, &id).await?, db::converged_only(db).await?);
+    h.hardware = super::hardware::summaries(db).await?.remove(&h.node);
+    Ok(Json(h))
 }
 
 /// Cordon a host: it carries `draining:NoSchedule`, so no new machine lands

@@ -17,6 +17,7 @@ pub mod dwfsd;
 pub mod envs;
 pub mod gateway;
 pub mod guest;
+pub mod hardware;
 pub mod hooks;
 pub mod host_api;
 pub mod inventory;
@@ -91,6 +92,15 @@ pub struct Args {
     /// The node's proof for this host agent, written by `machined`.
     #[arg(long, env = "ANASTRO_HOSTAGENT_PROOF", default_value = PROOF)]
     pub proof: PathBuf,
+
+    /// `machined`'s hardware report for the node, passed on in heartbeats
+    /// (§2.4). Missing (a Mac, no `machined`): the agent collects its own.
+    #[arg(long, env = "ANASTRO_HARDWARE_REPORT", default_value = anastro_hardware::REPORT)]
+    pub hardware_report: PathBuf,
+
+    /// Where the agent asks `machined` for a benchmark.
+    #[arg(long, env = "ANASTRO_HARDWARE_REQUEST", default_value = anastro_hardware::ROOT_REQUEST)]
+    pub hardware_request: PathBuf,
 
     /// iroh endpoint address (UDP) for `anastro/host/1`.
     #[arg(
@@ -509,6 +519,7 @@ mod runtime {
 
         let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
         let arch = std::env::consts::ARCH;
+        let hardware = hardware::Hardware::start(&args).await;
         let inventory = Inventory {
             max_machines: args
                 .tart_image
@@ -525,6 +536,7 @@ mod runtime {
                 ],
                 args.capabilities.clone(),
                 devices.capabilities(),
+                hardware.capabilities.clone(),
             ]
             .concat(),
             arch: arch.into(),
@@ -557,7 +569,10 @@ mod runtime {
             .transpose()?;
         tokio::spawn(secrets::serve_host_ports(manager.clone(), delivery, owner));
         let machines = manager.clone();
+        // A first benchmark before taking machines (§2.4).
+        hardware.enroll().await;
         let agent = agent::Agent {
+            hardware,
             endpoint,
             proof_path: args.proof.clone(),
             inventory,

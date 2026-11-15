@@ -30,6 +30,12 @@ permit (principal in Role::"cluster:viewer", action == Action::"list_services", 
 @id("migrate_store:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"migrate_store", resource);
 
+@id("node_benchmark:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"node_benchmark", resource);
+
+@id("node_hardware:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"node_hardware", resource);
+
 @id("node_health:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"node_health", resource);
 

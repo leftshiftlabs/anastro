@@ -127,6 +127,10 @@ pub struct Heartbeat {
     pub host_id: Uuid,
     pub machines: Vec<ObservedMachine>,
     pub free: Resources,
+    /// The node's hardware report (§2.4), when it changed since the last
+    /// heartbeat of this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -144,6 +148,16 @@ pub struct HeartbeatResponse {
     /// Endpoint IDs allowed to dial `anastro/host/1`: the control-plane nodes'.
     pub trusted: Vec<String>,
     pub heartbeat_interval_secs: u64,
+    /// A benchmark asked of the node (§2.4), for its `machined`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark: Option<BenchmarkAsk>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchmarkAsk {
+    #[serde(with = "time::serde::rfc3339")]
+    pub requested_at: time::OffsetDateTime,
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -364,6 +364,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let readiness_file = layout.as_ref().map(|l| l.run_dir.join("readiness.json"));
     let mut state = node_state(&args, config.as_ref(), plan.as_ref(), layout, store)?;
     state.secrets = secrets;
+    if args.manage_services {
+        let hardware = hardware(&args, &state).await;
+        hardware.clone().spawn();
+        state.hardware = Some(hardware);
+    }
     if state.backups.is_some() {
         spawn_scheduler(state.clone());
     }
@@ -568,6 +573,7 @@ fn node_state(
             reset: reset(args),
             bootstrap_admin: None,
             alerts: Default::default(),
+            hardware: None,
         });
     };
     let postgres = match plan.patroni_url() {
@@ -616,8 +622,72 @@ fn node_state(
         reset: reset(args),
         bootstrap_admin: args.bootstrap_admin_file.clone(),
         alerts: Default::default(),
+        hardware: None,
     })
 }
+
+/// The node's hardware collector (§2.4): its roles' directories follow the
+/// config, and a node without a host agent benchmarks itself once it's
+/// ready (a worker's host agent asks before it takes machines).
+async fn hardware(args: &Args, state: &NodeState) -> Arc<anastro_hardware::Collector> {
+    use anastro_config::Role;
+    use anastro_hardware::RoleDir;
+    let system = state_dir(args).to_owned();
+    let roles = {
+        let store = state.config.clone();
+        let system = system.clone();
+        move || {
+            let roles = store
+                .config()
+                .and_then(|c| c.node.map(|n| n.roles))
+                .unwrap_or_default();
+            let mut dirs = vec![RoleDir::new("system", &system)];
+            if roles.contains(&Role::Controlplane)
+                && let Some(pg) = ["/var/lib/patroni", "/var/lib/postgresql"]
+                    .into_iter()
+                    .find(|p| Path::new(p).is_dir())
+            {
+                dirs.push(RoleDir::new("postgres", pg));
+            }
+            if roles.contains(&Role::Worker) {
+                dirs.push(RoleDir::new("vm_disk", VM_DIR));
+            }
+            if roles.contains(&Role::Storage) {
+                dirs.push(RoleDir::new("objects", GARAGE_DIR));
+            }
+            dirs.retain(|d| d.path.is_dir());
+            dirs
+        }
+    };
+    let enroll = {
+        let store = state.config.clone();
+        let healthy = args.run_dir.join("healthy");
+        move || {
+            store
+                .config()
+                .and_then(|c| c.node)
+                .is_some_and(|n| !n.roles.contains(&Role::Worker))
+                && healthy.exists()
+        }
+    };
+    anastro_hardware::Collector::new(anastro_hardware::Options {
+        node: state.node.clone(),
+        roles: Box::new(roles),
+        enroll: Box::new(enroll),
+        report_path: args.run_dir.join("hardware.json"),
+        cache_path: system.join("hardware-benchmark.json"),
+        request_paths: vec![
+            args.run_dir.join("hardware-request.json"),
+            anastro_hardware::APID_REQUEST.into(),
+            anastro_hardware::OBJECTS_REQUEST.into(),
+        ],
+    })
+    .await
+}
+
+/// `node.worker.vm_disk`'s mount point, and Garage's directory (§2.3, §12.5).
+const VM_DIR: &str = "/var/lib/anastro-vms";
+const GARAGE_DIR: &str = "/var/lib/anastro-garage";
 
 fn controlplane(cfg: &Config) -> bool {
     cfg.node

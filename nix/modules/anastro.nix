@@ -462,6 +462,11 @@ in
         pkgs.nftables
         pkgs.iproute2
         postgresql
+        # The node's hardware report and benchmarks (§2.4).
+        pkgs.dmidecode
+        pkgs.smartmontools
+        pkgs.fio
+        pkgs.pciutils
       ];
       environment = {
         ANASTRO_IROH_LISTEN = cfg.irohListen;
@@ -850,6 +855,8 @@ in
         pkgs.coreutils
         # sh: the locked mount namespace's helper, under unshare (§2.3).
         pkgs.bash
+        # ECC, for the capabilities it derives (§2.4).
+        pkgs.dmidecode
       ];
       environment = {
         ANASTRO_CLOUD_HYPERVISOR = lib.getExe' pkgs.cloud-hypervisor "cloud-hypervisor";

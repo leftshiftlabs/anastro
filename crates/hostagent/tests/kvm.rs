@@ -67,6 +67,7 @@ fn apid(state: Arc<Apid>) -> Router {
                         desired: s.desired.lock().unwrap().clone(),
                         trusted: s.trusted.lock().unwrap().clone(),
                         heartbeat_interval_secs: 1,
+                        benchmark: None,
                     })
                 },
             ),

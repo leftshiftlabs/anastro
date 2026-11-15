@@ -27,6 +27,7 @@ const REQUEST: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(5);
 
 pub struct Agent {
+    pub hardware: crate::hardware::Hardware,
     pub endpoint: Endpoint,
     pub proof_path: PathBuf,
     pub inventory: Inventory,
@@ -151,6 +152,7 @@ impl Agent {
                 Err(e) => return End::Failed(e.context("registering")),
             };
         tracing::info!(node = cp.name, host_id = %registered.host_id, "registered");
+        self.hardware.reset();
         self.link.set(Some(client.clone()));
         loop {
             let interval = match self.heartbeat(&client, proof, registered.host_id).await {
@@ -173,8 +175,18 @@ impl Agent {
             host_id,
             machines: self.manager.observed(),
             free: self.manager.free(),
+            hardware: self.hardware.changed(),
         };
-        let resp: HeartbeatResponse = call(client, "/v1/agent/heartbeat", &beat).await?;
+        let resp: HeartbeatResponse = match call(client, "/v1/agent/heartbeat", &beat).await {
+            Ok(r) => r,
+            Err(e) => {
+                if beat.hardware.is_some() {
+                    self.hardware.reset();
+                }
+                return Err(e);
+            }
+        };
+        self.hardware.ask(resp.benchmark);
         self.allow(proof, &resp.trusted);
         self.manager.converge(resp.desired);
         Ok(resp.heartbeat_interval_secs)

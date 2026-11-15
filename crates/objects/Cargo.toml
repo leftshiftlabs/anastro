@@ -9,6 +9,7 @@ publish.workspace = true
 anastro-config.workspace = true
 anastro-dwfs-engine.workspace = true
 anastro-db.workspace = true
+anastro-hardware.workspace = true
 anastro-iroh-transport.workspace = true
 anastro-objstore.workspace = true
 anyhow.workspace = true

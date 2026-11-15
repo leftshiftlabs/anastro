@@ -7,6 +7,7 @@ mod alerts;
 mod backup;
 mod config;
 mod etcd;
+mod hardware;
 pub mod install;
 pub mod maintenance;
 pub mod operations;
@@ -75,6 +76,9 @@ pub struct NodeState {
     pub bootstrap_admin: Option<std::path::PathBuf>,
     /// What `spawn_alerts` last found.
     pub alerts: Arc<std::sync::Mutex<Vec<anastro_api_types::Alert>>>,
+    /// The node's hardware report (§2.4); set when `machined` manages the
+    /// node.
+    pub hardware: Option<Arc<anastro_hardware::Collector>>,
 }
 
 impl NodeState {
@@ -89,6 +93,7 @@ impl NodeState {
 pub fn router() -> OpenApiRouter<NodeState> {
     OpenApiRouter::with_openapi(NodeDoc::openapi())
         .merge(system::router())
+        .merge(hardware::router())
         .merge(config::router())
         .merge(etcd::router())
         .merge(backup::router())

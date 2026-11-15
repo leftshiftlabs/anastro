@@ -57,6 +57,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"bash", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("benchmark_node:cluster:operator")
+permit (principal in Role::"cluster:operator", action == Action::"benchmark_node", resource);
+
 @id("bind_secret:project:owner")
 permit (principal, action == Action::"bind_secret", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
@@ -348,6 +351,9 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"get_mcp_server", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("get_node_hardware:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"get_node_hardware", resource);
+
 @id("get_op_item:org:member")
 permit (principal, action == Action::"get_op_item", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
@@ -522,6 +528,9 @@ when { principal is User || principal is ServiceAccount };
 @id("list_mcp_servers:org:viewer")
 permit (principal, action == Action::"list_mcp_servers", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
+
+@id("list_node_hardware:cluster:viewer")
+permit (principal in Role::"cluster:viewer", action == Action::"list_node_hardware", resource);
 
 @id("list_nodes:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"list_nodes", resource);

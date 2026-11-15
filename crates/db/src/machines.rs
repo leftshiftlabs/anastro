@@ -1142,6 +1142,7 @@ pub async fn heartbeat(
         desired,
         trusted,
         heartbeat_interval_secs: interval_secs,
+        benchmark: None,
     }))
 }
 

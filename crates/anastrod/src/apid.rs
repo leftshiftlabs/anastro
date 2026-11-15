@@ -101,6 +101,15 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_NODE_ID_FILE")]
     node_id_file: Option<PathBuf>,
 
+    /// `machined`'s hardware report for this node, published to the
+    /// database (§2.4).
+    #[arg(long, env = "ANASTRO_HARDWARE_REPORT", default_value = anastro_hardware::REPORT)]
+    hardware_report: PathBuf,
+
+    /// Where a benchmark asked of this node is passed to `machined`.
+    #[arg(long, env = "ANASTRO_HARDWARE_REQUEST", default_value = anastro_hardware::APID_REQUEST)]
+    hardware_request: PathBuf,
+
     /// Write every enrolled endpoint and who it is here, for `machined` (§11.4).
     #[arg(long, env = "ANASTRO_IDENTITIES_FILE")]
     identities_file: Option<PathBuf>,
@@ -415,6 +424,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     if let Some(db) = &db {
         if let (Some(name), Some(id_file)) = (&args.node_name, &args.node_id_file) {
             crate::enrollment::register_node(db.clone(), name.clone(), id_file.clone());
+        }
+        if let Some(name) = &args.node_name {
+            tokio::spawn(anastro_db::hardware::publish_loop(
+                db.clone(),
+                Some(name.clone()),
+                args.hardware_report.clone(),
+                args.hardware_request.clone(),
+            ));
         }
         crate::enrollment::follow(crate::enrollment::Follow {
             db: db.clone(),
