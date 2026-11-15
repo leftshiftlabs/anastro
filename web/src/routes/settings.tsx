@@ -54,7 +54,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectGroup, SelectGroupLabel, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { ConnectPhone } from "@/components/connect-phone";
 import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
@@ -121,8 +121,8 @@ export function SettingsLayout() {
         <div className="overflow-y-auto p-2">
           <SettingsSearch>
             <div className="flex flex-col gap-4">
-              <NavGroup heading="You" pages={personal} />
-              <NavGroup heading={org ? org.name : "Organization"} pages={organization} />
+              <NavGroup heading="User" pages={personal} />
+              <NavGroup heading="Organization" detail={org?.name} pages={organization} />
             </div>
           </SettingsSearch>
         </div>
@@ -134,10 +134,13 @@ export function SettingsLayout() {
   );
 }
 
-function NavGroup({ heading, pages }: { heading: string; pages: Page[] }) {
+function NavGroup({ heading, detail, pages }: { heading: string; detail?: string; pages: Page[] }) {
   return (
     <div className="flex flex-col gap-0.5">
-      <h2 className="truncate px-2 pb-1 text-xs font-medium text-muted-foreground/80 max-md:sr-only">{heading}</h2>
+      <h2 className="truncate px-2 pb-1 text-xs font-medium text-muted-foreground/80 max-md:sr-only">
+        {heading}
+        {detail && <span className="font-normal text-muted-foreground/60"> · {detail}</span>}
+      </h2>
       {pages.map(({ to, title, icon: Icon }) => (
         <Link
           key={to}
@@ -157,9 +160,13 @@ function NavGroup({ heading, pages }: { heading: string; pages: Page[] }) {
 /** A settings page: its title in the top bar, its sections below. */
 export function SettingsPage({ title, children }: { title: string; children: React.ReactNode }) {
   const compact = useCompact();
+  const { org } = useCurrent();
+  const path = useLocation({ select: (location) => location.pathname.replace(/\/$/, "") });
+  const orgPage = organization.some((page) => page.to === path);
+  const scope = orgPage ? (org ? `Organization · ${org.name}` : "Organization") : "User";
   return (
     <>
-      <PageHeader title={compact ? <MobileSettingsSection /> : title} titleLabel={title} />
+      <PageHeader title={compact ? <MobileSettingsSection /> : title} titleLabel={title} context={scope} />
       <PageBody>{children}</PageBody>
     </>
   );
@@ -169,7 +176,12 @@ export function SettingsPage({ title, children }: { title: string; children: Rea
 function MobileSettingsSection() {
   const path = useLocation({ select: (location) => location.pathname.replace(/\/$/, "") });
   const navigate = useNavigate();
+  const { org } = useCurrent();
   const pages = [...personal, ...organization];
+  const groups: [string, Page[]][] = [
+    ["User", personal],
+    [org ? `Organization · ${org.name}` : "Organization", organization],
+  ];
   return (
     <Select
       value={path}
@@ -180,7 +192,12 @@ function MobileSettingsSection() {
         <SelectValue />
       </SelectTrigger>
       <SelectPopup alignItemWithTrigger={false}>
-        {pages.map((page) => <SelectItem key={page.to} value={page.to}>{page.title}</SelectItem>)}
+        {groups.map(([label, list]) => (
+          <SelectGroup key={label}>
+            <SelectGroupLabel>{label}</SelectGroupLabel>
+            {list.map((page) => <SelectItem key={page.to} value={page.to}>{page.title}</SelectItem>)}
+          </SelectGroup>
+        ))}
       </SelectPopup>
     </Select>
   );
