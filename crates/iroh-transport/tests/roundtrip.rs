@@ -127,6 +127,34 @@ async fn objects_alpn_rejects_unknown_peers_before_http() {
 }
 
 #[tokio::test]
+async fn a_node_reaches_a_peer_it_does_not_enroll() {
+    // A worker enrolls only the operators, yet dials storage nodes' gateways.
+    let worker = SecretKey::generate();
+    let gateway_enrolled = Enrolled::fixed([worker.public()]);
+    let gateway = bind(
+        SecretKey::generate(),
+        &Options {
+            enrolled: Some(gateway_enrolled.clone()),
+            ..local()
+        },
+    )
+    .await
+    .unwrap();
+    let addr = direct(&gateway);
+    let router = serve(gateway, api(), Some(gateway_enrolled));
+
+    let worker_opts = Options {
+        enrolled: Some(Enrolled::fixed([SecretKey::generate().public()])),
+        ..local()
+    };
+    assert_eq!(
+        whoami(worker.clone(), &worker_opts, addr).await.unwrap(),
+        worker.public().to_string()
+    );
+    router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn revoking_a_peer_closes_its_live_connection() {
     let dir = tempdir();
     let file = dir.join("enrolled");

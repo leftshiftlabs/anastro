@@ -30,7 +30,7 @@ use http_body_util::BodyExt;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh::RelayMap;
 use iroh::endpoint::{
-    AfterHandshakeOutcome, Builder, Connection, EndpointHooks, RelayMode, VarInt, presets,
+    AfterHandshakeOutcome, Builder, Connection, EndpointHooks, RelayMode, Side, VarInt, presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 #[cfg(unix)]
@@ -254,7 +254,10 @@ struct RequireEnrolled(Enrolled);
 impl EndpointHooks for RequireEnrolled {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
         let id = conn.remote_id();
-        if self.0.contains(&id) || open_alpn(conn.alpn()) {
+        // A connection this node dialed reaches the peer it chose; the peer
+        // checks enrollment on its own side. Workers enroll nobody but the
+        // operators, yet dial storage nodes' gateways.
+        if conn.side() == Side::Client || self.0.contains(&id) || open_alpn(conn.alpn()) {
             AfterHandshakeOutcome::accept()
         } else {
             tracing::info!(peer = %id.fmt_short(), "rejected unenrolled iroh peer");
