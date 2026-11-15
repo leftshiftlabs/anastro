@@ -184,6 +184,23 @@ pub async fn take_state(
     .await
 }
 
+/// A state's user, org and when it was made, leaving it to be taken.
+pub async fn peek_state(
+    db: &Db,
+    hash: &[u8],
+    purpose: Purpose,
+) -> Result<Option<(Uuid, Option<Uuid>, OffsetDateTime)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select user_id, org_id, created_at from integrations.github_states \
+         where state_hash = $1 and purpose = $2 and expires_at > now()",
+    )
+    .bind(hash)
+    .bind(purpose.as_str())
+    .fetch_optional(&mut *conn)
+    .await
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Installation {
     pub id: i64,

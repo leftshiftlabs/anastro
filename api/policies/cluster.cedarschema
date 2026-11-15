@@ -225,6 +225,7 @@ action "attach_machine",
 };
 
 action "add_mcp_server",
+  "claim_github_installations",
   "connect_onepassword",
   "create_invite",
   "create_org_service_account",

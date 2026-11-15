@@ -2574,6 +2574,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/orgs/{org}/github/installations/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish an install whose redirect didn't come back (§19.1): GitHub sends
+         *     it to one fixed setup URL, which the desktop and phone apps and a local
+         *     `anastroctl ui` can't be. With the install's state, link the
+         *     installations made since it began that the caller's own GitHub account
+         *     can reach; their GitHub access, not the browser, vouches for them.
+         */
+        post: operations["claim_github_installations"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs/{org}/github/installations/{installation}": {
         parameters: {
             query?: never;
@@ -4376,6 +4399,12 @@ export interface components {
             github_org?: string | null;
             name?: string | null;
             /**
+             * @description Let any GitHub account install it, not only its owner: a user's app
+             *     can then reach their organizations' repositories too. Installing it
+             *     still links nothing to an org without the install's state.
+             */
+            public?: boolean;
+            /**
              * @description Where GitHub sends the browser back with `code` and `state` (the UI,
              *     or `anastroctl`'s loopback listener).
              */
@@ -4645,6 +4674,17 @@ export interface components {
          * @enum {string}
          */
         ChecksState: "pending" | "success" | "failure";
+        /** @description Finish an install without GitHub's redirect: the `state` it started with. */
+        ClaimInstallations: {
+            state: string;
+        };
+        /**
+         * @description What a claim linked: installations made since the install began that the
+         *     caller's GitHub account can reach. Empty while GitHub has none yet.
+         */
+        ClaimedInstallations: {
+            linked: components["schemas"]["GithubInstallation"][];
+        };
         /** @description A node as a client file names it (§5.5). */
         ClientNode: {
             name: string;
@@ -11469,46 +11509,6 @@ export interface operations {
             };
         };
     };
-    checkpoint_machine: {
-        parameters: {
-            query?: never;
-            header?: {
-                /** @description `<conversation>/<task>`: the thread entry the snapshot links (thread tokens only) */
-                "X-Anastro-Thread-Entry"?: string | null;
-            };
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Checkpoint"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description No workspace, the machine is starting or going, or its lease was fenced */
-            409: {
     machine_browser_page: {
         parameters: {
             query?: never;
@@ -11564,6 +11564,46 @@ export interface operations {
             };
         };
     };
+    checkpoint_machine: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description `<conversation>/<task>`: the thread entry the snapshot links (thread tokens only) */
+                "X-Anastro-Thread-Entry"?: string | null;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Checkpoint"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No workspace, the machine is starting or going, or its lease was fenced */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13339,6 +13379,58 @@ export interface operations {
                 };
             };
             /** @description Another org has it */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    claim_github_installations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimInstallations"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaimedInstallations"];
+                };
+            };
+            /** @description Unknown or expired state */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No linked GitHub account */
             409: {
                 headers: {
                     [name: string]: unknown;

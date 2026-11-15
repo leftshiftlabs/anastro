@@ -43,6 +43,11 @@ pub struct AppManifestRequest {
     /// Ask for administration: write, so Anastro can set up branch rulesets.
     #[serde(default)]
     pub administration: bool,
+    /// Let any GitHub account install it, not only its owner: a user's app
+    /// can then reach their organizations' repositories too. Installing it
+    /// still links nothing to an org without the install's state.
+    #[serde(default)]
+    pub public: bool,
     /// The UI's origin, when the UI starts the flow: GitHub sends installs
     /// and users' account links back to its GitHub settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +113,19 @@ pub struct LinkInstallation {
     pub installation_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+}
+
+/// Finish an install without GitHub's redirect: the `state` it started with.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ClaimInstallations {
+    pub state: String,
+}
+
+/// What a claim linked: installations made since the install began that the
+/// caller's GitHub account can reach. Empty while GitHub has none yet.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ClaimedInstallations {
+    pub linked: Vec<GithubInstallation>,
 }
 
 /// A repository a project uses (§19.1).

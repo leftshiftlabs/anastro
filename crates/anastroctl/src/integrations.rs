@@ -74,6 +74,10 @@ pub enum AppCmd {
         /// Ask for administration: write, for branch rulesets (§19.2).
         #[arg(long)]
         administration: bool,
+        /// Let other GitHub accounts install it, such as your organizations
+        /// when the app is yours.
+        #[arg(long)]
+        public: bool,
     },
     /// Register an app made by hand.
     Import {
@@ -457,6 +461,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                     github_org,
                     name,
                     administration,
+                    public,
                 },
         } => {
             let (listener, port) = local_listener().await?;
@@ -470,6 +475,7 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                         "github_org": github_org,
                         "name": name,
                         "administration": administration,
+                        "public": public,
                     })),
                 )
                 .await?;

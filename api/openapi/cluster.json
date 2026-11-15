@@ -8076,6 +8076,83 @@
         ]
       }
     },
+    "/v1/orgs/{org}/github/installations/claim": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Finish an install whose redirect didn't come back (§19.1): GitHub sends\nit to one fixed setup URL, which the desktop and phone apps and a local\n`anastroctl ui` can't be. With the install's state, link the\ninstallations made since it began that the caller's own GitHub account\ncan reach; their GitHub access, not the browser, vouches for them.",
+        "operationId": "claim_github_installations",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimInstallations"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimedInstallations"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown or expired state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No linked GitHub account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
     "/v1/orgs/{org}/github/installations/{installation}": {
       "delete": {
         "tags": [
@@ -15255,6 +15332,10 @@
               "null"
             ]
           },
+          "public": {
+            "type": "boolean",
+            "description": "Let any GitHub account install it, not only its owner: a user's app\ncan then reach their organizations' repositories too. Installing it\nstill links nothing to an org without the install's state."
+          },
           "redirect_url": {
             "type": "string",
             "description": "Where GitHub sends the browser back with `code` and `state` (the UI,\nor `anastroctl`'s loopback listener)."
@@ -15955,6 +16036,33 @@
           "success",
           "failure"
         ]
+      },
+      "ClaimInstallations": {
+        "type": "object",
+        "description": "Finish an install without GitHub's redirect: the `state` it started with.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "ClaimedInstallations": {
+        "type": "object",
+        "description": "What a claim linked: installations made since the install began that the\ncaller's GitHub account can reach. Empty while GitHub has none yet.",
+        "required": [
+          "linked"
+        ],
+        "properties": {
+          "linked": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GithubInstallation"
+            }
+          }
+        }
       },
       "ClientNode": {
         "type": "object",

@@ -149,6 +149,8 @@ pub struct Installation {
     pub permissions: Value,
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub suspended_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub created_at: Option<OffsetDateTime>,
 }
 
 /// A repository an installation covers.
@@ -236,6 +238,7 @@ pub fn manifest(
     public_url: Option<&str>,
     ui_url: Option<&str>,
     administration: bool,
+    public: bool,
 ) -> Value {
     let mut permissions = json!({
         "contents": "write",
@@ -252,7 +255,7 @@ pub fn manifest(
         "name": name,
         "url": url,
         "redirect_url": redirect_url,
-        "public": false,
+        "public": public,
         "request_oauth_on_install": false,
         "default_permissions": permissions,
         "default_events": [],
@@ -284,16 +287,31 @@ pub fn manifest(
     if let Some(ui) = ui_url {
         // The UI's GitHub settings finish installs: at the UI's own
         // hostname, ahead of `apid`'s setup page; on localhost only without
-        // a public hostname, as other admins' UIs are elsewhere. Its account
-        // settings finish account links.
+        // a public hostname, as other admins' UIs are elsewhere. Never at a
+        // local proxy's (`anastroctl ui`, the desktop and phone apps): its
+        // hostname and port last one launch, and other browsers can't use
+        // it. Their installs finish when the UI is back in front (claim).
+        // Its account settings finish account links.
         let ui = ui.trim_end_matches('/');
-        if ui.starts_with("https://") || public_url.is_none() {
+        if !local_proxy(ui) && (ui.starts_with("https://") || public_url.is_none()) {
             m["setup_url"] = json!(format!("{ui}/settings/github"));
         }
         callbacks.push(json!(format!("{ui}/settings")));
     }
     m["callback_urls"] = json!(callbacks);
     m
+}
+
+/// Whether `origin` is a local proxy's: `http://<nonce>.anastro.localhost:<port>`.
+fn local_proxy(origin: &str) -> bool {
+    let authority = origin
+        .split_once("://")
+        .map_or(origin, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+    host.to_ascii_lowercase().ends_with(".anastro.localhost")
 }
 
 /// Whether `signature` (`X-Hub-Signature-256`, `sha256=<hex>`) is the
@@ -437,6 +455,29 @@ impl Github {
                 .await?;
             let last = batch.len() < 100;
             out.extend(batch);
+            if last {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The app's installations the user behind `token` can reach on GitHub.
+    pub async fn user_installations(&self, token: &str) -> Result<Vec<Installation>> {
+        #[derive(Deserialize)]
+        struct Page {
+            installations: Vec<Installation>,
+        }
+        let mut out = Vec::new();
+        for page in 1.. {
+            let batch: Page = self
+                .get(
+                    &format!("/user/installations?per_page=100&page={page}"),
+                    Auth::Token(token),
+                )
+                .await?;
+            let last = batch.installations.len() < 100;
+            out.extend(batch.installations);
             if last {
                 break;
             }
@@ -767,8 +808,10 @@ mod tests {
             None,
             None,
             false,
+            false,
         );
         assert!(cli.get("setup_url").is_none());
+        assert_eq!(cli["public"], false);
         assert_eq!(
             cli["callback_urls"],
             json!(["http://127.0.0.1/callback", "anastro://github/callback"])
@@ -780,10 +823,35 @@ mod tests {
             None,
             Some("http://localhost:7480"),
             false,
+            true,
         );
         assert_eq!(ui["setup_url"], "http://localhost:7480/settings/github");
         assert_eq!(ui["callback_urls"][2], "http://localhost:7480/settings");
         assert_eq!(ui["hook_attributes"]["active"], false);
+        assert_eq!(ui["public"], true);
+        let app = manifest(
+            "A",
+            "https://github.com",
+            "http://127.0.0.1:9/callback",
+            None,
+            Some("http://0123456789abcdef0123456789abcdef.anastro.localhost:55583"),
+            false,
+            false,
+        );
+        assert!(app.get("setup_url").is_none());
+        let public = manifest(
+            "A",
+            "https://anastro.example",
+            "http://127.0.0.1:9/callback",
+            Some("https://anastro.example"),
+            Some("http://0123456789abcdef0123456789abcdef.anastro.localhost:55583/"),
+            false,
+            false,
+        );
+        assert_eq!(
+            public["setup_url"],
+            "https://anastro.example/v1/integrations/github/setup"
+        );
     }
 
     #[test]

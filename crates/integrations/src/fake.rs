@@ -67,6 +67,8 @@ pub struct GithubState {
     /// Answer `/user/emails` as GitHub does when the app lacks "Email
     /// addresses: read".
     pub emails_refused: bool,
+    /// The installations `/user/installations` lists, if not every one.
+    pub user_installations: Option<Vec<u64>>,
 }
 
 /// A pull request and what GitHub lists of it.
@@ -153,6 +155,7 @@ impl FakeGithub {
             .route("/login/oauth/access_token", post(oauth))
             .route("/user", get(user))
             .route("/user/emails", get(user_emails))
+            .route("/user/installations", get(user_installations))
             .with_state(state.clone());
         Self {
             url: serve(router).await,
@@ -173,6 +176,9 @@ impl FakeGithub {
                 "suspended_at": null,
                 "app_id": APP_ID,
                 "target_type": "Organization",
+                "created_at": OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
             }),
         );
         for r in repos {
@@ -438,6 +444,28 @@ async fn user(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> Respons
         || json!({ "login": "alice-gh", "id": 583231, "name": "Alice Liddell", "type": "User" }),
     );
     Json(user).into_response()
+}
+
+async fn user_installations(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> Response {
+    if bearer(&h) != "ghu_usertoken" {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Bad credentials" })),
+        )
+            .into_response();
+    }
+    let s = s.lock().unwrap();
+    let list: Vec<Value> = s
+        .installations
+        .iter()
+        .filter(|(id, _)| {
+            s.user_installations
+                .as_ref()
+                .is_none_or(|ids| ids.contains(id))
+        })
+        .map(|(_, i)| i.clone())
+        .collect();
+    Json(json!({ "total_count": list.len(), "installations": list })).into_response()
 }
 
 async fn user_emails(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderMap) -> Response {

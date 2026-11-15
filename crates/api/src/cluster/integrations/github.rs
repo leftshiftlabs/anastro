@@ -8,9 +8,9 @@ use std::sync::Arc;
 use anastro_api_types::Problem;
 use anastro_api_types::integrations::{
     AddRepo, AppConversion, AppManifest, AppManifestRequest, AuthorizeRequest, AuthorizeUrl,
-    AvailableRepo, CommitSigning, GitAuthor, GitCommitter, GitSettings, GithubApp,
-    GithubCommitEmail, GithubInstallation, GithubUserLink, ImportApp, InstallUrl, LinkInstallation,
-    LinkUser, ProjectRepo, UpdateGithubUser,
+    AvailableRepo, ClaimInstallations, ClaimedInstallations, CommitSigning, GitAuthor,
+    GitCommitter, GitSettings, GithubApp, GithubCommitEmail, GithubInstallation, GithubUserLink,
+    ImportApp, InstallUrl, LinkInstallation, LinkUser, ProjectRepo, UpdateGithubUser,
 };
 use anastro_db::Db;
 use anastro_db::integrations::{self as store, MachineContext, Purpose};
@@ -50,6 +50,7 @@ pub fn router() -> OpenApiRouter<AppState> {
             link_github_installation
         ))
         .routes(routes!(unlink_github_installation))
+        .routes(routes!(claim_github_installations))
         .routes(routes!(install_github_app))
         .routes(routes!(list_project_repos, add_project_repo))
         .routes(routes!(list_available_repos))
@@ -245,6 +246,7 @@ async fn start_github_app_manifest(
         i.public_url.as_deref(),
         req.ui_url.as_deref(),
         req.administration,
+        req.public,
     );
     Ok(Json(AppManifest {
         post_url: api.new_app_url(req.github_org.as_deref(), &state_text),
@@ -500,6 +502,84 @@ async fn link_github_installation(
         ));
     }
     Ok(Json(link(i, db, req.installation_id, org.id, me).await?))
+}
+
+/// Finish an install whose redirect didn't come back (§19.1): GitHub sends
+/// it to one fixed setup URL, which the desktop and phone apps and a local
+/// `anastroctl ui` can't be. With the install's state, link the
+/// installations made since it began that the caller's own GitHub account
+/// can reach; their GitHub access, not the browser, vouches for them.
+#[utoipa::path(
+    post,
+    path = "/v1/orgs/{org}/github/installations/claim",
+    tag = "integrations",
+    operation_id = "claim_github_installations",
+    extensions(
+        ("x-roles" = json!(["org:admin"])),
+        ("x-resource" = json!({ "kind": "org", "path": "org" })),
+    ),
+    params(("org" = String, Path, description = "Org ID or name")),
+    request_body = ClaimInstallations,
+    responses(
+        (status = 200, body = ClaimedInstallations),
+        (status = 400, description = "Unknown or expired state", body = Problem),
+        (status = 403, body = Problem),
+        (status = 409, description = "No linked GitHub account", body = Problem),
+    )
+)]
+async fn claim_github_installations(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(org): Extension<Resource>,
+    Json(req): Json<ClaimInstallations>,
+) -> Result<Json<ClaimedInstallations>, ApiError> {
+    let (i, db) = integrations(&state)?;
+    let me = user(&principal)?;
+    let hash = state_hash(&req.state);
+    let Some((by, Some(for_org), began)) = store::peek_state(db, &hash, Purpose::Install).await?
+    else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown or expired state: install again",
+        ));
+    };
+    if by != me || for_org != org.id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "that install was started by someone else or for another org",
+        ));
+    }
+    let app = i.app(db).await?;
+    let Some((token, _)) = user_token_and_login(i, db, &app, me).await? else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "link your GitHub account in Settings → Account so Anastro can find the installation, or have a cluster admin link it",
+        ));
+    };
+    let reachable = i
+        .github()?
+        .api
+        .user_installations(&token)
+        .await
+        .map_err(github_error)?;
+    // GitHub's clock and ours may differ a little.
+    let since = began - time::Duration::minutes(5);
+    let mut linked = Vec::new();
+    for inst in reachable {
+        let id = inst.id as i64;
+        if !inst.created_at.is_some_and(|t| t >= since)
+            || store::installation(db, id)
+                .await?
+                .is_some_and(|r| r.org_id.is_some())
+        {
+            continue;
+        }
+        linked.push(link(i, db, id, org.id, me).await?);
+    }
+    if !linked.is_empty() {
+        store::take_state(db, &hash, Purpose::Install).await?;
+    }
+    Ok(Json(ClaimedInstallations { linked }))
 }
 
 /// Unlink an installation: the org's projects lose its repositories.

@@ -899,6 +899,84 @@ impl Cluster {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn installs_finish_without_the_setup_redirect(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    let claim = format!("/v1/orgs/{}/github/installations/claim", c.org);
+    let i = c
+        .ok(
+            Method::POST,
+            &format!("/v1/orgs/{}/github/install", c.org),
+            c.alice,
+            None,
+        )
+        .await;
+    let state = json!({ "state": i["state"] });
+
+    // Alice's GitHub account vouches for what she installed.
+    let (status, body) = c
+        .call(Method::POST, &claim, c.alice, Some(state.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let a = c
+        .ok(
+            Method::POST,
+            "/v1/integrations/github/user/authorize",
+            c.alice,
+            Some(json!({})),
+        )
+        .await;
+    c.ok(
+        Method::POST,
+        "/v1/integrations/github/user",
+        c.alice,
+        Some(json!({ "code": "user-code", "state": a["state"] })),
+    )
+    .await;
+
+    // Back before GitHub has it: nothing yet, and the state keeps.
+    let v = c
+        .ok(Method::POST, &claim, c.alice, Some(state.clone()))
+        .await;
+    assert_eq!(v["linked"], json!([]));
+
+    // Only an installation made since the install began, that her account
+    // reaches and no org has.
+    c.github.install(78, "acme-labs", &["acme-labs/site"]);
+    c.github.install(79, "older", &["older/x"]);
+    c.github.install(80, "strangers", &["strangers/y"]);
+    {
+        let mut s = c.github.state.lock().unwrap();
+        s.installations.get_mut(&79).unwrap()["created_at"] = json!("2020-01-01T00:00:00Z");
+        s.user_installations = Some(vec![77, 78, 79]);
+    }
+    let v = c
+        .ok(Method::POST, &claim, c.alice, Some(state.clone()))
+        .await;
+    let linked: Vec<_> = v["linked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].clone())
+        .collect();
+    assert_eq!(linked, [json!(78)]);
+    assert_eq!(v["linked"][0]["org"], json!(c.org));
+
+    // Linking spends the state.
+    let (status, _) = c.call(Method::POST, &claim, c.alice, Some(state)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &claim,
+            c.bob.1,
+            Some(json!({ "state": "made-up" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "org admins only");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn commit_emails(pool: PgPool) {
     const NOREPLY: &str = "583231+alice-gh@users.noreply.github.com";
     let c = Cluster::new(pool).await;

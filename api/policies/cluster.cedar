@@ -92,6 +92,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"checkpoint_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("claim_github_installations:org:admin")
+permit (principal, action == Action::"claim_github_installations", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
 @id("clear_thread:project:editor")
 permit (principal, action == Action::"clear_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -666,10 +670,6 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"machine_browser", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
-@id("machine_diff:project:viewer")
-permit (principal, action == Action::"machine_diff", resource)
-when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
-
 @id("machine_browser_page:project:editor")
 permit (principal, action == Action::"machine_browser_page", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -677,6 +677,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("machine_browser_page:thread:project:editor")
 permit (principal is Thread, action == Action::"machine_browser_page", resource)
 when { resource has project_editor && principal in resource.project_editor };
+
+@id("machine_diff:project:viewer")
+permit (principal, action == Action::"machine_diff", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("machine_diff:thread:project:viewer")
 permit (principal is Thread, action == Action::"machine_diff", resource)
