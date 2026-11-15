@@ -11,7 +11,7 @@ mod denied;
 #[cfg(unix)]
 mod dial;
 mod enrolled;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod key_file;
 mod relay;
 
@@ -115,23 +115,23 @@ pub fn parse_ticket(ticket: &str) -> anyhow::Result<EndpointAddr> {
 /// Read a 32-byte secret key, creating it (mode 0600) if missing. The key is the
 /// node's identity, so a damaged file is an error rather than silently replaced.
 pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     return key_file::load_or_create(path);
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = path;
-        anyhow::bail!("secure private-key storage is unsupported on this platform")
+        anyhow::bail!("secure private-key storage is supported only on Linux and macOS")
     }
 }
 
 /// Read an existing 32-byte secret key without creating one.
 pub fn load_key(path: &Path) -> anyhow::Result<SecretKey> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     return key_file::load(path);
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = path;
-        anyhow::bail!("secure private-key storage is unsupported on this platform")
+        anyhow::bail!("secure private-key storage is supported only on Linux and macOS")
     }
 }
 
@@ -508,6 +508,22 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn private_key_storage_fails_closed_before_filesystem_access() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("missing/private.key");
+
+        let create_error = load_or_create_key(&path).unwrap_err().to_string();
+        let load_error = load_key(&path).unwrap_err().to_string();
+        assert_eq!(
+            create_error,
+            "secure private-key storage is supported only on Linux and macOS"
+        );
+        assert_eq!(load_error, create_error);
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
 
     #[test]
     fn tickets_round_trip() {

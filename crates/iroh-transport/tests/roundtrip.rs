@@ -267,6 +267,7 @@ async fn relays_admit_vouched_for_endpoints() {
     relay.shutdown().await.unwrap();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn keys_persist_and_damaged_keys_are_refused() {
     let dir = tempdir();

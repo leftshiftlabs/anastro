@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 
 use anastro_api_types::{
@@ -85,6 +85,9 @@ const MAX_RELEASE_MANIFEST_BYTES: usize = 1 << 20;
 const MAX_RELEASE_SECURITY_BYTES: usize = 1 << 20;
 const MAX_RELEASE_STORE_BYTES: u64 = 64 << 30;
 const MAX_RELEASE_VERITY_BYTES: u64 = 64 << 20;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const RELEASE_SIGNING_UNSUPPORTED: &str =
+    "secure release signature publication is supported only on Linux and macOS";
 
 #[cfg(test)]
 pub fn sign_release(
@@ -93,9 +96,17 @@ pub fn sign_release(
     secure_boot_certificate: &Path,
     pcr_public_key: &Path,
 ) -> anyhow::Result<()> {
-    sign_release_with(key, dir, secure_boot_certificate, pcr_public_key, |_, _| {
-        Ok(())
-    })
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        sign_release_with(key, dir, secure_boot_certificate, pcr_public_key, |_, _| {
+            Ok(())
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (key, dir, secure_boot_certificate, pcr_public_key);
+        bail!(RELEASE_SIGNING_UNSUPPORTED)
+    }
 }
 
 /// Load the operator key only after the release publication lock is held, then
@@ -106,7 +117,7 @@ pub fn sign_release_from_operator_key(
     secure_boot_certificate: &Path,
     pcr_public_key: &Path,
 ) -> anyhow::Result<()> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (
             operator_key_path,
@@ -114,9 +125,9 @@ pub fn sign_release_from_operator_key(
             secure_boot_certificate,
             pcr_public_key,
         );
-        bail!("secure release signature publication is unsupported on this platform")
+        bail!(RELEASE_SIGNING_UNSUPPORTED)
     }
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let mut now = std::time::Instant::now;
         let mut wait = |duration| {
@@ -135,6 +146,7 @@ pub fn sign_release_from_operator_key(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 enum ReleaseSignPoint {
     DirectoryOpened,
@@ -143,7 +155,7 @@ enum ReleaseSignPoint {
     BeforePublication,
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn sign_release_with<F>(
     key: &SecretKey,
     dir: &Path,
@@ -154,18 +166,6 @@ fn sign_release_with<F>(
 where
     F: FnMut(ReleaseSignPoint, &str) -> anyhow::Result<()>,
 {
-    #[cfg(not(unix))]
-    {
-        let _ = (
-            key,
-            dir,
-            secure_boot_certificate,
-            pcr_public_key,
-            &mut checkpoint,
-        );
-        bail!("secure release signature publication is unsupported on this platform")
-    }
-    #[cfg(unix)]
     sign_release_unix(
         key,
         dir,
@@ -175,7 +175,7 @@ where
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn sign_release_unix<F>(
     key: &SecretKey,
     dir: &Path,
@@ -199,7 +199,7 @@ where
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sign_release_from_operator_key_unix_with<N, W>(
     operator_key_path: &Path,
     dir: &Path,
@@ -232,7 +232,7 @@ where
     result
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sign_release_locked<F>(
     key: &SecretKey,
     dir: &Path,
@@ -426,22 +426,22 @@ fn release_partition_name(name: &str, version: &str, kind: &str) -> bool {
     uuid::Uuid::parse_str(uuid).is_ok_and(|parsed| parsed.hyphenated().to_string().as_str() == uuid)
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RELEASE_SIGNATURE_FILE: &str = "SHA256SUMS.sig";
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RELEASE_SIGNATURE_TEMP_PREFIX: &str = ".SHA256SUMS.sig.";
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RELEASE_SIGNATURE_STAGED_FILE: &str = "signature";
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RELEASE_PUBLICATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RELEASE_PUBLICATION_LOCK_INITIAL_RETRY: std::time::Duration =
     std::time::Duration::from_millis(10);
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RELEASE_PUBLICATION_LOCK_MAX_RETRY: std::time::Duration =
     std::time::Duration::from_millis(100);
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReleasePublicationPoint {
     TemporaryCreated,
@@ -457,18 +457,20 @@ enum ReleasePublicationPoint {
 /// A release directory held open across validation and signature publication.
 /// All output mutations are relative to this descriptor, so replacing `path`
 /// cannot redirect the write through a symlink or into another directory.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ReleaseDirectory {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     path: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     directory: std::os::fd::OwnedFd,
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     opened: rustix::fs::Stat,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ReleaseDirectory {
     fn open(path: &Path) -> anyhow::Result<Self> {
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use rustix::fs::{Mode, OFlags};
 
@@ -486,14 +488,9 @@ impl ReleaseDirectory {
                 opened,
             })
         }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            bail!("secure release signature publication is unsupported on this platform")
-        }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn open_input(&self, name: &str) -> anyhow::Result<ReleaseInput> {
         use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
@@ -532,7 +529,7 @@ impl ReleaseDirectory {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ensure_snapshot_current<'a>(
         &self,
         sums: &ReleaseInput,
@@ -543,7 +540,7 @@ impl ReleaseDirectory {
         self.ensure_inputs_current(sums, artifacts)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ensure_inputs_current<'a>(
         &self,
         sums: &ReleaseInput,
@@ -562,7 +559,7 @@ impl ReleaseDirectory {
         self.install_signature_with(contents, || Ok(()))
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn install_signature_with<F>(&self, contents: &[u8], before_commit: F) -> anyhow::Result<()>
     where
         F: FnOnce() -> anyhow::Result<()>,
@@ -570,7 +567,7 @@ impl ReleaseDirectory {
         self.install_signature_checkpointed(contents, before_commit, |_, _| Ok(()))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn install_signature_while_locked<F>(
         &self,
         contents: &[u8],
@@ -582,7 +579,7 @@ impl ReleaseDirectory {
         self.install_signature_checkpointed_while_locked(contents, before_commit, |_, _| Ok(()))
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn install_signature_checkpointed<F, C>(
         &self,
         contents: &[u8],
@@ -597,7 +594,7 @@ impl ReleaseDirectory {
         self.install_signature_checkpointed_while_locked(contents, before_commit, checkpoint)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn install_signature_checkpointed_while_locked<F, C>(
         &self,
         contents: &[u8],
@@ -769,16 +766,7 @@ impl ReleaseDirectory {
         })()
     }
 
-    #[cfg(not(unix))]
-    fn install_signature_with<F>(&self, contents: &[u8], before_commit: F) -> anyhow::Result<()>
-    where
-        F: FnOnce() -> anyhow::Result<()>,
-    {
-        let _ = (self, contents, before_commit);
-        bail!("secure release signature publication is unsupported on this platform")
-    }
-
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn create_staging(&self) -> anyhow::Result<ReleaseSignatureStaging<'_>> {
         use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
@@ -833,7 +821,7 @@ impl ReleaseDirectory {
         bail!("could not create a unique release signature staging directory")
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn lock_publication(&self) -> anyhow::Result<ReleasePublicationLock> {
         let mut now = std::time::Instant::now;
         let mut wait = |duration| {
@@ -843,7 +831,7 @@ impl ReleaseDirectory {
         self.lock_publication_with(RELEASE_PUBLICATION_LOCK_TIMEOUT, &mut now, &mut wait)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn lock_publication_with<N, W>(
         &self,
         timeout: std::time::Duration,
@@ -911,7 +899,7 @@ impl ReleaseDirectory {
         Ok(ReleasePublicationLock { directory })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn refresh_after_lock(&mut self) -> anyhow::Result<()> {
         self.ensure_current()?;
         self.opened = rustix::fs::fstat(&self.directory)
@@ -919,13 +907,12 @@ impl ReleaseDirectory {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn publish_staged_signature(
         &self,
         staging: &ReleaseSignatureStaging<'_>,
         destination_exists: bool,
     ) -> anyhow::Result<bool> {
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
         if destination_exists {
             // Keep the displaced entry in protected staging so its identity
             // can be verified and cleanup can remain ownership-checked.
@@ -940,40 +927,18 @@ impl ReleaseDirectory {
             return Ok(true);
         }
 
-        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-        if !destination_exists {
-            rustix::fs::renameat_with(
-                &staging.directory,
-                RELEASE_SIGNATURE_STAGED_FILE,
-                &self.directory,
-                RELEASE_SIGNATURE_FILE,
-                rustix::fs::RenameFlags::NOREPLACE,
-            )
-            .context("publishing release signature without replacement")?;
-            return Ok(false);
-        }
-
-        let _ = (staging, destination_exists);
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
-        rustix::fs::linkat(
+        rustix::fs::renameat_with(
             &staging.directory,
             RELEASE_SIGNATURE_STAGED_FILE,
             &self.directory,
             RELEASE_SIGNATURE_FILE,
-            rustix::fs::AtFlags::empty(),
+            rustix::fs::RenameFlags::NOREPLACE,
         )
         .context("publishing release signature without replacement")?;
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
-        rustix::fs::unlinkat(
-            &staging.directory,
-            RELEASE_SIGNATURE_STAGED_FILE,
-            rustix::fs::AtFlags::empty(),
-        )
-        .context("removing staged release signature link")?;
         Ok(false)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ensure_written_signature(
         file: &std::fs::File,
         opened: &rustix::fs::Stat,
@@ -1006,7 +971,7 @@ impl ReleaseDirectory {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ensure_published_signature(
         &self,
         file: &std::fs::File,
@@ -1030,7 +995,7 @@ impl ReleaseDirectory {
         self.ensure_current()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ensure_current(&self) -> anyhow::Result<()> {
         use rustix::fs::{Mode, OFlags};
 
@@ -1055,27 +1020,27 @@ impl ReleaseDirectory {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn sync(&self) -> std::io::Result<()> {
         let duplicate = rustix::io::fcntl_dupfd_cloexec(&self.directory, 0)?;
         std::fs::File::from(duplicate).sync_all()
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 struct ReleasePublicationLock {
     directory: std::os::fd::OwnedFd,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for ReleasePublicationLock {
     fn drop(&mut self) {
         let _ = rustix::fs::flock(&self.directory, rustix::fs::FlockOperation::Unlock);
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ReleaseSignatureStaging<'a> {
     release: &'a ReleaseDirectory,
     name: String,
@@ -1085,7 +1050,7 @@ struct ReleaseSignatureStaging<'a> {
     cleanup_on_drop: bool,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ReleaseSignatureStaging<'_> {
     fn expect_entry(&mut self, entry: &rustix::fs::Stat) {
         self.expected_entry = Some(*entry);
@@ -1162,7 +1127,7 @@ impl ReleaseSignatureStaging<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for ReleaseSignatureStaging<'_> {
     fn drop(&mut self) {
         if self.cleanup_on_drop {
@@ -1172,7 +1137,7 @@ impl Drop for ReleaseSignatureStaging<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ReleaseInput {
     name: String,
     path: PathBuf,
@@ -1180,7 +1145,7 @@ struct ReleaseInput {
     opened: rustix::fs::Stat,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ReleaseInput {
     fn read_bounded(&mut self, max: usize) -> anyhow::Result<Vec<u8>> {
         read_bounded_file(&mut self.file, &self.opened, &self.path, max)
@@ -1240,14 +1205,14 @@ impl ReleaseInput {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct PathInput {
     path: PathBuf,
     file: std::fs::File,
     opened: rustix::fs::Stat,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl PathInput {
     fn open(path: &Path) -> anyhow::Result<Self> {
         use rustix::fs::{FileType, Mode, OFlags};
@@ -1294,7 +1259,7 @@ impl PathInput {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_bounded_file(
     file: &mut std::fs::File,
     opened: &rustix::fs::Stat,
@@ -1360,7 +1325,7 @@ fn sha256_bounded_reader(reader: impl std::io::Read, max: u64) -> anyhow::Result
     Ok((data_encoding::HEXLOWER.encode(&digest.finalize()), total))
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_same_file_state(
     expected: &rustix::fs::Stat,
     actual: &rustix::fs::Stat,
@@ -1384,7 +1349,7 @@ fn ensure_same_file_state(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_same_entry_identity(
     expected: &rustix::fs::Stat,
     actual: &rustix::fs::Stat,
@@ -1400,7 +1365,7 @@ fn ensure_same_entry_identity(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_same_directory_identity(
     expected: &rustix::fs::Stat,
     actual: &rustix::fs::Stat,
@@ -1415,7 +1380,7 @@ fn ensure_same_directory_identity(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_same_written_file(
     expected: &rustix::fs::Stat,
     actual: &rustix::fs::Stat,
@@ -1436,7 +1401,7 @@ fn ensure_same_written_file(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_same_directory_state(
     expected: &rustix::fs::Stat,
     actual: &rustix::fs::Stat,
@@ -1977,7 +1942,7 @@ mod tests {
         assert!(parse_release_manifest(duplicate.as_bytes()).is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_artifact_hash_limits_reject_sparse_files_without_reading_them() {
         let directory = tempfile::tempdir().unwrap();
@@ -2031,7 +1996,7 @@ mod tests {
         assert!(sha256_bounded_reader(std::io::empty(), u64::MAX).is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn signature_temporaries(dir: &Path) -> Vec<std::ffi::OsString> {
         std::fs::read_dir(dir)
             .unwrap()
@@ -2043,7 +2008,7 @@ mod tests {
             .collect()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn assert_no_signature_temporaries(dir: &Path) {
         let names = signature_temporaries(dir);
         assert!(
@@ -2052,7 +2017,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn hold_release_publication_lock(path: &Path) -> ReleasePublicationLock {
         use rustix::fs::{FlockOperation, Mode, OFlags};
 
@@ -2066,7 +2031,7 @@ mod tests {
         ReleasePublicationLock { directory }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_lock_times_out_at_the_deadline_before_loading_the_key() {
         use std::cell::{Cell, RefCell};
@@ -2122,7 +2087,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_lock_acquires_when_holder_releases_before_deadline() {
         use std::cell::Cell;
@@ -2151,7 +2116,7 @@ mod tests {
         drop(lock);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_lock_wait_can_be_cancelled() {
         use std::time::{Duration, Instant};
@@ -2172,7 +2137,7 @@ mod tests {
         directory.lock_publication().unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_lock_rejects_directory_replacement_while_waiting() {
         use std::time::{Duration, Instant};
@@ -2203,7 +2168,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn wait_for_test_path(path: &Path) {
         for _ in 0..2_000 {
             if path.exists() {
@@ -2214,7 +2179,7 @@ mod tests {
         panic!("timed out waiting for {}", path.display());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_subprocess() {
         let Some(release) = std::env::var_os("ANASTRO_TEST_SIGN_RELEASE_DIR") else {
@@ -2293,7 +2258,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn release_signature_child(release: &Path, action: &str) -> std::process::Child {
         std::process::Command::new(std::env::current_exe().unwrap())
             .arg("release_signature_subprocess")
@@ -2304,7 +2269,7 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_publishers_are_serialized_across_processes() {
         const OLD: &[u8] = b"previous signature";
@@ -2334,7 +2299,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_lock_dies_with_process_and_retry_ignores_stale_stage() {
         let release = tempfile::tempdir().unwrap();
@@ -2366,7 +2331,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_process_death_after_publication_preserves_output_and_retries() {
         const OLD: &[u8] = b"previous signature";
@@ -2406,7 +2371,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[derive(Clone, Copy, Debug)]
     enum PublicationAttack {
         Swap,
@@ -2416,7 +2381,7 @@ mod tests {
         Replace,
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn attack_publication_entry(
         attack: PublicationAttack,
         path: &Path,
@@ -2446,7 +2411,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_publication_rejects_entry_attacks_at_every_boundary() {
         const SIGNED: &[u8] = b"exact signed bytes";
@@ -2557,7 +2522,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_failure_boundaries_preserve_the_current_output_and_retry() {
         const SIGNED: &[u8] = b"exact signed bytes";
@@ -2626,7 +2591,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_post_publication_failure_never_replaces_a_later_writer() {
         const SIGNED: &[u8] = b"failed publisher";
@@ -2679,7 +2644,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_directory_sync_failure_preserves_published_output() {
         const SIGNED: &[u8] = b"published signature";
@@ -2720,7 +2685,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_cleanup_failure_keeps_verified_output_and_retry_works() {
         const SIGNED: &[u8] = b"verified signature";
@@ -2762,7 +2727,7 @@ mod tests {
         assert!(foreign.is_dir());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_no_clobber_race_preserves_winner_and_retries() {
         const SIGNED: &[u8] = b"exact signed bytes";
@@ -2800,7 +2765,7 @@ mod tests {
         assert_no_signature_temporaries(release.path());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_publication_race_preserves_a_noncooperating_writer() {
         const SIGNED: &[u8] = b"exact signed bytes";
@@ -2864,7 +2829,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn assert_restored_release_input_swap_is_rejected(name: &str) {
         let root = tempfile::tempdir().unwrap();
         let release = root.path().join("release");
@@ -2914,6 +2879,7 @@ mod tests {
         assert_no_signature_temporaries(&release);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_verifies_real_uki_before_operator_signature() {
         let release = tempfile::tempdir().unwrap();
@@ -2935,7 +2901,7 @@ mod tests {
         assert!(release.path().join("SHA256SUMS.sig").is_file());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_rejects_restored_directory_snapshot_swap() {
         let root = tempfile::tempdir().unwrap();
@@ -3001,7 +2967,7 @@ mod tests {
         assert_no_signature_temporaries(&alternate);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_rejects_directory_swap_to_oversized_artifact_and_retries() {
         const OLD: &[u8] = b"previous signature";
@@ -3078,7 +3044,7 @@ mod tests {
         assert_no_signature_temporaries(&release);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_rejects_symlink_hardlink_and_duplicate_artifacts_then_retries() {
         use std::os::unix::fs::symlink;
@@ -3164,25 +3130,25 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_rejects_restored_manifest_swap() {
         assert_restored_release_input_swap_is_rejected("SHA256SUMS");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_rejects_restored_security_metadata_swap() {
         assert_restored_release_input_swap_is_rejected(RELEASE_SECURITY_FILE);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_rejects_restored_uki_swap() {
         assert_restored_release_input_swap_is_rejected("anastro_1.efi");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_rejects_restored_manifest_artifact_swap() {
         assert_restored_release_input_swap_is_rejected(
@@ -3190,7 +3156,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_replaces_symlink_without_touching_external_file() {
         use std::os::unix::fs::symlink;
@@ -3221,7 +3187,7 @@ mod tests {
         assert_no_signature_temporaries(&release);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_replaces_hard_link_without_touching_external_file() {
         let root = tempfile::tempdir().unwrap();
@@ -3244,7 +3210,7 @@ mod tests {
         assert_no_signature_temporaries(&release);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_atomically_replaces_regular_file_with_restrictive_mode() {
         use std::os::unix::fs::MetadataExt as _;
@@ -3266,7 +3232,7 @@ mod tests {
         assert_no_signature_temporaries(release.path());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_refuses_directory_output_and_cleans_temporary() {
         let release = tempfile::tempdir().unwrap();
@@ -3290,7 +3256,7 @@ mod tests {
         assert_no_signature_temporaries(release.path());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_rejects_replaced_directory_path() {
         let root = tempfile::tempdir().unwrap();
@@ -3314,7 +3280,7 @@ mod tests {
         assert_no_signature_temporaries(&moved);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signature_cleans_temporary_after_injected_failure() {
         let release = tempfile::tempdir().unwrap();
@@ -3331,6 +3297,7 @@ mod tests {
         assert_no_signature_temporaries(release.path());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_refuses_operator_signed_arbitrary_bytes() {
         let release = tempfile::tempdir().unwrap();
@@ -3348,6 +3315,7 @@ mod tests {
         assert!(!release.path().join("SHA256SUMS.sig").exists());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_requires_a_generation() {
         use sha2::{Digest as _, Sha256};
@@ -3387,6 +3355,7 @@ mod tests {
         assert!(!release.path().join("SHA256SUMS.sig").exists());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signer_rejects_signed_uki_relabelled_as_a_higher_generation() {
         use sha2::{Digest as _, Sha256};
@@ -3477,7 +3446,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn release_signing_missing_operator_key_does_not_create_parent_directories() {
         let root = tempfile::tempdir().unwrap();
@@ -3499,6 +3468,22 @@ mod tests {
         assert!(error.contains("is missing"), "{error}");
         assert!(!root_path.join("keys").exists());
         assert!(std::fs::read_dir(&release).unwrap().next().is_none());
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn release_signing_fails_closed_before_filesystem_access() {
+        let root = tempfile::tempdir().unwrap();
+        let error = sign_release_from_operator_key(
+            &root.path().join("missing/operator.key"),
+            &root.path().join("missing/release"),
+            &root.path().join("missing/db.crt"),
+            &root.path().join("missing/pcr.pem"),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), RELEASE_SIGNING_UNSUPPORTED);
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 
     /// A worker's config is pinned to it and names the control plane; a

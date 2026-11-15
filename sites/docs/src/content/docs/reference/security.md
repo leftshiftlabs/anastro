@@ -62,7 +62,10 @@ Nodes take configs and OS releases only when signed by an **operator key** (Ed25
   public key. It verifies the UKI's PE architecture, Authenticode signature, `.pcrsig`, and every
   manifest hash before signing `SHA256SUMS`. Format 3 security metadata must contain a canonical,
   bounded generation. A node repeats those checks and the freshness-floor comparison against trust
-  material built into its production image before publishing any staging file.
+  material built into its production image before publishing any staging file. Secure private-key
+  storage and release signing are supported only on Linux and macOS. Other platforms fail closed
+  before loading or creating a private key, or creating a signature temporary, because they do not
+  have a supported atomic publication protocol.
 - Operator keys are also admins of the node API (`anastroctl --as-operator`), without the
   database. On the cluster API they may only list and drain nodes and hosts.
 
