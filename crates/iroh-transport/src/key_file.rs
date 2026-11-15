@@ -28,13 +28,28 @@ enum Checkpoint {
     DirectorySynced,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadCheckpoint {
+    DirectoryOpened(usize),
+    KeyOpened,
+}
+
 pub(crate) fn load_or_create(path: &Path) -> anyhow::Result<SecretKey> {
     load_or_create_with(path, |_| Ok(()))
 }
 
 pub(crate) fn load(path: &Path) -> anyhow::Result<SecretKey> {
-    let key_path = KeyPath::open(path)?;
-    key_path.load().map_err(|error| error.into_anyhow(path))
+    load_with(path, |_| Ok(()))
+}
+
+fn load_with(
+    path: &Path,
+    mut checkpoint: impl FnMut(ReadCheckpoint) -> anyhow::Result<()>,
+) -> anyhow::Result<SecretKey> {
+    let key_path = KeyPath::open_existing(path, &mut checkpoint)?;
+    key_path
+        .load_with(&mut checkpoint)
+        .map_err(|error| error.into_anyhow(path))
 }
 
 fn load_or_create_with(
@@ -166,20 +181,25 @@ struct KeyPath {
 }
 
 impl KeyPath {
-    fn open(path: &Path) -> anyhow::Result<Self> {
-        Self::open_with(path, None)
+    fn open_existing(
+        path: &Path,
+        checkpoint: &mut impl FnMut(ReadCheckpoint) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        Self::open_with(path, false, None, Some(checkpoint))
     }
 
     fn open_durable(
         path: &Path,
         checkpoint: &mut impl FnMut(Checkpoint) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
-        Self::open_with(path, Some(checkpoint))
+        Self::open_with(path, true, Some(checkpoint), None)
     }
 
     fn open_with(
         path: &Path,
+        create_missing: bool,
         mut checkpoint: Option<&mut dyn FnMut(Checkpoint) -> anyhow::Result<()>>,
+        mut read_checkpoint: Option<&mut dyn FnMut(ReadCheckpoint) -> anyhow::Result<()>>,
     ) -> anyhow::Result<Self> {
         ensure!(
             path.file_name().is_some(),
@@ -229,7 +249,7 @@ impl KeyPath {
                 Mode::empty(),
             ) {
                 Ok(descriptor) => descriptor,
-                Err(error) if error == rustix::io::Errno::NOENT => {
+                Err(error) if error == rustix::io::Errno::NOENT && create_missing => {
                     match rustix::fs::mkdirat(parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
                         Ok(()) => {
                             created = true;
@@ -254,6 +274,9 @@ impl KeyPath {
                         format!("opening new private-key directory for {}", path.display())
                     })?
                 }
+                Err(error) if error == rustix::io::Errno::NOENT => {
+                    bail!("private key {} is missing", path.display());
+                }
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!("opening private-key directory for {}", path.display())
@@ -261,6 +284,9 @@ impl KeyPath {
                 }
             };
             let opened = inspect_directory(&descriptor, path)?;
+            if let Some(checkpoint) = read_checkpoint.as_deref_mut() {
+                checkpoint(ReadCheckpoint::DirectoryOpened(component_index))?;
+            }
             let entry = verify_directory_entry(parent, name, &opened, path)?;
             if created {
                 verify_new_directory(&opened, &entry, &directories[component_index].opened, path)?;
@@ -321,6 +347,13 @@ impl KeyPath {
     }
 
     fn load(&self) -> Result<SecretKey, LoadError> {
+        self.load_with(&mut |_| Ok(()))
+    }
+
+    fn load_with(
+        &self,
+        checkpoint: &mut impl FnMut(ReadCheckpoint) -> anyhow::Result<()>,
+    ) -> Result<SecretKey, LoadError> {
         let file = match rustix::fs::openat(
             self.directory(),
             self.name(),
@@ -336,9 +369,14 @@ impl KeyPath {
             }
         };
         let opened = verify_key_file(&file, &self.path)?;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let opened_mount_id = file_mount_id(&file)?;
+        checkpoint(ReadCheckpoint::KeyOpened)?;
         let entry = rustix::fs::statat(self.directory(), self.name(), AtFlags::SYMLINK_NOFOLLOW)
             .with_context(|| format!("checking private key path {}", self.path.display()))?;
         ensure_same_identity(&opened, &entry, "private-key file")?;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        verify_file_mount(self, opened_mount_id)?;
         self.verify_chain()?;
 
         let mut file = std::fs::File::from(file);
@@ -367,6 +405,8 @@ impl KeyPath {
         let entry = rustix::fs::statat(self.directory(), self.name(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(anyhow::Error::from)?;
         ensure_same_identity(&opened, &entry, "private-key file")?;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        verify_file_mount(self, opened_mount_id)?;
         self.verify_chain()?;
 
         let key_bytes = <&[u8; KEY_BYTES]>::try_from(&bytes[..KEY_BYTES])
@@ -532,6 +572,41 @@ fn directory_entry_mount_id(directory: &OwnedFd, path: &OsStr) -> anyhow::Result
         "the kernel did not report a private-key directory entry mount identity"
     );
     Ok(stat.stx_mnt_id)
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn file_mount_id(file: &OwnedFd) -> anyhow::Result<u64> {
+    use rustix::fs::StatxFlags;
+
+    let stat = rustix::fs::statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .context("reading private-key file mount identity")?;
+    ensure!(
+        stat.stx_mask & StatxFlags::MNT_ID.bits() != 0,
+        "the kernel did not report a private-key file mount identity"
+    );
+    Ok(stat.stx_mnt_id)
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn verify_file_mount(path: &KeyPath, expected: u64) -> anyhow::Result<()> {
+    use rustix::fs::StatxFlags;
+
+    let stat = rustix::fs::statx(
+        path.directory(),
+        path.name(),
+        AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+        StatxFlags::MNT_ID,
+    )
+    .context("reading private-key file entry mount identity")?;
+    ensure!(
+        stat.stx_mask & StatxFlags::MNT_ID.bits() != 0,
+        "the kernel did not report a private-key file entry mount identity"
+    );
+    ensure!(
+        stat.stx_mnt_id == expected,
+        "private-key file mount changed during private-key access"
+    );
+    Ok(())
 }
 
 fn verify_key_file(descriptor: &OwnedFd, path: &Path) -> anyhow::Result<Stat> {
@@ -803,7 +878,10 @@ fn verify_published(path: &KeyPath, file: &OwnedFd) -> anyhow::Result<()> {
         path.path.display()
     );
     let entry = rustix::fs::statat(path.directory(), path.name(), AtFlags::SYMLINK_NOFOLLOW)?;
-    ensure_same_identity(&descriptor, &entry, "published private key")
+    ensure_same_identity(&descriptor, &entry, "published private key")?;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    verify_file_mount(path, file_mount_id(file)?)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -845,6 +923,165 @@ mod tests {
     }
 
     #[test]
+    fn read_only_load_never_creates_missing_parents_or_key() {
+        let directory = tempdir();
+        let missing_parent = directory.path().join("missing/nested/operator.key");
+        for _ in 0..2 {
+            let error = load(&missing_parent).unwrap_err().to_string();
+            assert!(error.contains("private key"), "{error}");
+            assert!(error.contains("is missing"), "{error}");
+            assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
+        }
+
+        let existing_parent = directory.path().join("existing");
+        fs::create_dir(&existing_parent).unwrap();
+        let missing_key = existing_parent.join("operator.key");
+        for _ in 0..2 {
+            let error = load(&missing_key).unwrap_err().to_string();
+            assert!(error.contains("private key"), "{error}");
+            assert!(error.contains("is missing"), "{error}");
+            assert!(fs::read_dir(&existing_parent).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn repeated_read_only_loads_do_not_change_key_state() {
+        let directory = tempdir();
+        let path = directory.path().join("keys/operator.key");
+        let created = load_or_create(&path).unwrap();
+        let parent = path.parent().unwrap();
+        let entries = fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        let before = fs::symlink_metadata(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        assert_eq!(load(&path).unwrap().public(), created.public());
+        assert_eq!(load(&path).unwrap().public(), created.public());
+
+        let after = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            fs::read_dir(parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            entries
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.nlink(), before.nlink());
+    }
+
+    #[test]
+    fn read_only_load_rejects_symlinked_parent_and_key() {
+        let directory = tempdir();
+        let real = directory.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let target = real.join("operator.key");
+        fs::write(&target, [7_u8; 32]).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real, directory.path().join("linked")).unwrap();
+
+        let error = load(&directory.path().join("linked/operator.key"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("opening private-key directory"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), [7_u8; 32]);
+
+        let linked_key = directory.path().join("operator.key");
+        symlink(&target, &linked_key).unwrap();
+        let error = load(&linked_key).unwrap_err().to_string();
+        assert!(error.contains("opening private key"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), [7_u8; 32]);
+    }
+
+    #[test]
+    fn read_only_load_preserves_permission_errors_without_creating_a_key() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let directory = tempdir();
+        let protected = directory.path().join("protected");
+        fs::create_dir(&protected).unwrap();
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o000)).unwrap();
+        let path = protected.join("operator.key");
+
+        let error = load(&path).unwrap_err().to_string();
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(error.contains("opening private-key directory"), "{error}");
+        assert!(!path.exists());
+        assert!(fs::read_dir(&protected).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn read_only_load_detects_directory_rename_race() {
+        let root = tempdir();
+        let directory = root.path().join("keys");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("operator.key");
+        fs::write(&path, SecretKey::generate().to_bytes()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let key_component = path
+            .parent()
+            .unwrap()
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .count()
+            - 1;
+        let mut swapped = false;
+
+        let error = load_with(&path, |point| {
+            if point == ReadCheckpoint::DirectoryOpened(key_component) && !swapped {
+                fs::rename(&directory, root.path().join("old")).unwrap();
+                fs::create_dir(&directory).unwrap();
+                swapped = true;
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains("replaced during private-key access"),
+            "{error}"
+        );
+        assert!(!path.exists());
+        assert!(root.path().join("old/operator.key").exists());
+    }
+
+    #[test]
+    fn read_only_load_detects_key_rename_race() {
+        let directory = tempdir();
+        let path = directory.path().join("operator.key");
+        let replacement = directory.path().join("replacement.key");
+        fs::write(&path, SecretKey::generate().to_bytes()).unwrap();
+        fs::write(&replacement, SecretKey::generate().to_bytes()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut swapped = false;
+
+        let error = load_with(&path, |point| {
+            if point == ReadCheckpoint::KeyOpened && !swapped {
+                fs::rename(&path, directory.path().join("old.key")).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+                swapped = true;
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains("replaced during private-key access"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn predictable_temporary_symlink_is_never_used() {
         let directory = tempdir();
         let path = directory.path().join("operator.key");
@@ -876,10 +1113,14 @@ mod tests {
         fs::write(&path, [3_u8; 32]).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::hard_link(&path, directory.path().join("copy")).unwrap();
+        let error = load(&path).unwrap_err().to_string();
+        assert!(error.contains("expected exactly one link"), "{error}");
         let error = load_or_create(&path).unwrap_err().to_string();
         assert!(error.contains("expected exactly one link"), "{error}");
         fs::remove_file(directory.path().join("copy")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let error = load(&path).unwrap_err().to_string();
+        assert!(error.contains("permissions must be no broader"), "{error}");
         let error = load_or_create(&path).unwrap_err().to_string();
         assert!(error.contains("permissions must be no broader"), "{error}");
     }
@@ -905,11 +1146,16 @@ mod tests {
         let real = directory.path().join("real");
         fs::create_dir(&real).unwrap();
         symlink(&real, directory.path().join("linked")).unwrap();
+        assert!(load(&directory.path().join("linked/operator.key")).is_err());
         assert!(load_or_create(&directory.path().join("linked/operator.key")).is_err());
 
         let writable = directory.path().join("writable");
         fs::create_dir(&writable).unwrap();
         fs::set_permissions(&writable, fs::Permissions::from_mode(0o770)).unwrap();
+        let error = load(&writable.join("operator.key"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("group- or world-writable"), "{error}");
         let error = load_or_create(&writable.join("operator.key"))
             .unwrap_err()
             .to_string();
@@ -1151,6 +1397,116 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_only_bind_mount_change_with_the_same_inode_fails_closed() {
+        use rustix::mount::{UnmountFlags, mount_bind, unmount};
+
+        let root = tempdir();
+        let keys = root.path().join("keys");
+        fs::create_dir(&keys).unwrap();
+        let path = keys.join("operator.key");
+        fs::write(&path, SecretKey::generate().to_bytes()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let key_component = path
+            .parent()
+            .unwrap()
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .count()
+            - 1;
+        let mut mounted = false;
+        let mut mount_error = None;
+        let result = load_with(&path, |point| {
+            if point == ReadCheckpoint::DirectoryOpened(key_component) && !mounted {
+                match mount_bind(&keys, &keys) {
+                    Ok(()) => mounted = true,
+                    Err(error) => {
+                        mount_error = Some(error);
+                        bail!("bind mount unavailable: {error}")
+                    }
+                }
+            }
+            Ok(())
+        });
+        if mounted {
+            unmount(&keys, UnmountFlags::DETACH).unwrap();
+        }
+        if mount_error == Some(rustix::io::Errno::PERM) {
+            return;
+        }
+        assert!(mounted, "bind mount failed: {mount_error:?}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("mount changed"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_only_key_file_bind_mount_swap_fails_closed() {
+        use rustix::mount::{UnmountFlags, mount_bind, unmount};
+
+        let root = tempdir();
+        let path = root.path().join("operator.key");
+        fs::write(&path, SecretKey::generate().to_bytes()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut mounted = false;
+        let mut mount_error = None;
+        let result = load_with(&path, |point| {
+            if point == ReadCheckpoint::KeyOpened && !mounted {
+                match mount_bind(&path, &path) {
+                    Ok(()) => mounted = true,
+                    Err(error) => {
+                        mount_error = Some(error);
+                        bail!("bind mount unavailable: {error}")
+                    }
+                }
+            }
+            Ok(())
+        });
+        if mounted {
+            unmount(&path, UnmountFlags::DETACH).unwrap();
+        }
+        if mount_error == Some(rustix::io::Errno::PERM) {
+            return;
+        }
+        assert!(mounted, "bind mount failed: {mount_error:?}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("file mount changed"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn published_key_file_bind_mount_swap_fails_closed() {
+        use rustix::mount::{UnmountFlags, mount_bind, unmount};
+
+        let root = tempdir();
+        let path = root.path().join("operator.key");
+        let mut mounted = false;
+        let mut mount_error = None;
+        let result = load_or_create_with(&path, |point| {
+            if point == Checkpoint::Published && !mounted {
+                match mount_bind(&path, &path) {
+                    Ok(()) => mounted = true,
+                    Err(error) => {
+                        mount_error = Some(error);
+                        bail!("bind mount unavailable: {error}")
+                    }
+                }
+            }
+            Ok(())
+        });
+        if mounted {
+            unmount(&path, UnmountFlags::DETACH).unwrap();
+        }
+        if mount_error == Some(rustix::io::Errno::PERM) {
+            return;
+        }
+        assert!(mounted, "bind mount failed: {mount_error:?}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("file mount changed"), "{error}");
+        assert!(path.exists());
+    }
+
     #[test]
     fn stale_random_temporary_does_not_block_creation() {
         let directory = tempdir();
@@ -1208,7 +1564,7 @@ mod tests {
         fs::write(&path, [4_u8; 32]).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         rustix::fs::chown(&path, Some(rustix::fs::Uid::from_raw(1)), None).unwrap();
-        let error = load_or_create(&path).unwrap_err().to_string();
+        let error = load(&path).unwrap_err().to_string();
         assert!(error.contains("not owned by the current user"), "{error}");
     }
 }

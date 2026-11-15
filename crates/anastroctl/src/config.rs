@@ -25,12 +25,6 @@ use crate::remote::{NodeRef, Session, problem};
 /// The operator key. Unlike the device key it isn't created on use: a new key
 /// isn't in anyone's `cluster.operator_keys`.
 pub fn operator_key(path: &Path) -> anyhow::Result<SecretKey> {
-    if !path.exists() {
-        bail!(
-            "no operator key at {}; create one with `anastroctl cluster key operator` and add it to cluster.operator_keys",
-            path.display()
-        );
-    }
     let key = anastro_iroh_transport::load_key(path)?;
     safe_operator_key(path, key)
 }
@@ -3475,11 +3469,36 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         let error = operator_key(&path).unwrap_err().to_string();
-        assert!(error.contains("no operator key"), "{error}");
+        assert!(error.contains("private key"), "{error}");
+        assert!(error.contains("is missing"), "{error}");
         assert!(
             !path.exists(),
             "loading an operator key must not create one"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_signing_missing_operator_key_does_not_create_parent_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let release = root_path.join("release");
+        std::fs::create_dir(&release).unwrap();
+        let operator_key = root_path.join("keys/nested/operator.key");
+
+        let error = sign_release_from_operator_key(
+            &operator_key,
+            &release,
+            Path::new("unused-certificate"),
+            Path::new("unused-pcr-key"),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("private key"), "{error}");
+        assert!(error.contains("is missing"), "{error}");
+        assert!(!root_path.join("keys").exists());
+        assert!(std::fs::read_dir(&release).unwrap().next().is_none());
     }
 
     /// A worker's config is pinned to it and names the control plane; a
