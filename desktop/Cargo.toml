@@ -8,6 +8,7 @@ publish = false
 # Its own workspace, so the main one (Nix, Bazel, `cargo clippy --workspace`)
 # never needs GTK or WebKit.
 [workspace]
+members = ["security-tests/glib-variant-str-iter"]
 
 [lib]
 name = "anastro_app"
@@ -82,6 +83,9 @@ zerofs_nfsserve = { path = "../crates/nfsserve" }
 # proc-macro-error with its maintained proc-macro-error3 successor.
 glib-macros = { path = "../third_party/gtk3-macros/glib-macros-0.18.5" }
 gtk3-macros = { path = "../third_party/gtk3-macros/gtk3-macros-0.18.2" }
+# Tauri's GTK 0.18 graph cannot use fixed glib 0.20. This exact 0.18.5 source
+# backports gtk-rs-core PR 1343; see its ANASTRO-PATCH.md.
+glib = { path = "../third_party/glib-0.18.5" }
 # i18n-config 0.4.8 uses the archived basic-toml crate. Upstream replaced it
 # with toml after RUSTSEC-2026-0374; pin that unreleased fix until it ships.
 i18n-config = { git = "https://github.com/kellpossible/cargo-i18n.git", rev = "2ce7b1dfe9a8cc224288bf50cbc2a67a6de863c4" }

@@ -35,6 +35,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo install --locked cargo-deny@0.20.2
+      - run: ./scripts/check-rustsec-2024-0429.sh
+      - run: cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression
       - run: cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories
       - run: cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories
       - run: cargo fmt --all --check

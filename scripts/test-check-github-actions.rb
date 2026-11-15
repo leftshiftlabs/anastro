@@ -2070,6 +2070,8 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{cargo fmt --all --check},
       %q{cargo clippy --workspace --all-targets -- -D warnings},
       %q{cargo install --locked cargo-deny@0.20.2},
+      %q{./scripts/check-rustsec-2024-0429.sh},
+      %q{cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression},
       %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories},
       %q{cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories},
       %q{cargo xtask codegen --check},
@@ -2100,7 +2102,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{cargo deny --locked --manifest-path Cargo.toml check -D warnings advisories},
       %q{cargo deny --locked --all-features --manifest-path Cargo.toml check advisories},
       %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings},
-      %q{cargo deny --locked --all-features --manifest-path crates/api/Cargo.toml check -D warnings advisories}
+      %q{cargo deny --locked --all-features --manifest-path crates/api/Cargo.toml check -D warnings advisories},
+      %q{./scripts/check-rustsec-2024-0429.sh --skip-hash},
+      %q{cargo test --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression},
+      %q{cargo test --locked --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression},
+      %q{cargo test --locked --release --manifest-path desktop/Cargo.toml --package glib}
     ]
 
     commands.each do |command|
@@ -4794,6 +4800,11 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ci = File.binread(File.join(__dir__, "..", ".github/workflows/ci.yml"))
 
     assert_equal 1, ci.scan("cargo install --locked cargo-deny@0.20.2").length
+    assert_equal 1, ci.scan("./scripts/check-rustsec-2024-0429.sh").length
+    assert_equal 1, ci.scan(
+      "cargo test --locked --release --manifest-path desktop/Cargo.toml " \
+      "--package anastro-glib-variant-str-iter-regression"
+    ).length
     assert_equal 1, ci.scan(
       "cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories"
     ).length
