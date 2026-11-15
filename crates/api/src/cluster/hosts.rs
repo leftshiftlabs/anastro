@@ -68,6 +68,7 @@ pub(super) fn host(h: db::Host, converged_only: bool) -> Host {
         },
         free,
         machines: h.machines as u32,
+        hardware: None,
         last_heartbeat: h.last_heartbeat,
         registered_at: h.registered_at,
     }

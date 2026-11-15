@@ -462,6 +462,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "anastro-hardware"
+version = "0.1.0"
+dependencies = [
+ "anastro-api-types",
+ "anyhow",
+ "data-encoding",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "anastro-hostagent"
 version = "0.1.0"
 dependencies = [

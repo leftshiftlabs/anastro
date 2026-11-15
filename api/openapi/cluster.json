@@ -17473,6 +17473,71 @@
           }
         }
       },
+      "HardwareStatus": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "ok",
+          "warn",
+          "failing"
+        ]
+      },
+      "HardwareSummary": {
+        "type": "object",
+        "description": "The short form, for lists and agents choosing a host.",
+        "required": [
+          "cpu",
+          "memory",
+          "disks",
+          "health"
+        ],
+        "properties": {
+          "benchmark_stale": {
+            "type": "boolean"
+          },
+          "cpu": {
+            "type": "string",
+            "description": "`AMD Ryzen 9 7950X, 16 cores / 32 threads, 5.7 GHz`."
+          },
+          "disks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line per volume: `vm_disk: NVMe Samsung 990 PRO 2TB, 1.2 TiB free`."
+          },
+          "gpus": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "health": {
+            "$ref": "#/components/schemas/HardwareStatus"
+          },
+          "health_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "memory": {
+            "type": "string",
+            "description": "`64 GiB DDR5-5600 ECC`."
+          },
+          "scores": {
+            "type": "object",
+            "description": "Each measure over the cluster's median for it, higher is better (a\nlatency's inverse): `cpu_single`, `cpu_multi`, `memory_bandwidth`,\n`memory_latency`, and per volume role `<role>_seq_read`,\n`<role>_rand_read`, `<role>_fsync`. Only measures two or more nodes\nhave.",
+            "additionalProperties": {
+              "type": "number",
+              "format": "double"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Health": {
         "type": "object",
         "required": [
@@ -17531,6 +17596,17 @@
               {
                 "$ref": "#/components/schemas/MachineResources",
                 "description": "What it reported free."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hardware": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HardwareSummary",
+                "description": "Its node's hardware, health and benchmark scores (§2.4)."
               },
               {
                 "type": "null"

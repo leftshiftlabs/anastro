@@ -1,0 +1,24 @@
+[package]
+name = "anastro-hardware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anastro-api-types.workspace = true
+anyhow.workspace = true
+data-encoding = "2"
+rustix = { version = "1", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

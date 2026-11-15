@@ -390,6 +390,26 @@ CRATES = {
         },
         "version": "0.1.0"
     },
+    "crates/hardware": {
+        "bins": {},
+        "build_script": None,
+        "declared_features": [],
+        "deps": [
+            "//crates/api-types:anastro_api_types"
+        ],
+        "dev_deps": [],
+        "edition": "2024",
+        "examples": {
+            "report": "examples/report.rs"
+        },
+        "features": [],
+        "lib": "anastro_hardware",
+        "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
+        "name": "anastro-hardware",
+        "tests": {},
+        "version": "0.1.0"
+    },
     "crates/hostagent": {
         "bins": {},
         "build_script": None,

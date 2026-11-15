@@ -623,6 +623,9 @@ pub struct Host {
     /// What it reported free.
     pub free: Option<MachineResources>,
     pub machines: u32,
+    /// Its node's hardware, health and benchmark scores (§2.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<crate::hardware::HardwareSummary>,
     #[serde(with = "time::serde::rfc3339")]
     pub last_heartbeat: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]

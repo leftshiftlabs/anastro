@@ -24,6 +24,7 @@ anastro-integrations = { path = "crates/integrations" }
 anastro-dwfs-control = { path = "crates/dwfs-control" }
 anastro-fakehost = { path = "crates/fakehost" }
 anastro-guest = { path = "crates/guest" }
+anastro-hardware = { path = "crates/hardware" }
 anastro-hostagent = { path = "crates/hostagent" }
 anastro-dwfs-engine = { path = "crates/dwfs-engine" }
 anastro-dwfs-frontends = { path = "crates/dwfs-frontends" }
