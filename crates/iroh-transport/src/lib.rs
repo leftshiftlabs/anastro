@@ -79,7 +79,8 @@ pub const HOST_ALPN: &[u8] = b"anastro/host/1";
 pub const MIGRATE_ALPN: &[u8] = b"anastro/migrate/1";
 
 /// A `garage` store's gateway on a storage node (§12.5): S3 over HTTP/1.1.
-/// Only enrolled nodes may reach it. Public presigned callers use a node's
+/// Only enrolled peers and the signed config's nodes ([`Options::objects`])
+/// may reach it. Public presigned callers use a node's
 /// loopback forwarder, never this ALPN directly.
 pub const OBJECTS_ALPN: &[u8] = b"anastro/objects/1";
 /// A storage node asks another storage node for its local Garage node ID.
@@ -205,6 +206,10 @@ pub struct Options {
     /// Only these peers may connect, checked right after the TLS handshake
     /// (before any application data) and again whenever the set changes.
     pub enrolled: Option<Enrolled>,
+    /// Admitted on [`OBJECTS_ALPN`] besides `enrolled`: the nodes the signed
+    /// config names. Workers reach storage nodes' gateways, but only nodes
+    /// that run `apid` enroll themselves.
+    pub objects: Option<Enrolled>,
 }
 
 /// Bind an endpoint. There is no address lookup and no default relay: peers are
@@ -243,13 +248,19 @@ async fn bind_inner(
     }
     builder = builder.relay_mode(RelayMode::Custom(relays));
     if let Some(enrolled) = &opts.enrolled {
-        builder = builder.hooks(RequireEnrolled(enrolled.clone()));
+        builder = builder.hooks(RequireEnrolled {
+            enrolled: enrolled.clone(),
+            objects: opts.objects.clone(),
+        });
     }
     Ok(builder.bind().await?)
 }
 
 #[derive(Debug)]
-struct RequireEnrolled(Enrolled);
+struct RequireEnrolled {
+    enrolled: Enrolled,
+    objects: Option<Enrolled>,
+}
 
 impl EndpointHooks for RequireEnrolled {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
@@ -257,7 +268,13 @@ impl EndpointHooks for RequireEnrolled {
         // A connection this node dialed reaches the peer it chose; the peer
         // checks enrollment on its own side. Workers enroll nobody but the
         // operators, yet dial storage nodes' gateways.
-        if conn.side() == Side::Client || self.0.contains(&id) || open_alpn(conn.alpn()) {
+        let object_node =
+            conn.alpn() == OBJECTS_ALPN && self.objects.as_ref().is_some_and(|o| o.contains(&id));
+        if conn.side() == Side::Client
+            || self.enrolled.contains(&id)
+            || object_node
+            || open_alpn(conn.alpn())
+        {
             AfterHandshakeOutcome::accept()
         } else {
             tracing::info!(peer = %id.fmt_short(), "rejected unenrolled iroh peer");
@@ -301,13 +318,28 @@ pub fn serve(
     handlers: Vec<(&'static [u8], Handler)>,
     enrolled: Option<Enrolled>,
 ) -> Router {
+    serve_with_objects(endpoint, handlers, enrolled, None)
+}
+
+/// [`serve`], keeping [`OBJECTS_ALPN`] connections from `objects` too, as
+/// [`Options::objects`] admits them.
+pub fn serve_with_objects(
+    endpoint: Endpoint,
+    handlers: Vec<(&'static [u8], Handler)>,
+    enrolled: Option<Enrolled>,
+    objects: Option<Enrolled>,
+) -> Router {
     let mut builder = Router::builder(endpoint);
     for (alpn, handler) in handlers {
+        let enrolled = match (enrolled.clone(), &objects) {
+            (Some(e), Some(o)) if alpn == OBJECTS_ALPN => Some(e.union(o.clone())),
+            (e, _) => e,
+        };
         builder = builder.accept(
             alpn,
             Http {
                 handler,
-                enrolled: enrolled.clone().filter(|_| !open_alpn(alpn)),
+                enrolled: enrolled.filter(|_| !open_alpn(alpn)),
             },
         );
     }

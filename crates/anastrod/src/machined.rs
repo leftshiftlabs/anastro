@@ -268,6 +268,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         // The config's operator keys get in whatever the database says.
         Some(Enrolled::from_receiver(endpoints).union(Enrolled::from_receiver(store.operators())))
     };
+    let objects = enrolled
+        .as_ref()
+        .map(|_| crate::relay::config_nodes(store.clone()));
     // §11.3: pinned, so the node's address is static: endpoint ID + this URL.
     let home_relay: Option<iroh::RelayUrl> = config
         .as_ref()
@@ -277,6 +280,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let net = Net {
         key: &key,
         enrolled: &enrolled,
+        objects: &objects,
         home_relay: &home_relay,
         identities: &identities,
     };
@@ -429,6 +433,8 @@ fn dial_socket(path: &Path, group: &str) -> anyhow::Result<tokio::net::UnixListe
 struct Net<'a> {
     key: &'a SecretKey,
     enrolled: &'a Option<Enrolled>,
+    /// The signed config's nodes, admitted to this node's gateway.
+    objects: &'a Option<Enrolled>,
     home_relay: &'a Option<iroh::RelayUrl>,
     identities: &'a watch::Receiver<Arc<Snapshot>>,
 }
@@ -447,6 +453,7 @@ async fn serve(
             listen: Some(args.iroh_listen),
             relays: net.home_relay.iter().cloned().collect(),
             enrolled: net.enrolled.clone(),
+            objects: net.objects.clone(),
         },
     )
     .await
@@ -501,7 +508,12 @@ async fn serve(
     if with_apid {
         handlers.push((iroh::UNSEAL_ALPN, Handler::Router(unseal)));
     }
-    let router = iroh::serve(endpoint, handlers, net.enrolled.clone());
+    let router = iroh::serve_with_objects(
+        endpoint,
+        handlers,
+        net.enrolled.clone(),
+        net.objects.clone(),
+    );
     if let Some(socket) = args.host_dial_socket.as_deref().filter(|_| with_apid) {
         let listener = dial_socket(socket, "anastro")?;
         let identities = net.identities.clone();
@@ -727,6 +739,7 @@ async fn maintenance(
             listen: Some(args.iroh_listen),
             relays: Vec::new(),
             enrolled: None,
+            objects: None,
         },
     )
     .await

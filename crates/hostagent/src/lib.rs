@@ -482,6 +482,7 @@ mod runtime {
                 listen: Some(args.iroh_listen),
                 relays,
                 enrolled: Some(enrolled.clone()),
+                objects: None,
             },
             anastro_agent_proto::relay_token(&proof.node_endpoint, &proof.node_proof),
         )

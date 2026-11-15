@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,6 +92,32 @@ fn nodes(
         .collect();
     ids.extend(this.map(|id| id.to_string()));
     ids
+}
+
+/// The nodes the signed config names, following every apply: a storage
+/// node's gateway admits them (§12.5), though only nodes that run `apid`
+/// enroll themselves.
+pub fn config_nodes(store: Arc<ConfigStore>) -> Enrolled {
+    let ids = |store: &ConfigStore| -> HashSet<EndpointId> {
+        nodes(store.signed().as_ref(), None)
+            .iter()
+            .filter_map(|id| id.parse().ok())
+            .collect()
+    };
+    let (tx, rx) = tokio::sync::watch::channel(Arc::new(ids(&store)));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if tx.is_closed() {
+                return;
+            }
+            let now = ids(&store);
+            if **tx.borrow() != now {
+                tx.send_replace(Arc::new(now));
+            }
+        }
+    });
+    Enrolled::from_receiver(rx)
 }
 
 fn spawn_nodes_file_inner(store: Arc<ConfigStore>, path: PathBuf, this: Option<EndpointId>) {

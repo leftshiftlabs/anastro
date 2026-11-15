@@ -6,7 +6,7 @@ use std::time::Duration;
 use anastro_iroh_transport::{
     API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, Handler, NODE_ALPN, OBJECTS_ALPN, Options,
     Peer, Relay, RelayUrl, SecretKey, bind, bind_vouched, load_or_create_key, serve,
-    serve_forwarded, serve_forwarded_checked,
+    serve_forwarded, serve_forwarded_checked, serve_with_objects,
 };
 use axum::{Extension, Router, routing::get};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -123,6 +123,51 @@ async fn objects_alpn_rejects_unknown_peers_before_http() {
             .is_err()
     );
     assert_eq!(requests.load(Ordering::SeqCst), 0);
+    router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_gateway_admits_the_config_nodes_on_objects_only() {
+    // Workers don't enroll themselves; the signed config names them.
+    let worker = SecretKey::generate();
+    let enrolled = Enrolled::fixed(std::iter::empty());
+    let nodes = Enrolled::fixed([worker.public()]);
+    let opts = Options {
+        enrolled: Some(enrolled.clone()),
+        objects: Some(nodes.clone()),
+        ..local()
+    };
+    let server = bind(SecretKey::generate(), &opts).await.unwrap();
+    let addr = direct(&server);
+    let router = serve_with_objects(
+        server,
+        vec![
+            (OBJECTS_ALPN, Handler::Router(app())),
+            (API_ALPN, Handler::Router(app())),
+        ],
+        Some(enrolled),
+        Some(nodes),
+    );
+
+    let ep = bind(worker.clone(), &local()).await.unwrap();
+    let objects = Client::connect(&ep, addr.clone(), OBJECTS_ALPN)
+        .await
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), objects.get("/whoami"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.body(), worker.public().to_string().as_bytes());
+
+    if let Ok(api) = Client::connect(&ep, addr, API_ALPN).await {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), api.get("/whoami"))
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
     router.shutdown().await.unwrap();
 }
 
