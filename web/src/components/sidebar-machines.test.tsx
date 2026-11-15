@@ -4,7 +4,7 @@ import { fakeApi, machine, renderApp, signedIn, thread } from "@/test/fake-api";
 import { useUi } from "@/lib/store";
 
 const own = machine({ id: "m1", name: "go-dev", thread: "t1" });
-const loose = machine({ id: "m9", name: "loose", thread: null });
+const loose = machine({ id: "m9", name: "loose", thread: null, created_by: { kind: "user", id: "u1" } });
 
 function setup() {
   fakeApi({
