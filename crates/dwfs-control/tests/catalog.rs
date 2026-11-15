@@ -10,7 +10,10 @@ use common::*;
 use dwfs_control::catalog::{self, Error, Target};
 use dwfs_control::format::{EntryKind, encode_pack};
 use dwfs_control::ids::{PackId, pack_key};
-use dwfs_control::store::{MemoryStore, ObjectMeta, ObjectPage, ObjectStore};
+use dwfs_control::store::{
+    EnumerationBudget, EnumerationError, MemoryStore, ObjectMeta, ObjectPage, ObjectStore,
+    list_bounded,
+};
 use sqlx::{Connection, PgPool};
 use tokio::sync::Barrier;
 
@@ -53,6 +56,8 @@ impl HeadGate {
 #[async_trait]
 impl ObjectStore for HeadGate {
     async fn get_limited(&self, key: &str, max: u64) -> anyhow::Result<Option<Bytes>> {
+        // Preserve the caller's bound. Calling `get` here would turn this
+        // fault-injection adapter into an unbounded object read.
         self.store.get_limited(key, max).await
     }
 
@@ -62,6 +67,8 @@ impl ObjectStore for HeadGate {
 
     async fn head(&self, key: &str) -> anyhow::Result<Option<ObjectMeta>> {
         let meta = self.store.head(key).await?;
+        // The catalog race tests mutate database state after object storage
+        // has been observed but before MarkPortable starts its transaction.
         self.entered.wait().await;
         self.resume.wait().await;
         Ok(meta)
@@ -73,6 +80,8 @@ impl ObjectStore for HeadGate {
         continuation: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<ObjectPage> {
+        // Preserve the page boundary so list_bounded can enforce its total
+        // request, item, and metadata budgets around this adapter.
         self.store.list_page(prefix, continuation, limit).await
     }
 
@@ -83,6 +92,69 @@ impl ObjectStore for HeadGate {
     async fn delete(&self, key: &str) -> anyhow::Result<()> {
         self.store.delete(key).await
     }
+}
+
+#[tokio::test]
+async fn head_gate_preserves_bounded_store_reads() {
+    let store = Arc::new(MemoryStore::new());
+    store
+        .put("o/a/snap/large", Bytes::from_static(b"too large"))
+        .await
+        .unwrap();
+    let gate = HeadGate::new(store, 0);
+
+    let error = gate.get_limited("o/a/snap/large", 3).await.unwrap_err();
+    assert!(error.to_string().contains("exceeds 3 bytes"));
+}
+
+#[tokio::test]
+async fn head_gate_preserves_enumeration_budgets() {
+    let store = Arc::new(MemoryStore::new());
+    for key in ["o/a/packs/1", "o/a/packs/2"] {
+        store.put(key, Bytes::new()).await.unwrap();
+    }
+    let gate = HeadGate::new(store, 0);
+
+    let first = gate.list_page("o/a/", None, 1).await.unwrap();
+    assert_eq!(first.objects.len(), 1);
+    assert!(first.continuation.is_some());
+
+    let error = list_bounded(
+        gate.as_ref(),
+        "o/a/",
+        EnumerationBudget {
+            page_size: 1,
+            max_pages: 1,
+            ..EnumerationBudget::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        EnumerationError::Budget {
+            kind: "page/request",
+            limit: 1
+        }
+    ));
+}
+
+#[tokio::test]
+async fn head_gate_head_wait_is_cancellable() {
+    let store = Arc::new(MemoryStore::new());
+    store
+        .put("o/a/snap/1", Bytes::from_static(b"snapshot"))
+        .await
+        .unwrap();
+    let gate = HeadGate::new(store, 1);
+    let waiting = {
+        let gate = gate.clone();
+        tokio::spawn(async move { gate.head("o/a/snap/1").await })
+    };
+
+    gate.entered.wait().await;
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
 }
 
 async fn portable_event_count(db: &Db, snapshot: &dwfs_control::ids::SnapshotId) -> i64 {
