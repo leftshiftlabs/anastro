@@ -229,7 +229,8 @@ export function machineTools(deps: ToolDeps): Extension {
       execute: run(async (a, info, cluster, api, context) => {
         let environment = a.environment === "macos" ? { kind: "macos" as const } : a.environment === "base" ? { kind: "base" as const } : a.environment ? { kind: "nix" as const, flake: a.environment } : undefined;
         let fork: { from: string; capabilities?: string[]; cpus: number; memory_bytes: number; disk_bytes: number } | undefined;
-        if (a.fork !== undefined) {
+        // Some models fill optional strings with "" rather than leave them out.
+        if (a.fork) {
           const id = await resolve(cluster, info, a.fork, context);
           const source = await unwrap(await cluster.GET("/v1/machines/{id}", { params: { path: { id } }, signal: context.abortSignal }));
           const from = source.state === "running"
@@ -244,7 +245,7 @@ export function machineTools(deps: ToolDeps): Extension {
             body: {
               project: info.project,
               thread: info.thread,
-              name: a.name,
+              name: a.name || undefined,
               ...fork,
               ...(environment ? { environment } : {}),
               ...(a.capabilities !== undefined ? { capabilities: a.capabilities } : {}),

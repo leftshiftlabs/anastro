@@ -155,6 +155,23 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(creates[1]!.body).toMatchObject({ name: "b", from: "snap-head", environment, cpus: 1, memory_bytes: resources.memory_bytes });
   });
 
+  it("treats empty optional strings as left out when creating a machine", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const h = host(fake, new Map([[thread, [
+      fauxAssistantMessage(fauxToolCall("machine_create", { name: "", fork: "", environment: "", cpus: 2 }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "make one" });
+    await settled(h, thread);
+    const create = fake.calls.find((c) => c.method === "POST" && c.path === "/v1/machines")!;
+    expect(create.body).toMatchObject({ project: PROJECT, thread, cpus: 2 });
+    expect(create.body).not.toHaveProperty("from");
+    expect(create.body).not.toHaveProperty("environment");
+    expect((create.body as { name?: string }).name).toBeUndefined();
+    expect(fake.machines.size).toBe(1);
+  });
+
   it("runs Git workflow tools through the attached machine with quoted arguments", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();
