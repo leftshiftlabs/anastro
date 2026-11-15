@@ -15,11 +15,11 @@ common --repo_env=DO_NOT_TRACK=1
 # Actions see a fixed environment, so their results can be shared.
 build --incompatible_strict_action_env
 
-# The compile cache, shared with every worktree and every other project on
-# this machine that states the same three lines (../clax does): one
-# directory, one bound. Change them together.
+# The compile cache, shared with every worktree and every other checkout on
+# this machine that states the same three lines: one directory, one bound.
+# Change them together.
 build --disk_cache=~/.cache/bazel-disk
-build --experimental_disk_cache_gc_max_size=100G
+build --experimental_disk_cache_gc_max_size=50G
 build --experimental_disk_cache_gc_max_age=7d
 
 # As Cargo's dev profile splits a crate, and rustc starts a dependent crate
