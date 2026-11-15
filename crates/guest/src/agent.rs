@@ -1670,8 +1670,20 @@ async fn foreground(leader: Pid) -> Option<String> {
 /// guest reach the host's FUSE mount only through `syncfs()` on virtiofs.
 #[cfg(target_os = "linux")]
 fn sync_all(workspace: &WorkspaceRoot) -> io::Result<()> {
-    let workspace = workspace.duplicate().map_err(io::Error::other)?;
-    rustix::fs::syncfs(&workspace)?;
+    use rustix::fs::{Mode, OFlags};
+    // The pinned root is O_PATH, which syncfs refuses (EBADF): open the
+    // directory itself through it, and check it's still on the pinned mount.
+    let root = workspace.duplicate().map_err(io::Error::other)?;
+    let dir = rustix::fs::openat(
+        &root,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    workspace
+        .attest_descriptor(&dir)
+        .map_err(io::Error::other)?;
+    rustix::fs::syncfs(&dir)?;
     let root = std::fs::File::open("/")?;
     rustix::fs::syncfs(&root)?;
     Ok(())
@@ -1709,6 +1721,17 @@ fn power_off() { /* Tart owns the VM's power state. */
 
 #[cfg(test)]
 mod tests {
+    /// The checkpoint barrier syncs through the pinned root, which on Linux
+    /// is O_PATH: syncfs on that descriptor itself fails with EBADF.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn syncs_through_the_pinned_root() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), b"x").unwrap();
+        let root = WorkspaceRoot::open_fixture(dir.path()).unwrap();
+        super::sync_all(&root).unwrap();
+    }
+
     use std::io;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
