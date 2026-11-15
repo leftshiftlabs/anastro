@@ -71,14 +71,16 @@ fn vouched_by(nodes: Enrolled, denied: Option<Denied>) -> Vouch {
 
 /// Keep `path` listing the endpoints of the nodes the running config names,
 /// for the relay (§11.4). A control-plane node's config names every node.
-pub fn spawn_nodes_file(store: Arc<ConfigStore>, path: PathBuf) {
+/// With `this`, that endpoint too, whatever the config names: the node itself.
+pub fn spawn_nodes_file(store: Arc<ConfigStore>, path: PathBuf, this: Option<String>) {
     tokio::spawn(async move {
         let mut last = None;
         loop {
-            let ids: BTreeSet<String> = store
+            let mut ids: BTreeSet<String> = store
                 .signed()
                 .map(|s| s.endpoints.into_values().collect())
                 .unwrap_or_default();
+            ids.extend(this.clone());
             if last.as_ref() != Some(&ids) {
                 let text = format!(
                     "# The nodes the signed config names, rendered by machined (§11.4)\n{}",

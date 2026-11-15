@@ -14,8 +14,10 @@
 # --garage-store Garage on node1, a storage node (§12.5), which node2's dwfsd
 # reaches through its machined's forwarder over iroh.
 #
-#   e2e.sh [--dev] [--local-store|--garage-store] [--keep]
-#                                boot the nodes, run test.sh, remove the nodes
+#   e2e.sh [--dev] [--local-store|--garage-store] [--smoke] [--keep]
+#                                boot the nodes, run test.sh, remove the nodes;
+#                                with --smoke only its first machine's boot,
+#                                checkpoint and restore (minutes, not 90)
 #   e2e.sh up [--dev] [--local-store|--garage-store]
 #                                boot the nodes and leave them running
 #   e2e.sh test                  run test.sh against the running nodes (once per up)
@@ -148,6 +150,12 @@ seed() {
     rm "$share/repo/anastro.toml.bak"
     grep -q "^store   = \"$store-workspaces\"\$" "$share/repo/anastro.toml" ||
       die "couldn't point filesystem.store at the $store store"
+  fi
+  # The smoke run starts one small machine: workers that fit a laptop's
+  # Colima (8 GiB), where the full lane's 6G with Postgres's share doesn't.
+  if [ -n "${E2E_SMOKE:-}" ]; then
+    sed -i.bak 's/^max_memory = "6G"$/max_memory = "3G"/' "$share"/repo/nodes/*.toml
+    rm "$share"/repo/nodes/*.toml.bak
   fi
   # The garage store's gateway key and Garage's secrets (§12.5), in this
   # copy's bundle only.
@@ -303,6 +311,7 @@ clean)
   for a in "$@"; do
     case "$a" in
     --keep) keep=1 ;;
+    --smoke) export E2E_SMOKE=1 ;;
     *) opts+=("$a") ;;
     esac
   done

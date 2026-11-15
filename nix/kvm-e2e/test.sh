@@ -122,8 +122,8 @@ on mkdir -p /var/lib/operator/laptop
 on sh -c "sed 's|^\[contexts.e2e\]$|&\nhttps_api = \"http://127.0.0.1:7443\"|' $client > $laptop"
 on sh -c "anastroctl --anastroconfig $laptop login --name laptop > /tmp/login.out 2>&1; echo \$? > /tmp/login.code" &
 waiter=$!
-wait_for 30 "a login code" on grep -q 'devices approve' /tmp/login.out
-login_code=$(on awk '/devices approve/ { print $NF }' /tmp/login.out)
+wait_for 30 "a login code" on grep -q 'device approve' /tmp/login.out
+login_code=$(on awk '/device approve/ { print $NF }' /tmp/login.out)
 ctl account device approve "$login_code"
 wait "$waiter"
 expect 0 "$(on cat /tmp/login.code)" "anastroctl login"
@@ -169,6 +169,27 @@ expect "$(printf 'virtiofs\n/workspace')" "$out" "/workspace in the guest, and b
 run ctl machine exec m1 'awk '\''$2 == "/workspace" { print $4 }'\'' /proc/mounts'
 expect 0 "$code" "reading the guest workspace's mount options"
 contains nodev "$out" "the guest workspace mount options"
+
+# E2E_SMOKE (e2e.sh --smoke): only what has broken a release before, in
+# minutes: the services start, a machine boots and mounts its workspace, a
+# checkpoint reaches the store, and a restore brings its files back.
+if [ -n "${E2E_SMOKE:-}" ]; then
+  step "smoke: committing calls checkpoint into the $store_kind store"
+  run ctl machine exec m1 'echo one > /workspace/version'
+  expect 0 "$code" "writing version one"
+  one=$(fs_of fs_after "$err")
+  [ -n "$one" ] || fail "no fs_after in: $err"
+  run ctl machine exec m1 'echo two > /workspace/version'
+  two=$(fs_of fs_after "$err")
+  [ -n "$two" ] && [ "$two" != "$one" ] || fail "the second call's fs_after: $err"
+  wait_for 60 "$two portable" sh -c "docker exec $c anastroctl --anastroconfig $client machine history m1 | grep -q '^$two  *portable'"
+  grep -qE '^o/[^/]+/packs/[0-9a-f]{64}$' <<<"$(store_keys o/)" || fail "no packs in the store"
+  step "smoke: a restore brings the earlier snapshot's files back"
+  ctl machine restore m1 "$one"
+  wait_for 180 "m1 remounted at $one" sh -c "docker exec $c anastroctl --anastroconfig $client machine exec m1 --no-commit 'cat /workspace/version' 2>/dev/null | grep -qx one"
+  step "smoke: ok"
+  exit 0
+fi
 
 step "bash: output, streams and exit codes"
 run ctl machine exec m1 'echo out; echo err >&2; exit 3'

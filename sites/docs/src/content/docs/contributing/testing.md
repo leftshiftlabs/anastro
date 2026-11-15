@@ -17,6 +17,7 @@ them), and the lane that matches what you touched before you push.
 | Real S3 store | `just s3-test` | Docker |
 | Guest image in a microVM | `just kvm-test` | Docker with `/dev/kvm` |
 | Machines end to end | `just kvm-e2e` | Docker with `/dev/kvm` |
+| Before a release | `just preflight`, then `just kvm-e2e --dev --smoke --garage-store` | A Linux builder, Xcode, and Docker with `/dev/kvm` |
 | NixOS VM tests | `just vm-test single\|ha\|iso` | An `aarch64-linux` builder on macOS, or KVM on Linux |
 
 ## Rust tests
@@ -84,6 +85,8 @@ takes a long time; allow up to two hours.
 | `just kvm-e2e` | Boot the nodes, run the tests, remove the nodes |
 | `just kvm-e2e --dev` | Use the `anastrod` from `cargo zigbuild` rather than the Nix package: no package rebuild after a change |
 | `just kvm-e2e --local-store` | A directory both nodes mount as the workspaces store, instead of S3 |
+| `just kvm-e2e --garage-store` | Garage on node1 as the workspaces store, which node2 reaches through its forwarder |
+| `just kvm-e2e --smoke` | Only a machine's boot, a checkpoint into the store and a restore: minutes rather than 90 |
 | `just kvm-e2e --keep` | Keep the nodes after the run |
 | `just kvm-e2e up` / `test` / `shell [-n <node>]` / `down` / `clean` | Run the steps separately |
 
@@ -123,3 +126,18 @@ VMs. On Linux the VM tests are also flake checks (`vm-single`, `vm-ha`, `vm-iso`
 
 CI doesn't run the S3, KVM or VM test lanes, the UI's end-to-end tests, or the sites' checks: run
 the ones your change touches yourself.
+
+## Before a release
+
+Unit tests pass while a release can still fail on a real node: a unit missing a program on its
+`PATH`, a systemd sandbox option that changes a syscall's answer, a Nix build that can't vendor a
+dependency, an iOS-only compile error. Two steps catch what has broken a rollout before:
+
+1. `just preflight` builds the node system and guest image (the kernel config check and the Nix
+   vendoring included), runs the config tests (every config key must have an apply mode), and
+   checks the iOS app's library.
+2. `just kvm-e2e --dev --smoke --garage-store` boots the node image's real services with
+   `/dev/kvm`, starts a machine, checkpoints into the store and restores.
+
+Neither replaces trying the release on one node first: upgrade a replica (`cluster upgrade -n
+<node>`) and check it before the rest.

@@ -152,7 +152,7 @@ preflight arch="aarch64":
     else
       echo "  skipped: needs macOS and Xcode"
     fi
-    echo "preflight: ok"
+    echo "preflight: ok. Then boot real machines: just kvm-e2e --dev --smoke --garage-store"
 
 # The iOS app (desktop/gen/apple): `just ios` in a simulator, `just ios build` for one. Needs Xcode
 # and a simulator runtime matching its SDK (`cargo install tauri-cli`).
@@ -317,7 +317,8 @@ kvm-run dir *cmd:
 
 # A converged node's and a worker-only node's real services, each in a container with /dev/kvm (Colima), driven with
 # anastroctl through real machines that move between them, their workspaces on S3 (RustFS on node1): `just kvm-e2e`, `just kvm-e2e --dev` (zigbuild anastrod),
-# `just kvm-e2e --local-store` (a directory store instead), `just kvm-e2e up|test|shell|down|clean`.
+# `just kvm-e2e --local-store` (a directory store instead), `just kvm-e2e --smoke` (only a machine's boot, checkpoint and
+# restore: what has broken a release before, in minutes), `just kvm-e2e up|test|shell|down|clean`.
 kvm-e2e *args:
     nix/kvm-e2e/e2e.sh {{args}}
 
