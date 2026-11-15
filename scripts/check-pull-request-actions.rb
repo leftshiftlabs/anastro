@@ -283,39 +283,62 @@ class PullRequestWorkflowSecurityChecker
     scripts/test-pull-request-actions.rb
   ].freeze
 
-  # Cargo metadata, cargo-deny, and the release regression all consume these
-  # manifests. Keep their dependency graph base-owned so a candidate cannot
-  # make the security job inspect a different graph from the reviewed one.
-  RUST_SECURITY_MANIFESTS = %w[
-    Cargo.toml
-    crates/agent-proto/Cargo.toml
-    crates/agents-client/Cargo.toml
-    crates/anastroctl/Cargo.toml
-    crates/anastrod/Cargo.toml
-    crates/api-types/Cargo.toml
-    crates/api/Cargo.toml
-    crates/config/Cargo.toml
-    crates/db/Cargo.toml
-    crates/dwfs-control/Cargo.toml
-    crates/dwfs-engine/Cargo.toml
-    crates/dwfs-frontends/Cargo.toml
-    crates/dwfsd/Cargo.toml
-    crates/fakehost/Cargo.toml
-    crates/guest/Cargo.toml
-    crates/hostagent/Cargo.toml
-    crates/inference/Cargo.toml
-    crates/integrations/Cargo.toml
-    crates/iroh-transport/Cargo.toml
-    crates/keyd/Cargo.toml
-    crates/netwatch/Cargo.toml
-    crates/nfsserve/Cargo.toml
-    crates/objects/Cargo.toml
-    crates/objstore/Cargo.toml
-    crates/scheduler/Cargo.toml
-    crates/secretd/Cargo.toml
-    crates/telemetry/Cargo.toml
-    crates/xtask/Cargo.toml
-    desktop/Cargo.toml
+  # Cargo metadata, cargo-deny, the release regression, and cargo check consume
+  # these manifests. Keep their dependency graph base-owned so a candidate
+  # cannot make the security job inspect a different graph from the reviewed
+  # one. The value records Cargo's build setting for each package manifest.
+  # `:implicit` means Cargo auto-discovers build.rs, `:disabled` means
+  # `build = false`, and a String is an explicit custom-build target.
+  RUST_SECURITY_PACKAGE_BUILDS = {
+    "crates/agent-proto/Cargo.toml" => :implicit,
+    "crates/agents-client/Cargo.toml" => :implicit,
+    "crates/anastroctl/Cargo.toml" => :implicit,
+    "crates/anastrod/Cargo.toml" => :implicit,
+    "crates/api-types/Cargo.toml" => :implicit,
+    "crates/api/Cargo.toml" => :implicit,
+    "crates/config/Cargo.toml" => :implicit,
+    "crates/db/Cargo.toml" => :implicit,
+    "crates/dwfs-control/Cargo.toml" => :implicit,
+    "crates/dwfs-engine/Cargo.toml" => :implicit,
+    "crates/dwfs-frontends/Cargo.toml" => :implicit,
+    "crates/dwfsd/Cargo.toml" => :implicit,
+    "crates/fakehost/Cargo.toml" => :implicit,
+    "crates/guest/Cargo.toml" => :implicit,
+    "crates/hostagent/Cargo.toml" => :implicit,
+    "crates/inference/Cargo.toml" => :implicit,
+    "crates/integrations/Cargo.toml" => :implicit,
+    "crates/iroh-transport/Cargo.toml" => :implicit,
+    "crates/keyd/Cargo.toml" => :implicit,
+    "crates/netwatch/Cargo.toml" => "build.rs",
+    "crates/nfsserve/Cargo.toml" => :disabled,
+    "crates/objects/Cargo.toml" => :implicit,
+    "crates/objstore/Cargo.toml" => :implicit,
+    "crates/scheduler/Cargo.toml" => :implicit,
+    "crates/secretd/Cargo.toml" => :implicit,
+    "crates/telemetry/Cargo.toml" => :implicit,
+    "crates/xtask/Cargo.toml" => :implicit,
+    "desktop/Cargo.toml" => :implicit
+  }.freeze
+  RUST_SECURITY_MANIFESTS = [
+    "Cargo.toml",
+    *RUST_SECURITY_PACKAGE_BUILDS.keys
+  ].freeze
+
+  RUST_SECURITY_IMPLICIT_BUILD_SCRIPTS = RUST_SECURITY_PACKAGE_BUILDS.each_with_object([]) do |(manifest, build), paths|
+    paths << File.join(File.dirname(manifest), "build.rs") if build == :implicit
+  end.freeze
+  RUST_SECURITY_CUSTOM_BUILD_SCRIPTS = RUST_SECURITY_PACKAGE_BUILDS.each_with_object([]) do |(manifest, build), paths|
+    paths << File.join(File.dirname(manifest), build) if build.is_a?(String)
+  end.freeze
+  RUST_SECURITY_BUILD_SCRIPT_PATHS = (
+    RUST_SECURITY_IMPLICIT_BUILD_SCRIPTS + RUST_SECURITY_CUSTOM_BUILD_SCRIPTS
+  ).uniq.freeze
+  RUST_SECURITY_EXISTING_BUILD_SCRIPTS = %w[
+    crates/agents-client/build.rs
+    crates/api/build.rs
+    crates/db/build.rs
+    crates/netwatch/build.rs
+    desktop/build.rs
   ].freeze
 
   RUSTSEC_CHECKS = %w[
@@ -336,6 +359,7 @@ class PullRequestWorkflowSecurityChecker
       deny.toml
       desktop/Cargo.lock
       scripts/check-cargo-cache-size.sh
+      scripts/run-rustsec-2024-0429-regression.sh
       scripts/rustsec_2024_0429.py
       scripts/test-check-rustsec-2024-0429.py
     ]
@@ -398,6 +422,7 @@ class PullRequestWorkflowSecurityChecker
     end
 
     compare_rustsec_check_namespace(trusted, candidate)
+    compare_cargo_build_scripts(trusted, candidate)
 
     errors.concat(
       RepositoryWorkflowSecurityChecker.new(
@@ -435,6 +460,23 @@ class PullRequestWorkflowSecurityChecker
       elsif !actual.key?(path)
         errors << "candidate deletes protected path #{path.inspect}"
       elsif actual[path] != expected[path]
+        errors << "candidate modifies protected path #{path.inspect}"
+      end
+    end
+  end
+
+  def compare_cargo_build_scripts(trusted, candidate)
+    expected = trusted.tree_entries(@trusted_commit, RUST_SECURITY_BUILD_SCRIPT_PATHS)
+    actual = candidate.tree_entries(@candidate_commit, RUST_SECURITY_BUILD_SCRIPT_PATHS)
+
+    RUST_SECURITY_BUILD_SCRIPT_PATHS.each do |path|
+      trusted_entry = expected[path]
+      candidate_entry = actual[path]
+      if trusted_entry.nil? && !candidate_entry.nil?
+        errors << "candidate adds protected path #{path.inspect}"
+      elsif !trusted_entry.nil? && candidate_entry.nil?
+        errors << "candidate deletes protected path #{path.inspect}"
+      elsif trusted_entry != candidate_entry
         errors << "candidate modifies protected path #{path.inspect}"
       end
     end

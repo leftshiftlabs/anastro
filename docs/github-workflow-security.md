@@ -17,10 +17,26 @@ databases, and the caller's environment. They use `/usr/bin/git` with a fixed
 
 The workflow, wrappers, checker, and tests listed in
 `PullRequestWorkflowSecurityChecker::PROTECTED_PATHS` must match `main` byte
-for byte and mode for mode. A pull request that changes, renames, or deletes
-one fails. Update those files only through the repository's audited ruleset
-bypass process, then rerun the live checker on `main`. Do not grant that bypass
-to ordinary contributors or automation that handles pull request content.
+for byte and mode for mode. The checker separately protects every reviewed
+Cargo custom-build target and every `build.rs` name that Cargo can implicitly
+discover in a package root. This includes names that do not exist on `main`,
+so a pull request cannot add a new build script. Package manifests record
+whether implicit discovery is active, disabled with `build = false`, or
+replaced by an explicit path. Vendored package roots are protected as whole
+trees. A pull request that adds, changes, renames, or deletes a protected input
+fails. Update those files only through the repository's audited ruleset bypass
+process, then rerun the live checker on `main`. Do not grant that bypass to
+ordinary contributors or automation that handles pull request content.
+
+The `rust-security` job runs the RustSec source checks, negative tests, both
+locked cargo-deny scans, the exact optimized regression, and the Cargo cache
+size gate before any candidate-controlled build script or proc macro can run.
+The regression wrapper requires the named test and a one-test libtest summary.
+`cargo check` is the final command. Neither Rust job restores or saves a Cargo
+cache, so candidate code cannot persist poisoned PATH tools, registry data, Git
+sources, or build artifacts for a later trusted gate. GitHub processes
+`GITHUB_ENV` and `GITHUB_PATH` writes only for later steps; there are no trusted
+commands after `cargo check` for those files to influence.
 
 The checker has closed allowlists for action identities, exact commit SHAs,
 version annotations, step keys, inputs, input values, expression contexts,

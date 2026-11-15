@@ -57,11 +57,6 @@ jobs:
         with:
           toolchain: 1.100.0
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: rust-registry
-          cache-targets: false
-          cache-bin: false
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Spec drift is a build failure (§5.3).
@@ -89,13 +84,6 @@ jobs:
         with:
           toolchain: 1.100.0
           components: rustfmt, clippy
-      # Cache one shared dependency download set, never either workspace's
-      # multi-gigabyte target directory.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: rust-registry
-          cache-targets: false
-          cache-bin: false
       - run: cargo install --locked cargo-deny@0.20.2
       # cargo-deny 0.20.2 excludes source-less path packages from advisory
       # matching. The dedicated RustSec check, its negative tests, and the
@@ -104,9 +92,11 @@ jobs:
       - run: python3 -I scripts/test-check-rustsec-2024-0429.py
       - run: cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories
       - run: cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories
-      - run: cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml
-      - run: cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression
+      - run: ./scripts/run-rustsec-2024-0429-regression.sh
       - run: ./scripts/check-cargo-cache-size.sh
+      # Candidate build scripts and proc macros can execute here. Keep this the
+      # final command, with no cache action whose post-job hook could save state.
+      - run: cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml
 
   web:
     runs-on: ubuntu-latest

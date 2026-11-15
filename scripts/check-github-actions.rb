@@ -371,6 +371,7 @@ class RunCommandScanner
     %w[./scripts/check-github-actions.sh],
     %w[./scripts/check-pull-request-actions.sh],
     %w[./scripts/check-rustsec.sh],
+    %w[./scripts/run-rustsec-2024-0429-regression.sh],
     %w[./scripts/check-cargo-cache-size.sh],
     %w[python3 -I scripts/test-check-rustsec-2024-0429.py],
     %w[ruby scripts/test-check-github-actions.rb],
@@ -380,7 +381,6 @@ class RunCommandScanner
     %w[cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories],
     %w[cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories],
     %w[cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml],
-    %w[cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression],
     %w[sudo apt-get update],
     %w[sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config],
     %w[cargo xtask codegen --check],
@@ -1534,25 +1534,6 @@ class WorkflowSecurityChecker
         ).freeze
       }.freeze
     ).freeze,
-    "swatinem/rust-cache" => ActionPolicy.new(
-      sha: "d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-      annotation: "v2.9.3",
-      step_keys: %w[uses with].freeze,
-      inputs: {
-        "shared-key" => ActionInputPolicy.new(
-          literal_values: ["rust-registry"].freeze,
-          expression_values: [].freeze
-        ).freeze,
-        "cache-targets" => ActionInputPolicy.new(
-          literal_values: ["false"].freeze,
-          expression_values: [].freeze
-        ).freeze,
-        "cache-bin" => ActionInputPolicy.new(
-          literal_values: ["false"].freeze,
-          expression_values: [].freeze
-        ).freeze
-      }.freeze
-    ).freeze,
     "pnpm/action-setup" => ActionPolicy.new(
       sha: "b906affcce14559ad1aafd4ab0e942779e9f58b1",
       annotation: "v4.3.0",
@@ -1662,10 +1643,9 @@ class WorkflowSecurityChecker
     "python3 -I scripts/test-check-rustsec-2024-0429.py",
     "cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories",
     "cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories",
-    "cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml",
-    "cargo test --locked --release --manifest-path desktop/Cargo.toml " \
-      "--package anastro-glib-variant-str-iter-regression",
-    "./scripts/check-cargo-cache-size.sh"
+    "./scripts/run-rustsec-2024-0429-regression.sh",
+    "./scripts/check-cargo-cache-size.sh",
+    "cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml"
   ].freeze
   REQUIRED_RUST_SECURITY_ENVIRONMENT = {
     "CARGO_PROFILE_DEV_DEBUG" => "0",
@@ -1677,7 +1657,6 @@ class WorkflowSecurityChecker
     ["run", REQUIRED_RUST_SECURITY_RUN_COMMANDS[0]],
     ["run", REQUIRED_RUST_SECURITY_RUN_COMMANDS[1]],
     ["uses", "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8"],
-    ["uses", "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"],
     *REQUIRED_RUST_SECURITY_RUN_COMMANDS.drop(2).map { |command| ["run", command] }
   ].map(&:freeze).freeze
   REQUIRED_RUST_SECURITY_JOB_KEYS = %w[runs-on env steps].freeze

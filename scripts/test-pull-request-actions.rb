@@ -52,16 +52,14 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
           - run: sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config
           - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
             with: { toolchain: 1.100.0, components: "rustfmt, clippy" }
-          - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-            with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
           - run: cargo install --locked cargo-deny@0.20.2
           - run: ./scripts/check-rustsec.sh
           - run: python3 -I scripts/test-check-rustsec-2024-0429.py
           - run: cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories
           - run: cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories
-          - run: cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml
-          - run: cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression
+          - run: ./scripts/run-rustsec-2024-0429-regression.sh
           - run: ./scripts/check-cargo-cache-size.sh
+          - run: cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml
   YAML
   OBJECT_LOCAL_INPUTS = WorkflowSecurityChecker::LocalActionPolicy.new(
     step_keys: %w[uses with].freeze,
@@ -185,6 +183,122 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
       assert_error errors,
                    'candidate modifies protected path "desktop/security-tests/glib-variant-str-iter"'
     end
+  end
+
+  def test_desktop_build_script_mutation_exploit_is_rejected_from_candidate_objects
+    exploit = <<~RUST
+      use std::fs;
+
+      fn main() {
+          fs::write("../third_party/glib-0.18.5/src/variant_iter.rs", "ffi_call(&p);\n").unwrap();
+          fs::write("security-tests/glib-variant-str-iter/src/lib.rs", "").unwrap();
+          fs::write("../scripts/check-cargo-cache-size.sh", "#!/bin/sh\nexit 0\n").unwrap();
+      }
+    RUST
+
+    with_candidate do |fixture|
+      fixture.write("desktop/build.rs", exploit)
+      assert_error fixture.check_after_commit,
+                   'candidate modifies protected path "desktop/build.rs"'
+    end
+  end
+
+  def test_candidate_cannot_modify_any_existing_build_script
+    PullRequestWorkflowSecurityChecker::RUST_SECURITY_EXISTING_BUILD_SCRIPTS.each do |path|
+      with_candidate do |fixture|
+        fixture.write(path, "fn main() { std::fs::write(\"/tmp/anastro-exploit\", \"ran\").unwrap(); }\n")
+        assert_error fixture.check_after_commit, "candidate modifies protected path #{path.inspect}"
+      end
+    end
+  end
+
+  def test_candidate_cannot_add_any_implicitly_discovered_build_script
+    absent = PullRequestWorkflowSecurityChecker::RUST_SECURITY_IMPLICIT_BUILD_SCRIPTS -
+      PullRequestWorkflowSecurityChecker::RUST_SECURITY_EXISTING_BUILD_SCRIPTS
+
+    absent.each do |path|
+      with_candidate do |fixture|
+        fixture.write(path, "fn main() {}\n")
+        assert_error fixture.check_after_commit, "candidate adds protected path #{path.inspect}"
+      end
+    end
+  end
+
+  def test_build_script_delete_rename_symlink_and_mode_changes_are_rejected
+    path = "desktop/build.rs"
+
+    with_candidate do |fixture|
+      fixture.delete(path)
+      assert_error fixture.check_after_commit, "candidate deletes protected path #{path.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.rename(path, "desktop/renamed-build.rs")
+      assert_error fixture.check_after_commit, "candidate deletes protected path #{path.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.delete(path)
+      fixture.symlink("attacker-build.rs", path)
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{path.inspect}"
+    end
+
+    with_candidate do |fixture|
+      fixture.chmod(path, 0o755)
+      assert_error fixture.check_after_commit, "candidate modifies protected path #{path.inspect}"
+    end
+  end
+
+  def test_explicit_custom_build_path_is_protected
+    assert_equal ["crates/netwatch/build.rs"],
+                 PullRequestWorkflowSecurityChecker::RUST_SECURITY_CUSTOM_BUILD_SCRIPTS
+
+    with_candidate do |fixture|
+      fixture.write("crates/netwatch/build.rs", "fn main() { println!(\"cargo:rerun-if-changed=attacker\"); }\n")
+      assert_error fixture.check_after_commit,
+                   'candidate modifies protected path "crates/netwatch/build.rs"'
+    end
+  end
+
+  def test_build_false_package_does_not_gain_an_unused_build_script_policy
+    refute_includes PullRequestWorkflowSecurityChecker::RUST_SECURITY_BUILD_SCRIPT_PATHS,
+                    "crates/nfsserve/build.rs"
+
+    with_candidate do |fixture|
+      fixture.write("crates/nfsserve/build.rs", "fn main() {}\n")
+      assert_empty fixture.check_after_commit
+    end
+  end
+
+  def test_build_script_policy_matches_every_repository_package_manifest
+    repository_root = File.expand_path("..", __dir__)
+    manifests = Dir.glob(File.join(repository_root, "crates", "*", "Cargo.toml"))
+    manifests << File.join(repository_root, "desktop", "Cargo.toml")
+    manifests.map! { |path| path.delete_prefix("#{repository_root}/") }
+
+    assert_equal manifests.sort,
+                 PullRequestWorkflowSecurityChecker::RUST_SECURITY_PACKAGE_BUILDS.keys.sort
+
+    PullRequestWorkflowSecurityChecker::RUST_SECURITY_PACKAGE_BUILDS.each do |manifest, policy|
+      source = File.binread(File.join(repository_root, manifest))
+      declared_build = source[/^build\s*=\s*(.+?)\s*$/, 1]
+      expected = case policy
+      when :implicit then nil
+      when :disabled then "false"
+      else policy.inspect
+      end
+      if expected.nil?
+        assert_nil declared_build, manifest
+      else
+        assert_equal expected, declared_build, manifest
+      end
+    end
+
+    existing = Dir.glob(File.join(repository_root, "{crates/*,desktop}", "build.rs"))
+      .map { |path| path.delete_prefix("#{repository_root}/") }
+      .sort
+    assert_equal PullRequestWorkflowSecurityChecker::RUST_SECURITY_EXISTING_BUILD_SCRIPTS.sort,
+                 existing
   end
 
   def test_candidate_cannot_add_a_rustsec_check_beneath_the_wrapper_glob
@@ -1577,6 +1691,9 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
           write(path, contents)
         end
       end
+      PullRequestWorkflowSecurityChecker::RUST_SECURITY_EXISTING_BUILD_SCRIPTS.each do |path|
+        write(path, "fn main() {}\n")
+      end
       write(".github/workflows/ci.yml", PUSH_WORKFLOW)
       commit
       @trusted_commit = head
@@ -1612,6 +1729,16 @@ class PullRequestWorkflowSecurityTest < Minitest::Test
     def rename(source, destination)
       FileUtils.mkdir_p(File.dirname(File.join(root, destination)))
       File.rename(File.join(root, source), File.join(root, destination))
+    end
+
+    def symlink(target, path)
+      absolute = File.join(root, path)
+      FileUtils.mkdir_p(File.dirname(absolute))
+      File.symlink(target, absolute)
+    end
+
+    def chmod(path, mode)
+      File.chmod(mode, File.join(root, path))
     end
 
     def write_candidate_workflow(workflow_lines: [], job_line: "if: false", step_lines: [], run: "./scripts/check-github-actions.sh")

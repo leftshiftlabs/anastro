@@ -12,7 +12,6 @@ class WorkflowSecurityCheckerTest < Minitest::Test
   SETUP_NODE_SHA = "49933ea5288caeca8642d1e84afbd3f7d6820020"
   PNPM_ACTION_SHA = "b906affcce14559ad1aafd4ab0e942779e9f58b1"
   RUST_TOOLCHAIN_SHA = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
-  RUST_CACHE_SHA = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
   SHA = CHECKOUT_SHA
   UNAPPROVED_SHA = "a" * 40
   DIGEST = "b" * 64
@@ -92,8 +91,6 @@ class WorkflowSecurityCheckerTest < Minitest::Test
         test:
           runs-on: ubuntu-latest
           steps:
-            - uses: Swatinem/rust-cache@#{RUST_CACHE_SHA} # v2.9.3
-              with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
             - "uses": >- # master
                 dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA}
               with: { "toolchain": "1.100.0", "components": "rustfmt, clippy" }
@@ -790,7 +787,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     assert_empty errors
   end
 
-  def test_accepts_only_the_five_live_action_invocations
+  def test_accepts_only_the_four_live_action_invocations
     errors = check(<<~YAML)
       name: live actions
       on: { push: { branches: [main] } }
@@ -803,8 +800,6 @@ class WorkflowSecurityCheckerTest < Minitest::Test
               with: { persist-credentials: false }
             - uses: dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA} # master
               with: { toolchain: 1.100.0, components: "rustfmt, clippy" }
-            - uses: Swatinem/rust-cache@#{RUST_CACHE_SHA} # v2.9.3
-              with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
             - uses: pnpm/action-setup@#{PNPM_ACTION_SHA} # v4.3.0
               with: { version: 12.9.0 }
             - uses: actions/setup-node@#{SETUP_NODE_SHA} # v4.4.0
@@ -812,6 +807,22 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     YAML
 
     assert_empty errors
+  end
+
+  def test_rejects_rust_cache_actions_so_candidate_state_cannot_be_saved
+    errors = check(<<~YAML)
+      name: forbidden cache
+      on: { push: { branches: [main] } }
+      permissions: { contents: read }
+      jobs:
+        test:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }
+    YAML
+
+    assert_error errors, "action identity is not approved"
   end
 
   def test_rejects_attacker_actions_and_unapproved_shas_despite_plausible_comments
@@ -2073,12 +2084,12 @@ class WorkflowSecurityCheckerTest < Minitest::Test
       %q{cargo clippy --workspace --all-targets -- -D warnings},
       %q{cargo install --locked cargo-deny@0.20.2},
       %q{./scripts/check-rustsec.sh},
+      %q{./scripts/run-rustsec-2024-0429-regression.sh},
       %q{python3 -I scripts/test-check-rustsec-2024-0429.py},
       %q{./scripts/check-cargo-cache-size.sh},
       %q{sudo apt-get update},
       %q{sudo apt-get install --yes --no-install-recommends libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev libwebkit2gtk-4.1-dev libxdo-dev pkg-config},
       %q{cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml},
-      %q{cargo test --locked --release --manifest-path desktop/Cargo.toml --package anastro-glib-variant-str-iter-regression},
       %q{cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories},
       %q{cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories},
       %q{cargo xtask codegen --check},
@@ -4868,16 +4879,14 @@ class WorkflowSecurityCheckerTest < Minitest::Test
     ci = File.binread(File.join(__dir__, "..", ".github/workflows/ci.yml"))
 
     assert_equal 1, ci.scan("cargo install --locked cargo-deny@0.20.2").length
+    refute_includes ci, "Swatinem/rust-cache"
     assert_equal 1, ci.scan("./scripts/check-rustsec.sh").length
     assert_equal 2, ci.scan("./scripts/check-cargo-cache-size.sh").length
     assert_equal 1, ci.scan(
       "cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml"
     ).length
     assert_equal 1, ci.scan("python3 -I scripts/test-check-rustsec-2024-0429.py").length
-    assert_equal 1, ci.scan(
-      "cargo test --locked --release --manifest-path desktop/Cargo.toml " \
-      "--package anastro-glib-variant-str-iter-regression"
-    ).length
+    assert_equal 1, ci.scan("./scripts/run-rustsec-2024-0429-regression.sh").length
     assert_equal 1, ci.scan(
       "cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories"
     ).length
@@ -4906,6 +4915,66 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
     assert_error duplicate, "must run #{commands.first.inspect} exactly once"
     assert_error reordered, "run commands must match the reviewed order without extras"
+  end
+
+  def test_required_rust_security_job_has_no_trusted_command_after_cargo_check
+    commands = WorkflowSecurityChecker::REQUIRED_RUST_SECURITY_RUN_COMMANDS
+
+    assert_equal "cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml",
+                 commands.last
+    assert_operator commands.index("./scripts/run-rustsec-2024-0429-regression.sh"), :<,
+                    commands.index("./scripts/check-cargo-cache-size.sh")
+    assert_operator commands.index("./scripts/check-cargo-cache-size.sh"), :<, commands.length - 1
+  end
+
+  def test_rust_security_job_has_no_cache_action_or_post_build_step
+    workflow = rust_security_workflow
+
+    refute_includes workflow, "Swatinem/rust-cache"
+    assert_match(/cargo check --locked --workspace --all-targets --manifest-path desktop\/Cargo\.toml\n\z/,
+                 workflow)
+  end
+
+  def test_rustsec_regression_wrapper_requires_one_exact_named_test
+    test_name = "tests::rustsec_2024_0429_iterator_methods_keep_the_out_pointer"
+    success = <<~OUTPUT
+      running 1 test
+      test #{test_name} ... ok
+
+      test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+    OUTPUT
+    zero_tests = <<~OUTPUT
+      running 0 tests
+
+      test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+    OUTPUT
+    wrong_test = <<~OUTPUT
+      running 1 test
+      test tests::attacker_placeholder ... ok
+
+      test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+    OUTPUT
+
+    stdout, stderr, status, arguments = run_rustsec_regression_wrapper(success)
+    assert status.success?, stderr
+    assert_includes stdout, "exactly one named test passed"
+    assert_includes arguments, "--lib"
+    assert_includes arguments, test_name
+    assert_includes arguments, "--exact"
+
+    [zero_tests, wrong_test].each do |output|
+      _stdout, failure, failed_status, = run_rustsec_regression_wrapper(output)
+      refute failed_status.success?
+      assert_includes failure, "RUSTSEC-2024-0429 regression"
+    end
+  end
+
+  def test_rustsec_regression_wrapper_rejects_arguments
+    wrapper = File.join(__dir__, "run-rustsec-2024-0429-regression.sh")
+    _stdout, stderr, status = Open3.capture3(wrapper, "--skip-count")
+
+    assert_equal 2, status.exitstatus
+    assert_includes stderr, "takes no arguments"
   end
 
   def test_required_rust_security_job_rejects_step_and_job_bypasses
@@ -4963,6 +5032,31 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
   private
 
+  def run_rustsec_regression_wrapper(output)
+    Dir.mktmpdir("rustsec-regression-wrapper") do |directory|
+      cargo = File.join(directory, "cargo")
+      arguments = File.join(directory, "arguments")
+      File.write(cargo, <<~SH)
+        #!/bin/sh
+        printf '%s\n' "$@" >"$FAKE_CARGO_ARGUMENTS"
+        printf '%s' "$FAKE_CARGO_OUTPUT"
+      SH
+      File.chmod(0o755, cargo)
+      wrapper = File.join(__dir__, "run-rustsec-2024-0429-regression.sh")
+      stdout, stderr, status = Open3.capture3(
+        {
+          "FAKE_CARGO_ARGUMENTS" => arguments,
+          "FAKE_CARGO_OUTPUT" => output,
+          "LC_ALL" => "C",
+          "PATH" => "#{directory}:/usr/bin:/bin"
+        },
+        wrapper,
+        unsetenv_others: true
+      )
+      return [stdout, stderr, status, File.exist?(arguments) ? File.readlines(arguments, chomp: true) : []]
+    end
+  end
+
   def postgres_workflow
     <<~YAML
       name: postgres service
@@ -5016,9 +5110,7 @@ class WorkflowSecurityCheckerTest < Minitest::Test
 
       steps.concat([
         "      - uses: dtolnay/rust-toolchain@#{RUST_TOOLCHAIN_SHA} # master",
-        '        with: { toolchain: 1.100.0, components: "rustfmt, clippy" }',
-        "      - uses: Swatinem/rust-cache@#{RUST_CACHE_SHA} # v2.9.3",
-        "        with: { shared-key: rust-registry, cache-targets: false, cache-bin: false }"
+        '        with: { toolchain: 1.100.0, components: "rustfmt, clippy" }'
       ])
     end
     steps = steps.join("\n")
