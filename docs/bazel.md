@@ -94,7 +94,7 @@ the workspace rebuilds only its crates. Release images use that path.
 
 - **The shared cache**, `~/.cache/bazel-disk`: every action's outputs, for
   every worktree (and other projects that state the same bound in their
-  `.bazelrc`). Bazel trims it to 100 GB and to entries used in the last 7
+  `.bazelrc`). Bazel trims it to 50 GB and to entries used in the last 7
   days while a server sits idle.
 - **Bazel's output bases**, `~/.cache/bazel/_bazel_$USER` (or
   `~/Library/Caches/bazel` on some setups): one per worktree, holding its
