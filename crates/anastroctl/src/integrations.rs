@@ -6,9 +6,10 @@
 use std::time::Duration;
 
 use anastro_api_types::integrations::{
-    AppManifest, AuthorizeUrl, AvailableRepo, GitSettings, GithubApp, GithubCommitEmail,
-    GithubInstallation, GithubUserLink, InstallUrl, OpConnection, OpItem, OpItemFields,
-    ProjectRepo, ProjectSecrets, SecretApproval, SecretBinding, SecretSave, SecretSettings,
+    AppManifest, AuthorizeUrl, AvailableRepo, ClaimedInstallations, GitSettings, GithubApp,
+    GithubCommitEmail, GithubInstallation, GithubUserLink, InstallUrl, OpConnection, OpItem,
+    OpItemFields, ProjectRepo, ProjectSecrets, SecretApproval, SecretBinding, SecretSave,
+    SecretSettings,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -51,7 +52,8 @@ pub enum InstallationCmd {
     },
     /// Install the app on a GitHub account for this org.
     ///
-    /// Prints the link, and GitHub links the installation when it's done.
+    /// Opens the link, and links the installation once GitHub has it,
+    /// vouched for by your linked GitHub account.
     Add,
     /// Link an installation to the org by its ID (cluster admins).
     Link { installation: i64 },
@@ -576,10 +578,24 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                 )
                 .await?;
             println!(
-                "Install the app for {} here; GitHub links it when you're done:\n{}",
+                "Install the app for {} here; this links it when you're done:\n{}",
                 o.name, i.url
             );
             open_browser(&i.url);
+            let claim = format!("/v1/orgs/{}/github/installations/claim", o.id);
+            let body = json!({ "state": i.state });
+            // The install's state lasts an hour.
+            for _ in 0..720 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let c: ClaimedInstallations = session
+                    .call(None, Method::POST, &claim, Some(&body))
+                    .await?;
+                if !c.linked.is_empty() {
+                    print_installations(&c.linked);
+                    return Ok(());
+                }
+            }
+            bail!("GitHub had no new installation within the hour: run this again");
         }
         GithubCmd::Installation {
             cmd: InstallationCmd::Link { installation },
