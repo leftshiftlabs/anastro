@@ -97,7 +97,11 @@ jobs:
           cache-targets: false
           cache-bin: false
       - run: cargo install --locked cargo-deny@0.20.2
+      # cargo-deny 0.20.2 excludes source-less path packages from advisory
+      # matching. The dedicated RustSec check, its negative tests, and the
+      # optimized regression are the authoritative compensating control.
       - run: ./scripts/check-rustsec.sh
+      - run: python3 scripts/test-check-rustsec-2024-0429.py
       - run: cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories
       - run: cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories
       - run: cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml

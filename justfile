@@ -218,6 +218,7 @@ iso arch="x86_64":
 
 check: db-up
     scripts/check-rustsec.sh
+    python3 scripts/test-check-rustsec-2024-0429.py
     cargo deny --locked --all-features --manifest-path Cargo.toml check -D warnings advisories
     cargo deny --locked --all-features --manifest-path desktop/Cargo.toml check -D warnings advisories
     CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo check --locked --workspace --all-targets --manifest-path desktop/Cargo.toml
