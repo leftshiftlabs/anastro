@@ -619,6 +619,55 @@ async fn operator_keys_only_drain_nodes(pool: PgPool) {
     );
 }
 
+/// A deploy key (§4.4) gets no more of the cluster API than an operator key's
+/// rollout operations, and an operator key in the same config no less.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn deploy_keys_only_drain_nodes(pool: PgPool) {
+    let (operator, deploy) = (key(), key());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let signed = anastro_api_types::SignedConfig {
+        config: format!(
+            "[cluster]\nname = \"c\"\nid = \"c_test\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [\"{operator}\"]\ndeploy_keys = [\"{deploy}\"]\n"
+        ),
+        issued_at: 0,
+        signer: operator.to_string(),
+        signature: String::new(),
+        endpoints: Default::default(),
+        wellknown: None,
+    };
+    std::fs::write(&path, serde_json::to_vec(&signed).unwrap()).unwrap();
+    let api = Api(app(
+        AppState {
+            db: Some(pool.into()),
+            operators: Some(anastro_api::follow_operator_keys(path.clone())),
+            deployers: Some(anastro_api::follow_deploy_keys(path)),
+            ..Default::default()
+        },
+        ServeOptions { ui_dir: None },
+    ));
+    assert_eq!(api.get("/v1/hosts", Some(deploy)).await.0, StatusCode::OK);
+    assert_eq!(
+        api.get("/v1/cluster/nodes", Some(deploy)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.call(Method::POST, "/v1/hosts/cp1/drain", Some(deploy), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND,
+        "allowed, to a host that isn't there"
+    );
+    for path in ["/v1/orgs", "/v1/cluster/audit", "/v1/projects"] {
+        assert_eq!(
+            api.get(path, Some(deploy)).await.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    assert_eq!(api.get("/v1/hosts", Some(operator)).await.0, StatusCode::OK);
+}
+
 /// Invites and recovery links (§18.3) carry a key the issuer's client made;
 /// the cluster admits that key only to say what it's for and to redeem itself,
 /// once, enrolling the holder's own device key.

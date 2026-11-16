@@ -39,10 +39,16 @@ pub fn load_or_create_operator_key(path: &Path) -> anyhow::Result<SecretKey> {
 /// `env` variable, whose value is the key's 32 bytes in hex (what
 /// `cluster key deploy --secret` prints, for a CI secret store).
 pub fn ci_key(file: Option<&Path>, env: &str) -> anyhow::Result<Option<SecretKey>> {
-    let key = match (
-        file,
-        std::env::var(env).ok().filter(|v| !v.trim().is_empty()),
-    ) {
+    ci_key_from(file, std::env::var(env).ok(), env)
+}
+
+/// `ci_key` with the variable's value given.
+fn ci_key_from(
+    file: Option<&Path>,
+    value: Option<String>,
+    env: &str,
+) -> anyhow::Result<Option<SecretKey>> {
+    let key = match (file, value.filter(|v| !v.trim().is_empty())) {
         (Some(path), _) => anastro_iroh_transport::load_key(path)?,
         (None, Some(hex)) => {
             let bytes = data_encoding::HEXLOWER_PERMISSIVE
@@ -2026,6 +2032,41 @@ pub async fn apply_maintenance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_keys_come_from_a_file_or_64_hex_characters() {
+        let env = "ANASTRO_DEPLOY_KEY";
+        assert!(ci_key_from(None, None, env).unwrap().is_none());
+        assert!(ci_key_from(None, Some("  ".into()), env).unwrap().is_none());
+
+        let key = SecretKey::generate();
+        let hex = data_encoding::HEXLOWER.encode(&key.to_bytes());
+        let given = format!("  {}\n", hex.to_uppercase());
+        assert_eq!(
+            ci_key_from(None, Some(given), env)
+                .unwrap()
+                .unwrap()
+                .public(),
+            key.public()
+        );
+        for bad in ["abcd".to_owned(), "zz".to_owned(), format!("{hex}00")] {
+            let err = ci_key_from(None, Some(bad.clone()), env).unwrap_err();
+            assert!(err.to_string().contains(env), "{bad}: {err}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // The key loader refuses symlinked components, like macOS's /var.
+        let file = dir.path().canonicalize().unwrap().join("deploy.key");
+        let from_file = anastro_iroh_transport::load_or_create_key(&file).unwrap();
+        // A file wins over the variable.
+        assert_eq!(
+            ci_key_from(Some(&file), Some(hex), env)
+                .unwrap()
+                .unwrap()
+                .public(),
+            from_file.public()
+        );
+    }
 
     fn test_manifest(names: &[&str]) -> ReleaseManifest {
         let hash = "0".repeat(64);
