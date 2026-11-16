@@ -2,7 +2,6 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
 import { useDrafts } from "./lib/drafts";
-import { clearSensitiveAccountBinding } from "./lib/account-generation";
 import { activateAccountStorage, clearSensitiveAccountState } from "./lib/account-storage";
 import { useKeybindings } from "./lib/keybindings";
 import { DEFAULT_SETTINGS, useSettings } from "./lib/settings";
@@ -20,7 +19,6 @@ beforeEach(() => {
   activateAccountStorage(window.location.origin, TEST_ACCOUNT_ID, TEST_ACCOUNT_BINDING);
   // The first whoami request is unbound. Its response enables binding for the
   // rest of the route load without crossing an account-storage boundary.
-  clearSensitiveAccountBinding();
 });
 
 afterEach(() => {

@@ -1,22 +1,13 @@
 import createClient from "openapi-fetch";
-import {
-  invalidateSensitiveAccount,
-  sensitiveAccountBinding,
-  sensitiveStateLease,
-  sensitiveStateLeaseIsCurrent,
-} from "../lib/account-generation";
+import { sensitiveStateLease, sensitiveStateLeaseIsCurrent } from "../lib/account-generation";
 import type { paths } from "./cluster";
 
-// Same-origin with apid (§15.1), signed in by its session cookie; in dev, Vite proxies to it.
+// Same-origin with the local proxy (`anastroctl ui` or an app), which forwards
+// as the device (§15.1); in dev, Vite proxies to it.
 export const api = createClient<paths>({
   baseUrl: window.location.origin,
-  fetch: (req) => {
-    const binding = sensitiveAccountBinding();
-    if (!binding) return globalThis.fetch(req);
-    const headers = new Headers(req.headers);
-    headers.set("x-anastro-account-binding", binding);
-    return globalThis.fetch(new Request(req, { headers }));
-  },
+  // Late-bound, so tests and the devtools host can replace `fetch`.
+  fetch: (req) => globalThis.fetch(req),
 });
 
 /** An RFC 9457 problem from apid, or a failure to reach it. */
@@ -29,8 +20,6 @@ export class ApiError extends Error {
     super(message);
   }
 }
-
-export const ACCOUNT_CHANGED = "urn:anastro:problem:account-changed";
 
 /** A response from work that began before logout or an account change. */
 export class AccountChangedError extends Error {
@@ -97,10 +86,6 @@ export function waitWithSensitiveStateLease<T>(lease: number, work: () => Promis
 function resultValue<T>({ data, error, response }: Result<T>): T {
   if (response.ok) return data as T;
   const problem = (error ?? {}) as { type?: string; title?: string; detail?: string };
-  if (problem.type === ACCOUNT_CHANGED) {
-    invalidateSensitiveAccount();
-    throw new AccountChangedError();
-  }
   throw new ApiError(
     problem.detail ?? problem.title ?? response.statusText ?? "request failed",
     response.status,

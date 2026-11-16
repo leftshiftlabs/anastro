@@ -1,13 +1,11 @@
 import { useFileDrafts } from "./file-drafts";
 import { MAX_STASH, PERSISTED_FILE_CHARS, type DraftFile, type StashEntry, useDrafts, withinFileBudget } from "./drafts";
 import {
-  clearSensitiveAccountBinding,
   invalidateSensitiveAccount,
   invalidateSensitiveStateLeases,
   notifySensitiveAccountInvalidated,
   registerSensitiveStateResetter,
   resetSensitiveUiState,
-  setSensitiveAccountBinding,
 } from "./account-generation";
 import {
   type AccountUiState,
@@ -368,12 +366,8 @@ export function activateAccountStorage(cluster: string, user: string, binding?: 
   const loadedBinding = binding?.trim() ?? "";
   const key = accountStorageKey(cluster, user, loadedBinding);
   const uiKey = accountUiStorageKey(cluster, user, loadedBinding);
-  if (active?.key === key) {
-    setSensitiveAccountBinding(loadedBinding || undefined);
-    return;
-  }
+  if (active?.key === key) return;
   invalidateSensitiveStateLeases();
-  clearSensitiveAccountBinding();
   const previous = active;
   active = undefined;
   touched = {};
@@ -406,7 +400,6 @@ export function activateAccountStorage(cluster: string, user: string, binding?: 
     if (record && hasContent(record)) storeValue(key, JSON.stringify(record));
     else if (record) removeStoredValue(key);
   }
-  setSensitiveAccountBinding(loadedBinding || undefined);
 }
 
 /**
@@ -415,7 +408,6 @@ export function activateAccountStorage(cluster: string, user: string, binding?: 
  */
 function resetSensitiveAccountState(deletePersisted: boolean, notifyOtherTabs: boolean) {
   invalidateSensitiveStateLeases();
-  clearSensitiveAccountBinding();
   const previous = active;
   active = undefined;
   touched = {};

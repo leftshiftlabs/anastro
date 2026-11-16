@@ -1,5 +1,5 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { bindSensitiveAccountUrl, sensitiveAccountQueryParameters, sensitiveStateLease } from "./account-generation";
+import { sensitiveStateLease } from "./account-generation";
 import {
   ACCOUNT_CHANGE_CHANNEL,
   ACCOUNT_CHANGE_SIGNAL_KEY,
@@ -251,18 +251,6 @@ test("a failed scoped UI removal clears memory and aborts the next account load"
   expect(JSON.stringify(useUi.getState())).not.toContain("alice");
   expect(JSON.stringify(useUi.getState())).not.toContain("bob");
   expect(localStorage.getItem(aliceKey)).toContain("alice-org");
-});
-
-test("binds headerless browser transports to the loaded session", () => {
-  activateAccountStorage(CLUSTER_A, USER_A, "session:loaded");
-
-  expect(bindSensitiveAccountUrl("/v1/threads/t1/events?after=4")).toBe(
-    "/v1/threads/t1/events?after=4&anastro_account_binding=session%3Aloaded",
-  );
-  expect(bindSensitiveAccountUrl("wss://cluster.example/v1/machines/m1/terminal?rows=24")).toBe(
-    "wss://cluster.example/v1/machines/m1/terminal?rows=24&anastro_account_binding=session%3Aloaded",
-  );
-  expect(sensitiveAccountQueryParameters()).toEqual({ anastro_account_binding: "session:loaded" });
 });
 
 test("an unavailable account record fails closed to empty memory", () => {

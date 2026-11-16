@@ -2,11 +2,11 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test } from "vitest";
-import { ACCOUNT_CHANGED, AccountChangedError, api as client, call } from "./api/client";
+import { AccountChangedError, call } from "./api/client";
 import { ACCOUNT_CHANGE_SIGNAL_KEY, accountStorageKey } from "./lib/account-storage";
 import { useUi } from "./lib/store";
 import { createApp } from "./router";
-import { api as project, fakeApi, me, problem, renderApp, signedIn } from "./test/fake-api";
+import { api as project, fakeApi, me, renderApp, signedIn } from "./test/fake-api";
 
 test("route hydration preserves UI state for the loaded account", async () => {
   useUi.setState({ org: "o2", lastProject: "p2" });
@@ -110,29 +110,3 @@ test("cross-tab account replacement removes the private cache and route", async 
   expect(api.find("POST", "/v1/threads")).toHaveLength(0);
 });
 
-test("protected requests carry the whoami session binding", async () => {
-  const fake = fakeApi(signedIn);
-  renderApp("/");
-  await screen.findByText("Pick a thread to continue");
-
-  expect(fake.find("GET", "/v1/auth/whoami")[0].headers.get("x-anastro-account-binding")).toBeNull();
-  expect(fake.find("GET", "/v1/projects")[0].headers.get("x-anastro-account-binding")).toBe(me.device);
-});
-
-test("a server binding refusal clears stale queries, mutations, and routes", async () => {
-  const fake = fakeApi({
-    ...signedIn,
-    "POST /v1/threads": () => problem(409, "the browser session changed", ACCOUNT_CHANGED),
-  });
-  const { queryClient, router } = renderApp("/");
-  await screen.findByText("Pick a thread to continue");
-  queryClient.setQueryData(["alice-private"], { secret: true });
-
-  await expect(call(client.POST("/v1/threads", { body: { project: "p1", prompt: "stale" } as never }))).rejects.toBeInstanceOf(
-    AccountChangedError,
-  );
-
-  expect(fake.find("POST", "/v1/threads")[0].headers.get("x-anastro-account-binding")).toBe(me.device);
-  expect(queryClient.getQueryData(["alice-private"])).toBeUndefined();
-  await waitFor(() => expect(router.state.location.pathname).toBe("/sign-in"));
-});

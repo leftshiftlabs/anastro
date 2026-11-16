@@ -5,7 +5,7 @@
 // end), and keeps its settings in localStorage under "devtools:", which go at sign-out. Each copy of DevTools, on any
 // device, is a session of its own on the page, so they all see the same console and the same pauses.
 
-import { bindSensitiveAccountUrl, registerSensitiveStateCleanup } from "./account-generation";
+import { registerSensitiveStateCleanup } from "./account-generation";
 import { DEVTOOLS_FRONTEND } from "./devtools-frontend";
 
 const PREFIX = "devtools:";
@@ -29,7 +29,7 @@ export const devtoolsPage = () => `${DEVTOOLS_FRONTEND}?ws=anastro`;
 /** One of a machine's pages' own DevTools socket. */
 export function devtoolsSocketUrl(machine: string, target: string, loc: Location = window.location): string {
   const proto = loc.protocol === "https:" ? "wss:" : "ws:";
-  return bindSensitiveAccountUrl(`${proto}//${loc.host}/v1/machines/${machine}/browser/pages/${encodeURIComponent(target)}`);
+  return `${proto}//${loc.host}/v1/machines/${machine}/browser/pages/${encodeURIComponent(target)}`;
 }
 
 /** DevTools' theme to match the app's, before it loads; it reads it once. */

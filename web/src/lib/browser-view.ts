@@ -4,7 +4,6 @@
 // THIRD_PARTY_NOTICES.md). The agent's browser tools drive the same page; they tell this view where they're about
 // to act through a binding it adds, `__anastroAgentCursor`, so it can draw their cursor.
 
-import { bindSensitiveAccountUrl } from "./account-generation";
 
 export type BrowserState = {
   status: "connecting" | "open" | "reconnecting" | "closed";
@@ -29,7 +28,7 @@ export const CURSOR_BINDING = "__anastroAgentCursor";
 
 export function browserUrl(machine: string, loc: Location = window.location): string {
   const proto = loc.protocol === "https:" ? "wss:" : "ws:";
-  return bindSensitiveAccountUrl(`${proto}//${loc.host}/v1/machines/${machine}/browser`);
+  return `${proto}//${loc.host}/v1/machines/${machine}/browser`;
 }
 
 /** What you typed in the address bar, as a URL: a host gets a scheme (http for this machine's own), words a search. */

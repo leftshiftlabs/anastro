@@ -1,6 +1,5 @@
 import { queryOptions, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
-import { bindSensitiveAccountUrl } from "@/lib/account-generation";
 import { pullPath, splitRepo } from "@/lib/pull-requests";
 import { api, call } from "./client";
 import type { MergeMethod, PullRequestAction, ReviewVerdict } from "./types";
@@ -130,7 +129,7 @@ export function usePullRequestEvents(thread: string) {
   const qc = useQueryClient();
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
-    const events = new EventSource(bindSensitiveAccountUrl(`/v1/threads/${thread}/pull-requests/events`));
+    const events = new EventSource(`/v1/threads/${thread}/pull-requests/events`);
     events.addEventListener("pull-requests", () => { void qc.invalidateQueries({queryKey:["thread",thread]}); });
     return () => events.close();
   },[thread,qc]);

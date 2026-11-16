@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { clearSensitiveAccountBinding, resetSensitiveUiState, setSensitiveAccountBinding } from "./account-generation";
+import { resetSensitiveUiState } from "./account-generation";
 import { clearDevtoolsStorage, devtoolsFile, devtoolsSocketUrl, hostDevtools, setDevtoolsTheme } from "./devtools";
 import { DEVTOOLS_FRONTEND } from "./devtools-frontend";
 
@@ -50,19 +50,16 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
-  clearSensitiveAccountBinding();
   clearDevtoolsStorage();
   localStorage.clear();
 });
 
-test("the page's own socket, wss behind https, with the account binding", () => {
+test("the page's own socket, wss behind https", () => {
   expect(devtoolsSocketUrl("m1", "0B1C2D3E4F5A6B7C8D9E0F1A2B3C4D5E", at("https://anastro.example:8443/x"))).toBe(
     "wss://anastro.example:8443/v1/machines/m1/browser/pages/0B1C2D3E4F5A6B7C8D9E0F1A2B3C4D5E",
   );
-  setSensitiveAccountBinding("session:abc");
   const url = new URL(devtoolsSocketUrl("m1", "AB", at("http://127.0.0.1:7480/")));
   expect(url.protocol).toBe("ws:");
-  expect(url.searchParams.get("anastro_account_binding")).toBe("session:abc");
 });
 
 test("DevTools gets its settings and the page's socket, through a port, and nothing else", async () => {
