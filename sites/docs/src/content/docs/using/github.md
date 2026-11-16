@@ -189,7 +189,11 @@ or **Reopen**; **Close** and the rest are under **⋯**. The tab says who you'll
 GitHub account is linked, otherwise the app's bot, where the project has the repository read-write.
 Editors can act; viewers can read.
 
-Signed GitHub webhooks refresh open PR panels. Without webhooks, panels refresh once per minute.
+Signed GitHub webhooks refresh open PR panels. They arrive on the
+[Cloudflare Tunnel](/operate/networking/#cloudflare-tunnel)'s hooks hostname, which the app
+created with the tunnel on registers for webhooks; without them, panels refresh once per minute.
+With the tunnel on, linking your GitHub account also comes back through that hostname, from any
+browser: `anastroctl github account link` and the apps pick the result up over iroh.
 Existing GitHub Apps must also subscribe to pull request reviews, pull request review comments,
 and issue comments in their webhook settings to refresh conversations as those events arrive.
 In **Code**, select a line in the gutter and choose **Post on GitHub**. Replies are available in

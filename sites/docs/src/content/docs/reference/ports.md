@@ -56,6 +56,7 @@ runs Postgres alone.
 | From | To |
 | --- | --- |
 | Every node | iroh peers and relays, over UDP; the OTLP endpoint, if `observability.otlp_endpoint` is set. |
+| `cloudflared`, on control-plane nodes with `[cloudflare] enabled` | Cloudflare's edge (port 7844, and 443), and nothing else but its ingress: the hooks listener on loopback port 7446 and the control-plane relays on port 3340. |
 | WAL-G, on the Postgres primary | The backups store. |
 | `apid`, `schedd`, `dwfsd` | The workspaces store; the Cloudflare API, to mint R2 temporary credentials for runners. |
 | `apid`, `opd` | GitHub, 1Password, model providers, remote MCP servers. |
@@ -63,6 +64,6 @@ runs Postgres alone.
 | Machines | The internet, through NAT on their host. |
 
 :::note[Not yet]
-WireGuard (UDP 51820) between control-plane nodes and the Cloudflare Tunnel connector aren't
-built: `[network.wireguard]` and `[cloudflare]` are accepted but ignored.
+WireGuard (UDP 51820) between control-plane nodes isn't built: `[network.wireguard]` is accepted
+but ignored.
 :::

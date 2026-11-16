@@ -127,11 +127,69 @@ go over iroh too: the nodes and relays admit a new device's key once someone app
 key while the link is live, and the bundle's recovery key, each only for that. Nothing needs an
 HTTPS endpoint.
 
+## Cloudflare Tunnel
+
+The tunnel is optional. It gives the cluster public hostnames without a public IP or an inbound
+port, for three things only:
+
+- **Relays.** One hostname per control-plane node, such as `relay-1.example.com`. Relays are
+  stateful, so they can't share a hostname. Cloudflare sees only encrypted traffic.
+- **A hooks hostname**, such as `hooks.example.com`. It carries GitHub's webhooks and redirects
+  (see [GitHub](/using/github/)), and the cluster's signed `/.well-known/anastro`, which clients
+  use to find the cluster's nodes again when they move.
+- Nothing else. The API and the web UI are never on the tunnel; everything else gets a 404.
+
+The tunnel is locally managed: its ingress comes from the cluster's config, not the Cloudflare
+dashboard, so nobody with access to the Cloudflare account can point a hostname at a service on
+your private network. Each control-plane node runs `cloudflared` as its own user, and the node's
+firewall lets it reach only Cloudflare and its own ingress.
+
+To set it up, with `cloudflared` on your workstation:
+
+```sh
+cloudflared tunnel login                           # once, for the zone
+cloudflared tunnel create anastro                  # prints the tunnel's ID
+anastroctl cluster bundle set cloudflare/tunnel_credentials < ~/.cloudflared/<tunnel-id>.json
+cloudflared tunnel route dns anastro hooks.example.com
+cloudflared tunnel route dns anastro relay-1.example.com   # and one per control-plane node
+```
+
+Then turn it on in `anastro.toml`, give each control-plane node its relay hostname, and apply:
+
+```toml
+[cloudflare]
+enabled        = true
+tunnel_id      = "<tunnel-id>"
+credentials    = "secret:cloudflare/tunnel_credentials"
+hooks_hostname = "hooks.example.com"
+
+[iroh]
+run_relay = true
+```
+
+```toml
+# nodes/cp1.toml
+[node.iroh]
+relay_url = "https://relay-1.example.com"
+```
+
+```sh
+anastroctl cluster unseal      # sends the credentials to the nodes
+anastroctl cluster apply
+```
+
+Cloudflare's free Universal SSL certificate covers names one level under your zone
+(`hooks.example.com`), not deeper (`hooks.anastro.example.com`), unless you add a certificate for
+that level.
+
+With the tunnel on, `cluster apply` also signs the cluster's `/.well-known/anastro`: its nodes,
+relays and operator keys. Sign-in links carry the operator keys, and clients trust a document
+only if one of those keys signed it, because Cloudflare ends TLS for the hooks hostname. A new
+workstation can add a cluster by name: `anastroctl login hooks.example.com --operator-key <key>`.
+
 :::note[Not yet]
-Cloudflare Tunnel ingress. The image doesn't run `cloudflared`, and `[cloudflare]` is accepted but
-does nothing, so `api.public_hostname` and the relays' tunnel hostnames aren't served. WireGuard
-between sites (`[network.wireguard]`) and relay-only nodes (`roles = ["relay"]`) aren't built
-either.
+WireGuard between sites (`[network.wireguard]`) and relay-only nodes (`roles = ["relay"]`) aren't
+built. The tunnel hasn't been tested against Cloudflare itself yet.
 :::
 
 ## Next

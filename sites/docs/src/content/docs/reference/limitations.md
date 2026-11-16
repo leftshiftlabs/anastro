@@ -15,10 +15,10 @@ has the long-term list, and each spec section ends with what's built so far.
 | Limitation | What to do meanwhile |
 | --- | --- |
 | **No published releases.** There are no prebuilt images, no OCI registry and no cosign signatures. | Build the image and its releases from the flake, and sign releases with `anastroctl cluster release sign <dir>`. `anastroctl cluster upgrade` takes the release's `--url` and `--version`. |
-| **No public HTTPS endpoint.** Cloudflare Tunnel isn't built: the image runs no `cloudflared`, and `apid` listens on loopback only. | Use `anastroctl ui` for the web UI, or put your own ingress in front of `apid`. `anastroctl login` and `anastroctl cluster recover` need an HTTPS API. |
+| **No public web UI or API.** By design, they're reached over iroh only; the [Cloudflare Tunnel](/operate/networking/#cloudflare-tunnel) carries webhooks, redirects and relays. | Use `anastroctl ui` or the desktop app for the web UI. |
 | **Production images require your own signing keys.** Plain production flake outputs fail evaluation without public Secure Boot keys. | Follow [Build images](/operate/build-images/) and use the external signer. Use explicitly named development outputs only for local experiments. |
 | **Nodes need a TPM.** `/var` is sealed by the TPM, with no recovery key. | A node whose TPM won't unseal (new TPM, firmware or dbx update) is reinstalled and rejoins. |
-| **Some config keys do nothing yet.** `[cloudflare]`, `[network.wireguard]`, automatic-upgrade settings, `[secrets] unseal`, `node.storage.postgres_disk`, `node.worker.warm_pools` and a few others are accepted and ignored. | [Configuration](/reference/configuration/) marks each one "Not used yet". |
+| **Some config keys do nothing yet.** `[network.wireguard]`, automatic-upgrade settings, `[secrets] unseal`, `node.storage.postgres_disk`, `node.worker.warm_pools` and a few others are accepted and ignored. | [Configuration](/reference/configuration/) marks each one "Not used yet". |
 | **Control planes are 1, 3 or 5 full nodes.** There's no witness (etcd-only) role, and even counts are rejected. | |
 
 ## Machines and workspaces

@@ -50,7 +50,8 @@ See [Hosts](/operate/hosts/#dedicated-worker-capabilities).
 
 :::note[Not yet]
 Nodes don't serve the web UI to other machines yet: you open it with `anastroctl ui` from a
-workstation. Built-in Cloudflare Tunnel ingress is planned.
+workstation or the desktop app. The optional Cloudflare Tunnel carries GitHub's webhooks and
+relays, not the UI.
 :::
 
 ## Next

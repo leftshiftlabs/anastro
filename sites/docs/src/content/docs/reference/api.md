@@ -55,13 +55,12 @@ refused right after the handshake, before any request is read. The exceptions ar
 maintenance mode, which serves its maintenance API to anyone, and the protocols host agents
 register on and sealed nodes ask their peers for secrets on.
 
-:::note[Not yet]
-Cloudflare Tunnel isn't built: the image runs no `cloudflared`, and the `[cloudflare]` config
-table is accepted but ignored. So there's no public HTTPS endpoint out of the box. Browsers reach
-the API through `anastroctl ui`, which listens on loopback and forwards over iroh as your device,
-or through an ingress you put in front of `apid` yourself. Signing in devices and recovering an
-admin go over iroh, and need no HTTPS API.
-:::
+The API has no public HTTPS endpoint, by design. Browsers reach it through `anastroctl ui` or the
+desktop app, which listen on loopback and forward over iroh as your device. Signing in devices
+and recovering an admin go over iroh too. The optional
+[Cloudflare Tunnel](/operate/networking/#cloudflare-tunnel) carries only GitHub's webhooks,
+redirects back from GitHub, the cluster's signed `/.well-known/anastro` and relay traffic, never
+an API request.
 
 ## Authentication
 
