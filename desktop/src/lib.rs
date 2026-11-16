@@ -166,7 +166,8 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
     });
     let cluster = tauri::async_runtime::block_on(Cluster::bind(client_file, context))?;
     // The cluster's UI, from its origin: notifications, the count, links,
-    // and the background behind the phone's safe area.
+    // sign-ins, the background behind the phone's safe area, and the
+    // phone's push settings.
     app.add_capability(
         CapabilityBuilder::new("cluster-ui")
             .remote(format!("{}/*", cluster.origin()))
@@ -176,7 +177,11 @@ fn setup(app: &AppHandle) -> anyhow::Result<()> {
             .permission("allow-set-waiting")
             .permission("allow-set-background")
             .permission("allow-create-github-app")
-            .permission("allow-open-external"),
+            .permission("allow-open-external")
+            .permission("allow-open-auth")
+            .permission("allow-push-status")
+            .permission("allow-push-enable")
+            .permission("allow-push-open-settings"),
     )?;
     // The start page's camera, to scan a sign-in code.
     #[cfg(target_os = "ios")]
@@ -675,6 +680,32 @@ fn set_background(window: tauri::WebviewWindow, color: [u8; 4]) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command the handler takes but the ACL (build.rs) doesn't list is
+    /// refused at runtime, so nothing the UI calls can work.
+    #[test]
+    fn every_command_is_in_the_acl() {
+        let lib = include_str!("lib.rs");
+        let build = include_str!("../build.rs");
+        let handler = lib
+            .split("generate_handler![")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .unwrap();
+        let acl = build
+            .split("const COMMANDS: &[&str] = &[")
+            .nth(1)
+            .and_then(|s| s.split("];").next())
+            .unwrap();
+        for command in handler.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            let name = command.rsplit("::").next().unwrap();
+            assert!(acl.contains(&format!("\"{name}\"")), "{name} isn't in build.rs's COMMANDS");
+            let permission = format!("allow-{}", name.replace('_', "-"));
+            let granted = lib.contains(&format!(".permission(\"{permission}\")"))
+                || include_str!("../capabilities/default.json").contains(&format!("\"{permission}\""));
+            assert!(granted, "no capability grants {permission}");
+        }
+    }
 
     #[test]
     fn removed_saved_context_falls_back_to_the_shared_current_context() {

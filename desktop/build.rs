@@ -15,6 +15,10 @@ fn main() {
         "cancel_sign_in",
         "create_github_app",
         "open_external",
+        "open_auth",
+        "push_status",
+        "push_enable",
+        "push_open_settings",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

@@ -7,6 +7,11 @@
 
 type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
+/** Tauri rejects with the command's error string, not an Error. */
+const failure = (e: unknown) => {
+  throw e instanceof Error ? e : new Error(String(e));
+};
+
 const internals = (globalThis as { __TAURI_INTERNALS__?: { invoke: Invoke } }).__TAURI_INTERNALS__;
 
 export type PushPermission = "not_determined" | "denied" | "authorized" | "provisional" | "ephemeral";
@@ -27,11 +32,11 @@ export const phone =
     ? {
         /** What iOS allows and whether the cluster has the token. */
         pushStatus() {
-          return internals.invoke("push_status") as Promise<PushStatus>;
+          return internals.invoke("push_status").catch(failure) as Promise<PushStatus>;
         },
         /** Ask to notify (iOS prompts only the first time), register, and send the token. */
         enablePush() {
-          return internals.invoke("push_enable") as Promise<PushStatus>;
+          return internals.invoke("push_enable").catch(failure) as Promise<PushStatus>;
         },
         /** The app's page in iOS Settings, where refused notifications are allowed again. */
         openSettings() {
