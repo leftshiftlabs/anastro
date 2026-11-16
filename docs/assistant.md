@@ -127,6 +127,7 @@ Every `apid` sweeps, as `limit_recovery` does (`crates/api/src/cluster/limit_rec
 | `next_fire_at` | |
 | `created_by` | `user` or the run or home thread that set it |
 | `grant_id` | A pre-approval the person confirmed (§6.3), else null |
+| `model` | Optional, for this schedule's runs (§6.7) |
 | `enabled` | |
 
 ### 4.2 Firing
@@ -228,7 +229,23 @@ Assistant threads start with no machines (as all threads do, §14.1) and the ass
 
 ### 6.6 Budget
 
-An assistant has a daily budget (§9): model usage across its home thread and runs, read from `inference.usage` (per thread already, §17.3), with runs counted when they start. At 80% it notifies once; at 100% proactive runs stop until the next day, timers skipped and events kept, and the home thread keeps working. Runs use the org's default inference account as other threads do; an account that's `limited` pauses runs as `limit_recovery` pauses threads (**D8**).
+An assistant has a daily budget (§9): model usage across its home thread and runs, read from `inference.usage` (per thread already, §17.3), with runs counted when they start. At 80% it notifies once; at 100% proactive runs stop until the next day, timers skipped and events kept, and the home thread keeps working. Runs use the model and account the person chose (§6.7); an account that's `limited` pauses runs as `limit_recovery` pauses threads (**D8**).
+
+### 6.7 Model
+
+The person chooses the assistant's model, as they choose a thread's (§14.6), from the models the org's inference accounts serve (`GET /v1/inference/models`, §17.1):
+
+| Setting | Used by | Default |
+|---|---|---|
+| `model`, `effort`, `fast` | The home thread | The org's default account's first model, as a new thread gets (§14.9) |
+| `run_model`, `run_effort`, `run_fast` | Background runs | Unset: the same as `model` |
+| A schedule's `model` (§4.1) | That timer's runs | Unset: `run_model` |
+
+- **A cheaper model for background work.** Most runs are check-ins that end in silence, so `run_model` lets the person pay less for them than for the conversation: a small model for the `checkin` schedule, say, and a strong one for the home thread and the morning brief. The settings page shows each with its tokens over the last week from `inference.usage`, so the choice is informed.
+- **Changing it.** A new `model` switches the home thread as a message with `model` does (§14.6): its next model call uses it. Runs read the settings when they start, so a run at work keeps its model. A model change is an audited setting like the rest (§18.7).
+- **Which account.** As for any thread, `apid` picks the account from the model (§14.9); when several of the org's accounts serve it, the person may pin one (`account`). A run never picks a model or account itself.
+- **A model that goes away.** If the gateway refuses the model (its account removed, `revoked`, or no longer serving it), the run fails, and the dispatcher sends one `normal` notice saying so with a link to the setting; until the person changes it, runs use the org's default model rather than stopping. A `limited` account pauses runs instead (§6.6).
+- **Threads it starts** don't inherit the assistant's model: they get the model the person named in their request or grant, else the project's default, as a thread started from the UI does. The assistant can pick another with `agent_models`, as a sub-agent's parent does (§14.16), when the person asked it to.
 
 ## 7. Outbox
 
@@ -297,7 +314,7 @@ A per-assistant inbound webhook (a URL with a secret, events as `webhook` rows),
 
 ## 9. Settings
 
-`assistant.assistants`: `enabled`, `timezone`, `working_hours`, `quiet_hours`, `projects` (an opt-in list, §6.2), `daily_budget`, `paused_until`, `active_run`, `home_thread_id`. Cluster defaults in `anastro.toml`:
+`assistant.assistants`: `enabled`, `timezone`, `working_hours`, `quiet_hours`, `projects` (an opt-in list, §6.2), `model`, `effort`, `fast`, `run_model`, `run_effort`, `run_fast`, `account` (§6.7), `daily_budget`, `paused_until`, `active_run`, `home_thread_id`. Cluster defaults in `anastro.toml`:
 
 ```toml
 [assistant]
@@ -330,9 +347,9 @@ The person talks to it with the thread API on the home thread. Anastro's MCP ser
 
 - the home thread's chat, with notices inline by time, each with its links, its run and feedback;
 - **Activity**: In progress, Waiting on you, Scheduled (timers), Done (runs), as dots arranges it;
-- Settings → Assistant: on/off, hours, projects, budget, schedules, memory (§5.5).
+- Settings → Assistant: on/off, hours, projects, model for chat and for background runs (§6.7), budget, schedules, memory (§5.5). The home thread's composer has the usual model picker too, which changes the same setting.
 
-**CLI.** `anastroctl assistant on|off|status`, `assistant say "<message>"` (and `--wait`), `assistant notices`, `assistant memory ls|cat|edit|rm`, `assistant timers ls|add|rm`, `assistant runs`.
+**CLI.** `anastroctl assistant on|off|status`, `assistant model [<model>] [--runs <model>] [--effort …] [--fast]`, `assistant say "<message>"` (and `--wait`), `assistant notices`, `assistant memory ls|cat|edit|rm`, `assistant timers ls|add|rm`, `assistant runs`.
 
 ## 11. Data
 
@@ -361,7 +378,7 @@ Migration 0097, schema `assistant`: `assistants`, `inbox`, `timers`, `watches`, 
 | **D5** | Which projects it reaches | **Decided:** an opt-in list, starting with the person's one-off project (§6.2) |
 | **D6** | May it steer and message threads of other people the person can edit | **Decided:** yes, any thread the person could steer, marked `sent_by: assistant:<person>` (§6.2) |
 | **D7** | What it may do when woken by an event or timer | **Decided:** dots-style. Proactive runs are read-only; follow-ups the person asked for carry a confirmed, scoped grant (§6.3) |
-| **D8** | Budget unit: tokens, cost, or runs a day; which inference account | **Decided:** tokens a day per assistant. Account: the org's default, choosable in settings |
+| **D8** | Budget unit: tokens, cost, or runs a day; which model and account | **Decided:** tokens a day per assistant. The person chooses the model (and effort, fast mode), with a separate optional one for background runs and per schedule (§6.7) |
 | **D9** | Whether `high` notices break quiet hours | **Decided:** only `high` notices do, and the person can turn that off; approvals and questions wait until morning |
 | **D10** | First out-of-app channel after push: email, Slack, or SMS | **Decided:** none in v1; revisit once push is in use |
 | **D11** | Replace today's per-thread "finished/failed/approval" notifications with the assistant's, or keep both | **Decided:** keep both in v1; offer "let the assistant decide" once notices prove useful |
