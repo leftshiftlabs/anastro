@@ -23,6 +23,8 @@ mod lifecycle;
 pub mod mcp;
 #[cfg(desktop)]
 mod notify;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod web_auth;
 
 #[cfg(mobile)]
 mod notify {
@@ -89,7 +91,8 @@ pub fn run() {
             sign_in,
             cancel_sign_in,
             github_app::create_github_app,
-            open_external
+            open_external,
+            open_auth
         ])
         .setup(|app| {
             setup(app.handle())?;
@@ -345,7 +348,24 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
     Ok(())
 }
 
-fn open_outside(app: &AppHandle, url: &Url) {
+/// Start a provider's sign-in that ends at an `anastro://` link (§11.5): on
+/// macOS and iOS in an authentication session, which hands that link only
+/// to this app; elsewhere in the system browser, whose deep link carries
+/// nothing but the flow's state.
+#[tauri::command]
+fn open_auth(app: AppHandle, url: String) -> Result<(), String> {
+    let url = Url::parse(&url).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("a sign-in opens a web page".into());
+    }
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    web_auth::start(&app, url);
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    open_outside(&app, &url);
+    Ok(())
+}
+
+pub(crate) fn open_outside(app: &AppHandle, url: &Url) {
     if matches!(url.scheme(), "http" | "https" | "mailto") {
         let _ = app.opener().open_url(url.as_str(), None::<&str>);
     }
@@ -491,7 +511,7 @@ fn link_path(url: &Url) -> Option<String> {
     }
 }
 
-fn open_link(app: &AppHandle, url: &Url) {
+pub(crate) fn open_link(app: &AppHandle, url: &Url) {
     // A phone that isn't signed in yet takes the key and nodes a QR code
     // carries at once: it has nothing to lose. Anywhere else, since any web
     // page can open a link, the start page asks first.

@@ -32,6 +32,11 @@ redeems the link for its own key, and saves the cluster in its client file.
 The desktop app is also an MCP server for clients such as Claude Code: point them at its
 binary with `mcp serve` (see [MCP server](/using/mcp/#from-the-desktop-app)).
 
+Linking your GitHub account or connecting a [connector](/using/connectors/) opens the provider's
+page. On macOS and iPhone it opens in a sign-in sheet that only the app receives the result from,
+with the browser's existing sign-ins; on Windows and Linux it opens in the browser and comes back to
+the app through an `anastro://` link, which carries nothing a provider sent.
+
 Native notifications can open the thread that finished, failed or needs input. Enable them in
 **Settings → Notifications**. The desktop tray also shows cluster connection and waiting work.
 

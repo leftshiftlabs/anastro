@@ -250,3 +250,28 @@ test("connects a per-user header and browses resources as that person", async ()
     { method: "resources/read", params: { uri: "opaque://notice" } },
   );
 });
+
+test("an app back from the tunnel's redirect store claims the connection it started", async () => {
+  useUi.setState({ org: "o2" });
+  sessionStorage.setItem("anastro.connector.pending", JSON.stringify({ state: "st", claim: "k" }));
+  const fake = fakeApi({
+    ...signedIn,
+    "GET /v1/orgs/:org/mcp-servers": [server({ status: "connected" })],
+    "GET /v1/mcp-servers/s1/tools": tools,
+    "POST /v1/mcp/oauth/claim": { server: "linear" },
+  });
+  renderApp("/settings/mcp?redirect_state=st");
+  expect(await screen.findByText(/Connected linear/)).toBeInTheDocument();
+  expect(fake.find("POST", "/v1/mcp/oauth/claim")[0]!.body).toEqual({ state: "st", claim: "k" });
+});
+
+test("a return this app didn't start claims nothing", async () => {
+  useUi.setState({ org: "o2" });
+  const fake = fakeApi({
+    ...signedIn,
+    "GET /v1/orgs/:org/mcp-servers": [server()],
+  });
+  renderApp("/settings/mcp?redirect_state=other");
+  expect(await screen.findByText(/didn't start that connection/)).toBeInTheDocument();
+  expect(fake.find("POST", "/v1/mcp/oauth/claim")).toHaveLength(0);
+});

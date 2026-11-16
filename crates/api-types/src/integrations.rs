@@ -271,6 +271,10 @@ pub struct ClaimedRedirect {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_description: Option<String>,
+    /// Every parameter the redirect carried but `state`, such as a
+    /// connector's `iss`, `mcp_server` and `mcp_issuer`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

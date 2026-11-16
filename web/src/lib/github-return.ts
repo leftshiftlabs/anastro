@@ -1,5 +1,6 @@
 // Leaving for GitHub and coming back: Settings → GitHub for the app's
 // manifest flow and installs, Settings → Account for an account link.
+import { desktop } from "@/lib/desktop";
 
 const PENDING = "anastro.github.pending";
 
@@ -17,7 +18,10 @@ export function remember(pending: Pending) {
 
 export function leaveFor(url: string, pending: Pending) {
   remember(pending);
-  window.location.assign(url);
+  // An account link comes back to the apps through `anastro://`: start it
+  // where only this app receives that link (§11.5).
+  if (desktop && pending.kind === "user") desktop.openAuth(url);
+  else window.location.assign(url);
 }
 
 export function takePending(): Pending | undefined {

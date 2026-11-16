@@ -75,6 +75,8 @@ Postgres major upgrade. In a 3- or 5-node cluster, `postgres` is Patroni.
 | `PostgresNoPrimary` | No Postgres member leads |
 | `KeyProviderUnavailable` | `keyd` lacks its keys or isn't running, with the filesystem on |
 | `SecretStoreUnavailable` | `secretd` isn't running on a node with the secret store's key |
+| `TunnelDown` | The tunnel is on and this control-plane node's `cloudflared` isn't connected to Cloudflare |
+| `TunnelStopped` | The watchdog stopped this node's `cloudflared` because its hooks listener fails `/healthz`; the tunnel's other connectors carry its traffic |
 
 Cluster-wide alerts come from the Postgres primary, which also records each raise and clear as an
 event. `anastroctl node status` shows them under each node.
@@ -114,6 +116,5 @@ Each alert raised or cleared is also sent as a log record to `<otlp_endpoint>/v1
 `anastro.alert.raised` or `anastro.alert.cleared`.
 
 :::note[Not yet]
-Traces, iroh connection metrics, and the alerts for the Cloudflare tunnel, certificate expiry and an
-unreachable store.
+Traces, iroh connection metrics, and the alerts for certificate expiry and an unreachable store.
 :::

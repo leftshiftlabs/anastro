@@ -122,6 +122,13 @@ pub struct ConnectMcpServer {
     /// A path on the UI to come back to; default `/settings/mcp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_to: Option<String>,
+    /// What started the flow. With the tunnel on (§11.5), the authorization
+    /// server redirects to the hooks hostname, which sends this kind of
+    /// client back, and the response carries `state` and a `claim` secret for
+    /// `POST /v1/mcp/oauth/claim`. Without it, the browser comes back to the
+    /// local UI proxy the request came through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<crate::integrations::ClientKind>,
 }
 
 /// Open this in a browser; the authorization server sends it back to `apid`.
@@ -130,6 +137,19 @@ pub struct McpAuthorization {
     pub authorization_url: String,
     /// The redirect URI the authorization server sends the browser to.
     pub redirect_uri: String,
+    /// The flow's state, when it comes back through the redirect store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The redirect store's claim secret, likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+}
+
+/// A connection finished from the redirect store (`POST /v1/mcp/oauth/claim`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct McpConnected {
+    /// The server's name.
+    pub server: String,
 }
 
 /// A tool of a server.

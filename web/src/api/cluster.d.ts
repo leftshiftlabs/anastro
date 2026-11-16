@@ -1744,6 +1744,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/oauth/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finish connecting from the tunnel's redirect store (§11.5): take the
+         *     authorization server's redirect, which landed on the hooks hostname, with
+         *     the claim secret `connect` gave you, and exchange its code. 202 until the
+         *     browser has come back.
+         */
+        post: operations["mcp_oauth_claim"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operations/backups": {
         parameters: {
             query?: never;
@@ -4039,6 +4061,13 @@ export interface components {
             code?: string | null;
             error?: string | null;
             error_description?: string | null;
+            /**
+             * @description Every parameter the redirect carried but `state`, such as a
+             *     connector's `iss`, `mcp_server` and `mcp_issuer`.
+             */
+            params?: {
+                [key: string]: string;
+            };
         };
         /**
          * @description The client a flow sends back to once its provider redirects (§11.5).
@@ -4063,6 +4092,7 @@ export interface components {
         ComponentStatus: "ok" | "down" | "disabled";
         /** @description `POST /v1/mcp-servers/{id}/connect`. */
         ConnectMcpServer: {
+            client?: components["schemas"]["ClientKind"] | null;
             /** @description A path on the UI to come back to; default `/settings/mcp`. */
             return_to?: string | null;
         };
@@ -5268,8 +5298,12 @@ export interface components {
         /** @description Open this in a browser; the authorization server sends it back to `apid`. */
         McpAuthorization: {
             authorization_url: string;
+            /** @description The redirect store's claim secret, likewise. */
+            claim?: string | null;
             /** @description The redirect URI the authorization server sends the browser to. */
             redirect_uri: string;
+            /** @description The flow's state, when it comes back through the redirect store. */
+            state?: string | null;
         };
         /** @description A tool's result, as the server sent it (MCP's `CallToolResult`). */
         McpCallResult: {
@@ -5280,6 +5314,11 @@ export interface components {
             content: unknown[];
             is_error: boolean;
             structured_content?: unknown;
+        };
+        /** @description A connection finished from the redirect store (`POST /v1/mcp/oauth/claim`). */
+        McpConnected: {
+            /** @description The server's name. */
+            server: string;
         };
         /** @description A static header sent with every request to the server. */
         McpHeader: {
@@ -10970,6 +11009,52 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    mcp_oauth_claim: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimRedirect"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConnected"];
+                };
+            };
+            /** @description The authorization server hasn't redirected yet: ask again */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
         };
     };

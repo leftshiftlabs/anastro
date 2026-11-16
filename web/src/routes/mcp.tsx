@@ -1,6 +1,6 @@
 import { McpCatalog } from "@/components/mcp-catalog";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useSearch } from "@tanstack/react-router";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import {
   CircleAlert,
   CircleCheck,
@@ -10,7 +10,7 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
 import { mcpServersQuery, mcpToolsQuery } from "@/api/queries";
 import type { McpProbe, McpServer, Org, Project } from "@/api/types";
@@ -38,11 +38,66 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { desktop } from "@/lib/desktop";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { report, SettingsPage } from "./settings";
 
-export type McpSearch = { mcp_connected?: string; mcp_error?: string };
+export type McpSearch = { mcp_connected?: string; mcp_error?: string; redirect_state?: string };
+
+/**
+ * The apps name themselves, so with the tunnel on the cluster sends the authorization server's
+ * return to its hooks hostname, which sends the app back (§11.5).
+ */
+function appClient(): { client?: "desktop" | "ios" } {
+  if (!desktop) return {};
+  return { client: /iPhone|iPad|iPod/.test(navigator.userAgent) ? "ios" : "desktop" };
+}
+
+const PENDING = "anastro.connector.pending";
+type Pending = { state: string; claim: string };
+
+/** Each return is one-time: StrictMode's second effect mustn't spend it again. */
+const claimed = new Set<string>();
+
+/**
+ * An app back from the tunnel's redirect store (§11.5) with the state only:
+ * claim what the authorization server sent with the secret kept on leaving,
+ * and let `apid` finish connecting. 202 until the redirect has landed.
+ */
+function useConnectorReturn(state: string | undefined) {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  useEffect(() => {
+    if (!state || claimed.has(state)) return;
+    claimed.add(state);
+    const raw = sessionStorage.getItem(PENDING);
+    sessionStorage.removeItem(PENDING);
+    let pending: Pending | undefined;
+    try {
+      pending = raw ? (JSON.parse(raw) as Pending) : undefined;
+    } catch {
+      pending = undefined;
+    }
+    const finish = async (): Promise<string> => {
+      if (pending?.state !== state) throw new Error("this app didn't start that connection: connect again");
+      for (let i = 0; i < 30; i++) {
+        const r = await api.POST("/v1/mcp/oauth/claim", { body: { state, claim: pending.claim } });
+        if (r.response.status === 202) {
+          await new Promise((done) => setTimeout(done, 1000));
+          continue;
+        }
+        if (r.error || !r.data) throw new Error(errorMessage(r.error));
+        return r.data.server;
+      }
+      throw new Error("the authorization didn't come back: connect again");
+    };
+    finish()
+      .then((server) => navigate({ to: "/settings/mcp", search: { mcp_connected: server }, replace: true }))
+      .catch((e: unknown) => navigate({ to: "/settings/mcp", search: { mcp_error: errorMessage(e) }, replace: true }))
+      .finally(() => void qc.invalidateQueries({ queryKey: ["mcp"] }));
+  }, [state, navigate, qc]);
+}
 
 const auths = ["none", "header", "user_header", "oauth"] as const;
 type Auth = (typeof auths)[number];
@@ -71,6 +126,7 @@ const statuses: Record<
 export function McpSettings() {
   const search = useSearch({ strict: false }) as McpSearch;
   const { org } = useCurrent();
+  useConnectorReturn(search.redirect_state);
   return (
     <SettingsPage title="Connectors">
       <SettingsSection
@@ -213,10 +269,19 @@ function Server({
       call(
         api.POST("/v1/mcp-servers/{id}/connect", {
           params: { path: { id: s.id } },
-          body: { return_to: "/settings/mcp" },
+          body: { return_to: "/settings/mcp", ...appClient() },
         }),
       ),
-    onSuccess: (r) => window.location.assign(r.authorization_url),
+    onSuccess: (r) => {
+      // Through the tunnel's redirect store, the app comes back by
+      // `anastro://` and claims; without it, the browser comes back to the
+      // local UI proxy's callback.
+      if (r.state && r.claim) {
+        sessionStorage.setItem(PENDING, JSON.stringify({ state: r.state, claim: r.claim } satisfies Pending));
+        if (desktop) return desktop.openAuth(r.authorization_url);
+      }
+      window.location.assign(r.authorization_url);
+    },
     onError: report(`Connecting ${s.name}`),
   });
   const disconnect = useMutation({

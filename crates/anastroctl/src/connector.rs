@@ -264,7 +264,7 @@ pub async fn run(session: &Session, flag: Option<&str>, cmd: Cmd) -> anyhow::Res
                     None,
                     Method::POST,
                     &format!("/v1/mcp-servers/{}/connect", s.id),
-                    Some(&json!({})),
+                    Some(&json!({ "client": "cli" })),
                 )
                 .await?;
             println!(
@@ -273,6 +273,13 @@ pub async fn run(session: &Session, flag: Option<&str>, cmd: Cmd) -> anyhow::Res
             );
             if !no_open {
                 open_browser(&a.authorization_url);
+            }
+            // With the tunnel, the redirect lands on the hooks hostname and
+            // this claims it over iroh (§11.5); without it, the UI proxy's
+            // callback finishes in the browser.
+            if let (Some(state), Some(claim)) = (a.state, a.claim) {
+                let connected = claim_connection(session, &state, &claim).await?;
+                println!("connected to {connected}");
             }
         }
         Cmd::Tools { name } => {
@@ -318,6 +325,27 @@ pub async fn run(session: &Session, flag: Option<&str>, cmd: Cmd) -> anyhow::Res
         }
     }
     Ok(())
+}
+
+/// Wait for a connector's authorization to land in the tunnel's redirect
+/// store, and have `apid` finish connecting with it: once, with the claim
+/// secret only this client holds.
+async fn claim_connection(session: &Session, state: &str, claim: &str) -> anyhow::Result<String> {
+    let body = json!({ "state": state, "claim": claim });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+    loop {
+        // 202 (no body) until the browser comes back.
+        let v: Value = session
+            .call(None, Method::POST, "/v1/mcp/oauth/claim", Some(&body))
+            .await?;
+        if let Some(server) = v.get("server").and_then(Value::as_str) {
+            return Ok(server.to_owned());
+        }
+        if tokio::time::Instant::now() > deadline {
+            bail!("gave up waiting for the authorization after 15 minutes");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 #[cfg(test)]

@@ -16,6 +16,15 @@ export const desktop = internals
       createGithubApp(request: components["schemas"]["AppManifestRequest"]) {
         return internals.invoke("create_github_app", { request }) as Promise<GithubApp>;
       },
+      /**
+       * Start a provider's sign-in (GitHub, a connector's authorization
+       * server) that ends at an `anastro://` link: on macOS and iOS in an
+       * authentication session only this app receives the link from, else
+       * in the system browser (§11.5).
+       */
+      openAuth(url: string) {
+        void internals.invoke("open_auth", { url }).catch(() => {});
+      },
       /** Open a link in the system browser: the app's window doesn't open new ones. */
       openExternal(url: string) {
         void internals.invoke("open_external", { url }).catch(() => {});
@@ -46,4 +55,5 @@ export const desktop = internals
       },
     }
   : null;
+
 

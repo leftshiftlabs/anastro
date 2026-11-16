@@ -19,10 +19,13 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+const HOOKS: &str = "https://hooks.example.test";
 const HOST: &str = "0123456789abcdef0123456789abcdef.anastro.localhost:7480";
 
 struct Cluster {
     pool: PgPool,
+    /// The tunnel's hooks listener (§11.5), for `new_tunnel`.
+    hooks: Router,
     db: Db,
     api: Router,
     host: &'static str,
@@ -61,6 +64,15 @@ async fn user(pool: &PgPool, name: &str) -> (Uuid, EndpointId) {
 
 impl Cluster {
     async fn new(pool: PgPool) -> Self {
+        Self::build(pool, None).await
+    }
+
+    /// With the tunnel on: providers redirect to the hooks hostname.
+    async fn new_tunnel(pool: PgPool) -> Self {
+        Self::build(pool, Some(HOOKS)).await
+    }
+
+    async fn build(pool: PgPool, public_url: Option<&str>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let db = Db::from(pool.clone());
         let alice = user(&pool, "alice").await;
@@ -110,12 +122,15 @@ impl Cluster {
                 .with_http_base_urls(true),
             )),
             integrations: Some(Arc::new(
-                Integrations::new(Kek::generate(PURPOSE)).with_mcp_http(),
+                Integrations::new(Kek::generate(PURPOSE))
+                    .with_mcp_http()
+                    .with_public_url(public_url.map(str::to_owned)),
             )),
             ..Default::default()
         };
         let host = HOST;
         Self {
+            hooks: anastro_api::hooks::app(state.clone(), None),
             api: app(state, ServeOptions { ui_dir: None }),
             pool,
             db,
@@ -1517,4 +1532,162 @@ async fn devices_reach_the_mcp_server_and_each_call_passes_the_gate(pool: PgPool
         )
         .await;
     assert_eq!(missing["result"]["isError"], true, "{missing}");
+}
+
+/// With the tunnel on (§11.5), the authorization server redirects to the
+/// hooks hostname, which keeps the code for the client that started Connect;
+/// only that client claims it over iroh, once, and `apid` finishes as it does
+/// for the UI proxy's callback, bound to the server and its issuer.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
+    let c = Cluster::new_tunnel(pool).await;
+    let fake = FakeMcp::start(Auth::OAuth).await;
+    let (_, server) = c.add(json!({"name":"linear","url":fake.mcp_url()})).await;
+    let id = server["id"].as_str().unwrap();
+    let start = connect_as(&c, id, "cli").await;
+    let redirect = start["redirect_uri"].as_str().unwrap();
+    assert!(
+        redirect.starts_with(&format!("{HOOKS}/v1/redirects/connector?mcp_server={id}")),
+        "{redirect}"
+    );
+    let state = start["state"].as_str().unwrap().to_owned();
+    let claim = start["claim"].as_str().unwrap().to_owned();
+    let body = |claim: &str| json!({ "state": state, "claim": claim });
+    // Nothing has come back yet.
+    let (status, _, _) = c
+        .send(
+            Method::POST,
+            "/v1/mcp/oauth/claim",
+            Call {
+                peer: Some(c.bob.1),
+                body: Some(body(&claim)),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // The authorization server sends the browser to the hooks hostname.
+    let (status, location) = land(&c, start["authorization_url"].as_str().unwrap()).await;
+    assert_eq!(
+        (status, location),
+        (StatusCode::OK, None),
+        "a terminal's page"
+    );
+    assert!(
+        fake.state.lock().unwrap().access.is_empty(),
+        "the landing redeems nothing"
+    );
+
+    // Someone else, or the wrong secret, gets nothing and spends nothing.
+    for (who, secret) in [(c.carol.1, claim.as_str()), (c.bob.1, "not-the-claim")] {
+        let (status, _, _) = c
+            .send(
+                Method::POST,
+                "/v1/mcp/oauth/claim",
+                Call {
+                    peer: Some(who),
+                    body: Some(body(secret)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let done = c
+        .ok(
+            Method::POST,
+            "/v1/mcp/oauth/claim",
+            c.bob.1,
+            Some(body(&claim)),
+        )
+        .await;
+    assert_eq!(done["server"], "linear");
+    assert!(!fake.state.lock().unwrap().access.is_empty());
+    let servers = c.servers(c.bob.1).await;
+    let mine = servers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap();
+    assert_eq!(mine["status"], "connected", "{mine}");
+    // Once.
+    let (status, _, _) = c
+        .send(
+            Method::POST,
+            "/v1/mcp/oauth/claim",
+            Call {
+                peer: Some(c.bob.1),
+                body: Some(body(&claim)),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // An app is sent back through `anastro://`, with the flow and the state
+    // only, never the code.
+    let start = connect_as(&c, id, "desktop").await;
+    let (status, location) = land(&c, start["authorization_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let back = url::Url::parse(&location.unwrap()).unwrap();
+    assert_eq!(
+        (back.scheme(), back.host_str(), back.path()),
+        ("anastro", Some("redirects"), "/done")
+    );
+    let pairs: Vec<(String, String)> = back.query_pairs().into_owned().collect();
+    assert_eq!(
+        pairs,
+        [
+            ("flow".to_owned(), "connector".to_owned()),
+            (
+                "state".to_owned(),
+                start["state"].as_str().unwrap().to_owned()
+            ),
+        ]
+    );
+}
+
+async fn connect_as(c: &Cluster, id: &str, client: &str) -> Value {
+    c.ok(
+        Method::POST,
+        &format!("/v1/mcp-servers/{id}/connect"),
+        c.bob.1,
+        Some(json!({ "client": client })),
+    )
+    .await
+}
+
+/// Follow the authorization server to the hooks hostname, and land there.
+async fn land(c: &Cluster, url: &str) -> (StatusCode, Option<String>) {
+    let res = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await
+        .unwrap();
+    let to = res.headers()["location"].to_str().unwrap().to_owned();
+    let path = to
+        .strip_prefix(HOOKS)
+        .unwrap_or_else(|| panic!("back to {to}"));
+    let res = c
+        .hooks
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("cf-connecting-ip", "203.0.113.9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let location = res
+        .headers()
+        .get("location")
+        .map(|v| v.to_str().unwrap().to_owned());
+    (res.status(), location)
 }

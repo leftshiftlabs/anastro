@@ -179,6 +179,8 @@ const settingsPages = [
     validateSearch: (s: Record<string, unknown>): McpSearch => ({
       mcp_connected: typeof s.mcp_connected === "string" ? s.mcp_connected : undefined,
       mcp_error: typeof s.mcp_error === "string" ? s.mcp_error : undefined,
+      // An app back from the tunnel's redirect store (§11.5).
+      ...(typeof s.redirect_state === "string" && { redirect_state: s.redirect_state }),
     }),
     component: McpSettings,
   }),

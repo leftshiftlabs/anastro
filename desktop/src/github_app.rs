@@ -55,25 +55,34 @@ pub fn link_return(url: &Url) -> Option<String> {
 }
 
 /// The tunnel's redirect store sending this app back (§11.5):
-/// `anastro://redirects/done?state=…`, with the flow's state and nothing
-/// else. The Settings page claims what GitHub sent with the secret it kept,
-/// so another app claiming this scheme gets no code.
+/// `anastro://redirects/done?flow=…&state=…`, with the flow's name and state
+/// and nothing else. The page for the flow (Settings for a GitHub account,
+/// Settings → Connectors for a connector) claims what the provider sent with
+/// the secret it kept, so another app claiming this scheme gets no code.
 pub fn redirect_return(url: &Url) -> Option<String> {
     if url.scheme() != "anastro" || url.host_str() != Some("redirects") || url.path() != "/done" {
         return None;
     }
-    let states: Vec<_> = url.query_pairs().filter(|(k, _)| k == "state").collect();
-    match states.as_slice() {
-        [(_, v)]
-            if !v.is_empty()
-                && v.len() <= 256
-                && v.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
-        {
-            Some(format!("/settings?redirect_state={v}"))
+    let only = |key: &str| -> Option<Option<String>> {
+        let values: Vec<_> = url.query_pairs().filter(|(k, _)| k == key).collect();
+        match values.as_slice() {
+            [] => Some(None),
+            [(_, v)] => Some(Some(v.to_string())),
+            _ => None,
         }
-        _ => None,
-    }
+    };
+    let page = match only("flow")?.as_deref() {
+        None | Some("github") => "/settings",
+        Some("connector") => "/settings/mcp",
+        Some(_) => return None,
+    };
+    let state = only("state")??;
+    (!state.is_empty()
+        && state.len() <= 256
+        && state
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+    .then(|| format!("{page}?redirect_state={state}"))
 }
 
 #[tauri::command]
@@ -306,7 +315,17 @@ mod tests {
             done("anastro://redirects/done?state=Ab-_9").as_deref(),
             Some("/settings?redirect_state=Ab-_9")
         );
+        assert_eq!(
+            done("anastro://redirects/done?flow=github&state=Ab-_9").as_deref(),
+            Some("/settings?redirect_state=Ab-_9")
+        );
+        assert_eq!(
+            done("anastro://redirects/done?flow=connector&state=Ab-_9").as_deref(),
+            Some("/settings/mcp?redirect_state=Ab-_9")
+        );
         for bad in [
+            "anastro://redirects/done?flow=other&state=a",
+            "anastro://redirects/done?flow=github&flow=connector&state=a",
             "anastro://redirects/done",
             "anastro://redirects/done?state=",
             "anastro://redirects/done?state=a&state=b",

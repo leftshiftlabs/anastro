@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anastro_api_types::Problem;
+use anastro_api_types::integrations::ClaimRedirect;
 use anastro_api_types::mcp::{
-    AddMcpServer, CallMcpTool, ConnectMcpServer, McpAuthorization, McpCallResult, McpHeader,
-    McpProbe, McpServer, McpTool, McpUnavailable, ProbeMcpServer, ThreadMcpTools, UpdateMcpServer,
+    AddMcpServer, CallMcpTool, ConnectMcpServer, McpAuthorization, McpCallResult, McpConnected,
+    McpHeader, McpProbe, McpServer, McpTool, McpUnavailable, ProbeMcpServer, ThreadMcpTools,
+    UpdateMcpServer,
 };
 use anastro_api_types::redirect::SameOriginPath;
 use anastro_db::Db;
@@ -52,6 +54,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(disconnect_mcp_server, set_mcp_header))
         .routes(routes!(list_mcp_server_tools))
         .routes(routes!(mcp_oauth_callback))
+        .routes(routes!(mcp_oauth_claim))
         .routes(routes!(list_thread_mcp_tools))
         .routes(routes!(call_thread_mcp_tool))
 }
@@ -1042,10 +1045,22 @@ async fn connect_mcp_server(
         )
         .await
         .map_err(|e| upstream(&s, e))?;
+    // With the tunnel on, an app or anastroctl comes back through the
+    // hooks hostname's redirect store and claims over iroh (§11.5); a
+    // browser, through the local UI proxy it came from.
+    let store_redirect = req.client.and_then(|c| {
+        Some((
+            c,
+            super::redirects::redirect_uri(i.public_url.as_deref(), "connector")?,
+        ))
+    });
+    let base = match &store_redirect {
+        Some((_, uri)) => uri.clone(),
+        None => redirect_uri(&headers, &principal)?,
+    };
     // Distinct redirects prevent authorization-server mix-up even for issuers
     // that do not implement RFC 9207. Manual clients must register this exact URI.
-    let mut redirect = url::Url::parse(&redirect_uri(&headers, &principal)?)
-        .map_err(|_| bad("invalid redirect URI"))?;
+    let mut redirect = url::Url::parse(&base).map_err(|_| bad("invalid redirect URI"))?;
     redirect
         .query_pairs_mut()
         .append_pair("mcp_server", &s.id.to_string())
@@ -1120,9 +1135,18 @@ async fn connect_mcp_server(
         d.scope.as_deref(),
     )
     .map_err(|e| upstream(&s, e))?;
+    let (state, claim) = match store_redirect {
+        Some((kind, _)) => (
+            Some(state_text.clone()),
+            Some(super::redirects::start(db, "connector", kind, user, &hash).await?),
+        ),
+        None => (None, None),
+    };
     Ok(Json(McpAuthorization {
         authorization_url: url,
         redirect_uri,
+        state,
+        claim,
     })
     .into_response())
 }
@@ -1280,7 +1304,7 @@ mod back_to_tests {
     responses((status = 303, description = "Back to the UI"))
 )]
 async fn mcp_oauth_callback(State(state): State<AppState>, Query(q): Query<Callback>) -> Response {
-    let to = match finish(&state, &q).await {
+    let to = match finish(&state, &q, None).await {
         Ok((to, name)) => back_to(&to, "mcp_connected", &name),
         Err((to, e)) => back_to(&to, "mcp_error", &e),
     };
@@ -1296,9 +1320,72 @@ async fn mcp_oauth_callback(State(state): State<AppState>, Query(q): Query<Callb
     res
 }
 
+/// Finish connecting from the tunnel's redirect store (§11.5): take the
+/// authorization server's redirect, which landed on the hooks hostname, with
+/// the claim secret `connect` gave you, and exchange its code. 202 until the
+/// browser has come back.
+#[utoipa::path(
+    post,
+    path = "/v1/mcp/oauth/claim",
+    tag = "mcp",
+    operation_id = "mcp_oauth_claim",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    request_body = ClaimRedirect,
+    responses(
+        (status = 200, body = McpConnected),
+        (status = 202, description = "The authorization server hasn't redirected yet: ask again"),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+    )
+)]
+async fn mcp_oauth_claim(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<ClaimRedirect>,
+) -> Result<Response, ApiError> {
+    let (_, db) = integrations(&state)?;
+    let user = user_of(&principal)?;
+    let landed = match anastro_db::integrations::claim_redirect(
+        db,
+        &state_hash(&req.state),
+        user,
+        &state_hash(&req.claim),
+    )
+    .await?
+    {
+        anastro_db::integrations::Claim::Landed(v) => super::redirects::claimed(&v),
+        anastro_db::integrations::Claim::Waiting => {
+            return Ok(StatusCode::ACCEPTED.into_response());
+        }
+        anastro_db::integrations::Claim::Unknown => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "no such redirect: it expired, was claimed, or isn't yours",
+            ));
+        }
+    };
+    let q = Callback {
+        iss: landed.params.get("iss").cloned(),
+        mcp_server: landed.params.get("mcp_server").and_then(|s| s.parse().ok()),
+        mcp_issuer: landed.params.get("mcp_issuer").cloned(),
+        code: landed.code,
+        state: Some(req.state),
+        error: landed.error,
+    };
+    match finish(&state, &q, Some(user)).await {
+        Ok((_, server)) => Ok(Json(McpConnected { server }).into_response()),
+        Err((_, e)) => Err(bad(e)),
+    }
+}
+
 /// The connection's server name and where to go back to, or where to go
-/// back to and what went wrong.
-async fn finish(state: &AppState, q: &Callback) -> Result<(String, String), (String, String)> {
+/// back to and what went wrong. From the redirect store, `claimant` is who
+/// claimed it, who must be who started it.
+async fn finish(
+    state: &AppState,
+    q: &Callback,
+    claimant: Option<Uuid>,
+) -> Result<(String, String), (String, String)> {
     let home = || SETTINGS.to_owned();
     let fail = |to: &str, e: &str| (to.to_owned(), e.to_owned());
     let (i, db) = integrations(state).map_err(|e| (home(), e.detail.unwrap_or_default()))?;
@@ -1323,6 +1410,9 @@ async fn finish(state: &AppState, q: &Callback) -> Result<(String, String), (Str
         .and_then(SameOriginPath::parse)
         .map(SameOriginPath::into_string)
         .unwrap_or_else(home);
+    if claimant.is_some_and(|u| u != p.user_id) {
+        return Err(fail(&to, "that authorization isn't yours; connect again"));
+    }
     if let Some(e) = &q.error {
         let e: String = e
             .chars()

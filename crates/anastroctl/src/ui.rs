@@ -1387,6 +1387,8 @@ mod tests {
                     axum::Json(McpAuthorization {
                         authorization_url: url.to_string(),
                         redirect_uri: redirect,
+                        state: None,
+                        claim: None,
                     })
                 }),
             )
@@ -2088,6 +2090,8 @@ mod tests {
             serde_json::to_vec(&McpAuthorization {
                 authorization_url: url.to_string(),
                 redirect_uri: redirect.to_owned(),
+                state: None,
+                claim: None,
             })
             .unwrap()
         };

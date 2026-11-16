@@ -146,6 +146,26 @@ async fn check(
     if !services::controlplane(cfg) {
         return (alerts, facts);
     }
+    // §11.5: this node's tunnel connector, while the tunnel is on.
+    if cfg.cloudflare.enabled {
+        let answers = |url: String| async move {
+            let Ok(http) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+            else {
+                return false;
+            };
+            http.get(url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        };
+        let hooks = answers(format!("http://{}/healthz", services::HOOKS_LISTEN)).await;
+        let ready = answers(format!("http://{}/ready", services::CLOUDFLARED_METRICS)).await;
+        if let Some((name, detail)) = tunnel(cfg.cloudflare.healthz_watchdog, hooks, ready) {
+            alert(name, detail);
+        }
+    }
     facts.primary = match &state.postgres {
         Postgres::Single { .. } => true,
         Postgres::Patroni { url, http } => {
@@ -234,6 +254,25 @@ async fn check(
         facts.verified = Some((ok, at));
     }
     (alerts, facts)
+}
+
+/// The tunnel's alert, from whether the hooks listener answers `/healthz`
+/// and `cloudflared`'s `/ready` (connected to Cloudflare's edge). The
+/// watchdog stopping `cloudflared` for a failing hooks listener is its own
+/// alert: the tunnel's other connectors carry this node's share meanwhile.
+fn tunnel(watchdog: bool, hooks: bool, ready: bool) -> Option<(&'static str, String)> {
+    if watchdog && !hooks {
+        return Some((
+            "TunnelStopped",
+            "the hooks listener fails /healthz, so the watchdog stopped this node's cloudflared; the tunnel's other connectors carry its traffic".into(),
+        ));
+    }
+    (!ready).then(|| {
+        (
+            "TunnelDown",
+            "this node's cloudflared isn't connected to Cloudflare's edge".into(),
+        )
+    })
 }
 
 /// Archiving fails, and hasn't worked for `STALLED`.
@@ -483,6 +522,23 @@ async fn record(state: &NodeState, kind: &str, a: &Alert) -> bool {
 fn show(t: Option<OffsetDateTime>) -> String {
     t.and_then(|t| t.replace_nanosecond(0).ok()?.format(&Rfc3339).ok())
         .unwrap_or_else(|| "never".into())
+}
+
+#[cfg(test)]
+mod tunnel_tests {
+    use super::tunnel;
+
+    #[test]
+    fn the_tunnel_is_down_unless_the_watchdog_stopped_it() {
+        let name = |watchdog, hooks, ready| tunnel(watchdog, hooks, ready).map(|(n, _)| n);
+        assert_eq!(name(true, true, true), None);
+        assert_eq!(name(true, true, false), Some("TunnelDown"));
+        assert_eq!(name(false, false, false), Some("TunnelDown"));
+        assert_eq!(name(false, false, true), None);
+        // Stopped on purpose: said as such, not as the tunnel being down.
+        assert_eq!(name(true, false, false), Some("TunnelStopped"));
+        assert_eq!(name(true, false, true), Some("TunnelStopped"));
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import type { GithubApp, GithubUserLink } from "@/api/types";
 import { choose, fakeApi, problem, renderApp, signedIn } from "@/test/fake-api";
 
-const native = vi.hoisted(() => ({ enabled: false, onReconnect: () => () => {}, onLink: () => () => {}, notify: () => {}, setWaiting: () => {} }));
+const native = vi.hoisted(() => ({ enabled: false, onReconnect: () => () => {}, onLink: () => () => {}, notify: () => {}, setWaiting: () => {}, openAuth: vi.fn() }));
 vi.mock("@/lib/desktop", () => ({ get desktop() { return native.enabled ? native : null; } }));
 
 beforeEach(() => {
@@ -66,7 +66,9 @@ test("comes back to the desktop and phone apps through their deep link", async (
   });
   renderApp("/settings");
   fireEvent.click(await screen.findByRole("button", { name: "Link GitHub account" }));
-  await waitFor(() => expect(assign).toHaveBeenCalled());
+  // The app starts it where only it receives the `anastro://` link back.
+  await waitFor(() => expect(native.openAuth).toHaveBeenCalledWith("https://github.com/login/oauth/authorize?x"));
+  expect(assign).not.toHaveBeenCalled();
   expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: "anastro://github/callback", client: "desktop" });
   vi.unstubAllGlobals();
 });

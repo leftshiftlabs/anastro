@@ -1693,7 +1693,7 @@
           },
           "name": {
             "type": "string",
-            "description": "`BackupsDisabled`, `BaseBackupMissed`, `WalArchiveStalled`,\n`BackupVerifyFailed`, `PostgresNoPrimary`, `ReplicationLagHigh` or\n`EtcdQuorumAtRisk`."
+            "description": "`BackupsDisabled`, `BaseBackupMissed`, `WalArchiveStalled`,\n`BackupVerifyFailed`, `PostgresNoPrimary`, `ReplicationLagHigh`,\n`EtcdQuorumAtRisk`, `KeyProviderUnavailable`,\n`SecretStoreUnavailable`, `TunnelDown` or `TunnelStopped`."
           }
         }
       },

@@ -399,8 +399,9 @@ pub struct NodeHealth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Alert {
     /// `BackupsDisabled`, `BaseBackupMissed`, `WalArchiveStalled`,
-    /// `BackupVerifyFailed`, `PostgresNoPrimary`, `ReplicationLagHigh` or
-    /// `EtcdQuorumAtRisk`.
+    /// `BackupVerifyFailed`, `PostgresNoPrimary`, `ReplicationLagHigh`,
+    /// `EtcdQuorumAtRisk`, `KeyProviderUnavailable`,
+    /// `SecretStoreUnavailable`, `TunnelDown` or `TunnelStopped`.
     pub name: String,
     pub detail: String,
 }

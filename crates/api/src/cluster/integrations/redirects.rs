@@ -90,15 +90,23 @@ pub(crate) async fn land(
             "This link has no state. Start again from Anastro.",
         );
     };
-    let params = json!({
-        "code": q.get("code"),
-        "error": q.get("error"),
-        "error_description": q.get("error_description"),
-    });
+    // Everything but the state, bounded: a connector's redirect also
+    // carries `iss`, `mcp_server` and `mcp_issuer`.
+    if q.len() > 16 || q.iter().any(|(k, v)| k.len() > 64 || v.len() > 4096) {
+        return page(StatusCode::BAD_REQUEST, "This link is too long.");
+    }
+    let params: serde_json::Map<String, serde_json::Value> = q
+        .iter()
+        .filter(|(k, _)| k.as_str() != "state")
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    let params = serde_json::Value::Object(params);
     match store::land_redirect(db, &state_hash(st), &flow, &params).await {
         Ok(Some(client)) if client == "desktop" || client == "ios" => {
             let mut back = url::Url::parse("anastro://redirects/done").expect("static URL");
-            back.query_pairs_mut().append_pair("state", st);
+            back.query_pairs_mut()
+                .append_pair("flow", &flow)
+                .append_pair("state", st);
             let mut res = StatusCode::FOUND.into_response();
             if let Ok(v) = HeaderValue::from_str(back.as_str()) {
                 res.headers_mut().insert(header::LOCATION, v);
@@ -148,6 +156,21 @@ fn no_store(mut res: Response) -> Response {
     res
 }
 
+/// What a redirect carried, as its claimant sees it.
+pub(super) fn claimed(v: &serde_json::Value) -> ClaimedRedirect {
+    ClaimedRedirect {
+        code: v["code"].as_str().map(str::to_owned),
+        error: v["error"].as_str().map(str::to_owned),
+        error_description: v["error_description"].as_str().map(str::to_owned),
+        params: v
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect(),
+    }
+}
+
 /// Take a redirect that landed for a flow you started (§11.5), with the
 /// claim secret its start gave you. Once: a second claim finds nothing.
 #[utoipa::path(
@@ -173,12 +196,7 @@ async fn claim_redirect(
         .user()
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "only a user claims a redirect"))?;
     match store::claim_redirect(db, &state_hash(&req.state), user, &state_hash(&req.claim)).await? {
-        Claim::Landed(v) => Ok(Json(ClaimedRedirect {
-            code: v["code"].as_str().map(str::to_owned),
-            error: v["error"].as_str().map(str::to_owned),
-            error_description: v["error_description"].as_str().map(str::to_owned),
-        })
-        .into_response()),
+        Claim::Landed(v) => Ok(Json(claimed(&v)).into_response()),
         Claim::Waiting => Ok(StatusCode::ACCEPTED.into_response()),
         Claim::Unknown => Err(ApiError::new(
             StatusCode::NOT_FOUND,

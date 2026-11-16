@@ -5890,6 +5890,60 @@
         ]
       }
     },
+    "/v1/mcp/oauth/claim": {
+      "post": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "Finish connecting from the tunnel's redirect store (§11.5): take the\nauthorization server's redirect, which landed on the hooks hostname, with\nthe claim secret `connect` gave you, and exchange its code. 202 until the\nbrowser has come back.",
+        "operationId": "mcp_oauth_claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRedirect"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpConnected"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The authorization server hasn't redirected yet: ask again"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/operations/backups": {
       "get": {
         "tags": [
@@ -14635,6 +14689,16 @@
               "string",
               "null"
             ]
+          },
+          "params": {
+            "type": "object",
+            "description": "Every parameter the redirect carried but `state`, such as a\nconnector's `iss`, `mcp_server` and `mcp_issuer`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -14702,6 +14766,17 @@
         "type": "object",
         "description": "`POST /v1/mcp-servers/{id}/connect`.",
         "properties": {
+          "client": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClientKind",
+                "description": "What started the flow. With the tunnel on (§11.5), the authorization\nserver redirects to the hooks hostname, which sends this kind of\nclient back, and the response carries `state` and a `claim` secret for\n`POST /v1/mcp/oauth/claim`. Without it, the browser comes back to the\nlocal UI proxy the request came through."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "return_to": {
             "type": [
               "string",
@@ -18008,9 +18083,23 @@
           "authorization_url": {
             "type": "string"
           },
+          "claim": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The redirect store's claim secret, likewise."
+          },
           "redirect_uri": {
             "type": "string",
             "description": "The redirect URI the authorization server sends the browser to."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The flow's state, when it comes back through the redirect store."
           }
         }
       },
@@ -18031,6 +18120,19 @@
             "type": "boolean"
           },
           "structured_content": {}
+        }
+      },
+      "McpConnected": {
+        "type": "object",
+        "description": "A connection finished from the redirect store (`POST /v1/mcp/oauth/claim`).",
+        "required": [
+          "server"
+        ],
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "The server's name."
+          }
         }
       },
       "McpHeader": {

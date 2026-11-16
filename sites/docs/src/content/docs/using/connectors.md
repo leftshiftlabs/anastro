@@ -53,8 +53,12 @@ For an OAuth server, each person connects their own account. In **Settings → C
 **Connect** on the server, approve on its authorization page, and you're sent back. **Reconnect**
 appears if a connection stops working ("Needs authorization").
 
-From the CLI, `connector connect` prints the URL to open; the authorization server sends your browser back
-to the cluster's web UI:
+With [the Cloudflare tunnel](/operate/networking/#cloudflare-tunnel) on, the authorization server
+sends your browser to the cluster's hooks hostname, and the app or `anastroctl` that started Connect
+finishes it over iroh: the desktop and iPhone apps come back by themselves, and `connector connect`
+waits until you've approved. For a server whose client you registered by hand, register the exact
+redirect URI Connect shows. Without the tunnel, the browser comes back to `anastroctl ui` or the
+app's web UI, so connect from there:
 
 ```sh
 anastroctl connector connect linear

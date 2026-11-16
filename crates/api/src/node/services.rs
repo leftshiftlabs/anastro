@@ -36,6 +36,9 @@ pub const CLOUDFLARED_USER: &str = "anastro-cloudflared";
 pub const CLOUDFLARED_CONFIG: &str = "cloudflared.yml";
 /// `apid`'s hooks listener: all the tunnel's hooks hostname reaches (§11.5).
 pub const HOOKS_LISTEN: &str = "127.0.0.1:7446";
+/// `cloudflared`'s metrics and `/ready`, on loopback, for the `TunnelDown`
+/// alert (§11.5).
+pub const CLOUDFLARED_METRICS: &str = "127.0.0.1:7447";
 /// Under `run_dir`: the public half of the operator bundle's recovery key
 /// (§18.3), which `machined` and the relay admit beside the enrolled set.
 pub const RECOVERY_KEY: &str = "recovery-key";
@@ -1171,7 +1174,7 @@ fn cloudflared(cfg: &Config, layout: &Layout) -> anyhow::Result<Tunnel> {
         }
     }
     let config = format!(
-        "# Rendered by machined from [cloudflare] (§11.5).\ntunnel: {id}\ncredentials-file: /run/credentials/{CLOUDFLARED}/tunnel\nno-autoupdate: true\ningress:\n{ingress}  - service: http_status:404\n"
+        "# Rendered by machined from [cloudflare] (§11.5).\ntunnel: {id}\ncredentials-file: /run/credentials/{CLOUDFLARED}/tunnel\nno-autoupdate: true\nmetrics: {CLOUDFLARED_METRICS}\ningress:\n{ingress}  - service: http_status:404\n"
     );
     let mut creds = Credentials::new(CLOUDFLARED);
     creds.add(layout, "tunnel", credentials.path(), None)?;
@@ -2704,6 +2707,7 @@ mod tests {
                 "tunnel: 6ff42ae2-765d-4adf-8112-31c55c1551ef",
                 "credentials-file: /run/credentials/anastro-cloudflared.service/tunnel",
                 "no-autoupdate: true",
+                "metrics: 127.0.0.1:7447",
                 "ingress:",
                 "  - hostname: hooks.example.com",
                 "    service: http://127.0.0.1:7446",

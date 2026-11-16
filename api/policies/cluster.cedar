@@ -647,6 +647,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("mcp_oauth_callback:public")
 permit (principal, action == Action::"mcp_oauth_callback", resource);
 
+@id("mcp_oauth_claim:authenticated")
+permit (principal, action == Action::"mcp_oauth_claim", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("message_subagent:project:editor")
 permit (principal, action == Action::"message_subagent", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

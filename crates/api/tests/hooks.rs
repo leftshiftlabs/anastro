@@ -191,7 +191,7 @@ async fn redirects_go_back_to_the_client_that_started_them(pool: PgPool) {
     assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
         location.as_deref(),
-        Some("anastro://redirects/done?state=s-app")
+        Some("anastro://redirects/done?flow=github&state=s-app")
     );
     // A terminal's page says so, whatever the URL claims to be.
     let (status, location, body) = c
