@@ -687,7 +687,9 @@ pub(crate) async fn github_setup(
             "unknown or expired state",
         ));
     };
-    reaches(i, db, by, installation).await?;
+    reaches(i, db, by, installation)
+        .await
+        .map_err(for_browser)?;
     if store::take_state(db, &hash, Purpose::Install)
         .await?
         .is_none()
@@ -697,11 +699,26 @@ pub(crate) async fn github_setup(
             "unknown or expired state",
         ));
     }
-    let linked = link(i, db, installation, org, by).await?;
+    let linked = link(i, db, installation, org, by)
+        .await
+        .map_err(for_browser)?;
     Ok(format!(
         "Installed on {} and linked to the org. You can close this tab.\n",
         linked.account
     ))
+}
+
+/// The setup redirect is public: keep the answers written for the installing
+/// user, and log the rest (GitHub's own errors) instead of showing them.
+fn for_browser(e: ApiError) -> ApiError {
+    if matches!(e.status, StatusCode::CONFLICT | StatusCode::FORBIDDEN) {
+        return e;
+    }
+    tracing::warn!(status = %e.status, error = %e, "linking a GitHub installation from its setup redirect");
+    ApiError::new(
+        e.status,
+        "couldn't link the installation: try `anastroctl github installation add`, or ask a cluster admin to check the API's logs",
+    )
 }
 
 /// Webhooks from GitHub (§19.1), signed with the app's webhook secret:

@@ -69,6 +69,8 @@ pub struct GithubState {
     pub emails_refused: bool,
     /// The installations `/user/installations` lists, if not every one.
     pub user_installations: Option<Vec<u64>>,
+    /// Answer `/user/installations` with a server error.
+    pub user_installations_fail: bool,
 }
 
 /// A pull request and what GitHub lists of it.
@@ -455,6 +457,13 @@ async fn user_installations(State(s): State<Arc<Mutex<GithubState>>>, h: HeaderM
             .into_response();
     }
     let s = s.lock().unwrap();
+    if s.user_installations_fail {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": "backend db-7 timed out" })),
+        )
+            .into_response();
+    }
     let list: Vec<Value> = s
         .installations
         .iter()

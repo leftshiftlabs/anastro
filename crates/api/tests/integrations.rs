@@ -2519,4 +2519,33 @@ async fn github_requests_are_checked_against_github(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+
+    // GitHub failing: the public page says what to do, not what GitHub said.
+    c.github.install(92, "acme-labs", &["acme-labs/docs"]);
+    c.github.state.lock().unwrap().user_installations_fail = true;
+    let i = c
+        .ok(
+            Method::POST,
+            &format!("/v1/orgs/{}/github/install", c.org),
+            c.alice,
+            None,
+        )
+        .await;
+    let state = i["state"].as_str().unwrap();
+    let (status, body) = c
+        .send(
+            &c.api,
+            Method::GET,
+            &format!("/v1/integrations/github/setup?installation_id=92&state={state}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let body = body.to_string();
+    assert!(!body.contains("db-7"), "{body}");
+    assert!(
+        body.contains("anastroctl github installation add"),
+        "{body}"
+    );
 }
