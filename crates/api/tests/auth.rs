@@ -571,8 +571,8 @@ async fn users_cannot_revoke_each_others_devices(pool: PgPool) {
     );
 }
 
-/// The operator keys in the node's config drain hosts for a rollout, and do
-/// nothing else on the cluster API (§9.6).
+/// The operator keys in the node's config check the API's health and drain
+/// hosts for a rollout, and do nothing else on the cluster API (§9.6).
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn operator_keys_only_drain_nodes(pool: PgPool) {
     let operator = key();
@@ -597,6 +597,7 @@ async fn operator_keys_only_drain_nodes(pool: PgPool) {
         },
         ServeOptions { ui_dir: None },
     ));
+    assert_eq!(api.get("/healthz", Some(operator)).await.0, StatusCode::OK);
     assert_eq!(api.get("/v1/hosts", Some(operator)).await.0, StatusCode::OK);
     assert_eq!(
         api.get("/v1/cluster/nodes", Some(operator)).await.0,
@@ -646,6 +647,7 @@ async fn deploy_keys_only_drain_nodes(pool: PgPool) {
         },
         ServeOptions { ui_dir: None },
     ));
+    assert_eq!(api.get("/healthz", Some(deploy)).await.0, StatusCode::OK);
     assert_eq!(api.get("/v1/hosts", Some(deploy)).await.0, StatusCode::OK);
     assert_eq!(
         api.get("/v1/cluster/nodes", Some(deploy)).await.0,

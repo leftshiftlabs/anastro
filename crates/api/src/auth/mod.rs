@@ -488,7 +488,8 @@ const ENROLLMENT_OPERATIONS: &[&str] = &["whoami", "redeem_enrollment"];
 const RECOVERY_OPERATIONS: &[&str] = &["whoami", "operator_recovery"];
 /// What a deploy key may do (§4.4): on the node API, read status and apply a
 /// config (the node checks it against the deploy allowlist) or an
-/// operator-signed release; on the cluster API, what rollouts drain with.
+/// operator-signed release; on the cluster API, its health and what rollouts
+/// drain with.
 pub const DEPLOY_OPERATIONS: &[&str] = &[
     "get_config",
     "config_diff",
@@ -497,6 +498,7 @@ pub const DEPLOY_OPERATIONS: &[&str] = &[
     "node_health",
     "postgres_status",
     "upgrade",
+    "health",
     "list_nodes",
     "list_hosts",
     "get_host",
@@ -506,12 +508,14 @@ pub const DEPLOY_OPERATIONS: &[&str] = &[
     "rebalance_hosts",
     "get_rebalance",
 ];
-/// What a plan key may do (§4.4): read nodes' running configs and status.
+/// What a plan key may do (§4.4): read nodes' running configs and status, and
+/// the cluster API's health.
 pub const PLAN_OPERATIONS: &[&str] = &[
     "get_config",
     "node_version",
     "node_health",
     "postgres_status",
+    "health",
 ];
 
 /// Who is calling: a thread's bearer token if there is one, else the iroh

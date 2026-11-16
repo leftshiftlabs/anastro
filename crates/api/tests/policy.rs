@@ -117,9 +117,10 @@ fn scoped(role: &str) -> bool {
     SCOPED_ROLES.iter().any(|(r, _)| *r == role)
 }
 
-/// What an operator key may do on the cluster API: drain nodes for a rollout
-/// and rebalance the hosts after it (§9.6).
+/// What an operator key may do on the cluster API: check its health, drain
+/// nodes for a rollout and rebalance the hosts after it (§9.6).
 const OPERATOR_KEY_OPERATIONS: &[&str] = &[
+    "health",
     "list_nodes",
     "list_hosts",
     "get_host",
