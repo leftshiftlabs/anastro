@@ -86,6 +86,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 permit (principal, action == Action::"claim_redirect", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("clear_push_token:authenticated")
+permit (principal, action == Action::"clear_push_token", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("clear_thread:project:editor")
 permit (principal, action == Action::"clear_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -926,6 +930,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"set_pull_request_stack", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("set_push_token:authenticated")
+permit (principal, action == Action::"set_push_token", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("signal_machine:project:editor")
 permit (principal, action == Action::"signal_machine", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -979,6 +987,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("test_inference_account:authenticated")
 permit (principal, action == Action::"test_inference_account", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("test_push:authenticated")
+permit (principal, action == Action::"test_push", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("thread_defaults:authenticated")

@@ -348,13 +348,13 @@ async fn update_device_info(
     }
 }
 
-/// The calling device key, which only a device key is (not a token).
+/// The calling device key, which only a device key is (not an API key).
 fn calling_device(principal: Principal, what: &str) -> Result<(Uuid, String), ApiError> {
     match principal {
         Principal::User {
             id,
             device,
-            token: None,
+            key: None,
             ..
         } if !device.contains(':') => Ok((id, device)),
         _ => Err(ApiError::new(StatusCode::FORBIDDEN, what)),
