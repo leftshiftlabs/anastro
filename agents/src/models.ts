@@ -79,10 +79,24 @@ export function gatewayProvider(options: {
     models,
     api: {
       "openai-completions": openAICompletionsApi(),
-      "openai-responses": openAIResponsesApi(),
-      "anthropic-messages": anthropicMessagesApi(),
+      "openai-responses": longCache(openAIResponsesApi()),
+      "anthropic-messages": longCache(anthropicMessagesApi()),
     },
   }) as Provider;
+}
+
+/**
+ * The longest prompt cache each API offers: OpenAI's 24 hours (no dearer than its short one) and Anthropic's hour
+ * (writes cost 2x input rather than 1.25x, but a thread idle past five minutes would otherwise write its whole
+ * context again). Chat Completions keeps the default: it reaches OpenAI-compatible servers that may refuse the field.
+ */
+export function longCache<T extends { stream: (...a: any[]) => any; streamSimple: (...a: any[]) => any }>(api: T): T {
+  const withLong = (o: { cacheRetention?: string } | undefined) => ({ ...o, cacheRetention: o?.cacheRetention ?? "long" });
+  return {
+    ...api,
+    stream: (model: unknown, context: unknown, options?: { cacheRetention?: string }) => api.stream(model, context, withLong(options)),
+    streamSimple: (model: unknown, context: unknown, options?: { cacheRetention?: string }) => api.streamSimple(model, context, withLong(options)),
+  };
 }
 
 /**

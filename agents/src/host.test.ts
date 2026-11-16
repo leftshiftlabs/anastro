@@ -1469,6 +1469,8 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       expect(first!.headers.authorization).toBe(`Bearer token-${thread}`);
       expect(first!.headers["anastro-account"]).toBe(codex);
       expect(first!.body).toMatchObject({ model: "gpt-5.5", stream: true, store: false });
+      // The longest prompt cache each API offers.
+      expect(first!.body.prompt_cache_retention).toBe("24h");
       // No effort chosen: none sent, so the model thinks as it does by default.
       expect(first!.body).not.toHaveProperty("reasoning");
       // The system prompt, then the message.
@@ -1485,6 +1487,9 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       expect(third!.headers["x-api-key"]).toBe(`token-${thread}`);
       expect(third!.headers["anastro-account"]).toBe(claude);
       expect(third!.body).toMatchObject({ model: "claude-test", stream: true, reasoning_effort: "high", speed: "fast" });
+      const marks = JSON.stringify(third!.body).match(/"cache_control":\{[^}]*\}/g) ?? [];
+      expect(marks.length).toBeGreaterThan(0);
+      expect(marks.every((m) => m.includes('"ttl":"1h"'))).toBe(true);
       expect(third!.body).not.toHaveProperty("service_tier");
 
       const answers = (await log(h, thread)).filter((e) => e.kind === "pi.assistant");
