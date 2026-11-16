@@ -320,7 +320,7 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
 
     // Only the host agent of the machine's host gets one.
     let (status, _) = c.token_for(c.machine, SecretKey::generate().public()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let token = c.token().await.expect("a token");
 
     // Through the host agent: the gateway's endpoints, as the machine.
@@ -397,7 +397,7 @@ async fn machine_tokens_reach_only_the_gateway_from_their_machine(pool: PgPool) 
             None,
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = c.models("").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, v) = c

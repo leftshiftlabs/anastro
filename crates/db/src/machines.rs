@@ -879,6 +879,15 @@ pub async fn converged_only(db: &Db) -> Result<bool, sqlx::Error> {
     Ok(!workers)
 }
 
+/// Whether `endpoint_id` is a registered host agent's.
+pub async fn is_host(db: &Db, endpoint_id: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar("select exists (select from machines.hosts where endpoint_id = $1)")
+        .bind(endpoint_id)
+        .fetch_one(&mut *conn)
+        .await
+}
+
 /// Record a host agent once its node vouched for it. A node keeps its host
 /// ID across a new host agent key: its machines' disks are still there.
 pub async fn register_host(

@@ -562,7 +562,8 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
             Some(json!({ "protocol": "https", "host": "github.com", "path": "acme/api.git" })),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Anything but a registered host is turned away before its body is read.
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, cred) = c.credential("acme/api.git").await;
     assert_eq!(status, StatusCode::OK, "{cred}");
     assert_eq!(cred["username"], "x-access-token");

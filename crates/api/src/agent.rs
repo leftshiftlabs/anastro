@@ -68,18 +68,45 @@ impl HostLink for ViaMachined {
 }
 
 /// What `apid` serves on `anastro/agent/1`.
-pub fn router() -> Router<AppState> {
+pub fn app(state: AppState) -> Router {
+    let machines = Router::new()
+        .merge(crate::cluster::integrations::agent_router())
+        .merge(crate::cluster::inference::agent::router())
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), hosts_only));
     Router::new()
         .route("/v1/agent/register", post(register))
         .route("/v1/agent/heartbeat", post(heartbeat))
-        .merge(crate::cluster::integrations::agent_router())
-        .merge(crate::cluster::inference::agent::router())
-}
-
-pub fn app(state: AppState) -> Router {
-    router()
+        .merge(machines)
         .with_state(state)
         .layer(tower_http::trace::TraceLayer::new_for_http())
+}
+
+/// `anastro/agent/1` is open to any endpoint, since a new host agent's key
+/// isn't known until it registers: the machine routes, whose bodies run to
+/// 64 MiB, turn away anything but a registered host before reading one.
+/// Each handler still checks the machine is on the caller's host.
+async fn hosts_only(
+    State(state): State<AppState>,
+    caller: Option<Extension<Peer>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let caller = match peer(caller) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    let known = match crate::cluster::db(&state) {
+        Ok(db) => machines::is_host(db, &caller.to_string()).await,
+        Err(e) => return e.into_response(),
+    };
+    match known {
+        Ok(true) => next.run(req).await,
+        Ok(false) => {
+            ApiError::new(StatusCode::FORBIDDEN, "register this host agent first").into_response()
+        }
+        Err(e) => ApiError::from(e).into_response(),
+    }
 }
 
 fn peer(peer: Option<Extension<Peer>>) -> Result<EndpointId, ApiError> {
