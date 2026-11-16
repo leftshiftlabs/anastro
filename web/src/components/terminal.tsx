@@ -30,7 +30,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
 type Status = "connecting" | "open" | "closed" | "exited";
 
-/** `ws(s)://` for the machine's terminal on the page's own origin, where the session cookie goes. */
+/** `ws(s)://` for the machine's terminal on the page's own origin, which the local proxy authenticates. */
 export function terminalUrl(machine: string, rows: number, cols: number, loc: Location = window.location): string {
   const proto = loc.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${loc.host}/v1/machines/${machine}/terminal?rows=${rows}&cols=${cols}`;

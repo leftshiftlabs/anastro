@@ -160,7 +160,7 @@ CRATES = {
             "rebalance": "tests/rebalance.rs",
             "secret_store": "tests/secret_store.rs",
             "system": "tests/system.rs",
-            "threads": "tests/threads.rs",
+            "threads": "tests/threads.rs"
         },
         "version": "0.1.0"
     },

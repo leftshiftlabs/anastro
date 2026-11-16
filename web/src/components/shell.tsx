@@ -10,7 +10,6 @@ import { useCompact, useMediaQuery, useNavDrawer } from "@/lib/compact";
 import { matches, shortcutLabel } from "@/lib/keybindings";
 import { useWorkspaceFocus, workspaceArea } from "@/lib/workspace-focus";
 import { useUi } from "@/lib/store";
-import { clearSensitiveAccountState } from "@/lib/account-storage";
 import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { settled } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
@@ -21,7 +20,7 @@ import { FileSearch } from "./file-search";
 import { CustomSnoozeHost } from "./custom-snooze";
 import { DesktopLinks } from "./desktop-links";
 import { Inspector, useInspectorShortcuts } from "./inspector";
-import { Notices, notify } from "./notices";
+import { Notices } from "./notices";
 import { Sidebar } from "./sidebar";
 import { TerminalDrawer } from "./terminal-drawer";
 import { useThreadActions } from "./thread-menu";
@@ -114,21 +113,6 @@ function SidebarRail() {
   );
 }
 
-/** An OIDC link or re-authentication that failed comes back with `auth_error`. */
-function useAuthError() {
-  const qc = useQueryClient();
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    const error = url.searchParams.get("auth_error");
-    if (!error) return;
-    clearSensitiveAccountState();
-    qc.clear();
-    notify(error);
-    url.searchParams.delete("auth_error");
-    window.history.replaceState(window.history.state, "", url);
-  }, [qc]);
-}
-
 const MIN_PANEL = 360;
 const MIN_CHAT = 360;
 // T3 Code's rightPanelLayout.ts: at this width or less, the panel slides over the chat.
@@ -136,7 +120,6 @@ const SHEET_MEDIA_QUERY = "(max-width: 980px)";
 
 // Three-panel layout (§15.2): navigation, conversation, inspector.
 export function Shell() {
-  useAuthError();
   useInspectorShortcuts();
   useApplyAppearance();
   useWorkspaceFocus();
