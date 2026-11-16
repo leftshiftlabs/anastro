@@ -1906,6 +1906,18 @@ async fn each_person_pins_settles_snoozes_and_reads_threads_for_themselves(pool:
         (got["pinned"].clone(), got["pin_order"].clone()),
         (json!(false), Value::Null)
     );
+
+    // Each person orders their active threads; a change leaves the order alone.
+    assert!(mine(&vic, &ids[1]).await["active_order"].is_null());
+    assert_eq!(
+        patch(&vic, &ids[1], json!({ "active_order": 2 })).await["active_order"],
+        2
+    );
+    assert_eq!(
+        patch(&vic, &ids[1], json!({ "settled": false })).await["active_order"],
+        2
+    );
+    assert!(mine(&alice, &ids[1]).await["active_order"].is_null());
     assert_eq!(
         api.call(
             Method::PATCH,

@@ -155,6 +155,7 @@ export function applyPatch(t: Thread, p: ThreadPatch, now = new Date()): Thread 
   } else if (p.pin_order != null) {
     n.pin_order = p.pin_order;
   }
+  if (p.active_order != null) n.active_order = p.active_order;
   if (p.settled === true) Object.assign(n, { settled_at: iso, unsettled_at: null, snoozed_until: null });
   else if (p.settled === false) Object.assign(n, { settled_at: null, unsettled_at: iso });
   if (p.settled !== true && "snoozed_until" in p) {
@@ -171,7 +172,7 @@ export function applyPatch(t: Thread, p: ThreadPatch, now = new Date()): Thread 
   return n;
 }
 
-const MINE = ["pinned", "pin_order", "settled_at", "unsettled_at", "snoozed_until", "auto_settle", "unread"] as const;
+const MINE = ["pinned", "pin_order", "active_order", "settled_at", "unsettled_at", "snoozed_until", "auto_settle", "unread"] as const;
 
 /** Put your state of `t` in the caches that list or show it. */
 export function putThread(qc: QueryClient, t: Thread) {

@@ -211,7 +211,7 @@ export const SIDEBAR_WIDTH = 256;
 export const MIN_SIDEBAR = 208;
 export const MIN_MAIN = 640;
 
-export type Shelf = "working" | "snoozed" | "settled";
+export type Shelf = "snoozed" | "settled";
 
 /** Local UI state only (§15.1): which org you're in, the inspector, composer drafts. */
 type Ui = {
@@ -517,7 +517,7 @@ export const useUi = create<Ui>()(
         notifications: false,
         setNotifications: (notifications) => set({ notifications }),
         sidebar: { open: true, width: SIDEBAR_WIDTH },
-        shelves: { working: false, snoozed: false, settled: false },
+        shelves: { snoozed: false, settled: false },
         autoSettleDays: 7,
         setSidebar: (sidebar) => set((s) => ({ sidebar: { ...s.sidebar, ...sidebar } })),
         toggleSidebar: () => set((s) => ({ sidebar: { ...s.sidebar, open: !s.sidebar.open } })),

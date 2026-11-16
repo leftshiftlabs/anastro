@@ -1,11 +1,12 @@
 // Threads as the sidebar shelves them (§15.2), after T3 Code's
 // (MIT; see THIRD_PARTY_NOTICES.md) Sidebar.logic.ts, threadSettled.ts and
-// SidebarThreadRow.tsx: pinned first, then the active ones by their latest
-// activity, then the Working, Snoozed and Settled shelves. Pins, settles,
-// snoozes and reads are each person's own (§14.13).
+// SidebarThreadRow.tsx: pinned first, then the active ones in the order you
+// gave them (running ones too, labelled on the row, as T3 Code's project
+// folders have no Working shelf), then the Snoozed and Settled shelves. Pins,
+// orders, settles, snoozes and reads are each person's own (§14.13).
 import type { Thread } from "@/api/types";
 
-export type Section = "pinned" | "active" | "working" | "snoozed" | "settled";
+export type Section = "pinned" | "active" | "snoozed" | "settled";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -47,21 +48,32 @@ export function sectionOf(t: Thread, now: number, days: number | null): Section 
   if (snoozed(t, now)) return "snoozed";
   if (settled(t, now, days)) return "settled";
   if (t.pinned) return "pinned";
-  if (busy(t)) return "working";
   return "active";
 }
 
 const latest = (a: Thread, b: Thread) => at(b.last_activity_at) - at(a.last_activity_at);
 
+/**
+ * The active ones as you ordered them (T3 Code's sortActiveThreadsByOrderKey): those
+ * you haven't moved first, newest first, then yours, lowest first. Activity never moves one.
+ */
+export function byActiveOrder(a: Thread, b: Thread): number {
+  const x = a.active_order ?? null;
+  const y = b.active_order ?? null;
+  if (x === null && y !== null) return -1;
+  if (x !== null && y === null) return 1;
+  const order = x !== null && y !== null ? x - y : at(b.created_at) - at(a.created_at);
+  return order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
 export type Shelves = Record<Section, Thread[]>;
 
 /** Each section's threads, in the order it lists them. */
 export function shelve(threads: Thread[], now: number, days: number | null): Shelves {
-  const out: Shelves = { pinned: [], active: [], working: [], snoozed: [], settled: [] };
+  const out: Shelves = { pinned: [], active: [], snoozed: [], settled: [] };
   for (const t of threads) out[sectionOf(t, now, days)].push(t);
   out.pinned.sort((a, b) => (a.pin_order ?? Infinity) - (b.pin_order ?? Infinity) || latest(a, b));
-  out.active.sort(latest);
-  out.working.sort(latest);
+  out.active.sort(byActiveOrder);
   out.snoozed.sort((a, b) => at(a.snoozed_until) - at(b.snoozed_until));
   out.settled.sort((a, b) => (at(b.settled_at) || at(b.last_activity_at)) - (at(a.settled_at) || at(a.last_activity_at)));
   return out;

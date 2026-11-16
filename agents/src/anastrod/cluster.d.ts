@@ -6491,6 +6491,12 @@ export interface components {
              * @description Whose access the thread uses (§18.6).
              */
             acting_as: string;
+            /**
+             * Format: int64
+             * @description Where among your active threads, lowest first; none until you move
+             *     it, which lists it before those you moved, newest first.
+             */
+            active_order?: number | null;
             /** Format: date-time */
             archived_at?: string | null;
             /** @description Off: being inactive never settles it. */
@@ -6796,6 +6802,11 @@ export interface components {
          *     (§14.13); what's left out stays as it is.
          */
         UpdateThreadState: {
+            /**
+             * Format: int64
+             * @description Where among your active threads, lowest first.
+             */
+            active_order?: number | null;
             /** @description Let being inactive settle it (the default), or not. */
             auto_settle?: boolean | null;
             /** Format: int64 */

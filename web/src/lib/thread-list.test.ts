@@ -9,12 +9,24 @@ const DAY = 86_400_000;
 const t = (over: Parameters<typeof thread>[0]) => thread({ last_activity_at: ago(60_000), ...over }).thread;
 
 describe("sections", () => {
-  test("snoozed before settled before pinned before working", () => {
+  test("snoozed before settled before pinned before active, running or not", () => {
     expect(sectionOf(t({ snoozed_until: later(DAY), settled_at: ago(1), pinned: true }), NOW, 7)).toBe("snoozed");
     expect(sectionOf(t({ settled_at: ago(1), pinned: true }), NOW, 7)).toBe("settled");
     expect(sectionOf(t({ pinned: true, status: "running" }), NOW, 7)).toBe("pinned");
-    expect(sectionOf(t({ status: "running" }), NOW, 7)).toBe("working");
+    expect(sectionOf(t({ status: "running" }), NOW, 7)).toBe("active");
     expect(sectionOf(t({}), NOW, 7)).toBe("active");
+  });
+
+  test("active threads keep your order: unmoved ones first, newest first, then yours; activity moves none", () => {
+    const ids = (ts: ReturnType<typeof t>[]) => shelve(ts, NOW, 7).active.map((x) => x.id);
+    expect(
+      ids([
+        t({ id: "moved-2", active_order: 2, last_activity_at: ago(1_000) }),
+        t({ id: "old", created_at: ago(DAY) }),
+        t({ id: "moved-0", active_order: 0, status: "running" }),
+        t({ id: "new", created_at: ago(1_000), last_activity_at: ago(DAY) }),
+      ]),
+    ).toEqual(["new", "old", "moved-0", "moved-2"]);
   });
 
   test("a snoozed thread that needs you or failed shows again", () => {
@@ -35,7 +47,7 @@ describe("sections", () => {
     expect(sectionOf(t({ ...idle, snoozed_until: ago(DAY) }), NOW, 7)).toBe("active");
   });
 
-  test("shelves sort pins by their order, the rest by latest activity, snoozes by wake", () => {
+  test("shelves sort pins by their order, not the rest by activity, snoozes by wake", () => {
     const s = shelve(
       [
         t({ id: "a", last_activity_at: ago(5_000) }),
@@ -49,7 +61,7 @@ describe("sections", () => {
       7,
     );
     expect(s.pinned.map((x) => x.id)).toEqual(["p1", "p2"]);
-    expect(s.active.map((x) => x.id)).toEqual(["b", "a"]);
+    expect(s.active.map((x) => x.id)).toEqual(["a", "b"]);
     expect(s.snoozed.map((x) => x.id)).toEqual(["z1", "z2"]);
   });
 });

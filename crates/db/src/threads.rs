@@ -1087,6 +1087,7 @@ pub struct UserState {
     pub thread_id: Uuid,
     pub pinned_at: Option<OffsetDateTime>,
     pub pin_order: Option<i64>,
+    pub active_order: Option<i64>,
     pub settled_at: Option<OffsetDateTime>,
     pub unsettled_at: Option<OffsetDateTime>,
     pub snoozed_until: Option<OffsetDateTime>,
@@ -1104,7 +1105,7 @@ impl UserState {
     }
 }
 
-const USER_STATE: &str = "thread_id, pinned_at, pin_order, settled_at, unsettled_at, snoozed_until, auto_settle, last_seen_entry";
+const USER_STATE: &str = "thread_id, pinned_at, pin_order, active_order, settled_at, unsettled_at, snoozed_until, auto_settle, last_seen_entry";
 
 /// `user`'s state of those of `threads` that have one.
 pub async fn user_states(
@@ -1128,6 +1129,8 @@ pub struct StateChange {
     /// Pin it (after their other pins, unless `pin_order` says where), or unpin it.
     pub pinned: Option<bool>,
     pub pin_order: Option<i64>,
+    /// Where among their active threads, lowest first.
+    pub active_order: Option<i64>,
     /// Settle it, which wakes it; or un-settle it, which keeps it from
     /// settling by itself until its next activity.
     pub settled: Option<bool>,
@@ -1164,6 +1167,7 @@ pub async fn set_user_state(
              when $3 and s.pinned_at is null then (select coalesce(max(o.pin_order), 0) + 1 \
                from threads.thread_user_state o where o.user_id = $1 and o.pinned_at is not null) \
              else s.pin_order end, \
+           active_order = coalesce($10::bigint, s.active_order), \
            settled_at = case when $5::boolean then now() when not $5 or $6::timestamptz is not null then null \
              else s.settled_at end, \
            unsettled_at = case when $5 then null when not $5 then now() else s.unsettled_at end, \
@@ -1190,6 +1194,7 @@ pub async fn set_user_state(
     .bind(change.snoozed_until.is_some())
     .bind(change.auto_settle)
     .bind(change.seen)
+    .bind(change.active_order)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

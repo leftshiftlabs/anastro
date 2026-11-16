@@ -75,6 +75,10 @@ pub struct Thread {
     pub pinned: bool,
     /// Where among your pins, lowest first.
     pub pin_order: Option<i64>,
+    /// Where among your active threads, lowest first; none until you move
+    /// it, which lists it before those you moved, newest first.
+    #[serde(default)]
+    pub active_order: Option<i64>,
     /// When you settled it, until its next activity.
     #[serde(with = "time::serde::rfc3339::option")]
     pub settled_at: Option<OffsetDateTime>,
@@ -129,6 +133,8 @@ pub struct UpdateThreadState {
     /// unpin it.
     pub pinned: Option<bool>,
     pub pin_order: Option<i64>,
+    /// Where among your active threads, lowest first.
+    pub active_order: Option<i64>,
     /// Settle it, which wakes it; or un-settle it.
     pub settled: Option<bool>,
     /// Snooze it until then, which un-settles it; `null` wakes it.

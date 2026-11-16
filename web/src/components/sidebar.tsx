@@ -438,10 +438,6 @@ function useNow(threads: Thread[]): number {
   return now;
 }
 
-const SHELVES: { shelf: Shelf; label: string }[] = [
-  { shelf: "working", label: "Working" },
-  { shelf: "snoozed", label: "Snoozed" },
-];
 
 /**
  * The thread on screen as the list has it: a sub-agent isn't listed, so its
@@ -500,14 +496,13 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
   // The one-off threads show while you're in them; each project's while its folder is open, and closed, the thread you're on.
   const groups: Folder[] = [...(project?.one_off_for ? [project] : []), ...projects].map((p) => {
     const mine = (ts: Thread[]) => ts.filter((t) => t.project === p.id);
-    const sh = { pinned: mine(allShelves.pinned), active: mine(allShelves.active), working: mine(allShelves.working), snoozed: mine(allShelves.snoozed) };
+    const sh = { pinned: mine(allShelves.pinned), active: mine(allShelves.active), snoozed: mine(allShelves.snoozed) };
     const isOpen = !!p.one_off_for || (folders[p.id] ?? true);
     const keep = (ts: Thread[]) => (isOpen ? ts : ts.filter((t) => t.id === threadId));
     const as = (section: Section) => (thread: Thread) => ({ thread, section });
     const rows = [
       ...keep(sh.pinned).map(as("pinned")),
       ...keep(sh.active).map(as("active")),
-      ...keep(shown("working", sh.working)).map(as("working")),
       ...keep(shown("snoozed", sh.snoozed)).map(as("snoozed")),
     ];
     return { project: p, open: isOpen, shelves: sh, rows, query: queries[scopedProjects.findIndex((x) => x.id === p.id)] };
@@ -518,7 +513,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
   ];
   const ids = order.map((r) => r.thread.id);
   const listed = listItems(
-    groups.filter((g) => g.open).map((g) => ({ project: g.project.id, rows: g.rows, working: g.shelves.working.length > 0, snoozed: g.shelves.snoozed.length > 0 })),
+    groups.filter((g) => g.open).map((g) => ({ project: g.project.id, rows: g.rows, snoozed: g.shelves.snoozed.length > 0 })),
     settledRows,
   );
   const inList = new Set(listed.flatMap((i) => (i.kind === "thread" ? [i.id] : [])));
@@ -543,6 +538,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
   // them, and out of the list onto the chat to mention them.
   const sectionOf = (id: string) => order.find((r) => r.thread.id === id)?.section;
   const pinsOf = (pid: string | null) => allShelves.pinned.filter((t) => t.project === pid);
+  const activeOf = (pid: string | null) => allShelves.active.filter((t) => t.project === pid);
   const valid = (activeId: string, overId: string) => {
     const t = list.find((x) => x.id === activeId);
     const from = sectionOf(activeId);
@@ -550,17 +546,17 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
     if (!t || !from || !target) return false;
     // A thread stays in its own project's folder.
     if (target.section !== "settled" && t.project !== target.project) return false;
-    return planDrop(t, from, target, pinsOf(target.project)) !== null;
+    return planDrop(t, from, target, pinsOf(target.project), activeOf(target.project)) !== null;
   };
   const drop = (activeId: string, overId: string) => {
     const t = list.find((x) => x.id === activeId);
     const from = sectionOf(activeId);
     const target = dropTarget(listed, activeId, overId);
     if (!t || !from || !target || !valid(activeId, overId)) return;
-    const plan = planDrop(t, from, target, pinsOf(target.project))!;
-    for (const { id, pin_order } of plan.renumber) {
+    const plan = planDrop(t, from, target, pinsOf(target.project), activeOf(target.project))!;
+    for (const { id, patch } of plan.renumber) {
       const x = list.find((y) => y.id === id);
-      if (x) void patchThread(qc, cached(qc, x), { pinned: true, pin_order }).catch((e) => notify(`Failed to reorder pinned threads: ${errorMessage(e)}`));
+      if (x) void patchThread(qc, cached(qc, x), patch).catch((e) => notify(`Failed to reorder threads: ${errorMessage(e)}`));
     }
     if (plan.patch) void actions.change([t], plan.patch);
   };
@@ -584,7 +580,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
     out.current = start && rect ? chatDrop(mentions(id), start, { left: rect.left, right: rect.right }) : null;
     const sel = useThreadSelection.getState().ids;
     const t = list.find((x) => x.id === id);
-    const target = from === "working" || from === "snoozed" ? null : from;
+    const target = from === "snoozed" ? null : from;
     setDrag({ id, from, target, targetProject: target && target !== "settled" ? (t?.project ?? null) : null, out: false, count: sel.includes(id) ? sel.length : 1 });
   };
   const onDragMove = (_e: DragMoveEvent) => {
@@ -773,7 +769,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
           ...g.rows.filter((r) => r.section === "active").map(renderRow),
         ]}
         {query?.data?.length === 0 && <li className="py-1 ps-9 text-xs text-sidebar-muted-foreground">No threads yet</li>}
-        {SHELVES.map(({ shelf, label }) => renderShelf(shelf, label, g))}
+        {renderShelf("snoozed", "Snoozed", g)}
       </ul>
     );
   };
@@ -792,7 +788,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
       onDragEnd={onDragEnd}
       onDragCancel={onDragCancel}
     >
-      <SortableContext items={listed.map(itemId)} strategy={drag?.out || drag?.from === "working" ? stationary : verticalListSortingStrategy}>
+      <SortableContext items={listed.map(itemId)} strategy={drag?.out ? stationary : verticalListSortingStrategy}>
       <ul className="mb-3 space-y-0.5">
         <li>
           <Link to="/one-off" className={cn(row, "h-8 max-md:h-11 text-sm font-medium")}>
@@ -854,7 +850,7 @@ type Drag = { id: string; from: Section; target: DropSection | null; targetProje
 type Folder = {
   project: Project;
   open: boolean;
-  shelves: Record<"pinned" | "active" | "working" | "snoozed", Thread[]>;
+  shelves: Record<"pinned" | "active" | "snoozed", Thread[]>;
   rows: { thread: Thread; section: Section }[];
   query: ReturnType<typeof useQueries<ReturnType<typeof threadsQuery>[]>>[number] | undefined;
 };

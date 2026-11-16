@@ -386,6 +386,7 @@ pub(super) fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
         latest_entry: t.latest_entry,
         pinned: false,
         pin_order: None,
+        active_order: None,
         settled_at: None,
         unsettled_at: None,
         snoozed_until: None,
@@ -405,6 +406,7 @@ pub(super) fn with_state(t: Thread, s: &db_threads::UserState) -> Thread {
     Thread {
         pinned: s.pinned_at.is_some(),
         pin_order: s.pin_order.filter(|_| s.pinned_at.is_some()),
+        active_order: s.active_order,
         settled_at: since(s.settled_at),
         unsettled_at: since(s.unsettled_at),
         snoozed_until: s.snoozed_until,
@@ -1253,6 +1255,7 @@ async fn update_thread_state(
         &db_threads::StateChange {
             pinned: req.pinned,
             pin_order: req.pin_order,
+            active_order: req.active_order,
             settled: req.settled,
             snoozed_until: req.snoozed_until,
             auto_settle: req.auto_settle,

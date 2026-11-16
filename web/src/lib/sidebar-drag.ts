@@ -1,7 +1,8 @@
 // T3 Code's sidebar drag (MIT; see THIRD_PARTY_NOTICES.md): Sidebar.logic.ts's
 // list items, drop targets and drop plans, and Sidebar.drag.ts's collision
 // detection, for one sortable list of the sidebar's sections. A row dropped in
-// another section changes it: pinned, unpinned, settled, un-settled or woken.
+// another section changes it: pinned, unpinned, settled, un-settled or woken;
+// moved among a folder's pins or active rows, it takes its place there.
 import { closestCenter, type CollisionDetection } from "@dnd-kit/core";
 import type { Thread } from "@/api/types";
 import type { ThreadPatch } from "./thread-actions";
@@ -11,7 +12,6 @@ export type Marker =
   | "pinned-header"
   | "pinned-divider"
   | "active-placeholder"
-  | "working-header"
   | "snoozed-header"
   | "settled-header"
   | "settled-placeholder";
@@ -23,17 +23,17 @@ const MARKER = "sidebar-marker-";
 export const markerId = (m: Marker, project?: string) => `${MARKER}${project ? `${project}:` : ""}${m}`;
 export const itemId = (i: ListItem) => (i.kind === "thread" ? i.id : markerId(i.marker, i.project));
 
-/** The sections a drop can change a thread to; working and snoozed only come from the thread's own state. */
+/** The sections a drop can change a thread to; snoozed only comes from snoozing it. */
 export type DropSection = "pinned" | "active" | "settled";
 
-/** Where a row lands: the section, the project folder it's in (null on the settled shelf), and that folder's pins then. */
-export type DropTarget = { section: DropSection; project: string | null; pinnedOrder: string[] };
+/** Where a row lands: the section, the project folder it's in (null on the settled shelf), and that folder's pins and active rows then. */
+export type DropTarget = { section: DropSection; project: string | null; pinnedOrder: string[]; activeOrder: string[] };
 
 /** What a row says while dragged, the change a drop there makes (T3 Code's SidebarDropVerb). */
 export type DropVerb = "pin" | "unpin" | "settle" | "unsettle" | "wake";
 
-/** An open project folder's rows, and which of its shelves it shows. */
-export type Group = { project: string; rows: { thread: Thread; section: Section }[]; working: boolean; snoozed: boolean };
+/** An open project folder's rows, and whether it shows its Snoozed shelf. */
+export type Group = { project: string; rows: { thread: Thread; section: Section }[]; snoozed: boolean };
 
 /** The list as the sidebar lays it out, markers between each folder's sections, the settled shelf last (T3 Code's sidebarListItems). */
 export function listItems(groups: Group[], settled: Thread[]): ListItem[] {
@@ -42,7 +42,6 @@ export function listItems(groups: Group[], settled: Thread[]): ListItem[] {
     const of = (s: Section): ListItem[] => g.rows.filter((r) => r.section === s).map((r) => ({ kind: "thread", id: r.thread.id, section: s }));
     const m = (marker: Marker): ListItem => ({ kind: "marker", marker, project: g.project });
     out.push(m("pinned-header"), ...of("pinned"), m("pinned-divider"), m("active-placeholder"), ...of("active"));
-    if (g.working) out.push(m("working-header"), ...of("working"));
     if (g.snoozed) out.push(m("snoozed-header"), ...of("snoozed"));
   }
   out.push(
@@ -62,7 +61,6 @@ function placeAt(items: readonly ListItem[], index: number): { section: Section;
       section = "pinned";
       project = item.project ?? null;
     } else if (item.marker === "pinned-divider") section = "active";
-    else if (item.marker === "working-header") section = "working";
     else if (item.marker === "snoozed-header") section = "snoozed";
     else if (item.marker === "settled-header") {
       section = "settled";
@@ -72,7 +70,7 @@ function placeAt(items: readonly ListItem[], index: number): { section: Section;
   return { section, project };
 }
 
-/** Where the dragged row lands with `over` under it, and its folder's pins then; null where it can't (T3 Code's resolveSidebarDropTarget). */
+/** Where the dragged row lands with `over` under it, and its folder's rows then; null where it can't (T3 Code's resolveSidebarDropTarget). */
 export function dropTarget(items: readonly ListItem[], activeId: string, overId: string): DropTarget | null {
   const from = items.findIndex((i) => itemId(i) === activeId);
   const to = items.findIndex((i) => itemId(i) === overId);
@@ -83,16 +81,19 @@ export function dropTarget(items: readonly ListItem[], activeId: string, overId:
   const at = over.kind === "marker" && over.marker === "pinned-header" && from > to ? to + 1 : to;
   moved.splice(at, 0, items[from]);
   const { section, project } = placeAt(moved, at);
-  if (section === "working" || section === "snoozed") return null;
-  const pinnedOrder: string[] = [];
-  if (project !== null) {
-    const header = moved.findIndex((i) => i.kind === "marker" && i.marker === "pinned-header" && i.project === project);
-    for (const item of moved.slice(header + 1)) {
+  if (section === "snoozed") return null;
+  // The rows after a folder's marker, up to the next one.
+  const after = (marker: Marker): string[] => {
+    const out: string[] = [];
+    if (project === null) return out;
+    const start = moved.findIndex((i) => i.kind === "marker" && i.marker === marker && i.project === project);
+    for (const item of moved.slice(start + 1)) {
       if (item.kind === "marker") break;
-      pinnedOrder.push(item.id);
+      out.push(item.id);
     }
-  }
-  return { section, project, pinnedOrder };
+    return out;
+  };
+  return { section, project, pinnedOrder: after("pinned-header"), activeOrder: after("active-placeholder") };
 }
 
 export function dropVerb(from: Section, to: DropSection | null): DropVerb | null {
@@ -106,37 +107,41 @@ export function dropVerb(from: Section, to: DropSection | null): DropVerb | null
 }
 
 /**
- * What a drop changes: the dragged thread's patch, offered to undo, and the pins
- * renumbered around it. Null for nothing. The active list is by time, so a
- * row moved within it stays; a working row only drags out, as a mention.
+ * What a drop changes: the dragged thread's patch, offered to undo, and the
+ * other rows of the section it lands in renumbered around it. Null for nothing.
  */
 export function planDrop(
   thread: Pick<Thread, "id" | "pinned">,
   from: Section,
   target: DropTarget,
   pins: readonly Pick<Thread, "id" | "pinned" | "pin_order">[],
-): { patch: ThreadPatch | null; renumber: { id: string; pin_order: number }[] } | null {
-  if (from === "working") return null;
+  actives: readonly Pick<Thread, "id" | "active_order">[],
+): { patch: ThreadPatch | null; renumber: { id: string; patch: ThreadPatch }[] } | null {
   const wake: ThreadPatch = from === "snoozed" ? { snoozed_until: null } : from === "settled" ? { settled: false } : {};
   if (target.section === "settled") {
     return from === "settled" ? null : { patch: { settled: true, ...(thread.pinned ? { pinned: false } : {}) }, renumber: [] };
   }
-  if (target.section === "active") {
-    if (from === "active") return null;
-    return { patch: from === "pinned" ? { pinned: false } : wake, renumber: [] };
-  }
-  const order = target.pinnedOrder;
-  const current = pins.map((p) => p.id);
-  if (from === "pinned" && order.length === current.length && order.every((id, i) => id === current[i])) return null;
-  const byId = new Map(pins.map((p) => [p.id, p]));
-  const renumber: { id: string; pin_order: number }[] = [];
+  const pinning = target.section === "pinned";
+  const order = pinning ? target.pinnedOrder : target.activeOrder;
+  const current = (pinning ? pins : actives).map((p) => p.id);
+  if (from === target.section && order.length === current.length && order.every((id, i) => id === current[i])) return null;
+  const into: ThreadPatch = !pinning && from === "pinned" ? { pinned: false } : wake;
+  const pinsById = new Map(pins.map((p) => [p.id, p]));
+  const activesById = new Map(actives.map((p) => [p.id, p]));
+  const placed = (id: string, i: number) => {
+    if (!pinning) {
+      const a = activesById.get(id);
+      return !a || a.active_order === i;
+    }
+    const p = pinsById.get(id);
+    return !p || (p.pinned && p.pin_order === i);
+  };
+  const renumber: { id: string; patch: ThreadPatch }[] = [];
   let patch: ThreadPatch | null = null;
   for (const [i, id] of order.entries()) {
-    if (id === thread.id && from !== "pinned") patch = { pinned: true, pin_order: i, ...wake };
-    else {
-      const p = byId.get(id);
-      if (p && !(p.pinned && p.pin_order === i)) renumber.push({ id, pin_order: i });
-    }
+    const at: ThreadPatch = pinning ? { pinned: true, pin_order: i } : { active_order: i };
+    if (id === thread.id && from !== target.section) patch = { ...at, ...into };
+    else if (!placed(id, i)) renumber.push({ id, patch: at });
   }
   return { patch, renumber };
 }

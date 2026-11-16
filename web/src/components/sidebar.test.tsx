@@ -229,6 +229,7 @@ function threadsApi(list: ReturnType<typeof thread>["thread"][], extra: Record<s
         const n = { ...t };
         if (body.pinned !== undefined) Object.assign(n, { pinned: body.pinned, pin_order: body.pinned ? ((body.pin_order as number) ?? 9) : null });
         else if (body.pin_order !== undefined) n.pin_order = body.pin_order as number;
+        if (body.active_order != null) n.active_order = body.active_order as number;
         if (body.settled === true) Object.assign(n, { settled_at: new Date().toISOString(), snoozed_until: null });
         if (body.settled === false) Object.assign(n, { settled_at: null, unsettled_at: new Date().toISOString() });
         if ("snoozed_until" in body) n.snoozed_until = body.snoozed_until as string | null;
@@ -240,7 +241,7 @@ function threadsApi(list: ReturnType<typeof thread>["thread"][], extra: Record<s
   });
 }
 
-test("shelves pinned threads first, then the active ones, then Working, Snoozed and Settled, closed until opened", async () => {
+test("shelves pinned threads first, then the active ones (running ones too), then Snoozed and Settled, closed until opened", async () => {
   const settled = Array.from({ length: 12 }, (_, i) => thread({ id: `s${i}`, title: `Old ${i}:`, last_activity_at: daysAgo(10 + i) }).thread);
   threadsApi([
     thread({ id: "a", title: "Active one" }).thread,
@@ -255,11 +256,15 @@ test("shelves pinned threads first, then the active ones, then Working, Snoozed 
   const list = await within(nav).findByRole("list", { name: "api-server threads" });
   await within(list).findByRole("link", { name: /Pinned one/ });
   const titles = () => within(list).getAllByRole("link").map((l) => l.textContent);
-  expect(titles()).toEqual([expect.stringMatching(/^Pinned one/), expect.stringMatching(/^Active one/), expect.stringMatching(/^Done one.*Done$/)]);
+  expect(titles()).toEqual([
+    expect.stringMatching(/^Pinned one/),
+    expect.stringMatching(/^Active one/),
+    expect.stringMatching(/^Done one.*Done$/),
+    expect.stringMatching(/^Working one.*Working$/),
+  ]);
   expect(within(list).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
+  expect(within(list).queryByRole("button", { name: /^Working\s*\d/ })).not.toBeInTheDocument();
 
-  fireEvent.click(within(list).getByRole("button", { name: /Working\s*1/ }));
-  expect(await within(list).findByRole("link", { name: /Working one.*Working/ })).toBeInTheDocument();
   fireEvent.click(within(list).getByRole("button", { name: /Snoozed\s*1/ }));
   expect(await within(list).findByRole("link", { name: /Snoozed one.*3h/ })).toBeInTheDocument();
   // Idle 7 days, a thread settles; the shelf shows 10, then more.
@@ -452,30 +457,44 @@ test("a row dragged into another section pins, unpins or settles it, and says so
     await waitFor(() => expect(within(nav).queryByTestId("sidebar-marker-settled-header")).not.toBeInTheDocument());
     // Back down past the Active label, onto the empty Active list: unpinned.
     await dragBy(within(nav).getByRole("link", { name: /Pinned one/ }), 72);
-    await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/state").map((c) => c.body)).toContainEqual({ pinned: false }));
+    await waitFor(() => expect(api.find("PATCH", "/v1/threads/t1/state").map((c) => c.body)).toContainEqual({ active_order: 0, pinned: false }));
   } finally {
     spy.mockRestore();
   }
 });
 
-test("a row dragged onto the settled shelf settles; a working one stays", async () => {
-  useUi.setState({ shelves: { working: true, snoozed: false, settled: false } });
-  const api = threadsApi([
-    thread({ id: "t1", title: "Busy one", status: "running" }).thread,
-    thread({ id: "t2", title: "Idle one" }).thread,
-  ]);
+test("a row dragged onto the settled shelf settles", async () => {
+  const api = threadsApi([thread({ id: "t2", title: "Idle one" }).thread]);
   renderApp("/projects/p1");
   const nav = await screen.findByRole("complementary", { name: "Navigation" });
   const idle = await within(nav).findByRole("link", { name: /Idle one/ });
   const spy = layOut(nav);
   try {
-    await dragBy(within(nav).getByRole("link", { name: /Busy one/ }), 400);
-    expect(api.find("PATCH", "/v1/threads/t1/state")).toHaveLength(0);
     await dragBy(idle, 400);
   } finally {
     spy.mockRestore();
   }
   await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[0]?.body).toEqual({ settled: true }));
+});
+
+test("active rows, running ones too, reorder by dragging one past another", async () => {
+  const api = threadsApi([
+    thread({ id: "t1", title: "Idle one" }).thread,
+    thread({ id: "t2", title: "Busy one", status: "running" }).thread,
+  ]);
+  renderApp("/projects/p1");
+  const nav = await screen.findByRole("complementary", { name: "Navigation" });
+  const busy = await within(nav).findByRole("link", { name: /Busy one.*Working/ });
+  const spy = layOut(nav);
+  try {
+    await dragBy(busy, -36);
+  } finally {
+    spy.mockRestore();
+  }
+  await waitFor(() => expect(api.find("PATCH", "/v1/threads/t2/state")[0]?.body).toEqual({ active_order: 0 }));
+  expect(api.find("PATCH", "/v1/threads/t1/state")[0]?.body).toEqual({ active_order: 1 });
+  const titles = within(nav).getAllByRole("link", { name: /one/ }).map((l) => l.textContent);
+  expect(titles).toEqual([expect.stringMatching(/^Busy one/), expect.stringMatching(/^Idle one/)]);
 });
 
 test("a row dragged out of the list onto the chat goes in as a mention", async () => {
