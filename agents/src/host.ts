@@ -50,7 +50,7 @@ import { BROWSER_PROMPT, Browsers, browserTools } from "./browser";
 import { HTML_PROMPT, htmlTools } from "./html";
 import type { Socket } from "./cdp";
 import { pullRequestTools } from "./pulls";
-import { notesTools } from "./notes";
+import { notesState, notesTools, type NotesState } from "./notes";
 import { subagentTools, SUBAGENTS_PROMPT } from "./subagents";
 import { todoTools, TodosDoc, type Todos, type TodosState } from "./todos";
 import { handoffText } from "./handoff";
@@ -231,6 +231,7 @@ class OpenSession {
   mcpAt = 0;
   /** Each project's GitHub repositories, refreshed with the MCP tools. */
   repos = new Map<string, { repo: string; write: boolean }[]>();
+  notes = new Map<string, NotesState | undefined>();
 
   constructor(
     readonly id: string,
@@ -394,7 +395,7 @@ export class Host {
     registry.install(todoTools());
     registry.install(pullRequestTools(deps));
     registry.install(subagentTools(deps));
-    registry.install(notesTools(deps));
+    registry.install(notesTools(deps, (project) => session.notes.get(project)));
     registry.install(
       defineExtension({
         name: "anastro",
@@ -484,7 +485,12 @@ export class Host {
         where r.project_id = any(${projects}::uuid[]) and i.removed_at is null and i.suspended_at is null
         order by r.repo`;
     session.repos = new Map(projects.map((p) => [p, repos.filter((r) => r.project_id === p).map(({ repo, write }) => ({ repo, write }))]));
-    const list = await listTools(threads.map((r) => ({ thread: r.thread_id, cluster: this.opts.cluster(r.thread_id) })));
+    // Read as one of the project's threads: a thread's token is what notes turned off for agents refuse.
+    const [notes, list] = await Promise.all([
+      Promise.all(projects.map(async (p) => [p, await notesState(session.deps, threads.find((r) => r.project_id === p)!.thread_id, p)] as const)),
+      listTools(threads.map((r) => ({ thread: r.thread_id, cluster: this.opts.cluster(r.thread_id) }))),
+    ]);
+    session.notes = new Map(notes);
     const key = toolsKey(list);
     if (key === session.mcpKey) return;
     session.mcpKey = key;

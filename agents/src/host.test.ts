@@ -1060,6 +1060,28 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(fake.calls.find((c) => c.path === `/v1/projects/${PROJECT}/notes`)!.headers.authorization).toBe(`Bearer token-${thread}`);
   });
 
+  it("tells the agent when the notes are off or empty, so it needn't call for them", async () => {
+    const prompts: Record<string, string> = {};
+    for (const [name, notes] of [
+      ["off", { text: "# Plan", agent_access: false }],
+      ["empty", { text: "  \n", agent_access: true }],
+      ["some", { text: "# Plan", agent_access: true }],
+    ] as const) {
+      const thread = crypto.randomUUID();
+      const fake = new FakeAnastrod();
+      fake.notes = { ...notes };
+      const h = host(fake, new Map([[thread, [(context) => {
+        prompts[name] = JSON.stringify(context.messages);
+        return fauxAssistantMessage("done");
+      }]]]));
+      await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi" });
+      await settled(h, thread);
+    }
+    expect(prompts.off).toContain("notes are off for agents, so don't call project_notes");
+    expect(prompts.empty).toContain("notes are empty, so there's no need to call project_notes");
+    expect(prompts.some).not.toContain("call project_notes");
+  });
+
   it("streams a running command's output to whoever watches the thread, as it comes", async () => {
     const thread = crypto.randomUUID();
     const fake = new FakeAnastrod();
