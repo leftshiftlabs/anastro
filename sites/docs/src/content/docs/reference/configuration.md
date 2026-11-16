@@ -318,6 +318,21 @@ Credentials.
 | --- | --- | --- | --- |
 | `allow_private` | boolean | `false` | Let MCP servers, and the authorization servers they name, be at loopback, link-local, private and CGNAT addresses and the cluster's own networks, which `apid` otherwise refuses. For dev clusters. |
 
+## [push]
+
+`[push]`: notifications on people's phones.
+
+## [push.apns]
+
+`[push.apns]`: the operator's own APNs key, for the iOS app signed with their team and bundle ID. Without it phones get no notifications.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `team_id` | string | required | The Apple Developer team that signs the app (ten characters). |
+| `key_id` | string | required | The key's ID, as Certificates, Identifiers & Profiles → Keys shows it. |
+| `bundle_id` | string | required | The app's bundle ID, which pushes are addressed to. |
+| `key` | secret reference | required | The key itself, the `.p8` file's contents. |
+
 ## [git]
 
 | Key | Type | Default | Description |

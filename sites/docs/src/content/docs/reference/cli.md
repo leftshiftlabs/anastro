@@ -1692,6 +1692,7 @@ anastroctl account device [OPTIONS] <COMMAND>
 | [`link`](#anastroctl-account-device-link) | Print a one-time sign-in link for a new device of yours: for `anastroctl login --enroll`, the desktop app or a phone. It works once, within ten minutes. |
 | [`revoke`](#anastroctl-account-device-revoke) | Revoke one of your devices, by name or endpoint ID prefix. |
 | [`connect-phone`](#anastroctl-account-device-connect-phone) | Show a QR code that signs a phone's Anastro app in as you. |
+| [`test-push`](#anastroctl-account-device-test-push) | Send a test notification to each of your phones, to check the cluster's APNs key ([push.apns]) and that the app registered. |
 
 ## anastroctl account device id
 
@@ -1764,6 +1765,14 @@ anastroctl account device connect-phone [OPTIONS]
 | --- | --- |
 | `--name <NAME>` | What to call it among your devices. Default: `"Anastro app"`. |
 | `--link` | Print the code's anastro://enroll link instead, and don't wait. |
+
+## anastroctl account device test-push
+
+Send a test notification to each of your phones, to check the cluster's APNs key ([push.apns]) and that the app registered.
+
+```sh
+anastroctl account device test-push [OPTIONS]
+```
 
 ## anastroctl account key
 
