@@ -164,7 +164,7 @@ impl Settings {
         let active: ActiveConfig = session
             .call_node(Some(node), Method::GET, "/v1/config", None)
             .await?;
-        let cfg: Config = toml::from_str(&active.config)
+        let cfg: Config = anastro_config::from_stored(&active.config)
             .with_context(|| format!("{node}: reading the config it runs"))?;
         Self::of(&cfg)
     }

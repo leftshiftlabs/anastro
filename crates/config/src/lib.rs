@@ -302,6 +302,29 @@ fn parse(path: &Path, table: toml::Table) -> Result<Config, Error> {
     })
 }
 
+/// A config a node stored, or runs, signed by an earlier release: the
+/// settings since removed (`REMOVED`, and the `[api]` table they emptied)
+/// are dropped instead of refused, since the node, not the operator, wrote
+/// them. Its signature is over the text, so checking it is unaffected. The
+/// repo's own files still go through the strict `parse`.
+pub fn from_stored(text: &str) -> Result<Config, toml::de::Error> {
+    let mut table: toml::Table = toml::from_str(text)?;
+    for (key, _) in REMOVED {
+        let (section, field) = key.split_once('.').expect("section.field");
+        if let Some(toml::Value::Table(t)) = table.get_mut(section) {
+            t.remove(field);
+        }
+    }
+    if table
+        .get("api")
+        .and_then(toml::Value::as_table)
+        .is_some_and(toml::Table::is_empty)
+    {
+        table.remove("api");
+    }
+    Config::deserialize(table)
+}
+
 /// Deep-merge `over` into `base`; tables merge recursively, everything else replaces.
 pub fn merge(base: &mut toml::Table, over: toml::Table) {
     for (k, v) in over {

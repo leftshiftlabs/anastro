@@ -137,7 +137,7 @@ fn read_config_keys(
 ) -> anyhow::Result<anastro_iroh_transport::EndpointSet> {
     let signed: anastro_api_types::SignedConfig =
         serde_json::from_str(&std::fs::read_to_string(path)?)?;
-    let config: anastro_config::Config = toml::from_str(&signed.config)?;
+    let config: anastro_config::Config = anastro_config::from_stored(&signed.config)?;
     let issues = anastro_config::validate(&config);
     if !issues.is_empty() {
         anyhow::bail!(

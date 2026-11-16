@@ -710,3 +710,53 @@ fn cloudflare_tunnels_route_their_own_hostnames() {
     .unwrap();
     assert!(!anastro_config::required_secrets(&off).contains("cloudflare/tunnel_credentials"));
 }
+
+/// A config a release-20 node stored still loads after the upgrade, with the
+/// settings since removed dropped; the repo's own files still refuse them.
+#[test]
+fn configs_nodes_stored_before_removals_still_load() {
+    let repo = Repo::load(examples().join("single-node")).unwrap();
+    let node = repo.node_names().unwrap().remove(0);
+    let cfg = repo.node_config(&node).unwrap();
+    let mut stored: toml::Table = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+    let old: toml::Table = toml::from_str(
+        r#"
+        [api]
+        [auth]
+        passkeys = true
+        session_idle = "2h"
+        session_max = "7d"
+        step_up = "5m"
+        api_token_max_ttl = "90d"
+        trusted_proxies = []
+        oidc = []
+        [auth.cloudflare_access]
+        enabled = false
+        team_domain = ""
+        [cloudflare]
+        enabled = false
+        routes = []
+        healthz_watchdog = true
+        "#,
+    )
+    .unwrap();
+    anastro_config::merge(&mut stored, old);
+    let text = toml::to_string(&stored).unwrap();
+    assert!(
+        toml::from_str::<Config>(&text).is_err(),
+        "strict parsing refuses it"
+    );
+    let loaded = anastro_config::from_stored(&text).unwrap();
+    assert_eq!(loaded.cluster.id, cfg.cluster.id);
+
+    let dir = std::env::temp_dir().join(format!("anastro-removed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("anastro.toml"),
+        "[api]\npublic_hostname = \"a.example.com\"\n",
+    )
+    .unwrap();
+    let err = Repo::load(&dir).unwrap().cluster_config().unwrap_err();
+    assert!(err.to_string().contains("was removed"), "{err}");
+    std::fs::remove_dir_all(dir).ok();
+}

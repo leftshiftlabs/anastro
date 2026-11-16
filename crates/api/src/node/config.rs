@@ -74,7 +74,7 @@ impl ConfigStore {
                 serde_json::from_str::<SignedConfig>(&text)
                     .map_err(anyhow::Error::from)
                     .and_then(|signed| {
-                        let config: Config = toml::from_str(&signed.config)?;
+                        let config: Config = anastro_config::from_stored(&signed.config)?;
                         let issues = anastro_config::validate(&config);
                         if !issues.is_empty() {
                             anyhow::bail!(
@@ -642,7 +642,7 @@ pub(super) fn verify_signature(
 
 /// A valid config for `node` (any node when `None`).
 fn parse(signed: &SignedConfig, node: Option<&str>) -> Result<Config, ApiError> {
-    let config: Config = toml::from_str(&signed.config)
+    let config: Config = anastro_config::from_stored(&signed.config)
         .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
     let name = config.node.as_ref().map(|n| n.name.as_str());
     if name.is_none() || node.is_some_and(|n| Some(n) != name) {

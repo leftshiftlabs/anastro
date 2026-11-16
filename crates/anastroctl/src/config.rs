@@ -105,7 +105,7 @@ pub async fn plan(session: &Session, repo: &Repo, names: &[String]) -> anyhow::R
         let running: ActiveConfig = session
             .call_node(Some(&node.name), Method::GET, "/v1/config", None)
             .await?;
-        let running: anastro_config::Config = toml::from_str(&running.config)
+        let running: anastro_config::Config = anastro_config::from_stored(&running.config)
             .with_context(|| format!("{}'s running config", node.name))?;
         let cfg = repo.node_config(&node.name)?;
         let issues = anastro_config::validate(&cfg);
