@@ -267,13 +267,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     } else {
         // The config's operator keys get in whatever the database says, and
         // so does the bundle's recovery key (§18.3), which only recovers an admin.
-        let recovery = Enrolled::watch_file(
-            args.run_dir
-                .join(anastro_api::node::services::RECOVERY_KEY),
-        );
+        let recovery =
+            Enrolled::watch_file(args.run_dir.join(anastro_api::node::services::RECOVERY_KEY));
         Some(
             Enrolled::from_receiver(endpoints)
                 .union(Enrolled::from_receiver(store.operators()))
+                // And its deploy and plan keys (§4.4): the gate decides
+                // what each may call.
+                .union(Enrolled::from_receiver(store.deployers()))
+                .union(Enrolled::from_receiver(store.planners()))
                 .union(recovery),
         )
     };

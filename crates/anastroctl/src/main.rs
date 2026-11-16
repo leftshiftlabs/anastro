@@ -320,6 +320,21 @@ enum ClusterCmd {
         /// the ticket it prints on its console (§3.4).
         #[arg(long, value_name = "TICKET")]
         maintenance: Option<String>,
+        /// Sign with this deploy key instead of the operator key, as CI does
+        /// (§4.4): nodes take only upgrade and tuning changes it signs. Else
+        /// ANASTRO_DEPLOY_KEY, the key as hex.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["maintenance", "plan_key"])]
+        deploy_key: Option<PathBuf>,
+        /// With --dry-run: read the running configs with this plan key, which
+        /// signs nothing, for a plan on a pull request (§4.4). Else
+        /// ANASTRO_PLAN_KEY, the key as hex.
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "dry_run",
+            conflicts_with = "maintenance"
+        )]
+        plan_key: Option<PathBuf>,
     },
     /// Bring the cluster up from the config repo (§9.1).
     ///
@@ -374,6 +389,11 @@ enum ClusterCmd {
         /// than hold the rollout.
         #[arg(long)]
         allow_stop: bool,
+        /// Roll out with this deploy key instead of the operator key, as CI
+        /// does (§4.4); the release must still be signed by an operator key.
+        /// Else ANASTRO_DEPLOY_KEY, the key as hex.
+        #[arg(long, value_name = "FILE")]
+        deploy_key: Option<PathBuf>,
     },
     /// OS image releases (§9.3).
     Release {
@@ -786,6 +806,32 @@ enum KeyCmd {
     ///
     /// The identity is created if there isn't one.
     Age,
+    /// Print a deploy key's public half, for cluster.deploy_keys (§4.4).
+    ///
+    /// CI applies configs with it, changing only upgrades and tuning. The key
+    /// is created if there isn't one.
+    Deploy {
+        /// Where the key is (default: deploy.key next to the client file).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Print the key itself, as hex, for CI's secret store
+        /// (ANASTRO_DEPLOY_KEY).
+        #[arg(long)]
+        secret: bool,
+    },
+    /// Print a plan key's public half, for cluster.plan_keys (§4.4).
+    ///
+    /// It reads nodes' running configs for `apply --dry-run` plans, and signs
+    /// nothing. The key is created if there isn't one.
+    Plan {
+        /// Where the key is (default: plan.key next to the client file).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Print the key itself, as hex, for CI's secret store
+        /// (ANASTRO_PLAN_KEY).
+        #[arg(long)]
+        secret: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1294,13 +1340,33 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             dry_run,
             reboot,
             allow_stop,
+            deploy_key,
+            plan_key,
             ..
         } => {
             let repo = Repo::load(&ctx.dir)?;
-            let key = config::operator_key(&ctx.operator_key)?;
-            // Applying takes the operator key anyway, and nodes admit it as an
-            // admin: a cluster can be configured before anyone has logged in.
-            let session = ctx.open(true).await?;
+            // CI's keys (§4.4): a plan key only reads, for a plan; a deploy
+            // key signs within the deploy allowlist.
+            if dry_run && let Some(key) = config::ci_key(plan_key.as_deref(), "ANASTRO_PLAN_KEY")? {
+                let session =
+                    Session::open(&ctx.client_file, ctx.context(), As::Operator(Box::new(key)))
+                        .await?;
+                let result = config::plan(&session, &repo, &nodes).await;
+                session.close().await;
+                return Ok(exit(result?));
+            }
+            let key = match config::ci_key(deploy_key.as_deref(), "ANASTRO_DEPLOY_KEY")? {
+                Some(key) => key,
+                None => config::operator_key(&ctx.operator_key)?,
+            };
+            // Applying takes the signing key anyway, and nodes admit it: a
+            // cluster can be configured before anyone has logged in.
+            let session = Session::open(
+                &ctx.client_file,
+                ctx.context(),
+                As::Operator(Box::new(key.clone())),
+            )
+            .await?;
             let result =
                 config::apply(&session, &repo, &key, &nodes, dry_run, reboot, allow_stop).await;
             session.close().await;
@@ -1342,9 +1408,17 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             version,
             nodes,
             allow_stop,
+            deploy_key,
         } => {
-            // Upgrading takes an admin; the operator key is one on every node.
-            let session = ctx.open(true).await?;
+            // Upgrading takes an admin, which the operator key is on every
+            // node, or a deploy key, which may roll out signed releases.
+            let session = match config::ci_key(deploy_key.as_deref(), "ANASTRO_DEPLOY_KEY")? {
+                Some(key) => {
+                    Session::open(&ctx.client_file, ctx.context(), As::Operator(Box::new(key)))
+                        .await?
+                }
+                None => ctx.open(true).await?,
+            };
             let result = config::upgrade(&session, &nodes, &url, &version, allow_stop).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
@@ -1397,6 +1471,14 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                     config::load_or_create_operator_key(&ctx.operator_key)?.public()
                 ),
                 KeyCmd::Age => println!("{}", secrets::identity_recipient(&ctx.identity)?),
+                KeyCmd::Deploy { file, secret } => config::ci_key_command(
+                    &file.unwrap_or_else(|| ctx.client_file.with_file_name("deploy.key")),
+                    secret,
+                )?,
+                KeyCmd::Plan { file, secret } => config::ci_key_command(
+                    &file.unwrap_or_else(|| ctx.client_file.with_file_name("plan.key")),
+                    secret,
+                )?,
             }
             Ok(ExitCode::SUCCESS)
         }

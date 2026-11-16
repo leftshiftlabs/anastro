@@ -29,6 +29,8 @@ The cluster file. Only `[cluster]` is required.
 | `id` | string | required |  |
 | `control_plane` | array of string | required |  |
 | `operator_keys` | array of string | `[]` | Public keys (hex, as `anastroctl cluster key operator` prints them) whose signatures nodes accept on new configs. Checked against the config a node runs, so a config can rotate them. |
+| `deploy_keys` | array of string | `[]` | Public keys CI applies configs with: nodes accept a config one signs only if it changes nothing outside the built-in deploy allowlist (`apply::deploy_may_change`). They can't change these lists. |
+| `plan_keys` | array of string | `[]` | Public keys that may read nodes' running configs and status, for plans on pull requests. They can't sign anything. |
 
 ## [api]
 

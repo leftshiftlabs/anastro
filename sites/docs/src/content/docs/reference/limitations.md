@@ -59,10 +59,6 @@ has the long-term list, and each spec section ends with what's built so far.
 - **No self-service recovery codes.** A user who loses every device needs a recovery
   link from a cluster admin (`anastroctl org member recover <user>`).
 - **No single sign-on.** No OIDC, SAML or SCIM: people join by invite and sign in with devices.
-- **No deploy key for CI.** Applying config from CI on push needs an operator key today, which
-  can change anything. A deploy key limited to upgrades and tuning is planned; machine settings,
-  guest images and nodes stay with people (see
-  [who may change what](/operate/config-repo/#who-may-change-what)).
 - **No remote MCP server.** MCP clients reach Anastro only through `anastroctl mcp serve` on a
   signed-in device, so hosted clients (claude.ai, ChatGPT, cloud agents) can't use it. A public
   HTTPS endpoint with OAuth is planned as an option, off by default.

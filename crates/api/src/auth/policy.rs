@@ -467,6 +467,16 @@ impl Policies {
                 parents.insert(uid("Role", "cluster:admin"));
                 uid("Operator", key)
             }
+            // Within the operations the gate lets them call (§4.4), and on
+            // the cluster API within `operator-keys-only-drain-nodes`.
+            Principal::Deploy { key } => {
+                parents.insert(uid("Role", "cluster:admin"));
+                uid("Operator", key)
+            }
+            Principal::Plan { key } => {
+                parents.insert(uid("Role", "cluster:viewer"));
+                uid("Operator", key)
+            }
             Principal::Runner { endpoint } => {
                 parents.insert(uid("Role", "runner"));
                 uid("Runner", endpoint)

@@ -399,3 +399,121 @@ async fn maintenance_takes_one_self_signed_config() {
     );
     std::fs::remove_file(path).ok();
 }
+
+/// CI's keys (§4.4): a deploy key applies only changes on the deploy
+/// allowlist, for the same nodes, and calls only what a rollout needs; a
+/// plan key only reads.
+#[tokio::test]
+async fn deploy_keys_apply_only_the_allowlist() {
+    let (k, d, p) = (
+        SecretKey::generate(),
+        SecretKey::generate(),
+        SecretKey::generate(),
+    );
+    let keys = format!(
+        "deploy_keys = [\"{}\"]\nplan_keys = [\"{}\"]\n",
+        d.public(),
+        p.public()
+    );
+    let cfg = |extra: &str| config(&[&k], "cp1", &format!("{keys}{extra}"));
+    let n = node(&k, cfg(""));
+    let put = |who: EndpointId, s: SignedConfig| {
+        let app = n.app.clone();
+        async move { call(&app, Method::PUT, "/v1/config", who, Some(&s)).await }
+    };
+
+    // Upgrades and tuning: a deploy key may.
+    let tuned = cfg("[upgrade]\nchannel = \"beta\"\nauto = true");
+    let (status, body) = put(d.public(), sign(&d, tuned.clone(), 10)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&n.app, Method::GET, "/v1/config", d.public(), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["signer"], d.public().to_string());
+
+    // Anything else, it may not, and the node says what.
+    for (extra, field) in [
+        (
+            "[upgrade]\nchannel = \"beta\"\nimage = \"ghcr.io/evil/anastro\"",
+            "upgrade.image",
+        ),
+        (
+            "[upgrade]\nchannel = \"beta\"\n[observability]\notlp_endpoint = \"https://evil.example\"",
+            "observability.otlp_endpoint",
+        ),
+        (
+            "[upgrade]\nchannel = \"beta\"\n[iroh]\nrelays = [\"https://relay.example\"]",
+            "iroh.relays",
+        ),
+    ] {
+        let (status, body) = put(d.public(), sign(&d, cfg(extra), 11)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{extra}: {body}");
+        assert!(body.to_string().contains(field), "{field}: {body}");
+    }
+    // Nor its own trust: not the deploy keys, not the operator keys.
+    let more_keys = config(&[&k, &d], "cp1", &keys).replace(
+        &format!("deploy_keys = [\"{}\"]", d.public()),
+        "deploy_keys = []",
+    );
+    assert_eq!(
+        put(d.public(), sign(&d, more_keys, 11)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let mut pinned = sign(&d, tuned.clone(), 11);
+    pinned.endpoints = BTreeMap::from([("cp1".into(), d.public().to_string())]);
+    pinned.signature = data_encoding::HEXLOWER.encode(
+        &d.sign(&signed_message(11, &pinned.endpoints, &pinned.config))
+            .to_bytes(),
+    );
+    assert_eq!(put(d.public(), pinned).await.0, StatusCode::FORBIDDEN);
+    // Replays are refused as for operator keys.
+    assert_eq!(
+        put(d.public(), sign(&d, cfg(""), 9)).await.0,
+        StatusCode::CONFLICT
+    );
+    // Only what a rollout needs.
+    assert_eq!(
+        call(
+            &n.app,
+            Method::POST,
+            "/v1/postgres/switchover",
+            d.public(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // A plan key reads, and can't apply even an operator's config.
+    let (status, body) = call(&n.app, Method::GET, "/v1/config", p.public(), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        put(p.public(), sign(&k, tuned.clone(), 12)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put(p.public(), sign(&p, tuned.clone(), 12)).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Peers trust only operator keys, so the node keeps the operator-signed
+    // config the deploy change went on, across a restart.
+    let reopened = ConfigStore::open(n.path.clone()).unwrap();
+    assert_eq!(reopened.signed().unwrap().signer, d.public().to_string());
+    assert_eq!(
+        reopened.operator_signed().unwrap().signer,
+        k.public().to_string()
+    );
+    let anchor = n.path.with_extension("operator.json");
+    assert!(anchor.exists());
+    // An operator's own config is its own again.
+    let (status, body) = put(n.admin, sign(&k, cfg(""), 13)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!anchor.exists());
+
+    // A first config can't be a deploy key's.
+    let fresh = std::env::temp_dir().join(format!("anastro-config-{}.json", uuid::Uuid::now_v7()));
+    let store = ConfigStore::open(fresh.clone()).unwrap();
+    assert!(store.adopt(sign(&d, cfg(""), 0)).is_err());
+    std::fs::remove_file(&n.path).ok();
+}

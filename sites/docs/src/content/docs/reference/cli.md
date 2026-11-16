@@ -2587,6 +2587,8 @@ anastroctl cluster apply [OPTIONS]
 | `--reboot` | Take changes that need a reboot: each node reboots into its config, one at a time, and the rollout waits for it to come back. A node with a host agent is drained first, its machines live-moved to other hosts, and uncordoned once it's back. |
 | `--allow-stop` | With --reboot: a machine that can't live-move off a node moves gracefully, and one with no room anywhere is stopped (it resumes on next use), rather than hold the rollout. |
 | `--maintenance <TICKET>` | Give one node in maintenance mode its first config, reaching it by the ticket it prints on its console. |
+| `--deploy-key <FILE>` | Sign with this deploy key instead of the operator key, as CI does: nodes take only upgrade and tuning changes it signs. Else ANASTRO\_DEPLOY\_KEY, the key as hex. |
+| `--plan-key <FILE>` | With --dry-run: read the running configs with this plan key, which signs nothing, for a plan on a pull request. Else ANASTRO\_PLAN\_KEY, the key as hex. |
 
 ## anastroctl cluster bootstrap
 
@@ -2634,6 +2636,7 @@ anastroctl cluster upgrade [OPTIONS] --url <URL> --version <VERSION>
 | `--url <URL>` | Where the release is: a directory with anastro\_&lt;version&gt;.efi, anastro\_&lt;version&gt;.store.raw, SHA256SUMS and SHA256SUMS.sig (`anastroctl cluster release sign`). |
 | `-n, --node <NODES>` | Only these nodes (default: all in the context). |
 | `--allow-stop` | A machine that can't live-move off a node moves gracefully, and one with no room anywhere is stopped (it resumes on next use), rather than hold the rollout. |
+| `--deploy-key <FILE>` | Roll out with this deploy key instead of the operator key, as CI does; the release must still be signed by an operator key. Else ANASTRO\_DEPLOY\_KEY, the key as hex. |
 
 ## anastroctl cluster release
 
@@ -2694,6 +2697,8 @@ anastroctl cluster key [OPTIONS] <COMMAND>
 | --- | --- |
 | [`operator`](#anastroctl-cluster-key-operator) | Print the operator key's public half, for cluster.operator\_keys. |
 | [`age`](#anastroctl-cluster-key-age) | Print this age identity's recipient, for [secrets] recipients. |
+| [`deploy`](#anastroctl-cluster-key-deploy) | Print a deploy key's public half, for cluster.deploy\_keys. |
+| [`plan`](#anastroctl-cluster-key-plan) | Print a plan key's public half, for cluster.plan\_keys. |
 
 ## anastroctl cluster key operator
 
@@ -2714,6 +2719,36 @@ The identity is created if there isn't one.
 ```sh
 anastroctl cluster key age [OPTIONS]
 ```
+
+## anastroctl cluster key deploy
+
+Print a deploy key's public half, for cluster.deploy\_keys.
+
+CI applies configs with it, changing only upgrades and tuning. The key is created if there isn't one.
+
+```sh
+anastroctl cluster key deploy [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--file <FILE>` | Where the key is (default: deploy.key next to the client file). |
+| `--secret` | Print the key itself, as hex, for CI's secret store (ANASTRO\_DEPLOY\_KEY). |
+
+## anastroctl cluster key plan
+
+Print a plan key's public half, for cluster.plan\_keys.
+
+It reads nodes' running configs for `apply --dry-run` plans, and signs nothing. The key is created if there isn't one.
+
+```sh
+anastroctl cluster key plan [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--file <FILE>` | Where the key is (default: plan.key next to the client file). |
+| `--secret` | Print the key itself, as hex, for CI's secret store (ANASTRO\_PLAN\_KEY). |
 
 ## anastroctl cluster bundle
 

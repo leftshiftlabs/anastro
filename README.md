@@ -82,10 +82,11 @@ images cannot be signed or admitted as production upgrade releases.
 
 ## Who changes the cluster
 
-Every config a node runs is signed by an operator key, and people hold those keys. CI will be
-able to apply configs on push with a **deploy key** (not built yet), and it can change only
-upgrades and operational tuning: release channel, version and window, garbage collection,
-repacking, backup policy, observability and drain settings. Nodes refuse anything else it signs.
+Every config a node runs is signed by an operator key, and people hold those keys. CI applies
+configs on push with a **deploy key**, which can change only upgrades and operational tuning:
+release channel and window, download limits, garbage collection, repacking, leases, backup policy
+and drain settings. Nodes refuse anything else it signs. Pull requests get a plan from a **plan
+key**, which only reads.
 
 **Machines are managed by a person with an operator key**, never by CI. That covers machine
 settings, guest images and environments, threads and the agent runtime, and adding or changing

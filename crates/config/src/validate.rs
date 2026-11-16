@@ -61,6 +61,47 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         }
     }
 
+    for (field, keys) in [
+        ("deploy_keys", &cfg.cluster.deploy_keys),
+        ("plan_keys", &cfg.cluster.plan_keys),
+    ] {
+        for (i, key) in keys.iter().enumerate() {
+            let path = format!("cluster.{field}[{i}]");
+            if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                err(
+                    &path,
+                    format!("{key:?} is not a public key (64 hex characters)"),
+                );
+            } else if crate::insecure_operator_key(key) {
+                err(
+                    &path,
+                    "this publicly known test key cannot be trusted; generate a unique key".into(),
+                );
+            } else if cfg
+                .cluster
+                .operator_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(key))
+            {
+                err(
+                    &path,
+                    "this key is already an operator key; give CI a key of its own".into(),
+                );
+            }
+        }
+    }
+    if let Some(key) = cfg.cluster.deploy_keys.iter().find(|k| {
+        cfg.cluster
+            .plan_keys
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(k))
+    }) {
+        err(
+            "cluster.plan_keys",
+            format!("{key} is a deploy key too; a plan key can only read"),
+        );
+    }
+
     let store_refs = [
         (
             "backup.store",

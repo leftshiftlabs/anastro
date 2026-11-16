@@ -73,6 +73,8 @@ pub struct AppState {
     /// The node config's `cluster.operator_keys`, admitted to the host
     /// operations a rollout drains nodes with (§4.4, §9.6).
     pub operators: Option<tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet>>,
+    /// Its `cluster.deploy_keys`, admitted to the same operations (§4.4).
+    pub deployers: Option<tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet>>,
 }
 
 /// Follow the operator keys in `machined`'s signed config at `path`, as it
@@ -81,19 +83,33 @@ pub struct AppState {
 pub fn follow_operator_keys(
     path: PathBuf,
 ) -> tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet> {
-    let (tx, rx) = tokio::sync::watch::channel(read_operator_keys(&path).unwrap_or_default());
+    follow_config_keys(path, |c| &c.cluster.operator_keys)
+}
+
+/// The same for its deploy keys (§4.4), which `apid` admits as narrowly.
+pub fn follow_deploy_keys(
+    path: PathBuf,
+) -> tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet> {
+    follow_config_keys(path, |c| &c.cluster.deploy_keys)
+}
+
+fn follow_config_keys(
+    path: PathBuf,
+    which: fn(&anastro_config::Config) -> &Vec<String>,
+) -> tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet> {
+    let (tx, rx) = tokio::sync::watch::channel(read_config_keys(&path, which).unwrap_or_default());
     tokio::spawn(async move {
         let mut last = None;
         while !tx.is_closed() {
             let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             if stamp != last {
-                match read_operator_keys(&path) {
+                match read_config_keys(&path, which) {
                     Ok(keys) => {
                         tx.send_replace(keys);
                         last = stamp;
                     }
                     Err(e) => {
-                        tracing::warn!(path = %path.display(), error = %e, "reading the operator keys")
+                        tracing::warn!(path = %path.display(), error = %e, "reading the config's keys")
                     }
                 }
             }
@@ -110,8 +126,9 @@ fn operator_reload_interval() -> std::time::Duration {
     return std::time::Duration::from_secs(2);
 }
 
-fn read_operator_keys(
+fn read_config_keys(
     path: &std::path::Path,
+    which: fn(&anastro_config::Config) -> &Vec<String>,
 ) -> anyhow::Result<anastro_iroh_transport::EndpointSet> {
     let signed: anastro_api_types::SignedConfig =
         serde_json::from_str(&std::fs::read_to_string(path)?)?;
@@ -128,9 +145,7 @@ fn read_operator_keys(
         );
     }
     Ok(Arc::new(
-        config
-            .cluster
-            .operator_keys
+        which(&config)
             .iter()
             .filter(|key| !anastro_config::insecure_operator_key(key))
             .filter_map(|key| key.parse().ok())
@@ -155,6 +170,8 @@ pub fn node_app(state: node::NodeState, identities: auth::Identities) -> Router 
         audit: None,
         policies,
         operators: Some(state.config.operators()),
+        deployers: Some(state.config.deployers()),
+        planners: Some(state.config.planners()),
         settings: Default::default(),
     };
     router
@@ -172,6 +189,8 @@ pub fn maintenance_app(state: node::maintenance::Maintenance) -> Router {
         audit: None,
         policies,
         operators: None,
+        deployers: None,
+        planners: None,
         settings: Default::default(),
     };
     router
@@ -206,6 +225,8 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
         audit: state.db.clone(),
         policies,
         operators: state.operators.clone(),
+        deployers: state.deployers.clone(),
+        planners: None,
         settings: state.auth.clone(),
     };
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));

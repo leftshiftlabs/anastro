@@ -136,6 +136,15 @@ pub struct Cluster {
     /// node runs, so a config can rotate them.
     #[serde(default)]
     pub operator_keys: Vec<String>,
+    /// Public keys CI applies configs with (§4.4): nodes accept a config one
+    /// signs only if it changes nothing outside the built-in deploy
+    /// allowlist (`apply::deploy_may_change`). They can't change these lists.
+    #[serde(default)]
+    pub deploy_keys: Vec<String>,
+    /// Public keys that may read nodes' running configs and status, for
+    /// plans on pull requests (§4.4). They can't sign anything.
+    #[serde(default)]
+    pub plan_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -37,6 +37,8 @@ const MODES: &[(&str, Mode)] = &[
     ("cluster.name", Mode::Immutable),
     ("cluster.control_plane", Mode::Immutable),
     ("cluster.operator_keys", Mode::Live),
+    ("cluster.deploy_keys", Mode::Live),
+    ("cluster.plan_keys", Mode::Live),
     ("api", Mode::Live),
     ("cloudflare", Mode::Live),
     ("iroh.relays", Mode::Live),
@@ -114,6 +116,77 @@ fn listed(path: &str) -> Option<Mode> {
 
 pub fn mode(path: &str) -> Mode {
     listed(path).unwrap_or(Mode::Reboot)
+}
+
+/// What a deploy key may change (§4.4): fixed here, and changed only with a
+/// release. Each entry is a field, or a table whose fields it covers. A new
+/// config field is off the list until it's added on purpose:
+/// `deploy_fields_are_reviewed` fails until every field under these sections
+/// is in this list or in `DEPLOY_REFUSED`.
+pub const DEPLOY_FIELDS: &[&str] = &[
+    "upgrade.channel",
+    "upgrade.auto",
+    "upgrade.window",
+    "upgrade.download.max_artifact_bytes",
+    "upgrade.download.max_release_bytes",
+    "upgrade.download.max_manifest_bytes",
+    "upgrade.download.min_free_bytes",
+    "upgrade.download.connect_timeout",
+    "upgrade.download.first_byte_timeout",
+    "upgrade.download.idle_timeout",
+    "upgrade.download.total_timeout",
+    "upgrade.download.max_redirects",
+    "upgrade.download.max_concurrent",
+    "upgrade.download.max_headers",
+    "upgrade.download.max_header_bytes",
+    "filesystem.gc",
+    "filesystem.repack",
+    "filesystem.leases",
+    "backup.policy",
+    "machines.drain",
+];
+
+/// Fields in the deploy sections a deploy key may not change: where releases
+/// come from, and where telemetry goes (the OTLP endpoint receives the
+/// `otlp_headers` credentials and everything the cluster reports).
+pub const DEPLOY_REFUSED: &[&str] = &[
+    "upgrade.image",
+    "observability.otlp_endpoint",
+    "observability.otlp_headers",
+];
+
+/// The sections `DEPLOY_FIELDS` and `DEPLOY_REFUSED` decide between.
+pub const DEPLOY_SECTIONS: &[&str] = &[
+    "upgrade",
+    "filesystem.gc",
+    "filesystem.repack",
+    "filesystem.leases",
+    "backup.policy",
+    "machines.drain",
+    "observability",
+];
+
+fn covered(list: &[&str], path: &str) -> bool {
+    list.iter().any(|f| {
+        path == *f
+            || path
+                .strip_prefix(f)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// Whether a config signed by a deploy key may change `path` (a `diff` path).
+pub fn deploy_may_change(path: &str) -> bool {
+    !covered(DEPLOY_REFUSED, path) && covered(DEPLOY_FIELDS, path)
+}
+
+/// The changes a deploy key may not make: empty when one could sign them.
+pub fn deploy_refuses(changes: &[Change]) -> Vec<&str> {
+    changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .filter(|p| !deploy_may_change(p))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +380,53 @@ mod tests {
             missing.is_empty(),
             "config keys without an apply mode (add them to MODES): {missing:#?}"
         );
+    }
+
+    /// Every field under the deploy sections has been decided, one way or
+    /// the other: a new one fails here until someone says.
+    #[test]
+    fn deploy_fields_are_reviewed() {
+        let undecided: Vec<_> = schema_paths()
+            .into_iter()
+            .map(|p| p.replace(".*", ""))
+            .filter(|p| covered(DEPLOY_SECTIONS, p))
+            .filter(|p| !deploy_may_change(p) && !covered(DEPLOY_REFUSED, p))
+            .collect();
+        assert!(
+            undecided.is_empty(),
+            "decide whether a deploy key may change these (DEPLOY_FIELDS or DEPLOY_REFUSED): {undecided:#?}"
+        );
+    }
+
+    #[test]
+    fn deploy_keys_change_only_the_allowlist() {
+        for ok in [
+            "upgrade.channel",
+            "upgrade.download.max_redirects",
+            "filesystem.gc.interval",
+            "machines.drain.parallel",
+            "backup.policy.keep_daily",
+        ] {
+            assert!(deploy_may_change(ok), "{ok}");
+        }
+        for refused in [
+            "upgrade.image",
+            "upgrade",
+            "upgrade.new_field",
+            "observability.otlp_endpoint",
+            "observability.otlp_headers.authorization",
+            "cluster.operator_keys",
+            "cluster.deploy_keys",
+            "cluster.plan_keys",
+            "machines.image",
+            "machines.nix.substituters",
+            "machines.drainage",
+            "filesystem.store",
+            "node.roles",
+            "secrets.recipients",
+        ] {
+            assert!(!deploy_may_change(refused), "{refused}");
+        }
     }
 
     #[test]

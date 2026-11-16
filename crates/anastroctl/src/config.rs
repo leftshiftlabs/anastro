@@ -35,6 +35,112 @@ pub fn load_or_create_operator_key(path: &Path) -> anyhow::Result<SecretKey> {
     safe_operator_key(path, key)
 }
 
+/// A deploy or plan key for CI (§4.4): from `file` when given, else from the
+/// `env` variable, whose value is the key's 32 bytes in hex (what
+/// `cluster key deploy --secret` prints, for a CI secret store).
+pub fn ci_key(file: Option<&Path>, env: &str) -> anyhow::Result<Option<SecretKey>> {
+    let key = match (
+        file,
+        std::env::var(env).ok().filter(|v| !v.trim().is_empty()),
+    ) {
+        (Some(path), _) => anastro_iroh_transport::load_key(path)?,
+        (None, Some(hex)) => {
+            let bytes = data_encoding::HEXLOWER_PERMISSIVE
+                .decode(hex.trim().as_bytes())
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .with_context(|| format!("{env}: expected a key as 64 hex characters"))?;
+            SecretKey::from_bytes(&bytes)
+        }
+        (None, None) => return Ok(None),
+    };
+    if anastro_config::insecure_operator_key(&key.public().to_string()) {
+        bail!("refusing a publicly known test key");
+    }
+    Ok(Some(key))
+}
+
+/// Make a deploy or plan key at `path` if there isn't one, and print its
+/// public half for `cluster.<field>`, or with `secret` the key itself as hex
+/// (`ANASTRO_DEPLOY_KEY`, `ANASTRO_PLAN_KEY`).
+pub fn ci_key_command(path: &Path, secret: bool) -> anyhow::Result<()> {
+    let key = anastro_iroh_transport::load_or_create_key(path)?;
+    if secret {
+        println!("{}", data_encoding::HEXLOWER.encode(&key.to_bytes()));
+    } else {
+        println!("{}", key.public());
+    }
+    Ok(())
+}
+
+/// Whether a deploy key could sign these changes (§4.4), for `--dry-run`.
+fn deploy_verdict(changes: &[ConfigChange]) {
+    if changes.is_empty() {
+        return;
+    }
+    let refused: Vec<&str> = changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .filter(|p| !anastro_config::apply::deploy_may_change(p))
+        .collect();
+    if refused.is_empty() {
+        println!("  a deploy key can apply this");
+    } else {
+        println!("  needs an operator key: {}", refused.join(", "));
+    }
+}
+
+/// A plan with a plan key (§4.4): each node's running config against the
+/// repo's, diffed here, since a plan key signs nothing. The node's own checks
+/// (signature, secrets, hardware) run when the config is applied.
+pub async fn plan(session: &Session, repo: &Repo, names: &[String]) -> anyhow::Result<bool> {
+    let mut ok = true;
+    for node in leader_last(session, session.nodes(names)?).await {
+        let running: ActiveConfig = session
+            .call_node(Some(&node.name), Method::GET, "/v1/config", None)
+            .await?;
+        let running: anastro_config::Config = toml::from_str(&running.config)
+            .with_context(|| format!("{}'s running config", node.name))?;
+        let cfg = repo.node_config(&node.name)?;
+        let issues = anastro_config::validate(&cfg);
+        if !issues.is_empty() {
+            for issue in issues {
+                eprintln!("error nodes/{}.toml: {issue}", node.name);
+            }
+            bail!("the config repo isn't valid");
+        }
+        let changes: Vec<ConfigChange> = anastro_config::apply::diff(&running, &cfg)
+            .iter()
+            .map(|c| ConfigChange {
+                path: c.path.clone(),
+                mode: match c.mode {
+                    anastro_config::apply::Mode::Live => ChangeMode::Live,
+                    anastro_config::apply::Mode::Restart => ChangeMode::Restart,
+                    anastro_config::apply::Mode::Reboot => ChangeMode::Reboot,
+                    anastro_config::apply::Mode::Immutable => ChangeMode::Immutable,
+                },
+                old: c.old.clone(),
+                new: c.new.clone(),
+            })
+            .collect();
+        print_changes(&node.name, &changes);
+        let immutable: Vec<&str> = changes
+            .iter()
+            .filter(|c| c.mode == ChangeMode::Immutable)
+            .map(|c| c.path.as_str())
+            .collect();
+        if !immutable.is_empty() {
+            ok = false;
+            println!(
+                "  refused: can't change on a running cluster: {}",
+                immutable.join(", ")
+            );
+        }
+        deploy_verdict(&changes);
+    }
+    Ok(ok)
+}
+
 fn safe_operator_key(path: &Path, key: SecretKey) -> anyhow::Result<SecretKey> {
     if anastro_config::insecure_operator_key(&key.public().to_string()) {
         bail!(
@@ -1495,6 +1601,9 @@ pub async fn apply(
         if let Some(why) = &plan.refused {
             ok = false;
             println!("  refused: {why}");
+        }
+        if dry_run {
+            deploy_verdict(&plan.changes);
         }
         plans.push(plan);
     }

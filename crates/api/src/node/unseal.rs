@@ -108,7 +108,9 @@ fn check(
 pub async fn ask_peers(endpoint: Endpoint, store: &ConfigStore, secrets: &Secrets, port: u16) {
     let mut last = BTreeMap::new();
     loop {
-        if let (Some(signed), Some(cfg)) = (store.signed(), store.config())
+        // Peers trust only operator keys, so they're shown the config as one
+        // signed it, under any deploy changes (§4.4).
+        if let (Some(signed), Some(cfg)) = (store.operator_signed(), store.config())
             && let Some(me) = cfg.node.as_ref().map(|n| n.name.clone())
             && !signed.endpoints.is_empty()
         {

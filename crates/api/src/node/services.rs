@@ -962,15 +962,18 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
             group: None,
             unit: Some(RELAY),
         });
-        // Followed by the relay, so operators can reach the node through it
-        // whatever state the cluster's database is in.
+        // Followed by the relay, so operators, and CI's deploy and plan keys
+        // (§4.4), can reach the node through it whatever state the cluster's
+        // database is in.
         files.push(File {
             path: operators,
             content: format!(
-                "# cluster.operator_keys, rendered by machined\n{}",
+                "# cluster.operator_keys, deploy_keys and plan_keys, rendered by machined\n{}",
                 cfg.cluster
                     .operator_keys
                     .iter()
+                    .chain(&cfg.cluster.deploy_keys)
+                    .chain(&cfg.cluster.plan_keys)
                     .map(|k| format!("{k}\n"))
                     .collect::<String>()
             ),
@@ -2746,7 +2749,11 @@ mod tests {
         assert_eq!(auth.recovery_key, Some("ab".repeat(32)));
         // machined's endpoint and the relay admit the same key (§18.3).
         let recovery = file(&plan, RECOVERY_KEY);
-        assert!(recovery.content.ends_with(&format!("{}\n", "ab".repeat(32))));
+        assert!(
+            recovery
+                .content
+                .ends_with(&format!("{}\n", "ab".repeat(32)))
+        );
         assert_eq!(recovery.mode, 0o644);
         assert!(
             file(&plan, "apid.env")

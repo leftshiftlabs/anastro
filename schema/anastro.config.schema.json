@@ -285,6 +285,22 @@
             "type": "string"
           },
           "default": []
+        },
+        "deploy_keys": {
+          "description": "Public keys CI applies configs with (§4.4): nodes accept a config one\nsigns only if it changes nothing outside the built-in deploy\nallowlist (`apply::deploy_may_change`). They can't change these lists.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "plan_keys": {
+          "description": "Public keys that may read nodes' running configs and status, for\nplans on pull requests (§4.4). They can't sign anything.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         }
       },
       "additionalProperties": false,

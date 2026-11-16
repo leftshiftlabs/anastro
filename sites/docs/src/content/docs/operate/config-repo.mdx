@@ -163,32 +163,87 @@ add the new key, apply with the old one, then remove the old key and apply with 
 
 ## Who may change what
 
-Operator keys can change anything, so keep them with people, ideally on a hardware key. For
-applying from CI on push, a **deploy key** is planned. It isn't built yet: until it is, every
-config is signed with an operator key.
+Operator keys can change anything, so keep them with people, ideally on a hardware key. CI gets
+keys of its own:
 
-A deploy key is a built-in role with a fixed list of what it may change, set by Anastro releases
-and not by config. Nodes compare its config with the one they run and refuse it if anything else
-changed. It can also cordon, drain and uncordon hosts during a rollout.
+- A **deploy key** applies configs on push. It's a built-in role with a fixed list of what it may
+  change, set by Anastro releases and not by config. Nodes compare its config with the one they
+  run and refuse it, naming the fields, if anything else changed. It can also cordon, drain and
+  uncordon hosts during a rollout, and roll out releases an operator key signed.
+- A **plan key** only reads nodes' running configs, for a plan on a pull request.
 
 | Who | May change |
 |---|---|
-| Deploy key (CI) | `[upgrade]` except `image`, `[upgrade.download]`, `[filesystem.gc]`, `[filesystem.repack]`, `[filesystem.leases]`, `[backup.policy]`, `[observability]`, `[machines.drain]` |
+| Deploy key (CI) | `[upgrade]` except `image`, `[upgrade.download]`, `[filesystem.gc]`, `[filesystem.repack]`, `[filesystem.leases]`, `[backup.policy]`, `[machines.drain]` |
+| Plan key (CI) | Nothing; it reads |
 | Operator key (a person) | Everything, including everything below |
+
+`[observability]` is operator-only too: its OTLP endpoint receives the `otlp_headers` credentials
+and everything the cluster reports.
 
 :::caution[Machines are managed by a person]
 Machine settings (`[machines]`, `[machines.nix]`, `[machines.history]`), guest images and
 environments, `[threads]`, `[pidurable]`, and node files (adding or changing a node, worker or
 control plane) are signed with an operator key, never by CI. They decide what code runs inside
 machines and which hosts receive their workloads, git tokens and secrets: a bad guest image or a
-rogue worker gets every secret its machines are given. The trust roots (`[cluster]`, `[auth]`,
-`[api]`, `[cloudflare]`, `[iroh]`, `[network]`, `[secrets]`, `[storage]`, `[integrations]`) are
-operator-only too.
+rogue worker gets every secret its machines are given. The trust roots (`[cluster]`, including
+the deploy and plan keys, `[auth]`, `[api]`, `[cloudflare]`, `[iroh]`, `[network]`, `[secrets]`,
+`[storage]`, `[integrations]`) are operator-only too.
 :::
 
-Planned with it: a plan on pull requests from a read-only key. Today `anastroctl cluster apply
---dry-run` connects with the operator key too, so don't give it to CI. Run applies from a protected
-GitHub environment with required reviewers, so a changed workflow can't use the key on its own.
+Make the keys, and list their public halves in `anastro.toml`:
+
+```sh
+anastroctl cluster key deploy            # prints the public key for cluster.deploy_keys
+anastroctl cluster key plan              # for cluster.plan_keys
+anastroctl cluster key deploy --secret   # the key itself, as hex, for CI's secret store
+```
+
+```toml
+[cluster]
+operator_keys = ["3b6a27bc…"]
+deploy_keys   = ["9f1c04aa…"]
+plan_keys     = ["5d2e8b10…"]
+```
+
+Apply that with your operator key first. Then CI signs with the deploy key
+(`--deploy-key <file>`, or `ANASTRO_DEPLOY_KEY`, the key as hex) and plans with the plan key
+(`--plan-key <file>`, or `ANASTRO_PLAN_KEY`). Every `--dry-run` says, per node, whether a deploy key
+could apply its changes or it needs an operator key. A plan diffs each node's running config
+against the repo on the CI runner; the node's own checks (secrets, hardware, signature) run when
+the config is applied.
+
+A GitHub Actions workflow for the config repo, with the deploy key in a protected environment
+that needs a reviewer, so a changed workflow can't use the key on its own:
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: anastroctl cluster apply --dry-run --anastroconfig anastro-client.toml
+        env:
+          ANASTRO_PLAN_KEY: ${{ secrets.ANASTRO_PLAN_KEY }}
+  apply:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production        # required reviewers
+    steps:
+      - uses: actions/checkout@v4
+      - run: anastroctl cluster apply --anastroconfig anastro-client.toml
+        env:
+          ANASTRO_DEPLOY_KEY: ${{ secrets.ANASTRO_DEPLOY_KEY }}
+```
+
+The client file (`anastro-client.toml` here) lists nodes and relays, nothing secret, so it can be
+committed. Install `anastroctl` on the runner first. Pull requests from forks get no secrets, so
+they get no plan.
 
 ## The client file
 

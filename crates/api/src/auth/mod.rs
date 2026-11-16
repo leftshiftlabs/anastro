@@ -95,6 +95,16 @@ pub enum Principal {
     Operator {
         key: String,
     },
+    /// A key in `cluster.deploy_keys` (§4.4): CI applying configs within the
+    /// deploy allowlist, and rolling them out. Only `DEPLOY_OPERATIONS`.
+    Deploy {
+        key: String,
+    },
+    /// A key in `cluster.plan_keys` (§4.4): reads nodes' running configs and
+    /// status for a plan. Only `PLAN_OPERATIONS`.
+    Plan {
+        key: String,
+    },
     /// Any enrolled iroh peer on `dwfs/1`: what it may touch is decided per
     /// lease and grant (§13.10).
     Runner {
@@ -181,6 +191,8 @@ impl Principal {
             Self::ServiceAccount { id, .. } => format!("service_account:{id}"),
             Self::Node { name } => format!("node:{name}"),
             Self::Operator { key } => format!("operator:{key}"),
+            Self::Deploy { key } => format!("deploy:{key}"),
+            Self::Plan { key } => format!("plan:{key}"),
             Self::Runner { endpoint } => format!("runner:{endpoint}"),
             Self::Thread { id, .. } => format!("thread:{id}"),
             Self::Agents => "agents".into(),
@@ -218,6 +230,8 @@ impl Principal {
             Self::ServiceAccount { .. } => Some("service_account_token"),
             Self::Node { .. } => Some("node_key"),
             Self::Operator { .. } => Some("operator_key"),
+            Self::Deploy { .. } => Some("deploy_key"),
+            Self::Plan { .. } => Some("plan_key"),
             Self::Runner { .. } => Some("runner_key"),
             Self::Thread { .. } => Some("thread_token"),
             Self::Agents => Some("agents_socket"),
@@ -270,6 +284,9 @@ pub(crate) struct Gate {
     pub policies: Arc<Policies>,
     /// The node's operator keys (`machined` only).
     pub operators: Option<watch::Receiver<EndpointSet>>,
+    /// Its deploy and plan keys (§4.4).
+    pub deployers: Option<watch::Receiver<EndpointSet>>,
+    pub planners: Option<watch::Receiver<EndpointSet>>,
     /// `[auth]`: the recovery key's endpoint (§18.3).
     pub settings: Arc<settings::AuthSettings>,
 }
@@ -420,6 +437,10 @@ async fn authorize(
         || (matches!(principal, Principal::Enrollment { .. })
             && !ENROLLMENT_OPERATIONS.contains(&op.id.as_str()))
         || (recovery_key && !RECOVERY_OPERATIONS.contains(&op.id.as_str()))
+        || (matches!(principal, Principal::Deploy { .. })
+            && !DEPLOY_OPERATIONS.contains(&op.id.as_str()))
+        || (matches!(principal, Principal::Plan { .. })
+            && !PLAN_OPERATIONS.contains(&op.id.as_str()))
     {
         false
     } else {
@@ -466,6 +487,33 @@ async fn authorize(
 const PAIRING_OPERATIONS: &[&str] = &["whoami", "replace_device"];
 const ENROLLMENT_OPERATIONS: &[&str] = &["whoami", "redeem_enrollment"];
 const RECOVERY_OPERATIONS: &[&str] = &["whoami", "operator_recovery"];
+/// What a deploy key may do (§4.4): on the node API, read status and apply a
+/// config (the node checks it against the deploy allowlist) or an
+/// operator-signed release; on the cluster API, what rollouts drain with.
+pub const DEPLOY_OPERATIONS: &[&str] = &[
+    "get_config",
+    "config_diff",
+    "apply_config",
+    "node_version",
+    "node_health",
+    "postgres_status",
+    "upgrade",
+    "list_nodes",
+    "list_hosts",
+    "get_host",
+    "cordon_host",
+    "uncordon_host",
+    "drain_host",
+    "rebalance_hosts",
+    "get_rebalance",
+];
+/// What a plan key may do (§4.4): read nodes' running configs and status.
+pub const PLAN_OPERATIONS: &[&str] = &[
+    "get_config",
+    "node_version",
+    "node_health",
+    "postgres_status",
+];
 
 /// Who is calling: a thread's, an API token's or a service account's bearer
 /// token if there is one, else the iroh peer. Other bearer tokens (the
@@ -542,13 +590,17 @@ async fn identify(
         };
     }
 
-    let operator = |id: &EndpointId| {
-        gate.operators
-            .as_ref()
-            .is_some_and(|ops| ops.borrow().contains(id))
+    let held = |set: &Option<watch::Receiver<EndpointSet>>, id: &EndpointId| {
+        set.as_ref().is_some_and(|keys| keys.borrow().contains(id))
     };
     Ok(match (peer, &gate.identities) {
-        (Some(id), _) if operator(&id) => Principal::Operator {
+        (Some(id), _) if held(&gate.operators, &id) => Principal::Operator {
+            key: id.to_string(),
+        },
+        (Some(id), _) if held(&gate.deployers, &id) => Principal::Deploy {
+            key: id.to_string(),
+        },
+        (Some(id), _) if held(&gate.planners, &id) => Principal::Plan {
             key: id.to_string(),
         },
         (Some(id), Identities::Db(db)) => {

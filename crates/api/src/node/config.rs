@@ -34,6 +34,10 @@ pub struct ConfigStore {
     /// The running config's `cluster.operator_keys`: admitted to the node API
     /// as admins, whether or not the cluster's database is up.
     operators: watch::Sender<EndpointSet>,
+    /// Its `cluster.deploy_keys` and `cluster.plan_keys` (§4.4), admitted
+    /// for applying within the deploy allowlist, and for reading.
+    deployers: watch::Sender<EndpointSet>,
+    planners: watch::Sender<EndpointSet>,
     /// This node's endpoint ID: a config pinned to another is refused.
     endpoint: std::sync::OnceLock<String>,
 }
@@ -42,6 +46,24 @@ pub struct ConfigStore {
 struct Active {
     signed: SignedConfig,
     config: Config,
+    /// When a deploy key signed `signed`: the last config an operator key
+    /// signed, which deploy changes went on top of. Peers trust only
+    /// operator keys, so it's what a sealed node shows them (§8.4).
+    anchor: Option<SignedConfig>,
+}
+
+/// Where the anchor of the config at `path` is kept.
+fn anchor_path(path: &std::path::Path) -> PathBuf {
+    path.with_extension("operator.json")
+}
+
+fn key_set(keys: &[String]) -> EndpointSet {
+    std::sync::Arc::new(
+        keys.iter()
+            .filter(|k| !anastro_config::insecure_operator_key(k))
+            .filter_map(|k| k.parse().ok())
+            .collect(),
+    )
 }
 
 impl ConfigStore {
@@ -64,7 +86,11 @@ impl ConfigStore {
                                     .join("; ")
                             );
                         }
-                        Ok(Active { config, signed })
+                        Ok(Active {
+                            config,
+                            signed,
+                            anchor: None,
+                        })
                     })
                     .map_err(|e| e.context(format!("reading {}", path.display())))?,
             ),
@@ -73,14 +99,60 @@ impl ConfigStore {
                 return Err(anyhow::Error::from(e).context(format!("reading {}", path.display())));
             }
         };
-        let (operators, _) = watch::channel(operator_set(active.as_ref()));
+        let active = match active {
+            Some(mut a) if by_deploy_key(&a.config, &a.signed.signer) => {
+                let anchor = anchor_path(&path);
+                let text = std::fs::read_to_string(&anchor).map_err(|e| {
+                    anyhow::Error::from(e).context(format!("reading {}", anchor.display()))
+                })?;
+                a.anchor = Some(serde_json::from_str(&text).map_err(|e| {
+                    anyhow::Error::from(e).context(format!("reading {}", anchor.display()))
+                })?);
+                Some(a)
+            }
+            other => other,
+        };
+        let sets = |f: fn(&Config) -> &[String]| {
+            watch::channel(key_set(active.as_ref().map_or(&[][..], |a| f(&a.config)))).0
+        };
         Ok(Self {
+            operators: sets(|c| &c.cluster.operator_keys),
+            deployers: sets(|c| &c.cluster.deploy_keys),
+            planners: sets(|c| &c.cluster.plan_keys),
             path,
             active: std::sync::Mutex::new(active),
             applying: Mutex::new(()),
-            operators,
             endpoint: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Follow the running config's keys.
+    fn publish(&self, active: Option<&Active>) {
+        let cfg = active.map(|a| &a.config);
+        let keys = |f: fn(&Config) -> &Vec<String>| key_set(cfg.map_or(&[][..], |c| &f(c)[..]));
+        self.operators
+            .send_replace(keys(|c| &c.cluster.operator_keys));
+        self.deployers
+            .send_replace(keys(|c| &c.cluster.deploy_keys));
+        self.planners.send_replace(keys(|c| &c.cluster.plan_keys));
+    }
+
+    /// The running config's deploy keys, following every apply (§4.4).
+    pub fn deployers(&self) -> watch::Receiver<EndpointSet> {
+        self.deployers.subscribe()
+    }
+
+    /// The running config's plan keys, following every apply (§4.4).
+    pub fn planners(&self) -> watch::Receiver<EndpointSet> {
+        self.planners.subscribe()
+    }
+
+    /// The running config as an operator key signed it: the config itself,
+    /// or, when a deploy key signed that, the operator-signed config it was
+    /// built on. Changes a deploy key may make don't touch who the node is,
+    /// its peers or its secrets, so it's what peers check (§8.4).
+    pub fn operator_signed(&self) -> Option<SignedConfig> {
+        self.current().map(|a| a.anchor.unwrap_or(a.signed))
     }
 
     /// Refuse configs pinned to any endpoint but `id`, this node's.
@@ -132,8 +204,9 @@ impl ConfigStore {
         *active = Some(Active {
             signed,
             config: config.clone(),
+            anchor: None,
         });
-        self.operators.send_replace(operator_set(active.as_ref()));
+        self.publish(active.as_ref());
         Ok(config)
     }
 
@@ -158,20 +231,21 @@ impl ConfigStore {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
+        match std::fs::remove_file(anchor_path(&self.path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         *active = None;
-        self.operators.send_replace(operator_set(None));
+        self.publish(None);
         Ok(())
     }
 }
 
-fn operator_set(active: Option<&Active>) -> EndpointSet {
-    let keys = active.map_or(&[][..], |a| &a.config.cluster.operator_keys[..]);
-    std::sync::Arc::new(
-        keys.iter()
-            .filter(|k| !anastro_config::insecure_operator_key(k))
-            .filter_map(|k| k.parse().ok())
-            .collect(),
-    )
+/// Whether `signer` signs for `cfg` as one of its deploy keys, not as an
+/// operator key.
+fn by_deploy_key(cfg: &Config, signer: &str) -> bool {
+    let has = |keys: &[String]| keys.iter().any(|k| k.eq_ignore_ascii_case(signer));
+    !has(&cfg.cluster.operator_keys) && has(&cfg.cluster.deploy_keys)
 }
 
 pub fn router() -> OpenApiRouter<NodeState> {
@@ -332,22 +406,35 @@ async fn apply_config(
     } else {
         take_effect(&state, &checked.changes, &checked.config).await?
     };
-    let json = serde_json::to_vec_pretty(&signed).expect("config serializes");
-    write_atomic(&state.config.path, &json, 0o644).map_err(|e| {
+    let storing = |e: std::io::Error| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("storing config: {e}"),
         )
-    })?;
+    };
+    // A deploy-signed config keeps the operator-signed one it builds on; an
+    // operator-signed one is its own.
+    let anchor = checked.anchor;
+    let anchor_file = anchor_path(&state.config.path);
+    if let Some(anchor) = &anchor {
+        let json = serde_json::to_vec_pretty(anchor).expect("config serializes");
+        write_atomic(&anchor_file, &json, 0o644).map_err(storing)?;
+    }
+    let json = serde_json::to_vec_pretty(&signed).expect("config serializes");
+    write_atomic(&state.config.path, &json, 0o644).map_err(storing)?;
+    if anchor.is_none() {
+        match std::fs::remove_file(&anchor_file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(storing(e)),
+            _ => {}
+        }
+    }
     let mut active = state.config.active.lock().expect("config lock");
     *active = Some(Active {
         config: checked.config,
         signed,
+        anchor,
     });
-    state
-        .config
-        .operators
-        .send_replace(operator_set(active.as_ref()));
+    state.config.publish(active.as_ref());
     drop(active);
     if demoting_storage
         && let Some(secrets) = &state.secrets
@@ -417,11 +504,24 @@ pub(super) fn reboot_soon() {
 struct Checked {
     config: Config,
     changes: Vec<Change>,
+    /// When a deploy key signed it: the operator-signed config it builds on.
+    anchor: Option<SignedConfig>,
 }
 
 fn check(store: &ConfigStore, node: &str, signed: &SignedConfig) -> Result<Checked, ApiError> {
     let active = store.current().ok_or_else(no_config)?;
-    verify(&active.config.cluster.operator_keys, signed)?;
+    let deploy = by_deploy_key(&active.config, &signed.signer);
+    if deploy {
+        verify_signature(
+            &active.config.cluster.deploy_keys,
+            &signed.signer,
+            &signed.signature,
+            &signed_message(signed.issued_at, &signed.endpoints, &signed.config),
+            "config",
+        )?;
+    } else {
+        verify(&active.config.cluster.operator_keys, signed)?;
+    }
     pinned(signed, node, store.endpoint.get().map(String::as_str))?;
     if signed.issued_at < active.signed.issued_at {
         return Err(ApiError::new(
@@ -433,9 +533,33 @@ fn check(store: &ConfigStore, node: &str, signed: &SignedConfig) -> Result<Check
         ));
     }
     let config = parse(signed, Some(node))?;
+    let changes = diff(&active.config, &config);
+    let anchor = if deploy {
+        // Within the deploy allowlist, and for the same nodes (§4.4).
+        if signed.endpoints != active.signed.endpoints {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "a deploy key can't change which nodes the config names; sign it with an operator key",
+            ));
+        }
+        let refused = anastro_config::apply::deploy_refuses(&changes);
+        if !refused.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "a deploy key can't change {}; sign it with an operator key",
+                    refused.join(", ")
+                ),
+            ));
+        }
+        Some(active.anchor.clone().unwrap_or(active.signed.clone()))
+    } else {
+        None
+    };
     Ok(Checked {
-        changes: diff(&active.config, &config),
+        changes,
         config,
+        anchor,
     })
 }
 
