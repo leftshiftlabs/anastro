@@ -517,7 +517,15 @@ async fn serve(
     }
     // Unsealed, it can unseal its peers (§8.4).
     if with_apid {
-        handlers.push((iroh::UNSEAL_ALPN, Handler::Router(unseal)));
+        // Open to endpoints that aren't enrolled, so bounded like apid's
+        // agent socket.
+        let admission = iroh::HttpAdmission::new(
+            Arc::new(tokio::sync::Semaphore::new(64)),
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            |_| true,
+        );
+        handlers.push((iroh::UNSEAL_ALPN, Handler::Admitted(unseal, admission)));
     }
     let router = iroh::serve_with_objects(
         endpoint,

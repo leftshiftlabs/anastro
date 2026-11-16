@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anastro_iroh_transport::{
-    AGENT_ALPN, API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, HOST_ALPN, Handler, Method,
-    Options, Peer, SecretKey, bind, build, dial, send_over, serve, serve_dial,
+    AGENT_ALPN, API_ALPN, Client, Endpoint, EndpointAddr, Enrolled, HOST_ALPN, Handler,
+    HttpAdmission, Method, Options, Peer, SecretKey, bind, build, dial, send_over, serve,
+    serve_dial,
 };
 use axum::{Extension, Router, routing::get};
 use http_body_util::BodyExt;
@@ -61,6 +62,35 @@ async fn unenrolled_host_agents_reach_agent1_only() {
         stranger.public().to_string()
     );
     assert!(call(&ep, addr, API_ALPN).await.is_err());
+    router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admitted_alpns_turn_streams_away_past_their_budget() {
+    let node = bind(SecretKey::generate(), &local(Some(Enrolled::fixed([]))))
+        .await
+        .unwrap();
+    let addr = direct(&node);
+    let budget = Arc::new(tokio::sync::Semaphore::new(1));
+    let admission = HttpAdmission::new(
+        budget.clone(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        |_| true,
+    );
+    let router = serve(
+        node,
+        vec![(AGENT_ALPN, Handler::Admitted(whoami(), admission))],
+        Some(Enrolled::fixed([])),
+    );
+    let ep = bind(SecretKey::generate(), &local(None)).await.unwrap();
+    let held = budget.clone().acquire_owned().await.unwrap();
+    assert!(call(&ep, addr.clone(), AGENT_ALPN).await.is_err());
+    drop(held);
+    assert_eq!(
+        call(&ep, addr, AGENT_ALPN).await.unwrap(),
+        ep.id().to_string()
+    );
     router.shutdown().await.unwrap();
 }
 

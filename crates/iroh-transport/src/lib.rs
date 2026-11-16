@@ -291,6 +291,9 @@ impl EndpointHooks for RequireEnrolled {
 pub enum Handler {
     /// An axum router in this process.
     Router(axum::Router),
+    /// [`Handler::Router`] for an ALPN open to any endpoint: each stream needs
+    /// a connection permit and gets bounded header and write waits.
+    Admitted(axum::Router, HttpAdmission),
     /// Another local process, through [`serve_forwarded`] on this Unix socket.
     #[cfg(unix)]
     Forward(PathBuf),
@@ -303,6 +306,7 @@ impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Router(_) => f.write_str("Router"),
+            Self::Admitted(..) => f.write_str("Admitted"),
             #[cfg(unix)]
             Self::Forward(path) => f.debug_tuple("Forward").field(path).finish(),
             #[cfg(unix)]
@@ -374,6 +378,26 @@ impl ProtocolHandler for Http {
             match &self.handler {
                 Handler::Router(router) => {
                     tokio::spawn(serve_http(stream, peer, router.clone()));
+                }
+                Handler::Admitted(router, admission) => {
+                    let Some(permit) = admission.permit() else {
+                        tracing::debug!(peer = %peer.0.fmt_short(), "connection budget exhausted");
+                        continue;
+                    };
+                    if !(admission.admit_peer)(peer) {
+                        continue;
+                    }
+                    let (router, admission) = (router.clone(), admission.clone());
+                    tokio::spawn(async move {
+                        serve_http_inner(
+                            stream,
+                            Some(peer),
+                            router,
+                            Some(&admission),
+                            Some(permit),
+                        )
+                        .await;
+                    });
                 }
                 #[cfg(unix)]
                 Handler::Forward(socket) => {
