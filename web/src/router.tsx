@@ -38,6 +38,7 @@ import { SignIn } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
 import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
+import { AssistantPage } from "./routes/assistant";
 import {
   activateAccountStorage,
   clearSensitiveAccountState,
@@ -132,6 +133,7 @@ const machinesRoute = createRoute({
   },
 });
 
+const assistantRoute = createRoute({ getParentRoute: () => appRoute, path: "/assistant", component: AssistantPage });
 const fleetRoute = createRoute({ getParentRoute: () => appRoute, path: "/fleet", component: Fleet });
 const settingsRoute = createRoute({ getParentRoute: () => appRoute, path: "/settings", component: SettingsLayout });
 const settingsPages = [
@@ -226,6 +228,7 @@ const routeTree = rootRoute.addChildren([
     projectSettingsRoute,
     threadRoute,
     machinesRoute,
+    assistantRoute,
     fleetRoute,
     settingsRoute.addChildren(settingsPages),
   ]),

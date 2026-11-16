@@ -38,6 +38,280 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/assistant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_assistant"];
+        put?: never;
+        /**
+         * Turn your assistant on in an org (§2): its settings, its home thread in
+         *     your one-off project, and its built-in timers. Nobody does it for you.
+         */
+        post: operations["enable_assistant"];
+        /** Turn it off: its memory, timers, inbox and notices go; its threads stay. */
+        delete: operations["disable_assistant"];
+        options?: never;
+        head?: never;
+        patch: operations["update_assistant"];
+        trace?: never;
+    };
+    "/v1/assistant/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["assistant_context"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/memory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_assistant_memory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/memory/edit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Replace one exact passage, as the Edit tool does. */
+        post: operations["edit_assistant_memory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/memory/file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["read_assistant_memory"];
+        /** Write a whole file. Past its cap, or the total's, it's refused: curate. */
+        put: operations["write_assistant_memory"];
+        post?: never;
+        delete: operations["delete_assistant_memory"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/memory/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["assistant_memory_revisions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/notices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_assistant_notices"];
+        put?: never;
+        /** Tell your person something (a run's `notify`, §7.1): at most 3 a run. */
+        post: operations["notify"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/notices/{id}/feedback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Useful or not (§7.5): kept on the notice, and read by the next run. */
+        post: operations["assistant_notice_feedback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/notices/{id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["read_assistant_notice"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_assistant_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/threads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Its person's threads in the projects added to it, most recently active first. */
+        get: operations["list_watched_threads"];
+        put?: never;
+        /** Start a thread for your person (`delegate`, home thread only). */
+        post: operations["delegate_thread"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/threads/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A thread's last messages: what was asked and answered, without tool calls. */
+        get: operations["read_watched_thread"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/threads/{id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send one of your person's threads a message (`delegate`, home thread only):
+         *     queued after what it's doing, marked as through the assistant.
+         */
+        post: operations["delegate_message"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/timers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_assistant_timers"];
+        put?: never;
+        /** A follow-up (`at` or `in_secs`) or a schedule (`every`), §4.3. */
+        post: operations["set_assistant_timer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/timers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["cancel_assistant_timer"];
+        options?: never;
+        head?: never;
+        patch: operations["update_assistant_timer"];
+        trace?: never;
+    };
+    "/v1/assistant/wake": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ask for a run now, as a check-in: what's going on in my threads? */
+        post: operations["wake_assistant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/devices": {
         parameters: {
             query?: never;
@@ -3855,6 +4129,70 @@ export interface components {
         };
         /** @enum {string} */
         ApprovalStatus: "pending" | "approved" | "denied";
+        Assistant: {
+            /**
+             * Format: uuid
+             * @description The run at work, if any.
+             */
+            active_run?: string | null;
+            /**
+             * Format: int64
+             * @description How long it waits for related events to arrive together, in seconds.
+             */
+            batch_window_secs: number;
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: uuid
+             * @description The conversation with it.
+             */
+            home_thread?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** @description The home thread's model; the project's default when unset. */
+            model?: string | null;
+            /**
+             * Format: int64
+             * @description How long a thread waits on you before it tells you, in seconds.
+             */
+            nudge_after_secs: number;
+            /** Format: uuid */
+            org: string;
+            /** Format: date-time */
+            paused_until?: string | null;
+            /** @description The projects it reads and acts in; its home thread's first. */
+            projects: string[];
+            /** @description Background runs' model; `model` when unset. */
+            run_model?: string | null;
+            status: components["schemas"]["AssistantStatus"];
+            /** @description An IANA name, such as `Europe/Berlin`: timers and hours are in it. */
+            timezone: string;
+            /**
+             * Format: int64
+             * @description Notices you haven't read.
+             */
+            unread: number;
+            /** Format: uuid */
+            user: string;
+        };
+        /** @description What the assistant knows at the start of a conversation (§5.2). */
+        AssistantContext: {
+            /** @description The other files: path, first line, last updated. */
+            index: components["schemas"]["MemoryEntry"][];
+            instructions: string;
+            /** @description The last notices sent, newest first. */
+            notices: components["schemas"]["Notice"][];
+            /** Format: date-time */
+            now: string;
+            person: string;
+            projects: components["schemas"]["ProjectRef"][];
+            /** @description `home` or `run`. */
+            role: string;
+            timezone: string;
+            user: string;
+        };
+        /** @enum {string} */
+        AssistantStatus: "idle" | "working" | "paused";
         AttachMachine: {
             /** @description Take it from the thread that holds it. Project owners only. */
             force?: boolean;
@@ -4390,6 +4728,17 @@ export interface components {
         };
         /** @enum {string} */
         Decision: "approve" | "deny";
+        DelegateMessage: {
+            message: string;
+        };
+        /** @description A thread the assistant starts for its person (home thread only). */
+        DelegateThread: {
+            message: string;
+            model?: string | null;
+            /** Format: uuid */
+            project: string;
+            title: string;
+        };
         /** @description A deleted thread, and what became of the machines attached to it. */
         DeletedThread: {
             /** @description Destroyed, as `destroy_machines` asked. */
@@ -4512,6 +4861,11 @@ export interface components {
             /** @description Move its machines gracefully rather than live. */
             graceful?: boolean;
         };
+        EditMemory: {
+            new: string;
+            /** @description Exact text to replace; it must appear once. */
+            old: string;
+        };
         /** @description An edit of a queued message (§14.6): what's left out stays as it is. */
         EditQueued: {
             /** @description New attachments, after those it keeps. */
@@ -4534,6 +4888,12 @@ export interface components {
          * @enum {string}
          */
         Effort: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+        EnableAssistant: {
+            model?: string | null;
+            /** @description Weekday morning brief at this local time (`HH:MM`); none without it. */
+            morning_brief?: string | null;
+            timezone?: string | null;
+        };
         /**
          * @description A key enrolled outright as one of your devices: the phone a signed-in
          *     browser shows a QR code to, with the key the browser made for it.
@@ -4573,6 +4933,8 @@ export interface components {
             /** @enum {string} */
             kind: "nix";
         };
+        /** @enum {string} */
+        Feedback: "useful" | "not_useful";
         Fork: {
             /**
              * Format: int64
@@ -5012,6 +5374,19 @@ export interface components {
             /** @description PEM. */
             private_key: string;
             webhook_secret?: string | null;
+        };
+        InboxItem: {
+            /** Format: date-time */
+            available_at: string;
+            /** Format: int64 */
+            id: number;
+            reason?: string | null;
+            /** @description `thread`, `timer` or `feedback`. */
+            source: string;
+            /** @description `pending`, `claimed`, `done` or `dropped`. */
+            status: string;
+            subject: string;
+            summary: string;
         };
         /** @description An inference account linked to an org (§17.1). Never carries credentials. */
         InferenceAccount: {
@@ -5482,6 +5857,17 @@ export interface components {
              */
             latency_ns: number;
         };
+        MemoryEntry: {
+            /** Format: int64 */
+            bytes: number;
+            path: string;
+            /** @description Its first line. */
+            summary: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: int32 */
+            version: number;
+        };
         MemoryFacts: {
             ecc?: boolean | null;
             /** @description `DDR5`, `LPDDR5`, ... (from the modules, as root). */
@@ -5494,6 +5880,16 @@ export interface components {
             speed_mts?: number | null;
             /** Format: int64 */
             total_bytes: number;
+        };
+        MemoryFile: {
+            content: string;
+            path: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description `user`, or the thread that wrote it. */
+            updated_by: string;
+            /** Format: int32 */
+            version: number;
         };
         MemoryModule: {
             /**
@@ -5512,6 +5908,16 @@ export interface components {
              * @description Rated speed, MT/s.
              */
             speed_mts?: number | null;
+        };
+        MemoryRevision: {
+            /** Format: date-time */
+            changed_at: string;
+            changed_by: string;
+            /** Format: int64 */
+            id: number;
+            previous?: string | null;
+            /** Format: int32 */
+            version: number;
         };
         /** @enum {string} */
         MergeMethod: "merge" | "squash" | "rebase";
@@ -5617,6 +6023,45 @@ export interface components {
         /** @description `PATCH /v1/projects/{project}/notes`. */
         NotesSettings: {
             agent_access: boolean;
+        };
+        Notice: {
+            body: string;
+            /** Format: date-time */
+            created_at: string;
+            feedback?: components["schemas"]["Feedback"] | null;
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["NoticeKind"];
+            links: components["schemas"]["NoticeLink"][];
+            /** Format: date-time */
+            read_at?: string | null;
+            /**
+             * Format: uuid
+             * @description The run that sent it.
+             */
+            run?: string | null;
+            title: string;
+            urgency: components["schemas"]["Urgency"];
+        };
+        NoticeFeedback: {
+            feedback: components["schemas"]["Feedback"];
+            note?: string | null;
+        };
+        /** @enum {string} */
+        NoticeKind: "message" | "approval" | "question";
+        NoticeLink: {
+            id: string;
+            /** @description `thread`, `run` or `pull_request`. */
+            kind: string;
+            title?: string | null;
+        };
+        /** @description What a run sends its person (`notify`). */
+        Notify: {
+            body?: string;
+            links?: components["schemas"]["NoticeLink"][];
+            /** @description One line. */
+            title: string;
+            urgency: components["schemas"]["Urgency"];
         };
         /** @description A 1Password connection (§19.4), without its token. */
         OpConnection: {
@@ -5829,6 +6274,11 @@ export interface components {
             updated_at?: string | null;
             /** @description Who edited last, by name. */
             updated_by?: string | null;
+        };
+        ProjectRef: {
+            /** Format: uuid */
+            id: string;
+            name: string;
         };
         /** @description A repository a project uses (§19.1). */
         ProjectRepo: {
@@ -6171,6 +6621,18 @@ export interface components {
             path: string;
             value?: string | null;
         };
+        Run: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: int64 */
+            notices: number;
+            status: components["schemas"]["ThreadStatus"];
+            /** Format: uuid */
+            thread: string;
+            title: string;
+            /** @description What woke it, oldest first. */
+            woke_on: components["schemas"]["InboxItem"][];
+        };
         /** @enum {string} */
         SaveApproval: "always" | "none";
         SaveFile: {
@@ -6328,6 +6790,24 @@ export interface components {
             consumers?: string[] | null;
             path: string;
             value: string;
+        };
+        SetTimer: {
+            /**
+             * Format: date-time
+             * @description Once, at this time.
+             */
+            at?: string | null;
+            /** @description Recurring: `every 4h`, `every 30m`, `daily 08:00`, `weekdays 08:00`. */
+            every?: string | null;
+            /**
+             * Format: int64
+             * @description Once, this many seconds from now.
+             */
+            in_secs?: number | null;
+            /** @description A schedule's name, unique; setting one that exists replaces it. */
+            name?: string | null;
+            /** @description What to do when it fires. */
+            note: string;
         };
         /** @description Deliberate confirmation of cryptographic org destruction. */
         ShredOrg: {
@@ -6514,6 +6994,8 @@ export interface components {
             forked_from?: string | null;
             /** Format: uuid */
             id: string;
+            /** @description An ordinary thread, or an assistant's (docs/assistant.md). */
+            kind?: components["schemas"]["ThreadKind"];
             /**
              * Format: date-time
              * @description When it last started or stopped working (its latest reply), or was
@@ -6628,6 +7110,11 @@ export interface components {
              */
             entry: Record<string, never>;
         };
+        /**
+         * @description What a thread is for.
+         * @enum {string}
+         */
+        ThreadKind: "thread" | "assistant_home" | "assistant_run";
         /** @description A thread a search found (§15.5): by its title, or by a message. */
         ThreadMatch: {
             /**
@@ -6684,6 +7171,14 @@ export interface components {
             expires_at: string;
             token: string;
         };
+        ThreadTranscript: {
+            /** Format: uuid */
+            id: string;
+            /** @description The last messages, oldest first: `user:` or `assistant:` and the text. */
+            messages: string[];
+            status: components["schemas"]["ThreadStatus"];
+            title: string;
+        };
         ThreadUsage: {
             /** Format: int64 */
             cached_tokens: number;
@@ -6721,6 +7216,20 @@ export interface components {
         };
         /** @enum {string} */
         TimelineKind: "commit" | "review" | "comment" | "review_comment";
+        Timer: {
+            created_by: string;
+            enabled: boolean;
+            /** @description A schedule's: `every 4h`, `daily 08:00`, `weekdays 08:00`. */
+            every?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** @description `follow_up` (once) or `schedule`. */
+            kind: string;
+            name?: string | null;
+            /** Format: date-time */
+            next_fire_at: string;
+            note: string;
+        };
         /** @enum {string} */
         TodoStatus: "pending" | "in_progress" | "completed";
         TodoStep: {
@@ -6752,6 +7261,26 @@ export interface components {
              */
             daily_token_budget?: number | null;
             label?: string | null;
+        };
+        /** @description What `PATCH /v1/assistant` changes; what's left out stays as it is. */
+        UpdateAssistant: {
+            /** Format: int64 */
+            batch_window_secs?: number | null;
+            /** @description Empty to clear. */
+            model?: string | null;
+            /** Format: int64 */
+            nudge_after_secs?: number | null;
+            /**
+             * Format: date-time
+             * @description Pause background runs until then; null resumes them.
+             */
+            paused_until?: string | null;
+            /** @description The whole list; your one-off project stays in it. */
+            projects?: string[] | null;
+            resume?: boolean;
+            /** @description Empty to clear. */
+            run_model?: string | null;
+            timezone?: string | null;
         };
         UpdateConnection: {
             label?: string | null;
@@ -6829,6 +7358,13 @@ export interface components {
              */
             snoozed_until?: string | null;
         };
+        UpdateTimer: {
+            enabled?: boolean | null;
+            every?: string | null;
+            note?: string | null;
+        };
+        /** @enum {string} */
+        Urgency: "low" | "normal" | "high";
         UsageEntry: {
             /** Format: uuid */
             account: string;
@@ -6934,6 +7470,22 @@ export interface components {
             last_failed_time?: string | null;
             last_failed_wal?: string | null;
         };
+        /** @description One of its person's threads, as the assistant sees it. */
+        WatchedThread: {
+            /** @description Started by the assistant. */
+            by_assistant: boolean;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            last_activity_at: string;
+            /** Format: uuid */
+            project: string;
+            project_name: string;
+            status: components["schemas"]["ThreadStatus"];
+            title: string;
+            /** @description `approval` or `question`, when waiting. */
+            waiting_on?: string | null;
+        };
         /** @description The caller as the API sees it. */
         WhoAmI: {
             /** @enum {string} */
@@ -7014,6 +7566,14 @@ export interface components {
             /** Format: uuid */
             workspace: string;
         };
+        WriteMemory: {
+            content: string;
+            /**
+             * Format: int32
+             * @description Refused unless the file is at this version (0: doesn't exist yet).
+             */
+            expected_version?: number | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -7067,6 +7627,857 @@ export interface operations {
                 };
                 content: {
                     "text/plain": string;
+                };
+            };
+        };
+    };
+    get_assistant: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Assistant"];
+                };
+            };
+            /** @description It's off */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    enable_assistant: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnableAssistant"];
+            };
+        };
+        responses: {
+            /** @description It was on already */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Assistant"];
+                };
+            };
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Assistant"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disable_assistant: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_assistant: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAssistant"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Assistant"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    assistant_context: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantContext"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_assistant_memory: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryEntry"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    edit_assistant_memory: {
+        parameters: {
+            query: {
+                org?: string;
+                /** @description `instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`. */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EditMemory"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryFile"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    read_assistant_memory: {
+        parameters: {
+            query: {
+                org?: string;
+                /** @description `instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`. */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryFile"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    write_assistant_memory: {
+        parameters: {
+            query: {
+                org?: string;
+                /** @description `instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`. */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WriteMemory"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryFile"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not at `expected_version`, or over a cap */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_assistant_memory: {
+        parameters: {
+            query: {
+                org?: string;
+                /** @description `instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`. */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    assistant_memory_revisions: {
+        parameters: {
+            query: {
+                org?: string;
+                /** @description `instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`. */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryRevision"][];
+                };
+            };
+        };
+    };
+    list_assistant_notices: {
+        parameters: {
+            query?: {
+                org?: string;
+                /** @description At most this many, newest first (default 50, at most 200). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Notice"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    notify: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Notify"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Notice"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    assistant_notice_feedback: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NoticeFeedback"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    read_assistant_notice: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                /** @description A notice, or `all` */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_assistant_runs: {
+        parameters: {
+            query?: {
+                org?: string;
+                /** @description At most this many, newest first (default 50, at most 200). */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_watched_threads: {
+        parameters: {
+            query?: {
+                /** @description Only these statuses, comma-separated: `waiting,failed`. */
+                status?: string;
+                /** @description Only those active since this many hours ago. */
+                since_hours?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WatchedThread"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delegate_thread: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DelegateThread"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadDetail"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    read_watched_thread: {
+        parameters: {
+            query?: {
+                /** @description The last this many messages (default 12, at most 50). */
+                messages?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadTranscript"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delegate_message: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DelegateMessage"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Submitted"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_assistant_timers: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Timer"][];
+                };
+            };
+        };
+    };
+    set_assistant_timer: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetTimer"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Timer"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancel_assistant_timer: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_assistant_timer: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTimer"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Timer"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    wake_assistant: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

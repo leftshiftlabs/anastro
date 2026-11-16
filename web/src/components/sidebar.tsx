@@ -15,7 +15,9 @@ import { type AnimateLayoutChanges, defaultAnimateLayoutChanges, SortableContext
 import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { useAssistantUnread } from "@/routes/assistant";
 import {
+  BotIcon,
   AlarmClockIcon,
   AlarmClockOffIcon,
   CheckIcon,
@@ -238,6 +240,7 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
       </nav>
       <div className="space-y-0.5 border-t px-2 py-2">
         <UndoNotice />
+        <AssistantLink />
         <Link to="/machines" className={cn(row, "h-8 max-md:h-11 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
           <HexagonIcon className="size-4 text-machine" /> Machines
         </Link>
@@ -253,6 +256,17 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
       </div>
       {!drawer && <ResizeHandle />}
     </aside>
+  );
+}
+
+/** Your assistant (docs/assistant.md), with its unread notices. */
+function AssistantLink() {
+  const unread = useAssistantUnread();
+  return (
+    <Link to="/assistant" className={cn(row, "h-8 max-md:h-11 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
+      <BotIcon className="size-4" /> Assistant
+      {unread > 0 && <span className="ml-auto rounded-full bg-primary px-1.5 text-[0.625rem] leading-4 font-medium text-primary-foreground tabular-nums">{unread}</span>}
+    </Link>
   );
 }
 
