@@ -9425,6 +9425,51 @@
         ]
       }
     },
+    "/v1/redirects/claim": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Take a redirect that landed for a flow you started (§11.5), with the\nclaim secret its start gave you. Once: a second claim finds nothing.",
+        "operationId": "claim_redirect",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRedirect"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimedRedirect"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The provider hasn't redirected yet: ask again"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/service-accounts/{service_account}": {
       "get": {
         "tags": [
@@ -14022,6 +14067,17 @@
       "AuthorizeRequest": {
         "type": "object",
         "properties": {
+          "client": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClientKind",
+                "description": "What started the flow. With the tunnel on (§11.5), the provider\nredirects to the hooks hostname instead of `redirect_uri`, which sends\nthis kind of client back, and the response carries a `claim` secret."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "redirect_uri": {
             "type": [
               "string",
@@ -14037,6 +14093,13 @@
           "state"
         ],
         "properties": {
+          "claim": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The redirect store's claim secret (`POST /v1/redirects/claim`), when\nthe provider redirects to the hooks hostname."
+          },
           "state": {
             "type": "string"
           },
@@ -14521,6 +14584,21 @@
           }
         }
       },
+      "ClaimRedirect": {
+        "type": "object",
+        "required": [
+          "state",
+          "claim"
+        ],
+        "properties": {
+          "claim": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
       "ClaimedInstallations": {
         "type": "object",
         "description": "What a claim linked: installations made since the install began that the\ncaller's GitHub account can reach. Empty while GitHub has none yet.",
@@ -14535,6 +14613,39 @@
             }
           }
         }
+      },
+      "ClaimedRedirect": {
+        "type": "object",
+        "description": "A provider's redirect, as it landed on the hooks hostname.",
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ClientKind": {
+        "type": "string",
+        "description": "The client a flow sends back to once its provider redirects (§11.5).",
+        "enum": [
+          "cli",
+          "desktop",
+          "ios"
+        ]
       },
       "ClientNode": {
         "type": "object",

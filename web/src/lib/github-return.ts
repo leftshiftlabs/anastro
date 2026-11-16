@@ -3,8 +3,11 @@
 
 const PENDING = "anastro.github.pending";
 
-/** The flow this browser left for GitHub, to tell a returning `code` apart and to know an install's org. */
-export type Pending = { kind: "app" | "user" | "install"; state: string; org?: string };
+/**
+ * The flow this browser left for GitHub, to tell a returning `code` apart and to know an install's org.
+ * With `claim`, the tunnel's redirect store kept GitHub's return, which this claims over iroh (§11.5).
+ */
+export type Pending = { kind: "app" | "user" | "install"; state: string; org?: string; claim?: string };
 
 export type Outcome = { ok: boolean; message: string };
 

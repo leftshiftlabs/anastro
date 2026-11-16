@@ -425,7 +425,11 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        match (b[i], s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+        match (
+            b[i],
+            s.get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok()),
+        ) {
             (b'%', Some(v)) => {
                 out.push(v);
                 i += 3;
@@ -502,7 +506,10 @@ fn open_link(app: &AppHandle, url: &Url) {
         show_window(app);
         return;
     }
-    if let Some(path) = github_app::link_return(url).or_else(|| link_path(url)) {
+    if let Some(path) = github_app::link_return(url)
+        .or_else(|| github_app::redirect_return(url))
+        .or_else(|| link_path(url))
+    {
         go(app, path);
     }
 }

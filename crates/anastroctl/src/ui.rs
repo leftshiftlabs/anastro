@@ -1479,6 +1479,7 @@ mod tests {
             name: String::new(),
             org: None,
             project: None,
+            ..Default::default()
         };
         let mut proxy = Proxy::new(addr, connect, None)
             .unwrap()

@@ -586,6 +586,7 @@ async fn operator_keys_only_drain_nodes(pool: PgPool) {
         signer: operator.to_string(),
         signature: String::new(),
         endpoints: Default::default(),
+        wellknown: None,
     };
     std::fs::write(&path, serde_json::to_vec(&signed).unwrap()).unwrap();
     let api = Api(app(

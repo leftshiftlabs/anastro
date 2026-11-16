@@ -23,6 +23,12 @@ pub struct Payload {
     /// What the phone's client file calls the cluster.
     pub context: String,
     pub nodes: Vec<Node>,
+    /// The cluster's operator keys and the tunnel's hooks hostname, which the
+    /// client pins to trust the cluster's well-known document later (§11.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<String>,
 }
 
 /// A node as a client file names it (§5.5).
@@ -54,7 +60,16 @@ impl Payload {
             key: data_encoding::BASE64URL_NOPAD.encode(&key.to_bytes()),
             context: context.to_owned(),
             nodes,
+            operator_keys: Vec::new(),
+            hooks: None,
         }
+    }
+
+    /// Carry what the issuing client pins for the cluster (§11.5).
+    pub fn pinning(mut self, context: &crate::remote::Context) -> Self {
+        self.operator_keys = context.operator_keys.clone();
+        self.hooks = context.hooks.clone();
+        self
     }
 
     /// The link the QR code carries. Everything is in the fragment, which a

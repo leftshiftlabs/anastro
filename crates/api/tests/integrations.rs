@@ -420,6 +420,8 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         json!([
             "http://127.0.0.1/callback",
             "anastro://github/callback",
+            // The tunnel's redirect store, on the hooks hostname (§11.5).
+            "https://anastro.example.com/v1/redirects/github",
             "https://ui.example.com/settings"
         ])
     );
@@ -428,7 +430,7 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         local["setup_url"],
         "https://anastro.example.com/v1/integrations/github/setup"
     );
-    assert_eq!(local["callback_urls"][2], "http://localhost:7480/settings");
+    assert_eq!(local["callback_urls"][3], "http://localhost:7480/settings");
     let (status, _) = c
         .call(
             Method::POST,

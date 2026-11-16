@@ -81,7 +81,15 @@ const REMOVED: &[(&str, &str)] = &[
         "auth.api_token_max_ttl",
         "API tokens became API keys (§18.4); set auth.api_key_max_ttl",
     ),
+    ("api.public_hostname", HOOKS),
+    ("cloudflare.tunnel_token", LOCAL_TUNNEL),
+    ("cloudflare.routes", LOCAL_TUNNEL),
 ];
+
+const HOOKS: &str = "the tunnel serves webhooks and redirects on `cloudflare.hooks_hostname`, and \
+     never the API (§11.5)";
+const LOCAL_TUNNEL: &str = "the tunnel is locally managed: give `cloudflare.tunnel_id` and its \
+     `credentials`, and `machined` renders the ingress (§11.5)";
 
 const BROWSER_SIGN_IN: &str = "browsers reach Anastro only through `anastroctl ui` or the apps, \
      signed in as the device (§18.2)";

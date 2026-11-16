@@ -32,30 +32,19 @@ The cluster file. Only `[cluster]` is required.
 | `deploy_keys` | array of string | `[]` | Public keys CI applies configs with: nodes accept a config one signs only if it changes nothing outside the built-in deploy allowlist (`apply::deploy_may_change`). They can't change these lists. |
 | `plan_keys` | array of string | `[]` | Public keys that may read nodes' running configs and status, for plans on pull requests. They can't sign anything. |
 
-## [api]
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `public_hostname` | string |  |  |
-
 ## [cloudflare]
+
+Cloudflare Tunnel: a locally managed tunnel whose ingress `machined` renders, so it carries only the hooks hostname and each control-plane node's relay hostname, never the API or the UI.
 
 Accepted, but nothing reads this table yet.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `enabled` | boolean | `false` |  |
-| `tunnel_token` | secret reference |  |  |
-| `healthz_watchdog` | boolean | `true` |  |
-
-## [[cloudflare.routes]]
-
-Accepted, but nothing reads this table yet.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `hostname` | string | required |  |
-| `service` | string | required | One of `"api"`, `"ui"`. |
+| `tunnel_id` | string |  | The tunnel's UUID, as `cloudflared tunnel create` prints it. |
+| `credentials` | secret reference |  | The tunnel's credentials JSON (`~/.cloudflared/<tunnel_id>.json`). |
+| `hooks_hostname` | string |  | Where GitHub's webhooks, redirects and `/.well-known/anastro` are served, e.g. `hooks.example.com`. |
+| `healthz_watchdog` | boolean | `true` | Stop `cloudflared` on a node whose hooks listener fails `/healthz`. |
 
 ## [iroh]
 

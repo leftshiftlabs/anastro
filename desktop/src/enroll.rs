@@ -154,7 +154,14 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
     let result = pair_device(&reach, &context, pairing, own).await;
     let _ = std::fs::remove_file(&reach);
     result?;
-    add_context(&file, &context, &payload.nodes)
+    let name = add_context(&file, &context, &payload.nodes)?;
+    anastroctl_lib::wellknown::pin(
+        &file,
+        &name,
+        &payload.operator_keys,
+        payload.hooks.as_deref(),
+    )?;
+    Ok(name)
 }
 
 #[cfg(desktop)]

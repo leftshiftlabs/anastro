@@ -213,10 +213,15 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_SECRETD_SOCKET")]
     secretd_socket: Option<PathBuf>,
 
-    /// `https://<api.public_hostname>`, where GitHub sends webhooks and
-    /// redirects (§19.1).
+    /// `https://<cloudflare.hooks_hostname>`, where GitHub sends webhooks and
+    /// redirects (§11.5, §19.1).
     #[arg(long, env = "ANASTRO_PUBLIC_URL")]
     public_url: Option<String>,
+
+    /// The hooks listener, all the tunnel's hooks hostname reaches (§11.5):
+    /// loopback, for this node's `cloudflared`.
+    #[arg(long, env = "ANASTRO_HOOKS_LISTEN")]
+    hooks_listen: Option<SocketAddr>,
 
     /// `[threads] default_access` for new threads.
     #[arg(
@@ -424,6 +429,21 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             ui_dir: args.ui_dir,
         },
     );
+    let hooks = match args.hooks_listen {
+        Some(addr) => {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding the hooks listener {addr}"))?;
+            let app = anastro_api::hooks::app(state.clone(), args.node_config.clone());
+            tracing::info!(%addr, "serving the tunnel's hooks hostname");
+            Some(tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, app).await {
+                    tracing::error!(error = %e, "serving the hooks listener");
+                }
+            }))
+        }
+        None => None,
+    };
 
     if let Some(db) = &db {
         if let (Some(name), Some(id_file)) = (&args.node_name, &args.node_id_file) {
@@ -564,7 +584,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(crate::shutdown_signal())
     .await?;
-    for task in [forwarded, agents, control, dwfs, sidecar]
+    for task in [forwarded, agents, control, dwfs, sidecar, hooks]
         .into_iter()
         .flatten()
     {

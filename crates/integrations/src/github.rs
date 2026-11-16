@@ -284,6 +284,14 @@ pub fn manifest(
         json!("http://127.0.0.1/callback"),
         json!("anastro://github/callback"),
     ];
+    // With the tunnel on, every client's links come back to the hooks
+    // hostname's redirect store, and the client claims them over iroh (§11.5).
+    if let Some(base) = public_url {
+        callbacks.push(json!(format!(
+            "{}/v1/redirects/github",
+            base.trim_end_matches('/')
+        )));
+    }
     if let Some(ui) = ui_url {
         // The UI's GitHub settings finish installs: at the UI's own
         // hostname, ahead of `apid`'s setup page; on localhost only without
@@ -851,6 +859,16 @@ mod tests {
         assert_eq!(
             public["setup_url"],
             "https://anastro.example/v1/integrations/github/setup"
+        );
+        // The tunnel's hooks hostname: webhooks, and the redirect store
+        // every client's account links come back to.
+        assert_eq!(
+            public["hook_attributes"]["url"],
+            "https://anastro.example/v1/integrations/github/webhook"
+        );
+        assert_eq!(
+            public["callback_urls"][2],
+            "https://anastro.example/v1/redirects/github"
         );
     }
 

@@ -377,6 +377,35 @@ async fn wait(
         .context("gave up waiting for GitHub after 15 minutes")??
 }
 
+/// Wait for a redirect to land in the tunnel's redirect store (§11.5), and
+/// take its code: once, with the claim secret only this client holds.
+async fn claim_redirect(session: &Session, state: &str, claim: &str) -> anyhow::Result<String> {
+    let body = json!({ "state": state, "claim": claim });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
+    loop {
+        // 202 (no body yet) until the browser comes back.
+        let v: Value = session
+            .call(None, Method::POST, "/v1/redirects/claim", Some(&body))
+            .await?;
+        if !v.is_null() {
+            let r: anastro_api_types::integrations::ClaimedRedirect = serde_json::from_value(v)?;
+            if let Some(e) = r.error {
+                bail!(
+                    "GitHub said {e}{}",
+                    r.error_description
+                        .map(|d| format!(": {d}"))
+                        .unwrap_or_default()
+                );
+            }
+            return r.code.context("GitHub's redirect had no code");
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("gave up waiting for GitHub after 15 minutes");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 fn param<'a>(q: &'a [(String, String)], key: &str) -> anyhow::Result<&'a str> {
     q.iter()
         .find(|(k, _)| k == key)
@@ -718,27 +747,46 @@ pub async fn github(session: &Session, flag: Option<&str>, cmd: GithubCmd) -> an
                     None,
                     Method::POST,
                     "/v1/integrations/github/user/authorize",
-                    Some(&json!({ "redirect_uri": format!("http://127.0.0.1:{port}/callback") })),
+                    Some(&json!({
+                        "redirect_uri": format!("http://127.0.0.1:{port}/callback"),
+                        "client": "cli",
+                    })),
                 )
                 .await?;
-            println!(
-                "Authorize the app on GitHub in a browser on this machine:\n{}",
-                a.url
-            );
-            open_browser(&a.url);
-            let q = wait(task).await?;
-            if param(&q, "state")? != a.state {
-                bail!("GitHub sent back another state");
-            }
+            let code = match &a.claim {
+                // The tunnel's hooks hostname takes GitHub's redirect, from a
+                // browser anywhere; this claims it over iroh (§11.5).
+                Some(claim) => {
+                    task.abort();
+                    println!("Authorize the app on GitHub, in any browser:\n{}", a.url);
+                    open_browser(&a.url);
+                    claim_redirect(session, &a.state, claim).await?
+                }
+                None => {
+                    println!(
+                        "Authorize the app on GitHub in a browser on this machine:\n{}",
+                        a.url
+                    );
+                    open_browser(&a.url);
+                    let q = wait(task).await?;
+                    if param(&q, "state")? != a.state {
+                        bail!("GitHub sent back another state");
+                    }
+                    param(&q, "code")?.to_owned()
+                }
+            };
             let u: GithubUserLink = session
                 .call(
                     None,
                     Method::POST,
                     "/v1/integrations/github/user",
-                    Some(&json!({ "code": param(&q, "code")?, "state": a.state })),
+                    Some(&json!({ "code": code, "state": a.state })),
                 )
                 .await?;
-            println!("linked {}, commits as {} <{}>", u.login, u.name, u.email);
+            println!(
+                "linked GitHub account {}, commits as {} <{}>",
+                u.login, u.name, u.email
+            );
         }
     }
     Ok(())

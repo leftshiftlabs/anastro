@@ -22,7 +22,7 @@ struct ClientFile {
     contexts: BTreeMap<String, Context>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Context {
     /// What the client file calls it.
     #[serde(skip)]
@@ -34,6 +34,16 @@ pub struct Context {
     pub org: Option<String>,
     /// Default project for scoped CLI commands, by name or ID.
     pub project: Option<String>,
+    /// The cluster's operator keys: the only signers of its well-known
+    /// document this client takes (§11.5).
+    #[serde(default)]
+    pub operator_keys: Vec<String>,
+    /// The cluster's ID, once a well-known document named it.
+    pub cluster_id: Option<String>,
+    /// The tunnel's hooks hostname, where the well-known document is.
+    pub hooks: Option<String>,
+    /// The last well-known document's time: an older one is refused.
+    pub wellknown_issued_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -161,6 +171,8 @@ pub struct Session {
     endpoint: Endpoint,
     context: Context,
     as_operator: bool,
+    /// Where `context` came from, for a refresh (empty for detached sessions).
+    client_file: PathBuf,
 }
 
 /// Who a session connects as.
@@ -192,6 +204,7 @@ impl Session {
                 nodes: Vec::new(),
                 org: None,
                 project: None,
+                ..Default::default()
             },
             Path::new(""),
             As::Operator(Box::new(key)),
@@ -209,6 +222,7 @@ impl Session {
                 nodes,
                 org: None,
                 project: None,
+                ..Default::default()
             },
             Path::new(""),
             As::Key(Box::new(key)),
@@ -227,7 +241,25 @@ impl Session {
             endpoint,
             context,
             as_operator,
+            client_file: path.to_path_buf(),
         })
+    }
+
+    /// No node answered: if the cluster publishes a well-known document, bring
+    /// the client file up to date from it (§11.5) and say so.
+    async fn unreachable(&self, e: anyhow::Error) -> anyhow::Error {
+        if self.client_file.as_os_str().is_empty() || self.context.hooks.is_none() {
+            return e;
+        }
+        match crate::wellknown::refresh(&self.client_file, &self.context).await {
+            Ok(true) => e.context(format!(
+                "no node answered, and the cluster's well-known document had new addresses for {}: updated {}; run that again",
+                self.context.name,
+                self.client_file.display()
+            )),
+            Ok(false) => e,
+            Err(w) => e.context(format!("and the cluster's well-known document: {w:#}")),
+        }
     }
 
     /// Call the cluster API on `node` (default: the first node that answers)
@@ -306,7 +338,10 @@ impl Session {
                 Err(e) => last = Some(enrollment_hint(e, &node.name, self.as_operator)),
             }
         }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("context has no nodes")))
+        match last {
+            Some(e) => Err(self.unreachable(e).await),
+            None => Err(anyhow::anyhow!("context has no nodes")),
+        }
     }
 
     /// GET a node API path whose body is a stream (Server-Sent Events).

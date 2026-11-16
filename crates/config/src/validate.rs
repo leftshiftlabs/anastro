@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -641,12 +642,7 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         );
     }
 
-    if cfg.cloudflare.enabled && cfg.cloudflare.tunnel_token.is_none() {
-        err(
-            "cloudflare.tunnel_token",
-            "required when cloudflare.enabled".into(),
-        );
-    }
+    cloudflare(cfg, &mut err);
 
     if cfg.node.is_some() && cp.len() > 1 {
         let members = cfg.network.private.as_ref().map(|p| &p.members);
@@ -911,6 +907,111 @@ fn auth(auth: &crate::Auth, err: &mut impl FnMut(&str, String)) {
     if max.is_some_and(|d| d < Duration::from_secs(30)) {
         err("auth.api_key_max_ttl", "at least 30s".into());
     }
+}
+
+/// `[cloudflare]` (§11.5): a tunnel, its credentials and the hooks hostname
+/// once enabled, and HTTPS relay hostnames of their own for the tunnel to
+/// route, since relays are stateful and can't share a hostname (§11.3).
+fn cloudflare(cfg: &Config, err: &mut impl FnMut(&str, String)) {
+    let cf = &cfg.cloudflare;
+    if !cf.enabled {
+        return;
+    }
+    match cf.tunnel_id.as_deref() {
+        None => err(
+            "cloudflare.tunnel_id",
+            "required when cloudflare.enabled".into(),
+        ),
+        Some(id) if !tunnel_uuid(id) => err(
+            "cloudflare.tunnel_id",
+            format!("{id:?} is not a tunnel UUID (cloudflared tunnel list prints it)"),
+        ),
+        _ => {}
+    }
+    if cf.credentials.is_none() {
+        err(
+            "cloudflare.credentials",
+            "required when cloudflare.enabled: the tunnel's credentials JSON, as a secret".into(),
+        );
+    }
+    let hooks = match cf.hooks_hostname.as_deref() {
+        None => {
+            err(
+                "cloudflare.hooks_hostname",
+                "required when cloudflare.enabled".into(),
+            );
+            None
+        }
+        Some(h) if !hostname(h) => {
+            err(
+                "cloudflare.hooks_hostname",
+                format!("{h:?} must be a bare hostname, such as hooks.example.com"),
+            );
+            None
+        }
+        Some(h) => Some(h),
+    };
+    let mut seen: BTreeSet<String> = hooks.map(str::to_owned).into_iter().collect();
+    let mut relays: Vec<(String, &String)> = cfg
+        .iroh
+        .control_plane_relays
+        .iter()
+        .map(|(n, u)| (format!("nodes/{n}.toml: node.iroh.relay_url"), u))
+        .collect();
+    if let Some(node) = &cfg.node
+        && node.roles.contains(&Role::Controlplane)
+        && let Some(url) = &node.iroh.relay_url
+        && !cfg.iroh.control_plane_relays.values().any(|u| u == url)
+    {
+        relays.push(("node.iroh.relay_url".into(), url));
+    }
+    for (path, url) in relays {
+        let host = url
+            .strip_prefix("https://")
+            .map(|rest| rest.trim_end_matches('/'));
+        match host {
+            Some(host) if hostname(host) => {
+                if !seen.insert(host.to_owned()) {
+                    err(
+                        &path,
+                        format!(
+                            "{host:?} is already another relay's or the hooks hostname: each relay needs its own"
+                        ),
+                    );
+                }
+            }
+            _ => err(
+                &path,
+                format!(
+                    "{url:?} must be https://<its own hostname> with cloudflare.enabled: the tunnel routes it"
+                ),
+            ),
+        }
+    }
+}
+
+/// `8-4-4-4-12` lowercase hex, as `cloudflared` prints tunnel IDs.
+fn tunnel_uuid(id: &str) -> bool {
+    let groups: Vec<&str> = id.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups.iter().all(|g| {
+            g.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// A DNS name: labels of letters, digits and dashes, at least two.
+fn hostname(h: &str) -> bool {
+    h.len() <= 253
+        && h.split('.').count() >= 2
+        && h.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        })
 }
 
 fn duration(path: &str, value: &str, err: &mut impl FnMut(&str, String)) -> Option<Duration> {

@@ -239,6 +239,7 @@ mod tests {
             signer: String::new(),
             signature: String::new(),
             endpoints: Default::default(),
+            wellknown: None,
         };
 
         let relay = nodes(Some(&unpinned), None);
@@ -274,6 +275,7 @@ mod tests {
             endpoints: [("s1".into(), old.clone()), ("cp1".into(), non_storage)]
                 .into_iter()
                 .collect(),
+            wellknown: None,
         };
         assert_eq!(
             super::storage_nodes_from(&signed, &cfg, 7444),

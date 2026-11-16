@@ -219,6 +219,14 @@ macro_rules! installation {
     };
 }
 
+pub async fn installation(db: &Db, id: i64) -> Result<Option<Installation>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(installation!(), " where id = $1"))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
 /// What GitHub says of an installation: recorded, keeping its org.
 pub async fn upsert_installation(
     db: &Db,
@@ -311,14 +319,6 @@ pub async fn installations(db: &Db, org: Option<Uuid>) -> Result<Vec<Installatio
     .bind(org)
     .fetch_all(&mut *conn)
     .await
-}
-
-pub async fn installation(db: &Db, id: i64) -> Result<Option<Installation>, sqlx::Error> {
-    let mut conn = db.read().await?;
-    sqlx::query_as(concat!(installation!(), " where id = $1"))
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -952,6 +952,14 @@ macro_rules! connection {
     };
 }
 
+pub async fn connection(db: &Db, id: Uuid) -> Result<Option<Connection>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(concat!(connection!(), " where id = $1"))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
 pub async fn add_connection(db: &Db, c: &Connection, by: Option<Uuid>) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
@@ -994,14 +1002,6 @@ pub async fn connections(
     .bind(user)
     .fetch_all(&mut *conn)
     .await
-}
-
-pub async fn connection(db: &Db, id: Uuid) -> Result<Option<Connection>, sqlx::Error> {
-    let mut conn = db.read().await?;
-    sqlx::query_as(concat!(connection!(), " where id = $1"))
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await
 }
 
 pub async fn update_connection(
@@ -1701,4 +1701,101 @@ pub async fn guest_write_tokens(db: &Db) -> Result<Vec<LiveToken>, sqlx::Error> 
     let mut conn = db.read().await?;
     sqlx::query_as("select id, machine_id, repo, wrapped_dek, ciphertext from integrations.git_tokens where guest_write and revoked_at is null and expires_at > now()")
         .fetch_all(&mut *conn).await
+}
+
+/// A flow waiting on its provider's redirect (§11.5).
+pub struct NewRedirect<'a> {
+    pub state_hash: &'a [u8],
+    pub flow: &'a str,
+    pub client: &'a str,
+    pub user: Uuid,
+    pub claim_hash: &'a [u8],
+    pub ttl: time::Duration,
+}
+
+/// Keep a flow's place in the redirect store, and drop expired ones.
+pub async fn create_redirect(db: &Db, r: &NewRedirect<'_>) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("delete from integrations.redirects where expires_at < now()")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "insert into integrations.redirects (state_hash, flow, client, user_id, claim_hash, expires_at) \
+         values ($1, $2, $3, $4, $5, now() + $6)",
+    )
+    .bind(r.state_hash)
+    .bind(r.flow)
+    .bind(r.client)
+    .bind(r.user)
+    .bind(r.claim_hash)
+    .bind(r.ttl)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The provider's redirect, kept for the flow's client: the first one wins.
+/// Returns the client kind the flow recorded, or `None` for a state that
+/// isn't waiting (unknown, expired, already landed).
+pub async fn land_redirect(
+    db: &Db,
+    state_hash: &[u8],
+    flow: &str,
+    params: &serde_json::Value,
+) -> Result<Option<String>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_scalar(
+        "update integrations.redirects set params = $3 \
+         where state_hash = $1 and flow = $2 and params is null and expires_at > now() \
+         returning client",
+    )
+    .bind(state_hash)
+    .bind(flow)
+    .bind(params)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// What claiming a redirect found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// Taken, once: the provider's parameters.
+    Landed(serde_json::Value),
+    /// The flow is the caller's, but the redirect hasn't come back yet.
+    Waiting,
+    Unknown,
+}
+
+/// The parameters of a redirect `user` started, for the holder of its claim
+/// secret, once.
+pub async fn claim_redirect(
+    db: &Db,
+    state_hash: &[u8],
+    user: Uuid,
+    claim_hash: &[u8],
+) -> Result<Claim, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
+        "select params from integrations.redirects \
+         where state_hash = $1 and user_id = $2 and claim_hash = $3 and expires_at > now()",
+    )
+    .bind(state_hash)
+    .bind(user)
+    .bind(claim_hash)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        None => Claim::Unknown,
+        Some((None,)) => Claim::Waiting,
+        Some((Some(_),)) => {
+            let taken: Option<serde_json::Value> = sqlx::query_scalar(
+                "delete from integrations.redirects where state_hash = $1 and params is not null \
+                 returning params",
+            )
+            .bind(state_hash)
+            .fetch_optional(&mut *conn)
+            .await?;
+            taken.map_or(Claim::Unknown, Claim::Landed)
+        }
+    })
 }

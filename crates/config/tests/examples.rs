@@ -70,7 +70,7 @@ fn literal_secret_is_rejected() {
         control_plane = ["a"]
         [cloudflare]
         enabled = true
-        tunnel_token = "eyJhIjoiabc123"
+        credentials = "eyJhIjoiabc123"
     "#;
     let err = toml::from_str::<anastro_config::Config>(toml).unwrap_err();
     assert!(err.to_string().contains("not a literal value"), "{err}");
@@ -442,6 +442,11 @@ fn auth_rules() {
             "[api]\nui_hostname = \"ui.example.com\"\n",
             "api.ui_hostname",
         ),
+        (
+            "[api]\npublic_hostname = \"a.example.com\"\n",
+            "api.public_hostname",
+        ),
+        ("[cloudflare]\nroutes = []\n", "cloudflare.routes"),
     ] {
         std::fs::write(dir.join("anastro.toml"), format!("{base}{extra}")).unwrap();
         let err = Repo::load(&dir)
@@ -645,4 +650,63 @@ fn garage_replication_needs_as_many_storage_nodes() {
         node("s3", "\"storage\"", Some("mini2"), 3),
     );
     assert!(messages(&[("s1", &s1), ("s2", &s2), ("s3", &s3)]).is_empty());
+}
+
+#[test]
+fn cloudflare_tunnels_route_their_own_hostnames() {
+    let issues = |extra: &str| -> Vec<String> {
+        let cfg: Config = toml::from_str(&format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n{extra}"
+        ))
+        .unwrap();
+        validate(&cfg)
+            .into_iter()
+            .filter(|i| i.path.contains("cloudflare") || i.path.contains("relay_url"))
+            .map(|i| i.path)
+            .collect()
+    };
+    assert_eq!(
+        issues("[cloudflare]\nenabled = true"),
+        [
+            "cloudflare.tunnel_id",
+            "cloudflare.credentials",
+            "cloudflare.hooks_hostname"
+        ]
+    );
+    let on = "[cloudflare]\nenabled = true\ntunnel_id = \"6ff42ae2-765d-4adf-8112-31c55c1551ef\"\ncredentials = \"secret:cloudflare/tunnel_credentials\"\nhooks_hostname = \"hooks.example.com\"\n";
+    assert!(issues(on).is_empty());
+    assert_eq!(
+        issues(&on.replace("\"hooks.example.com", "\"https://hooks.example.com")),
+        ["cloudflare.hooks_hostname"]
+    );
+    // Each relay on its own https hostname, apart from hooks and each other.
+    let relays =
+        |a: &str, b: &str| format!("{on}[iroh.control_plane_relays]\na = \"{a}\"\nb = \"{b}\"\n");
+    assert!(
+        issues(&relays(
+            "https://relay-1.example.com",
+            "https://relay-2.example.com"
+        ))
+        .is_empty()
+    );
+    assert_eq!(
+        issues(&relays(
+            "https://relay-1.example.com",
+            "https://relay-1.example.com"
+        )),
+        ["nodes/b.toml: node.iroh.relay_url"]
+    );
+    assert_eq!(
+        issues(&relays("http://10.0.0.1:3340", "https://hooks.example.com")),
+        [
+            "nodes/a.toml: node.iroh.relay_url",
+            "nodes/b.toml: node.iroh.relay_url"
+        ]
+    );
+    // Off, nothing is required, credentials included.
+    let off: Config = toml::from_str(
+        "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n[cloudflare]\ncredentials = \"secret:cloudflare/tunnel_credentials\"",
+    )
+    .unwrap();
+    assert!(!anastro_config::required_secrets(&off).contains("cloudflare/tunnel_credentials"));
 }

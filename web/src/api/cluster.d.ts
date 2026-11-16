@@ -2608,6 +2608,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/redirects/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take a redirect that landed for a flow you started (§11.5), with the
+         *     claim secret its start gave you. Once: a second claim finds nothing.
+         */
+        post: operations["claim_redirect"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/service-accounts/{service_account}": {
         parameters: {
             query?: never;
@@ -3808,9 +3828,15 @@ export interface components {
             type: string;
         };
         AuthorizeRequest: {
+            client?: components["schemas"]["ClientKind"] | null;
             redirect_uri?: string | null;
         };
         AuthorizeUrl: {
+            /**
+             * @description The redirect store's claim secret (`POST /v1/redirects/claim`), when
+             *     the provider redirects to the hooks hostname.
+             */
+            claim?: string | null;
             state: string;
             url: string;
         };
@@ -3997,6 +4023,10 @@ export interface components {
         ClaimInstallations: {
             state: string;
         };
+        ClaimRedirect: {
+            claim: string;
+            state: string;
+        };
         /**
          * @description What a claim linked: installations made since the install began that the
          *     caller's GitHub account can reach. Empty while GitHub has none yet.
@@ -4004,6 +4034,17 @@ export interface components {
         ClaimedInstallations: {
             linked: components["schemas"]["GithubInstallation"][];
         };
+        /** @description A provider's redirect, as it landed on the hooks hostname. */
+        ClaimedRedirect: {
+            code?: string | null;
+            error?: string | null;
+            error_description?: string | null;
+        };
+        /**
+         * @description The client a flow sends back to once its provider redirects (§11.5).
+         * @enum {string}
+         */
+        ClientKind: "cli" | "desktop" | "ios";
         /** @description A node as a client file names it (§5.5). */
         ClientNode: {
             name: string;
@@ -13048,6 +13089,44 @@ export interface operations {
             };
             /** @description The name is taken */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    claim_redirect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimRedirect"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaimedRedirect"];
+                };
+            };
+            /** @description The provider hasn't redirected yet: ask again */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

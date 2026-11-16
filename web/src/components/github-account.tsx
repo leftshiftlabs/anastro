@@ -35,20 +35,40 @@ function returnTo(): string {
   return local && port ? `http://127.0.0.1:${port}/callback` : `${origin}${PAGE}`;
 }
 
+/**
+ * The apps name themselves, so with the tunnel on the cluster sends GitHub's
+ * return to its hooks hostname, which sends the app back (§11.5).
+ */
+function appClient(): { client?: "desktop" | "ios" } {
+  if (!desktop) return {};
+  return { client: /iPhone|iPad|iPod/.test(navigator.userAgent) ? "ios" : "desktop" };
+}
+
 /** Each return is one-time: StrictMode's second effect mustn't spend its state again. */
 const handled = new Set<string>();
 
 function useLinkReturn(): Outcome | undefined {
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const { code, state } = useSearch({ strict: false }) as { code?: string; state?: string };
+  const search = useSearch({ strict: false }) as { code?: string; state?: string; redirect_state?: string };
+  // With the tunnel, the app comes back with the state only, and claims the
+  // code GitHub sent to the hooks hostname (§11.5).
+  const state = search.state ?? search.redirect_state;
+  const once = search.code ?? search.redirect_state;
   const [outcome, setOutcome] = useState<Outcome>();
   useEffect(() => {
-    if (!code || !state || handled.has(code)) return;
-    handled.add(code);
+    if (!state || !once || handled.has(once)) return;
+    handled.add(once);
     const pending = takePending();
     const finish = async () => {
       if (pending?.kind !== "user" || pending.state !== state) throw new Error("this browser didn't start that link: start again");
+      let code = search.code;
+      if (!code && pending.claim) {
+        const claimed = await call(api.POST("/v1/redirects/claim", { body: { state, claim: pending.claim } }));
+        if (claimed?.error) throw new Error(claimed.error_description ?? claimed.error);
+        code = claimed?.code ?? undefined;
+      }
+      if (!code) throw new Error("GitHub's return had no code: start again");
       const link = await call(api.POST("/v1/integrations/github/user", { body: { code, state } }));
       return `Linked GitHub account ${link.login}.`;
     };
@@ -59,7 +79,7 @@ function useLinkReturn(): Outcome | undefined {
         void qc.invalidateQueries({ queryKey: ["github"] });
         void navigate({ to: PAGE, search: {}, replace: true });
       });
-  }, [code, state, qc, navigate]);
+  }, [once, state, search.code, qc, navigate]);
   return outcome;
 }
 
@@ -71,8 +91,8 @@ export function GithubAccount() {
   const outcome = useLinkReturn();
   const start = useMutation({
     mutationFn: () =>
-      call(api.POST("/v1/integrations/github/user/authorize", { body: { redirect_uri: returnTo() } })),
-    onSuccess: (r) => leaveFor(r.url, { kind: "user", state: r.state }),
+      call(api.POST("/v1/integrations/github/user/authorize", { body: { redirect_uri: returnTo(), ...appClient() } })),
+    onSuccess: (r) => leaveFor(r.url, { kind: "user", state: r.state, ...(r.claim ? { claim: r.claim } : {}) }),
     onError: report("Linking your GitHub account"),
   });
   const unlink = useMutation({

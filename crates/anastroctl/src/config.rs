@@ -1531,6 +1531,68 @@ fn ensure_same_directory_state(
     Ok(())
 }
 
+/// With the tunnel on, the cluster's `/.well-known/anastro` (§11.5): its
+/// control-plane nodes as the client file knows them, their relays, the hooks
+/// hostname and the operator keys, signed with the config.
+pub fn wellknown(
+    repo: &Repo,
+    key: &SecretKey,
+    issued_at: i64,
+    endpoints: &BTreeMap<String, String>,
+) -> anyhow::Result<Option<anastro_api_types::SignedWellKnown>> {
+    let cluster = repo.cluster_config()?;
+    // Only an operator key vouches for the cluster: with a deploy key, nodes
+    // keep the document they have.
+    let operator = cluster
+        .cluster
+        .operator_keys
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&key.public().to_string()));
+    if !cluster.cloudflare.enabled || !operator {
+        return Ok(None);
+    }
+    let mut nodes = Vec::new();
+    for name in &cluster.cluster.control_plane {
+        let Some(endpoint_id) = endpoints.get(name) else {
+            bail!(
+                "the client file's context has no {name}, so the well-known document can't name it"
+            );
+        };
+        let relay_url = repo.node_config(name)?.node.and_then(|n| n.iroh.relay_url);
+        nodes.push(anastro_api_types::WellKnownNode {
+            name: name.clone(),
+            endpoint_id: endpoint_id.clone(),
+            relay_url,
+        });
+    }
+    let doc = anastro_api_types::WellKnown {
+        cluster_id: cluster.cluster.id.clone(),
+        cluster_name: cluster.cluster.name.clone(),
+        nodes,
+        hooks_hostname: cluster.cloudflare.hooks_hostname.clone(),
+        operator_keys: cluster.cluster.operator_keys.clone(),
+        issued_at,
+    };
+    Ok(Some(sign_wellknown(key, &doc)?))
+}
+
+pub fn sign_wellknown(
+    key: &SecretKey,
+    doc: &anastro_api_types::WellKnown,
+) -> anyhow::Result<anastro_api_types::SignedWellKnown> {
+    let document = serde_json::to_string(doc)?;
+    let signature = key.sign(&anastro_config::apply::wellknown_message(
+        doc.issued_at,
+        &document,
+    ));
+    Ok(anastro_api_types::SignedWellKnown {
+        document,
+        issued_at: doc.issued_at,
+        signer: key.public().to_string(),
+        signature: data_encoding::HEXLOWER.encode(&signature.to_bytes()),
+    })
+}
+
 fn sign(
     key: &SecretKey,
     config: String,
@@ -1544,6 +1606,7 @@ fn sign(
         signer: key.public().to_string(),
         signature: data_encoding::HEXLOWER.encode(&signature.to_bytes()),
         endpoints,
+        wellknown: None,
     }
 }
 
@@ -1581,9 +1644,21 @@ pub async fn apply(
         .into_iter()
         .map(|n| (n.name, n.node_id.to_string()))
         .collect();
+    let wellknown = wellknown(repo, key, issued_at, &endpoints)?;
     let signed = nodes
         .iter()
-        .map(|node| sign_node(repo, key, &node.name, issued_at, &endpoints))
+        .map(|node| {
+            let mut s = sign_node(repo, key, &node.name, issued_at, &endpoints)?;
+            if repo
+                .node_config(&node.name)?
+                .node
+                .as_ref()
+                .is_some_and(|n| n.roles.contains(&anastro_config::Role::Controlplane))
+            {
+                s.wellknown = wellknown.clone();
+            }
+            Ok(s)
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut ok = true;

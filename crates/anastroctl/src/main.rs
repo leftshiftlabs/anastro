@@ -172,6 +172,14 @@ enum Cmd {
         /// An invite's new user's name (default: the email).
         #[arg(long, requires = "enroll")]
         user_name: Option<String>,
+        /// A cluster's tunnel hooks hostname (§11.5): add the cluster its
+        /// signed well-known document describes, then wait for approval.
+        #[arg(conflicts_with = "enroll")]
+        hostname: Option<String>,
+        /// The operator key the hostname's document must be signed by (at
+        /// least its first 16 hex digits); without it, asked on a terminal.
+        #[arg(long, requires = "hostname")]
+        operator_key: Option<String>,
     },
     /// Who the cluster thinks this device is.
     Whoami,
@@ -1034,10 +1042,24 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             name,
             enroll,
             user_name,
+            hostname,
+            operator_key,
         } => {
+            let added = match hostname {
+                Some(h) => Some(
+                    auth::add_by_hostname(
+                        &ctx.client_file,
+                        ctx.context(),
+                        &h,
+                        operator_key.as_deref(),
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
             auth::login(
                 &ctx.client_file,
-                ctx.context(),
+                added.as_deref().or(ctx.context()),
                 name,
                 enroll.as_deref(),
                 user_name.as_deref(),

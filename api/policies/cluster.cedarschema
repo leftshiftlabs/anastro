@@ -58,6 +58,7 @@
 action "admit_host",
   "benchmark_node",
   "browse_mcp_catalog",
+  "claim_redirect",
   "cluster_audit",
   "connect_mcp_server",
   "convert_github_app_manifest",

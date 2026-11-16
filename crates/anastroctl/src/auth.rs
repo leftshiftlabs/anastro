@@ -116,6 +116,12 @@ pub async fn login(
         session.close().await;
         let signed = result?;
         let context = enroll::add_context(client_file, &payload.context, &payload.nodes)?;
+        anastroctl_lib::wellknown::pin(
+            client_file,
+            &context,
+            &payload.operator_keys,
+            payload.hooks.as_deref(),
+        )?;
         let session = Session::open(client_file, Some(&context), remote::As::Device).await?;
         let admitted = enroll::admitted(&session, &signed.user).await;
         session.close().await;
@@ -175,6 +181,63 @@ pub async fn login(
     session.close().await;
     println!("Approved: this device is signed in as {}.", result?);
     Ok(())
+}
+
+/// `anastroctl login <hooks hostname>` (§11.5): add the cluster a tunnel's
+/// hooks hostname describes to the client file, from its signed well-known
+/// document. That hostname's TLS ends at Cloudflare, so the document is
+/// trusted only for an operator key the caller names (`--operator-key`, the
+/// whole key or at least its first 16 hex digits), or confirms on a terminal.
+/// Returns the context's name.
+pub async fn add_by_hostname(
+    client_file: &Path,
+    context: Option<&str>,
+    hooks: &str,
+    operator_key: Option<&str>,
+) -> anyhow::Result<String> {
+    use anastroctl_lib::wellknown;
+    let signed = wellknown::fetch(hooks).await?;
+    let signer = signed.signer.to_ascii_lowercase();
+    match operator_key.map(str::to_ascii_lowercase) {
+        Some(k) if k.len() >= 16 && signer.starts_with(&k) => {}
+        Some(k) => bail!(
+            "{hooks}'s document is signed by {signer}, not the operator key {k} you named; \
+             not adding it"
+        ),
+        None => {
+            use std::io::{BufRead as _, IsTerminal as _, Write as _};
+            if !std::io::stdin().is_terminal() {
+                bail!(
+                    "{hooks}'s document is signed by {signer}: pass --operator-key with the \
+                     operator key you expect, from the cluster's operator"
+                );
+            }
+            eprint!(
+                "{hooks} says it's signed by operator key\n  {signer}\nCheck that with the \
+                 cluster's operator. Trust it? [y/N] "
+            );
+            std::io::stderr().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().lock().read_line(&mut answer)?;
+            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                bail!("not adding {hooks}");
+            }
+        }
+    }
+    let doc = wellknown::verify(&signed, std::slice::from_ref(&signed.signer), None, None)?;
+    anyhow::ensure!(
+        doc.operator_keys
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&signed.signer)),
+        "{hooks}'s document is signed by a key it doesn't list as an operator key"
+    );
+    let name = context.map_or_else(|| doc.cluster_name.clone(), str::to_owned);
+    wellknown::write_context(client_file, &name, &doc)?;
+    eprintln!(
+        "added cluster {} ({}) as context {name:?}",
+        doc.cluster_name, doc.cluster_id
+    );
+    Ok(name)
 }
 
 /// How long `anastroctl login` waits for an approval.
@@ -549,7 +612,9 @@ pub async fn connect_phone(
             "neither this context nor the cluster names a relay or address for a phone to reach a node by"
         );
     }
-    let link = phone::Payload::new(&key, context, nodes).link();
+    let link = phone::Payload::new(&key, context, nodes)
+        .pinning(session.context())
+        .link();
     if link_only {
         println!("{link}");
         return Ok(());
@@ -705,7 +770,9 @@ fn link_for(session: &Session, key: &SecretKey, cluster: &[ClientNode]) -> anyho
         "" => "cluster",
         n => n,
     };
-    Ok(phone::Payload::new(key, name, nodes).link())
+    Ok(phone::Payload::new(key, name, nodes)
+        .pinning(session.context())
+        .link())
 }
 
 fn print_link(link: &str, expires_at: OffsetDateTime) -> anyhow::Result<()> {

@@ -526,6 +526,47 @@ pub struct SignedConfig {
     /// whose host agents it checks the proofs of (§2.3).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub endpoints: BTreeMap<String, String>,
+    /// The cluster's public description, signed by an operator key, which a
+    /// control-plane node serves at `/.well-known/anastro` on the tunnel's
+    /// hooks hostname (§11.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wellknown: Option<SignedWellKnown>,
+}
+
+/// What clients may learn about a cluster without being enrolled (§11.5):
+/// how to reach its control plane, and which keys vouch for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WellKnown {
+    pub cluster_id: String,
+    pub cluster_name: String,
+    pub nodes: Vec<WellKnownNode>,
+    /// The tunnel's hooks hostname, where this document is served.
+    pub hooks_hostname: Option<String>,
+    /// `cluster.operator_keys`: a client following a key rotation trusts
+    /// the next document signed by any of them.
+    pub operator_keys: Vec<String>,
+    /// Seconds since the epoch. Clients refuse a document older than the
+    /// last one they took.
+    pub issued_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WellKnownNode {
+    pub name: String,
+    pub endpoint_id: String,
+    pub relay_url: Option<String>,
+}
+
+/// A [`WellKnown`] as JSON, and an operator key's Ed25519 signature over
+/// `anastro-wellknown/1\n<issued_at>\n<document>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SignedWellKnown {
+    pub document: String,
+    pub issued_at: i64,
+    /// The operator key's public half, hex.
+    pub signer: String,
+    /// Hex.
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

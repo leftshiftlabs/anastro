@@ -147,6 +147,7 @@ CRATES = {
             "config": "tests/config.rs",
             "dwfs": "tests/dwfs.rs",
             "dwfs_store": "tests/dwfs_store.rs",
+            "hooks": "tests/hooks.rs",
             "inference": "tests/inference.rs",
             "integrations": "tests/integrations.rs",
             "machine_tokens": "tests/machine_tokens.rs",

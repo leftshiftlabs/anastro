@@ -7,18 +7,13 @@
     "cluster": {
       "$ref": "#/$defs/Cluster"
     },
-    "api": {
-      "$ref": "#/$defs/Api",
-      "default": {
-        "public_hostname": null
-      }
-    },
     "cloudflare": {
       "$ref": "#/$defs/Cloudflare",
       "default": {
         "enabled": false,
-        "tunnel_token": null,
-        "routes": [],
+        "tunnel_id": null,
+        "credentials": null,
+        "hooks_hostname": null,
         "healthz_watchdog": true
       }
     },
@@ -302,26 +297,23 @@
       },
       "additionalProperties": false
     },
-    "Api": {
-      "type": "object",
-      "properties": {
-        "public_hostname": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
     "Cloudflare": {
+      "description": "Cloudflare Tunnel (§11.5): a locally managed tunnel whose ingress\n`machined` renders, so it carries only the hooks hostname and each\ncontrol-plane node's relay hostname, never the API or the UI.",
       "type": "object",
       "properties": {
         "enabled": {
           "type": "boolean",
           "default": false
         },
-        "tunnel_token": {
+        "tunnel_id": {
+          "description": "The tunnel's UUID, as `cloudflared tunnel create` prints it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentials": {
+          "description": "The tunnel's credentials JSON (`~/.cloudflared/<tunnel_id>.json`).",
           "anyOf": [
             {
               "$ref": "#/$defs/SecretRef"
@@ -331,14 +323,15 @@
             }
           ]
         },
-        "routes": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/CloudflareRoute"
-          },
-          "default": []
+        "hooks_hostname": {
+          "description": "Where GitHub's webhooks, redirects and `/.well-known/anastro` are\nserved, e.g. `hooks.example.com`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "healthz_watchdog": {
+          "description": "Stop `cloudflared` on a node whose hooks listener fails `/healthz`.",
           "type": "boolean",
           "default": true
         }
@@ -349,25 +342,6 @@
       "description": "Reference to a cluster secret, e.g. \"secret:storage/backups/access_key_id\"",
       "type": "string",
       "pattern": "^secret:[a-z0-9_-]+(/[a-z0-9_-]+)*$"
-    },
-    "CloudflareRoute": {
-      "type": "object",
-      "properties": {
-        "hostname": {
-          "type": "string"
-        },
-        "service": {
-          "$ref": "#/$defs/RouteService"
-        }
-      },
-      "additionalProperties": false
-    },
-    "RouteService": {
-      "type": "string",
-      "enum": [
-        "api",
-        "ui"
-      ]
     },
     "Iroh": {
       "type": "object",

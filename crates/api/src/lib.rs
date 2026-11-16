@@ -4,6 +4,7 @@ pub mod agent;
 pub mod auth;
 pub mod cluster;
 pub mod dwfs;
+pub mod hooks;
 mod mcp_server;
 pub mod node;
 mod problem;
@@ -308,6 +309,7 @@ mod tests {
             signer: key.into(),
             signature: String::new(),
             endpoints: Default::default(),
+            wellknown: None,
         })
         .unwrap()
     }

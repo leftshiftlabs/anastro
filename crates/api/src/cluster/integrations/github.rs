@@ -648,7 +648,7 @@ async fn unlink_github_installation(
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-struct Setup {
+pub(crate) struct Setup {
     installation_id: Option<i64>,
     #[allow(dead_code)]
     setup_action: Option<String>,
@@ -669,7 +669,7 @@ struct Setup {
     params(Setup),
     responses((status = 200, description = "Linked", content_type = "text/plain", body = String), (status = 400, body = Problem))
 )]
-async fn github_setup(
+pub(crate) async fn github_setup(
     State(state): State<AppState>,
     Query(q): Query<Setup>,
 ) -> Result<String, ApiError> {
@@ -719,7 +719,7 @@ async fn github_setup(
     request_body(content = String, content_type = "application/json"),
     responses((status = 204), (status = 401, body = Problem))
 )]
-async fn github_webhook(
+pub(crate) async fn github_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
@@ -1027,12 +1027,25 @@ async fn start_github_user_link(
         time::Duration::minutes(15),
     )
     .await?;
+    // With the tunnel on, GitHub comes back to the hooks hostname, and the
+    // client claims the code over iroh (§11.5).
+    let (redirect_uri, claim) = match (
+        req.client,
+        super::redirects::redirect_uri(i.public_url.as_deref(), "github"),
+    ) {
+        (Some(client), Some(uri)) => (
+            Some(uri),
+            Some(super::redirects::start(db, "github", client, me, &hash).await?),
+        ),
+        _ => (req.redirect_uri, None),
+    };
     Ok(Json(AuthorizeUrl {
         url: i
             .github()?
             .api
-            .authorize_url(&client_id, &state_text, req.redirect_uri.as_deref()),
+            .authorize_url(&client_id, &state_text, redirect_uri.as_deref()),
         state: state_text,
+        claim,
     }))
 }
 

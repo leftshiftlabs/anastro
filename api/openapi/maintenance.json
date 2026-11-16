@@ -321,6 +321,44 @@
           "signer": {
             "type": "string",
             "description": "The operator key's public half, hex (one of `cluster.operator_keys`)."
+          },
+          "wellknown": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SignedWellKnown",
+                "description": "The cluster's public description, signed by an operator key, which a\ncontrol-plane node serves at `/.well-known/anastro` on the tunnel's\nhooks hostname (§11.5)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SignedWellKnown": {
+        "type": "object",
+        "description": "A [`WellKnown`] as JSON, and an operator key's Ed25519 signature over\n`anastro-wellknown/1\\n<issued_at>\\n<document>`.",
+        "required": [
+          "document",
+          "issued_at",
+          "signer",
+          "signature"
+        ],
+        "properties": {
+          "document": {
+            "type": "string"
+          },
+          "issued_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "signature": {
+            "type": "string",
+            "description": "Hex."
+          },
+          "signer": {
+            "type": "string",
+            "description": "The operator key's public half, hex."
           }
         }
       }

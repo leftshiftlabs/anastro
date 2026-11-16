@@ -8,3 +8,4 @@ pub mod mcp_stdio;
 pub mod phone;
 pub mod remote;
 pub mod ui;
+pub mod wellknown;

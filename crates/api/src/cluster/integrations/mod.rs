@@ -10,9 +10,10 @@
 
 mod agent;
 mod git;
-mod github;
+pub(crate) mod github;
 pub mod mcp;
 mod pulls;
+pub(crate) mod redirects;
 mod secrets;
 
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(pulls::router())
         .merge(secrets::router())
         .merge(mcp::router())
+        .merge(redirects::router())
 }
 
 /// What `apid` needs for §19; one per process, any node serves any request.

@@ -217,12 +217,60 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Strin
 pub struct AuthorizeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
+    /// What started the flow. With the tunnel on (§11.5), the provider
+    /// redirects to the hooks hostname instead of `redirect_uri`, which sends
+    /// this kind of client back, and the response carries a `claim` secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AuthorizeUrl {
     pub url: String,
     pub state: String,
+    /// The redirect store's claim secret (`POST /v1/redirects/claim`), when
+    /// the provider redirects to the hooks hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+}
+
+/// The client a flow sends back to once its provider redirects (§11.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientKind {
+    /// `anastroctl`, which polls the claim: the page says to return to it.
+    Cli,
+    /// The desktop app, which the page sends back to through `anastro://`.
+    Desktop,
+    /// The iPhone app, likewise.
+    Ios,
+}
+
+impl ClientKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Desktop => "desktop",
+            Self::Ios => "ios",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ClaimRedirect {
+    pub state: String,
+    pub claim: String,
+}
+
+/// A provider's redirect, as it landed on the hooks hostname.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ClaimedRedirect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

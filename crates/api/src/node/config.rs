@@ -338,10 +338,11 @@ async fn config_diff(
 async fn apply_config(
     State(state): State<NodeState>,
     Query(q): Query<ApplyQuery>,
-    Json(signed): Json<SignedConfig>,
+    Json(mut signed): Json<SignedConfig>,
 ) -> Result<Json<ConfigApplied>, ApiError> {
     let _applying = state.config.applying.lock().await;
     let checked = check(&state.config, &state.node, &signed)?;
+    signed.wellknown = checked.wellknown.clone();
     if let Some(why) = refusal(&state, &checked.changes, q.reboot)
         .or_else(|| lacking(&state, &checked.config))
         .or_else(|| hardware(&state, &checked.config))
@@ -506,6 +507,9 @@ struct Checked {
     changes: Vec<Change>,
     /// When a deploy key signed it: the operator-signed config it builds on.
     anchor: Option<SignedConfig>,
+    /// The well-known document to keep with it (§11.5): an operator-signed
+    /// config's own, or, under a deploy key, the one the node already has.
+    wellknown: Option<anastro_api_types::SignedWellKnown>,
 }
 
 fn check(store: &ConfigStore, node: &str, signed: &SignedConfig) -> Result<Checked, ApiError> {
@@ -556,10 +560,24 @@ fn check(store: &ConfigStore, node: &str, signed: &SignedConfig) -> Result<Check
     } else {
         None
     };
+    let wellknown = if deploy {
+        active.signed.wellknown.clone()
+    } else {
+        if let (Some(new), Some(old)) = (&signed.wellknown, &active.signed.wellknown)
+            && new.issued_at < old.issued_at
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "this config's well-known document is older than the one this node serves",
+            ));
+        }
+        signed.wellknown.clone()
+    };
     Ok(Checked {
         changes,
         config,
         anchor,
+        wellknown,
     })
 }
 
@@ -645,7 +663,35 @@ fn parse(signed: &SignedConfig, node: Option<&str>) -> Result<Config, ApiError> 
             issues.join("; "),
         ));
     }
+    if let Some(wk) = &signed.wellknown {
+        wellknown(&config, wk)?;
+    }
     Ok(config)
+}
+
+/// The `/.well-known/anastro` a config carries (§11.5): signed by one of
+/// the operator keys the config itself lists, for this cluster.
+fn wellknown(config: &Config, wk: &anastro_api_types::SignedWellKnown) -> Result<(), ApiError> {
+    verify_signature(
+        &config.cluster.operator_keys,
+        &wk.signer,
+        &wk.signature,
+        &anastro_config::apply::wellknown_message(wk.issued_at, &wk.document),
+        "well-known document",
+    )?;
+    let doc: anastro_api_types::WellKnown = serde_json::from_str(&wk.document).map_err(|e| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("the well-known document: {e}"),
+        )
+    })?;
+    if doc.cluster_id != config.cluster.id || doc.issued_at != wk.issued_at {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the well-known document is for another cluster or another time",
+        ));
+    }
+    Ok(())
 }
 
 /// Secrets `cfg` needs that the node doesn't have (§8).
@@ -1137,6 +1183,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_configs_well_known_document_is_signed_by_its_own_operator_keys() {
+        use anastro_iroh_transport::SecretKey;
+        let (key, other) = (SecretKey::generate(), SecretKey::generate());
+        let config: Config = toml::from_str(&format!(
+            "[cluster]\nname = \"prod\"\nid = \"c_1\"\ncontrol_plane = [\"cp1\"]\noperator_keys = [\"{}\"]\n",
+            key.public()
+        ))
+        .unwrap();
+        let signed = |by: &SecretKey, cluster: &str, at: i64| {
+            let document = serde_json::to_string(&anastro_api_types::WellKnown {
+                cluster_id: cluster.into(),
+                cluster_name: "prod".into(),
+                nodes: Vec::new(),
+                hooks_hostname: Some("hooks.example.com".into()),
+                operator_keys: vec![by.public().to_string()],
+                issued_at: 7,
+            })
+            .unwrap();
+            let signature = by.sign(&anastro_config::apply::wellknown_message(at, &document));
+            anastro_api_types::SignedWellKnown {
+                document,
+                issued_at: at,
+                signer: by.public().to_string(),
+                signature: data_encoding::HEXLOWER.encode(&signature.to_bytes()),
+            }
+        };
+        assert!(wellknown(&config, &signed(&key, "c_1", 7)).is_ok());
+        assert!(wellknown(&config, &signed(&other, "c_1", 7)).is_err());
+        assert!(wellknown(&config, &signed(&key, "c_2", 7)).is_err());
+        assert!(wellknown(&config, &signed(&key, "c_1", 8)).is_err());
+    }
+
+    #[test]
     fn a_pinned_config_is_for_its_endpoint_only() {
         let mut signed = SignedConfig {
             config: String::new(),
@@ -1144,6 +1223,7 @@ mod tests {
             signer: String::new(),
             signature: String::new(),
             endpoints: Default::default(),
+            wellknown: None,
         };
         assert!(pinned(&signed, "cp1", Some("aa")).is_ok());
         signed.endpoints.insert("cp1".into(), "aa".into());

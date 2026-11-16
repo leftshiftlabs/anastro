@@ -38,6 +38,7 @@ fn sign(key: &SecretKey, config: String, issued_at: i64) -> SignedConfig {
         config,
         issued_at,
         endpoints: Default::default(),
+        wellknown: None,
     }
 }
 
@@ -132,7 +133,11 @@ async fn only_trusted_signatures_apply() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["signer"], k1.public().to_string());
 
-    let next = config(&[&k1], "cp1", "[api]\npublic_hostname = \"a.example\"");
+    let next = config(
+        &[&k1],
+        "cp1",
+        "[cloudflare]\nhooks_hostname = \"a.example\"",
+    );
     assert_eq!(
         put(sign(&k2, next.clone(), 10)).await.0,
         StatusCode::FORBIDDEN
@@ -160,7 +165,7 @@ async fn only_trusted_signatures_apply() {
 
     let (status, body) = put(sign(&k1, next.clone(), 10)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["changes"][0]["path"], "api.public_hostname");
+    assert_eq!(body["changes"][0]["path"], "cloudflare.hooks_hostname");
     assert_eq!(body["changes"][0]["mode"], "live");
 
     // Replaying an older config is refused.
@@ -170,7 +175,11 @@ async fn only_trusted_signatures_apply() {
     );
 
     // Rotate to k2: the new config is still signed by a key the node trusts now.
-    let rotated = config(&[&k2], "cp1", "[api]\npublic_hostname = \"a.example\"");
+    let rotated = config(
+        &[&k2],
+        "cp1",
+        "[cloudflare]\nhooks_hostname = \"a.example\"",
+    );
     let (status, body) = put(sign(&k1, rotated.clone(), 11)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -398,6 +407,62 @@ async fn maintenance_takes_one_self_signed_config() {
         StatusCode::CONFLICT
     );
     std::fs::remove_file(path).ok();
+}
+
+/// The cluster's `/.well-known/anastro` (§11.5) comes with an operator's
+/// config: a deploy key's keeps the one the node has, and none goes back.
+#[tokio::test]
+async fn the_well_known_document_is_an_operators_and_never_goes_back() {
+    let (k, d) = (SecretKey::generate(), SecretKey::generate());
+    let keys = format!("deploy_keys = [\"{}\"]\n", d.public());
+    let cfg = |extra: &str| config(&[&k], "cp1", &format!("{keys}{extra}"));
+    let n = node(&k, cfg(""));
+    let wk = |by: &SecretKey, at: i64| {
+        let document = serde_json::to_string(&anastro_api_types::WellKnown {
+            cluster_id: "c_1".into(),
+            cluster_name: "t".into(),
+            nodes: Vec::new(),
+            hooks_hostname: Some("hooks.example.com".into()),
+            operator_keys: vec![k.public().to_string()],
+            issued_at: at,
+        })
+        .unwrap();
+        let signature = by.sign(&anastro_config::apply::wellknown_message(at, &document));
+        anastro_api_types::SignedWellKnown {
+            document,
+            issued_at: at,
+            signer: by.public().to_string(),
+            signature: data_encoding::HEXLOWER.encode(&signature.to_bytes()),
+        }
+    };
+    let put = |who: EndpointId, s: SignedConfig| {
+        let app = n.app.clone();
+        async move { call(&app, Method::PUT, "/v1/config", who, Some(&s)).await }
+    };
+    let stored = || {
+        serde_json::from_slice::<SignedConfig>(&std::fs::read(&n.path).unwrap())
+            .unwrap()
+            .wellknown
+            .map(|w| w.issued_at)
+    };
+    let mut first = sign(&k, cfg(""), 10);
+    first.wellknown = Some(wk(&k, 10));
+    let (status, body) = put(n.admin, first).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored(), Some(10));
+    // CI's apply carries none, and the node keeps the operator's.
+    let tuned = cfg("[upgrade]\nchannel = \"beta\"");
+    assert_eq!(put(d.public(), sign(&d, tuned, 11)).await.0, StatusCode::OK);
+    assert_eq!(stored(), Some(10));
+    // Not one a deploy key signed, and not an older one.
+    let mut forged = sign(&k, cfg(""), 12);
+    forged.wellknown = Some(wk(&d, 12));
+    assert_ne!(put(n.admin, forged).await.0, StatusCode::OK);
+    let mut older = sign(&k, cfg(""), 12);
+    older.wellknown = Some(wk(&k, 5));
+    assert_eq!(put(n.admin, older).await.0, StatusCode::CONFLICT);
+    assert_eq!(stored(), Some(10));
+    std::fs::remove_file(&n.path).ok();
 }
 
 /// CI's keys (§4.4): a deploy key applies only changes on the deploy

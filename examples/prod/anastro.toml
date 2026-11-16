@@ -9,17 +9,13 @@ operator_keys = [                # who may sign configs (`anastroctl cluster key
   "GENERATE_WITH_ANASTROCTL_CLUSTER_KEY_OPERATOR",
 ]
 
-[api]
-public_hostname = "anastro.example.com"   # served via Cloudflare Tunnel
-
-[cloudflare]
-enabled      = true
-tunnel_token = "secret:cloudflare/tunnel_token"
-routes = [
-  { hostname = "anastro.example.com",    service = "api" },
-  { hostname = "ui.anastro.example.com", service = "ui"  },
-]
-healthz_watchdog = true          # stop cloudflared when local /healthz fails
+[cloudflare]                     # §11.5: a locally managed tunnel; machined renders its ingress
+enabled        = true
+tunnel_id      = "6ff42ae2-765d-4adf-8112-31c55c1551ef"   # `cloudflared tunnel create`
+credentials    = "secret:cloudflare/tunnel_credentials"   # ~/.cloudflared/<tunnel_id>.json
+hooks_hostname = "hooks.anastro.example.com"              # webhooks, redirects, /.well-known/anastro
+healthz_watchdog = true          # stop a node's cloudflared while its hooks listener fails /healthz
+                                 # each control-plane relay gets its own hostname from node.iroh.relay_url
 
 [iroh]
 run_relay = true                 # each CP node runs a relay at its node.iroh.relay_url (§11.3);

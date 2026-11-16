@@ -827,6 +827,42 @@ in
       };
     };
 
+    # §11.5: the Cloudflare tunnel's connector, with [cloudflare] enabled.
+    # machined renders its config (a locally managed tunnel: the ingress is the
+    # hooks hostname and each control-plane relay, then a 404), gives it the
+    # tunnel's credentials as a systemd credential, starts it, and stops it
+    # while the hooks listener fails /healthz. Its own user, which the node's
+    # firewall table limits to Cloudflare's edge and exactly that ingress.
+    users.users.anastro-cloudflared = {
+      isSystemUser = true;
+      group = "anastro-cloudflared";
+    };
+    users.groups.anastro-cloudflared = { };
+    systemd.services.anastro-cloudflared = {
+      description = "Anastro Cloudflare tunnel connector";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      serviceConfig = hardening // {
+        ExecStart = "${pkgs.cloudflared}/bin/cloudflared tunnel --no-autoupdate --config ${runDir}/cloudflared.yml run";
+        User = "anastro-cloudflared";
+        Group = "anastro-cloudflared";
+        Restart = "always";
+        RestartSec = 2;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+        ];
+      };
+    };
+
     # §2.3: machines, and the host agent that runs them. machined caps it from
     # node.worker.max_cpu/max_memory in a drop-in.
     systemd.slices.workloads.description = "Anastro machines";

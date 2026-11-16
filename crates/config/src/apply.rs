@@ -261,6 +261,13 @@ pub fn signed_message(
     format!("anastro-config/2\n{issued_at}\n{lines}\n{config}").into_bytes()
 }
 
+/// What an operator key signs for `/.well-known/anastro` (§11.5): the
+/// document's JSON and when it was issued. Its own prefix, so no config or
+/// release signature can pass for one.
+pub fn wellknown_message(issued_at: i64, document: &str) -> Vec<u8> {
+    format!("anastro-wellknown/1\n{issued_at}\n{document}").into_bytes()
+}
+
 /// What an operator key signs for a release (§9.3): its `SHA256SUMS`.
 pub fn release_message(sums: &[u8]) -> Vec<u8> {
     [b"anastro-release/1\n".as_slice(), sums].concat()
@@ -434,7 +441,7 @@ mod tests {
         assert_eq!(mode("postgres.max_connections"), Mode::Restart);
         assert_eq!(mode("postgres.synchronous"), Mode::Live);
         assert_eq!(mode("postgres.mode"), Mode::Immutable);
-        assert_eq!(mode("cloudflare.routes"), Mode::Live);
+        assert_eq!(mode("cloudflare.hooks_hostname"), Mode::Live);
         assert_eq!(mode("cluster.id"), Mode::Immutable);
         assert_eq!(mode("cluster.idx"), Mode::Reboot);
         assert_eq!(mode("node.network.interfaces"), Mode::Reboot);
@@ -475,9 +482,7 @@ mod tests {
         assert!(diff(&a, &cfg("[postgres]\nmax_connections = 200")).is_empty());
         let changes = diff(
             &a,
-            &cfg(
-                "[postgres]\nmax_connections = 300\n[cloudflare]\nroutes = [{ hostname = \"x\", service = \"api\" }]",
-            ),
+            &cfg("[postgres]\nmax_connections = 300\n[cloudflare]\nhooks_hostname = \"x\""),
         );
         let got: Vec<_> = changes
             .iter()
@@ -486,12 +491,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                (
-                    "cloudflare.routes",
-                    Mode::Live,
-                    Some("[]"),
-                    Some("[{ hostname = \"x\", service = \"api\" }]")
-                ),
+                ("cloudflare.hooks_hostname", Mode::Live, None, Some("\"x\"")),
                 (
                     "postgres.max_connections",
                     Mode::Restart,
@@ -504,7 +504,10 @@ mod tests {
 
     #[test]
     fn unset_fields_show_as_none() {
-        let changes = diff(&cfg(""), &cfg("[api]\npublic_hostname = \"a.example\""));
+        let changes = diff(
+            &cfg(""),
+            &cfg("[cloudflare]\nhooks_hostname = \"a.example\""),
+        );
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].old, None);
         assert_eq!(changes[0].new.as_deref(), Some("\"a.example\""));

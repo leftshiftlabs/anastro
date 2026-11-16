@@ -67,7 +67,7 @@ test("comes back to the desktop and phone apps through their deep link", async (
   renderApp("/settings");
   fireEvent.click(await screen.findByRole("button", { name: "Link GitHub account" }));
   await waitFor(() => expect(assign).toHaveBeenCalled());
-  expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: "anastro://github/callback" });
+  expect(fake.find("POST", "/v1/integrations/github/user/authorize")[0]!.body).toEqual({ redirect_uri: "anastro://github/callback", client: "desktop" });
   vi.unstubAllGlobals();
 });
 
@@ -98,6 +98,21 @@ test("finishes a link GitHub sends back to Settings → Account", async () => {
   expect(await screen.findByTestId("github-link-outcome")).toHaveTextContent("Linked GitHub account frank.");
   expect(fake.find("POST", "/v1/integrations/github/user")[0]!.body).toEqual({ code: "u5er", state: "us" });
   await waitFor(() => expect(router.state.location.search).toEqual({}));
+});
+
+test("claims a link the tunnel's redirect store kept, from the app's return", async () => {
+  sessionStorage.setItem("anastro.github.pending", JSON.stringify({ kind: "user", state: "us", claim: "k" }));
+  const fake = fakeApi({
+    ...account,
+    "GET /v1/integrations/github/user": link,
+    "GET /v1/integrations/github/user/emails": [{ email: noreply, noreply: true, primary: false }],
+    "POST /v1/redirects/claim": { code: "fr0m-store" },
+    "POST /v1/integrations/github/user": link,
+  });
+  renderApp("/settings?redirect_state=us");
+  expect(await screen.findByTestId("github-link-outcome")).toHaveTextContent("Linked GitHub account frank.");
+  expect(fake.find("POST", "/v1/redirects/claim")[0]!.body).toEqual({ state: "us", claim: "k" });
+  expect(fake.find("POST", "/v1/integrations/github/user")[0]!.body).toEqual({ code: "fr0m-store", state: "us" });
 });
 
 test("a link this browser didn't start isn't finished", async () => {

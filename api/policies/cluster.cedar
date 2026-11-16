@@ -82,6 +82,10 @@ when { resource has project_editor && principal in resource.project_editor };
 permit (principal, action == Action::"claim_github_installations", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("claim_redirect:authenticated")
+permit (principal, action == Action::"claim_redirect", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("clear_thread:project:editor")
 permit (principal, action == Action::"clear_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

@@ -28,6 +28,14 @@ pub const AGENTS_LISTEN: &str = "127.0.0.1:7445";
 /// apid and the sidecar's group can enter.
 pub const AGENTS_API_SOCKET: &str = "/run/anastro-agents-api/apid.sock";
 pub const RELAY: &str = "anastro-relay.service";
+/// The tunnel's connector (§11.5), as its own user, which the firewall
+/// keys its egress rules on.
+pub const CLOUDFLARED: &str = "anastro-cloudflared.service";
+pub const CLOUDFLARED_USER: &str = "anastro-cloudflared";
+/// Under `run_dir`: the connector's config, with the ingress `machined` renders.
+pub const CLOUDFLARED_CONFIG: &str = "cloudflared.yml";
+/// `apid`'s hooks listener: all the tunnel's hooks hostname reaches (§11.5).
+pub const HOOKS_LISTEN: &str = "127.0.0.1:7446";
 /// Under `run_dir`: the public half of the operator bundle's recovery key
 /// (§18.3), which `machined` and the relay admit beside the enrolled set.
 pub const RECOVERY_KEY: &str = "recovery-key";
@@ -702,12 +710,16 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
                 apid_env.push(("ANASTRO_MCP_CLUSTER_NETWORKS", nets.join(",")));
             }
         }
-        if let Some(host) = &cfg.api.public_hostname {
-            apid_env.push(("ANASTRO_PUBLIC_URL", format!("https://{host}")));
+        if let Some(url) = cfg.cloudflare.public_url() {
+            apid_env.push(("ANASTRO_PUBLIC_URL", url));
         }
         if opd {
             apid_env.push(("ANASTRO_OPD_SOCKET", OPD_SOCKET.into()));
         }
+    }
+    // §11.5: what the tunnel's hooks hostname reaches, on loopback only.
+    if cfg.cloudflare.enabled {
+        apid_env.push(("ANASTRO_HOOKS_LISTEN", HOOKS_LISTEN.into()));
     }
     // §8.2: the cluster secret store, which apid serves through secretd.
     let secretd = secretd_runs(cfg, layout);
@@ -994,6 +1006,15 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         services.push(("relay".into(), RELAY.into()));
     }
 
+    let tunnel = if cfg.cloudflare.enabled {
+        let tunnel = cloudflared(cfg, layout)?;
+        files.extend(tunnel.files.iter().cloned());
+        services.push(("cloudflared".into(), CLOUDFLARED.into()));
+        Some(tunnel)
+    } else {
+        None
+    };
+
     if node.roles.contains(&Role::Worker) {
         worker(cfg, node, layout, true, &mut files, &mut services)?;
     }
@@ -1004,7 +1025,14 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     } else {
         PRIVATE_PORTS.to_owned()
     };
-    let firewall = cidr.map(|cidr| private_firewall(cidr, &ports));
+    let firewall = match (cidr, &tunnel) {
+        (Some(cidr), t) => Some(firewall_table(
+            &private_chain(cidr, &ports),
+            t.as_ref().map_or("", |t| t.egress.as_str()),
+        )),
+        (None, Some(t)) => Some(firewall_table("", &t.egress)),
+        (None, None) => None,
+    };
 
     Ok(Plan {
         node: node.name.clone(),
@@ -1090,9 +1118,118 @@ pub fn keyd_missing(cfg: &Config, layout: &Layout) -> Vec<&'static str> {
 
 /// The rules that let `cidr` reach `ports` (§11.1).
 fn private_firewall(cidr: &str, ports: &str) -> String {
+    firewall_table(&private_chain(cidr, ports), "")
+}
+
+fn private_chain(cidr: &str, ports: &str) -> String {
     format!(
-        "table inet anastro\ndelete table inet anastro\ntable inet anastro {{\n  chain private {{\n    type filter hook input priority -10; policy accept;\n    ip saddr {cidr} tcp dport {{ {ports} }} meta mark set {PRIVATE_MARK}\n  }}\n}}\n"
+        "  chain private {{\n    type filter hook input priority -10; policy accept;\n    ip saddr {cidr} tcp dport {{ {ports} }} meta mark set {PRIVATE_MARK}\n  }}\n"
     )
+}
+
+/// `machined`'s table, replaced whole each time it's loaded.
+fn firewall_table(private: &str, egress: &str) -> String {
+    format!(
+        "table inet anastro\ndelete table inet anastro\ntable inet anastro {{\n{private}{egress}}}\n"
+    )
+}
+
+/// `cloudflared`'s files, and the rules for what it may reach (§11.5).
+struct Tunnel {
+    files: Vec<File>,
+    egress: String,
+}
+
+/// A locally managed tunnel: its ingress is this, not the dashboard's. The
+/// hooks hostname reaches `apid`'s hooks listener here; each control-plane
+/// node's relay hostname, that node's relay on the private network, so any
+/// node's connector carries any relay (§11.3); everything else is a 404.
+fn cloudflared(cfg: &Config, layout: &Layout) -> anyhow::Result<Tunnel> {
+    let cf = &cfg.cloudflare;
+    let id = cf.tunnel_id.as_deref().context("cloudflare.tunnel_id")?;
+    let hooks = cf
+        .hooks_hostname
+        .as_deref()
+        .context("cloudflare.hooks_hostname")?;
+    let credentials = cf.credentials.as_ref().context("cloudflare.credentials")?;
+    let members = cfg.network.private.as_ref().map(|p| &p.members);
+    let mut ingress = format!("  - hostname: {hooks}\n    service: http://{HOOKS_LISTEN}\n");
+    let mut targets = Vec::new();
+    if cfg.iroh.run_relay {
+        for (name, url) in &cfg.iroh.control_plane_relays {
+            let host = url
+                .strip_prefix("https://")
+                .map(|h| h.trim_end_matches('/'))
+                .with_context(|| format!("{name}'s relay_url {url:?} isn't https"))?;
+            let address = members
+                .and_then(|m| m.get(name))
+                .with_context(|| format!("network.private.members has no {name}"))?;
+            ingress.push_str(&format!(
+                "  - hostname: {host}\n    service: http://{address}:3340\n"
+            ));
+            targets.push(address.clone());
+        }
+    }
+    let config = format!(
+        "# Rendered by machined from [cloudflare] (§11.5).\ntunnel: {id}\ncredentials-file: /run/credentials/{CLOUDFLARED}/tunnel\nno-autoupdate: true\ningress:\n{ingress}  - service: http_status:404\n"
+    );
+    let mut creds = Credentials::new(CLOUDFLARED);
+    creds.add(layout, "tunnel", credentials.path(), None)?;
+    let port = HOOKS_LISTEN.rsplit(':').next().unwrap_or_default();
+    let relays = if targets.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "    ip daddr {{ {} }} tcp dport 3340 accept\n",
+            targets.join(", ")
+        )
+    };
+    // Cloudflare's edge on 7844 and its API on 443, DNS, and exactly its
+    // ingress: nothing else on loopback or any private network, so whoever
+    // runs the tunnel's account can't route a hostname to etcd or Patroni.
+    let egress = format!(
+        "  chain output {{\n    type filter hook output priority 0; policy accept;\n    meta skuid \"{CLOUDFLARED_USER}\" jump cloudflared\n  }}\n  chain cloudflared {{\n    ct state established,related accept\n    oif \"lo\" tcp dport {port} accept\n{relays}    meta l4proto {{ tcp, udp }} th dport 53 accept\n    ip daddr {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 }} drop\n    ip6 daddr {{ ::1, fc00::/7, fe80::/10, ff00::/8 }} drop\n    tcp dport {{ 443, 7844 }} accept\n    udp dport 7844 accept\n    drop\n  }}\n"
+    );
+    Ok(Tunnel {
+        files: vec![
+            File {
+                path: layout.run_dir.join(CLOUDFLARED_CONFIG),
+                content: config,
+                mode: 0o644,
+                group: None,
+                unit: Some(CLOUDFLARED),
+            },
+            creds.file(layout, CREDENTIALS_CONF),
+        ],
+        egress,
+    })
+}
+
+/// While the tunnel is on (§11.5): stop this node's `cloudflared` when its
+/// hooks listener fails `/healthz`, so the tunnel's other connectors take
+/// its traffic, and start it again once it answers.
+pub(super) async fn tunnel_watchdog(cfg: &Config, http: &reqwest::Client) -> anyhow::Result<()> {
+    if !cfg.cloudflare.enabled || !cfg.cloudflare.healthz_watchdog || !controlplane(cfg) {
+        return Ok(());
+    }
+    let healthy = http
+        .get(format!("http://{HOOKS_LISTEN}/healthz"))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success());
+    let active = Command::new("systemctl")
+        .args(["is-active", "--quiet", CLOUDFLARED])
+        .status()
+        .await?
+        .success();
+    if !healthy && active {
+        tracing::warn!("the hooks listener fails /healthz; stopping cloudflared");
+        run(Command::new("systemctl").args(["stop", "--no-block", CLOUDFLARED])).await?;
+    } else if healthy && !active {
+        tracing::info!("the hooks listener answers /healthz; starting cloudflared");
+        run(Command::new("systemctl").args(["start", "--no-block", CLOUDFLARED])).await?;
+    }
+    Ok(())
 }
 
 /// A node without the control plane (§2.3, §4.3): no Postgres, etcd,
@@ -2029,6 +2166,9 @@ pub fn spawn_converge(state: super::NodeState) {
                 super::store_consumers::sync(&state, &layout).await?;
                 let plan = plan(&cfg, &layout)?;
                 converge(&cfg, &plan, &layout).await?;
+                if let Err(e) = tunnel_watchdog(&cfg, &http).await {
+                    tracing::warn!(error = format!("{e:#}"), "the tunnel's watchdog");
+                }
                 if plan.ha {
                     super::etcd::migrate_peer_tls(&plan, &layout).await?;
                 }
@@ -2547,6 +2687,74 @@ mod tests {
     }
 
     #[test]
+    fn the_tunnel_routes_hooks_and_relays_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("cloudflare")).unwrap();
+        std::fs::write(dir.join("cloudflare/tunnel_credentials"), "{}").unwrap();
+        let tunnel = "[iroh]\nrun_relay = true\ncontrol_plane_relays = { cp1 = \"https://relay-1.example.com\" }\n[cloudflare]\nenabled = true\ntunnel_id = \"6ff42ae2-765d-4adf-8112-31c55c1551ef\"\ncredentials = \"secret:cloudflare/tunnel_credentials\"\nhooks_hostname = \"hooks.example.com\"";
+        let plan = plan(&cfg(r#""cp1""#, "cp1", tunnel), &layout(&dir)).unwrap();
+        assert!(
+            plan.services
+                .contains(&("cloudflared".into(), CLOUDFLARED.into()))
+        );
+        let yml = &file(&plan, CLOUDFLARED_CONFIG).content;
+        assert_eq!(
+            yml.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "tunnel: 6ff42ae2-765d-4adf-8112-31c55c1551ef",
+                "credentials-file: /run/credentials/anastro-cloudflared.service/tunnel",
+                "no-autoupdate: true",
+                "ingress:",
+                "  - hostname: hooks.example.com",
+                "    service: http://127.0.0.1:7446",
+                "  - hostname: relay-1.example.com",
+                "    service: http://10.0.0.1:3340",
+                "  - service: http_status:404",
+            ]
+        );
+        assert!(creds(&plan, CLOUDFLARED).contains(&format!(
+            "LoadCredential=tunnel:{}",
+            dir.join("cloudflare/tunnel_credentials").display()
+        )));
+        assert!(
+            file(&plan, "apid/apid.env")
+                .content
+                .contains("ANASTRO_HOOKS_LISTEN=\"127.0.0.1:7446\"")
+        );
+        // cloudflared reaches the hooks listener, the relays and the edge, and
+        // nothing else on loopback or a private network.
+        let fw = plan.firewall.as_deref().unwrap();
+        let at = |needle: &str| fw.find(needle).unwrap_or_else(|| panic!("{needle}\n{fw}"));
+        at("meta skuid \"anastro-cloudflared\" jump cloudflared");
+        let hooks = at("oif \"lo\" tcp dport 7446 accept");
+        let relays = at("ip daddr { 10.0.0.1 } tcp dport 3340 accept");
+        let private = at("10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8");
+        let edge = at("tcp dport { 443, 7844 } accept");
+        assert!(
+            hooks < private && relays < private && private < edge,
+            "{fw}"
+        );
+        assert!(fw.trim_end().ends_with("drop\n  }\n}"), "{fw}");
+        assert!(
+            fw.contains("chain private"),
+            "the private network's rules stay"
+        );
+
+        let off = plan_off(&dir);
+        assert!(!off.services.iter().any(|(n, _)| n == "cloudflared"));
+        assert!(!off.firewall.as_deref().unwrap().contains("skuid"));
+        assert!(
+            !off.files
+                .iter()
+                .any(|f| f.path.ends_with(CLOUDFLARED_CONFIG))
+        );
+    }
+
+    fn plan_off(dir: &Path) -> Plan {
+        plan(&cfg(r#""cp1""#, "cp1", ""), &layout(dir)).unwrap()
+    }
+
+    #[test]
     fn secrets_go_to_units_as_credentials() {
         let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(dir.join("postgres")).unwrap();
@@ -2691,7 +2899,9 @@ mod tests {
     #[test]
     fn integration_keys_go_to_apid_and_opd() {
         let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
-        let extra = "[api]\npublic_hostname = \"a.example.com\"\n[integrations.github]\nenabled = true\n[integrations.onepassword]\nenabled = true\nconnect_url = \"https://op.example.com\"";
+        std::fs::create_dir_all(dir.join("cloudflare")).unwrap();
+        std::fs::write(dir.join("cloudflare/tunnel_credentials"), "{}").unwrap();
+        let extra = "[cloudflare]\nenabled = true\ntunnel_id = \"6ff42ae2-765d-4adf-8112-31c55c1551ef\"\ncredentials = \"secret:cloudflare/tunnel_credentials\"\nhooks_hostname = \"a.example.com\"\n[integrations.github]\nenabled = true\n[integrations.onepassword]\nenabled = true\nconnect_url = \"https://op.example.com\"";
         // Wanted, not required: without the keys, the node runs without them.
         let without = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
         assert!(!file(&without, "apid.env").content.contains("INTEGRATIONS"));

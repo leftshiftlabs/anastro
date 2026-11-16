@@ -204,7 +204,10 @@ pub fn required_secrets(cfg: &Config) -> BTreeSet<String> {
         }
         return paths;
     }
-    let value = serde_json::to_value(cfg).expect("config serializes");
+    let mut value = serde_json::to_value(cfg).expect("config serializes");
+    if !cfg.cloudflare.enabled {
+        value["cloudflare"] = serde_json::Value::Null;
+    }
     collect(&value, &mut paths);
     if postgres_ha(cfg) {
         paths.extend(POSTGRES_HA.iter().map(|p| p.to_string()));

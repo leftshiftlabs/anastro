@@ -77,8 +77,6 @@ impl<'de> Deserialize<'de> for SecretRef {
 pub struct Config {
     pub cluster: Cluster,
     #[serde(default)]
-    pub api: Api,
-    #[serde(default)]
     pub cloudflare: Cloudflare,
     #[serde(default)]
     pub iroh: Iroh,
@@ -147,20 +145,22 @@ pub struct Cluster {
     pub plan_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Api {
-    pub public_hostname: Option<String>,
-}
-
+/// Cloudflare Tunnel (§11.5): a locally managed tunnel whose ingress
+/// `machined` renders, so it carries only the hooks hostname and each
+/// control-plane node's relay hostname, never the API or the UI.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Cloudflare {
     #[serde(default)]
     pub enabled: bool,
-    pub tunnel_token: Option<SecretRef>,
-    #[serde(default)]
-    pub routes: Vec<CloudflareRoute>,
+    /// The tunnel's UUID, as `cloudflared tunnel create` prints it.
+    pub tunnel_id: Option<String>,
+    /// The tunnel's credentials JSON (`~/.cloudflared/<tunnel_id>.json`).
+    pub credentials: Option<SecretRef>,
+    /// Where GitHub's webhooks, redirects and `/.well-known/anastro` are
+    /// served, e.g. `hooks.example.com`.
+    pub hooks_hostname: Option<String>,
+    /// Stop `cloudflared` on a node whose hooks listener fails `/healthz`.
     #[serde(default = "yes")]
     pub healthz_watchdog: bool,
 }
@@ -169,25 +169,22 @@ impl Default for Cloudflare {
     fn default() -> Self {
         Self {
             enabled: false,
-            tunnel_token: None,
-            routes: Vec::new(),
+            tunnel_id: None,
+            credentials: None,
+            hooks_hostname: None,
             healthz_watchdog: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CloudflareRoute {
-    pub hostname: String,
-    pub service: RouteService,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum RouteService {
-    Api,
-    Ui,
+impl Cloudflare {
+    /// `https://<hooks_hostname>`, when the tunnel is on.
+    pub fn public_url(&self) -> Option<String> {
+        self.hooks_hostname
+            .as_deref()
+            .filter(|_| self.enabled)
+            .map(|h| format!("https://{h}"))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

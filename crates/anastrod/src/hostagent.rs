@@ -142,6 +142,7 @@ mod tests {
                 .iter()
                 .map(|(n, id)| (n.to_string(), id.to_string()))
                 .collect(),
+            wellknown: None,
         }
     }
 

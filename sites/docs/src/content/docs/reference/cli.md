@@ -54,14 +54,19 @@ Ask the cluster to approve this device, and wait until a signed-in device does. 
 With `--enroll`, redeem an invite, a recovery link or a sign-in link, and add its cluster to the client file. Without it, print this device's join string for a signed-in device to approve (`anastroctl account device approve`), and wait.
 
 ```sh
-anastroctl login [OPTIONS]
+anastroctl login [OPTIONS] [HOSTNAME]
 ```
+
+| Argument | Description |
+| --- | --- |
+| `[HOSTNAME]` | A cluster's tunnel hooks hostname: add the cluster its signed well-known document describes, then wait for approval. |
 
 | Option | Description |
 | --- | --- |
 | `--name <NAME>` | How this device appears in device lists (default: the hostname). |
 | `--enroll <LINK>` | An `anastro://enroll#…` link: an invite, a recovery link, or `anastroctl account device link`'s. |
 | `--user-name <USER_NAME>` | An invite's new user's name (default: the email). |
+| `--operator-key <OPERATOR_KEY>` | The operator key the hostname's document must be signed by (at least its first 16 hex digits); without it, asked on a terminal. |
 
 ## anastroctl whoami
 

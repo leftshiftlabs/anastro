@@ -54,6 +54,28 @@ pub fn link_return(url: &Url) -> Option<String> {
     ))
 }
 
+/// The tunnel's redirect store sending this app back (§11.5):
+/// `anastro://redirects/done?state=…`, with the flow's state and nothing
+/// else. The Settings page claims what GitHub sent with the secret it kept,
+/// so another app claiming this scheme gets no code.
+pub fn redirect_return(url: &Url) -> Option<String> {
+    if url.scheme() != "anastro" || url.host_str() != Some("redirects") || url.path() != "/done" {
+        return None;
+    }
+    let states: Vec<_> = url.query_pairs().filter(|(k, _)| k == "state").collect();
+    match states.as_slice() {
+        [(_, v)]
+            if !v.is_empty()
+                && v.len() <= 256
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+        {
+            Some(format!("/settings?redirect_state={v}"))
+        }
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub async fn create_github_app(
     app: AppHandle,
@@ -275,6 +297,25 @@ mod tests {
 
     fn back(s: &str) -> Option<String> {
         link_return(&Url::parse(s).unwrap())
+    }
+
+    #[test]
+    fn the_redirect_store_sends_back_only_a_state() {
+        let done = |s: &str| redirect_return(&Url::parse(s).unwrap());
+        assert_eq!(
+            done("anastro://redirects/done?state=Ab-_9").as_deref(),
+            Some("/settings?redirect_state=Ab-_9")
+        );
+        for bad in [
+            "anastro://redirects/done",
+            "anastro://redirects/done?state=",
+            "anastro://redirects/done?state=a&state=b",
+            "anastro://redirects/done?state=a%26code%3D1",
+            "anastro://redirects/other?state=a",
+            "https://redirects/done?state=a",
+        ] {
+            assert_eq!(done(bad), None, "{bad}");
+        }
     }
 
     #[test]
