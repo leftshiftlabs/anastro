@@ -579,9 +579,18 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Some(path) => {
             let listener = bind_private(path)?;
             tracing::info!(socket = %path.display(), "serving anastro/agent/1 streams from machined");
-            Some(tokio::spawn(iroh::serve_forwarded(
+            // Open to any endpoint (a new host agent isn't known yet), so
+            // bounded: a connection budget, and no stalled headers or writes.
+            let admission = iroh::HttpAdmission::new(
+                Arc::new(tokio::sync::Semaphore::new(1024)),
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+                |_| true,
+            );
+            Some(tokio::spawn(iroh::serve_forwarded_admitted(
                 listener,
                 anastro_api::agent::app(state),
+                admission,
             )))
         }
         None => None,
