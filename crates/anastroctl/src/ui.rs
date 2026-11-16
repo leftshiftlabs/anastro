@@ -457,6 +457,19 @@ impl Proxy {
         if Self::header(headers, "origin").is_some() && !self.own_origin(headers) {
             return Err("cross-origin requests are refused");
         }
+        // Browsers send no Fetch Metadata on a WebSocket handshake, but always
+        // its page's Origin, which no page can set: that is the check against
+        // cross-site WebSocket hijacking.
+        if Self::is_upgrade(req) {
+            if req.method() != Method::GET || !self.own_origin(headers) {
+                return Err("WebSocket requests need this proxy's Origin");
+            }
+            // Besides the API's, only the dev server's (Vite's HMR socket).
+            if !cluster_path(req.uri().path()) && self.dev.is_none() {
+                return Err("only the cluster API's sockets are proxied");
+            }
+            return Ok(());
+        }
 
         let site = Self::header(headers, "sec-fetch-site");
         if Self::external_callback(req).is_some() {
@@ -578,6 +591,21 @@ impl Proxy {
         response
     }
 
+    /// A request this browser can no longer make. Only a navigation gets a
+    /// Basic challenge (which WKWebView's delegate answers): one on a fetch or
+    /// a socket opens the browser's login dialog, or in a headless browser
+    /// stalls the request, so the page never sees its 401 and can't say it
+    /// signed out.
+    fn signed_out<B>(&self, req: &Request<B>, text: &str) -> Response<Body> {
+        let navigation = Self::top_level(req)
+            || Self::header(req.headers(), "sec-fetch-mode").is_none() && !Self::is_upgrade(req);
+        if navigation {
+            self.challenge(StatusCode::UNAUTHORIZED, text)
+        } else {
+            page(StatusCode::UNAUTHORIZED, text)
+        }
+    }
+
     fn sign_in<B>(&self, req: &Request<B>) -> Response<Body> {
         if req.method() != Method::GET {
             let mut response = page(StatusCode::METHOD_NOT_ALLOWED, "Sign-in uses GET.");
@@ -687,8 +715,8 @@ impl Proxy {
         } else if let Err(why) = self.browser_request(req) {
             page(StatusCode::FORBIDDEN, why)
         } else if !self.signed_in(req.headers()) {
-            self.challenge(
-                StatusCode::UNAUTHORIZED,
+            self.signed_out(
+                req,
                 "Signed out. Open the link anastroctl ui printed, or run it again.",
             )
         } else {
@@ -711,8 +739,8 @@ impl Proxy {
             return page(StatusCode::FORBIDDEN, why);
         }
         let Some(credential_generation) = self.credential_generation(req.headers()) else {
-            return self.challenge(
-                StatusCode::UNAUTHORIZED,
+            return self.signed_out(
+                &req,
                 "Signed out. Open the link anastroctl ui printed, or run it again.",
             );
         };
@@ -881,8 +909,8 @@ impl Proxy {
         credential_generation: u64,
     ) -> Response<Body> {
         let Some(generation) = self.credential_generation(req.headers()) else {
-            return self.challenge(
-                StatusCode::UNAUTHORIZED,
+            return self.signed_out(
+                &req,
                 "Signed out. Open the link anastroctl ui printed, or run it again.",
             );
         };
@@ -892,7 +920,7 @@ impl Proxy {
         let upgrade = req.headers().contains_key(header::UPGRADE);
         let mut credential_changed = self.credential_changed.subscribe();
         if *credential_changed.borrow() != credential_generation {
-            return self.challenge(StatusCode::UNAUTHORIZED, "Signed out.");
+            return self.signed_out(&req, "Signed out.");
         }
         let local = upgrade.then(|| hyper::upgrade::on(&mut req));
         let (parts, body) = req.into_parts();
@@ -1432,7 +1460,7 @@ mod tests {
             )
             .route("/change", post(|| async { "changed" }))
             .route(
-                "/ws",
+                "/v1/ws",
                 get(|ws: WebSocketUpgrade| async {
                     ws.on_upgrade(|mut s| async move {
                         while let Some(Ok(m)) = s.recv().await {
@@ -1513,12 +1541,14 @@ mod tests {
             if !headers.iter().any(|(k, _)| *k == "host") {
                 req = req.header("host", self.host());
             }
+            // A browser's WebSocket handshake has no Fetch Metadata.
+            let upgrade = headers.iter().any(|(k, _)| *k == "upgrade");
             for (name, value) in [
                 ("sec-fetch-site", "same-origin"),
                 ("sec-fetch-mode", "cors"),
                 ("sec-fetch-dest", "empty"),
             ] {
-                if !headers.iter().any(|(k, _)| *k == name) {
+                if !upgrade && !headers.iter().any(|(k, _)| *k == name) {
                     req = req.header(name, value);
                 }
             }
@@ -2166,6 +2196,16 @@ mod tests {
         // longer a proxy credential, even with forged same-origin metadata.
         let captured = format!("anastroctl_ui_{}=stolen", s.addr.port());
         let (status, headers, _) = s.get("/v1/auth/whoami", &[("cookie", &captured)]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // A fetch gets no challenge, which would open a login dialog; a
+        // navigation does, for WKWebView's delegate to answer.
+        assert!(!headers.contains_key(header::WWW_AUTHENTICATE));
+        let navigate = [
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ];
+        let (status, headers, _) = s.get("/", &navigate).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(headers.contains_key(header::WWW_AUTHENTICATE));
     }
@@ -2819,10 +2859,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websockets_need_this_origin_not_fetch_metadata() {
+        let s = stack().await;
+        let authorization = s.sign_in().await;
+        let origin = s.origin();
+        let handshake = |path: &'static str, origin: Option<&str>| {
+            let mut headers = vec![
+                ("authorization", authorization.as_str()),
+                ("connection", "upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ];
+            if let Some(o) = origin {
+                headers.push(("origin", o));
+            }
+            s.request(path, &headers)
+        };
+        for (path, origin) in [
+            ("/v1/machines/m1/terminal", None),
+            ("/v1/machines/m1/terminal", Some("http://evil.example")),
+            ("/v1/machines/m1/terminal", Some("null")),
+            ("/not-the-api", Some(origin.as_str())),
+        ] {
+            let resp = s.send(handshake(path, origin)).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path} {origin:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn websockets_go_through() {
         let s = stack().await;
         let authorization = s.sign_in().await;
-        let mut ws = s.websocket("/ws", &authorization).await;
+        let mut ws = s.websocket("/v1/ws", &authorization).await;
         ws.send(Message::text("hello")).await.unwrap();
         let back = ws.next().await.unwrap().unwrap();
         assert_eq!(back, Message::text("hello"));
@@ -2842,7 +2911,7 @@ mod tests {
 
         let s = stack().await;
         let first = s.sign_in().await;
-        let mut signed_out = s.websocket("/ws", &first).await;
+        let mut signed_out = s.websocket("/v1/ws", &first).await;
         let response = s
             .send(
                 s.request(
@@ -2857,7 +2926,7 @@ mod tests {
 
         s.proxy.relink().unwrap();
         let second = s.sign_in().await;
-        let mut replaced = s.websocket("/ws", &second).await;
+        let mut replaced = s.websocket("/v1/ws", &second).await;
         s.proxy.relink().unwrap();
         let (path, third) = s.login();
         let response = s
