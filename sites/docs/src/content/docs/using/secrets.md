@@ -160,5 +160,5 @@ A `secret_save` tool for the agent: it uses `anastro-secret` in a command.
 
 ## Next
 
-- [MCP servers](/using/mcp/): tools from Linear, Sentry and other services.
+- [Connectors](/using/connectors/): tools from Linear, Sentry and other MCP servers.
 - The full design: [Secrets come from 1Password](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md#194-secrets-come-from-1password) in the spec.

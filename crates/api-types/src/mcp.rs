@@ -206,27 +206,6 @@ pub struct UpdateMcpServer {
     pub projects: Option<Vec<String>>,
 }
 
-/// A pending request from an external MCP client, to display on the consent screen.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct McpConsent {
-    pub id: Uuid,
-    pub client_name: String,
-    pub redirect_uri: String,
-    pub scopes: Vec<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DecideMcpConsent {
-    pub approve: bool,
-    #[serde(default)]
-    pub projects: Vec<Uuid>,
-    #[serde(default)]
-    pub scopes: Vec<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct McpRedirect {
-    pub redirect_uri: String,
-}
-
 /// A remote server's human interaction. Only its acting-as user may answer.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct McpInteraction {

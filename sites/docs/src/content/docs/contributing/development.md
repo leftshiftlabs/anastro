@@ -255,7 +255,7 @@ nix/
 | `dwfsd` | The DWFS runner on a Linux host, one per host. |
 | `objstore` | Named object stores: clients, object layout, runners' lease-scoped credentials, presigned uploads, store checks and migration. |
 | `inference` | Inference accounts and the gateway's provider side: credential sealing, gateway tokens, the Codex login, metering. |
-| `integrations` | The GitHub App, the 1Password resolver (`opd`), remote MCP servers, and the encryption their credentials are kept under. |
+| `integrations` | The GitHub App, the 1Password resolver (`opd`), connectors (remote MCP servers), and the encryption their credentials are kept under. |
 | `agents-client` | The client for the agents sidecar, generated at build time from `api/openapi/agents.json`. |
 | `telemetry` | Logging and tracing setup. |
 | `xtask` | `cargo xtask codegen [--check]`. |

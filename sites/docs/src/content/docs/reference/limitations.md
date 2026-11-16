@@ -59,8 +59,10 @@ has the long-term list, and each spec section ends with what's built so far.
 - **No self-service recovery codes.** A user who loses every passkey and device needs a recovery
   link from a cluster admin (`anastroctl org member recover <user>`).
 - **No SCIM provisioning.** Use invites, or OIDC auto-provisioning.
-- **External MCP clients need an HTTPS cluster endpoint.** OAuth grants are supported, but
-  built-in HTTPS ingress is not. Remote-server URL elicitation and image/audio sampling are
+- **No remote MCP server.** MCP clients reach Anastro only through `anastroctl mcp serve` on a
+  signed-in device, so hosted clients (claude.ai, ChatGPT, cloud agents) can't use it. A public
+  HTTPS endpoint with OAuth is planned as an option, off by default.
+- **Connectors' limits.** Remote-server URL elicitation and image/audio sampling are
   unsupported; forms accept a bounded set of flat field schemas.
 - **No audit view in the web UI**, and audit events aren't exported over OTLP. Read them with
   `anastroctl org audit`.

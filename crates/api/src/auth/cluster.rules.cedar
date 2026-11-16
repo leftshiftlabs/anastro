@@ -51,7 +51,8 @@ unless { context.auth_age_seconds < context.step_up_seconds };
 
 // An API token makes no credentials, more tokens included: each is narrower
 // than what it came from (§18.4), and one that renewed itself would never
-// expire. Nor is it a fresh sign-in for the sensitive actions above.
+// expire. Nor is it a fresh sign-in for the sensitive actions above. Neither
+// is a tool call through `/mcp`, whatever device it came from.
 @id("api-tokens-make-no-credentials")
 forbid (
   principal,
@@ -70,7 +71,7 @@ forbid (
   ],
   resource
 )
-when { context.auth_method == "api_token" };
+when { ["api_token", "mcp"].contains(context.auth_method) };
 
 // Pins belong to people, and workstation mounts require their enrolled device.
 // Reject bearer tokens before extracting the transport's authenticated peer.

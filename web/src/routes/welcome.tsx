@@ -1,7 +1,7 @@
 // The first-run Welcome page and the no-projects hero, after T3 Code's
 // WelcomePage and NoProjectsHero (MIT; see THIRD_PARTY_NOTICES.md), with what
 // applies here: an inference account to call models on, a project to start
-// threads in, and MCP servers for their tools.
+// threads in, and connectors (remote MCP servers) for their tools.
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { CircleCheckIcon, CircleDashedIcon, PlugIcon, PlusIcon } from "lucide-react";
@@ -62,7 +62,7 @@ function Row({ done, children, action }: { done?: boolean; children: ReactNode; 
   );
 }
 
-/** Welcome (T3 Code's onboarding): link an inference account, create a project, connect MCP servers. */
+/** Welcome (T3 Code's onboarding): link an inference account, create a project, add connectors. */
 export function Welcome() {
   const navigate = useNavigate();
   const { org, projects } = useCurrent();
@@ -134,11 +134,11 @@ export function Welcome() {
               action={
                 <Button size="sm" variant="outline" render={<Link to="/settings/mcp" />}>
                   <PlugIcon className="size-4" />
-                  MCP servers
+                  Connectors
                 </Button>
               }
             >
-              <span className="text-muted-foreground">Optional: connect MCP servers whose tools threads can call.</span>
+              <span className="text-muted-foreground">Optional: add connectors, remote MCP servers whose tools threads can call.</span>
             </Row>
           </WelcomeSection>
         </div>

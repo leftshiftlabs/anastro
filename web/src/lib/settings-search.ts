@@ -40,7 +40,7 @@ export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings/org": "General",
   "/settings/members": "Members",
   "/settings/inference": "Inference",
-  "/settings/mcp": "MCP servers",
+  "/settings/mcp": "Connectors",
   "/settings/secrets": "Secrets",
   "/settings/github": "GitHub",
 };
@@ -91,7 +91,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "org-name", title: "Org name", to: "/settings/org", terms: ["organization", "rename", "delete org"] },
   { id: "members", title: "Members", to: "/settings/members", terms: ["invite", "roles", "people"] },
   { id: "inference", title: "Inference accounts", to: "/settings/inference", terms: ["openai", "anthropic", "codex", "claude", "subscription", "setup-token", "api key", "models"] },
-  { id: "mcp", title: "MCP servers", to: "/settings/mcp", terms: ["tools", "integrations"] },
+  { id: "mcp", title: "Connectors", to: "/settings/mcp", terms: ["mcp", "mcp servers", "tools", "integrations"] },
   { id: "github-app", title: "GitHub App", to: "/settings/github", terms: ["git", "installations", "install", "clone", "push"] },
   { id: "github-repos", title: "Repositories", to: "/settings/github", terms: ["github", "git", "repos", "read-write", "project"] },
   { id: "github-account", title: "GitHub account", to: "/settings", terms: ["link", "commits", "author", "email", "github"] },

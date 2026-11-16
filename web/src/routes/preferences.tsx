@@ -593,7 +593,7 @@ export function AboutSettings() {
         <SettingsRow
           id="welcome"
           title="Welcome"
-          description="Link an inference account, create a project, and connect MCP servers."
+          description="Link an inference account, create a project, and add connectors."
           control={
             <Button size="sm" variant="outline" render={<Link to="/welcome" />}>
               Open

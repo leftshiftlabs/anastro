@@ -3,6 +3,7 @@
 mod auth;
 mod bootstrap;
 mod config;
+mod connector;
 mod drain;
 mod etcd_pki;
 mod fs;
@@ -210,10 +211,17 @@ enum Cmd {
         #[command(subcommand)]
         cmd: integrations::GithubCmd,
     },
-    /// The org's remote MCP servers, and your connection to each (§19.9).
+    /// Anastro as an MCP server for a client on this device (§18.2).
     Mcp {
         #[command(subcommand)]
         cmd: mcp::Cmd,
+    },
+    /// The org's connectors: remote MCP servers threads use as tools, and
+    /// your connection to each (§19.9).
+    #[command(alias = "connectors")]
+    Connector {
+        #[command(subcommand)]
+        cmd: connector::Cmd,
     },
     /// Run a cluster from its config repo: configs, secrets, upgrades, the database, hosts.
     Cluster {
@@ -1102,7 +1110,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Mcp { cmd } => {
             let session = ctx.session().await?;
-            let result = mcp::run(&session, ctx.org(), cmd).await;
+            let result = mcp::run(&session, cmd).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
+        Cmd::Connector { cmd } => {
+            let session = ctx.session().await?;
+            let result = connector::run(&session, ctx.org(), cmd).await;
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }

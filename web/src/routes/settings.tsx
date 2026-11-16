@@ -105,7 +105,7 @@ const organization: Page[] = [
   { to: "/settings/members", title: "Members", icon: Users },
   { to: "/settings/github", title: "GitHub", icon: GitBranch },
   { to: "/settings/inference", title: "Inference", icon: Bot },
-  { to: "/settings/mcp", title: "MCP servers", icon: Plug },
+  { to: "/settings/mcp", title: "Connectors", icon: Plug },
   { to: "/settings/secrets", title: "Secrets", icon: LockKeyhole },
 ];
 

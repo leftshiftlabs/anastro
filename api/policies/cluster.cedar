@@ -46,9 +46,6 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("auth_methods:public")
 permit (principal, action == Action::"auth_methods", resource);
 
-@id("authorize_mcp_client:public")
-permit (principal, action == Action::"authorize_mcp_client", resource);
-
 @id("bash:project:editor")
 permit (principal, action == Action::"bash", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -199,10 +196,6 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"decide_approval", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("decide_mcp_consent:authenticated")
-permit (principal, action == Action::"decide_mcp_consent", resource)
-when { principal is User || principal is ServiceAccount };
-
 @id("decide_secret_approval:project:editor")
 permit (principal, action == Action::"decide_secret_approval", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -268,9 +261,6 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("enroll_device:authenticated")
 permit (principal, action == Action::"enroll_device", resource)
 when { principal is User || principal is ServiceAccount };
-
-@id("exchange_mcp_code:public")
-permit (principal, action == Action::"exchange_mcp_code", resource);
 
 @id("finish_enrollment:public")
 permit (principal, action == Action::"finish_enrollment", resource);
@@ -346,10 +336,6 @@ when { resource has project_viewer && principal in resource.project_viewer };
 @id("get_machine_defaults:project:viewer")
 permit (principal, action == Action::"get_machine_defaults", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
-
-@id("get_mcp_consent:authenticated")
-permit (principal, action == Action::"get_mcp_consent", resource)
-when { principal is User || principal is ServiceAccount };
 
 @id("get_mcp_server:authenticated")
 permit (principal, action == Action::"get_mcp_server", resource)
@@ -714,17 +700,8 @@ when { resource has project_viewer && principal in resource.project_viewer };
 permit (principal, action == Action::"machine_terminal", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("mcp_authorization_metadata:public")
-permit (principal, action == Action::"mcp_authorization_metadata", resource);
-
 @id("mcp_oauth_callback:public")
 permit (principal, action == Action::"mcp_oauth_callback", resource);
-
-@id("mcp_resource_metadata:public")
-permit (principal, action == Action::"mcp_resource_metadata", resource);
-
-@id("mcp_resource_metadata_at_path:public")
-permit (principal, action == Action::"mcp_resource_metadata_at_path", resource);
 
 @id("message_subagent:project:editor")
 permit (principal, action == Action::"message_subagent", resource)
@@ -827,9 +804,6 @@ permit (principal in Role::"cluster:operator", action == Action::"rebalance_host
 @id("regenerate_thread_title:project:editor")
 permit (principal, action == Action::"regenerate_thread_title", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
-
-@id("register_mcp_client:public")
-permit (principal, action == Action::"register_mcp_client", resource);
 
 @id("rekey_cluster_secrets:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"rekey_cluster_secrets", resource);
@@ -1264,7 +1238,8 @@ unless { context.auth_age_seconds < context.step_up_seconds };
 
 // An API token makes no credentials, more tokens included: each is narrower
 // than what it came from (§18.4), and one that renewed itself would never
-// expire. Nor is it a fresh sign-in for the sensitive actions above.
+// expire. Nor is it a fresh sign-in for the sensitive actions above. Neither
+// is a tool call through `/mcp`, whatever device it came from.
 @id("api-tokens-make-no-credentials")
 forbid (
   principal,
@@ -1283,7 +1258,7 @@ forbid (
   ],
   resource
 )
-when { context.auth_method == "api_token" };
+when { ["api_token", "mcp"].contains(context.auth_method) };
 
 // Pins belong to people, and workstation mounts require their enrolled device.
 // Reject bearer tokens before extracting the transport's authenticated peer.

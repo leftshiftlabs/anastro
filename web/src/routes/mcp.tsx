@@ -67,12 +67,12 @@ const statuses: Record<
   not_connected: { label: "Not connected", tone: "secondary" },
 };
 
-/** Settings → MCP servers (§19.9): the org's remote MCP servers, your connection to each, and their tools. */
+/** Settings → Connectors (§19.9): the org's remote MCP servers that threads use, your connection to each, and their tools. */
 export function McpSettings() {
   const search = useSearch({ strict: false }) as McpSearch;
   const { org } = useCurrent();
   return (
-    <SettingsPage title="MCP servers">
+    <SettingsPage title="Connectors">
       <SettingsSection
         title="Use Anastro from another app"
         description="Connect an MCP client to your cluster. Sign in and select the projects and tools it may use. Revoke access in Settings → API tokens."
@@ -127,7 +127,7 @@ function Servers({ org }: { org: Org }) {
       <SettingsSection
         title="Servers"
         icon={<Plug className="size-4 text-muted-foreground" />}
-        description={`Remote MCP servers ${org.name}'s threads can use. A thread calls them as the person it acts for; their credentials stay on the control plane.`}
+        description={`Remote MCP servers ${org.name}'s threads can use as tools. A thread calls them as the person it acts for; their credentials stay on the control plane.`}
         headerAction={
           admin && (
             <Button size="xs" onClick={() => setAdding(true)}>
@@ -142,7 +142,7 @@ function Servers({ org }: { org: Org }) {
           <SettingsEmpty>{errorMessage(servers.error)}</SettingsEmpty>
         ) : servers.data.length === 0 ? (
           <SettingsEmpty>
-            No MCP servers yet.{" "}
+            No connectors yet.{" "}
             {admin
               ? "Add one by its URL, such as Linear's or Sentry's."
               : `An owner or admin of ${org.name} adds them.`}
@@ -172,7 +172,7 @@ function Servers({ org }: { org: Org }) {
 function Disabled({ message }: { message: string }) {
   return (
     <SettingsSection
-      title="MCP servers aren't available"
+      title="Connectors aren't available"
       icon={<Power className="size-4 text-muted-foreground" />}
     >
       <SettingsRow
@@ -495,7 +495,7 @@ function AddDialog({
       <DialogPopup className="max-w-lg">
         <DialogHeader>
           <DialogTitle>
-            {server ? `Edit ${server.name}` : "Add an MCP server"}
+            {server ? `Edit ${server.name}` : "Add a connector"}
           </DialogTitle>
           <DialogDescription>
             For {org.name}. Its Streamable HTTP or legacy HTTP+SSE endpoint.

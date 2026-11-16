@@ -71,7 +71,6 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(oidc::router())
         .merge(enrollments::router())
         .merge(tokens::router())
-        .merge(crate::mcp_server::oauth_router())
         .merge(nodes::router())
         .merge(hardware::router())
         .merge(operations::router())

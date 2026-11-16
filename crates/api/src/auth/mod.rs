@@ -356,31 +356,19 @@ async fn authorize(
         ));
     }
     let web_cookie = cookie.is_some();
-    let (principal, freshness) = if req.extensions().get::<AgentsSocket>().is_some() {
+    let (principal, mut freshness) = if req.extensions().get::<AgentsSocket>().is_some() {
         (Principal::Agents, policy::Freshness::now("agents_socket"))
     } else {
         authenticate(gate, bearer, peer, cookie).await?
     };
-    if let Some(t) = principal.api_token()
-        && req
-            .extensions()
-            .get::<crate::mcp_server::McpDispatch>()
-            .is_none()
-        && let Identities::Db(db) = &gate.identities
+    // A model calling tools through `/mcp` is never a fresh sign-in, though
+    // its device's key proves itself: no step-up, and no new credentials.
+    if req
+        .extensions()
+        .get::<crate::mcp_server::McpDispatch>()
+        .is_some()
     {
-        let mut conn = db.read().await?;
-        let mcp: bool = sqlx::query_scalar(
-            "select exists(select from auth.mcp_access_tokens where token_id=$1)",
-        )
-        .bind(t.id)
-        .fetch_one(&mut *conn)
-        .await?;
-        if mcp {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "this OAuth token is only for the MCP resource",
-            ));
-        }
+        freshness.method = "mcp".into();
     }
     let public = op.roles.iter().any(|r| r == policy::PUBLIC);
     if principal == Principal::Anonymous && !public {

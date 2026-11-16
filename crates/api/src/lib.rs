@@ -215,7 +215,7 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
     let backend = router.with_state(state.clone());
     let app = backend
         .clone()
-        .merge(mcp_server::router(state, backend, &spec))
+        .merge(mcp_server::router(backend, &spec))
         .route(
             "/api/openapi/cluster.json",
             axum::routing::get(move || async move {

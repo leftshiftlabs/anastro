@@ -40,7 +40,8 @@ These work with every command. Each command's own options are listed under it.
 | [`account`](#anastroctl-account) | Your devices, signed-in browsers, passkeys, identities and API tokens. |
 | [`inference`](#anastroctl-inference) | Inference accounts, gateway tokens and the local gateway proxy. |
 | [`github`](#anastroctl-github) | The cluster's GitHub App, its installations, and your linked account. |
-| [`mcp`](#anastroctl-mcp) | The org's remote MCP servers, and your connection to each. |
+| [`mcp`](#anastroctl-mcp) | Anastro as an MCP server for a client on this device. |
+| [`connector`](#anastroctl-connector) | The org's connectors: remote MCP servers threads use as tools, and your connection to each. |
 | [`cluster`](#anastroctl-cluster) | Run a cluster from its config repo: configs, secrets, upgrades, the database, hosts. |
 | [`node`](#anastroctl-node) | Nodes: their status, services and logs, and resetting one. |
 | [`api`](#anastroctl-api) | Raw cluster API calls over iroh. |
@@ -2236,6 +2237,7 @@ anastroctl github app create [OPTIONS]
 | `--github-org <GITHUB_ORG>` | Register it under this GitHub organization (default: your account). |
 | `--name <NAME>` |  |
 | `--administration` | Ask for administration: write, for branch rulesets. |
+| `--public` | Let other GitHub accounts install it, such as your organizations when the app is yours. |
 
 ## anastroctl github app import
 
@@ -2306,7 +2308,7 @@ anastroctl github installation list [OPTIONS]
 
 Install the app on a GitHub account for this org.
 
-Prints the link, and GitHub links the installation when it's done.
+Opens the link, and links the installation once GitHub has it, vouched for by your linked GitHub account.
 
 ```sh
 anastroctl github installation add [OPTIONS]
@@ -2414,7 +2416,7 @@ anastroctl github account unlink [OPTIONS]
 
 ## anastroctl mcp
 
-The org's remote MCP servers, and your connection to each.
+Anastro as an MCP server for a client on this device.
 
 ```sh
 anastroctl mcp [OPTIONS] <COMMAND>
@@ -2422,31 +2424,51 @@ anastroctl mcp [OPTIONS] <COMMAND>
 
 | Command | Description |
 | --- | --- |
-| [`list`](#anastroctl-mcp-list) | The org's servers, and your status on each. |
-| [`add`](#anastroctl-mcp-add) | Add a server (org owners and admins). |
-| [`edit`](#anastroctl-mcp-edit) | Edit a server in place. Omitted fields keep their current values. |
-| [`request`](#anastroctl-mcp-request) | Browse resources and prompts, or read/get one, using your own credential. |
-| [`connect`](#anastroctl-mcp-connect) | Connect your account: prints the authorization URL to open. |
-| [`tools`](#anastroctl-mcp-tools) | The server's tools, as you see them. |
-| [`disconnect`](#anastroctl-mcp-disconnect) | Delete your connection to the server. |
-| [`delete`](#anastroctl-mcp-delete) | Delete the server, and everyone's connection to it (org owners and admins). |
+| [`serve`](#anastroctl-mcp-serve) | Serve MCP on stdin and stdout, as this device. Point an MCP client's stdio command at `anastroctl mcp serve`. |
 
-## anastroctl mcp list
+## anastroctl mcp serve
+
+Serve MCP on stdin and stdout, as this device. Point an MCP client's stdio command at `anastroctl mcp serve`.
+
+```sh
+anastroctl mcp serve [OPTIONS]
+```
+
+## anastroctl connector
+
+The org's connectors: remote MCP servers threads use as tools, and your connection to each.
+
+```sh
+anastroctl connector [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-connector-list) | The org's servers, and your status on each. |
+| [`add`](#anastroctl-connector-add) | Add a server (org owners and admins). |
+| [`edit`](#anastroctl-connector-edit) | Edit a server in place. Omitted fields keep their current values. |
+| [`request`](#anastroctl-connector-request) | Browse resources and prompts, or read/get one, using your own credential. |
+| [`connect`](#anastroctl-connector-connect) | Connect your account: prints the authorization URL to open. |
+| [`tools`](#anastroctl-connector-tools) | The server's tools, as you see them. |
+| [`disconnect`](#anastroctl-connector-disconnect) | Delete your connection to the server. |
+| [`delete`](#anastroctl-connector-delete) | Delete the server, and everyone's connection to it (org owners and admins). |
+
+## anastroctl connector list
 
 The org's servers, and your status on each.
 
 ```sh
-anastroctl mcp list [OPTIONS]
+anastroctl connector list [OPTIONS]
 ```
 
-## anastroctl mcp add
+## anastroctl connector add
 
 Add a server (org owners and admins).
 
 It's checked first: it must answer, with the header if one is given, or describe its OAuth.
 
 ```sh
-anastroctl mcp add [OPTIONS] <NAME> <URL>
+anastroctl connector add [OPTIONS] <NAME> <URL>
 ```
 
 | Argument | Description |
@@ -2462,12 +2484,12 @@ anastroctl mcp add [OPTIONS] <NAME> <URL>
 | `--client-secret-file <CLIENT_SECRET_FILE>` | A file holding that client's secret. |
 | `-p, --project <PROJECTS>` | Only these projects may use it (repeat); default: all. |
 
-## anastroctl mcp edit
+## anastroctl connector edit
 
 Edit a server in place. Omitted fields keep their current values.
 
 ```sh
-anastroctl mcp edit [OPTIONS] <NAME>
+anastroctl connector edit [OPTIONS] <NAME>
 ```
 
 | Argument | Description |
@@ -2485,12 +2507,12 @@ anastroctl mcp edit [OPTIONS] <NAME>
 | `-p, --project <PROJECTS>` | Replace the allowed projects. Use --all-projects to clear restrictions. |
 | `--all-projects` |  |
 
-## anastroctl mcp request
+## anastroctl connector request
 
 Browse resources and prompts, or read/get one, using your own credential.
 
 ```sh
-anastroctl mcp request [OPTIONS] <NAME> <METHOD>
+anastroctl connector request [OPTIONS] <NAME> <METHOD>
 ```
 
 | Argument | Description |
@@ -2502,14 +2524,14 @@ anastroctl mcp request [OPTIONS] <NAME> <METHOD>
 | --- | --- |
 | `--params <PARAMS>` | Default: `{}`. |
 
-## anastroctl mcp connect
+## anastroctl connector connect
 
 Connect your account: prints the authorization URL to open.
 
 The authorization server sends the browser back to the cluster's UI.
 
 ```sh
-anastroctl mcp connect [OPTIONS] <NAME>
+anastroctl connector connect [OPTIONS] <NAME>
 ```
 
 | Argument | Description |
@@ -2521,36 +2543,36 @@ anastroctl mcp connect [OPTIONS] <NAME>
 | `--header <HEADER>` | Set your own header credential: `Name: value` or `Name: -` for stdin. |
 | `--no-open` | Don't try to open a browser. |
 
-## anastroctl mcp tools
+## anastroctl connector tools
 
 The server's tools, as you see them.
 
 ```sh
-anastroctl mcp tools [OPTIONS] <NAME>
+anastroctl connector tools [OPTIONS] <NAME>
 ```
 
 | Argument | Description |
 | --- | --- |
 | `<NAME>` |  |
 
-## anastroctl mcp disconnect
+## anastroctl connector disconnect
 
 Delete your connection to the server.
 
 ```sh
-anastroctl mcp disconnect [OPTIONS] <NAME>
+anastroctl connector disconnect [OPTIONS] <NAME>
 ```
 
 | Argument | Description |
 | --- | --- |
 | `<NAME>` |  |
 
-## anastroctl mcp delete
+## anastroctl connector delete
 
 Delete the server, and everyone's connection to it (org owners and admins).
 
 ```sh
-anastroctl mcp delete [OPTIONS] <NAME>
+anastroctl connector delete [OPTIONS] <NAME>
 ```
 
 | Argument | Description |
@@ -2583,6 +2605,7 @@ anastroctl cluster [OPTIONS] <COMMAND>
 | [`backup`](#anastroctl-cluster-backup) | Postgres backups. |
 | [`etcd`](#anastroctl-cluster-etcd) | The control plane's etcd cluster. |
 | [`storage`](#anastroctl-cluster-storage) | Object stores. |
+| [`hardware`](#anastroctl-cluster-hardware) | Every node's hardware, health and benchmarks. |
 | [`host`](#anastroctl-cluster-host) | Worker hosts: cordon, drain, rebalance. |
 | [`fs`](#anastroctl-cluster-fs) | The workspace filesystem: GC, and reindexing after a restore. |
 
@@ -3286,6 +3309,61 @@ anastroctl cluster storage migrate [OPTIONS] --to <TO> <STORE>
 | --- | --- |
 | `--to <TO>` |  |
 | `-n, --node <NODE>` | Node to copy on: for a `local` store, the one that holds it. |
+
+## anastroctl cluster hardware
+
+Every node's hardware, health and benchmarks.
+
+```sh
+anastroctl cluster hardware [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-cluster-hardware-list) | Each node's CPU, memory, disks, health and scores against the cluster's median. |
+| [`show`](#anastroctl-cluster-hardware-show) | One node's full report, as JSON. |
+| [`benchmark`](#anastroctl-cluster-hardware-benchmark) | Benchmark a node's CPU, memory and volumes (a minute or two). |
+
+## anastroctl cluster hardware list
+
+Each node's CPU, memory, disks, health and scores against the cluster's median.
+
+```sh
+anastroctl cluster hardware list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--json` | Print the API's JSON, with every node's full report. |
+
+## anastroctl cluster hardware show
+
+One node's full report, as JSON.
+
+```sh
+anastroctl cluster hardware show [OPTIONS] <NODE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NODE>` |  |
+
+## anastroctl cluster hardware benchmark
+
+Benchmark a node's CPU, memory and volumes (a minute or two).
+
+```sh
+anastroctl cluster hardware benchmark [OPTIONS] <NODE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NODE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--force` | Even while machines run on it: they slow it, and it them. |
+| `--no-wait` | Return once it's asked for, rather than once it's done. |
 
 ## anastroctl cluster host
 

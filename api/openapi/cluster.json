@@ -10,66 +10,6 @@
     "version": "0.1.0"
   },
   "paths": {
-    "/.well-known/oauth-authorization-server": {
-      "get": {
-        "tags": [
-          "mcp"
-        ],
-        "operationId": "mcp_authorization_metadata",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/.well-known/oauth-protected-resource": {
-      "get": {
-        "tags": [
-          "mcp"
-        ],
-        "operationId": "mcp_resource_metadata",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/.well-known/oauth-protected-resource/mcp": {
-      "get": {
-        "tags": [
-          "mcp"
-        ],
-        "operationId": "mcp_resource_metadata_at_path",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
     "/healthz": {
       "get": {
         "tags": [
@@ -7097,103 +7037,6 @@
         ]
       }
     },
-    "/v1/mcp/authorize": {
-      "get": {
-        "tags": [
-          "mcp"
-        ],
-        "operationId": "authorize_mcp_client",
-        "responses": {
-          "303": {}
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/v1/mcp/consent/{id}": {
-      "get": {
-        "tags": [
-          "mcp"
-        ],
-        "operationId": "get_mcp_consent",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/McpConsent"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "authenticated"
-        ]
-      },
-      "post": {
-        "tags": [
-          "mcp"
-        ],
-        "operationId": "decide_mcp_consent",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DecideMcpConsent"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/McpRedirect"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "authenticated"
-        ]
-      }
-    },
     "/v1/mcp/oauth/callback": {
       "get": {
         "tags": [
@@ -7273,70 +7116,6 @@
         "responses": {
           "303": {
             "description": "Back to the UI"
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/v1/mcp/register": {
-      "post": {
-        "tags": [
-          "mcp"
-        ],
-        "operationId": "register_mcp_client",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {}
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/v1/mcp/token": {
-      "post": {
-        "tags": [
-          "mcp"
-        ],
-        "operationId": "exchange_mcp_code",
-        "requestBody": {
-          "content": {
-            "application/x-www-form-urlencoded": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "propertyNames": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
           }
         },
         "x-roles": [
@@ -16780,30 +16559,6 @@
           }
         }
       },
-      "DecideMcpConsent": {
-        "type": "object",
-        "required": [
-          "approve"
-        ],
-        "properties": {
-          "approve": {
-            "type": "boolean"
-          },
-          "projects": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "format": "uuid"
-            }
-          },
-          "scopes": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
       "DecideSave": {
         "type": "object",
         "description": "Approve (optionally renamed, or to another enabled write vault) or reject.",
@@ -19632,34 +19387,6 @@
           "structured_content": {}
         }
       },
-      "McpConsent": {
-        "type": "object",
-        "description": "A pending request from an external MCP client, to display on the consent screen.",
-        "required": [
-          "id",
-          "client_name",
-          "redirect_uri",
-          "scopes"
-        ],
-        "properties": {
-          "client_name": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "redirect_uri": {
-            "type": "string"
-          },
-          "scopes": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
       "McpHeader": {
         "type": "object",
         "description": "A static header sent with every request to the server.",
@@ -19772,17 +19499,6 @@
           "suggested_name": {
             "type": "string",
             "description": "A name for it, from what it calls itself or its host."
-          }
-        }
-      },
-      "McpRedirect": {
-        "type": "object",
-        "required": [
-          "redirect_uri"
-        ],
-        "properties": {
-          "redirect_uri": {
-            "type": "string"
           }
         }
       },

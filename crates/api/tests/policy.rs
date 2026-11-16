@@ -406,19 +406,23 @@ fn sensitive_actions_need_fresh_auth() {
         decide("list_orgs", auth("device_code", 86400)),
         Verdict::Allow
     );
-    // An API token, however new, makes no credentials and is no fresh sign-in.
-    for op in [
-        "create_api_token",
-        "start_passkey_registration",
-        "start_oidc_link",
-    ] {
-        assert_ne!(decide(op, auth("api_token", 0)), Verdict::Allow, "{op}");
+    // An API token, however new, makes no credentials and is no fresh sign-in;
+    // nor is a device's tool call through `/mcp`.
+    for method in ["api_token", "mcp"] {
+        for op in [
+            "create_api_token",
+            "start_passkey_registration",
+            "start_oidc_link",
+        ] {
+            assert_ne!(decide(op, auth(method, 0)), Verdict::Allow, "{method} {op}");
+        }
+        assert_eq!(
+            decide("approve_device_login", auth(method, 0)),
+            Verdict::StepUp,
+            "{method}"
+        );
+        assert_eq!(decide("list_orgs", auth(method, 0)), Verdict::Allow);
     }
-    assert_eq!(
-        decide("approve_device_login", auth("api_token", 0)),
-        Verdict::StepUp
-    );
-    assert_eq!(decide("list_orgs", auth("api_token", 0)), Verdict::Allow);
     // A denial no sign-in would turn around isn't a step-up.
     let mine = resource(Kind::Project, true);
     let viewer = Access {
