@@ -128,8 +128,9 @@ impl World {
         .unwrap();
         sqlx::query(
             "insert into dwfs.snapshots \
-             (id, org_id, lineage_id, workspace_id, epoch, state, format_version, manifest_key, portable_at) \
-             values ($1, $2, $3, $4, 1, 'portable', '1.0', $5, now())",
+             (id, org_id, lineage_id, workspace_id, epoch, state, format_version, manifest_key, portable_at, \
+              verified_at, verified_object_size, verified_object_digest, verified_manifest_digest, verified_body_digest) \
+             values ($1, $2, $3, $4, 1, 'portable', '1.0', $5, now(), now(), 0, repeat('0', 64), repeat('0', 64), repeat('0', 64))",
         )
         .bind(&snapshot)
         .bind(org)

@@ -881,20 +881,6 @@ async fn service_account_cmd(
     Ok(())
 }
 
-/// `90s`, `30m`, `1h`, or plain seconds.
-fn parse_ttl(s: &str) -> anyhow::Result<u32> {
-    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u32 = n.parse().with_context(|| format!("bad ttl {s:?}"))?;
-    let mult = match unit {
-        "" | "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        _ => bail!("bad ttl {s:?}: use s, m or h"),
-    };
-    n.checked_mul(mult)
-        .with_context(|| format!("ttl {s:?} is too long"))
-}
-
 /// Percent-encode a path segment or query value.
 pub(crate) fn seg(s: &str) -> String {
     let mut out = String::new();
@@ -942,15 +928,6 @@ mod tests {
         );
         session.close().await;
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn ttls() {
-        assert_eq!(parse_ttl("90").unwrap(), 90);
-        assert_eq!(parse_ttl("30m").unwrap(), 1800);
-        assert_eq!(parse_ttl("1h").unwrap(), 3600);
-        assert!(parse_ttl("1d").is_err());
-        assert!(parse_ttl("h").is_err());
     }
 
     #[test]

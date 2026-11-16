@@ -695,7 +695,7 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        api.get("/v1/auth/methods", Some(ticket)).await.0,
+        api.get("/v1/projects", Some(ticket)).await.0,
         StatusCode::FORBIDDEN
     );
 
