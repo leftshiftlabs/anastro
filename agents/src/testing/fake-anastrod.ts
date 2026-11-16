@@ -99,7 +99,7 @@ export class FakeAnastrod {
     return anastrod({
       baseUrl: "http://anastrod.test",
       token: async () => token,
-      fetch: ((input: Request) => this.handle(input)) as unknown as typeof fetch,
+      fetch: ((input: Request, init?: RequestInit) => this.handle(input, init?.signal ?? input.signal)) as unknown as typeof fetch,
     });
   }
 
@@ -126,7 +126,7 @@ export class FakeAnastrod {
     return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   }
 
-  private async handle(request: Request): Promise<Response> {
+  private async handle(request: Request, signal: AbortSignal): Promise<Response> {
     const url = new URL(request.url);
     const body = request.method === "GET" || request.method === "DELETE" ? undefined : await request.json().catch(() => undefined);
     const headers = Object.fromEntries(request.headers.entries());
@@ -204,7 +204,7 @@ export class FakeAnastrod {
         // A replay, as apid sends it: the whole output at once, then the result.
         if (recorded) return stream ? this.sse([recorded.output], recorded) : this.json(200, recorded);
         this.executions++;
-        const result = await this.bash((body as { cmd: string }).cmd, request.signal);
+        const result = await this.bash((body as { cmd: string }).cmd, signal);
         this.results.set(key, result);
         m.head = result.fs_after ?? m.head;
         if (this.dropBashResponses > 0) {

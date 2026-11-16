@@ -20,8 +20,12 @@ export function anastrod(options: {
 }): Cluster {
   const base = options.fetch ?? globalThis.fetch;
   const authed = async (input: string | URL | Request, init?: RequestInit) => {
-    const request = new Request(input as Request, init);
-    const idle = { dispatcher: patient } as RequestInit;
+    // A Request's signal follows the one it was made with only weakly: once a
+    // copy between them is collected, an abort stops there and a bash call
+    // runs on. So copies carry none, and fetch gets the caller's own.
+    const signal = init?.signal ?? (input instanceof SignalRequest ? input.caller : undefined);
+    const request = new Request(input as Request, { ...init, signal: null });
+    const idle = { dispatcher: patient, signal } as RequestInit;
     if (options.token === undefined) return base(request as never, idle);
     const attempt = async (fresh: boolean) => {
       const r = request.clone();
@@ -31,5 +35,14 @@ export function anastrod(options: {
     const res = await attempt(false);
     return res.status === 401 ? attempt(true) : res;
   };
-  return createClient<paths>({ baseUrl: options.baseUrl, fetch: authed as unknown as typeof fetch });
+  return createClient<paths>({ baseUrl: options.baseUrl, fetch: authed as unknown as typeof fetch, Request: SignalRequest });
+}
+
+/** openapi-fetch's request, keeping the caller's signal for `authed`. */
+class SignalRequest extends Request {
+  readonly caller: AbortSignal | undefined;
+  constructor(input: string | URL | Request, init?: RequestInit) {
+    super(input, { ...init, signal: null });
+    this.caller = init?.signal ?? undefined;
+  }
 }
