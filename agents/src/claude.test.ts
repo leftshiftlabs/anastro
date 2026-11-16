@@ -132,3 +132,19 @@ test("portable history keeps completed tool results and new images without priva
   expect(JSON.stringify(prompt)).not.toMatch(/private|secret/);
   expect(prompt).toContainEqual({ type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } });
 });
+
+test("leaves cache breakpoints to Claude Code", () => {
+  const ephemeral = { type: "ephemeral" };
+  const prompt = claudePrompt({ ...body, messages: [
+    { role: "user", content: [{ type: "text", text: "Context handoff: earlier work", cache_control: ephemeral }] },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: [
+      { type: "text", text: "finish it", cache_control: ephemeral },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" }, cache_control: ephemeral },
+      { type: "tool_result", tool_use_id: "call_1", cache_control: ephemeral, content: [{ type: "text", text: "done", cache_control: ephemeral }] },
+      { type: "tool_result", tool_use_id: "call_2", cache_control: ephemeral, content: "plain" },
+    ] },
+  ] });
+  expect(JSON.stringify(prompt)).not.toContain("cache_control");
+  expect(JSON.stringify(prompt)).toContain("finish it");
+});

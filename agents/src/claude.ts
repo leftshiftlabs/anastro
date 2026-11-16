@@ -53,12 +53,15 @@ export function claudePrompt(body: ClaudeRequest): SDKUserMessage["message"]["co
   const text = (value: string) => content.push({ type: "text", text: value });
   const block = (value: Record<string, unknown>) => {
     if (value.type === "thinking" || value.type === "redacted_thinking") return;
-    if (value.type === "image" || value.type === "text") content.push(value);
-    else if (value.type === "tool_result" && Array.isArray(value.content)) {
-      const { content: nested, ...metadata } = value;
+    // Claude Code places its own cache breakpoints (1h); Pi's (5m) left in
+    // would come before them, which the API refuses.
+    const { cache_control: _, ...rest } = value;
+    if (rest.type === "image" || rest.type === "text") content.push(rest);
+    else if (rest.type === "tool_result" && Array.isArray(rest.content)) {
+      const { content: nested, ...metadata } = rest;
       text(JSON.stringify(metadata));
       for (const item of nested as Record<string, unknown>[]) block(item);
-    } else text(JSON.stringify(value));
+    } else text(JSON.stringify(rest));
   };
   if (body.messages.length > 1) text("Previous conversation and the latest input follow. Tool calls with results already ran. Continue the user's task without repeating completed actions.");
   for (const [index, message] of body.messages.entries()) {
