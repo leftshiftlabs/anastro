@@ -1553,7 +1553,8 @@ async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
     let state = start["state"].as_str().unwrap().to_owned();
     let claim = start["claim"].as_str().unwrap().to_owned();
     let verifier = std::cell::RefCell::new(None::<String>);
-    let body = |claim: &str| json!({ "state": state, "claim": claim, "verifier": *verifier.borrow() });
+    let body =
+        |claim: &str| json!({ "state": state, "claim": claim, "verifier": *verifier.borrow() });
     // Nothing has come back yet.
     let (status, _, _) = c
         .send(
@@ -1613,7 +1614,11 @@ async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
             },
         )
         .await;
-    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "without the code");
+    assert_eq!(
+        status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "without the code"
+    );
     *verifier.borrow_mut() = Some(code);
     let done = c
         .ok(
@@ -1714,5 +1719,9 @@ async fn land(c: &Cluster, url: &str) -> (StatusCode, Option<String>, String) {
         .map(|v| v.to_str().unwrap().to_owned());
     let status = res.status();
     let body = res.into_body().collect().await.unwrap().to_bytes();
-    (status, location, String::from_utf8_lossy(&body).into_owned())
+    (
+        status,
+        location,
+        String::from_utf8_lossy(&body).into_owned(),
+    )
 }

@@ -286,7 +286,10 @@ mod tests {
         let code = landing_code();
         assert_eq!(code.len(), 9);
         assert_eq!(&code[4..5], "-");
-        assert_eq!(verifier_hash(&code), verifier_hash(&code.to_lowercase().replace('-', " ")));
+        assert_eq!(
+            verifier_hash(&code),
+            verifier_hash(&code.to_lowercase().replace('-', " "))
+        );
         assert_eq!(verifier_hash("0O1I-L2AB"), verifier_hash("0011 12ab"));
         assert_ne!(verifier_hash("0000-0000"), verifier_hash("0000-0001"));
         assert_ne!(landing_code(), landing_code());

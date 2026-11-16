@@ -220,7 +220,10 @@ mod tests {
     fn signed(issued_at: i64, endpoints: &[(&str, String)]) -> SignedConfig {
         SignedConfig {
             issued_at,
-            endpoints: endpoints.iter().map(|(n, e)| (n.to_string(), e.clone())).collect(),
+            endpoints: endpoints
+                .iter()
+                .map(|(n, e)| (n.to_string(), e.clone()))
+                .collect(),
             config: String::new(),
             signer: String::new(),
             signature: String::new(),
@@ -234,12 +237,22 @@ mod tests {
         let new = anastro_iroh_transport::SecretKey::from_bytes(&[2; 32]).public();
         let mine = signed(10, &[("cp3", new.to_string())]);
         // The old key's config, from before the operator replaced it.
-        assert!(not_superseded(&mine, &signed(5, &[("cp3", old.to_string())]), "cp3", &old).is_err());
-        assert!(not_superseded(&mine, &signed(10, &[("cp3", old.to_string())]), "cp3", &old).is_err());
+        assert!(
+            not_superseded(&mine, &signed(5, &[("cp3", old.to_string())]), "cp3", &old).is_err()
+        );
+        assert!(
+            not_superseded(&mine, &signed(10, &[("cp3", old.to_string())]), "cp3", &old).is_err()
+        );
         // The key ours pins, and a newer config this node hasn't had yet.
-        assert!(not_superseded(&mine, &signed(5, &[("cp3", new.to_string())]), "cp3", &new).is_ok());
-        assert!(not_superseded(&mine, &signed(11, &[("cp3", old.to_string())]), "cp3", &old).is_ok());
+        assert!(
+            not_superseded(&mine, &signed(5, &[("cp3", new.to_string())]), "cp3", &new).is_ok()
+        );
+        assert!(
+            not_superseded(&mine, &signed(11, &[("cp3", old.to_string())]), "cp3", &old).is_ok()
+        );
         // A node ours doesn't name.
-        assert!(not_superseded(&mine, &signed(5, &[("cp4", old.to_string())]), "cp4", &old).is_ok());
+        assert!(
+            not_superseded(&mine, &signed(5, &[("cp4", old.to_string())]), "cp4", &old).is_ok()
+        );
     }
 }

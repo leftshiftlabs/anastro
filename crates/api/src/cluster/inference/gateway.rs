@@ -402,7 +402,15 @@ pub(crate) async fn for_machine(
     let via = Some(machine);
     let result = match (method.as_str(), rest) {
         ("POST", "responses") => {
-            return gateway(state, &principal, headers, body.into(), Dialect::Responses, via).await;
+            return gateway(
+                state,
+                &principal,
+                headers,
+                body.into(),
+                Dialect::Responses,
+                via,
+            )
+            .await;
         }
         ("POST", "chat/completions") => {
             return gateway(
@@ -416,7 +424,15 @@ pub(crate) async fn for_machine(
             .await;
         }
         ("POST", "messages" | "anthropic/v1/messages") => {
-            return gateway(state, &principal, headers, body.into(), Dialect::Messages, via).await;
+            return gateway(
+                state,
+                &principal,
+                headers,
+                body.into(),
+                Dialect::Messages,
+                via,
+            )
+            .await;
         }
         ("GET", "models") => models(state, &principal, headers, via)
             .await

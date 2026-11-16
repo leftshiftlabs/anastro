@@ -151,7 +151,10 @@ mod tests {
 
     #[test]
     fn buckets_ipv6_by_64() {
-        assert_eq!(bucket("2001:db8:1:2:3:4:5:6"), bucket("2001:db8:1:2:ffff::1"));
+        assert_eq!(
+            bucket("2001:db8:1:2:3:4:5:6"),
+            bucket("2001:db8:1:2:ffff::1")
+        );
         assert_ne!(bucket("2001:db8:1:2::1"), bucket("2001:db8:1:3::1"));
         assert_eq!(bucket("203.0.113.7"), "203.0.113.7");
         assert_eq!(bucket("local"), "local");

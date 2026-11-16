@@ -237,28 +237,38 @@ async fn redirects_go_back_to_the_client_that_started_them(pool: PgPool) {
 
     // Only its user, with its claim secret and the browser's code, once.
     assert_eq!(
-        c.claim_with(c.bob.1, "s-app", "k-app", Some(&app_code)).await.0,
+        c.claim_with(c.bob.1, "s-app", "k-app", Some(&app_code))
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        c.claim_with(c.alice.1, "s-app", "wrong", Some(&app_code)).await.0,
+        c.claim_with(c.alice.1, "s-app", "wrong", Some(&app_code))
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
         c.claim(c.alice.1, "s-app", "k-app").await.0,
         StatusCode::PRECONDITION_REQUIRED
     );
-    let (status, body) = c.claim_with(c.alice.1, "s-app", "k-app", Some(&app_code)).await;
+    let (status, body) = c
+        .claim_with(c.alice.1, "s-app", "k-app", Some(&app_code))
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["code"], "c0de");
     assert_eq!(
-        c.claim_with(c.alice.1, "s-app", "k-app", Some(&app_code)).await.0,
+        c.claim_with(c.alice.1, "s-app", "k-app", Some(&app_code))
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     // Typed however: case and dashes don't matter.
     let typed = cli_code.to_lowercase().replace('-', "");
     assert_eq!(
-        c.claim_with(c.alice.1, "s-cli", "k-cli", Some(&typed)).await.1["code"],
+        c.claim_with(c.alice.1, "s-cli", "k-cli", Some(&typed))
+            .await
+            .1["code"],
         "t3rm"
     );
 
@@ -266,11 +276,17 @@ async fn redirects_go_back_to_the_client_that_started_them(pool: PgPool) {
     // browser gets the redirect, never its code; guessing spends it.
     c.flow(c.bob.0, "cli", "s-sent", "k-sent", day).await;
     let (status, _, _) = c
-        .hook(Method::GET, "/v1/redirects/github?code=v1ct1m&state=s-sent", "a")
+        .hook(
+            Method::GET,
+            "/v1/redirects/github?code=v1ct1m&state=s-sent",
+            "a",
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        c.claim_with(c.bob.1, "s-sent", "k-sent", Some("0000-0000")).await.0,
+        c.claim_with(c.bob.1, "s-sent", "k-sent", Some("0000-0000"))
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(

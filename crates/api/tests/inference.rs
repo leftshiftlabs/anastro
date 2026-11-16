@@ -1267,11 +1267,22 @@ async fn codex_device_login_refresh_and_reauth(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     for (method, path, body) in [
-        (Method::POST, "/v1/inference/responses", Some(request.clone())),
+        (
+            Method::POST,
+            "/v1/inference/responses",
+            Some(request.clone()),
+        ),
         (Method::GET, "/v1/inference/usage?all=true", None),
     ] {
         let (status, _, _) = c
-            .call_on(0, method, path, Some(api_key), &[("anastro-org", "acme")], body)
+            .call_on(
+                0,
+                method,
+                path,
+                Some(api_key),
+                &[("anastro-org", "acme")],
+                body,
+            )
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
     }

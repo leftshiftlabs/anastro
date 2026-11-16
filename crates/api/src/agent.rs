@@ -72,7 +72,10 @@ pub fn app(state: AppState) -> Router {
     let machines = Router::new()
         .merge(crate::cluster::integrations::agent_router())
         .merge(crate::cluster::inference::agent::router())
-        .route_layer(axum::middleware::from_fn_with_state(state.clone(), hosts_only));
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            hosts_only,
+        ));
     Router::new()
         .route("/v1/agent/register", post(register))
         .route("/v1/agent/heartbeat", post(heartbeat))
