@@ -13,6 +13,8 @@ export type BrowserState = {
   loading: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+  /** The page's target ID, which its DevTools connects to. */
+  target?: string;
   /** A dialog the page is waiting on. */
   dialog?: { type: string; message: string; defaultPrompt?: string };
   error?: string;
@@ -186,7 +188,7 @@ export class BrowserView {
     };
     this.session = sessionId;
     this.target = info.targetId;
-    this.set({ status: "open", url: info.url, title: info.title, error: undefined });
+    this.set({ status: "open", url: info.url, title: info.title, target: info.targetId, error: undefined });
     await Promise.all([this.send("Page.enable"), this.send("Runtime.enable"), this.send("Runtime.addBinding", { name: CURSOR_BINDING })]);
     if (this.colorScheme) await this.applyColorScheme();
     await this.history();

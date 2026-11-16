@@ -144,6 +144,14 @@ Agents use the same browser. When an agent starts a dev server it opens the page
 reads the page and acts on it. Ask it to "open the app in the browser" if it doesn't on its own.
 In supervised mode, running JavaScript in the page (`browser_evaluate`) asks you first.
 
+The **DevTools** button in the Browser tab's toolbar opens Chrome's DevTools under the page, with
+its console, debugger, elements, network and the rest, for the page the tab shows. Drag the line
+between them to resize. DevTools can be open on several devices at once, and each one sees the
+same page: console output shows up in all of them, and when the page stops at a breakpoint set
+from any of them, all of them show the pause, and any of them can step or resume it. Each device
+sees the breakpoints it set itself, though any of them can pause the page. Element inspection
+works through the page view: hover and click in the page to pick an element.
+
 The browser starts the first time something opens it and keeps its cookies in the machine. A page
 that opens a new window or tab isn't shown yet.
 

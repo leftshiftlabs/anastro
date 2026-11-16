@@ -1,12 +1,15 @@
 // The Browser tab (§15.3): the machine's headless Chromium, shown as its screencast and used with your mouse and
 // keyboard, the page the agent's browser tools drive. Laid out as T3 Code's preview panel (PreviewChromeRow,
-// ServerBrowserSurface, AgentBrowserCursor; MIT, see THIRD_PARTY_NOTICES.md).
-import { ArrowLeft, ArrowRight, Globe, KeyboardIcon, MousePointer2, MoreVertical, XIcon } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+// ServerBrowserSurface, AgentBrowserCursor; MIT, see THIRD_PARTY_NOTICES.md). DevTools opens under the page, as
+// Chrome docks it: Chrome's own, on the page's own socket (lib/devtools.ts).
+import { ArrowLeft, ArrowRight, Globe, KeyboardIcon, MousePointer2, MoreVertical, SquareCode, XIcon } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { Machine } from "@/api/types";
 import { type AgentCursor, addressUrl, BrowserView, type BrowserState, browserUrl, toPage, toSurface } from "@/lib/browser-view";
 import { cn } from "@/lib/utils";
 import { useCompact } from "@/lib/compact";
+import { devtoolsUrl, setDevtoolsTheme } from "@/lib/devtools";
+import { useUi } from "@/lib/store";
 import { Button } from "./ui/button";
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "./ui/menu";
 import { RefreshIcon } from "./ui/refresh-icon";
@@ -15,6 +18,9 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
 /** How long the agent's cursor stays bright after it moves. */
 const CURSOR_FADE_MS = 700;
+/** How much of the panel DevTools may take, and leave. */
+const DEVTOOLS_MIN = 0.15;
+const DEVTOOLS_MAX = 0.85;
 
 export function BrowserPanel({ machine }: { machine: Machine }) {
   const surface = useRef<HTMLDivElement>(null);
@@ -30,6 +36,22 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
   const [cursor, setCursor] = useState<AgentCursor>();
   const [scheme, setScheme] = useState<"system" | "light" | "dark">("system");
   const [painted, setPainted] = useState(false);
+  const body = useRef<HTMLDivElement>(null);
+  const [devtools, setDevtools] = useState(false);
+  const [devtoolsShare, setDevtoolsShare] = useState(0.45);
+  const [dragging, setDragging] = useState(false);
+  const [opens, setOpens] = useState(0);
+  const theme = useUi((s) => s.theme);
+  const target = state?.target;
+  // A new connection (after apid restarts, or the machine moves) is a new DevTools too.
+  useEffect(() => {
+    if (state?.status === "open") setOpens((n) => n + 1);
+  }, [state?.status]);
+  const devtoolsSrc = useMemo(() => {
+    if (!target) return undefined;
+    setDevtoolsTheme(theme);
+    return devtoolsUrl(machine.id, target);
+  }, [machine.id, target, theme]);
 
   useEffect(() => {
     touches.current.clear();
@@ -143,6 +165,24 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
             <KeyboardIcon />
           </Button>
         )}
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="DevTools"
+                aria-pressed={devtools}
+                className={cn(devtools && "bg-accent text-accent-foreground")}
+                disabled={!target}
+                onClick={() => setDevtools((d) => !d)}
+              />
+            }
+          >
+            <SquareCode />
+          </TooltipTrigger>
+          <TooltipPopup>{devtools ? "Close DevTools" : "DevTools"}</TooltipPopup>
+        </Tooltip>
         <Menu>
           <MenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label="More" />}>
             <MoreVertical />
@@ -178,128 +218,160 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
           </div>
         )}
       </div>
-      <div ref={surface} className="relative min-h-0 flex-1 overflow-hidden bg-background">
-        <canvas
-          ref={canvas}
-          className={cn("block size-full touch-none object-contain", !painted && "invisible")}
-          onPointerDown={(e) => {
-            if (e.pointerType !== "touch") return;
-            // Prevent compatibility mouse events from clicking a second time
-            // or opening the software keyboard during a swipe.
-            e.preventDefault();
-            e.currentTarget.setPointerCapture(e.pointerId);
-            touches.current.set(e.pointerId, { id: e.pointerId, ...point(e) });
-            v?.touch("touchStart", [...touches.current.values()]);
-          }}
-          onPointerMove={(e) => {
-            if (!touches.current.has(e.pointerId)) return;
-            touches.current.set(e.pointerId, { id: e.pointerId, ...point(e) });
-            v?.touch("touchMove", [...touches.current.values()]);
-          }}
-          onPointerUp={(e) => {
-            if (!touches.current.delete(e.pointerId)) return;
-            v?.touch("touchEnd", []);
-            if (touches.current.size) v?.touch("touchStart", [...touches.current.values()]);
-          }}
-          onPointerCancel={() => {
-            if (!touches.current.size) return;
-            touches.current.clear();
-            v?.touch("touchCancel", []);
-          }}
-          onLostPointerCapture={(e) => {
-            if (!touches.current.has(e.pointerId)) return;
-            touches.current.clear();
-            v?.touch("touchCancel", []);
-          }}
-          onMouseDown={(e) => {
-            e.preventDefault();
-            keys.current?.focus();
-            const p = point(e);
-            v?.mouse("mousePressed", p.x, p.y, e.nativeEvent);
-          }}
-          onMouseUp={(e) => {
-            const p = point(e);
-            v?.mouse("mouseReleased", p.x, p.y, e.nativeEvent);
-          }}
-          onMouseMove={(e) => {
-            const p = point(e);
-            v?.mouse("mouseMoved", p.x, p.y, e.nativeEvent);
-          }}
-          onWheel={(e) => {
-            const p = point(e);
-            v?.wheel(p.x, p.y, e.nativeEvent);
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-        />
-        {/* Keys and pasted text go to the page through this, while it has focus. */}
-        <textarea
-          ref={keys}
-          aria-label="Type into the page"
-          className="sr-only text-base"
-          autoCapitalize="off"
-          autoCorrect="off"
-          spellCheck={false}
-          onFocus={() => setTyping(true)}
-          onBlur={() => setTyping(false)}
-          onInput={(e) => {
-            if ((e.nativeEvent as InputEvent).isComposing) return;
-            const text = e.currentTarget.value;
-            e.currentTarget.value = "";
-            if (text) v?.insertText(text);
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Unidentified") return;
-            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return;
-            e.preventDefault();
-            v?.key("keyDown", e.nativeEvent);
-          }}
-          onKeyUp={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Unidentified") return;
-            e.preventDefault();
-            v?.key("keyUp", e.nativeEvent);
-          }}
-          onPaste={(e) => {
-            e.preventDefault();
-            const text = e.clipboardData.getData("text/plain");
-            if (text) v?.insertText(text);
-          }}
-        />
-        {cursor && canvas.current && v && <AgentCursorMark cursor={cursor} box={canvas.current} page={v.page} />}
-        {state?.dialog && (
-          <DialogCard
-            dialog={state.dialog}
-            onAnswer={(accept, text) => void v?.answerDialog(accept, text)}
+      <div ref={body} className="flex min-h-0 flex-1 flex-col">
+        <div ref={surface} className="relative min-h-0 flex-1 overflow-hidden bg-background">
+          <canvas
+            ref={canvas}
+            className={cn("block size-full touch-none object-contain", !painted && "invisible")}
+            onPointerDown={(e) => {
+              if (e.pointerType !== "touch") return;
+              // Prevent compatibility mouse events from clicking a second time
+              // or opening the software keyboard during a swipe.
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              touches.current.set(e.pointerId, { id: e.pointerId, ...point(e) });
+              v?.touch("touchStart", [...touches.current.values()]);
+            }}
+            onPointerMove={(e) => {
+              if (!touches.current.has(e.pointerId)) return;
+              touches.current.set(e.pointerId, { id: e.pointerId, ...point(e) });
+              v?.touch("touchMove", [...touches.current.values()]);
+            }}
+            onPointerUp={(e) => {
+              if (!touches.current.delete(e.pointerId)) return;
+              v?.touch("touchEnd", []);
+              if (touches.current.size) v?.touch("touchStart", [...touches.current.values()]);
+            }}
+            onPointerCancel={() => {
+              if (!touches.current.size) return;
+              touches.current.clear();
+              v?.touch("touchCancel", []);
+            }}
+            onLostPointerCapture={(e) => {
+              if (!touches.current.has(e.pointerId)) return;
+              touches.current.clear();
+              v?.touch("touchCancel", []);
+            }}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              keys.current?.focus();
+              const p = point(e);
+              v?.mouse("mousePressed", p.x, p.y, e.nativeEvent);
+            }}
+            onMouseUp={(e) => {
+              const p = point(e);
+              v?.mouse("mouseReleased", p.x, p.y, e.nativeEvent);
+            }}
+            onMouseMove={(e) => {
+              const p = point(e);
+              v?.mouse("mouseMoved", p.x, p.y, e.nativeEvent);
+            }}
+            onWheel={(e) => {
+              const p = point(e);
+              v?.wheel(p.x, p.y, e.nativeEvent);
+            }}
+            onContextMenu={(e) => e.preventDefault()}
           />
-        )}
-        {state?.error && state.status === "open" && (
-          <div className="absolute inset-x-2 top-2 rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-lg">{state.error}</div>
-        )}
-        {state?.status !== "open" ? (
-          <Overlay>
-            {state?.status === "closed" ? (
-              <>
-                <p>Can't reach {machine.name}'s browser. Still trying…</p>
-                <Button size="xs" variant="outline" onClick={() => v?.reconnect()}>
-                  Reconnect now
-                </Button>
-              </>
-            ) : (
-              <p className="flex items-center gap-2">
-                <Spinner /> {state?.status === "reconnecting" ? "Reconnecting to the browser…" : `Starting ${machine.name}'s browser…`}
-              </p>
-            )}
-          </Overlay>
-        ) : (
-          blank &&
-          !state.loading && (
+          {/* Keys and pasted text go to the page through this, while it has focus. */}
+          <textarea
+            ref={keys}
+            aria-label="Type into the page"
+            className="sr-only text-base"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            onFocus={() => setTyping(true)}
+            onBlur={() => setTyping(false)}
+            onInput={(e) => {
+              if ((e.nativeEvent as InputEvent).isComposing) return;
+              const text = e.currentTarget.value;
+              e.currentTarget.value = "";
+              if (text) v?.insertText(text);
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Unidentified") return;
+              if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") return;
+              e.preventDefault();
+              v?.key("keyDown", e.nativeEvent);
+            }}
+            onKeyUp={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Unidentified") return;
+              e.preventDefault();
+              v?.key("keyUp", e.nativeEvent);
+            }}
+            onPaste={(e) => {
+              e.preventDefault();
+              const text = e.clipboardData.getData("text/plain");
+              if (text) v?.insertText(text);
+            }}
+          />
+          {cursor && canvas.current && v && <AgentCursorMark cursor={cursor} box={canvas.current} page={v.page} />}
+          {state?.dialog && (
+            <DialogCard
+              dialog={state.dialog}
+              onAnswer={(accept, text) => void v?.answerDialog(accept, text)}
+            />
+          )}
+          {state?.error && state.status === "open" && (
+            <div className="absolute inset-x-2 top-2 rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-lg">{state.error}</div>
+          )}
+          {state?.status !== "open" ? (
             <Overlay>
-              <Globe className="size-6 text-muted-foreground/70" />
-              <p className="font-medium text-foreground">No preview yet</p>
-              <p className="max-w-64">
-                Type a URL above, or ask the agent to open its dev server. Pages it opens in {machine.name}'s browser show up here.
-              </p>
+              {state?.status === "closed" ? (
+                <>
+                  <p>Can't reach {machine.name}'s browser. Still trying…</p>
+                  <Button size="xs" variant="outline" onClick={() => v?.reconnect()}>
+                    Reconnect now
+                  </Button>
+                </>
+              ) : (
+                <p className="flex items-center gap-2">
+                  <Spinner /> {state?.status === "reconnecting" ? "Reconnecting to the browser…" : `Starting ${machine.name}'s browser…`}
+                </p>
+              )}
             </Overlay>
-          )
+          ) : (
+            blank &&
+            !state.loading && (
+              <Overlay>
+                <Globe className="size-6 text-muted-foreground/70" />
+                <p className="font-medium text-foreground">No preview yet</p>
+                <p className="max-w-64">
+                  Type a URL above, or ask the agent to open its dev server. Pages it opens in {machine.name}'s browser show up here.
+                </p>
+              </Overlay>
+            )
+          )}
+        </div>
+        {devtools && devtoolsSrc && (
+          <>
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize DevTools"
+              className="relative z-10 h-px shrink-0 cursor-row-resize touch-none bg-border before:absolute before:inset-x-0 before:-top-1.5 before:-bottom-1.5 max-md:before:-top-3 max-md:before:-bottom-3"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDragging(true);
+              }}
+              onPointerMove={(e) => {
+                const box = body.current?.getBoundingClientRect();
+                if (!dragging || !box?.height) return;
+                setDevtoolsShare(Math.min(DEVTOOLS_MAX, Math.max(DEVTOOLS_MIN, (box.bottom - e.clientY) / box.height)));
+              }}
+              onPointerUp={() => setDragging(false)}
+              onLostPointerCapture={() => setDragging(false)}
+            />
+            <iframe
+              key={`${target}:${theme}:${opens}`}
+              title={`DevTools for ${machine.name}'s browser`}
+              src={devtoolsSrc}
+              allow="clipboard-read; clipboard-write"
+              className={cn("block w-full shrink-0 border-0 bg-background", dragging && "pointer-events-none")}
+              style={{ height: `${devtoolsShare * 100}%` }}
+            />
+          </>
         )}
       </div>
     </div>
