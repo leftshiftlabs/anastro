@@ -324,8 +324,12 @@ fn local_proxy(origin: &str) -> bool {
 }
 
 /// Whether `signature` (`X-Hub-Signature-256`, `sha256=<hex>`) is the
-/// webhook secret's HMAC of `body`.
+/// webhook secret's HMAC of `body`. An empty secret verifies nothing, since
+/// anyone can sign with it.
 pub fn verify_webhook(secret: &str, body: &[u8], signature: &str) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
     let Some(hex) = signature.strip_prefix("sha256=") else {
         return false;
     };
@@ -880,6 +884,7 @@ mod tests {
         assert!(!verify_webhook("other", b"{}", &sig));
         assert!(!verify_webhook("s3cret", b"{ }", &sig));
         assert!(!verify_webhook("s3cret", b"{}", "sha1=00"));
+        assert!(!verify_webhook("", b"{}", &sign_webhook("", b"{}")));
     }
 
     #[test]
