@@ -727,6 +727,9 @@ enum DeviceCmd {
         #[arg(long)]
         link: bool,
     },
+    /// Send a test notification to each of your phones, to check the
+    /// cluster's APNs key ([push.apns]) and that the app registered.
+    TestPush,
 }
 
 #[derive(Subcommand)]
@@ -1234,6 +1237,28 @@ async fn account(ctx: &Ctx, session: &Session, cmd: AccountCmd) -> anyhow::Resul
                         .unwrap_or_else(|| "cluster".to_owned()),
                 };
                 auth::connect_phone(session, &context, &name, link).await
+            }
+            DeviceCmd::TestPush => {
+                let results: Vec<anastro_api_types::PushTestResult> = session
+                    .call(
+                        None,
+                        anastro_iroh_transport::Method::POST,
+                        "/v1/auth/devices/push/test",
+                        None,
+                    )
+                    .await?;
+                if results.is_empty() {
+                    println!(
+                        "None of your devices takes notifications: open the app on your phone."
+                    );
+                }
+                for r in results {
+                    match r.error {
+                        None => println!("{}: sent", r.name),
+                        Some(why) => println!("{}: not sent: {why}", r.name),
+                    }
+                }
+                Ok(())
             }
         },
         AccountCmd::Key { cmd } => {
