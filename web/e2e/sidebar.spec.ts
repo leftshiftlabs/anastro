@@ -1,15 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { sql, welcomed } from "./stack";
+import { at, signIn } from "./stack";
 
 test("a machine picked in the sidebar shows in the panel, and the sidebar keeps its project outside it", async ({ page }) => {
-  await welcomed(page.context());
-  await page.goto("/");
-  const code = (await page.getByTestId("login-code").textContent())!.trim().replace("-", "");
-  sql(
-    `update auth.web_logins set approved_by = (select id from auth.users where name = 'admin'), ` +
-      `approved_via = 'e2e', approved_at = now() where code = '${code}'`,
-  );
-  await expect(page).toHaveURL(/\/$/, { timeout: 10_000 });
+  await signIn(page);
   const api = (method: string, path: string, body?: unknown) =>
     page.evaluate(
       async ([method, path, body]) => {
@@ -29,7 +22,7 @@ test("a machine picked in the sidebar shows in the panel, and the sidebar keeps 
   const panel = page.getByRole("complementary", { name: "Inspector" });
 
   // On a thread: its own machine, then one you pick, which stays as the app polls.
-  await page.goto(`/projects/${project}/threads/${thread}`);
+  await page.goto(at(page, `/projects/${project}/threads/${thread}`));
   await nav.getByRole("button", { name: /go-dev/ }).click();
   await expect(panel.getByRole("heading", { name: "go-dev" })).toBeVisible();
   await nav.getByRole("button", { name: /loose/ }).click();
@@ -43,6 +36,4 @@ test("a machine picked in the sidebar shows in the panel, and the sidebar keeps 
     await expect(nav.getByRole("searchbox", { name: "Search threads" })).toBeVisible();
     await expect(nav.getByRole("button", { name: /loose/ })).toBeVisible();
   }
-  // Others count the sessions open: these end.
-  sql("update auth.web_sessions set revoked_at = now() where revoked_at is null");
 });

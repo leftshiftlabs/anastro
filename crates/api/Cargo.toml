@@ -43,10 +43,6 @@ tracing.workspace = true
 url = "2"
 uuid.workspace = true
 utoipa.workspace = true
-webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation", "conditional-ui"] }
-# The published 4.1.0 release still uses rsa 0.9. Pin the upstream RSA 0.10
-# migration until it is released.
-openidconnect = { git = "https://github.com/baloo/openidconnect-rs.git", rev = "af14915667e259deb418a4ccb3f95ae751d42339", version = "4", default-features = false }
 utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
 

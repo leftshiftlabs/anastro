@@ -71,26 +71,20 @@ anastroctl org invite delete <id>
 ```
 
 An invite is a single-use link, valid for 7 days. Anastro doesn't send email: copy the link and
-send it yourself. Whoever opens it registers a passkey, or signs in with one of the cluster's
-identity providers, and joins the org (and the project, if you named one, as an `editor` by
+send it yourself. Whoever redeems it (`anastroctl login --enroll <link>`, or the desktop and phone
+apps) signs in that device and joins the org (and the project, if you named one, as an `editor` by
 default). Only owners can invite owners.
 
 To add someone who already has an account, use `anastroctl org member add <user> --role member`.
-If your operator set up an identity provider with automatic sign-up, people from its allowed
-domains can also join without an invite.
 
-## Your sign-in credentials
+## Your devices
 
 | Credential | Add | Manage |
 |---|---|---|
-| Passkeys | **Settings → Account → Passkeys → Add a passkey** | `anastroctl account passkey list`, `rename <id> <name>`, `delete <id>` |
-| Identity provider accounts | **Settings → Account → Sign-in identities → Link** *provider* | `anastroctl account identity list`, `unlink <id>` |
 | Devices running `anastroctl` | `anastroctl login`, or a link ([The CLI](/using/cli/#sign-in-this-device)) | `anastroctl account device list`, `revoke <device>` |
-| Browser sessions | Signing in | **Settings → Devices & sessions**, `anastroctl account session list`, `revoke <id>` |
 
-Removing a passkey, unlinking an identity, approving a device and sending invites are sensitive:
-they ask you to confirm with a passkey or your identity provider if you haven't in the last few
-minutes.
+Approving a device and sending invites are sensitive: they work only from a device, never with an
+API token.
 
 ## Recover an account
 

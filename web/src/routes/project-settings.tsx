@@ -12,7 +12,7 @@ import { Confirm } from "@/components/confirm";
 import { MachineDefaults } from "@/components/machine-defaults";
 import { Choice, PageBody, PageHeader } from "@/components/page";
 import { SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
-import { ErrorOrStepUp } from "@/components/step-up";
+import { ErrorAlert } from "@/components/error-alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -264,7 +264,7 @@ function Repositories({ project, owner }: { project: Project; owner: boolean }) 
       )}
       {add.isError && (
         <div className="px-4 py-2">
-          <ErrorOrStepUp error={add.error} retry={() => add.mutate(add.variables)} />
+          <ErrorAlert error={add.error} />
         </div>
       )}
     </SettingsSection>

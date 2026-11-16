@@ -14,7 +14,7 @@ and option is listed in the [CLI reference](/reference/cli/).
 Start with the thing you're working on:
 
 - `thread`, `machine`, `project` and `org` cover daily work.
-- `account` manages your devices, browser sessions, passkeys, identities and API tokens.
+- `account` manages your devices and API tokens.
 - `inference`, `github` and `mcp` manage integrations.
 - `cluster` manages the config repo, secrets bundle, database, backups and worker hosts.
 - `node` shows node health, versions, services and logs.
@@ -33,7 +33,7 @@ The old top-level account and operator commands have moved. Update scripts to us
 
 | Previous command | Current command |
 | --- | --- |
-| `devices`, `sessions`, `passkeys`, `identities`, `tokens` | `account device`, `account session`, `account passkey`, `account identity`, `account token` |
+| `devices`, `tokens` | `account device`, `account token` |
 | `apply`, `bootstrap`, `unseal`, `upgrade`, `backup`, `postgres`, `storage` | The same command under `cluster` |
 | `secret identity`, `operator-key id` | `cluster key age`, `cluster key operator` |
 | `secret init`, `secret set`, `secret ls`, `secret rm` | `cluster bundle init`, `cluster bundle set`, `cluster bundle list`, `cluster bundle delete` |
@@ -141,33 +141,12 @@ anastroctl ui
 ```
 
 opens the UI at a fresh `http://anastro-<random>.localhost:<port>` origin, signed in as this device. See [The web UI](/using/web-ui/).
-To sign in a browser elsewhere by its code instead, and to see your signed-in browsers:
-
-```sh
-anastroctl account session approve <code>
-anastroctl account session list
-anastroctl account session revoke <id>
-```
-
-## Pick an org
-
-Each command acts in one org. It's the first of:
-
-1. `--org <name>` (or `ANASTRO_ORG`)
-2. the context's `org` in the client file
-3. your personal org
-
-```sh
-anastroctl org list                    # your orgs and your role; marks the current one
-anastroctl --org acme project list     # projects and their IDs
-```
-
 Thread and machine commands accept a project's name or ID with `--project`, from `project list`.
 
 ## Tokens for scripts and CI
 
 `anastroctl` signs in with a device key, which belongs on a person's computer. For scripts and CI,
-make an **API token** and send it to the cluster's HTTPS API as `Authorization: Bearer <token>`:
+make an **API token** and send it as `Authorization: Bearer <token>`:
 
 ```sh
 anastroctl account token create --name ci --ttl 30d --project api --scope read

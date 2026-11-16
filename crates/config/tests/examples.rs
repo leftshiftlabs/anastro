@@ -420,118 +420,29 @@ fn auth_rules() {
         validate(&parse(auth)).into_iter().map(|i| i.path).collect()
     };
     let defaults = parse("[auth]\n");
-    assert!(defaults.auth.passkeys);
-    assert_eq!(defaults.auth.session_idle().as_secs(), 7200);
-    assert_eq!(defaults.auth.session_max().as_secs(), 7 * 86400);
-    assert_eq!(defaults.auth.step_up().as_secs(), 300);
-
-    let good = r#"
-        [auth]
-        session_idle = "30m"
-        session_max = "1d"
-        step_up = "2m"
-        [[auth.oidc]]
-        name = "okta"
-        issuer = "https://acme.okta.com/oauth2/default"
-        client_id = "x"
-        client_secret = "secret:auth/oidc/okta"
-        allowed_domains = ["acme.com"]
-        org = "acme"
-        auto_provision = { role = "member" }
-        role_mappings = [{ group = "admins", role = "org:admin" }, { group = "ops", role = "cluster:operator" }]
-    "#;
-    assert!(issues(good).is_empty(), "{:?}", issues(good));
-    assert!(anastro_config::required_secrets(&parse(good)).contains("auth/oidc/okta"));
-    let dev = "[[auth.oidc]]\nname = \"dev\"\nissuer = \"http://127.0.0.1:5556\"\nclient_id = \"x\"\nclient_secret = \"secret:auth/oidc/dev\"\n";
-    assert!(issues(dev).is_empty());
-
-    let bad = r#"
-        [auth]
-        session_idle = "8d"
-        step_up = "2h"
-        [[auth.oidc]]
-        name = "Google"
-        issuer = "http://accounts.google.com"
-        client_id = ""
-        client_secret = "secret:auth/oidc/google"
-        allowed_domains = ["@example.com"]
-        [[auth.oidc]]
-        name = "github"
-        issuer = "https://github.example.com"
-        client_id = "x"
-        client_secret = "secret:auth/oidc/github"
-        auto_provision = { role = "owner" }
-        role_mappings = [{ group = "a", role = "org:admin" }, { group = "", role = "root" }]
-    "#;
-    assert_eq!(
-        issues(bad),
-        [
-            "auth.session_idle",
-            "auth.step_up",
-            "auth.oidc[0].name",
-            "auth.oidc[0].issuer",
-            "auth.oidc[0].client_id",
-            "auth.oidc[0].allowed_domains",
-            "auth.oidc[1].auto_provision",
-            "auth.oidc[1].auto_provision.role",
-            "auth.oidc[1].role_mappings[0].role",
-            "auth.oidc[1].role_mappings[1].group",
-            "auth.oidc[1].role_mappings[1].role",
-        ]
-    );
-
-    // API tokens, Cloudflare Access, and providers trusted with emails.
     assert_eq!(defaults.auth.api_token_max_ttl().as_secs(), 90 * 86400);
-    assert!(!defaults.auth.cloudflare_access.enabled);
-    let more = r#"
-        [auth]
-        api_token_max_ttl = "30d"
-        [auth.cloudflare_access]
-        enabled = true
-        team_domain = "acme.cloudflareaccess.com"
-        audience = "secret:auth/cf_access_aud"
-        [[auth.oidc]]
-        name = "corp"
-        issuer = "https://sso.acme.com"
-        client_id = "x"
-        client_secret = "secret:auth/oidc/corp"
-        allowed_domains = ["acme.com"]
-        trust_email = true
-    "#;
-    assert!(issues(more).is_empty(), "{:?}", issues(more));
-    let cfg = parse(more);
+    let cfg = parse("[auth]\napi_token_max_ttl = \"30d\"\n");
     assert_eq!(cfg.auth.api_token_max_ttl().as_secs(), 30 * 86400);
-    assert!(anastro_config::required_secrets(&cfg).contains("auth/cf_access_aud"));
-    // The spec's example, Access off: its audience isn't needed.
-    let off = "[auth.cloudflare_access]\nenabled = false\nteam_domain = \"example.cloudflareaccess.com\"\naudience = \"secret:auth/cf_access_aud\"\n";
-    assert!(issues(off).is_empty());
-    assert!(!anastro_config::required_secrets(&parse(off)).contains("auth/cf_access_aud"));
-    // Every control-plane node wants the recovery key's public half (§18.3).
-    assert!(
-        anastro_config::wanted_secrets(&parse(off)).contains(anastro_config::RECOVERY_PUBLIC_KEY)
-    );
-    let bad = r#"
-        [auth]
-        api_token_max_ttl = "10s"
-        [auth.cloudflare_access]
-        enabled = true
-        team_domain = "https://acme.cloudflareaccess.com"
-        [[auth.oidc]]
-        name = "corp"
-        issuer = "https://sso.acme.com"
-        client_id = "x"
-        client_secret = "secret:auth/oidc/corp"
-        trust_email = true
-    "#;
     assert_eq!(
-        issues(bad),
-        [
-            "auth.cloudflare_access.team_domain",
-            "auth.cloudflare_access.audience",
-            "auth.api_token_max_ttl",
-            "auth.oidc[0].trust_email",
-        ]
+        issues("[auth]\napi_token_max_ttl = \"10s\"\n"),
+        ["auth.api_token_max_ttl"]
     );
+    // Every control-plane node wants the recovery key's public half (§18.3).
+    assert!(anastro_config::wanted_secrets(&defaults).contains(anastro_config::RECOVERY_PUBLIC_KEY));
+
+    // Browser sign-in's settings are gone, and say so.
+    let dir = std::env::temp_dir().join(format!("anastro-removed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (extra, key) in [
+        ("[auth]\npasskeys = true\n", "auth.passkeys"),
+        ("[[auth.oidc]]\nname = \"okta\"\n", "auth.oidc"),
+        ("[api]\nui_hostname = \"ui.example.com\"\n", "api.ui_hostname"),
+    ] {
+        std::fs::write(dir.join("anastro.toml"), format!("{base}{extra}")).unwrap();
+        let err = Repo::load(&dir).unwrap().cluster_config().unwrap_err().to_string();
+        assert!(err.contains(&format!("{key} was removed")), "{err}");
+    }
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]

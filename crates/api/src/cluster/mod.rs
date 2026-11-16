@@ -1,6 +1,5 @@
 //! Cluster API (`anastro/api/1`, `api/openapi/cluster.json`).
 
-mod access;
 pub mod activity;
 mod auth;
 mod browse;
@@ -17,13 +16,10 @@ mod machines;
 mod nodes;
 mod notes_doc;
 pub mod notes_live;
-mod oidc;
 mod operations;
 mod orgs;
-mod passkeys;
 mod save;
 mod secret_store;
-mod sessions;
 mod subagents;
 mod system;
 mod terminal;
@@ -39,7 +35,7 @@ use crate::{ApiError, AppState};
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "Anastro cluster API", description = "Cluster API served by apid over iroh and HTTPS."),
+    info(title = "Anastro cluster API", description = "Cluster API served by apid over iroh."),
     tags(
         (name = "system", description = "Health and version"),
         (name = "auth", description = "Who you are, and your devices"),
@@ -65,10 +61,6 @@ pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ClusterDoc::openapi())
         .merge(system::router())
         .merge(auth::router())
-        .merge(access::router())
-        .merge(sessions::router())
-        .merge(passkeys::router())
-        .merge(oidc::router())
         .merge(enrollments::router())
         .merge(tokens::router())
         .merge(nodes::router())

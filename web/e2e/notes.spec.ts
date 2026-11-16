@@ -1,16 +1,5 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
-import { sql, welcomed } from "./stack";
-
-async function signIn(page: Page) {
-  await welcomed(page.context());
-  await page.goto("/");
-  const code = (await page.getByTestId("login-code").textContent())!.trim().replace("-", "");
-  sql(
-    `update auth.web_logins set approved_by = (select id from auth.users where name = 'admin'), ` +
-      `approved_via = 'e2e', approved_at = now() where code = '${code}'`,
-  );
-  await expect(page).toHaveURL(/\/$/, { timeout: 10_000 });
-}
+import { at, signIn } from "./stack";
 
 /** The text of each element `locator` finds, without others' cursors in it. */
 function texts(locator: Locator) {
@@ -24,7 +13,7 @@ function texts(locator: Locator) {
 }
 
 async function openNotes(page: Page, project: string) {
-  await page.goto(`/projects/${project}`);
+  await page.goto(at(page, `/projects/${project}`));
   const panel = page.getByRole("complementary", { name: "Inspector" });
   if (!(await panel.isVisible())) await page.getByRole("button", { name: /Toggle right panel/ }).click();
   const editor = panel.getByRole("textbox", { name: "plans notes" });
@@ -94,6 +83,5 @@ test("a project's notes: written as in Apple Notes, edited live by two people at
   await expect.poll(async () => (await read()).agent_access).toBe(true);
   expect((await read()).text).toBe("# Launch plan v2\n\n- [ ] write the docs\n- [ ] ship it\n");
 
-  sql("update auth.web_sessions set revoked_at = now() where revoked_at is null");
   expect(errors).toEqual([]);
 });

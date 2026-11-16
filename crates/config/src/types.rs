@@ -142,7 +142,6 @@ pub struct Cluster {
 #[serde(deny_unknown_fields)]
 pub struct Api {
     pub public_hostname: Option<String>,
-    pub ui_hostname: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -835,56 +834,9 @@ impl Default for Ui {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Auth {
-    #[serde(default = "yes")]
-    pub passkeys: bool,
-    /// A web session ends after this long unused.
-    #[serde(default = "default_session_idle")]
-    pub session_idle: String,
-    /// And this long after it started, however busy.
-    #[serde(default = "default_session_max")]
-    pub session_max: String,
-    /// How recent a passkey or OIDC sign-in must be for sensitive actions.
-    #[serde(default = "default_step_up")]
-    pub step_up: String,
     /// The longest an API token may last (§18.4).
     #[serde(default = "default_api_token_max_ttl")]
     pub api_token_max_ttl: String,
-    /// Direct reverse-proxy addresses whose `X-Forwarded-For` chain may name
-    /// the client for authentication-flow admission control. Forwarding
-    /// headers from every other peer are ignored.
-    #[serde(default)]
-    pub trusted_proxies: Vec<std::net::IpAddr>,
-    #[serde(default)]
-    pub oidc: Vec<OidcProvider>,
-    #[serde(default)]
-    pub cloudflare_access: CloudflareAccess,
-}
-
-/// Browsers behind Cloudflare Access sign in with its assertion (§18.2).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CloudflareAccess {
-    #[serde(default)]
-    pub enabled: bool,
-    /// The Access team's domain, `<team>.cloudflareaccess.com`: its keys are
-    /// at `https://<team_domain>/cdn-cgi/access/certs`.
-    #[serde(default)]
-    pub team_domain: String,
-    /// The Access application's audience (AUD) tag.
-    #[serde(default)]
-    pub audience: Option<SecretRef>,
-}
-
-fn default_session_idle() -> String {
-    "2h".into()
-}
-
-fn default_session_max() -> String {
-    "7d".into()
-}
-
-fn default_step_up() -> String {
-    "5m".into()
 }
 
 fn default_api_token_max_ttl() -> String {
@@ -894,91 +846,16 @@ fn default_api_token_max_ttl() -> String {
 impl Default for Auth {
     fn default() -> Self {
         Self {
-            passkeys: true,
-            session_idle: default_session_idle(),
-            session_max: default_session_max(),
-            step_up: default_step_up(),
             api_token_max_ttl: default_api_token_max_ttl(),
-            trusted_proxies: Vec::new(),
-            oidc: Vec::new(),
-            cloudflare_access: CloudflareAccess::default(),
         }
     }
 }
 
 impl Auth {
-    pub fn session_idle(&self) -> std::time::Duration {
-        humantime::parse_duration(&self.session_idle)
-            .unwrap_or(std::time::Duration::from_secs(2 * 3600))
-    }
-
-    pub fn session_max(&self) -> std::time::Duration {
-        humantime::parse_duration(&self.session_max)
-            .unwrap_or(std::time::Duration::from_secs(7 * 86400))
-    }
-
-    pub fn step_up(&self) -> std::time::Duration {
-        humantime::parse_duration(&self.step_up).unwrap_or(std::time::Duration::from_secs(300))
-    }
-
     pub fn api_token_max_ttl(&self) -> std::time::Duration {
         humantime::parse_duration(&self.api_token_max_ttl)
             .unwrap_or(std::time::Duration::from_secs(90 * 86400))
     }
-}
-
-/// An OpenID Connect provider users sign in with (§18.2).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct OidcProvider {
-    /// 1–40 lowercase letters, digits and inner dashes.
-    pub name: String,
-    pub issuer: String,
-    pub client_id: String,
-    pub client_secret: SecretRef,
-    /// Email domains whose verified addresses sign in as the user with that
-    /// email, or provision one. Empty: an identity signs in only once its
-    /// user has linked it.
-    #[serde(default)]
-    pub allowed_domains: Vec<String>,
-    /// The org this provider's users join with `auto_provision.role`, and
-    /// where `org:*` role mappings apply.
-    #[serde(default)]
-    pub org: Option<String>,
-    /// Create users for verified emails in `allowed_domains` that have none.
-    #[serde(default)]
-    pub auto_provision: Option<AutoProvision>,
-    /// The ID token claim listing the user's groups. Default `groups`.
-    #[serde(default)]
-    pub group_claim: Option<String>,
-    #[serde(default)]
-    pub role_mappings: Vec<RoleMapping>,
-    /// Count the provider's emails as verified when its ID tokens don't say
-    /// (`email_verified` absent; `false` still isn't). Only for providers
-    /// that verify every address they hand out.
-    #[serde(default)]
-    pub trust_email: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AutoProvision {
-    /// Their role in the provider's `org`. Default `member`.
-    #[serde(default = "default_provision_role")]
-    pub role: String,
-}
-
-fn default_provision_role() -> String {
-    "member".into()
-}
-
-/// Members of `group` get `role` (`org:<role>` in the provider's org, or
-/// `cluster:<role>`) when they sign in.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RoleMapping {
-    pub group: String,
-    pub role: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

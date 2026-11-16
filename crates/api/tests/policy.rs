@@ -293,12 +293,9 @@ fn roles_stay_with_their_resource() {
     ));
 }
 
-/// Sensitive actions need a recent strong sign-in; new credentials a recent
-/// one of any kind (§18.2). Devices prove themselves on every request.
+/// Workstation storage needs a person's device, not an API token (§13.15).
 #[test]
-fn human_storage_actions_reject_api_tokens_and_shredding_requires_step_up() {
-    use anastro_api::auth::policy::{Freshness, Verdict};
-    use std::time::Duration;
+fn human_storage_actions_reject_api_tokens() {
     let policies = Policies::from_spec_with_rules(&cluster_openapi(), CLUSTER_RULES).unwrap();
     let alice = user(None);
     let machine = resource(Kind::Machine, true);
@@ -311,11 +308,6 @@ fn human_storage_actions_reject_api_tokens_and_shredding_requires_step_up() {
         resource: &machine,
         access: &owner,
     };
-    let auth = |method: &str, age: u64| Freshness {
-        method: method.into(),
-        age: Duration::from_secs(age),
-        step_up: Duration::from_secs(300),
-    };
     for operation in [
         "pin_snapshot",
         "unpin_snapshot",
@@ -324,106 +316,66 @@ fn human_storage_actions_reject_api_tokens_and_shredding_requires_step_up() {
         "takeover_mount",
         "release_workstation_mount",
     ] {
-        assert_eq!(
-            policies.verdict(&alice, operation, Some(scope), &auth("device_key", 0)),
-            Verdict::Allow,
+        assert!(
+            policies.decide_as(&alice, operation, Some(scope), "device_key"),
             "{operation}"
         );
-        assert_ne!(
-            policies.verdict(&alice, operation, Some(scope), &auth("api_token", 0)),
-            Verdict::Allow,
+        assert!(
+            !policies.decide_as(&alice, operation, Some(scope), "api_token"),
             "{operation}"
         );
     }
+}
+
+/// Sensitive actions need a person's device key (§18.2): not an API token,
+/// and not a model's tool call through `/mcp`.
+#[test]
+fn sensitive_actions_need_a_device() {
+    let policies = Policies::from_spec_with_rules(&cluster_openapi(), CLUSTER_RULES).unwrap();
+    let alice = user(None);
+    let admin = user(Some("cluster:admin"));
+    let owner = Access {
+        org: Some("owner".into()),
+        project: None,
+        in_project: true,
+    };
     let org = resource(Kind::Org, false);
-    let scope = Scope {
+    let org_scope = Scope {
         resource: &org,
         access: &owner,
     };
-    for (method, age, expected) in [
-        ("device_key", 0, Verdict::Allow),
-        ("passkey", 299, Verdict::Allow),
-        ("passkey", 300, Verdict::StepUp),
-        ("device_code", 0, Verdict::StepUp),
-    ] {
+    for method in ["device_key", "api_token", "mcp", "pairing_key"] {
+        let device = method == "device_key";
         assert_eq!(
-            policies.verdict(&alice, "fs_org_shred", Some(scope), &auth(method, age)),
-            expected
-        );
-    }
-    assert_ne!(
-        policies.verdict(&alice, "fs_org_shred", Some(scope), &auth("api_token", 0)),
-        Verdict::Allow
-    );
-}
-
-#[test]
-fn sensitive_actions_need_fresh_auth() {
-    use anastro_api::auth::policy::{Freshness, Verdict};
-    use std::time::Duration;
-    let policies = Policies::from_spec_with_rules(&cluster_openapi(), CLUSTER_RULES).unwrap();
-    let alice = user(None);
-    let auth = |method: &str, age: u64| Freshness {
-        method: method.into(),
-        age: Duration::from_secs(age),
-        step_up: Duration::from_secs(300),
-    };
-    let decide = |op: &str, f: Freshness| policies.verdict(&alice, op, None, &f);
-    for op in [
-        "enroll_device",
-        "approve_web_login",
-        "remove_passkey",
-    ] {
-        assert_eq!(decide(op, auth("device_key", 0)), Verdict::Allow, "{op}");
-        assert_eq!(decide(op, auth("passkey", 299)), Verdict::Allow, "{op}");
-        assert_eq!(decide(op, auth("oidc", 10)), Verdict::Allow, "{op}");
-        assert_eq!(decide(op, auth("passkey", 300)), Verdict::StepUp, "{op}");
-        assert_eq!(decide(op, auth("device_code", 0)), Verdict::StepUp, "{op}");
-    }
-    let admin = user(Some("cluster:admin"));
-    for (method, age, expected) in [
-        ("device_key", 0, Verdict::Allow),
-        ("passkey", 299, Verdict::Allow),
-        ("oidc", 10, Verdict::Allow),
-        ("passkey", 300, Verdict::StepUp),
-        ("device_code", 0, Verdict::StepUp),
-    ] {
-        assert_eq!(
-            policies.verdict(&admin, "remove_github_app", None, &auth(method, age)),
-            expected
-        );
-    }
-    assert_eq!(
-        decide("start_passkey_registration", auth("device_code", 10)),
-        Verdict::Allow
-    );
-    assert_eq!(
-        decide("start_passkey_registration", auth("device_code", 900)),
-        Verdict::StepUp
-    );
-    // Everything else is as fresh as the session is.
-    assert_eq!(
-        decide("list_orgs", auth("device_code", 86400)),
-        Verdict::Allow
-    );
-    // An API token, however new, makes no credentials and is no fresh sign-in;
-    // nor is a device's tool call through `/mcp`.
-    for method in ["api_token", "mcp"] {
-        for op in [
-            "create_api_token",
-            "start_passkey_registration",
-            "start_oidc_link",
-        ] {
-            assert_ne!(decide(op, auth(method, 0)), Verdict::Allow, "{method} {op}");
-        }
-        assert_eq!(
-            decide("enroll_device", auth(method, 0)),
-            Verdict::StepUp,
+            policies.decide_as(&alice, "enroll_device", None, method),
+            device,
             "{method}"
         );
-        assert_eq!(decide("list_orgs", auth(method, 0)), Verdict::Allow);
+        assert_eq!(
+            policies.decide_as(&admin, "remove_github_app", None, method),
+            device,
+            "{method}"
+        );
+        assert_eq!(
+            policies.decide_as(&admin, "reveal_cluster_secret", None, method),
+            device,
+            "{method}"
+        );
+        assert_eq!(
+            policies.decide_as(&alice, "fs_org_shred", Some(org_scope), method),
+            device,
+            "{method}"
+        );
+        // Everything else takes whatever proved who's calling.
+        assert!(policies.decide_as(&alice, "list_orgs", None, method), "{method}");
     }
-    // A denial no sign-in would turn around isn't a step-up.
+    // An API token makes no credentials, and nor does a tool call.
+    for method in ["api_token", "mcp"] {
+        for op in ["create_api_token", "replace_device"] {
+            assert!(!policies.decide_as(&alice, op, None, method), "{method} {op}");
+        }
+    }
+    // A device can't do what its roles don't allow.
     let mine = resource(Kind::Project, true);
     let viewer = Access {
         org: None,
@@ -434,32 +386,16 @@ fn sensitive_actions_need_fresh_auth() {
         resource: &mine,
         access: &viewer,
     };
-    assert_eq!(
-        policies.verdict(
-            &alice,
-            "delete_project",
-            Some(scope),
-            &auth("device_code", 0)
-        ),
-        Verdict::Deny
-    );
-    let owner = Access {
+    assert!(!policies.decide_as(&alice, "delete_project", Some(scope), "device_key"));
+    let project_owner = Access {
         project: Some("owner".into()),
         ..viewer.clone()
     };
     let scope = Scope {
         resource: &mine,
-        access: &owner,
+        access: &project_owner,
     };
-    assert_eq!(
-        policies.verdict(
-            &alice,
-            "delete_project",
-            Some(scope),
-            &auth("device_code", 0)
-        ),
-        Verdict::StepUp
-    );
+    assert!(policies.decide_as(&alice, "delete_project", Some(scope), "device_key"));
 }
 
 fn spec(path: &str, extensions: serde_json::Value) -> utoipa::openapi::OpenApi {

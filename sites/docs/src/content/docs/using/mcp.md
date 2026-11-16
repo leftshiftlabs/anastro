@@ -61,8 +61,8 @@ cluster, the command prints why and exits, and the client shows the server as fa
   `list_threads`, `create_thread`, `send_message`, `create_machine` and others.
 - Each call is a request by your device, checked against your current roles and audited like any
   other.
-- A tool call never counts as a fresh sign-in. Sensitive actions that need you to confirm it's you
-  are refused, and a client can't make credentials such as tokens or passkeys.
+- A tool call never counts as your device's own request for sensitive actions, which are refused,
+  and a client can't make credentials such as tokens or devices.
 
 ## Hosted clients
 

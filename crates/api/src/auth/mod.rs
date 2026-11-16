@@ -1,15 +1,11 @@
 //! Who is calling, and whether they may (§18.5). One layer in front of every
 //! operation, on both transports.
 
-pub mod access;
-pub mod admission;
 pub(crate) mod live;
-pub mod oidc;
 pub mod policy;
 pub mod resource;
-pub mod session;
+pub mod settings;
 pub mod token;
-pub mod web;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -65,15 +61,15 @@ impl TokenGrant {
 /// The authenticated caller, available to handlers as `Extension<Principal>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
-    /// No credential: plain HTTP without a session or token, or an iroh peer
-    /// that isn't enrolled (only reachable with `--iroh-allow-any`).
+    /// No credential: plain HTTP without a token, or an iroh peer that isn't
+    /// enrolled (only reachable with `--iroh-allow-any`).
     Anonymous,
     User {
         id: Uuid,
         name: String,
         cluster_role: Option<String>,
-        /// The device key this request came from, `session:<id>` for a
-        /// web session, or `token:<id>` for an API token (§18.2).
+        /// The device key this request came from, or `token:<id>` for an
+        /// API token (§18.2).
         device: String,
         /// The API token it came with, which narrows what it reaches.
         token: Option<Arc<TokenGrant>>,
@@ -164,9 +160,8 @@ impl From<anastro_db::orgs::ServiceAccount> for Principal {
 
 impl Principal {
     /// Whether this request came from an enrolled device that may front a
-    /// randomized local UI origin. Web sessions and bearer tokens never grant
-    /// this trust.
-    pub(crate) fn trusted_local_ui(&self) -> Option<web::TrustedLocalUi> {
+    /// randomized local UI origin. Bearer tokens never grant this trust.
+    pub(crate) fn trusted_local_ui(&self) -> Option<settings::TrustedLocalUi> {
         matches!(
             self,
             Self::User {
@@ -175,7 +170,7 @@ impl Principal {
                 ..
             } if device.parse::<EndpointId>().is_ok()
         )
-        .then(web::TrustedLocalUi::enrolled_device)
+        .then(settings::TrustedLocalUi::enrolled_device)
     }
 
     /// `user:<id>`, `service_account:<id>`, ...: how events name who acted.
@@ -201,14 +196,6 @@ impl Principal {
         }
     }
 
-    /// The web session this request came with, if a browser is calling.
-    pub fn web_session(&self) -> Option<Uuid> {
-        match self {
-            Self::User { device, .. } => device.strip_prefix("session:")?.parse().ok(),
-            _ => None,
-        }
-    }
-
     /// The API token this request came with.
     pub fn api_token(&self) -> Option<&TokenGrant> {
         match self {
@@ -224,7 +211,6 @@ impl Principal {
         }
         match self {
             Self::Anonymous => None,
-            Self::User { .. } if self.web_session().is_some() => Some("web_session"),
             Self::User { device, .. } if device.starts_with(anastro_db::auth::PAIRING) => {
                 Some("pairing_key")
             }
@@ -284,8 +270,8 @@ pub(crate) struct Gate {
     pub policies: Arc<Policies>,
     /// The node's operator keys (`machined` only).
     pub operators: Option<watch::Receiver<EndpointSet>>,
-    /// Session lifetimes and step-up (§18.2).
-    pub web: Arc<web::WebAuth>,
+    /// `[auth]`: the recovery key's endpoint (§18.3).
+    pub settings: Arc<settings::AuthSettings>,
 }
 
 /// Largest JSON body the gate reads for a `body` x-resource: a thread's
@@ -353,31 +339,23 @@ async fn authorize(
         })
         .map(|v| v.trim().to_owned());
     let peer = req.extensions().get::<Peer>().map(|p| p.0);
-    // A browser's cookie counts only when nothing stronger came with it.
-    let cookie = (bearer.is_none() && peer.is_none())
-        .then(|| session::token(req.headers()))
-        .flatten();
-    if cookie.is_some() && !gate.web.accepts_session(req.headers()) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "a web session works only at the configured HTTPS UI origin",
-        ));
-    }
-    let web_cookie = cookie.is_some();
-    let (principal, mut freshness) = if req.extensions().get::<AgentsSocket>().is_some() {
-        (Principal::Agents, policy::Freshness::now("agents_socket"))
+    let principal = if req.extensions().get::<AgentsSocket>().is_some() {
+        Principal::Agents
     } else {
-        authenticate(gate, bearer, peer, cookie).await?
+        identify(gate, bearer, peer).await?
     };
-    // A model calling tools through `/mcp` is never a fresh sign-in, though
-    // its device's key proves itself: no step-up, and no new credentials.
-    if req
+    // What proved who is calling, as Cedar sees it (§18.5). A model calling
+    // tools through `/mcp` is not its device, though the device's key proves
+    // itself: it makes no credentials and takes no sensitive action.
+    let auth_method = if req
         .extensions()
         .get::<crate::mcp_server::McpDispatch>()
         .is_some()
     {
-        freshness.method = "mcp".into();
-    }
+        "mcp"
+    } else {
+        principal.credential().unwrap_or("none")
+    };
     let public = op.roles.iter().any(|r| r == policy::PUBLIC);
     if principal == Principal::Anonymous && !public {
         tracing::info!(operation = op.id, "denied anonymous");
@@ -385,37 +363,6 @@ async fn authorize(
             StatusCode::UNAUTHORIZED,
             "sign in to use this operation",
         ));
-    }
-    // `whoami` is the one bootstrap request that has to discover the binding.
-    // Every other use of a live web session must name that exact session once,
-    // independent of fetch metadata. Bearer and peer credentials take
-    // precedence over cookies and never enter this branch.
-    if web_cookie && principal.web_session().is_some() && op.id != "whoami" {
-        let expected = match &principal {
-            Principal::User { device, .. } => device.as_str(),
-            _ => return Err(ApiError::account_changed()),
-        };
-        let mut count = 0;
-        let mut exact = true;
-        for value in req.headers().get_all("x-anastro-account-binding") {
-            count += 1;
-            exact &= value.to_str().ok() == Some(expected);
-        }
-        if let Some(query) = req.uri().query() {
-            for pair in query.split('&') {
-                let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-                if raw_key == "anastro_account_binding"
-                    || decode(raw_key).as_deref() == Some("anastro_account_binding")
-                {
-                    count += 1;
-                    exact &= decode(raw_value).as_deref() == Some(expected);
-                }
-            }
-        }
-        if count != 1 || !exact {
-            tracing::info!(operation = op.id, "denied stale browser session");
-            return Err(ApiError::account_changed());
-        }
     }
     if let Some(t) = principal.api_token().filter(|_| !public) {
         let upgrade = req.headers().contains_key(header::UPGRADE);
@@ -463,35 +410,29 @@ async fn authorize(
     // replaces itself with the phone's own key, on every API. An invite's or
     // recovery link's key only says what it's for and redeems itself, and
     // the bundle's recovery key only recovers an admin (§18.3).
-    let recovery_key = peer.is_some() && peer == gate.web.recovery_key;
-    let verdict = if (principal.credential() == Some("pairing_key")
+    let recovery_key = peer.is_some() && peer == gate.settings.recovery_key;
+    let allowed = if (principal.credential() == Some("pairing_key")
         && !PAIRING_OPERATIONS.contains(&op.id.as_str()))
         || (matches!(principal, Principal::Enrollment { .. })
             && !ENROLLMENT_OPERATIONS.contains(&op.id.as_str()))
         || (recovery_key && !RECOVERY_OPERATIONS.contains(&op.id.as_str()))
     {
-        policy::Verdict::Deny
+        false
     } else {
-        gate.policies.verdict(
+        gate.policies.decide_as(
             &principal,
             &op.id,
             scope
                 .as_ref()
                 .map(|(resource, access)| Scope { resource, access }),
-            &freshness,
+            auth_method,
         )
     };
     let resource = scope.as_ref().map(|(r, _)| r);
-    if verdict != policy::Verdict::Allow {
-        tracing::info!(principal = %principal.subject(), operation = op.id, ?verdict, "denied");
+    if !allowed {
+        tracing::info!(principal = %principal.subject(), operation = op.id, auth_method, "denied");
         audit(gate, &principal, &op.id, resource, "deny", None, request_id).await;
-        return Err(
-            if verdict == policy::Verdict::StepUp && principal.api_token().is_none() {
-                ApiError::step_up(freshness.step_up)
-            } else {
-                ApiError::new(StatusCode::FORBIDDEN, "not allowed")
-            },
-        );
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "not allowed"));
     }
 
     let mutating = !matches!(
@@ -519,42 +460,14 @@ const PAIRING_OPERATIONS: &[&str] = &["whoami", "replace_device"];
 const ENROLLMENT_OPERATIONS: &[&str] = &["whoami", "redeem_enrollment"];
 const RECOVERY_OPERATIONS: &[&str] = &["whoami", "operator_recovery"];
 
-/// Who is calling: a thread's or a service account's bearer token if there is
-/// one, else the iroh peer, else a web session's cookie. Other bearer tokens
-/// (the inference gateway's, §17.4) are left to the operation that takes them.
-async fn authenticate(
-    gate: &Gate,
-    bearer: Option<String>,
-    peer: Option<EndpointId>,
-    cookie: Option<String>,
-) -> Result<(Principal, policy::Freshness), ApiError> {
-    let principal = identify(gate, bearer, peer, cookie).await?;
-    let mut freshness = match principal.1 {
-        Some((method, at)) => policy::Freshness {
-            method: method.to_owned(),
-            age: (time::OffsetDateTime::now_utc() - at)
-                .try_into()
-                .unwrap_or_default(),
-            step_up: gate.web.step_up,
-        },
-        None => policy::Freshness::now(principal.0.credential().unwrap_or("none")),
-    };
-    freshness.step_up = gate.web.step_up;
-    Ok((principal.0, freshness))
-}
-
-/// How and when the caller last proved who they are: a web session's
-/// sign-in, or an API token's issue.
-type SessionAuth = Option<(&'static str, time::OffsetDateTime)>;
-
-/// The principal, and for a web session or API token how and when it last
-/// signed in.
+/// Who is calling: a thread's, an API token's or a service account's bearer
+/// token if there is one, else the iroh peer. Other bearer tokens (the
+/// inference gateway's, §17.4) are left to the operation that takes them.
 async fn identify(
     gate: &Gate,
     bearer: Option<String>,
     peer: Option<EndpointId>,
-    cookie: Option<String>,
-) -> Result<(Principal, SessionAuth), ApiError> {
+) -> Result<Principal, ApiError> {
     if let (Some(token), Identities::Db(db)) = (
         bearer
             .as_deref()
@@ -562,15 +475,12 @@ async fn identify(
         &gate.identities,
     ) {
         return match anastro_db::threads::identify_token(db, token).await {
-            Ok(Some(t)) => Ok((
-                Principal::Thread {
-                    id: t.thread,
-                    project: t.project,
-                    acting_as: t.acting_as,
-                    token_hash: Arc::new(t.token_hash),
-                },
-                None,
-            )),
+            Ok(Some(t)) => Ok(Principal::Thread {
+                id: t.thread,
+                project: t.project,
+                acting_as: t.acting_as,
+                token_hash: Arc::new(t.token_hash),
+            }),
             Ok(None) => Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "invalid or expired token",
@@ -616,7 +526,7 @@ async fn identify(
                     unreachable!()
                 };
                 *service_token = Some(token::hash(&bearer));
-                Ok((principal, None))
+                Ok(principal)
             }
             None => Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -630,8 +540,7 @@ async fn identify(
             .as_ref()
             .is_some_and(|ops| ops.borrow().contains(id))
     };
-    let mut session = None;
-    let principal = match (peer, &gate.identities) {
+    Ok(match (peer, &gate.identities) {
         (Some(id), _) if operator(&id) => Principal::Operator {
             key: id.to_string(),
         },
@@ -652,35 +561,8 @@ async fn identify(
             .get(&id)
             .cloned()
             .map_or(Principal::Anonymous, Principal::from),
-        (None, Identities::Db(db)) => match cookie {
-            None => Principal::Anonymous,
-            Some(token) => {
-                match anastro_db::sessions::identify(db, &token, gate.web.lifetimes).await {
-                    Ok(Some(s)) => {
-                        session = Some((s.auth_method.as_str(), s.auth_at));
-                        Principal::User {
-                            id: s.user,
-                            name: s.name,
-                            cluster_role: s.cluster_role,
-                            device: format!("session:{}", s.session),
-                            token: None,
-                        }
-                    }
-                    // An expired session is no session: the UI asks to sign in again.
-                    Ok(None) => Principal::Anonymous,
-                    Err(e) => {
-                        tracing::error!(error = %e, "resolving a web session");
-                        return Err(ApiError::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "database unavailable",
-                        ));
-                    }
-                }
-            }
-        },
         _ => Principal::Anonymous,
-    };
-    Ok((principal, session))
+    })
 }
 
 /// The key `spec` names in the request. A `body` key means reading the body,

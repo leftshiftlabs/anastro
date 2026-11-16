@@ -23,7 +23,6 @@ import { DesktopLinks } from "./desktop-links";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices, notify } from "./notices";
 import { Sidebar } from "./sidebar";
-import { StepUpPrompt } from "./step-up";
 import { TerminalDrawer } from "./terminal-drawer";
 import { useThreadActions } from "./thread-menu";
 import { ThreadNotifications } from "./thread-notifications";
@@ -167,7 +166,6 @@ export function Shell() {
           </main>
           {sheet ? <RightPanelSheet open={panel.open} /> : panel.open && <RightPanel width={panel.width} maximized={maximized} />}
           <Notices />
-          <StepUpPrompt />
           <CommandPalette />
           <FileSearch />
           <AddProjectHost />

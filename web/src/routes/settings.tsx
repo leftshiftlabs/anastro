@@ -19,7 +19,6 @@ import {
   Palette,
   Plug,
   Plus,
-  ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   SquarePen,
@@ -30,18 +29,14 @@ import {
 } from "lucide-react";
 import { type ComponentType, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { AccountChangedError, api, call, errorMessage, isStepUp } from "@/api/client";
+import { AccountChangedError, api, call, errorMessage } from "@/api/client";
 import {
   apiTokensQuery,
   devicesQuery,
-  identitiesQuery,
-  methodsQuery,
-  passkeysQuery,
   projectsQuery,
-  sessionsQuery,
   threadsQuery,
 } from "@/api/queries";
-import type { Passkey, Project, Thread } from "@/api/types";
+import type { Project, Thread } from "@/api/types";
 import { Confirm } from "@/components/confirm";
 import { DeleteThreadDialog } from "@/components/delete-thread";
 import { GithubAccount } from "@/components/github-account";
@@ -57,8 +52,6 @@ import { Switch } from "@/components/ui/switch";
 import { Select, SelectGroup, SelectGroupLabel, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { ConnectPhone } from "@/components/connect-phone";
-import { providerLabel, registerPasskey, startOidc } from "@/lib/auth";
-import { browserName } from "@/lib/browser";
 import { deviceSummary } from "@/lib/device";
 import { useCompact } from "@/lib/compact";
 import type { SendKey } from "@/lib/composer";
@@ -71,11 +64,10 @@ import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, useUi } from "@/lib/sto
 import { AUTO_SETTLE_DAYS, MAX_AUTO_SETTLE_DAYS, MIN_AUTO_SETTLE_DAYS } from "@/lib/thread-list";
 import type { SettingsPath } from "@/lib/settings-search";
 import { cn } from "@/lib/utils";
-import { cancelled, passkeysSupported } from "@/lib/webauthn";
 
-/** A failure worth a notice: the step-up prompt explains itself. */
+/** A failure worth a notice. */
 export const report = (what: string) => (e: Error) => {
-  if (!(e instanceof AccountChangedError) && !isStepUp(e) && !cancelled(e)) notify(`${what}: ${e.message}`);
+  if (!(e instanceof AccountChangedError)) notify(`${what}: ${e.message}`);
 };
 
 type Page = {
@@ -86,7 +78,7 @@ type Page = {
 
 const personal: Page[] = [
   { to: "/settings", title: "Account", icon: UserRound },
-  { to: "/settings/devices", title: "Devices & sessions", icon: MonitorSmartphone },
+  { to: "/settings/devices", title: "Devices", icon: MonitorSmartphone },
   { to: "/settings/tokens", title: "API tokens", icon: KeyRound },
   { to: "/settings/appearance", title: "Appearance", icon: Palette },
   { to: "/settings/interface", title: "Interface", icon: SlidersHorizontal },
@@ -203,24 +195,21 @@ function MobileSettingsSection() {
   );
 }
 
-/** Settings → Account (§18.2, §19.1): passkeys, sign-in identities and your GitHub account. */
+/** Settings → Account (§19.1): your GitHub account. */
 export function AccountSettings() {
   return (
     <SettingsPage title="Account">
-      <Passkeys />
-      <Identities />
       <GithubAccount />
     </SettingsPage>
   );
 }
 
-/** Settings → Devices & sessions (§18.3): approving, devices, browsers. */
+/** Settings → Devices (§18.3): approving a device, and your devices. */
 export function DeviceSettings() {
   return (
-    <SettingsPage title="Devices & sessions">
+    <SettingsPage title="Devices">
       <Approve />
       <Devices />
-      <Sessions />
     </SettingsPage>
   );
 }
@@ -537,198 +526,6 @@ function ArchivedThreads({ project }: { project: Project }) {
   );
 }
 
-function Passkeys() {
-  const qc = useQueryClient();
-  const passkeys = useQuery(passkeysQuery);
-  const [name, setName] = useState(browserName());
-  const refresh = () => void qc.invalidateQueries({ queryKey: ["passkeys"] });
-  const add = useMutation({
-    mutationFn: () => registerPasskey(name),
-    onSuccess: (result) => result.commit(refresh),
-    onError: report("Adding a passkey"),
-  });
-  const remove = useMutation({
-    mutationFn: (id: string) => call(api.DELETE("/v1/auth/passkeys/{id}", { params: { path: { id } } })),
-    onSuccess: refresh,
-    onError: report("Removing"),
-  });
-  return (
-    <SettingsSection
-      title="Passkeys"
-      icon={<KeyRound className="size-4 text-muted-foreground" />}
-      description="Sign in to this cluster with Touch ID, Windows Hello, a phone or a security key. Each is for one hostname."
-    >
-      {passkeys.isPending ? (
-        <SettingsLoading />
-      ) : passkeys.isError ? (
-        <SettingsEmpty>{errorMessage(passkeys.error)}</SettingsEmpty>
-      ) : passkeys.data.length === 0 ? (
-        <SettingsEmpty>No passkeys yet.</SettingsEmpty>
-      ) : (
-        passkeys.data.map((p) => (
-          <SettingsRow
-            key={p.id}
-            data-testid={`passkey-${p.name}`}
-            title={p.name}
-            description={`${p.rp_id} · added ${ago(p.created_at)} · ${p.last_used_at ? `used ${ago(p.last_used_at)}` : "never used"}`}
-            control={
-              <>
-                <RenamePasskey passkey={p} />
-                <Confirm
-                  title={`Remove ${p.name}?`}
-                  description="You won't be able to sign in with it any more. Removing a passkey needs a fresh sign-in."
-                  action="Remove"
-                  onConfirm={() => remove.mutate(p.id)}
-                  trigger={
-                    <Button size="xs" variant="destructive-outline">
-                      Remove
-                    </Button>
-                  }
-                />
-              </>
-            }
-          />
-        ))
-      )}
-      {passkeysSupported() && (
-        <SettingsRow
-          title="Add a passkey"
-          description={`For ${window.location.hostname}, named so you can tell it apart.`}
-          control={
-            <form
-              className="flex w-full items-center gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                add.mutate();
-              }}
-            >
-              <Input aria-label="Passkey name" size="sm" className="w-56" value={name} onChange={(e) => setName(e.target.value)} />
-              <Button type="submit" size="sm" disabled={add.isPending || !name.trim()}>
-                <Plus /> Add a passkey
-              </Button>
-            </form>
-          }
-        />
-      )}
-    </SettingsSection>
-  );
-}
-
-function RenamePasskey({ passkey }: { passkey: Passkey }) {
-  const qc = useQueryClient();
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState(passkey.name);
-  const rename = useMutation({
-    mutationFn: () =>
-      call(api.PATCH("/v1/auth/passkeys/{id}", { params: { path: { id: passkey.id } }, body: { name: name.trim() } })),
-    onSuccess: () => {
-      setOpen(false);
-      void qc.invalidateQueries({ queryKey: ["passkeys"] });
-    },
-    onError: report("Renaming"),
-  });
-  return (
-    <>
-      <Button
-        size="xs"
-        variant="ghost"
-        onClick={() => {
-          setName(passkey.name);
-          setOpen(true);
-        }}
-      >
-        Rename
-      </Button>
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogPopup className="max-w-md">
-          <form
-            className="flex min-h-0 flex-col"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (name.trim() && name.trim() !== passkey.name) rename.mutate();
-              else setOpen(false);
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>Rename passkey</DialogTitle>
-            </DialogHeader>
-            <DialogPanel>
-              <Field label="Name">
-                <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} />
-              </Field>
-            </DialogPanel>
-            <DialogFooter variant="bare">
-              <Button variant="ghost" onClick={() => setOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={!name.trim() || rename.isPending}>
-                Save
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogPopup>
-      </Dialog>
-    </>
-  );
-}
-
-function Identities() {
-  const qc = useQueryClient();
-  const methods = useQuery(methodsQuery);
-  const providers = methods.data?.oidc ?? [];
-  const identities = useQuery({ ...identitiesQuery, enabled: providers.length > 0 });
-  const link = useMutation({
-    mutationFn: (provider: string) => startOidc(provider, "link", browserName(), "/settings"),
-    onSuccess: (result) => result.commit(({ url }) => window.location.assign(url)),
-    onError: report("Linking"),
-  });
-  const unlink = useMutation({
-    mutationFn: (id: string) => call(api.DELETE("/v1/auth/identities/{id}", { params: { path: { id } } })),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["identities"] }),
-    onError: report("Unlinking"),
-  });
-  if (providers.length === 0) return null;
-  return (
-    <SettingsSection
-      title="Sign-in identities"
-      icon={<ShieldCheck className="size-4 text-muted-foreground" />}
-      description="Accounts at an identity provider that sign you in here."
-      headerAction={providers.map((p) => (
-        <Button variant="outline" key={p.name} size="xs" onClick={() => link.mutate(p.name)}>
-          Link {providerLabel(p.name)}
-        </Button>
-      ))}
-    >
-      {identities.isPending ? (
-        <SettingsLoading rows={1} />
-      ) : (identities.data ?? []).length === 0 ? (
-        <SettingsEmpty>None linked.</SettingsEmpty>
-      ) : (
-        identities.data!.map((i) => (
-          <SettingsRow
-            key={i.id}
-            title={`${providerLabel(i.provider)} · ${i.email ?? i.subject}`}
-            description={`linked ${ago(i.created_at)}`}
-            control={
-              <Confirm
-                title={`Unlink ${providerLabel(i.provider)}?`}
-                description={`${i.email ?? i.subject} won't sign you in any more.`}
-                action="Unlink"
-                onConfirm={() => unlink.mutate(i.id)}
-                trigger={
-                  <Button size="xs" variant="destructive-outline">
-                    Unlink
-                  </Button>
-                }
-              />
-            }
-          />
-        ))
-      )}
-    </SettingsSection>
-  );
-}
-
 /** A device's join string (`anastroctl login` prints it), or its bare endpoint ID: the key, and the name it suggests. */
 export function parseJoin(input: string): { endpointId: string; name?: string } | undefined {
   const text = input.trim();
@@ -744,10 +541,9 @@ export function parseJoin(input: string): { endpointId: string; name?: string } 
   return { endpointId: id.toLowerCase(), name };
 }
 
-/** Approve a new device by its key, or a browser by its code: sensitive actions (§18.3). */
+/** Approve a new device by its key: a sensitive action (§18.3). */
 function Approve() {
   const [join, setJoin] = useState("");
-  const [code, setCode] = useState("");
   const [done, setDone] = useState<string>();
   const device = parseJoin(join);
   const approveDevice = useMutation({
@@ -763,16 +559,8 @@ function Approve() {
     },
     onError: report("Approving"),
   });
-  const approveBrowser = useMutation({
-    mutationFn: () => call(api.POST("/v1/auth/web-logins/approve", { body: { code } })).then((b) => `browser ${b.name}`),
-    onSuccess: (what) => {
-      setDone(`Approved ${what}.`);
-      setCode("");
-    },
-    onError: report("Approving"),
-  });
   return (
-    <SettingsSection title="Approve a device or browser">
+    <SettingsSection title="Approve a device">
       <SettingsRow
         title="Device"
         description="The line anastroctl login prints (anastro-device:…), or a device's endpoint ID. Its key becomes one of your devices."
@@ -793,29 +581,6 @@ function Approve() {
             />
             <Button variant="outline" size="sm" disabled={!device || approveDevice.isPending} onClick={() => approveDevice.mutate()}>
               Approve device
-            </Button>
-          </form>
-        }
-      />
-      <SettingsRow
-        title="Browser"
-        description="The six characters a sign-in page shows."
-        control={
-          <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => e.preventDefault()}>
-            <Input
-              aria-label="Code"
-              placeholder="KQ7-4MZ"
-              size="sm"
-              font="mono"
-              className="w-32 uppercase"
-              value={code}
-              onChange={(e) => {
-                setDone(undefined);
-                setCode(e.target.value);
-              }}
-            />
-            <Button variant="outline" size="sm" disabled={!code.trim() || approveBrowser.isPending} onClick={() => approveBrowser.mutate()}>
-              Approve browser
             </Button>
           </form>
         }
@@ -892,55 +657,6 @@ function Devices() {
             />
           );
         })
-      )}
-    </SettingsSection>
-  );
-}
-
-const signedInBy: Record<string, string> = {
-  device_code: "a device's code",
-  passkey: "a passkey",
-  oidc: "OIDC",
-  cloudflare_access: "Cloudflare Access",
-};
-
-/** Your signed-in browsers. */
-function Sessions() {
-  const sessions = useQuery(sessionsQuery);
-  const qc = useQueryClient();
-  const revoke = useMutation({
-    mutationFn: (id: string) => call(api.DELETE("/v1/auth/sessions/{id}", { params: { path: { id } } })),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ["sessions"] }),
-    onError: (e) => notify(`Signing out: ${e.message}`),
-  });
-  return (
-    <SettingsSection title="Browser sessions" description="Browsers signed in as you.">
-      {sessions.isPending ? (
-        <SettingsLoading />
-      ) : sessions.isError ? (
-        <SettingsEmpty>{errorMessage(sessions.error)}</SettingsEmpty>
-      ) : sessions.data.length === 0 ? (
-        <SettingsEmpty>No sessions.</SettingsEmpty>
-      ) : (
-        sessions.data.map((s) => (
-          <SettingsRow
-            key={s.id}
-            title={
-              <>
-                {s.name}
-                {s.current && <Badge variant="info">this browser</Badge>}
-              </>
-            }
-            description={`signed in ${ago(s.created_at)} with ${signedInBy[s.auth_method] ?? s.auth_method} · last seen ${ago(s.last_seen_at)}`}
-            control={
-              !s.current && (
-                <Button variant="outline" size="xs" onClick={() => revoke.mutate(s.id)}>
-                  Sign out
-                </Button>
-              )
-            }
-          />
-        ))
       )}
     </SettingsSection>
   );

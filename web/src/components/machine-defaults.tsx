@@ -5,7 +5,7 @@ import { api, call, errorMessage } from "@/api/client";
 import type { components } from "@/api/cluster";
 import { Choice } from "./page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsSection } from "./settings-layout";
-import { ErrorOrStepUp } from "./step-up";
+import { ErrorAlert } from "./error-alert";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
@@ -60,7 +60,7 @@ function DefaultsForm({ project, initial, disabled }: { project: string; initial
       <Field label="Required capabilities" hint="Comma-separated worker capabilities, such as xcode, gpu:cuda or usb:lab.">
         <Input aria-label="Default capabilities" value={caps} disabled={disabled} onChange={e => setCaps(e.target.value)} />
       </Field>
-      {save.error && <ErrorOrStepUp error={save.error} retry={() => save.mutate()} />}
+      {save.error && <ErrorAlert error={save.error} />}
       {!disabled && (
         <div className="flex justify-end">
           <Button size="sm" type="submit" disabled={save.isPending}>Save defaults</Button>

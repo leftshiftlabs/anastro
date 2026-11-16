@@ -398,7 +398,6 @@ pub async fn remove_connection(
 pub struct State {
     pub server_id: Uuid,
     pub user_id: Uuid,
-    pub binding_hash: Option<Vec<u8>>,
     pub return_to: Option<String>,
     pub wrapped_dek: Vec<u8>,
     pub ciphertext: Vec<u8>,
@@ -415,13 +414,12 @@ pub async fn create_state(
         .execute(&mut *conn)
         .await?;
     sqlx::query(
-        "insert into integrations.mcp_oauth_states (state_hash, server_id, user_id, binding_hash, \
-         return_to, wrapped_dek, ciphertext, expires_at) values ($1, $2, $3, $4, $5, $6, $7, now() + $8)",
+        "insert into integrations.mcp_oauth_states (state_hash, server_id, user_id, \
+         return_to, wrapped_dek, ciphertext, expires_at) values ($1, $2, $3, $4, $5, $6, now() + $7)",
     )
     .bind(hash)
     .bind(s.server_id)
     .bind(s.user_id)
-    .bind(&s.binding_hash)
     .bind(&s.return_to)
     .bind(&s.wrapped_dek)
     .bind(&s.ciphertext)
@@ -436,7 +434,7 @@ pub async fn take_state(db: &Db, hash: &[u8]) -> Result<Option<State>, sqlx::Err
     let mut conn = db.write().await?;
     sqlx::query_as(
         "delete from integrations.mcp_oauth_states where state_hash = $1 and expires_at > now() \
-         returning server_id, user_id, binding_hash, return_to, wrapped_dek, ciphertext",
+         returning server_id, user_id, return_to, wrapped_dek, ciphertext",
     )
     .bind(hash)
     .fetch_optional(&mut *conn)

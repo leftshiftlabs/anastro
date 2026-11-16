@@ -16,8 +16,8 @@ An org owner or admin connects a 1Password **service account**, which can read o
 give it. Service accounts can't read personal vaults, so make a vault for Anastro and put in it what
 agents may use.
 
-In **Settings → Secrets**, **Connect 1Password** takes the service account's token (it asks you to
-confirm it's you first), then shows the vaults the token can see: tick the ones the org may use and
+In **Settings → Secrets**, **Connect 1Password** takes the service account's token (from a device, never an
+API token), then shows the vaults the token can see: tick the ones the org may use and
 pick the **write vault** agents save to. **Vaults** on a connection changes them later. Anyone in the
 org can connect a personal one, for their own threads and machines. From a terminal:
 

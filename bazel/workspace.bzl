@@ -158,10 +158,8 @@ CRATES = {
             "policy": "tests/policy.rs",
             "rebalance": "tests/rebalance.rs",
             "secret_store": "tests/secret_store.rs",
-            "sessions": "tests/sessions.rs",
             "system": "tests/system.rs",
             "threads": "tests/threads.rs",
-            "web_auth": "tests/web_auth.rs"
         },
         "version": "0.1.0"
     },
@@ -218,7 +216,6 @@ CRATES = {
         "name": "anastro-db",
         "tests": {
             "auth": "tests/auth.rs",
-            "auth_flow_admission": "tests/auth_flow_admission.rs",
             "hardware": "tests/hardware.rs",
             "mcp": "tests/mcp.rs",
             "migrate": "tests/migrate.rs",

@@ -8,7 +8,7 @@ import { Confirm } from "@/components/confirm";
 import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { Choice, CodeBox, CopyButton, Meter } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
-import { ErrorOrStepUp, inlineStepUp } from "@/components/step-up";
+import { ErrorAlert } from "@/components/error-alert";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -406,7 +406,7 @@ function EditAccount({ account: a }: { account: InferenceAccount }) {
                   onChange={(e) => setBudget(e.target.value)}
                 />
               </Field>
-              <ErrorOrStepUp error={save.error} retry={() => save.mutate()} />
+              <ErrorAlert error={save.error} />
             </DialogPanel>
             <DialogFooter variant="bare">
               <Button variant="ghost" onClick={() => setOpen(false)}>
@@ -476,7 +476,6 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
       if (outcome.state === "pending") setStep({ at: "code", login: outcome.login });
       else linked(outcome.account.label);
     },
-    meta: inlineStepUp,
   });
   const kind = step.at === "form" ? step.kind : undefined;
   const title = reauth
@@ -580,7 +579,7 @@ function LinkDialog({ org, open, reauth, onClose }: { org: Org; open: boolean; r
                   )}
                 </>
               )}
-              <ErrorOrStepUp error={submit.error} retry={() => submit.mutate(kind)} />
+              <ErrorAlert error={submit.error} />
             </DialogPanel>
             <DialogFooter variant="bare">
               {!reauth && (

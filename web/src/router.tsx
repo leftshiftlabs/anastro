@@ -9,11 +9,10 @@ import {
   useNavigate,
   useRouter,
 } from "@tanstack/react-router";
-import { AccountChangedError, ApiError, isStepUp } from "./api/client";
+import { AccountChangedError, ApiError } from "./api/client";
 import { projectsQuery, whoamiQuery } from "./api/queries";
 import { Shell } from "./components/shell";
 import { StandaloneHeader, StandalonePage } from "./components/standalone";
-import { useStepUp } from "./components/step-up";
 import { Rows } from "./components/ui/skeleton";
 import { Home, NewThread, NewThreadLink, OneOffThread } from "./routes/home";
 import { Machines, type MachinesSearch } from "./routes/machines";
@@ -35,7 +34,7 @@ import {
 } from "./routes/settings";
 import { AboutSettings, AppearanceSettings, DefaultsSettings, DiffSettings, KeybindingSettings, NotificationSettings } from "./routes/preferences";
 import { SecretSettings } from "./routes/secrets";
-import { SignIn, SignInFinish } from "./routes/sign-in";
+import { SignIn } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
 import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
@@ -50,15 +49,11 @@ type Context = { queryClient: QueryClient };
 
 const rootRoute = createRootRouteWithContext<Context>()({ component: Outlet });
 
+// Signed out: how to open the UI again from a device (§18.2).
 const signInRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/sign-in",
-  validateSearch: (s: Record<string, unknown>): { auth_error?: string } => ({
-    auth_error: typeof s.auth_error === "string" ? s.auth_error : undefined,
-  }),
-  component: function SignInPage() {
-    return <SignIn error={signInRoute.useSearch().auth_error} />;
-  },
+  component: SignIn,
   beforeLoad: async ({ context }) => {
     const me = await context.queryClient.ensureQueryData(whoamiQuery).catch(() => undefined);
     if (me?.kind === "user") throw redirect({ to: "/" });
@@ -66,10 +61,6 @@ const signInRoute = createRoute({
   },
 });
 
-// Where the OIDC callback hands a sign-in to, signed in (as anyone) or not.
-const signInFinishRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sign-in/finish", component: SignInFinish });
-
-// Invite and recovery links (§18.3), signed in or not.
 // Everything else needs a signed-in user (§18.2).
 const appRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -218,7 +209,6 @@ function Failed({ error }: { error: unknown }) {
 
 const routeTree = rootRoute.addChildren([
   signInRoute,
-  signInFinishRoute,
   appRoute.addChildren([
     homeRoute,
     welcomeRoute,
@@ -234,13 +224,11 @@ const routeTree = rootRoute.addChildren([
 ]);
 
 /**
- * The query client and router together: a 401 anywhere means signing in
- * again, and a sensitive action refused for want of a fresh sign-in asks for
- * one (§18.2).
+ * The query client and router together: a 401 anywhere means the device
+ * signed this browser out (§18.2).
  */
 export function createApp(history?: RouterHistory) {
-  const onError = (e: unknown, meta?: Record<string, unknown>) => {
-    if (isStepUp(e) && meta?.stepUp !== "inline") useStepUp.getState().request((e as ApiError).message);
+  const onError = (e: unknown) => {
     if (e instanceof ApiError && e.status === 401) {
       try {
         clearSensitiveAccountState();
@@ -255,7 +243,7 @@ export function createApp(history?: RouterHistory) {
   };
   const queryClient = new QueryClient({
     queryCache: new QueryCache({ onError: (e) => onError(e) }),
-    mutationCache: new MutationCache({ onError: (e, _v, _c, m) => onError(e, m.meta) }),
+    mutationCache: new MutationCache({ onError: (e) => onError(e) }),
     defaultOptions: {
       queries: { retry: (n, e) => !(e instanceof AccountChangedError) && !(e instanceof ApiError && e.status < 500) && n < 2 },
     },

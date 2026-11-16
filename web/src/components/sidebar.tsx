@@ -49,7 +49,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { api, call, errorMessage, isStepUp } from "@/api/client";
+import { api, call, errorMessage } from "@/api/client";
 import { machinesQuery, threadQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Project, Thread, ThreadMatch } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
@@ -324,7 +324,7 @@ function ProjectFolder({ project, current, open, onOpen, children }: { project: 
       if (current) void navigate({ to: "/" });
     },
     // A fresh sign-in, if it wants one, is asked for by the prompt (§18.2).
-    onError: (e) => !isStepUp(e) && notify(`Failed to delete the project: ${errorMessage(e)}`),
+    onError: (e) => notify(`Failed to delete the project: ${errorMessage(e)}`),
   });
   const commit = () => {
     const display = renaming?.trim() ?? "";
@@ -1587,7 +1587,11 @@ function Me() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const signOut = useMutation({
-    mutationFn: () => call(api.POST("/v1/auth/sign-out")),
+    // The local UI proxy (`anastroctl ui`, the desktop app) ends this
+    // browser's turn; it isn't an API operation.
+    mutationFn: async () => {
+      await fetch("/v1/auth/sign-out", { method: "POST" });
+    },
     onSettled: () => {
       clearSensitiveAccountState();
       qc.clear();

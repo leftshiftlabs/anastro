@@ -30,11 +30,7 @@ export class ApiError extends Error {
   }
 }
 
-/** The problem type of a sensitive action that wants a fresh passkey or OIDC sign-in (§18.2). */
-export const STEP_UP_REQUIRED = "urn:anastro:problem:step-up-required";
 export const ACCOUNT_CHANGED = "urn:anastro:problem:account-changed";
-
-export const isStepUp = (e: unknown) => e instanceof ApiError && e.type === STEP_UP_REQUIRED;
 
 /** A response from work that began before logout or an account change. */
 export class AccountChangedError extends Error {

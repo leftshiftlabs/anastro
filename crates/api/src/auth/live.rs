@@ -89,12 +89,6 @@ async fn principal_is_current(app: &AppState, principal: &Principal) -> Result<b
             if let Some(token) = token {
                 return anastro_db::api_tokens::is_live(db, token.id, Owner::User(*id)).await;
             }
-            if let Some(session) = device
-                .strip_prefix("session:")
-                .and_then(|id| id.parse().ok())
-            {
-                return anastro_db::sessions::is_live(db, session, *id, app.auth.lifetimes).await;
-            }
             Ok(matches!(
                 anastro_db::auth::identify(db, device).await?,
                 Some(Identity::User { id: current, .. }) if current == *id

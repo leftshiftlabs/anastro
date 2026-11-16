@@ -8,7 +8,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::orgs::ServiceAccount;
-use crate::sessions::hash;
+use crate::auth::hash;
 use crate::{Db, emit_event};
 
 /// Tokens start with this, so they're recognisable in a leaked log or file.

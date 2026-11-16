@@ -112,7 +112,7 @@ just kvm-cluster ui      # the web UI, signed in as this computer's device (the 
 | `just kvm-cluster up` | Build the binaries, the UI and the node system, boot the three containers, unseal them, wait for `apid` |
 | `just kvm-cluster status` | Each node and `apid`'s health |
 | `just kvm-cluster ui` | `anastroctl ui` against the cluster, on the fresh localhost origin it prints |
-| `just kvm-cluster dev` | Vite on http://localhost:7482 against a node's `apid`: `web/src` hot-reloads. Sign in with `just kvm-cluster ctl account session approve <code>` |
+| `just kvm-cluster dev` | Vite on http://localhost:7482 against a node's `apid`: `web/src` hot-reloads. Opens signed in as the cluster's device |
 | `just kvm-cluster ctl <args>` | `anastroctl` against the cluster (`ctl cluster host list` shows the three workers) |
 | `just kvm-cluster deploy` | Rebuild `anastrod`, `anastroctl`, `web/dist` and the sidecar's sources, and restart every service using them; machines keep running |
 | `just kvm-cluster shell <node> [cmd]` | A root shell on a node, or a command (`just kvm-cluster shell cp1 patronictl list`) |

@@ -47,10 +47,10 @@ cd web && pnpm typecheck && pnpm test        # Vitest and Testing Library
 cd agents && pnpm typecheck && pnpm test
 ```
 
-`just web-e2e` is the UI's end-to-end suite: Playwright against `apid` serving the built UI, with
-the agents sidecar and a scratch database (`web/e2e/stack.ts`). It uses your installed Chrome; set
-`E2E_CHANNEL` to use another. The specs are in `web/e2e/`. Passkeys are tested with Chrome's
-virtual authenticator.
+`just web-e2e` is the UI's end-to-end suite: Playwright against `machined` and `apid` serving the
+built UI, with the agents sidecar and a scratch database (`web/e2e/stack.ts`). Each browser signs in
+through its own `anastroctl ui`, as the first admin's device. It uses your installed Chrome; set
+`E2E_CHANNEL` to use another. The specs are in `web/e2e/`.
 
 ## A real S3 store
 

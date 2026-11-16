@@ -25,7 +25,7 @@ export type SettingsPath =
 
 export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings": "Account",
-  "/settings/devices": "Devices & sessions",
+  "/settings/devices": "Devices",
   "/settings/tokens": "API tokens",
   "/settings/appearance": "Appearance",
   "/settings/interface": "Interface",
@@ -48,11 +48,8 @@ export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
 export type SettingsSearchItem = { id: string; title: string; to: SettingsPath; terms?: string[] };
 
 export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
-  { id: "passkeys", title: "Passkeys", to: "/settings", terms: ["sign in", "webauthn", "security key"] },
-  { id: "identities", title: "Sign-in identities", to: "/settings", terms: ["oidc", "google", "github", "login"] },
-  { id: "approve-device", title: "Approve a device or browser", to: "/settings/devices", terms: ["code", "pair"] },
+  { id: "approve-device", title: "Approve a device", to: "/settings/devices", terms: ["login", "join", "pair"] },
   { id: "devices", title: "Devices", to: "/settings/devices", terms: ["anastroctl", "laptop"] },
-  { id: "sessions", title: "Browser sessions", to: "/settings/devices", terms: ["sign out", "browser"] },
   { id: "api-tokens", title: "API tokens", to: "/settings/tokens", terms: ["token", "automation", "ci"] },
   { id: "theme", title: "Theme", to: "/settings/appearance", terms: ["appearance", "dark", "light", "system", "mode", "color scheme"] },
   { id: "contrast", title: "Contrast", to: "/settings/appearance", terms: ["accessibility", "borders", "text"] },

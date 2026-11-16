@@ -326,8 +326,6 @@ action {} appliesTo {{
     {org}{project}}};
     type AuthContext = {{
       auth_method: String,
-      auth_age_seconds: Long,
-      step_up_seconds: Long,
     }};
     {actions}",
         header(source),
@@ -350,55 +348,13 @@ pub struct Scope<'a> {
     pub access: &'a Access,
 }
 
-/// How the caller last proved who they are, and how recent that must be for
-/// sensitive actions (§18.2): the decision's context.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Freshness {
-    /// `device_key` (a device proves itself on every request), a web
-    /// session's `device_code`, `passkey` or `oidc`, or another credential.
-    pub method: String,
-    /// Since that proof.
-    pub age: std::time::Duration,
-    /// `[auth] step_up`.
-    pub step_up: std::time::Duration,
-}
-
-impl Freshness {
-    /// Proved on this request, the way a device key is.
-    pub fn now(method: &str) -> Self {
-        Self {
-            method: method.into(),
-            age: std::time::Duration::ZERO,
-            step_up: std::time::Duration::from_secs(300),
-        }
-    }
-
-    fn context(&self) -> anyhow::Result<Context> {
-        let secs = |d: std::time::Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-        Ok(Context::from_pairs([
-            (
-                "auth_method".to_owned(),
-                RestrictedExpression::new_string(self.method.clone()),
-            ),
-            (
-                "auth_age_seconds".to_owned(),
-                RestrictedExpression::new_long(secs(self.age)),
-            ),
-            (
-                "step_up_seconds".to_owned(),
-                RestrictedExpression::new_long(secs(self.step_up)),
-            ),
-        ])?)
-    }
-}
-
-/// What a decision came to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Allow,
-    Deny,
-    /// Denied, but allowed after a fresh strong sign-in.
-    StepUp,
+/// What proved who the caller is, the decision's context (§18.5):
+/// `device_key`, `api_token`, `mcp` (a tool call through `/mcp`), and so on.
+fn context(auth_method: &str) -> anyhow::Result<Context> {
+    Ok(Context::from_pairs([(
+        "auth_method".to_owned(),
+        RestrictedExpression::new_string(auth_method.to_owned()),
+    )])?)
 }
 
 impl Policies {
@@ -462,36 +418,23 @@ impl Policies {
     /// a resolved resource. Operations that name a resource are denied
     /// without one.
     pub fn decide(&self, principal: &Principal, operation: &str, scope: Option<Scope>) -> bool {
-        self.verdict(principal, operation, scope, &Freshness::now("device_key")) == Verdict::Allow
+        self.decide_as(principal, operation, scope, "device_key")
     }
 
-    /// Decide with how the caller signed in: a denial that a fresh strong
-    /// sign-in would turn around is [`Verdict::StepUp`].
-    pub fn verdict(
+    /// Decide with what proved who the caller is.
+    pub fn decide_as(
         &self,
         principal: &Principal,
         operation: &str,
         scope: Option<Scope>,
-        auth: &Freshness,
-    ) -> Verdict {
-        let decide = |auth: &Freshness| match self.try_decide(principal, operation, scope, auth) {
+        auth_method: &str,
+    ) -> bool {
+        match self.try_decide(principal, operation, scope, auth_method) {
             Ok(allowed) => allowed,
             Err(e) => {
                 tracing::error!(error = %e, operation, "cedar decision");
                 false
             }
-        };
-        if decide(auth) {
-            return Verdict::Allow;
-        }
-        let strong = Freshness {
-            step_up: auth.step_up,
-            ..Freshness::now("passkey")
-        };
-        if *auth != strong && decide(&strong) {
-            Verdict::StepUp
-        } else {
-            Verdict::Deny
         }
     }
 
@@ -500,7 +443,7 @@ impl Policies {
         principal: &Principal,
         operation: &str,
         scope: Option<Scope>,
-        auth: &Freshness,
+        auth_method: &str,
     ) -> anyhow::Result<bool> {
         let Some(op) = self.ops.get(operation) else {
             return Ok(false);
@@ -591,7 +534,7 @@ impl Policies {
             who,
             uid("Action", operation),
             resource,
-            auth.context()?,
+            context(auth_method)?,
             Some(&self.schema),
         )?;
         Ok(self

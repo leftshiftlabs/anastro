@@ -11,12 +11,6 @@ pub struct ApiError {
     pub type_: Option<&'static str>,
 }
 
-/// The problem type of a sensitive action refused for want of a recent
-/// passkey or OIDC sign-in (§18.2): the UI asks to sign in again.
-pub const STEP_UP_REQUIRED: &str = "urn:anastro:problem:step-up-required";
-/// The UI bound this request to a web session other than the cookie's.
-pub const ACCOUNT_CHANGED: &str = "urn:anastro:problem:account-changed";
-
 impl ApiError {
     pub fn new(status: StatusCode, detail: impl Into<String>) -> Self {
         Self {
@@ -24,34 +18,6 @@ impl ApiError {
             detail: Some(detail.into()),
             type_: None,
         }
-    }
-
-    pub fn step_up(step_up: std::time::Duration) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            detail: Some(format!(
-                "this needs a passkey or OIDC sign-in in the last {}: sign in again to confirm it's you",
-                humantime(step_up)
-            )),
-            type_: Some(STEP_UP_REQUIRED),
-        }
-    }
-
-    pub fn account_changed() -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            detail: Some("the browser session changed; reload before continuing".into()),
-            type_: Some(ACCOUNT_CHANGED),
-        }
-    }
-}
-
-fn humantime(d: std::time::Duration) -> String {
-    let s = d.as_secs();
-    if s >= 60 && s.is_multiple_of(60) {
-        format!("{} min", s / 60)
-    } else {
-        format!("{s} s")
     }
 }
 

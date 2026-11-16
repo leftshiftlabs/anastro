@@ -1,5 +1,5 @@
 //! `anastroctl ui` (§15.1, §18.3): the web UI on loopback, forwarded over iroh
-//! as this device, so the browser is you without a web session.
+//! as this device, so the browser is you: browsers have no other way in.
 //!
 //! Whatever reaches the port acts as you, so the proxy serves only the browser
 //! it opened. The link carries an HTTP-authentication secret. Browsers bind
@@ -11,10 +11,8 @@
 //! Each proxy uses a random `<nonce>.anastro.localhost` hostname as well as
 //! an ephemeral port. Browsers reserve `.localhost` for loopback, while the
 //! hostname keeps a worker from an earlier use of the port out of this
-//! origin. `anastro.localhost` is the stable WebAuthn RP ID, so passkeys
-//! survive launches without reusing a browser origin. The proxy holds the
-//! port on both `::1` and `127.0.0.1` and accepts only its exact generated
-//! authority.
+//! origin. The proxy holds the port on both `::1` and `127.0.0.1` and accepts
+//! only its exact generated authority.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -26,7 +24,6 @@ use std::time::{Duration, Instant};
 use anastro_api_types::WhoAmI;
 use anastro_api_types::mcp::McpAuthorization;
 use anastro_api_types::redirect::SameOriginPath;
-use anastro_api_types::sessions::OidcRedirect;
 use anastro_iroh_transport::{API_ALPN, Client};
 use anyhow::{Context as _, bail};
 use http_body_util::{BodyExt, Either, Empty, Full, Limited};
@@ -52,7 +49,6 @@ const PROXY_HOST_ENTROPY_BYTES: usize = 16;
 /// The context's nodes as this device reaches them, for the UI to hand a
 /// phone it enrolls (the cluster knows only the relays its nodes name).
 const NODES: &str = "/.anastroctl/nodes";
-const OIDC_CALLBACK: &str = "/v1/auth/oidc/callback";
 const MCP_CALLBACK: &str = "/v1/mcp/oauth/callback";
 /// The GitHub App's registered `http://127.0.0.1/callback`: GitHub takes it
 /// on any port, so a GitHub account link from this UI comes back here.
@@ -228,22 +224,13 @@ struct BrowserCredential {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallbackKind {
-    Oidc,
     Mcp,
 }
 
 impl CallbackKind {
     fn path(self) -> &'static str {
         match self {
-            Self::Oidc => OIDC_CALLBACK,
             Self::Mcp => MCP_CALLBACK,
-        }
-    }
-
-    fn cookie(self) -> &'static str {
-        match self {
-            Self::Oidc => "anastro_oidc",
-            Self::Mcp => "anastro_mcp_oauth",
         }
     }
 }
@@ -251,8 +238,6 @@ impl CallbackKind {
 struct CallbackBinding {
     /// The provider state parsed from the API's authorization URL.
     state: String,
-    /// The API's dedicated binding cookie, never exposed to the browser.
-    upstream_cookie: Option<String>,
     origin: String,
     credential_generation: u64,
     expires_at: Instant,
@@ -260,14 +245,12 @@ struct CallbackBinding {
 
 #[derive(Default)]
 struct CallbackBindings {
-    oidc: Option<CallbackBinding>,
     mcp: Option<CallbackBinding>,
 }
 
 impl CallbackBindings {
     fn slot(&mut self, kind: CallbackKind) -> &mut Option<CallbackBinding> {
         match kind {
-            CallbackKind::Oidc => &mut self.oidc,
             CallbackKind::Mcp => &mut self.mcp,
         }
     }
@@ -446,7 +429,6 @@ impl Proxy {
 
     fn callback_kind(path: &str) -> Option<CallbackKind> {
         match path {
-            OIDC_CALLBACK => Some(CallbackKind::Oidc),
             MCP_CALLBACK => Some(CallbackKind::Mcp),
             _ => None,
         }
@@ -786,15 +768,6 @@ impl Proxy {
         if method != Method::POST {
             return None;
         }
-        if path == "/v1/auth/enrollments/oidc" {
-            return Some(CallbackKind::Oidc);
-        }
-        if let Some(rest) = path.strip_prefix("/v1/auth/oidc/") {
-            let (_, action) = rest.split_once('/')?;
-            if !action.contains('/') && matches!(action, "sign-in" | "reauth" | "link") {
-                return Some(CallbackKind::Oidc);
-            }
-        }
         if let Some(rest) = path.strip_prefix("/v1/mcp-servers/") {
             let (server, action) = rest.split_once('/')?;
             if !server.is_empty() && action == "connect" {
@@ -808,11 +781,10 @@ impl Proxy {
         &self,
         req: &Request<Incoming>,
         generation: u64,
-    ) -> Result<Option<(CallbackKind, Option<String>)>, &'static str> {
+    ) -> Result<(), &'static str> {
         let Some(kind) = Self::external_callback(req) else {
-            return Ok(None);
+            return Ok(());
         };
-        reject_browser_binding_cookies(req.headers())?;
         let state = callback_state(req.uri())?;
         let mut callbacks = self.callbacks.lock().unwrap();
         let slot = callbacks.slot(kind);
@@ -829,8 +801,8 @@ impl Proxy {
         {
             return Err("this callback does not match the local UI that started it");
         }
-        let binding = slot.take().expect("checked callback binding");
-        Ok(Some((kind, binding.upstream_cookie)))
+        *slot = None;
+        Ok(())
     }
 
     /// Capture one successful authorization start. The API response itself
@@ -842,7 +814,6 @@ impl Proxy {
         generation: u64,
         resp: Response<Incoming>,
     ) -> Result<Response<Body>, &'static str> {
-        let cookie = binding_cookie(resp.headers(), kind)?;
         let (mut parts, body) = resp.into_parts();
         let body = Limited::new(body, CALLBACK_RESPONSE_LIMIT)
             .collect()
@@ -853,7 +824,6 @@ impl Proxy {
         parts.headers.remove(header::SET_COOKIE);
         *self.callbacks.lock().unwrap().slot(kind) = Some(CallbackBinding {
             state,
-            upstream_cookie: cookie,
             origin: self.origin.clone(),
             credential_generation: generation,
             expires_at: Instant::now() + CALLBACK_TTL,
@@ -916,10 +886,9 @@ impl Proxy {
                 "Signed out. Open the link anastroctl ui printed, or run it again.",
             );
         };
-        let callback = match self.callback_request(&req, generation) {
-            Ok(callback) => callback,
-            Err(why) => return page(StatusCode::FORBIDDEN, why),
-        };
+        if let Err(why) = self.callback_request(&req, generation) {
+            return page(StatusCode::FORBIDDEN, why);
+        }
         let upgrade = req.headers().contains_key(header::UPGRADE);
         let mut credential_changed = self.credential_changed.subscribe();
         if *credential_changed.borrow() != credential_generation {
@@ -938,9 +907,8 @@ impl Proxy {
         };
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let callback_start = Self::callback_start(&parts.method, parts.uri.path());
-        // The exact Host was already checked. Apid takes the passkey relying
-        // party and OIDC callback from this enrolled-device-authenticated
-        // randomized origin.
+        // The exact Host was already checked. Apid takes a connector's OAuth
+        // callback from this enrolled-device-authenticated randomized origin.
         let host = parts
             .headers
             .get(header::HOST)
@@ -963,9 +931,6 @@ impl Proxy {
             if !skip {
                 out = out.header(k, v);
             }
-        }
-        if let Some((_, Some(cookie))) = &callback {
-            out = out.header(header::COOKIE, cookie);
         }
         let out = match out.body(Full::new(body)) {
             Ok(r) => r,
@@ -1137,21 +1102,6 @@ fn callback_response_state(
     body: &[u8],
 ) -> Result<String, &'static str> {
     let (authorization_url, redirect_uri) = match kind {
-        CallbackKind::Oidc => {
-            let response: OidcRedirect =
-                serde_json::from_slice(body).map_err(|_| "the OIDC start response is malformed")?;
-            let authorization = reqwest::Url::parse(&response.url)
-                .map_err(|_| "the OIDC authorization URL is malformed")?;
-            let redirect = authorization
-                .query_pairs()
-                .filter(|(key, _)| key == "redirect_uri")
-                .map(|(_, value)| value.into_owned())
-                .collect::<Vec<_>>();
-            if redirect.len() != 1 {
-                return Err("the OIDC authorization URL has an ambiguous redirect URI");
-            }
-            (authorization, redirect[0].clone())
-        }
         CallbackKind::Mcp => {
             let response: McpAuthorization = serde_json::from_slice(body)
                 .map_err(|_| "the MCP authorization response is malformed")?;
@@ -1183,86 +1133,6 @@ fn callback_response_state(
         return Err("the callback redirect URI names the wrong local UI");
     }
     one_query_parameter(&authorization_url, "state")
-}
-
-fn reject_browser_binding_cookies(headers: &HeaderMap) -> Result<(), &'static str> {
-    for value in headers.get_all(header::COOKIE) {
-        let value = value
-            .to_str()
-            .map_err(|_| "the callback cookie header is malformed")?;
-        for pair in value.split(';') {
-            let pair = pair.trim();
-            if pair.is_empty() {
-                continue;
-            }
-            let (name, _) = pair
-                .split_once('=')
-                .ok_or("the callback cookie header is malformed")?;
-            if matches!(name, "anastro_oidc" | "anastro_mcp_oauth") {
-                return Err("browser-supplied callback binding cookies are refused");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn binding_cookie(headers: &HeaderMap, kind: CallbackKind) -> Result<Option<String>, &'static str> {
-    let mut found = None;
-    for value in headers.get_all(header::SET_COOKIE) {
-        let value = value
-            .to_str()
-            .map_err(|_| "the callback binding cookie is malformed")?;
-        let mut fields = value.split(';').map(str::trim);
-        let (name, binding) = fields
-            .next()
-            .and_then(|v| v.split_once('='))
-            .ok_or("the callback binding cookie is malformed")?;
-        if !matches!(name, "anastro_oidc" | "anastro_mcp_oauth") {
-            continue;
-        }
-        if name != kind.cookie() || found.is_some() || !opaque_state(binding) {
-            return Err("the callback binding cookie is ambiguous or malformed");
-        }
-        let mut path = None;
-        let mut max_age = None;
-        let mut http_only = false;
-        let mut same_site = None;
-        for field in fields {
-            let (attribute, value) = field.split_once('=').unwrap_or((field, ""));
-            if attribute.eq_ignore_ascii_case("path") && path.replace(value).is_none() {
-                continue;
-            }
-            if attribute.eq_ignore_ascii_case("max-age") && max_age.replace(value).is_none() {
-                continue;
-            }
-            if attribute.eq_ignore_ascii_case("samesite") && same_site.replace(value).is_none() {
-                continue;
-            }
-            if attribute.eq_ignore_ascii_case("httponly") && !http_only && value.is_empty() {
-                http_only = true;
-                continue;
-            }
-            if attribute.eq_ignore_ascii_case("secure") && value.is_empty() {
-                continue;
-            }
-            return Err("the callback binding cookie has unsafe attributes");
-        }
-        let max_age = max_age
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| (1..=CALLBACK_TTL.as_secs()).contains(v));
-        if path != Some(kind.path())
-            || max_age.is_none()
-            || !http_only
-            || !same_site.is_some_and(|v| v.eq_ignore_ascii_case("lax"))
-        {
-            return Err("the callback binding cookie has unsafe attributes");
-        }
-        found = Some(format!("{name}={binding}"));
-    }
-    if kind == CallbackKind::Oidc && found.is_none() {
-        return Err("the OIDC start response omitted its binding cookie");
-    }
-    Ok(found)
 }
 
 /// A plain page saying `text`.
@@ -1370,10 +1240,7 @@ mod tests {
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::{Message, protocol::Role};
 
-    const OIDC_STATE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const MCP_STATE: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-    const OIDC_BINDING: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
-    const MCP_BINDING: &str = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
     const MCP_SERVER: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 
     #[tokio::test]
@@ -1506,56 +1373,6 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/auth/oidc/test/link",
-                post(|headers: HeaderMap| async move {
-                    let redirect = format!(
-                        "http://{}{}",
-                        headers[header::HOST].to_str().unwrap(),
-                        OIDC_CALLBACK
-                    );
-                    let mut url = reqwest::Url::parse("https://oidc.example/authorize").unwrap();
-                    url.query_pairs_mut()
-                        .append_pair("redirect_uri", &redirect)
-                        .append_pair("state", OIDC_STATE);
-                    (
-                        [(
-                            header::SET_COOKIE,
-                            format!(
-                                "anastro_oidc={OIDC_BINDING}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age=600"
-                            ),
-                        )],
-                        axum::Json(OidcRedirect {
-                            url: url.to_string(),
-                        }),
-                    )
-                }),
-            )
-            .route(
-                OIDC_CALLBACK,
-                get(|headers: HeaderMap| async move {
-                    if headers.get_all(header::COOKIE).iter().count() == 1
-                        && headers[header::COOKIE]
-                            == format!("anastro_oidc={OIDC_BINDING}")
-                    {
-                        (
-                            StatusCode::SEE_OTHER,
-                            [
-                                (header::LOCATION, "/oidc-complete"),
-                                (header::SET_COOKIE, "anastro_session=must-not-escape"),
-                            ],
-                        )
-                    } else {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            [
-                                (header::LOCATION, "/oidc-cookie-was-wrong"),
-                                (header::SET_COOKIE, "anastro_session=must-not-escape"),
-                            ],
-                        )
-                    }
-                }),
-            )
-            .route(
                 &format!("/v1/mcp-servers/{MCP_SERVER}/connect"),
                 post(|headers: HeaderMap| async move {
                     let redirect = format!(
@@ -1567,27 +1384,17 @@ mod tests {
                     url.query_pairs_mut()
                         .append_pair("redirect_uri", &redirect)
                         .append_pair("state", MCP_STATE);
-                    (
-                        [(
-                            header::SET_COOKIE,
-                            format!(
-                                "anastro_mcp_oauth={MCP_BINDING}; Path={MCP_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age=600"
-                            ),
-                        )],
-                        axum::Json(McpAuthorization {
-                            authorization_url: url.to_string(),
-                            redirect_uri: redirect,
-                        }),
-                    )
+                    axum::Json(McpAuthorization {
+                        authorization_url: url.to_string(),
+                        redirect_uri: redirect,
+                    })
                 }),
             )
             .route(
                 MCP_CALLBACK,
                 get(|headers: HeaderMap| async move {
-                    if headers.get_all(header::COOKIE).iter().count() == 1
-                        && headers[header::COOKIE]
-                            == format!("anastro_mcp_oauth={MCP_BINDING}")
-                    {
+                    // Nothing the browser holds reaches the cluster.
+                    if !headers.contains_key(header::COOKIE) {
                         (
                             StatusCode::SEE_OTHER,
                             [
@@ -2044,7 +1851,7 @@ mod tests {
             ("authorization", authorization.as_str()),
             (
                 "cookie",
-                "anastro_session=browser-secret; anastro_oidc=binding-secret",
+                "anastro_session=browser-secret; unrelated=binding-secret",
             ),
             ("origin", origin.as_str()),
             ("sec-fetch-site", "same-origin"),
@@ -2103,35 +1910,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oidc_provider_callback_uses_only_the_proxy_held_binding() {
-        let s = stack().await;
-        let authorization = s.sign_in().await;
-        let origin = s.origin();
-        let (status, headers, body) = s
-            .post(
-                "/v1/auth/oidc/test/link",
-                &[("authorization", &authorization), ("origin", &origin)],
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(!headers.contains_key(header::SET_COOKIE));
-        let started: OidcRedirect = serde_json::from_str(&body).unwrap();
-        let provider = reqwest::Url::parse(&started.url).unwrap();
-        assert_eq!(one_query_parameter(&provider, "state").unwrap(), OIDC_STATE);
-
-        let path = format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=provider-code");
-        let (status, headers, _) = s.get(&path, &provider_navigation(&authorization)).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/oidc-complete");
-        assert!(!headers.contains_key(header::SET_COOKIE));
-
-        assert_eq!(
-            s.get(&path, &provider_navigation(&authorization)).await.0,
-            StatusCode::FORBIDDEN
-        );
-    }
-
-    #[tokio::test]
     async fn mcp_provider_callback_uses_only_the_proxy_held_binding() {
         let s = stack().await;
         let authorization = s.sign_in().await;
@@ -2168,13 +1946,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_bindings_reject_navigation_cookie_and_state_attacks() {
+    async fn callback_bindings_reject_navigation_and_state_attacks() {
         let s = stack().await;
         let authorization = s.sign_in().await;
         let origin = s.origin();
         assert_eq!(
             s.post(
-                "/v1/auth/oidc/test/link",
+                &format!("/v1/mcp-servers/{MCP_SERVER}/connect"),
                 &[("authorization", &authorization), ("origin", &origin),],
             )
             .await
@@ -2183,10 +1961,10 @@ mod tests {
         );
         let navigate = provider_navigation(&authorization);
         for path in [
-            format!("{OIDC_CALLBACK}?state=EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE&code=x"),
-            format!("{OIDC_CALLBACK}?state={OIDC_STATE}&state={OIDC_STATE}&code=x"),
-            format!("{OIDC_CALLBACK}?state=%GG{OIDC_STATE}&code=x"),
-            format!("{OIDC_CALLBACK}/extra?state={OIDC_STATE}&code=x"),
+            format!("{MCP_CALLBACK}?state=EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE&code=x"),
+            format!("{MCP_CALLBACK}?state={MCP_STATE}&state={MCP_STATE}&code=x"),
+            format!("{MCP_CALLBACK}?state=%GG{MCP_STATE}&code=x"),
+            format!("{MCP_CALLBACK}/extra?state={MCP_STATE}&code=x"),
         ] {
             assert_eq!(
                 s.get(&path, &navigate).await.0,
@@ -2196,21 +1974,21 @@ mod tests {
         }
         let external_origin = [
             ("authorization", authorization.as_str()),
-            ("origin", "https://oidc.example"),
+            ("origin", "https://mcp.example"),
             ("sec-fetch-site", "cross-site"),
             ("sec-fetch-mode", "navigate"),
             ("sec-fetch-dest", "document"),
         ];
         assert_eq!(
             s.get(
-                &format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=x"),
+                &format!("{MCP_CALLBACK}?state={MCP_STATE}&code=x"),
                 &external_origin,
             )
             .await
             .0,
             StatusCode::FORBIDDEN
         );
-        let callback = format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=x");
+        let callback = format!("{MCP_CALLBACK}?state={MCP_STATE}&code=x");
         for provenance in [
             [
                 ("sec-fetch-site", "same-origin"),
@@ -2247,30 +2025,6 @@ mod tests {
             )
             .await;
         assert_eq!(head.status(), StatusCode::FORBIDDEN);
-        for cookie in [
-            format!("anastro_oidc={OIDC_BINDING}"),
-            format!("anastro_oidc={OIDC_BINDING}; anastro_oidc={OIDC_BINDING}"),
-            "broken-cookie".to_owned(),
-        ] {
-            let malicious = [
-                ("authorization", authorization.as_str()),
-                ("cookie", cookie.as_str()),
-                ("sec-fetch-site", "cross-site"),
-                ("sec-fetch-mode", "navigate"),
-                ("sec-fetch-dest", "document"),
-            ];
-            assert_eq!(
-                s.get(
-                    &format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=x"),
-                    &malicious,
-                )
-                .await
-                .0,
-                StatusCode::FORBIDDEN,
-                "{cookie}"
-            );
-        }
-
         assert_eq!(s.get(&callback, &navigate).await.0, StatusCode::SEE_OTHER);
     }
 
@@ -2281,7 +2035,7 @@ mod tests {
         let origin = s.origin();
         assert_eq!(
             s.post(
-                "/v1/auth/oidc/test/link",
+                &format!("/v1/mcp-servers/{MCP_SERVER}/connect"),
                 &[
                     ("authorization", authorization.as_str()),
                     ("origin", origin.as_str()),
@@ -2293,7 +2047,7 @@ mod tests {
         );
         s.proxy.relink().unwrap();
         let replacement = s.sign_in().await;
-        let callback = format!("{OIDC_CALLBACK}?state={OIDC_STATE}&code=x");
+        let callback = format!("{MCP_CALLBACK}?state={MCP_STATE}&code=x");
         assert_eq!(
             s.get(&callback, &provider_navigation(&replacement)).await.0,
             StatusCode::FORBIDDEN
@@ -2301,7 +2055,7 @@ mod tests {
 
         assert_eq!(
             s.post(
-                "/v1/auth/oidc/test/link",
+                &format!("/v1/mcp-servers/{MCP_SERVER}/connect"),
                 &[("authorization", &replacement), ("origin", &origin),],
             )
             .await
@@ -2312,7 +2066,7 @@ mod tests {
             .callbacks
             .lock()
             .unwrap()
-            .oidc
+            .mcp
             .as_mut()
             .unwrap()
             .expires_at = Instant::now() - Duration::from_secs(1);
@@ -2323,75 +2077,34 @@ mod tests {
     }
 
     #[test]
-    fn callback_binding_cookie_parser_rejects_duplicates_and_unsafe_encoding() {
-        let valid = format!(
-            "anastro_oidc={OIDC_BINDING}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age=600"
-        );
-        let headers = |values: &[&str]| {
-            let mut headers = HeaderMap::new();
-            for value in values {
-                headers.append(header::SET_COOKIE, value.parse().unwrap());
-            }
-            headers
-        };
-        assert_eq!(
-            binding_cookie(&headers(&[&valid]), CallbackKind::Oidc).unwrap(),
-            Some(format!("anastro_oidc={OIDC_BINDING}"))
-        );
-        assert!(binding_cookie(&headers(&[&valid, &valid]), CallbackKind::Oidc).is_err());
-        for invalid in [
-            format!(
-                "anastro_oidc=bad%2Fencoding; Path={OIDC_CALLBACK}; HttpOnly; SameSite=Lax; Max-Age=600"
-            ),
-            format!("anastro_oidc={OIDC_BINDING}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"),
-            format!(
-                "anastro_oidc={OIDC_BINDING}; Path={OIDC_CALLBACK}; Domain=anastro.localhost; HttpOnly; SameSite=Lax; Max-Age=600"
-            ),
-            format!(
-                "anastro_oidc={OIDC_BINDING}; Path={OIDC_CALLBACK}; HttpOnly; SameSite=None; Max-Age=600"
-            ),
-        ] {
-            assert!(
-                binding_cookie(&headers(&[&invalid]), CallbackKind::Oidc).is_err(),
-                "{invalid}"
-            );
-        }
-    }
-
-    #[test]
     fn callback_start_response_is_bound_to_the_exact_proxy_origin_and_path() {
         let authorization = |redirect: &str, states: &[&str]| {
-            let mut url = reqwest::Url::parse("https://oidc.example/authorize").unwrap();
+            let mut url = reqwest::Url::parse("https://mcp.example/authorize").unwrap();
             url.query_pairs_mut().append_pair("redirect_uri", redirect);
             for state in states {
                 url.query_pairs_mut().append_pair("state", state);
             }
-            serde_json::to_vec(&OidcRedirect {
-                url: url.to_string(),
+            serde_json::to_vec(&McpAuthorization {
+                authorization_url: url.to_string(),
+                redirect_uri: redirect.to_owned(),
             })
             .unwrap()
         };
         let origin = "http://00000000000000000000000000000000.anastro.localhost:7480";
+        let ours = format!("{origin}{MCP_CALLBACK}?mcp_server={MCP_SERVER}");
         assert!(
-            callback_response_state(
-                CallbackKind::Oidc,
-                origin,
-                &authorization(&format!("{origin}{OIDC_CALLBACK}"), &[OIDC_STATE]),
-            )
-            .is_ok()
+            callback_response_state(CallbackKind::Mcp, origin, &authorization(&ours, &[MCP_STATE]))
+                .is_ok()
         );
         for body in [
             authorization(
-                &format!("http://evil.example{OIDC_CALLBACK}"),
-                &[OIDC_STATE],
+                &format!("http://evil.example{MCP_CALLBACK}?mcp_server={MCP_SERVER}"),
+                &[MCP_STATE],
             ),
-            authorization(&format!("{origin}{OIDC_CALLBACK}/extra"), &[OIDC_STATE]),
-            authorization(
-                &format!("{origin}{OIDC_CALLBACK}"),
-                &[OIDC_STATE, OIDC_STATE],
-            ),
+            authorization(&format!("{origin}{MCP_CALLBACK}/extra"), &[MCP_STATE]),
+            authorization(&ours, &[MCP_STATE, MCP_STATE]),
         ] {
-            assert!(callback_response_state(CallbackKind::Oidc, origin, &body).is_err());
+            assert!(callback_response_state(CallbackKind::Mcp, origin, &body).is_err());
         }
     }
 

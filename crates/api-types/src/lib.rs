@@ -10,7 +10,7 @@ pub mod orgs;
 pub mod pull_requests;
 pub mod redirect;
 pub mod secrets;
-pub mod sessions;
+pub mod credentials;
 pub mod storage;
 pub mod threads;
 
@@ -89,7 +89,7 @@ pub enum WhoAmI {
         name: String,
         cluster_role: Option<String>,
         /// Endpoint ID of the device key this request came from, or
-        /// `session:<id>` for a web session (§18.2).
+        /// `token:<id>` for an API token (§18.2).
         device: String,
     },
     /// A service account, by one of its tokens (§18.4).

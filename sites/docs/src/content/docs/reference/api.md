@@ -67,21 +67,17 @@ admin go over iroh, and need no HTTPS API.
 
 | Credential | Sent as | Used by |
 | --- | --- | --- |
-| Device key | The iroh connection itself | `anastroctl`, `anastroctl ui`, `anastroctl inference proxy`. Each device has its own key, approved once by its key (`anastroctl login`, then `anastroctl account device approve <join string>`), or enrolled by redeeming an invite, recovery or sign-in link. |
+| Device key | The iroh connection itself | `anastroctl`, `anastroctl ui` and the apps (the web UI goes through them), `anastroctl mcp serve`, `anastroctl inference proxy`. Each device has its own key, approved once by its key (`anastroctl login`, then `anastroctl account device approve <join string>`), or enrolled by redeeming an invite, recovery or sign-in link. |
 | Operator key | The iroh connection (`anastroctl --as-operator`) | The keys in `cluster.operator_keys`. On the node API they're admins, with no database needed. On the cluster API they may only list and drain nodes and hosts. |
-| Web session | Cookie `anastro_session` (`HttpOnly`, `SameSite=Strict`, and `Secure` except over plain HTTP to loopback) | The web UI. Signed in by a code another device approves, a passkey, an OIDC provider, or Cloudflare Access. Accepted only from the UI's own origin. |
 | API token | `Authorization: Bearer anastro_at_…` | Scripts and CI. Made with `anastroctl account token create --ttl <ttl>`, optionally limited to projects (`--project`) and operations (`--scope`, or `read` for every `GET`). At most `[auth] api_token_max_ttl` (90 days by default). |
 | Service-account token | `Authorization: Bearer anastro_sat_…` | Automation acting as a service account. `anastroctl org service-account token <name>`, an hour by default, a day at most. |
 | Gateway token | `Authorization: Bearer agw1.…` or `x-api-key` | The inference gateway (`/v1/inference/…`) only: thread, machine and personal tokens. |
 
-Tokens are shown once and stored only as hashes. A session lasts `[auth] session_idle` unused
-(2 hours) and `[auth] session_max` at most (7 days).
+Tokens are shown once and stored only as hashes. `apid` takes no cookies.
 
 **Sensitive actions** (revealing a secret, approving devices, inviting people, issuing recovery
-links, linking inference accounts, deleting projects) need a device key, or a passkey or OIDC
-sign-in within `[auth] step_up` (5 minutes). API tokens never qualify. A refusal a fresh sign-in
-would lift is a `403` with problem type `urn:anastro:problem:step-up-required`, which the UI turns
-into a "Confirm it's you" prompt.
+links, linking inference accounts, deleting projects) need a device key. API tokens and MCP tool
+calls never qualify: they get a `403`.
 
 ## Errors
 
@@ -93,12 +89,11 @@ Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem documents 
   "type": "about:blank",
   "title": "Forbidden",
   "status": 403,
-  "detail": "this needs a passkey or OIDC sign-in in the last 5 min: sign in again to confirm it's you"
+  "detail": "this needs a device key"
 }
 ```
 
-`type` is `about:blank` unless a client should act on it, as with
-`urn:anastro:problem:step-up-required`. A resource that doesn't exist is a `404`.
+`type` is `about:blank` unless a client should act on it. A resource that doesn't exist is a `404`.
 
 ## Streaming
 

@@ -1,18 +1,20 @@
 ---
 title: The web UI
-description: Sign in, find your way around the three panels, and the keyboard shortcuts that exist today.
+description: Open the UI from a device, find your way around the three panels, and the keyboard shortcuts that exist today.
 sidebar:
   order: 1
 ---
 
 The web UI is where most work with agents happens: you start threads, watch and steer them, approve
-what they ask for, and look at the files their machines changed. This page covers signing in, the
+what they ask for, and look at the files their machines changed. This page covers opening it, the
 layout, and the keyboard shortcuts. [Threads](/using/threads/) and [Machines](/using/machines/) cover
 what you do there.
 
 ## Open the UI
 
-Use the browser, or the [desktop and iPhone apps](/using/apps/). In a browser, there are two ways in:
+Use the [desktop and iPhone apps](/using/apps/), or a browser through `anastroctl`. Browsers don't sign
+in on their own: the UI is always opened through a signed-in device, which forwards every request
+as itself.
 
 - **From `anastroctl`.** On a device that's signed in ([The CLI](/using/cli/)), run:
 
@@ -26,40 +28,9 @@ Use the browser, or the [desktop and iPhone apps](/using/apps/). In a browser, t
   sign-in link is single-use, and its HTTP credential is bound to that exact browser origin.
   Each launch changes both the hostname and port.
 
-- **At your cluster's address.** If your operator has put the UI behind an HTTPS address, open it
-  and sign in there.
-
-## Sign in
-
-The sign-in page offers whichever methods your cluster has turned on:
-
-| Method | Button | Notes |
-|---|---|---|
-| Passkey | **Sign in with a passkey** | Add one first, from a signed-in browser (below). |
-| Identity provider (OIDC) | **Continue with** *provider* | Google, GitHub, Okta, Entra and others, as your operator configured them. |
-| Cloudflare Access | **Continue with Cloudflare Access** | Only when the UI sits behind Access. Tried by itself when it does. |
-| A code | Always shown | The page shows a code; a signed-in device approves it. |
-
-To approve a code from a device where you're already signed in, run:
-
-```sh
-anastroctl account session approve <code>
-```
-
-or, in another signed-in browser, open **Settings → Devices & sessions → Approve a device or browser**
-and enter it. Codes expire after 10 minutes.
-
-### Add a passkey
-
-Open **Settings → Account → Passkeys → Add a passkey**. A passkey added through the local UI uses the `localhost` relying party, even though the
-proxy's hostname and port change at each launch. It remains usable after a proxy restart.
-A passkey added at your cluster's HTTPS address belongs to that hostname instead; add one
-at each address if you use both. The CLI and native apps also authenticate with their device key.
-
-A browser session lasts until it's been unused for 2 hours, and at most 7 days (your operator can
-change both). Sensitive actions, such as linking an inference account or approving a device, ask you
-to **Confirm it's you** with a passkey or your identity provider if you haven't in the last few
-minutes.
+Signing out in the UI ends that browser's turn; run `anastroctl ui` again to open it. Sensitive
+actions, such as linking an inference account or approving a device, work only from a device, which
+the UI always is.
 
 ## Layout
 
@@ -114,7 +85,7 @@ Agents can read them only after an editor turns on **Agents can read these notes
 
 | Group | Pages |
 |---|---|
-| You | Account, Devices & sessions, API tokens, Appearance, Interface, Notifications, Defaults, Keybindings, Diff, Threads, Archived threads, Usage, About |
+| You | Account, Devices, API tokens, Appearance, Interface, Notifications, Defaults, Keybindings, Diff, Threads, Archived threads, Usage, About |
 | Your org | General, Members, GitHub, Inference, MCP servers, Secrets |
 
 Settings has its own search (`/` or `⌘F` on a settings page). **Notifications** are off by default;

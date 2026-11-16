@@ -58,7 +58,29 @@ pub enum Error {
     },
     #[error("node file {0} not found")]
     NodeNotFound(PathBuf),
+    #[error("{path}: {key} was removed: {why}; delete it")]
+    Removed {
+        path: PathBuf,
+        key: &'static str,
+        why: &'static str,
+    },
 }
+
+/// Settings that no longer exist, and why, so an old repo's error says what
+/// to do instead of only "unknown field".
+const REMOVED: &[(&str, &str)] = &[
+    ("auth.passkeys", BROWSER_SIGN_IN),
+    ("auth.session_idle", BROWSER_SIGN_IN),
+    ("auth.session_max", BROWSER_SIGN_IN),
+    ("auth.step_up", BROWSER_SIGN_IN),
+    ("auth.oidc", BROWSER_SIGN_IN),
+    ("auth.cloudflare_access", BROWSER_SIGN_IN),
+    ("auth.trusted_proxies", BROWSER_SIGN_IN),
+    ("api.ui_hostname", BROWSER_SIGN_IN),
+];
+
+const BROWSER_SIGN_IN: &str = "browsers reach Anastro only through `anastroctl ui` or the apps, \
+     signed in as the device (§18.2)";
 
 /// A config repo: `anastro.toml` plus `nodes/*.toml`.
 #[derive(Debug, Clone)]
@@ -248,6 +270,20 @@ fn read_table(path: &Path) -> Result<toml::Table, Error> {
 }
 
 fn parse(path: &Path, table: toml::Table) -> Result<Config, Error> {
+    for (key, why) in REMOVED {
+        let (section, field) = key.split_once('.').expect("section.field");
+        if table
+            .get(section)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|t| t.contains_key(field))
+        {
+            return Err(Error::Removed {
+                path: path.to_path_buf(),
+                key,
+                why,
+            });
+        }
+    }
     Config::deserialize(table).map_err(|e| Error::Parse {
         path: path.to_path_buf(),
         source: Box::new(e),

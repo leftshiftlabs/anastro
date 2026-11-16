@@ -122,27 +122,6 @@ export const hostsQuery = queryOptions({
   retry: false,
 });
 
-export const sessionsQuery = queryOptions({
-  queryKey: ["sessions"],
-  queryFn: () => call(api.GET("/v1/auth/sessions")),
-});
-
-export const methodsQuery = queryOptions({
-  queryKey: ["auth-methods"],
-  queryFn: () => call(api.GET("/v1/auth/methods")),
-  staleTime: Infinity,
-});
-
-export const passkeysQuery = queryOptions({
-  queryKey: ["passkeys"],
-  queryFn: () => call(api.GET("/v1/auth/passkeys")),
-});
-
-export const identitiesQuery = queryOptions({
-  queryKey: ["identities"],
-  queryFn: () => call(api.GET("/v1/auth/identities")),
-});
-
 export const apiTokensQuery = queryOptions({
   queryKey: ["api-tokens"],
   queryFn: () => call(api.GET("/v1/auth/tokens")),

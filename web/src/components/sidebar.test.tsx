@@ -5,7 +5,6 @@ import { useDrafts } from "@/lib/drafts";
 import { useUi } from "@/lib/store";
 import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { notify } from "./notices";
-import { useStepUp } from "./step-up";
 import { api as apiServer, type Call, FakeEventSource, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
 test("the mobile thread actions button opens its menu without opening the thread", async () => {
@@ -588,7 +587,6 @@ test("discard undo cannot restore account A's draft or attachment after account 
 
   act(() => {
     useThreadSelection.setState({ ids: ["t1"], anchor: "t1" });
-    useStepUp.getState().request("ALICE step-up reason");
     notify("ALICE notice");
   });
   fireEvent.keyDown(document.body, { key: "k", code: "KeyK", ctrlKey: true });
@@ -600,11 +598,9 @@ test("discard undo cannot restore account A's draft or attachment after account 
   });
   expect(undoLatest()).toBe(false);
   expect(useThreadSelection.getState()).toEqual({ ids: [], anchor: undefined });
-  expect(useStepUp.getState()).toMatchObject({ reason: undefined, done: false });
   expect(useUi.getState().drafts.t1).toBeUndefined();
   expect(useDrafts.getState().files.t1).toBeUndefined();
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Command palette" })).not.toBeInTheDocument());
-  expect(screen.queryByText("ALICE step-up reason")).not.toBeInTheDocument();
   expect(screen.queryByText("ALICE notice")).not.toBeInTheDocument();
 });
 

@@ -23,7 +23,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from "@/components/settings-layout";
-import { ErrorOrStepUp } from "@/components/step-up";
+import { ErrorAlert } from "@/components/error-alert";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -644,10 +644,7 @@ function AddDialog({
                 )}
               </>
             )}
-            <ErrorOrStepUp
-              error={probing.error ?? add.error}
-              retry={() => (ready ? add.mutate() : probing.mutate())}
-            />
+            <ErrorAlert error={probing.error ?? add.error} />
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button variant="ghost" onClick={onClose}>
@@ -762,7 +759,7 @@ function HeaderDialog({
                 onChange={(e) => setValue(e.target.value)}
               />
             </Field>
-            <ErrorOrStepUp error={save.error} retry={() => save.mutate()} />
+            <ErrorAlert error={save.error} />
           </DialogPanel>
           <DialogFooter>
             <Button variant="ghost" onClick={onClose}>

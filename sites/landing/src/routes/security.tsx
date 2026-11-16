@@ -49,7 +49,7 @@ const layers: { title: string; points: string[] }[] = [
   {
     title: "People and agents",
     points: [
-      "People sign in with passkeys, OIDC or Cloudflare Access; the CLI uses device keys that a signed-in device approves.",
+      "People sign in with device keys that another of their devices approves; the web UI opens through one, so browsers hold no session to steal.",
       "Every API operation declares the role it needs, compiled into Cedar policies and enforced in one place. Agents act only as the person who started the thread.",
       "Changes are recorded in an audit log. Remote MCP grants use current project access; sampling and server questions require review by the thread's acting user. Account changes invalidate stale browser state.",
     ],

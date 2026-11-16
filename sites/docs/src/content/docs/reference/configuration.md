@@ -35,7 +35,6 @@ The cluster file. Only `[cluster]` is required.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `public_hostname` | string |  |  |
-| `ui_hostname` | string |  |  |
 
 ## [cloudflare]
 
@@ -116,6 +115,7 @@ A named object store, referenced by `backup.store`, `filesystem.store` and `pidu
 | `access_key_id` | secret reference |  |  |
 | `secret_access_key` | secret reference |  |  |
 | `replication` | integer |  | `garage`: copies of every object, each in another storage node's zone. Default 3. |
+| `org_quota_bytes` | integer |  | `garage`: stored bytes each organization may own. Default 100 GiB. |
 | `read_only` | boolean |  | Nothing writes to it: what `anastroctl cluster storage migrate` leaves of the store it copied from. No feature may use it. |
 
 ## [storage.&lt;name&gt;.temp_credentials]
@@ -239,6 +239,7 @@ Accepted, but nothing reads this table yet.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `default_access` | string | `"supervised"` | One of `"supervised"`, `"full"`. |
+| `archive_after_settled` | string | `"14d"` | Archive a thread once everyone with it in their sidebar has had it settled this long, which spins its machines down; `"off"` never does. |
 
 ## [machines]
 
@@ -303,54 +304,7 @@ Web sign-in.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `passkeys` | boolean | `true` |  |
-| `session_idle` | string | `"2h"` | A web session ends after this long unused. |
-| `session_max` | string | `"7d"` | And this long after it started, however busy. |
-| `step_up` | string | `"5m"` | How recent a passkey or OIDC sign-in must be for sensitive actions. |
 | `api_token_max_ttl` | string | `"90d"` | The longest an API token may last. |
-| `trusted_proxies` | array of string | `[]` | Direct reverse-proxy addresses whose `X-Forwarded-For` chain may name the client for authentication-flow admission control. Forwarding headers from every other peer are ignored. |
-
-## [[auth.oidc]]
-
-An OpenID Connect provider users sign in with.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `name` | string | required | 1–40 lowercase letters, digits and inner dashes. |
-| `issuer` | string | required |  |
-| `client_id` | string | required |  |
-| `client_secret` | secret reference | required |  |
-| `allowed_domains` | array of string | `[]` | Email domains whose verified addresses sign in as the user with that email, or provision one. Empty: an identity signs in only once its user has linked it. |
-| `org` | string |  | The org this provider's users join with `auto_provision.role`, and where `org:*` role mappings apply. |
-| `group_claim` | string |  | The ID token claim listing the user's groups. Default `groups`. |
-| `trust_email` | boolean | `false` | Count the provider's emails as verified when its ID tokens don't say (`email_verified` absent; `false` still isn't). Only for providers that verify every address they hand out. |
-
-## [auth.oidc.auto_provision]
-
-Create users for verified emails in `allowed_domains` that have none.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `role` | string | `"member"` | Their role in the provider's `org`. Default `member`. |
-
-## [[auth.oidc.role_mappings]]
-
-Members of `group` get `role` (`org:<role>` in the provider's org, or `cluster:<role>`) when they sign in.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `group` | string | required |  |
-| `role` | string | required |  |
-
-## [auth.cloudflare_access]
-
-Browsers behind Cloudflare Access sign in with its assertion.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `enabled` | boolean | `false` |  |
-| `team_domain` | string | `""` | The Access team's domain, `<team>.cloudflareaccess.com`: its keys are at `https://<team_domain>/cdn-cgi/access/certs`. |
-| `audience` | secret reference |  | The Access application's audience (AUD) tag. |
 
 ## [integrations.github]
 

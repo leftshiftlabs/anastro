@@ -11,7 +11,6 @@ operator_keys = [                # who may sign configs (`anastroctl cluster key
 
 [api]
 public_hostname = "anastro.example.com"   # served via Cloudflare Tunnel
-ui_hostname     = "ui.anastro.example.com"
 
 [cloudflare]
 enabled      = true
@@ -151,24 +150,10 @@ allow_machine_tokens = false            # opt-in per project to let agents insid
 default_daily_budget = { tokens = "unlimited" }
 
 [ui]
-enabled = true                          # sign-in methods are configured under [auth] (§18.9)
+enabled = true                          # served through `anastroctl ui` and the apps, signed in as the device
 
 [auth]
-passkeys     = true
-session_idle = "2h"
-session_max  = "7d"
-step_up      = "5m"                     # how recent a passkey or OIDC sign-in must be for sensitive actions
-
-[[auth.oidc]]                           # optional; any number of providers
-name            = "google"
-issuer          = "https://accounts.google.com"
-client_id       = "1234.apps.googleusercontent.com"
-client_secret   = "secret:auth/oidc/google"
-allowed_domains = ["example.com"]
-org             = "acme"                # where auto-provisioned users join, and org:* mappings apply
-auto_provision  = { role = "member" }
-group_claim     = "groups"
-role_mappings   = [{ group = "anastro-admins@example.com", role = "org:admin" }]
+api_token_max_ttl = "90d"               # the longest an API token may last (§18.4)
 
 # ---- Integrations (§19). Installations, connections and bindings are managed in the UI / CLI. ----
 

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -10,9 +11,6 @@ use uuid::Uuid;
 use crate::{Db, emit_event};
 
 pub const CLUSTER_ROLES: [&str; 3] = ["cluster:admin", "cluster:operator", "cluster:viewer"];
-pub const LOGIN_TTL: time::Duration = time::Duration::minutes(10);
-/// Browser logins are unauthenticated, so the number waiting at once is capped.
-pub const MAX_PENDING_LOGINS: i64 = 100;
 
 /// Who an iroh endpoint authenticates as.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,56 +486,18 @@ pub async fn update_device_info(
     Ok(updated == 1)
 }
 
-/// Crockford base32 without I, L, O and U, so codes read aloud unambiguously.
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const CODE_LEN: usize = 6;
-
-pub(crate) fn new_code() -> String {
-    let bytes = Uuid::new_v4().into_bytes();
-    bytes[..CODE_LEN]
-        .iter()
-        .map(|b| ALPHABET[(b & 31) as usize] as char)
-        .collect()
+/// A secret's SHA-256: what the database keeps instead of the secret.
+pub(crate) fn hash(secret: &str) -> Vec<u8> {
+    Sha256::digest(secret.as_bytes()).to_vec()
 }
 
-pub(crate) fn display_code(code: &str) -> String {
-    format!("{}-{}", &code[..3], &code[3..])
-}
-
-/// Accepts what people type: any case, dashes or spaces, and O/I/L for 0/1/1.
-pub fn normalize_code(input: &str) -> Option<String> {
-    let code: String = input
-        .chars()
-        .filter(|c| !matches!(c, '-' | ' '))
-        .map(|c| match c.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            c => c,
-        })
-        .collect();
-    (code.len() == CODE_LEN && code.bytes().all(|b| ALPHABET.contains(&b))).then_some(code)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn codes_survive_how_people_type_them() {
-        for _ in 0..100 {
-            let code = new_code();
-            assert_eq!(
-                normalize_code(&display_code(&code)).as_deref(),
-                Some(code.as_str())
-            );
-            assert_eq!(
-                normalize_code(&display_code(&code).to_lowercase()).as_deref(),
-                Some(code.as_str())
-            );
-        }
-        assert_eq!(normalize_code("kq7-4mz").as_deref(), Some("KQ74MZ"));
-        assert_eq!(normalize_code("0Il-ABC").as_deref(), Some("011ABC"));
-        assert_eq!(normalize_code("KQ7-4M"), None);
-        assert_eq!(normalize_code("KQ7-4MU"), None);
-    }
+/// Whether `user` exists and isn't disabled.
+pub async fn enabled(tx: &mut Transaction<'_, Postgres>, user: Uuid) -> Result<bool, sqlx::Error> {
+    let (enabled,): (bool,) = sqlx::query_as(
+        "select exists (select 1 from auth.users where id = $1 and disabled_at is null)",
+    )
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(enabled)
 }

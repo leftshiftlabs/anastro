@@ -7,7 +7,6 @@ import {
   assertSensitiveStateLease,
   callWithSensitiveStateLease,
   errorMessage,
-  isStepUp,
   runWithSensitiveStateLease,
   waitWithSensitiveStateLease,
 } from "@/api/client";
@@ -99,9 +98,7 @@ export function ConnectPhone() {
         if (stale instanceof AccountChangedError || stale instanceof PairingAbandonedError) return;
         throw stale;
       }
-      // A stale sign-in: the step-up prompt asks, then the button again.
-      if (isStepUp(e)) setOpen(false);
-      else setState({ step: "failed", message: errorMessage(e) });
+      setState({ step: "failed", message: errorMessage(e) });
     }
   };
 

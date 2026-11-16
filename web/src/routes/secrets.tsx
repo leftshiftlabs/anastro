@@ -13,7 +13,7 @@ import { Confirm } from "@/components/confirm";
 import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { Choice, CodeBox } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
-import { ErrorOrStepUp, inlineStepUp } from "@/components/step-up";
+import { ErrorAlert } from "@/components/error-alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "@/components/ui/dialog";
@@ -174,7 +174,6 @@ function ConnectDialog({ org, open, onClose, onConnected }: { org: Org; open: bo
           body: { token: token.trim(), label: label.trim() || undefined, personal },
         }),
       ),
-    meta: inlineStepUp,
     onSuccess: (c) => {
       setToken("");
       void qc.invalidateQueries({ queryKey: ["secrets", org.id] });
@@ -224,7 +223,7 @@ function ConnectDialog({ org, open, onClose, onConnected }: { org: Org; open: bo
               </span>
               <Switch aria-label="Personal" checked={personal} disabled={!admin} onCheckedChange={setPersonal} />
             </label>
-            <ErrorOrStepUp error={connect.error} retry={() => connect.mutate()} />
+            <ErrorAlert error={connect.error} />
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button variant="ghost" onClick={onClose}>
@@ -301,7 +300,7 @@ function VaultsDialog({ org, connection: c, onClose }: { org: Org; connection: O
                 options={[[NO_VAULT, "None: agents can't save"] as const, ...writable.map((v) => [v.id, v.name] as const)]}
               />
             </Field>
-            <ErrorOrStepUp error={save.error} retry={() => save.mutate()} />
+            <ErrorAlert error={save.error} />
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button variant="ghost" onClick={onClose}>
@@ -641,7 +640,7 @@ function ChangeSaveDialog({ project, save: s, connection, onClose }: { project: 
                 <Choice label="Vault" value={vault} onChange={setVault} options={vaults.map((v) => [v.id, v.name] as const)} />
               </Field>
             )}
-            <ErrorOrStepUp error={approve.error} retry={() => approve.mutate()} />
+            <ErrorAlert error={approve.error} />
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button variant="ghost" onClick={onClose}>
@@ -807,7 +806,7 @@ function BindDialog({
             <Field label="Approval" hint="Whether a project editor approves a machine's use of it.">
               <Choice<BindingApproval> label="Approval" value={approval} onChange={setApproval} options={approvals} />
             </Field>
-            <ErrorOrStepUp error={bind.error} retry={() => bind.mutate()} />
+            <ErrorAlert error={bind.error} />
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button variant="ghost" onClick={onClose}>

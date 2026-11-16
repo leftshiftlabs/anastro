@@ -41,8 +41,8 @@ router `apid` serves over HTTP. The auth gate turns the endpoint ID into a princ
 resource to its org and project, and asks Cedar; then the handler runs against Postgres.
 
 **From a browser.** `anastroctl ui` listens on loopback and forwards each request over iroh as
-your device, so the browser takes the same path. A browser reaching `apid`'s HTTP listener
-directly signs in with a web session instead.
+your device, so the browser takes the same path. `apid`'s HTTP listener takes no cookies: browsers
+have no other way in.
 
 **To a machine.** `apid` has no iroh endpoint of its own. To run a command, it asks `machined`
 over a local socket to dial the machine's host agent (`anastro/host/1`), and the host agent passes

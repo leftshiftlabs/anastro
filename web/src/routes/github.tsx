@@ -19,7 +19,7 @@ import { Confirm } from "@/components/confirm";
 import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { Choice, CodeBox } from "@/components/page";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
-import { ErrorOrStepUp } from "@/components/step-up";
+import { ErrorAlert } from "@/components/error-alert";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -234,7 +234,7 @@ function AppRow({ app, clusterAdmin }: { app: GithubApp; clusterAdmin: boolean }
         </>
       }
     >
-      {remove.isError && <ErrorOrStepUp error={remove.error} retry={() => remove.mutate()} />}
+      {remove.isError && <ErrorAlert error={remove.error} />}
     </SettingsRow>
   );
 }
@@ -321,7 +321,7 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose(): void }) {
               </span>
               <Switch aria-label="Administration" checked={administration} onCheckedChange={setAdministration} />
             </label>
-            <ErrorOrStepUp error={start.error} retry={() => start.mutate()} />
+            <ErrorAlert error={start.error} />
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button variant="ghost" onClick={onClose}>
@@ -411,7 +411,7 @@ function ImportDialog({ open, onClose }: { open: boolean; onClose(): void }) {
             <Field label="Callback URL">
               <CodeBox>{`${window.location.origin}${PAGE}`}</CodeBox>
             </Field>
-            <ErrorOrStepUp error={save.error} retry={() => save.mutate()} />
+            <ErrorAlert error={save.error} />
           </DialogPanel>
           <DialogFooter variant="bare">
             <Button variant="ghost" onClick={onClose}>
@@ -795,7 +795,7 @@ function GitForm({ org, saved, bot }: { org: Org; saved: Git; bot?: string }) {
       </SettingsRow>
       {admin && (dirty || save.isError) && (
         <div className="space-y-3 px-3 py-3 sm:px-4">
-          <ErrorOrStepUp error={save.error} retry={() => save.mutate()} />
+          <ErrorAlert error={save.error} />
           <div className="flex justify-end gap-2">
             <Button
               size="xs"

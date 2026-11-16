@@ -36,9 +36,6 @@ const link: GithubUserLink = {
 
 const account = {
   ...signedIn,
-  "GET /v1/auth/methods": { passkeys: true, oidc: [] },
-  "GET /v1/auth/passkeys": [],
-  "GET /v1/auth/identities": [],
   "GET /v1/integrations/github/app": app,
 };
 
@@ -160,6 +157,6 @@ test("says why when GitHub won't list your emails", async () => {
 test("nothing to link when the cluster has GitHub off", async () => {
   fakeApi({ ...account, "GET /v1/integrations/github/app": () => problem(503, "GitHub is off") });
   renderApp("/settings");
-  expect(await screen.findByRole("region", { name: "Passkeys" })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: "Account" })).toBeInTheDocument();
   await waitFor(() => expect(screen.queryByRole("region", { name: "GitHub account" })).toBeNull());
 });

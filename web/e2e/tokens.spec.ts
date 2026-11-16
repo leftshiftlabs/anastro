@@ -1,20 +1,10 @@
 import { expect, test } from "@playwright/test";
-import { sql, welcomed } from "./stack";
+import { API, signIn, sql } from "./stack";
 
 test("make an API token in Settings, call the API with it, and revoke it", async ({ page, request }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
-  await welcomed(page.context());
-
-  // Signed in by a device's code (what `anastroctl account session approve` does).
-  await page.goto("/");
-  await expect(page).toHaveURL(/\/sign-in$/);
-  const code = (await page.getByTestId("login-code").textContent())!.trim().replace("-", "");
-  sql(
-    `update auth.web_logins set approved_by = (select id from auth.users where name = 'admin'), ` +
-      `approved_via = 'e2e', approved_at = now() where code = '${code}'`,
-  );
-  await expect(page).toHaveURL(/\/$/, { timeout: 10_000 });
+  await signIn(page);
 
   const nav = page.getByRole("complementary", { name: "Navigation" });
   await nav.getByRole("link", { name: "Settings" }).click();
@@ -36,10 +26,10 @@ test("make an API token in Settings, call the API with it, and revoke it", async
 
   // The token is the admin, for reading only.
   const bearer = { Authorization: `Bearer ${token}` };
-  const me = await request.get("/v1/auth/whoami", { headers: bearer });
+  const me = await request.get(`${API}/v1/auth/whoami`, { headers: bearer });
   expect(me.ok()).toBe(true);
   expect(await me.json()).toMatchObject({ kind: "user", name: "admin" });
-  const write = await request.post("/v1/orgs", { headers: bearer, data: { name: "via-token" } });
+  const write = await request.post(`${API}/v1/orgs`, { headers: bearer, data: { name: "via-token" } });
   expect(write.status()).toBe(403);
 
   // Shown once: a reload lists it without the secret.
@@ -50,7 +40,7 @@ test("make an API token in Settings, call the API with it, and revoke it", async
   await page.getByTestId("token-ci").getByRole("button", { name: "Revoke" }).click();
   await page.getByRole("dialog", { name: "Revoke ci?" }).getByRole("button", { name: "Revoke" }).click();
   await expect(page.getByText("No API tokens.")).toBeVisible();
-  expect((await request.get("/v1/auth/whoami", { headers: bearer })).status()).toBe(401);
+  expect((await request.get(`${API}/v1/auth/whoami`, { headers: bearer })).status()).toBe(401);
 
   await nav.getByRole("button", { name: /Sign out/ }).click();
   await expect(page).toHaveURL(/\/sign-in$/);

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use anastro_api_types::Problem;
-use anastro_api_types::sessions::{ApiToken, CreateApiToken};
+use anastro_api_types::credentials::{ApiToken, CreateApiToken};
 use anastro_db::api_tokens::{self, NewToken, Owner};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;

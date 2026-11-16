@@ -47,7 +47,7 @@ just ios build           # build the bundled app
 The build bundles the UI. An installed app does not need a Mac or development server to launch.
 Signing and installation require your own Apple development setup.
 
-1. On a signed-in computer, open **Settings → Devices & sessions → Connect a device**.
+1. On a signed-in computer, open **Settings → Devices → Connect a device**.
 2. In the iPhone app's welcome screen, scan the QR code, or open the pairing link on the phone.
 3. Wait for enrollment. The phone creates its own device key and stores it in the iOS Keychain.
 
@@ -59,7 +59,7 @@ anastroctl account device connect-phone --name "My iPhone"
 
 The pairing credential lasts ten minutes and can only enroll the app's device key. Treat the
 code or link as a sign-in credential. The browser pairing dialog requires a configured relay. The phone must be able to reach
-that relay or a node's direct address; the link does not create a network path. Revoke the phone from **Devices & sessions** or
+that relay or a node's direct address; the link does not create a network path. Revoke the phone from **Devices** or
 with `anastroctl account device revoke <device>`.
 
 ## Work on a small screen

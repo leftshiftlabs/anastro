@@ -8,7 +8,7 @@ import type { Invite, Org, OrgRole } from "@/api/types";
 import { Confirm } from "@/components/confirm";
 import { openNewOrg } from "@/components/new-org";
 import { Choice, CodeBox, CopyButton } from "@/components/page";
-import { ErrorOrStepUp, inlineStepUp } from "@/components/step-up";
+import { ErrorAlert } from "@/components/error-alert";
 import { Field, SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -237,7 +237,6 @@ function InviteDialog({ org }: { org: Org }) {
       setSent(s);
       void qc.invalidateQueries({ queryKey: ["orgs", org.id, "invites"] });
     },
-    meta: inlineStepUp,
   });
   const reset = () => {
     setSent(undefined);
@@ -336,7 +335,7 @@ function InviteDialog({ org }: { org: Org }) {
                     </Field>
                   </div>
                 )}
-                <ErrorOrStepUp error={invite.error} retry={() => invite.mutate()} />
+                <ErrorAlert error={invite.error} />
               </DialogPanel>
               <DialogFooter variant="bare">
                 <Button variant="ghost" onClick={() => setOpen(false)}>

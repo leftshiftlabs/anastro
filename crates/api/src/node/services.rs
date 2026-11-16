@@ -771,9 +771,8 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
         });
     }
 
-    // §18.9: [auth], the UI's hostname, the OIDC client secrets, Access's
-    // audience, and the recovery key's public half when the node has it.
-    let mut auth = crate::auth::web::AuthFile::from_config(cfg, |p| secret(p))?;
+    // §18.9: [auth], and the recovery key's public half when the node has it.
+    let mut auth = crate::auth::settings::AuthFile::from_config(cfg);
     auth.recovery_key = secret(anastro_config::RECOVERY_PUBLIC_KEY).ok();
     // §18.3: the same key, which machined's endpoint and the relay admit, so
     // `anastroctl cluster recover` reaches apid as it.
@@ -2736,26 +2735,14 @@ mod tests {
     #[test]
     fn auth_settings_go_to_apid() {
         let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(dir.join("auth/oidc")).unwrap();
-        std::fs::write(dir.join("auth/oidc/okta"), "s3cret\n").unwrap();
-        std::fs::write(dir.join("auth/cf_access_aud"), "aud-tag\n").unwrap();
+        std::fs::create_dir_all(dir.join("auth")).unwrap();
         std::fs::write(dir.join("auth/recovery_public_key"), "ab".repeat(32)).unwrap();
-        let extra = "[api]\nui_hostname = \"ui.example.com\"\n[auth]\nsession_idle = \"30m\"\napi_token_max_ttl = \"7d\"\n[auth.cloudflare_access]\nenabled = true\nteam_domain = \"acme.cloudflareaccess.com\"\naudience = \"secret:auth/cf_access_aud\"\n[[auth.oidc]]\nname = \"okta\"\nissuer = \"https://acme.okta.com\"\nclient_id = \"id\"\nclient_secret = \"secret:auth/oidc/okta\"";
+        let extra = "[auth]\napi_token_max_ttl = \"7d\"";
         let plan = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
         let f = file(&plan, "apid/auth.json");
         assert_eq!((f.mode, f.group), (0o640, Some("anastro")));
-        let auth: crate::auth::web::AuthFile = serde_json::from_str(&f.content).unwrap();
-        assert_eq!(auth.session_idle_secs, 1800);
-        assert_eq!(auth.step_up_secs, 300);
-        assert_eq!(auth.ui_hostname.as_deref(), Some("ui.example.com"));
-        assert_eq!(auth.oidc[0].client_secret, "s3cret");
-        assert_eq!(auth.oidc[0].group_claim, "groups");
+        let auth: crate::auth::settings::AuthFile = serde_json::from_str(&f.content).unwrap();
         assert_eq!(auth.api_token_max_secs, 7 * 86400);
-        let cf = auth.cloudflare_access.as_ref().unwrap();
-        assert_eq!(
-            (cf.issuer.as_str(), cf.audience.as_str()),
-            ("https://acme.cloudflareaccess.com", "aud-tag")
-        );
         assert_eq!(auth.recovery_key, Some("ab".repeat(32)));
         // machined's endpoint and the relay admit the same key (§18.3).
         let recovery = file(&plan, RECOVERY_KEY);

@@ -1,17 +1,10 @@
 import { expect, test } from "@playwright/test";
-import { sql, welcomed } from "./stack";
+import { at, signIn } from "./stack";
 
 test("a sub-agent: hidden from the list, its parent highlighted, whose it is atop it, and back to its parent", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
-  await welcomed(page.context());
-  await page.goto("/");
-  const code = (await page.getByTestId("login-code").textContent())!.trim().replace("-", "");
-  sql(
-    `update auth.web_logins set approved_by = (select id from auth.users where name = 'admin'), ` +
-      `approved_via = 'e2e', approved_at = now() where code = '${code}'`,
-  );
-  await expect(page).toHaveURL(/\/$/, { timeout: 10_000 });
+  await signIn(page);
   const api = (method: string, path: string, body?: unknown) =>
     page.evaluate(
       async ([method, path, body]) => {
@@ -29,7 +22,7 @@ test("a sub-agent: hidden from the list, its parent highlighted, whose it is ato
   const child = spawned.body.thread.id;
 
   // The parent: listed, and its lineage names the sub-agent.
-  await page.goto(`/projects/${project}/threads/${parent}`);
+  await page.goto(at(page, `/projects/${project}/threads/${parent}`));
   const nav = page.getByRole("complementary", { name: "Navigation" });
   await expect(nav.getByRole("link", { name: /Plan the port/ })).toBeVisible();
   await expect(nav.getByRole("link", { name: /Port the parser to Go/ })).toHaveCount(0);
@@ -47,6 +40,5 @@ test("a sub-agent: hidden from the list, its parent highlighted, whose it is ato
   await page.getByRole("button", { name: /Open parent$/ }).click();
   await expect(page).toHaveURL(new RegExp(`/threads/${parent}$`));
 
-  sql("update auth.web_sessions set revoked_at = now() where revoked_at is null");
   expect(errors).toEqual([]);
 });

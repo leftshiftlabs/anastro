@@ -9,7 +9,7 @@ import { useUi } from "@/lib/store";
 import { Choice } from "./page";
 import { PlacementNotice } from "./placement";
 import { Field } from "./settings-layout";
-import { ErrorOrStepUp } from "./step-up";
+import { ErrorAlert } from "./error-alert";
 import { MachineDot, machineState } from "./state";
 import { Button } from "./ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "./ui/dialog";
@@ -266,7 +266,7 @@ function Form({ projects, initial, onClose }: { projects: Project[]; initial?: P
             ))}
           </ul>
         )}
-        <ErrorOrStepUp error={create.error} retry={() => create.mutate()} />
+        <ErrorAlert error={create.error} />
       </DialogPanel>
       <DialogFooter variant="bare">
         <Button variant="ghost" onClick={onClose}>

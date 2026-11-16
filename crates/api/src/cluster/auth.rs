@@ -265,7 +265,7 @@ async fn replace_device(
     if old.parse::<EndpointId>().is_err() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "only a device key replaces itself, not a web session",
+            "only a device key replaces itself, not an API token",
         ));
     }
     let new: EndpointId = req.endpoint_id.parse().map_err(|_| {

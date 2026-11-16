@@ -14,7 +14,7 @@ test("settings search finds a setting by its words and opens its page", async ()
     expect(searchSettings(query)[0]?.to).toBe("/settings/inference");
   }
   expect(searchSettings("nothing like this")).toEqual([]);
-  fakeApi({ ...signedIn, "GET /v1/auth/methods": { passkeys: true, oidc: [] }, "GET /v1/auth/passkeys": [], "GET /v1/auth/identities": [] });
+  fakeApi(signedIn);
   const { router } = renderApp("/settings");
   const search = await screen.findByRole("combobox", { name: "Search settings" });
   await userEvent.setup().type(search, "hide test");

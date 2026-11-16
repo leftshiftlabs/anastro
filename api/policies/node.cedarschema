@@ -53,8 +53,6 @@
 };
     type AuthContext = {
       auth_method: String,
-      auth_age_seconds: Long,
-      step_up_seconds: Long,
     };
     
 action "apply_config",

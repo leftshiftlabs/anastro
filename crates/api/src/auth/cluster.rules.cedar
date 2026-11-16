@@ -8,15 +8,14 @@ forbid (
   resource
 );
 
-// Sensitive actions need a recent strong sign-in (§18.2): a device key, which
-// proves itself on every request, or a passkey or OIDC sign-in within
-// `[auth] step_up`. A web session signed in by a device's code re-authenticates.
-@id("sensitive-actions-need-fresh-auth")
+// Sensitive actions need a person's device key (§18.2), which proves itself on
+// every request: not an API token, and not a model calling tools through
+// `/mcp`.
+@id("sensitive-actions-need-a-device")
 forbid (
   principal is User,
   action in [
     Action::"enroll_device",
-    Action::"approve_web_login",
     Action::"link_inference_account",
     Action::"reauth_inference_account",
     Action::"connect_onepassword",
@@ -24,8 +23,6 @@ forbid (
     Action::"delete_project",
     Action::"remove_host",
     Action::"admit_host",
-    Action::"remove_passkey",
-    Action::"unlink_oidc_identity",
     Action::"create_invite",
     Action::"create_recovery_link",
     Action::"fs_org_shred",
@@ -33,25 +30,12 @@ forbid (
   ],
   resource
 )
-unless {
-  ["device_key", "passkey", "oidc"].contains(context.auth_method) &&
-  context.auth_age_seconds < context.step_up_seconds
-};
-
-// A new credential needs a recent sign-in of any kind, so a user signed in by
-// a device's code can add their first passkey.
-@id("new-credentials-need-fresh-auth")
-forbid (
-  principal is User,
-  action in [Action::"start_passkey_registration", Action::"start_oidc_link"],
-  resource
-)
-unless { context.auth_age_seconds < context.step_up_seconds };
+unless { context.auth_method == "device_key" };
 
 // An API token makes no credentials, more tokens included: each is narrower
 // than what it came from (§18.4), and one that renewed itself would never
-// expire. Nor is it a fresh sign-in for the sensitive actions above. Neither
-// is a tool call through `/mcp`, whatever device it came from.
+// expire. Neither does a tool call through `/mcp`, whatever device it came
+// from.
 @id("api-tokens-make-no-credentials")
 forbid (
   principal,
@@ -60,13 +44,7 @@ forbid (
     Action::"enroll_device",
     Action::"replace_device",
     Action::"create_service_account_api_token",
-    Action::"create_service_account_token",
-    Action::"start_passkey_registration",
-    Action::"finish_passkey_registration",
-    Action::"start_passkey_reauth",
-    Action::"finish_passkey_reauth",
-    Action::"start_oidc_link",
-    Action::"start_oidc_reauth"
+    Action::"create_service_account_token"
   ],
   resource
 )

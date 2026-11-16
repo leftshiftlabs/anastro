@@ -6,9 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anastro_api::auth::web::WebAuth;
+use anastro_api::auth::settings::AuthSettings;
 use anastro_api::{AppState, ServeOptions, app};
-use anastro_api_types::sessions::{RECOVERY_CONTEXT, RecoveryClaims, RecoveryDevice};
+use anastro_api_types::credentials::{RECOVERY_CONTEXT, RecoveryClaims, RecoveryDevice};
 use anastro_db::orgs::{self, Created};
 use anastro_db::{Db, PgPool};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
@@ -31,7 +31,7 @@ enum As<'a> {
 struct Api(Router);
 
 impl Api {
-    fn new(pool: PgPool, auth: WebAuth) -> Self {
+    fn new(pool: PgPool, auth: AuthSettings) -> Self {
         Self(app(
             AppState {
                 db: Some(pool.into()),
@@ -118,7 +118,7 @@ fn secret(v: &Value) -> String {
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
-    let api = Api::new(pool.clone(), WebAuth::default());
+    let api = Api::new(pool.clone(), AuthSettings::default());
     let db = Db::from(pool.clone());
     let (alice, device) = user(&pool, "alice", Some("cluster:admin")).await;
     let (_, api_project, web_project) = org_with_projects(&db, alice).await;
@@ -162,22 +162,19 @@ async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
         StatusCode::OK
     );
     assert_eq!(api.get(full, "/v1/cluster/orgs").await.0, StatusCode::OK);
-    // It makes no tokens, and is no fresh sign-in for sensitive actions.
+    // It makes no tokens, and takes no sensitive action: those need the
+    // person's device, which can.
     let (status, _) = api
         .token(full, "/v1/auth/tokens", json!({ "ttl_seconds": 3600 }))
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, problem) = api
-        .post(
-            full,
-            "/v1/auth/web-logins/approve",
-            json!({ "code": "KQ7-4MZ" }),
-        )
-        .await;
+    let laptop = || json!({ "endpoint_id": SecretKey::generate().public().to_string(), "name": "laptop" });
+    let (status, problem) = api.post(full, "/v1/auth/devices", laptop()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_ne!(
-        problem["type"], "urn:anastro:problem:step-up-required",
-        "no sign-in would lift it"
+    assert_eq!(problem["type"], "about:blank", "{problem}");
+    assert_eq!(
+        api.post(device, "/v1/auth/devices", laptop()).await.0,
+        StatusCode::CREATED
     );
 
     // Read-only, in one project: nothing outside it, nothing but GETs.
@@ -277,7 +274,7 @@ async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let short = Api::new(
         pool.clone(),
-        WebAuth {
+        AuthSettings {
             api_token_max: Duration::from_secs(3600),
             ..Default::default()
         },
@@ -350,7 +347,7 @@ async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn service_accounts_get_api_tokens(pool: PgPool) {
-    let api = Api::new(pool.clone(), WebAuth::default());
+    let api = Api::new(pool.clone(), AuthSettings::default());
     let db = Db::from(pool.clone());
     let (alice, device) = user(&pool, "alice", None).await;
     let (org, api_project, _) = org_with_projects(&db, alice).await;
@@ -452,7 +449,7 @@ async fn the_operator_bundle_recovers_admins(pool: PgPool) {
     let key = SecretKey::generate();
     let api = Api::new(
         pool.clone(),
-        WebAuth {
+        AuthSettings {
             recovery_key: Some(key.public()),
             ..Default::default()
         },
@@ -470,7 +467,7 @@ async fn the_operator_bundle_recovers_admins(pool: PgPool) {
     }
     // And the recovery key does nothing else, public or not.
     assert_eq!(
-        api.get(As::Device(key.public()), "/v1/auth/methods").await.0,
+        api.get(As::Device(key.public()), "/v1/version").await.0,
         StatusCode::FORBIDDEN
     );
 
@@ -530,7 +527,7 @@ async fn the_operator_bundle_recovers_admins(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     // Without the key's public half, nothing to check against.
-    let keyless = Api::new(pool.clone(), WebAuth::default());
+    let keyless = Api::new(pool.clone(), AuthSettings::default());
     let (status, _) = keyless
         .post(
             As::Device(key.public()),
@@ -546,4 +543,44 @@ async fn the_operator_bundle_recovers_admins(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(events, 1);
+}
+
+/// Browsers have no sign-in of their own (§18.2): a cookie, even one shaped
+/// like the old web session's, identifies nobody, and the sign-in endpoints
+/// are gone.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn cookies_identify_nobody(pool: PgPool) {
+    let api = Api::new(pool.clone(), AuthSettings::default());
+    let (_, device) = user(&pool, "alice", Some("cluster:admin")).await;
+    let cookie = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header("cookie", "anastro_session=anything; anastro_oidc=x")
+            .header("origin", "https://ui.example.test")
+            .header("host", "ui.example.test")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = api.0.clone().oneshot(cookie("/v1/orgs")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = api.0.clone().oneshot(cookie("/v1/auth/whoami")).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["kind"], "anonymous");
+    for path in [
+        "/v1/auth/methods",
+        "/v1/auth/sessions",
+        "/v1/auth/passkeys",
+        "/v1/auth/web-logins",
+        "/v1/auth/oidc/google/sign-in",
+        "/v1/auth/cloudflare-access/sign-in",
+    ] {
+        let (status, _) = api.post(device, path, json!({})).await;
+        assert!(
+            matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+            "{path}: {status}"
+        );
+    }
+    // The device itself is still who it is.
+    assert_eq!(api.get(device, "/v1/orgs").await.0, StatusCode::OK);
 }

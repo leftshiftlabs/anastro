@@ -2,16 +2,9 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { expect, test, vi } from "vitest";
 import { invalidateSensitiveStateLeases } from "@/lib/account-generation";
 import { useUi } from "@/lib/store";
-import { useDrafts } from "@/lib/drafts";
 import { choose, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
-const methods = { passkeys: true, oidc: [{ name: "google" }] };
-
 const account = {
-  "GET /v1/auth/methods": methods,
-  "GET /v1/auth/passkeys": [],
-  "GET /v1/auth/identities": [],
-  "GET /v1/auth/sessions": [],
   "GET /v1/auth/devices": [],
   "GET /v1/auth/tokens": [],
 };
@@ -25,33 +18,21 @@ test("a phone can navigate settings by section name", async () => {
   })));
   fakeApi({ ...signedIn, ...account });
   const { router } = renderApp("/settings");
-  await choose("Settings section", "Devices & sessions");
+  await choose("Settings section", "Devices");
   await waitFor(() => expect(router.state.location.pathname).toBe("/settings/devices"));
-  expect(await screen.findByRole("heading", { name: "Approve a device or browser" })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: "Approve a device" })).toBeInTheDocument();
 });
-
-function stepUp() {
-  return new Response(
-    JSON.stringify({
-      type: "urn:anastro:problem:step-up-required",
-      title: "Forbidden",
-      status: 403,
-      detail: "this needs a passkey or OIDC sign-in in the last 5 min: sign in again to confirm it's you",
-    }),
-    { status: 403, headers: { "content-type": "application/problem+json" } },
-  );
-}
 
 test("settings has a section nav, for you and for the org", async () => {
   fakeApi({ ...signedIn, ...account });
   const { router } = renderApp("/settings");
   const nav = await screen.findByRole("navigation", { name: "Settings sections" });
-  for (const name of ["Account", "Devices & sessions", "API tokens", "Interface", "Members", "Inference"])
+  for (const name of ["Account", "Devices", "API tokens", "Interface", "Members", "Inference"])
     expect(within(nav).getByRole("link", { name })).toBeInTheDocument();
   expect(within(nav).getByRole("link", { name: "Account" })).toHaveAttribute("aria-current", "page");
-  fireEvent.click(within(nav).getByRole("link", { name: "Devices & sessions" }));
+  fireEvent.click(within(nav).getByRole("link", { name: "Devices" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/settings/devices"));
-  expect(await screen.findByRole("heading", { name: "Approve a device or browser" })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: "Approve a device" })).toBeInTheDocument();
 });
 
 test("Interface: a diff's files can start collapsed", async () => {
@@ -175,32 +156,6 @@ test("API tokens: made, shown once, listed and revoked", async () => {
   expect(await screen.findByText("No API tokens.")).toBeInTheDocument();
 });
 
-test("passkeys are listed, renamed in a dialog and removed after confirming", async () => {
-  const api = fakeApi({
-    ...signedIn,
-    ...account,
-    "GET /v1/auth/passkeys": [
-      { id: "pk1", name: "MacBook", rp_id: "localhost", created_at: "2026-01-01T00:00:00Z", last_used_at: null },
-    ],
-    "PATCH /v1/auth/passkeys/:id": { id: "pk1", name: "Work laptop" },
-    "DELETE /v1/auth/passkeys/:id": undefined,
-  });
-  renderApp("/settings");
-  const row = await screen.findByTestId("passkey-MacBook");
-  expect(row).toHaveTextContent("localhost");
-  expect(row).toHaveTextContent("never used");
-  fireEvent.click(within(row).getByRole("button", { name: "Rename" }));
-  const name = within(await screen.findByRole("dialog")).getByRole("textbox", { name: "Name" });
-  fireEvent.change(name, { target: { value: "Work laptop" } });
-  fireEvent.click(screen.getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(api.find("PATCH", "/v1/auth/passkeys/pk1")[0]?.body).toEqual({ name: "Work laptop" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  fireEvent.click(within(row).getByRole("button", { name: "Remove" }));
-  expect(await screen.findByRole("dialog")).toHaveTextContent("Remove MacBook?");
-  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Remove" }));
-  await waitFor(() => expect(api.find("DELETE", "/v1/auth/passkeys/pk1")).toHaveLength(1));
-});
-
 test("devices are listed and revoked", async () => {
   const api = fakeApi({
     ...signedIn,
@@ -234,85 +189,6 @@ test("devices are listed and revoked", async () => {
   fireEvent.click(within(screen.getByTestId("device-ci-box")).getByRole("button", { name: "Revoke" }));
   fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Revoke" }));
   await waitFor(() => expect(api.find("DELETE", "/v1/auth/devices/e2bbbbbbbbbbbbbbbb")).toHaveLength(1));
-});
-
-test("a sensitive action that wants a fresh sign-in asks to confirm it's you", async () => {
-  const api = fakeApi({
-    ...signedIn,
-    ...account,
-    "POST /v1/auth/devices": stepUp,
-  });
-  renderApp("/settings/devices");
-  fireEvent.change(await screen.findByRole("textbox", { name: "Device" }), { target: { value: "anastro-device:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?name=work%20laptop" } });
-  fireEvent.click(screen.getByRole("button", { name: "Approve device" }));
-  const dialog = await screen.findByRole("dialog");
-  expect(dialog).toHaveTextContent("Confirm it's you");
-  expect(dialog).toHaveTextContent("in the last 5 min");
-  expect(screen.getByRole("button", { name: /Use a passkey/ })).toBeInTheDocument();
-  expect(await screen.findByRole("button", { name: "Continue with Google" })).toBeInTheDocument();
-  expect(api.find("POST", "/v1/auth/devices")[0].body).toEqual({ endpoint_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "work laptop", pairing: false });
-  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-});
-
-test("a failed reauthentication clears account-owned drafts and attachments", async () => {
-  fakeApi({
-    ...signedIn,
-    ...account,
-    "POST /v1/auth/devices": stepUp,
-    "POST /v1/auth/passkeys/reauths": () =>
-      new Response(JSON.stringify({ title: "Reauthentication failed", status: 400, detail: "that passkey could not confirm the account" }), {
-        status: 400,
-        headers: { "content-type": "application/problem+json" },
-      }),
-  });
-  renderApp("/settings/devices");
-  fireEvent.change(await screen.findByRole("textbox", { name: "Device" }), { target: { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } });
-  fireEvent.click(screen.getByRole("button", { name: "Approve device" }));
-  await screen.findByRole("dialog");
-  useUi.getState().setDraft("t1", "reauth secret");
-  useDrafts.getState().setFiles("t1", [{ name: "secret.txt", media_type: "text/plain", data: "c2VjcmV0" }]);
-  fireEvent.click(screen.getByRole("button", { name: /Use a passkey/ }));
-  await waitFor(() => expect(useUi.getState().drafts).toEqual({}));
-  expect(useDrafts.getState().files).toEqual({});
-});
-
-test("sign-in identities link and unlink", async () => {
-  const assign = vi.fn();
-  vi.stubGlobal("location", { ...window.location, assign, origin: window.location.origin });
-  const api = fakeApi({
-    ...signedIn,
-    ...account,
-    "GET /v1/auth/identities": [
-      { id: "i1", provider: "google", subject: "123", email: "frank@example.com", created_at: "2026-01-01T00:00:00Z" },
-    ],
-    "POST /v1/auth/oidc/:provider/link": { url: "https://accounts.example/authorize?state=l" },
-  });
-  renderApp("/settings");
-  expect(await screen.findByText("Google · frank@example.com")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Link Google" }));
-  await waitFor(() => expect(assign).toHaveBeenCalledWith("https://accounts.example/authorize?state=l"));
-  expect(api.find("POST", "/v1/auth/oidc/google/link")[0].body).toMatchObject({ return_to: "/settings" });
-});
-
-test("an invalidated identity-link response cannot redirect", async () => {
-  const assign = vi.fn();
-  vi.stubGlobal("location", { ...window.location, assign, origin: window.location.origin });
-  const api = fakeApi({
-    ...signedIn,
-    ...account,
-    "POST /v1/auth/oidc/:provider/link": () => {
-      queueMicrotask(invalidateSensitiveStateLeases);
-      return { url: "https://accounts.example/authorize?state=stale" };
-    },
-  });
-  renderApp("/settings");
-  fireEvent.click(await screen.findByRole("button", { name: "Link Google" }));
-
-  await waitFor(() => expect(api.find("POST", "/v1/auth/oidc/google/link")).toHaveLength(1));
-  await act(() => Promise.resolve());
-  expect(assign).not.toHaveBeenCalled();
-  vi.unstubAllGlobals();
 });
 
 test("invalidated phone enrollment cannot invalidate queries or construct a pairing link", async () => {

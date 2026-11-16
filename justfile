@@ -171,7 +171,7 @@ landing:
 # The UI's smoke test: Playwright against apid serving the built UI, with the agents sidecar
 # and a scratch database (web/e2e/stack.ts). Uses the installed Chrome (E2E_CHANNEL to change).
 web-e2e: db-up
-    cargo build -p anastrod
+    cargo build -p anastrod -p anastroctl
     pnpm install --frozen-lockfile
     pnpm --filter @anastro/agents --filter @anastro/web build
     cd web && pnpm e2e

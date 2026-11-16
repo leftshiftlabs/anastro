@@ -1,6 +1,5 @@
 //! Postgres access shared by every `anastrod` role (§6).
 
-pub mod admission;
 pub mod api_tokens;
 pub mod auth;
 pub mod control;
@@ -14,13 +13,10 @@ pub mod machines;
 pub mod mcp;
 pub mod notes;
 pub mod object_quota;
-pub mod oidc;
 pub mod orgs;
-pub mod passkeys;
 mod pause;
 pub mod pull_requests;
 pub mod secrets;
-pub mod sessions;
 pub mod threads;
 
 use std::time::Duration;

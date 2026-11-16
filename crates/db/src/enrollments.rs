@@ -338,7 +338,7 @@ async fn use_link(
             .is_some(),
             None => false,
         };
-        if !authorized || !crate::sessions::enabled(tx, e.user_id).await? {
+        if !authorized || !crate::auth::enabled(tx, e.user_id).await? {
             return Ok(Use::Gone);
         }
     } else {

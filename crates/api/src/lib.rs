@@ -65,8 +65,8 @@ pub struct AppState {
     /// This node's name. Bash calls record it, so that `apid` starting
     /// again knows which it left running (§14.10).
     pub node_name: Option<String>,
-    /// `[auth]`: session lifetimes, step-up, passkeys and OIDC (§18.2).
-    pub auth: Arc<auth::web::WebAuth>,
+    /// `[auth]`: the API token cap and the recovery key (§18.9).
+    pub auth: Arc<auth::settings::AuthSettings>,
     /// `secretd` on this node, which serves the cluster secret store (§8.2);
     /// None where it doesn't run.
     pub secrets: Option<anastro_secretd::client::Client>,
@@ -155,7 +155,7 @@ pub fn node_app(state: node::NodeState, identities: auth::Identities) -> Router 
         audit: None,
         policies,
         operators: Some(state.config.operators()),
-        web: Default::default(),
+        settings: Default::default(),
     };
     router
         .route_layer(axum::middleware::from_fn_with_state(gate, auth::gate))
@@ -172,7 +172,7 @@ pub fn maintenance_app(state: node::maintenance::Maintenance) -> Router {
         audit: None,
         policies,
         operators: None,
-        web: Default::default(),
+        settings: Default::default(),
     };
     router
         .route_layer(axum::middleware::from_fn_with_state(gate, auth::gate))
@@ -193,7 +193,6 @@ pub fn dwfs_app(state: dwfs::DwfsState) -> Router {
 
 /// The full HTTP app served by `apid`: cluster API, docs, and the UI.
 pub fn app(state: AppState, opts: ServeOptions) -> Router {
-    let source_auth = state.auth.clone();
     let (router, spec) = cluster::router().split_for_parts();
     let policies = Arc::new(
         auth::Policies::from_spec_with_rules(&spec, auth::policy::CLUSTER_RULES)
@@ -207,7 +206,7 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
         audit: state.db.clone(),
         policies,
         operators: state.operators.clone(),
-        web: state.auth.clone(),
+        settings: state.auth.clone(),
     };
     let router = router.route_layer(axum::middleware::from_fn_with_state(gate, auth::gate));
     let spec_json = serde_json::to_string_pretty(&spec).expect("spec serializes");
@@ -229,10 +228,6 @@ pub fn app(state: AppState, opts: ServeOptions) -> Router {
 
     let ui = ui::Ui::new(opts.ui_dir);
     app.fallback(move |req| ui::serve(ui.clone(), req))
-        .layer(axum::middleware::from_fn_with_state(
-            source_auth,
-            auth::admission::attach,
-        ))
         .layer(TraceLayer::new_for_http())
 }
 

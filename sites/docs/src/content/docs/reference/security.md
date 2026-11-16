@@ -119,7 +119,7 @@ yourself.
 :::note[Not yet]
 The KEK is delivered through the bundle's sealed-secret workflow, rather than a separate
 KEK-specific unseal mechanism. Age recipients are X25519 keys only, without YubiKey or SSH
-support. Patroni's passwords, WAL-G's credentials and the OIDC client secrets are still rendered as
+support. Patroni's passwords and WAL-G's credentials are still rendered as
 files or environment, and `apid` and `schedd` share a user.
 :::
 
@@ -199,8 +199,8 @@ also check current project access; a grant cannot restore a role the user no lon
 
 The CLI and native apps use random `.localhost` hostnames and ephemeral ports for local UI
 proxies, with authentication bound to the exact origin. Signing out or changing accounts
-invalidates live browser state across tabs. Local proxy passkeys share the `localhost` relying party
-across launches. External MCP clients require a stable HTTPS cluster address.
+invalidates live browser state across tabs. `apid` takes no cookies, so a browser has no way in
+but a device's proxy. MCP clients reach Anastro only through `anastroctl mcp serve` on a device.
 
 ## Audit
 

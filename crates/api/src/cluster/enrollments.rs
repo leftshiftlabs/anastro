@@ -5,7 +5,7 @@
 //! device's (relays and nodes admit it while it's live), says what it's for,
 //! and redeems itself: the holder's own device key becomes the user's.
 
-use anastro_api_types::sessions::{
+use anastro_api_types::credentials::{
     CreateInvite, CreateRecoveryLink, Invite, OperatorRecovered, OperatorRecovery,
     RECOVERY_CONTEXT, RecoveryClaims, RecoveryLink,
 };

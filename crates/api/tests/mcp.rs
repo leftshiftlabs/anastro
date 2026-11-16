@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use anastro_api::auth::web::WebAuth;
 use anastro_api::cluster::integrations::{Integrations, PURPOSE};
 use anastro_api::{AppState, ServeOptions, app};
 use anastro_db::{Db, PgPool};
@@ -21,8 +20,6 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const HOST: &str = "0123456789abcdef0123456789abcdef.anastro.localhost:7480";
-const UI_HOST: &str = "ui.example.test";
-const UI_ORIGIN: &str = "https://ui.example.test";
 
 struct Cluster {
     pool: PgPool,
@@ -45,10 +42,8 @@ struct Call<'a> {
     peer: Option<EndpointId>,
     body: Option<Value>,
     bearer: Option<&'a str>,
-    cookie: Option<&'a str>,
     host: Option<&'a str>,
     origin: Option<&'a str>,
-    account_binding: Option<&'a str>,
 }
 
 async fn user(pool: &PgPool, name: &str) -> (Uuid, EndpointId) {
@@ -66,21 +61,6 @@ async fn user(pool: &PgPool, name: &str) -> (Uuid, EndpointId) {
 
 impl Cluster {
     async fn new(pool: PgPool) -> Self {
-        Self::new_with_auth(pool, None).await
-    }
-
-    async fn new_web(pool: PgPool) -> Self {
-        Self::new_with_auth(
-            pool,
-            Some(WebAuth {
-                ui_hostname: Some(UI_HOST.to_owned()),
-                ..Default::default()
-            }),
-        )
-        .await
-    }
-
-    async fn new_with_auth(pool: PgPool, auth: Option<WebAuth>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let db = Db::from(pool.clone());
         let alice = user(&pool, "alice").await;
@@ -120,7 +100,7 @@ impl Cluster {
             .await
             .unwrap();
         }
-        let mut state = AppState {
+        let state = AppState {
             db: Some(db.clone()),
             inference: Some(Arc::new(
                 anastro_api::cluster::inference::Inference::new(
@@ -134,10 +114,7 @@ impl Cluster {
             )),
             ..Default::default()
         };
-        let host = if auth.is_some() { UI_HOST } else { HOST };
-        if let Some(auth) = auth {
-            state.auth = Arc::new(auth);
-        }
+        let host = HOST;
         Self {
             api: app(state, ServeOptions { ui_dir: None }),
             pool,
@@ -168,14 +145,8 @@ impl Cluster {
         if let Some(t) = c.bearer {
             req = req.header("authorization", format!("Bearer {t}"));
         }
-        if let Some(cookie) = c.cookie {
-            req = req.header("cookie", cookie);
-        }
         if let Some(origin) = c.origin {
             req = req.header("origin", origin);
-        }
-        if let Some(binding) = c.account_binding {
-            req = req.header("x-anastro-account-binding", binding);
         }
         let mut req = req
             .body(c.body.map_or(Body::empty(), |b| Body::from(b.to_string())))
@@ -305,7 +276,6 @@ async fn authorize(url: &str) -> String {
     let to = res.headers()["location"].to_str().unwrap();
     let to = to
         .strip_prefix(&format!("http://{HOST}"))
-        .or_else(|| to.strip_prefix(UI_ORIGIN))
         .unwrap_or_else(|| panic!("back to {to}"));
     to.to_owned()
 }
@@ -692,149 +662,6 @@ async fn header_servers_and_project_restrictions(pool: PgPool) {
 }
 
 /// `anastro_session=…` from a response's `Set-Cookie`s.
-fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all("set-cookie")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|v| v.split(';').next())
-        .find(|kv| kv.starts_with(&format!("{name}=")))
-        .map(str::to_owned)
-}
-
-#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn a_browser_finishes_the_authorization_it_started(pool: PgPool) {
-    let c = Cluster::new_web(pool).await;
-    let fake = FakeMcp::start(Auth::OAuth).await;
-    let (_, s) = c
-        .add(json!({ "name": "fake", "url": fake.mcp_url() }))
-        .await;
-    let id = s["id"].as_str().unwrap().to_owned();
-
-    // Bob signs a browser in with a code his device approves.
-    let (_, _, login) = c
-        .send(
-            Method::POST,
-            "/v1/auth/web-logins",
-            Call {
-                host: Some(UI_HOST),
-                origin: Some(UI_ORIGIN),
-                body: Some(json!({ "name": "Chrome" })),
-                ..Default::default()
-            },
-        )
-        .await;
-    c.ok(
-        Method::POST,
-        "/v1/auth/web-logins/approve",
-        c.bob.1,
-        Some(json!({ "code": login["code"] })),
-    )
-    .await;
-    let (_, headers, _) = c
-        .send(
-            Method::POST,
-            "/v1/auth/web-logins/complete",
-            Call {
-                host: Some(UI_HOST),
-                origin: Some(UI_ORIGIN),
-                body: Some(json!({ "secret": login["secret"] })),
-                ..Default::default()
-            },
-        )
-        .await;
-    let session = cookie(&headers, "anastro_session").unwrap();
-    let (status, _, me) = c
-        .send(
-            Method::GET,
-            "/v1/auth/whoami",
-            Call {
-                cookie: Some(&session),
-                host: Some(UI_HOST),
-                origin: Some(UI_ORIGIN),
-                ..Default::default()
-            },
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{me}");
-    let account_binding = me["device"].as_str().unwrap().to_owned();
-
-    let (status, headers, auth) = c
-        .send(
-            Method::POST,
-            &format!("/v1/mcp-servers/{id}/connect"),
-            Call {
-                cookie: Some(&session),
-                host: Some(UI_HOST),
-                origin: Some(UI_ORIGIN),
-                account_binding: Some(&account_binding),
-                body: Some(json!({})),
-                ..Default::default()
-            },
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{auth}");
-    let binding = cookie(&headers, "anastro_mcp_oauth").unwrap();
-    let set = headers["set-cookie"].to_str().unwrap();
-    assert!(
-        set.contains("Path=/v1/mcp/oauth/callback") && set.contains("SameSite=Lax"),
-        "{set}"
-    );
-    let back = authorize(auth["authorization_url"].as_str().unwrap()).await;
-
-    // Another browser can't finish it, and it's used up.
-    let (_, headers, _) = c
-        .send(
-            Method::GET,
-            &back,
-            Call {
-                host: Some(UI_HOST),
-                origin: Some(UI_ORIGIN),
-                ..Default::default()
-            },
-        )
-        .await;
-    assert!(
-        location(&headers).contains("another+browser"),
-        "{}",
-        location(&headers)
-    );
-    let auth = c
-        .send(
-            Method::POST,
-            &format!("/v1/mcp-servers/{id}/connect"),
-            Call {
-                cookie: Some(&session),
-                host: Some(UI_HOST),
-                origin: Some(UI_ORIGIN),
-                account_binding: Some(&account_binding),
-                body: Some(json!({})),
-                ..Default::default()
-            },
-        )
-        .await;
-    let binding2 = cookie(&auth.1, "anastro_mcp_oauth").unwrap();
-    assert_ne!(binding, binding2);
-    let back = authorize(auth.2["authorization_url"].as_str().unwrap()).await;
-    let (_, headers, _) = c
-        .send(
-            Method::GET,
-            &back,
-            Call {
-                cookie: Some(&binding2),
-                host: Some(UI_HOST),
-                origin: Some(UI_ORIGIN),
-                ..Default::default()
-            },
-        )
-        .await;
-    assert_eq!(location(&headers), "/settings/mcp?mcp_connected=fake");
-    assert!(
-        cookie(&headers, "anastro_mcp_oauth").is_some_and(|c| c == "anastro_mcp_oauth="),
-        "the binding is dropped"
-    );
-}
-
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn edits_preserve_identity_and_scope_and_per_user_headers(pool: PgPool) {
     let c = Cluster::new(pool).await;

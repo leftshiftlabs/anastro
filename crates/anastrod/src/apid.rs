@@ -236,8 +236,8 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_ARCHIVE_AFTER_SETTLED", value_parser = duration)]
     archive_after_settled: Option<Duration>,
 
-    /// `[auth]` as `machined` renders it, with the OIDC client secrets
-    /// (§18.9). Without it: passkeys at localhost, no OIDC, default lifetimes.
+    /// `[auth]` as `machined` renders it, with the recovery key's public half
+    /// (§18.9). Without it: the default API token cap, and no recovery.
     #[arg(long, env = "ANASTRO_AUTH_CONFIG")]
     auth_config: Option<PathBuf>,
 }
@@ -404,7 +404,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .clone()
             .map(anastro_secretd::client::Client::new),
         auth: Arc::new(match &args.auth_config {
-            Some(path) => anastro_api::auth::web::WebAuth::load(path)
+            Some(path) => anastro_api::auth::settings::AuthSettings::load(path)
                 .with_context(|| format!("reading {}", path.display()))?,
             None => Default::default(),
         }),

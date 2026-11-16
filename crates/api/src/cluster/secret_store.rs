@@ -138,9 +138,8 @@ async fn rotate_cluster_secret(
     ))
 }
 
-/// A secret's value. Needs a device key, or a passkey or OIDC sign-in
-/// within `[auth] step_up` (§18.2); recorded as `secret.revealed` before
-/// it's sent.
+/// A secret's value. Needs a device key (§18.2); recorded as
+/// `secret.revealed` before it's sent.
 #[utoipa::path(
     post,
     path = "/v1/cluster/secrets/reveal",

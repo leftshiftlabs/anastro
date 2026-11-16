@@ -40,18 +40,6 @@ function login(over: Partial<InferenceLogin> = {}): InferenceLogin {
   };
 }
 
-function stepUp() {
-  return new Response(
-    JSON.stringify({
-      type: "urn:anastro:problem:step-up-required",
-      title: "Forbidden",
-      status: 403,
-      detail: "this needs a passkey or OIDC sign-in in the last 5 min",
-    }),
-    { status: 403, headers: { "content-type": "application/problem+json" } },
-  );
-}
-
 function inAcme() {
   useUi.setState({ org: "o2" });
 }
@@ -261,27 +249,6 @@ test("links an OpenAI-compatible API key at its base URL", async () => {
   });
 });
 
-test("linking asks to confirm it's you inside the dialog", async () => {
-  inAcme();
-  fakeApi({
-    ...signedIn,
-    "GET /v1/auth/methods": { passkeys: true, oidc: [] },
-    "GET /v1/inference/accounts": [],
-    "GET /v1/inference/usage": [],
-    "POST /v1/inference/accounts": stepUp,
-  });
-  renderApp("/settings/inference");
-  fireEvent.click(await screen.findByRole("button", { name: /Add account/ }));
-  fireEvent.click(await screen.findByRole("button", { name: /Anthropic API key/ }));
-  fireEvent.change(screen.getByLabelText("API key"), { target: { value: "sk-ant" } });
-  fireEvent.click(screen.getByRole("button", { name: "Link account" }));
-  const confirm = await screen.findByTestId("step-up");
-  expect(confirm).toHaveTextContent("Confirm it's you");
-  expect(within(confirm).getByRole("button", { name: /Use a passkey/ })).toBeInTheDocument();
-  // Only the dialog's own prompt, not the page-wide one behind it.
-  expect(screen.getAllByRole("dialog")).toHaveLength(1);
-});
-
 test("links a Claude subscription using a masked setup token", async () => {
   inAcme();
   const api = fakeApi({
@@ -313,9 +280,6 @@ test("a phone can reach Claude subscription setup from the settings menu", async
   inAcme();
   fakeApi({
     ...signedIn,
-    "GET /v1/auth/methods": { passkeys: true, oidc: [] },
-    "GET /v1/auth/passkeys": [],
-    "GET /v1/auth/identities": [],
     "GET /v1/inference/accounts": [],
     "GET /v1/inference/usage": [],
   });

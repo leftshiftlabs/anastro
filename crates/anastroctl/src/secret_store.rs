@@ -34,8 +34,7 @@ pub enum StoreCmd {
     },
     /// A secret's versions and consumers; with --reveal, its value.
     ///
-    /// A reveal needs a recent passkey or OIDC sign-in from a browser (a
-    /// device key is one). Every reveal is audited.
+    /// A reveal needs a device key. Every reveal is audited.
     Get {
         path: String,
         #[arg(long)]

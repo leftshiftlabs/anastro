@@ -35,7 +35,7 @@ mod interactions;
 
 use super::{Integrations, integrations, new_state, now, state_hash};
 use crate::auth::resource::require;
-use crate::auth::{Kind, Principal, Resource, session};
+use crate::auth::{Kind, Principal, Resource};
 use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
@@ -983,25 +983,20 @@ async fn remove_mcp_server(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The UI's origin for the callback: the request's, else `[api]
-/// ui_hostname`'s.
-fn redirect_uri(
-    state: &AppState,
-    headers: &HeaderMap,
-    principal: &Principal,
-) -> Result<String, ApiError> {
-    let origin = match state.auth.origin_for(headers, principal.trusted_local_ui()) {
-        Ok(o) => o.url.origin().ascii_serialization(),
-        Err(_) => match &state.auth.ui_hostname {
-            Some(h) => format!("https://{h}"),
-            None => {
-                return Err(bad(
-                    "connect from the UI (or `anastroctl ui`), or set [api] ui_hostname",
-                ));
-            }
-        },
-    };
-    Ok(format!("{origin}{}", session::MCP_CALLBACK))
+/// The callback at the UI the request came through: the local UI proxy of
+/// `anastroctl ui` or an app, which only an enrolled device fronts.
+fn redirect_uri(headers: &HeaderMap, principal: &Principal) -> Result<String, ApiError> {
+    let origin = crate::auth::settings::local_ui_origin(headers, principal.trusted_local_ui())
+        .map_err(|_| bad("connect from the UI: `anastroctl ui` or the desktop app"))?;
+    Ok(format!(
+        "{}/v1/mcp/oauth/callback",
+        origin.origin().ascii_serialization()
+    ))
+}
+
+/// A path on the UI, so the callback can't redirect anywhere else.
+fn return_path(to: &str) -> Result<SameOriginPath, ApiError> {
+    SameOriginPath::parse(to).ok_or_else(|| bad("return_to must be a path on the UI"))
 }
 
 /// Start connecting your account (§19.9): the authorization server's page
@@ -1036,8 +1031,7 @@ async fn connect_mcp_server(
     }
     let connection_epoch = store::connection_epoch(db, s.id, user).await?;
     let return_to =
-        crate::cluster::oidc::return_path(Some(req.return_to.as_deref().unwrap_or(SETTINGS)))?
-            .into_string();
+        return_path(req.return_to.as_deref().unwrap_or(SETTINGS))?.into_string();
     let probed: Probed = serde_json::from_value(s.probe.clone()).unwrap_or_default();
     let d = i
         .mcp
@@ -1051,7 +1045,7 @@ async fn connect_mcp_server(
         .map_err(|e| upstream(&s, e))?;
     // Distinct redirects prevent authorization-server mix-up even for issuers
     // that do not implement RFC 9207. Manual clients must register this exact URI.
-    let mut redirect = url::Url::parse(&redirect_uri(&state, &headers, &principal)?)
+    let mut redirect = url::Url::parse(&redirect_uri(&headers, &principal)?)
         .map_err(|_| bad("invalid redirect URI"))?;
     redirect
         .query_pairs_mut()
@@ -1091,7 +1085,6 @@ async fn connect_mcp_server(
     };
     let pkce = oauth::pkce();
     let (state_text, hash) = new_state();
-    let binding = principal.web_session().map(|_| new_state());
     let pending = Pending {
         issuer: Some(d.server.issuer.clone()),
         require_iss: d.server.authorization_response_iss_parameter_supported,
@@ -1111,7 +1104,6 @@ async fn connect_mcp_server(
         &store::State {
             server_id: s.id,
             user_id: user,
-            binding_hash: binding.as_ref().map(|(_, h)| h.clone()),
             return_to: Some(return_to),
             wrapped_dek: sealed.wrapped_dek,
             ciphertext: sealed.ciphertext,
@@ -1129,18 +1121,11 @@ async fn connect_mcp_server(
         d.scope.as_deref(),
     )
     .map_err(|e| upstream(&s, e))?;
-    let mut res = Json(McpAuthorization {
+    Ok(Json(McpAuthorization {
         authorization_url: url,
         redirect_uri,
     })
-    .into_response();
-    if let Some((b, _)) = binding {
-        res.headers_mut().append(
-            header::SET_COOKIE,
-            session::mcp_binding(&headers, &b, STATE_TTL.whole_seconds()),
-        );
-    }
-    Ok(res)
+    .into_response())
 }
 
 /// Disconnect your account: your tokens for the server are deleted, and
@@ -1297,16 +1282,14 @@ mod back_to_tests {
 )]
 async fn mcp_oauth_callback(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
-    let to = match finish(&state, &headers, &q).await {
+    let to = match finish(&state, &q).await {
         Ok((to, name)) => back_to(&to, "mcp_connected", &name),
         Err((to, e)) => back_to(&to, "mcp_error", &e),
     };
     let mut res = (StatusCode::SEE_OTHER, [(header::CACHE_CONTROL, "no-store")]).into_response();
     let h = res.headers_mut();
-    h.append(header::SET_COOKIE, session::mcp_binding(&headers, "", 0));
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -1321,7 +1304,6 @@ async fn mcp_oauth_callback(
 /// back to and what went wrong.
 async fn finish(
     state: &AppState,
-    headers: &HeaderMap,
     q: &Callback,
 ) -> Result<(String, String), (String, String)> {
     let home = || SETTINGS.to_owned();
@@ -1348,12 +1330,6 @@ async fn finish(
         .and_then(SameOriginPath::parse)
         .map(SameOriginPath::into_string)
         .unwrap_or_else(home);
-    if let Some(want) = &p.binding_hash {
-        let have = session::cookie(headers, session::MCP_COOKIE).map(|c| state_hash(&c));
-        if have.as_ref() != Some(want) {
-            return Err(fail(&to, "that authorization began in another browser"));
-        }
-    }
     if let Some(e) = &q.error {
         let e: String = e
             .chars()

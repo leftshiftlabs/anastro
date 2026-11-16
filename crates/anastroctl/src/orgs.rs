@@ -65,7 +65,7 @@ pub enum OrgCmd {
 pub enum OrgMemberCmd {
     #[command(flatten)]
     Member(MembersCmd<OrgRoleArg>),
-    /// A recovery link for a user who lost every passkey and device (§18.3).
+    /// A recovery link for a user who lost every device (§18.3).
     Recover { user: String },
 }
 

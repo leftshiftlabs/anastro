@@ -56,9 +56,9 @@ has the long-term list, and each spec section ends with what's built so far.
 ## Users and access
 
 - **Invite links aren't emailed.** The inviter is shown the link to send.
-- **No self-service recovery codes.** A user who loses every passkey and device needs a recovery
+- **No self-service recovery codes.** A user who loses every device needs a recovery
   link from a cluster admin (`anastroctl org member recover <user>`).
-- **No SCIM provisioning.** Use invites, or OIDC auto-provisioning.
+- **No single sign-on.** No OIDC, SAML or SCIM: people join by invite and sign in with devices.
 - **No deploy key for CI.** Applying config from CI on push needs an operator key today, which
   can change anything. A deploy key limited to upgrades and tuning is planned; machine settings,
   guest images and nodes stay with people (see

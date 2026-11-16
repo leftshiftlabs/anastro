@@ -37,7 +37,7 @@ These work with every command. Each command's own options are listed under it.
 | [`machine`](#anastroctl-machine) | Machines: sandboxes with their own workspace. |
 | [`project`](#anastroctl-project) | Projects in the current org: members, repositories, secrets, notes. |
 | [`org`](#anastroctl-org) | Orgs you belong to, and the current one: members, invites, service accounts. |
-| [`account`](#anastroctl-account) | Your devices, signed-in browsers, passkeys, identities and API tokens. |
+| [`account`](#anastroctl-account) | Your devices and API tokens. |
 | [`inference`](#anastroctl-inference) | Inference accounts, gateway tokens and the local gateway proxy. |
 | [`github`](#anastroctl-github) | The cluster's GitHub App, its installations, and your linked account. |
 | [`mcp`](#anastroctl-mcp) | Anastro as an MCP server for a client on this device. |
@@ -1674,7 +1674,7 @@ anastroctl org audit [OPTIONS]
 
 ## anastroctl account
 
-Your devices, signed-in browsers, passkeys, identities and API tokens.
+Your devices and API tokens.
 
 ```sh
 anastroctl account [OPTIONS] <COMMAND>
@@ -1683,9 +1683,6 @@ anastroctl account [OPTIONS] <COMMAND>
 | Command | Description |
 | --- | --- |
 | [`device`](#anastroctl-account-device) | Your devices, and this one's identity. |
-| [`session`](#anastroctl-account-session) | Your signed-in browsers: sign one in by its code, list, sign out. |
-| [`passkey`](#anastroctl-account-passkey) | Your passkeys: list, rename, delete. Add them in the web UI. |
-| [`identity`](#anastroctl-account-identity) | The OIDC identities that sign you in. |
 | [`token`](#anastroctl-account-token) | API tokens for scripts and CI: yours, or a service account's. |
 
 ## anastroctl account device
@@ -1776,132 +1773,6 @@ anastroctl account device connect-phone [OPTIONS]
 | --- | --- |
 | `--name <NAME>` | What to call it among your devices. Default: `"Anastro app"`. |
 | `--link` | Print the code's anastro://enroll link instead, and don't wait. |
-
-## anastroctl account session
-
-Your signed-in browsers: sign one in by its code, list, sign out.
-
-```sh
-anastroctl account session [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`approve`](#anastroctl-account-session-approve) | Sign in the browser showing this code, as you. |
-| [`list`](#anastroctl-account-session-list) | List your signed-in browsers. |
-| [`revoke`](#anastroctl-account-session-revoke) | Sign a browser out, by its session ID. |
-
-## anastroctl account session approve
-
-Sign in the browser showing this code, as you.
-
-```sh
-anastroctl account session approve [OPTIONS] <CODE>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<CODE>` | The code the web UI shows, e.g. KQ7-4MZ. |
-
-## anastroctl account session list
-
-List your signed-in browsers.
-
-```sh
-anastroctl account session list [OPTIONS]
-```
-
-## anastroctl account session revoke
-
-Sign a browser out, by its session ID.
-
-```sh
-anastroctl account session revoke [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl account passkey
-
-Your passkeys: list, rename, delete. Add them in the web UI.
-
-```sh
-anastroctl account passkey [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-account-passkey-list) | List your passkeys. |
-| [`rename`](#anastroctl-account-passkey-rename) | Rename one, by its ID. |
-| [`delete`](#anastroctl-account-passkey-delete) | Delete one, by its ID. |
-
-## anastroctl account passkey list
-
-List your passkeys.
-
-```sh
-anastroctl account passkey list [OPTIONS]
-```
-
-## anastroctl account passkey rename
-
-Rename one, by its ID.
-
-```sh
-anastroctl account passkey rename [OPTIONS] <ID> <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-| `<NAME>` |  |
-
-## anastroctl account passkey delete
-
-Delete one, by its ID.
-
-```sh
-anastroctl account passkey delete [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
-
-## anastroctl account identity
-
-The OIDC identities that sign you in.
-
-```sh
-anastroctl account identity [OPTIONS] <COMMAND>
-```
-
-| Command | Description |
-| --- | --- |
-| [`list`](#anastroctl-account-identity-list) | List your linked OIDC identities. |
-| [`unlink`](#anastroctl-account-identity-unlink) | Unlink one, by its ID. |
-
-## anastroctl account identity list
-
-List your linked OIDC identities.
-
-```sh
-anastroctl account identity list [OPTIONS]
-```
-
-## anastroctl account identity unlink
-
-Unlink one, by its ID.
-
-```sh
-anastroctl account identity unlink [OPTIONS] <ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ID>` |  |
 
 ## anastroctl account token
 

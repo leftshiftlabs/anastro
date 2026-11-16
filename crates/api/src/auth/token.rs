@@ -43,18 +43,12 @@ pub async fn service_account(
 /// The API-token scope for every `GET` operation.
 pub const READ_SCOPE: &str = "read";
 
-/// The principal a live API token is, narrowed by it, and its issue time.
-/// A project-scoped token holds no cluster role.
+/// The principal a live API token is, narrowed by it. A project-scoped
+/// token holds no cluster role.
 pub(crate) async fn api_token(
     db: &Db,
     token: &str,
-) -> Result<
-    Option<(
-        super::Principal,
-        Option<(&'static str, time::OffsetDateTime)>,
-    )>,
-    anastro_db::Error,
-> {
+) -> Result<Option<super::Principal>, anastro_db::Error> {
     use anastro_db::api_tokens::{self, Bearer};
     let Some(t) = api_tokens::identify(db, token).await? else {
         return Ok(None);
@@ -86,7 +80,7 @@ pub(crate) async fn api_token(
             service_token: None,
         },
     };
-    Ok(Some((principal, Some(("api_token", t.created_at)))))
+    Ok(Some(principal))
 }
 
 #[cfg(test)]

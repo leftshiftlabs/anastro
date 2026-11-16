@@ -46,7 +46,7 @@ const specs: [string, string][] = [
   ],
   [
     "Access",
-    "Passkeys, OIDC or Cloudflare Access for people, approved device keys for the CLI, projects with roles, and an audit log.",
+    "Approved device keys for people, the web UI opened through them, projects with roles, and an audit log.",
   ],
   [
     "Network",

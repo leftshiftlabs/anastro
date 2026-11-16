@@ -209,7 +209,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: orgs::OrgCmd,
     },
-    /// Your devices, signed-in browsers, passkeys, identities and API tokens.
+    /// Your devices and API tokens.
     Account {
         #[command(subcommand)]
         cmd: AccountCmd,
@@ -261,24 +261,6 @@ enum AccountCmd {
     Device {
         #[command(subcommand)]
         cmd: DeviceCmd,
-    },
-    /// Your signed-in browsers: sign one in by its code, list, sign out (§18.2).
-    #[command(alias = "sessions")]
-    Session {
-        #[command(subcommand)]
-        cmd: SessionCmd,
-    },
-    /// Your passkeys: list, rename, delete. Add them in the web UI (§18.2).
-    #[command(alias = "passkeys")]
-    Passkey {
-        #[command(subcommand)]
-        cmd: PasskeyCmd,
-    },
-    /// The OIDC identities that sign you in (§18.2).
-    #[command(alias = "identities")]
-    Identity {
-        #[command(subcommand)]
-        cmd: IdentityCmd,
     },
     /// API tokens for scripts and CI: yours, or a service account's (§18.2).
     #[command(alias = "tokens")]
@@ -715,32 +697,6 @@ enum DeviceCmd {
 }
 
 #[derive(Subcommand)]
-enum SessionCmd {
-    /// Sign in the browser showing this code, as you.
-    Approve {
-        /// The code the web UI shows, e.g. KQ7-4MZ.
-        code: String,
-    },
-    /// List your signed-in browsers.
-    #[command(alias = "ls")]
-    List,
-    /// Sign a browser out, by its session ID.
-    Revoke { id: String },
-}
-
-#[derive(Subcommand)]
-enum PasskeyCmd {
-    /// List your passkeys.
-    #[command(alias = "ls")]
-    List,
-    /// Rename one, by its ID.
-    Rename { id: String, name: String },
-    /// Delete one, by its ID.
-    #[command(alias = "rm")]
-    Delete { id: String },
-}
-
-#[derive(Subcommand)]
 enum TokenCmd {
     /// Make a token; prints it, once.
     Create {
@@ -781,15 +737,6 @@ struct TokenOwnerArgs {
     /// The service account's project, if it belongs to one.
     #[arg(long, requires = "service_account")]
     sa_project: Option<String>,
-}
-
-#[derive(Subcommand)]
-enum IdentityCmd {
-    /// List your linked OIDC identities.
-    #[command(alias = "ls")]
-    List,
-    /// Unlink one, by its ID.
-    Unlink { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1203,20 +1150,6 @@ async fn account(ctx: &Ctx, session: &Session, cmd: AccountCmd) -> anyhow::Resul
                 };
                 auth::connect_phone(session, &context, &name, link).await
             }
-        },
-        AccountCmd::Session { cmd } => match cmd {
-            SessionCmd::Approve { code } => auth::approve_session(session, &code).await,
-            SessionCmd::List => auth::list_sessions(session).await,
-            SessionCmd::Revoke { id } => auth::revoke_session(session, &id).await,
-        },
-        AccountCmd::Passkey { cmd } => match cmd {
-            PasskeyCmd::List => auth::list_passkeys(session).await,
-            PasskeyCmd::Rename { id, name } => auth::rename_passkey(session, &id, &name).await,
-            PasskeyCmd::Delete { id } => auth::remove_passkey(session, &id).await,
-        },
-        AccountCmd::Identity { cmd } => match cmd {
-            IdentityCmd::List => auth::list_identities(session).await,
-            IdentityCmd::Unlink { id } => auth::unlink_identity(session, &id).await,
         },
         AccountCmd::Token { cmd } => {
             let org = ctx.org();
