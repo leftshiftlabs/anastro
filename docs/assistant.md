@@ -241,10 +241,12 @@ The person chooses the assistant's model, as they choose a thread's (§14.6), fr
 | `run_model`, `run_effort`, `run_fast` | Background runs | Unset: the same as `model` |
 | A schedule's `model` (§4.1) | That timer's runs | Unset: `run_model` |
 
+Any model the org's accounts serve may be chosen; there is no separate allowlist for assistants, and the daily budget (§6.6) is the cost control.
+
 - **A cheaper model for background work.** Most runs are check-ins that end in silence, so `run_model` lets the person pay less for them than for the conversation: a small model for the `checkin` schedule, say, and a strong one for the home thread and the morning brief. The settings page shows each with its tokens over the last week from `inference.usage`, so the choice is informed.
 - **Changing it.** A new `model` switches the home thread as a message with `model` does (§14.6): its next model call uses it. Runs read the settings when they start, so a run at work keeps its model. A model change is an audited setting like the rest (§18.7).
 - **Which account.** As for any thread, `apid` picks the account from the model (§14.9); when several of the org's accounts serve it, the person may pin one (`account`). A run never picks a model or account itself.
-- **A model that goes away.** If the gateway refuses the model (its account removed, `revoked`, or no longer serving it), the run fails, and the dispatcher sends one `normal` notice saying so with a link to the setting; until the person changes it, runs use the org's default model rather than stopping. A `limited` account pauses runs instead (§6.6).
+- **A model that goes away.** If the gateway refuses the model (its account removed, `revoked`, or no longer serving it), the run fails and background runs **pause** (`status: model_unavailable`): the run's inbox rows go back to `pending`, events and timers keep queueing, and the dispatcher sends one `normal` notice saying so with a link to the setting. Choosing a model resumes them, and the next run takes everything queued meanwhile. Runs never fall back to another model on their own. The home thread fails as any thread whose model is refused does (§14.9), until the person picks another. A `limited` account pauses runs the same way, until its reset (§6.6).
 - **Threads it starts** don't inherit the assistant's model: they get the model the person named in their request or grant, else the project's default, as a thread started from the UI does. The assistant can pick another with `agent_models`, as a sub-agent's parent does (§14.16), when the person asked it to.
 
 ## 7. Outbox
@@ -366,6 +368,7 @@ Migration 0097, schema `assistant`: `assistants`, `inbox`, `timers`, `watches`, 
 | The person loses access to a project | Its events are dropped at claim time (§3.3); running threads in it pause as any thread does (§18.6) |
 | A run loops (notifies, sets timers, wakes itself) | The per-run notify cap, the timer limits and the daily budget each stop it; a run started by a timer the same run set within 15 minutes is refused |
 | The inference account is limited | Runs wait as threads do (`limit_recovery`); events keep queueing; the brief says it was paused |
+| The chosen model is no longer served | Background runs pause until the person picks another; events keep queueing; one notice (§6.7) |
 
 ## 13. Decisions
 
@@ -378,7 +381,7 @@ Migration 0097, schema `assistant`: `assistants`, `inbox`, `timers`, `watches`, 
 | **D5** | Which projects it reaches | **Decided:** an opt-in list, starting with the person's one-off project (§6.2) |
 | **D6** | May it steer and message threads of other people the person can edit | **Decided:** yes, any thread the person could steer, marked `sent_by: assistant:<person>` (§6.2) |
 | **D7** | What it may do when woken by an event or timer | **Decided:** dots-style. Proactive runs are read-only; follow-ups the person asked for carry a confirmed, scoped grant (§6.3) |
-| **D8** | Budget unit: tokens, cost, or runs a day; which model and account | **Decided:** tokens a day per assistant. The person chooses the model (and effort, fast mode), with a separate optional one for background runs and per schedule (§6.7) |
+| **D8** | Budget unit: tokens, cost, or runs a day; which model and account | **Decided:** tokens a day per assistant. The person chooses any model the org serves (and effort, fast mode), with optional overrides for background runs and per schedule; an unavailable model pauses runs; threads it starts use the request's model, else the project's default (§6.7) |
 | **D9** | Whether `high` notices break quiet hours | **Decided:** only `high` notices do, and the person can turn that off; approvals and questions wait until morning |
 | **D10** | First out-of-app channel after push: email, Slack, or SMS | **Decided:** none in v1; revisit once push is in use |
 | **D11** | Replace today's per-thread "finished/failed/approval" notifications with the assistant's, or keep both | **Decided:** keep both in v1; offer "let the assistant decide" once notices prove useful |
