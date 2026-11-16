@@ -20,6 +20,8 @@ mod launch_url;
 #[cfg(any(mobile, test))]
 mod lifecycle;
 #[cfg(desktop)]
+pub mod mcp;
+#[cfg(desktop)]
 mod notify;
 
 #[cfg(mobile)]

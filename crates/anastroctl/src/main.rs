@@ -1644,7 +1644,7 @@ mod tests {
     #[test]
     fn the_command_tree_is_sound() {
         super::command().debug_assert();
-        assert_eq!(super::command().get_subcommands().count(), 14);
+        assert_eq!(super::command().get_subcommands().count(), 15);
     }
 
     #[test]

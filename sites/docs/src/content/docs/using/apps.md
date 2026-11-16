@@ -28,6 +28,9 @@ The desktop app shares `anastroctl`'s client file and device key. If you are alr
 with the CLI, select that cluster in the app. Otherwise, use a pairing link from a signed-in
 browser. The app handles the `anastro://enroll` link and saves the cluster in its client file.
 
+The desktop app is also an MCP server for clients such as Claude Code: point them at its
+binary with `mcp serve` (see [MCP server](/using/mcp/#from-the-desktop-app)).
+
 Native notifications can open the thread that finished, failed or needs input. Enable them in
 **Settings → Notifications**. The desktop tray also shows cluster connection and waiting work.
 

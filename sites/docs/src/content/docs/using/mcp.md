@@ -31,6 +31,30 @@ Clients configured with JSON take the same command:
 With several clusters, choose one with `--context`, or `ANASTRO_CONTEXT` in the client's
 environment.
 
+### From the desktop app
+
+Without `anastroctl`, point the client at the [desktop app](/using/apps/)'s binary instead:
+`mcp serve` runs the same server, with no window, as the device the app signs in as and the
+cluster it last showed (or `ANASTRO_CONTEXT`). On macOS:
+
+```sh
+claude mcp add anastro -- /Applications/Anastro.app/Contents/MacOS/anastro mcp serve
+```
+
+```json
+{
+  "mcpServers": {
+    "anastro": {
+      "command": "/Applications/Anastro.app/Contents/MacOS/anastro",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
+```
+
+On Linux and Windows, use the installed `anastro` binary's path. If the app isn't signed in to a
+cluster, the command prints why and exits, and the client shows the server as failed.
+
 ## What it can do
 
 - The tools are the API's project, thread and machine operations: `get_project`,
