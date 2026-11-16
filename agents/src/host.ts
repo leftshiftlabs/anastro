@@ -45,7 +45,7 @@ import { gatewayProvider, providerId, threadPayload, type Dialect, type GatewayM
 import { PostgresStorage, type Fence } from "./storage";
 import { listTools, MCP_TOOLS_TTL_MS, mcpTools, toolsKey } from "./mcp";
 import { answer, BadAnswer, pendingQuestions, QuestionConflict, questionTools, QuestionsDoc, type Question, type QuestionsState } from "./questions";
-import { machineTools, MACHINES_PROMPT, type ThreadInfo, type ToolDeps } from "./tools";
+import { machineTools, MACHINES_PROMPT, reposPrompt, type ThreadInfo, type ToolDeps } from "./tools";
 import { BROWSER_PROMPT, Browsers, browserTools } from "./browser";
 import { HTML_PROMPT, htmlTools } from "./html";
 import type { Socket } from "./cdp";
@@ -229,6 +229,8 @@ class OpenSession {
   /** The MCP tools installed (§19.9), and when they were last asked for. */
   mcpKey = "";
   mcpAt = 0;
+  /** Each project's GitHub repositories, refreshed with the MCP tools. */
+  repos = new Map<string, { repo: string; write: boolean }[]>();
 
   constructor(
     readonly id: string,
@@ -394,7 +396,16 @@ export class Host {
     registry.install(subagentTools(deps));
     registry.install(notesTools(deps));
     registry.install(
-      defineExtension({ name: "anastro", sections: [section("anastro", () => `${MACHINES_PROMPT}\n\n${BROWSER_PROMPT}\n\n${HTML_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false })] }),
+      defineExtension({
+        name: "anastro",
+        sections: [
+          section("anastro", () => `${MACHINES_PROMPT}\n\n${BROWSER_PROMPT}\n\n${HTML_PROMPT}\n\n${SUBAGENTS_PROMPT}`, { tag: false }),
+          section("anastro-repos", (input) => {
+            const project = deps.thread(input.conversationId)?.project;
+            return project === undefined ? undefined : reposPrompt(session.repos.get(project));
+          }, { tag: false }),
+        ],
+      }),
     );
     // A thread in fast mode asks for priority processing, and a Claude thread for its effort; the gateway puts
     // them as the provider takes them (§17.3).
@@ -466,6 +477,13 @@ export class Host {
     if (!force && Date.now() - session.mcpAt < MCP_TOOLS_TTL_MS) return;
     session.mcpAt = Date.now();
     const threads = [...session.threads.values()].filter((r) => r.status !== "archived");
+    const projects = [...new Set(threads.map((r) => r.project_id))];
+    const repos = await this.opts.sql<{ project_id: string; repo: string; write: boolean }[]>`
+      select r.project_id, r.repo, r.write from integrations.project_repos r
+        join integrations.github_installations i on i.id = r.installation_id
+        where r.project_id = any(${projects}::uuid[]) and i.removed_at is null and i.suspended_at is null
+        order by r.repo`;
+    session.repos = new Map(projects.map((p) => [p, repos.filter((r) => r.project_id === p).map(({ repo, write }) => ({ repo, write }))]));
     const list = await listTools(threads.map((r) => ({ thread: r.thread_id, cluster: this.opts.cluster(r.thread_id) })));
     const key = toolsKey(list);
     if (key === session.mcpKey) return;

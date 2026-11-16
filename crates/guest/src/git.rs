@@ -95,6 +95,11 @@ pub async fn run(op: &str, args: &[String]) -> anyhow::Result<()> {
             }
             let remote = repo
                 .unwrap_or(git_text(&["config", "--get", "remote.origin.url"]).unwrap_or_default());
+            if remote.trim().is_empty() {
+                bail!(
+                    "gh needs a repository to get credentials for: run it inside a clone of one of the project's repositories, or pass --repo owner/name"
+                );
+            }
             let repo = repository(&remote)?;
             let request = GitCredentialRequest {
                 protocol: "https".into(),

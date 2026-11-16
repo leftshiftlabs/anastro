@@ -1446,8 +1446,15 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       const thread = crypto.randomUUID();
       const codex = "00000000-0000-7000-8000-0000000000c0";
       const claude = "00000000-0000-7000-8000-0000000000a0";
+      const org = crypto.randomUUID();
+      const project = crypto.randomUUID();
+      await db.sql`insert into auth.orgs(id,name) values(${org},${org})`;
+      await db.sql`insert into auth.projects(id,org_id,name) values(${project},${org},'repos')`;
+      await db.sql`insert into integrations.github_installations(id,org_id,account_login,account_type) values(7,${org},'acme','Organization'),(8,${org},'gone','Organization')`;
+      await db.sql`update integrations.github_installations set removed_at = now() where id = 8`;
+      await db.sql`insert into integrations.project_repos(project_id,repo,installation_id,write) values(${project},'acme/app',7,true),(${project},'gone/old',8,false)`;
       const h = host(new FakeAnastrod(), new Map(), { provider: undefined, gateway: `http://127.0.0.1:${port}/v1/inference` });
-      await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi", model: "gpt-5.5", dialect: "responses", account: codex });
+      await h.create({ thread_id: thread, project_id: project, access: "full", message: "hi", model: "gpt-5.5", dialect: "responses", account: codex });
       await settled(h, thread);
       await h.submit(thread, { message: "again", mode: "queue", effort: "high" });
       await until(async () => (requests.length === 2 ? true : undefined), "the second request");
@@ -1467,6 +1474,10 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
       // The system prompt, then the message.
       const input = first!.body.input as { role?: string; type?: string }[];
       expect(input[0]!.role).toBe("developer");
+      // The project's repositories, so the agent clones them without asking; not one whose installation went.
+      const system = JSON.stringify(input[0]);
+      expect(system).toContain("acme/app (read and write)");
+      expect(system).not.toContain("gone/old");
       expect(input.at(-1)).toMatchObject({ role: "user" });
       // The next turn replays the reasoning item, encrypted content and all, as `store: false` needs.
       expect(second!.body.reasoning).toMatchObject({ effort: "high" });

@@ -462,6 +462,18 @@ export function machineTools(deps: ToolDeps): Extension {
   return defineExtension({ name: "anastro-machines", tools: tools as never });
 }
 
+/** The project's GitHub repositories, for the system prompt, so the agent clones them without asking. */
+export function reposPrompt(repos: { repo: string; write: boolean }[] | undefined): string | undefined {
+  if (!repos?.length) return undefined;
+  const list = repos.map((r) => `${r.repo} (${r.write ? "read and write" : "read only"})`).join(", ");
+  return (
+    `This project's GitHub repositories: ${list}. When a request is about the project's code, use these rather than ` +
+    "asking for a URL. Clone into a machine with `git clone https://github.com/<owner>/<name>.git`: git and gh get " +
+    "credentials for these repositories on their own, so don't look for or ask for a token. Run gh inside a clone, " +
+    "or pass `--repo <owner>/<name>`. ANASTRO_GIT_SLUG is the default branch slug, not a repository."
+  );
+}
+
 /** The system prompt section that tells the agent how to treat machines (§14.3). */
 export const MACHINES_PROMPT =
   "You work on machines: sandboxes with their own workspace. A new thread has none; create one with " +
