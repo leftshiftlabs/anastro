@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use anastro_db::api_tokens::Owner;
+use anastro_db::api_keys::Owner;
 use anastro_db::auth::Identity;
 
 use super::{Principal, Resource, resource};
@@ -83,11 +83,9 @@ async fn principal_is_current(app: &AppState, principal: &Principal) -> Result<b
         .as_ref()
         .expect("live authorization checked the database");
     match principal {
-        Principal::User {
-            id, device, token, ..
-        } => {
-            if let Some(token) = token {
-                return anastro_db::api_tokens::is_live(db, token.id, Owner::User(*id)).await;
+        Principal::User { id, device, key, .. } => {
+            if let Some(key) = key {
+                return anastro_db::api_keys::is_live(db, key.id, Owner::User(*id)).await;
             }
             Ok(matches!(
                 anastro_db::auth::identify(db, device).await?,
@@ -99,8 +97,7 @@ async fn principal_is_current(app: &AppState, principal: &Principal) -> Result<b
             org,
             project,
             role,
-            token,
-            service_token,
+            key,
             ..
         } => {
             let Some(current) = anastro_db::orgs::get_service_account(db, *id).await? else {
@@ -113,16 +110,11 @@ async fn principal_is_current(app: &AppState, principal: &Principal) -> Result<b
             {
                 return Ok(false);
             }
-            match token {
-                Some(token) => {
-                    anastro_db::api_tokens::is_live(db, token.id, Owner::ServiceAccount(*id)).await
+            match key {
+                Some(key) => {
+                    anastro_db::api_keys::is_live(db, key.id, Owner::ServiceAccount(*id)).await
                 }
-                None => match service_token {
-                    Some(hash) => Ok(anastro_db::orgs::service_account_for_token(db, hash)
-                        .await?
-                        .is_some_and(|account| account.id == *id)),
-                    None => Ok(false),
-                },
+                None => Ok(false),
             }
         }
         Principal::Thread {
@@ -168,7 +160,7 @@ mod tests {
             name: "alice".into(),
             cluster_role: None,
             device: "unreachable-device".into(),
-            token: None,
+            key: None,
         };
         let resource = Resource {
             kind: Kind::Project,

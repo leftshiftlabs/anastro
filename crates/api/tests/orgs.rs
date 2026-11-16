@@ -14,9 +14,16 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
-enum As<'a> {
+enum As {
+    /// An iroh peer: a device, or an API key.
     Device(EndpointId),
-    Token(&'a str),
+}
+
+/// A key-registration body for a fresh key pair, and the key as a peer.
+fn key_body(mut body: Value) -> (Value, As) {
+    let key = SecretKey::generate().public();
+    body["endpoint_id"] = json!(key.to_string());
+    (body, As::Device(key))
 }
 
 struct Api(Router);
@@ -34,7 +41,7 @@ impl Api {
 
     async fn call(
         &self,
-        who: As<'_>,
+        who: As,
         method: Method,
         path: &str,
         body: Option<Value>,
@@ -43,28 +50,24 @@ impl Api {
         if body.is_some() {
             req = req.header("content-type", "application/json");
         }
-        if let As::Token(t) = who {
-            req = req.header("authorization", format!("Bearer {t}"));
-        }
         let mut req = req
             .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
             .unwrap();
-        if let As::Device(id) = who {
-            req.extensions_mut().insert(Peer(id));
-        }
+        let As::Device(id) = who;
+        req.extensions_mut().insert(Peer(id));
         let res = self.0.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    async fn get(&self, who: As<'_>, path: &str) -> (StatusCode, Value) {
+    async fn get(&self, who: As, path: &str) -> (StatusCode, Value) {
         self.call(who, Method::GET, path, None).await
     }
 }
 
 /// A user with one device, and that device's key.
-async fn user(pool: &PgPool, name: &str, cluster_role: Option<&str>) -> (Uuid, As<'static>) {
+async fn user(pool: &PgPool, name: &str, cluster_role: Option<&str>) -> (Uuid, As) {
     let key = SecretKey::generate().public();
     let mut tx = pool.begin().await.unwrap();
     let id = anastro_db::auth::create_user(&mut tx, name, cluster_role)
@@ -569,7 +572,7 @@ async fn projects_keep_display_names_in_step_with_their_names(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn service_accounts_use_short_lived_tokens(pool: PgPool) {
+async fn service_accounts_act_with_api_keys(pool: PgPool) {
     let api = Api::new(pool.clone());
     let (_, alice) = user(&pool, "alice", None).await;
     let (_, bob) = user(&pool, "bob", None).await;
@@ -599,10 +602,10 @@ async fn service_accounts_use_short_lived_tokens(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::CREATED);
     let sa = sa["id"].as_str().unwrap().to_owned();
-    let tokens = format!("/v1/service-accounts/{sa}/tokens");
+    let keys = format!("/v1/service-accounts/{sa}/api-keys");
 
     assert_eq!(
-        api.call(bob, Method::POST, &tokens, Some(json!({})))
+        api.call(bob, Method::POST, &keys, Some(key_body(json!({ "ttl_seconds": 600 })).0))
             .await
             .0,
         StatusCode::FORBIDDEN
@@ -611,24 +614,16 @@ async fn service_accounts_use_short_lived_tokens(pool: PgPool) {
         api.call(
             alice,
             Method::POST,
-            &tokens,
-            Some(json!({ "ttl_seconds": 1 << 20 }))
+            &keys,
+            Some(key_body(json!({ "ttl_seconds": 91 * 86400 })).0)
         )
         .await
         .0,
         StatusCode::BAD_REQUEST
     );
-    let (status, minted) = api
-        .call(
-            alice,
-            Method::POST,
-            &tokens,
-            Some(json!({ "ttl_seconds": 600 })),
-        )
-        .await;
+    let (body, ci) = key_body(json!({ "ttl_seconds": 600 }));
+    let (status, _) = api.call(alice, Method::POST, &keys, Some(body)).await;
     assert_eq!(status, StatusCode::CREATED);
-    let token = minted["token"].as_str().unwrap().to_owned();
-    let ci = As::Token(&token);
 
     let (_, me) = api.get(ci, "/v1/auth/whoami").await;
     assert_eq!(me["kind"], "service_account");
@@ -646,9 +641,11 @@ async fn service_accounts_use_short_lived_tokens(pool: PgPool) {
         "a viewer can't delete"
     );
     assert_eq!(
-        api.call(ci, Method::POST, &tokens, Some(json!({}))).await.0,
+        api.call(ci, Method::POST, &keys, Some(key_body(json!({ "ttl_seconds": 600 })).0))
+            .await
+            .0,
         StatusCode::FORBIDDEN,
-        "a service account can't mint itself tokens"
+        "a service account can't give itself keys"
     );
     assert_eq!(
         api.call(
@@ -661,12 +658,10 @@ async fn service_accounts_use_short_lived_tokens(pool: PgPool) {
         .0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        api.get(As::Token("anastro_sat_forged"), "/v1/auth/whoami")
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
+    let (_, stranger) = api
+        .get(As::Device(SecretKey::generate().public()), "/v1/auth/whoami")
+        .await;
+    assert_eq!(stranger["kind"], "anonymous");
 
     let (_, listed) = api.get(alice, "/v1/orgs/acme/service-accounts").await;
     assert_eq!(names(&listed), ["ci"]);
@@ -674,17 +669,14 @@ async fn service_accounts_use_short_lived_tokens(pool: PgPool) {
         api.call(
             alice,
             Method::POST,
-            &format!("/v1/service-accounts/{sa}/revoke-tokens"),
+            &format!("/v1/service-accounts/{sa}/revoke-keys"),
             None
         )
         .await
         .0,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        api.get(ci, "/v1/auth/whoami").await.0,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(api.get(ci, "/v1/auth/whoami").await.1["kind"], "anonymous");
     assert_eq!(
         api.call(
             alice,
@@ -724,62 +716,51 @@ async fn service_account_credentials_respect_issuer_role_ceiling(pool: PgPool) {
     };
 
     let owner_sa = service_account(&db, org.id, None, "owner-bot", "owner", owner_id).await;
-    let owner_short = format!("/v1/service-accounts/{}/tokens", owner_sa.id);
-    let owner_api = format!("/v1/service-accounts/{}/api-tokens", owner_sa.id);
+    let owner_api = format!("/v1/service-accounts/{}/api-keys", owner_sa.id);
 
     assert_eq!(
-        api.call(admin, Method::POST, &owner_short, Some(json!({})))
-            .await
-            .0,
+        api.call(
+            admin,
+            Method::POST,
+            &owner_api,
+            Some(key_body(json!({ "ttl_seconds": 600 })).0),
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN,
-        "an org admin cannot mint an org owner's short token"
+        "an org admin cannot give an org owner an API key"
     );
     assert_eq!(
         api.call(
             admin,
             Method::POST,
             &owner_api,
-            Some(json!({ "ttl_seconds": 600 })),
+            Some(key_body(json!({ "ttl_seconds": 600, "projects": [project.id] })).0),
         )
         .await
         .0,
         StatusCode::FORBIDDEN,
-        "an org admin cannot mint an org owner's API token"
+        "narrowing the owner key to a project cannot bypass the org-role ceiling"
     );
     assert_eq!(
         api.call(
-            admin,
+            cluster_admin,
             Method::POST,
             &owner_api,
-            Some(json!({ "ttl_seconds": 600, "projects": [project.id] })),
+            Some(key_body(json!({ "ttl_seconds": 600 })).0)
         )
         .await
         .0,
         StatusCode::FORBIDDEN,
-        "narrowing the owner token to a project cannot bypass the org-role ceiling"
+        "a cluster role alone grants no access inside an org"
     );
-    for path in [&owner_short, &owner_api] {
-        let body = path
-            .ends_with("api-tokens")
-            .then(|| json!({ "ttl_seconds": 600 }));
-        assert_eq!(
-            api.call(cluster_admin, Method::POST, path, body).await.0,
-            StatusCode::FORBIDDEN,
-            "a cluster role alone grants no access inside an org"
-        );
-    }
 
-    let (status, owner_token) = api
-        .call(owner, Method::POST, &owner_short, Some(json!({})))
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert!(owner_token["token"].as_str().is_some());
     let (status, owner_api_token) = api
         .call(
             owner,
             Method::POST,
             &owner_api,
-            Some(json!({ "ttl_seconds": 600, "projects": [project.id] })),
+            Some(key_body(json!({ "ttl_seconds": 600, "projects": [project.id] })).0),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -794,13 +775,13 @@ async fn service_account_credentials_respect_issuer_role_ceiling(pool: PgPool) {
         .await
         .0,
         StatusCode::FORBIDDEN,
-        "an admin cannot rotate an owner's API token"
+        "an admin cannot rotate an owner's API key"
     );
     assert_eq!(
         api.call(
             admin,
             Method::POST,
-            &format!("/v1/service-accounts/{}/revoke-tokens", owner_sa.id),
+            &format!("/v1/service-accounts/{}/revoke-keys", owner_sa.id),
             None,
         )
         .await
@@ -818,13 +799,13 @@ async fn service_account_credentials_respect_issuer_role_ceiling(pool: PgPool) {
         .await
         .0,
         StatusCode::NO_CONTENT,
-        "the owner can rotate the owner's API token"
+        "the owner can rotate the owner's API key"
     );
     assert_eq!(
         api.call(
             owner,
             Method::POST,
-            &format!("/v1/service-accounts/{}/revoke-tokens", owner_sa.id),
+            &format!("/v1/service-accounts/{}/revoke-keys", owner_sa.id),
             None,
         )
         .await
@@ -835,27 +816,19 @@ async fn service_account_credentials_respect_issuer_role_ceiling(pool: PgPool) {
 
     for (name, role) in [("admin-bot", "admin"), ("viewer-bot", "viewer")] {
         let sa = service_account(&db, org.id, None, name, role, owner_id).await;
-        let short = format!("/v1/service-accounts/{}/tokens", sa.id);
-        let api_tokens = format!("/v1/service-accounts/{}/api-tokens", sa.id);
-        assert_eq!(
-            api.call(admin, Method::POST, &short, Some(json!({})))
-                .await
-                .0,
-            StatusCode::CREATED,
-            "an admin can mint a {role} account's short token"
-        );
+        let api_tokens = format!("/v1/service-accounts/{}/api-keys", sa.id);
         let (status, api_token) = api
             .call(
                 admin,
                 Method::POST,
                 &api_tokens,
-                Some(json!({ "ttl_seconds": 600 })),
+                Some(key_body(json!({ "ttl_seconds": 600 })).0),
             )
             .await;
         assert_eq!(
             status,
             StatusCode::CREATED,
-            "an admin can mint a {role} account's API token"
+            "an admin can give a {role} account an API key"
         );
         if role == "admin" {
             assert_eq!(
@@ -868,7 +841,7 @@ async fn service_account_credentials_respect_issuer_role_ceiling(pool: PgPool) {
                 .await
                 .0,
                 StatusCode::NO_CONTENT,
-                "an admin can rotate an equal-role account's API token"
+                "an admin can rotate an equal-role account's API key"
             );
         }
     }
@@ -882,11 +855,16 @@ async fn service_account_credentials_respect_issuer_role_ceiling(pool: PgPool) {
         owner_id,
     )
     .await;
-    let project_owner_short = format!("/v1/service-accounts/{}/tokens", project_owner.id);
+    let project_owner_keys = format!("/v1/service-accounts/{}/api-keys", project_owner.id);
     assert_eq!(
-        api.call(admin, Method::POST, &project_owner_short, Some(json!({})),)
-            .await
-            .0,
+        api.call(
+            admin,
+            Method::POST,
+            &project_owner_keys,
+            Some(key_body(json!({ "ttl_seconds": 600 })).0)
+        )
+        .await
+        .0,
         StatusCode::CREATED,
         "an org admin is an effective project owner"
     );
@@ -1066,7 +1044,7 @@ async fn machines_resolve_to_their_project(pool: PgPool) {
         name: "u".into(),
         cluster_role: None,
         device: "d".into(),
-        token: None,
+        key: None,
     };
     let key = machine.to_string();
     let (_, access) =

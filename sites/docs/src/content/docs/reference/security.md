@@ -187,8 +187,8 @@ resource and its org and project, then let Cedar decide.
   the Cedar policies in `api/policies/`. An operation without `x-roles` fails the build, so access
   is denied by default.
 - Org owners and admins act as owners of every project in their org.
-- Hand-written rules add what roles can't say: sensitive actions need a fresh sign-in, a service
-  account can't mint its own tokens, and API tokens can't make credentials.
+- Hand-written rules add what roles can't say: sensitive actions need a device key, a service
+  account can't give itself keys, and API keys can't make credentials.
 - A thread acts as the user who started it, never with more than that user's project role, and
   can't approve its own actions, manage devices or call admin operations. Another editor can take
   it over, revoking its tokens.

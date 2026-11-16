@@ -839,30 +839,30 @@ impl Default for Ui {
     }
 }
 
-/// Web sign-in (§18.2, §18.9).
+/// Credentials (§18.2, §18.9).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Auth {
-    /// The longest an API token may last (§18.4).
-    #[serde(default = "default_api_token_max_ttl")]
-    pub api_token_max_ttl: String,
+    /// The longest an API key may last (§18.4).
+    #[serde(default = "default_api_key_max_ttl")]
+    pub api_key_max_ttl: String,
 }
 
-fn default_api_token_max_ttl() -> String {
+fn default_api_key_max_ttl() -> String {
     "90d".into()
 }
 
 impl Default for Auth {
     fn default() -> Self {
         Self {
-            api_token_max_ttl: default_api_token_max_ttl(),
+            api_key_max_ttl: default_api_key_max_ttl(),
         }
     }
 }
 
 impl Auth {
-    pub fn api_token_max_ttl(&self) -> std::time::Duration {
-        humantime::parse_duration(&self.api_token_max_ttl)
+    pub fn api_key_max_ttl(&self) -> std::time::Duration {
+        humantime::parse_duration(&self.api_key_max_ttl)
             .unwrap_or(std::time::Duration::from_secs(90 * 86400))
     }
 }

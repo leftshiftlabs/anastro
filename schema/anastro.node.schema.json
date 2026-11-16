@@ -183,7 +183,7 @@
     "auth": {
       "$ref": "#/$defs/Auth",
       "default": {
-        "api_token_max_ttl": "90d"
+        "api_key_max_ttl": "90d"
       }
     },
     "integrations": {
@@ -1214,11 +1214,11 @@
       "additionalProperties": false
     },
     "Auth": {
-      "description": "Web sign-in (§18.2, §18.9).",
+      "description": "Credentials (§18.2, §18.9).",
       "type": "object",
       "properties": {
-        "api_token_max_ttl": {
-          "description": "The longest an API token may last (§18.4).",
+        "api_key_max_ttl": {
+          "description": "The longest an API key may last (§18.4).",
           "type": "string",
           "default": "90d"
         }

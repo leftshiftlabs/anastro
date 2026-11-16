@@ -25,6 +25,7 @@ These work with every command. Each command's own options are listed under it.
 | `--anastroconfig <ANASTROCONFIG>` | Client file listing clusters and their nodes. Env: `ANASTROCONFIG`. |
 | `--context <CONTEXT>` | Context in the client file (default: its `current`). Env: `ANASTRO_CONTEXT`. |
 | `--org <ORG>` | The org to act in (default: the context's `org`, else your personal org), by name or ID. Env: `ANASTRO_ORG`. |
+| `--key-file <KEY_FILE>` | Act as the API key in this file instead of this device. Or put the key itself in `ANASTRO_KEY`. Env: `ANASTRO_KEY_FILE`. |
 
 ## Commands
 
@@ -37,7 +38,7 @@ These work with every command. Each command's own options are listed under it.
 | [`machine`](#anastroctl-machine) | Machines: sandboxes with their own workspace. |
 | [`project`](#anastroctl-project) | Projects in the current org: members, repositories, secrets, notes. |
 | [`org`](#anastroctl-org) | Orgs you belong to, and the current one: members, invites, service accounts. |
-| [`account`](#anastroctl-account) | Your devices and API tokens. |
+| [`account`](#anastroctl-account) | Your devices and API keys. |
 | [`inference`](#anastroctl-inference) | Inference accounts, gateway tokens and the local gateway proxy. |
 | [`github`](#anastroctl-github) | The cluster's GitHub App, its installations, and your linked account. |
 | [`mcp`](#anastroctl-mcp) | Anastro as an MCP server for a client on this device. |
@@ -1260,7 +1261,7 @@ anastroctl org [OPTIONS] <COMMAND>
 | [`leave`](#anastroctl-org-leave) | Leave the org. |
 | [`member`](#anastroctl-org-member) | The org's members, and recovery links for them. |
 | [`invite`](#anastroctl-org-invite) | Invites to the org: make one, list them, withdraw one. |
-| [`service-account`](#anastroctl-org-service-account) | Service accounts and their short-lived tokens. |
+| [`service-account`](#anastroctl-org-service-account) | Service accounts, which act with API keys. |
 | [`git`](#anastroctl-org-git) | The org's git identity and branch policy; with flags, change them. |
 | [`1password`](#anastroctl-org-1password) | The org's 1Password connections, and your personal ones. |
 | [`audit`](#anastroctl-org-audit) | The org's audit log, newest first. |
@@ -1448,7 +1449,7 @@ anastroctl org invite delete [OPTIONS] <ID>
 
 ## anastroctl org service-account
 
-Service accounts and their short-lived tokens.
+Service accounts, which act with API keys.
 
 ```sh
 anastroctl org service-account [OPTIONS] <COMMAND>
@@ -1458,9 +1459,8 @@ anastroctl org service-account [OPTIONS] <COMMAND>
 | --- | --- |
 | [`list`](#anastroctl-org-service-account-list) | The org's service accounts, or a project's. |
 | [`create`](#anastroctl-org-service-account-create) | Create a service account in the org, or in one of its projects. |
-| [`token`](#anastroctl-org-service-account-token) | Print a short-lived token for it, for `Authorization: Bearer`. |
-| [`revoke-tokens`](#anastroctl-org-service-account-revoke-tokens) | Make every token it was issued so far stop working. |
-| [`delete`](#anastroctl-org-service-account-delete) | Delete it, and its tokens with it. |
+| [`revoke-keys`](#anastroctl-org-service-account-revoke-keys) | Make every API key it was given so far stop working. |
+| [`delete`](#anastroctl-org-service-account-delete) | Delete it, and its keys with it. |
 
 ## anastroctl org service-account list
 
@@ -1491,29 +1491,12 @@ anastroctl org service-account create [OPTIONS] --role <ROLE> <NAME>
 | `-p, --project <PROJECT>` | Belong to this project rather than the whole org. |
 | `--role <ROLE>` | An org role (owner, admin, member, viewer), or with --project a project role (owner, editor, viewer). |
 
-## anastroctl org service-account token
+## anastroctl org service-account revoke-keys
 
-Print a short-lived token for it, for `Authorization: Bearer`.
-
-```sh
-anastroctl org service-account token [OPTIONS] <NAME>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<NAME>` |  |
-
-| Option | Description |
-| --- | --- |
-| `-p, --project <PROJECT>` |  |
-| `--ttl <TTL>` | How long it lasts: 90s, 30m, 1h,... up to 24h. Default: `1h`. |
-
-## anastroctl org service-account revoke-tokens
-
-Make every token it was issued so far stop working.
+Make every API key it was given so far stop working.
 
 ```sh
-anastroctl org service-account revoke-tokens [OPTIONS] <NAME>
+anastroctl org service-account revoke-keys [OPTIONS] <NAME>
 ```
 
 | Argument | Description |
@@ -1526,7 +1509,7 @@ anastroctl org service-account revoke-tokens [OPTIONS] <NAME>
 
 ## anastroctl org service-account delete
 
-Delete it, and its tokens with it.
+Delete it, and its keys with it.
 
 ```sh
 anastroctl org service-account delete [OPTIONS] <NAME>
@@ -1677,7 +1660,7 @@ anastroctl org audit [OPTIONS]
 
 ## anastroctl account
 
-Your devices and API tokens.
+Your devices and API keys.
 
 ```sh
 anastroctl account [OPTIONS] <COMMAND>
@@ -1686,7 +1669,7 @@ anastroctl account [OPTIONS] <COMMAND>
 | Command | Description |
 | --- | --- |
 | [`device`](#anastroctl-account-device) | Your devices, and this one's identity. |
-| [`token`](#anastroctl-account-token) | API tokens for scripts and CI: yours, or a service account's. |
+| [`key`](#anastroctl-account-key) | API keys for scripts and CI: yours, or a service account's. |
 
 ## anastroctl account device
 
@@ -1777,26 +1760,26 @@ anastroctl account device connect-phone [OPTIONS]
 | `--name <NAME>` | What to call it among your devices. Default: `"Anastro app"`. |
 | `--link` | Print the code's anastro://enroll link instead, and don't wait. |
 
-## anastroctl account token
+## anastroctl account key
 
-API tokens for scripts and CI: yours, or a service account's.
+API keys for scripts and CI: yours, or a service account's.
 
 ```sh
-anastroctl account token [OPTIONS] <COMMAND>
+anastroctl account key [OPTIONS] <COMMAND>
 ```
 
 | Command | Description |
 | --- | --- |
-| [`create`](#anastroctl-account-token-create) | Make a token; prints it, once. |
-| [`list`](#anastroctl-account-token-list) | List live tokens. |
-| [`revoke`](#anastroctl-account-token-revoke) | Revoke one, by its ID. |
+| [`create`](#anastroctl-account-key-create) | Make a key pair here and register its public key; prints the secret, once. Use it with `ANASTRO_KEY` or `--key-file`. |
+| [`list`](#anastroctl-account-key-list) | List live keys. |
+| [`revoke`](#anastroctl-account-key-revoke) | Revoke one, by its ID. |
 
-## anastroctl account token create
+## anastroctl account key create
 
-Make a token; prints it, once.
+Make a key pair here and register its public key; prints the secret, once. Use it with `ANASTRO_KEY` or `--key-file`.
 
 ```sh
-anastroctl account token create [OPTIONS] --ttl <TTL>
+anastroctl account key create [OPTIONS] --ttl <TTL>
 ```
 
 | Option | Description |
@@ -1804,29 +1787,31 @@ anastroctl account token create [OPTIONS] --ttl <TTL>
 | `--name <NAME>` | What it's for. |
 | `-p, --project <PROJECTS>` | Only this project of the current org (repeat for more). |
 | `--scope <SCOPES>` | Only this operation, by ID, or `read` for every GET (repeat for more). |
-| `--ttl <TTL>` | How long it lasts (`30d`, `12h`), at most [auth] api\_token\_max\_ttl. |
-| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
+| `--ttl <TTL>` | How long it lasts (`30d`, `12h`), at most [auth] api\_key\_max\_ttl. |
+| `--public-key <PUBLIC_KEY>` | Register this public key (an endpoint ID) instead, made elsewhere; no secret is printed. |
+| `--out <OUT>` | Write the secret to this new file (mode 0600) instead of printing it. |
+| `--service-account <SERVICE_ACCOUNT>` | A service account's keys rather than yours, by name. |
 | `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
 
-## anastroctl account token list
+## anastroctl account key list
 
-List live tokens.
+List live keys.
 
 ```sh
-anastroctl account token list [OPTIONS]
+anastroctl account key list [OPTIONS]
 ```
 
 | Option | Description |
 | --- | --- |
-| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
+| `--service-account <SERVICE_ACCOUNT>` | A service account's keys rather than yours, by name. |
 | `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
 
-## anastroctl account token revoke
+## anastroctl account key revoke
 
 Revoke one, by its ID.
 
 ```sh
-anastroctl account token revoke [OPTIONS] <ID>
+anastroctl account key revoke [OPTIONS] <ID>
 ```
 
 | Argument | Description |
@@ -1835,7 +1820,7 @@ anastroctl account token revoke [OPTIONS] <ID>
 
 | Option | Description |
 | --- | --- |
-| `--service-account <SERVICE_ACCOUNT>` | A service account's tokens rather than yours, by name. |
+| `--service-account <SERVICE_ACCOUNT>` | A service account's keys rather than yours, by name. |
 | `--sa-project <SA_PROJECT>` | The service account's project, if it belongs to one. |
 
 ## anastroctl inference

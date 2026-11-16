@@ -13,6 +13,24 @@ export async function newDeviceKey(): Promise<{ seed: Uint8Array; endpointId: st
   return { seed: pkcs8.slice(-32), endpointId: hex(pub) };
 }
 
+/** An API key's secret as anastroctl takes it (`ANASTRO_KEY`): `anastro_sk_` and the seed in lowercase base32. */
+export function apiKeySecret(seed: Uint8Array): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const b of seed) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += alphabet[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += alphabet[(value << (5 - bits)) & 31];
+  return `anastro_sk_${out}`;
+}
+
 export function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }

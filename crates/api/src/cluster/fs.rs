@@ -124,7 +124,7 @@ async fn fs_org_shred(
     Path(_org): Path<String>,
     Json(req): Json<anastro_api_types::dwfs::ShredOrg>,
 ) -> Result<StatusCode, ApiError> {
-    if p.user().is_none() || p.api_token().is_some() {
+    if p.user().is_none() || p.api_key().is_some() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "only an org's human owner can shred its workspace keys",

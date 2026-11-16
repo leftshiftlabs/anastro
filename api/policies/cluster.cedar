@@ -107,8 +107,8 @@ permit (principal in Role::"cluster:admin", action == Action::"convert_github_ap
 @id("cordon_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"cordon_host", resource);
 
-@id("create_api_token:authenticated")
-permit (principal, action == Action::"create_api_token", resource)
+@id("create_api_key:authenticated")
+permit (principal, action == Action::"create_api_key", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("create_inference_token:authenticated")
@@ -155,20 +155,12 @@ when { resource has project_editor && principal in resource.project_editor };
 permit (principal, action == Action::"create_recovery_link", resource)
 when { principal is User || principal is ServiceAccount };
 
-@id("create_service_account_api_token:org:admin")
-permit (principal, action == Action::"create_service_account_api_token", resource)
+@id("create_service_account_api_key:org:admin")
+permit (principal, action == Action::"create_service_account_api_key", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
-@id("create_service_account_api_token:project:owner")
-permit (principal, action == Action::"create_service_account_api_token", resource)
-when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
-
-@id("create_service_account_token:org:admin")
-permit (principal, action == Action::"create_service_account_token", resource)
-when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
-
-@id("create_service_account_token:project:owner")
-permit (principal, action == Action::"create_service_account_token", resource)
+@id("create_service_account_api_key:project:owner")
+permit (principal, action == Action::"create_service_account_api_key", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("create_thread:project:editor")
@@ -423,8 +415,8 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("list_all_orgs:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", resource);
 
-@id("list_api_tokens:authenticated")
-permit (principal, action == Action::"list_api_tokens", resource)
+@id("list_api_keys:authenticated")
+permit (principal, action == Action::"list_api_keys", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("list_available_repos:project:owner")
@@ -545,12 +537,12 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"list_secret_saves", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("list_service_account_api_tokens:org:admin")
-permit (principal, action == Action::"list_service_account_api_tokens", resource)
+@id("list_service_account_api_keys:org:admin")
+permit (principal, action == Action::"list_service_account_api_keys", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
-@id("list_service_account_api_tokens:project:owner")
-permit (principal, action == Action::"list_service_account_api_tokens", resource)
+@id("list_service_account_api_keys:project:owner")
+permit (principal, action == Action::"list_service_account_api_keys", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("list_side_chats:project:viewer")
@@ -836,8 +828,8 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("reveal_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"reveal_cluster_secret", resource);
 
-@id("revoke_api_token:authenticated")
-permit (principal, action == Action::"revoke_api_token", resource)
+@id("revoke_api_key:authenticated")
+permit (principal, action == Action::"revoke_api_key", resource)
 when { principal is User || principal is ServiceAccount };
 
 @id("revoke_device:authenticated")
@@ -852,20 +844,20 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"revoke_invite", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
-@id("revoke_service_account_api_token:org:admin")
-permit (principal, action == Action::"revoke_service_account_api_token", resource)
+@id("revoke_service_account_api_key:org:admin")
+permit (principal, action == Action::"revoke_service_account_api_key", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
-@id("revoke_service_account_api_token:project:owner")
-permit (principal, action == Action::"revoke_service_account_api_token", resource)
+@id("revoke_service_account_api_key:project:owner")
+permit (principal, action == Action::"revoke_service_account_api_key", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
-@id("revoke_service_account_tokens:org:admin")
-permit (principal, action == Action::"revoke_service_account_tokens", resource)
+@id("revoke_service_account_keys:org:admin")
+permit (principal, action == Action::"revoke_service_account_keys", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
-@id("revoke_service_account_tokens:project:owner")
-permit (principal, action == Action::"revoke_service_account_tokens", resource)
+@id("revoke_service_account_keys:project:owner")
+permit (principal, action == Action::"revoke_service_account_keys", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
 @id("rollback_thread:project:editor")
@@ -1080,18 +1072,8 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 // Hand-written rules (crates/api/src/auth/cluster.rules.cedar).
 
-// A service account's tokens can't mint more of its tokens: every token is
-// narrower than what it came from, and one that renewed itself would never
-// expire (§18.4).
-@id("service-accounts-mint-no-tokens")
-forbid (
-  principal is ServiceAccount,
-  action == Action::"create_service_account_token",
-  resource
-);
-
 // Sensitive actions need a person's device key (§18.2), which proves itself on
-// every request: not an API token, and not a model calling tools through
+// every request: not an API key, and not a model calling tools through
 // `/mcp`.
 @id("sensitive-actions-need-a-device")
 forbid (
@@ -1114,27 +1096,25 @@ forbid (
 )
 unless { context.auth_method == "device_key" };
 
-// An API token makes no credentials, more tokens included: each is narrower
-// than what it came from (§18.4), and one that renewed itself would never
-// expire. Neither does a tool call through `/mcp`, whatever device it came
-// from.
-@id("api-tokens-make-no-credentials")
+// An API key makes no credentials, more keys included: each is narrower than
+// what it came from (§18.4), and one that renewed itself would never expire.
+// Neither does a tool call through `/mcp`, whatever device it came from.
+@id("api-keys-make-no-credentials")
 forbid (
   principal,
   action in [
-    Action::"create_api_token",
+    Action::"create_api_key",
     Action::"enroll_device",
     Action::"replace_device",
-    Action::"create_service_account_api_token",
-    Action::"create_service_account_token"
+    Action::"create_service_account_api_key"
   ],
   resource
 )
-when { ["api_token", "mcp"].contains(context.auth_method) };
+when { ["api_key", "mcp"].contains(context.auth_method) };
 
-// Pins belong to people, and workstation mounts require their enrolled device.
-// Reject bearer tokens before extracting the transport's authenticated peer.
-@id("api-tokens-manage-no-human-storage")
+// Pins belong to people, and workstation mounts require their enrolled device,
+// not an API key.
+@id("api-keys-manage-no-human-storage")
 forbid (
   principal,
   action in [
@@ -1148,13 +1128,13 @@ forbid (
   ],
   resource
 )
-when { context.auth_method == "api_token" };
+when { context.auth_method == "api_key" };
 
-// Nor does a service account mint itself API tokens.
-@id("service-accounts-mint-no-api-tokens")
+// Nor does a service account give itself API keys.
+@id("service-accounts-make-no-api-keys")
 forbid (
   principal is ServiceAccount,
-  action == Action::"create_service_account_api_token",
+  action == Action::"create_service_account_api_key",
   resource
 );
 

@@ -954,43 +954,8 @@ pub async fn delete_service_account(db: &Db, id: Uuid, by: &str) -> Result<bool,
     Ok(true)
 }
 
-/// Record a token for a service account: its hash and expiry (§18.4). The
-/// token itself is shown once and never stored.
-pub async fn add_service_account_token(
-    db: &Db,
-    sa: &ServiceAccount,
-    hash: &str,
-    expires_at: OffsetDateTime,
-    creator: Option<Uuid>,
-    by: &str,
-) -> Result<(), sqlx::Error> {
-    let mut conn = db.write().await?;
-    let mut tx = conn.begin().await?;
-    sqlx::query("delete from auth.service_account_tokens where expires_at <= now()")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "insert into auth.service_account_tokens (hash, service_account_id, created_by, expires_at) \
-         values ($1, $2, $3, $4)",
-    )
-    .bind(hash)
-    .bind(sa.id)
-    .bind(creator)
-    .bind(expires_at)
-    .execute(&mut *tx)
-    .await?;
-    emit_event(
-        &mut *tx,
-        "service_account.token_created",
-        &format!("service_account:{}", sa.id),
-        json!({ "org": sa.org_id, "project": sa.project_id, "service_account": sa.id, "expires_at": expires_at, "by": by }),
-    )
-    .await?;
-    tx.commit().await
-}
-
-/// Reject every token a service account was issued until now.
-pub async fn revoke_service_account_tokens(
+/// Reject every API key a service account was given until now.
+pub async fn revoke_service_account_keys(
     db: &Db,
     id: Uuid,
     by: &str,
@@ -1009,31 +974,13 @@ pub async fn revoke_service_account_tokens(
     };
     emit_event(
         &mut *tx,
-        "service_account.tokens_revoked",
+        "service_account.keys_revoked",
         &format!("service_account:{id}"),
         json!({ "org": org, "project": project, "service_account": id, "by": by }),
     )
     .await?;
     tx.commit().await?;
     Ok(true)
-}
-
-/// The service account a token hash belongs to, if the token is live: not
-/// expired, issued after its account's `revoked_before`, account enabled.
-pub async fn service_account_for_token(
-    db: &Db,
-    hash: &str,
-) -> Result<Option<ServiceAccount>, sqlx::Error> {
-    let mut conn = db.read().await?;
-    sqlx::query_as(
-        "select s.id, s.org_id, s.project_id, s.name, s.role, s.created_at, s.disabled_at \
-         from auth.service_account_tokens t join auth.service_accounts s on s.id = t.service_account_id \
-         where t.hash = $1 and t.expires_at > now() and s.disabled_at is null \
-         and (s.revoked_before is null or t.issued_at > s.revoked_before)",
-    )
-    .bind(hash)
-    .fetch_optional(&mut *conn)
-    .await
 }
 
 /// What to list from the audit log (§18.7).

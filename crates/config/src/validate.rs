@@ -905,11 +905,11 @@ fn overlap(a: &crate::Store, b: &crate::Store) -> bool {
     }
 }
 
-/// `[auth]` (§18.9): the longest API token.
+/// `[auth]` (§18.9): the longest API key.
 fn auth(auth: &crate::Auth, err: &mut impl FnMut(&str, String)) {
-    let max = duration("auth.api_token_max_ttl", &auth.api_token_max_ttl, &mut *err);
+    let max = duration("auth.api_key_max_ttl", &auth.api_key_max_ttl, &mut *err);
     if max.is_some_and(|d| d < Duration::from_secs(30)) {
-        err("auth.api_token_max_ttl", "at least 30s".into());
+        err("auth.api_key_max_ttl", "at least 30s".into());
     }
 }
 

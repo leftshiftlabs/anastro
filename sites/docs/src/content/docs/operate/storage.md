@@ -236,7 +236,7 @@ cluster secret store's key.
 
 An org's human owner can permanently destroy its workspace keys using
 `anastroctl cluster fs org shred <org UUID> --confirm 'shred <org UUID>'`. Thread credentials,
-service accounts and API tokens cannot do this. It makes the org's encrypted workspace data
+service accounts and API keys cannot do this. It makes the org's encrypted workspace data
 unreadable, but old key copies remain recoverable from backups until those backups expire.
 
 For local access to workspace files, see [Workspace mounts](/using/workspace-mounts/).

@@ -9,7 +9,7 @@ use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
 use anastro_secretd::{Key, Secretd};
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
+use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 enum As {
+    /// An iroh peer: a device, or an API key.
     Device(EndpointId),
-    Token(String),
 }
 
 struct World {
@@ -67,15 +67,11 @@ async fn call(
     if body.is_some() {
         req = req.header("content-type", "application/json");
     }
-    if let As::Token(token) = who {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
-    }
     let mut req = req
         .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
         .unwrap();
-    if let As::Device(id) = who {
-        req.extensions_mut().insert(Peer(*id));
-    }
+    let As::Device(id) = who;
+    req.extensions_mut().insert(Peer(*id));
     let res = api.clone().oneshot(req).await.unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
@@ -180,17 +176,18 @@ async fn admins_set_rotate_reveal_and_remove(pool: PgPool) {
     .await;
     assert_eq!(old["value"], "tok-1");
 
-    // An API token lists, but a reveal needs the person's device.
-    let (status, token) = call(
+    // An API key lists, but a reveal needs the person's device.
+    let key = SecretKey::generate().public();
+    let (status, made) = call(
         &w.api,
         &admin,
         Method::POST,
-        "/v1/auth/tokens",
-        Some(json!({ "ttl_seconds": 3600 })),
+        "/v1/auth/keys",
+        Some(json!({ "ttl_seconds": 3600, "endpoint_id": key.to_string() })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{token}");
-    let token = As::Token(token["token"].as_str().unwrap().to_owned());
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let token = As::Device(key);
     assert_eq!(
         call(&w.api, &token, Method::GET, "/v1/cluster/secrets", None)
             .await
@@ -277,7 +274,7 @@ async fn admins_set_rotate_reveal_and_remove(pool: PgPool) {
             e["payload"]["action"] == "reveal_cluster_secret" && e["payload"]["decision"] == "deny"
         })
         .count();
-    assert_eq!(denied, 1, "the API token's");
+    assert_eq!(denied, 1, "the API key's");
     assert!(!audit.to_string().contains("tok-1"));
 }
 

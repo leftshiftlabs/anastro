@@ -24,7 +24,7 @@ mod subagents;
 mod system;
 mod terminal;
 pub mod threads;
-mod tokens;
+mod keys;
 
 use anastro_db::Db;
 use axum::http::StatusCode;
@@ -62,7 +62,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(system::router())
         .merge(auth::router())
         .merge(enrollments::router())
-        .merge(tokens::router())
+        .merge(keys::router())
         .merge(nodes::router())
         .merge(hardware::router())
         .merge(operations::router())

@@ -153,7 +153,7 @@ default_daily_budget = { tokens = "unlimited" }
 enabled = true                          # served through `anastroctl ui` and the apps, signed in as the device
 
 [auth]
-api_token_max_ttl = "90d"               # the longest an API token may last (§18.4)
+api_key_max_ttl = "90d"                 # the longest an API key may last (§18.4)
 
 # ---- Integrations (§19). Installations, connections and bindings are managed in the UI / CLI. ----
 

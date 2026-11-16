@@ -420,12 +420,12 @@ fn auth_rules() {
         validate(&parse(auth)).into_iter().map(|i| i.path).collect()
     };
     let defaults = parse("[auth]\n");
-    assert_eq!(defaults.auth.api_token_max_ttl().as_secs(), 90 * 86400);
-    let cfg = parse("[auth]\napi_token_max_ttl = \"30d\"\n");
-    assert_eq!(cfg.auth.api_token_max_ttl().as_secs(), 30 * 86400);
+    assert_eq!(defaults.auth.api_key_max_ttl().as_secs(), 90 * 86400);
+    let cfg = parse("[auth]\napi_key_max_ttl = \"30d\"\n");
+    assert_eq!(cfg.auth.api_key_max_ttl().as_secs(), 30 * 86400);
     assert_eq!(
-        issues("[auth]\napi_token_max_ttl = \"10s\"\n"),
-        ["auth.api_token_max_ttl"]
+        issues("[auth]\napi_key_max_ttl = \"10s\"\n"),
+        ["auth.api_key_max_ttl"]
     );
     // Every control-plane node wants the recovery key's public half (§18.3).
     assert!(anastro_config::wanted_secrets(&defaults).contains(anastro_config::RECOVERY_PUBLIC_KEY));

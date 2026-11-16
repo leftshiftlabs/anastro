@@ -1,5 +1,5 @@
 //! Credentials Anastro issues for people (§18.3, §18.4): invites, recovery
-//! links and API tokens.
+//! links and API keys.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -55,12 +55,15 @@ pub struct RecoveryLink {
     pub nodes: Vec<crate::ClientNode>,
 }
 
-/// A new API token (§18.2): personal, or a service account's.
+/// A new API key (§18.2): personal, or a service account's. Its client
+/// made the key pair; only the public key comes here.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct CreateApiToken {
-    /// What it's for, e.g. `ci`. Default: `token`.
+pub struct CreateApiKey {
+    /// What it's for, e.g. `ci`. Default: `key`.
     pub name: Option<String>,
-    /// How long it lasts, at most `[auth] api_token_max_ttl` (90 days by default).
+    /// Its public key: an iroh endpoint ID.
+    pub endpoint_id: String,
+    /// How long it lasts, at most `[auth] api_key_max_ttl` (90 days by default).
     pub ttl_seconds: u64,
     /// Only these projects (IDs). Default: wherever its owner reaches.
     pub projects: Option<Vec<Uuid>>,
@@ -70,11 +73,11 @@ pub struct CreateApiToken {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ApiToken {
+pub struct ApiKey {
     pub id: Uuid,
     pub name: String,
-    /// The token's first characters (`anastro_at_1a2b3c4d`), to tell it apart.
-    pub prefix: String,
+    /// Its public key, the endpoint ID it connects as.
+    pub endpoint_id: String,
     pub projects: Option<Vec<Uuid>>,
     pub scopes: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
@@ -83,9 +86,6 @@ pub struct ApiToken {
     pub expires_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_used_at: Option<OffsetDateTime>,
-    /// The bearer token (`Authorization: Bearer …`), only when it's made:
-    /// shown once, only a hash of it kept.
-    pub token: Option<String>,
 }
 
 /// A cluster admin who lost every device, recovered with the operator

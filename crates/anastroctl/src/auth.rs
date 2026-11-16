@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anastro_api_types::credentials::{
-    ApiToken, Invite, OperatorRecovered, OperatorRecovery, RECOVERY_CONTEXT, RecoveryClaims,
+    ApiKey, Invite, OperatorRecovered, OperatorRecovery, RECOVERY_CONTEXT, RecoveryClaims,
     RecoveryDevice, RecoveryLink,
 };
 use anastro_api_types::{ClientNode, Device, EnrolledDevice, NodeInfo, WhoAmI};
@@ -227,80 +227,130 @@ pub async fn operator_recover(
     Ok(())
 }
 
-/// Whose API tokens: yours, or a service account's in the current org.
-pub struct TokenOwner<'a> {
+/// Whose API keys: yours, or a service account's in the current org.
+pub struct KeyOwner<'a> {
     pub org: Option<&'a str>,
     pub service_account: Option<&'a str>,
     /// The service account's project, if it belongs to one.
     pub project: Option<&'a str>,
 }
 
-impl TokenOwner<'_> {
+impl KeyOwner<'_> {
     async fn path(&self, session: &Session) -> anyhow::Result<String> {
         Ok(match self.service_account {
-            None => "/v1/auth/tokens".into(),
+            None => "/v1/auth/keys".into(),
             Some(name) => {
                 let org = crate::orgs::org(session, self.org).await?;
                 let sa = crate::orgs::service_account(session, &org, self.project, name).await?;
-                format!("/v1/service-accounts/{}/api-tokens", sa.id)
+                format!("/v1/service-accounts/{}/api-keys", sa.id)
             }
         })
     }
 }
 
-/// Make an API token (§18.2): printed once.
-pub async fn create_token(
+/// What `account key create` asked for.
+pub struct NewKey<'a> {
+    pub name: Option<&'a str>,
+    pub projects: &'a [String],
+    pub scopes: &'a [String],
+    pub ttl: &'a str,
+    /// Register this public key instead of making a key pair here.
+    pub public_key: Option<&'a str>,
+    /// Write the secret here instead of printing it.
+    pub out: Option<&'a Path>,
+}
+
+/// Make an API key (§18.4): a key pair made here, its public key registered.
+/// The secret is printed once (or written to `out`) and never sent.
+pub async fn create_key(
     session: &Session,
-    owner: TokenOwner<'_>,
-    name: Option<&str>,
-    projects: &[String],
-    scopes: &[String],
-    ttl: &str,
+    owner: KeyOwner<'_>,
+    k: NewKey<'_>,
 ) -> anyhow::Result<()> {
-    let ttl = humantime::parse_duration(ttl).with_context(|| format!("bad ttl {ttl:?}"))?;
-    let projects = if projects.is_empty() {
+    let ttl = humantime::parse_duration(k.ttl).with_context(|| format!("bad ttl {:?}", k.ttl))?;
+    let projects = if k.projects.is_empty() {
         None
     } else {
         let org = crate::orgs::org(session, owner.org).await?;
         let mut ids = Vec::new();
-        for p in projects {
+        for p in k.projects {
             ids.push(crate::orgs::project(session, &org, p).await?.id);
         }
         Some(ids)
     };
+    let secret = match k.public_key {
+        Some(_) => None,
+        None => Some(anastro_iroh_transport::SecretKey::generate()),
+    };
+    let endpoint_id = match (&secret, k.public_key) {
+        (Some(key), _) => key.public().to_string(),
+        (None, Some(id)) => id.trim().to_owned(),
+        (None, None) => unreachable!(),
+    };
+    if let (Some(key), Some(out)) = (&secret, k.out) {
+        write_new_secret(out, &remote::format_api_key(key))?;
+    }
     let path = owner.path(session).await?;
-    let token: ApiToken = session
+    let created: ApiKey = session
         .call(
             None,
             Method::POST,
             &path,
             Some(&json!({
-                "name": name,
+                "name": k.name,
+                "endpoint_id": endpoint_id,
                 "ttl_seconds": ttl.as_secs(),
                 "projects": projects,
-                "scopes": (!scopes.is_empty()).then_some(scopes),
+                "scopes": (!k.scopes.is_empty()).then_some(k.scopes),
             })),
         )
         .await?;
-    println!("{}", token.token.as_deref().unwrap_or_default());
+    match (&secret, k.out) {
+        (Some(key), None) => println!("{}", remote::format_api_key(key)),
+        (Some(_), Some(out)) => eprintln!("wrote the secret to {}", out.display()),
+        (None, _) => {}
+    }
     eprintln!(
-        "{} ({}), until {}; shown once: use it as `Authorization: Bearer <token>`",
-        token.name,
-        token.id,
-        token.expires_at.format(&Rfc3339)?
+        "{} ({}), key {}, until {}{}",
+        created.name,
+        created.id,
+        &created.endpoint_id[..10.min(created.endpoint_id.len())],
+        created.expires_at.format(&Rfc3339)?,
+        if secret.is_some() && k.out.is_none() {
+            "; shown once: use it as ANASTRO_KEY, or save it for --key-file"
+        } else {
+            ""
+        }
     );
     Ok(())
 }
 
-pub async fn list_tokens(session: &Session, owner: TokenOwner<'_>) -> anyhow::Result<()> {
+/// Write `secret` to a file that mustn't exist yet, readable only by us.
+fn write_new_secret(path: &Path, secret: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut f = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    writeln!(f, "{secret}")?;
+    Ok(())
+}
+
+pub async fn list_keys(session: &Session, owner: KeyOwner<'_>) -> anyhow::Result<()> {
     let path = owner.path(session).await?;
-    let tokens: Vec<ApiToken> = session.call(None, Method::GET, &path, None).await?;
+    let keys: Vec<ApiKey> = session.call(None, Method::GET, &path, None).await?;
     println!(
-        "{:<36} {:<20} {:<20} {:<26} {:<20} SCOPES",
-        "ID", "NAME", "PREFIX", "EXPIRES", "PROJECTS"
+        "{:<36} {:<20} {:<12} {:<26} {:<20} SCOPES",
+        "ID", "NAME", "KEY", "EXPIRES", "PROJECTS"
     );
-    for t in tokens {
-        let projects = t.projects.map_or_else(
+    for k in keys {
+        let projects = k.projects.map_or_else(
             || "any".to_owned(),
             |ps| {
                 ps.iter()
@@ -309,28 +359,24 @@ pub async fn list_tokens(session: &Session, owner: TokenOwner<'_>) -> anyhow::Re
                     .join(",")
             },
         );
-        let scopes = if t.scopes.is_empty() {
+        let scopes = if k.scopes.is_empty() {
             "all".to_owned()
         } else {
-            t.scopes.join(",")
+            k.scopes.join(",")
         };
         println!(
-            "{:<36} {:<20} {:<20} {:<26} {:<20} {scopes}",
-            t.id,
-            t.name,
-            t.prefix,
-            t.expires_at.format(&Rfc3339)?,
+            "{:<36} {:<20} {:<12} {:<26} {:<20} {scopes}",
+            k.id,
+            k.name,
+            &k.endpoint_id[..10.min(k.endpoint_id.len())],
+            k.expires_at.format(&Rfc3339)?,
             projects
         );
     }
     Ok(())
 }
 
-pub async fn revoke_token(
-    session: &Session,
-    owner: TokenOwner<'_>,
-    id: &str,
-) -> anyhow::Result<()> {
+pub async fn revoke_key(session: &Session, owner: KeyOwner<'_>, id: &str) -> anyhow::Result<()> {
     let path = owner.path(session).await?;
     let _: () = session
         .call(None, Method::DELETE, &format!("{path}/{id}"), None)

@@ -101,6 +101,55 @@ pub fn device_key(client_file: &Path) -> anyhow::Result<SecretKey> {
     load_or_create_key(&client_file.with_file_name("device.key"))
 }
 
+/// API keys' secrets start with this, so secret scanners can spot a leaked one.
+pub const API_KEY_PREFIX: &str = "anastro_sk_";
+
+/// An API key's secret as it's shown and stored: the prefix, then its
+/// Ed25519 seed in lowercase base32.
+pub fn format_api_key(key: &SecretKey) -> String {
+    format!(
+        "{API_KEY_PREFIX}{}",
+        data_encoding::BASE32_NOPAD
+            .encode(&key.to_bytes())
+            .to_ascii_lowercase()
+    )
+}
+
+/// The key an `anastro_sk_…` secret holds.
+pub fn parse_api_key(secret: &str) -> anyhow::Result<SecretKey> {
+    let Some(rest) = secret.trim().strip_prefix(API_KEY_PREFIX) else {
+        bail!("an API key starts with {API_KEY_PREFIX}");
+    };
+    let seed = data_encoding::BASE32_NOPAD
+        .decode(rest.to_ascii_uppercase().as_bytes())
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .context("that API key is malformed")?;
+    Ok(SecretKey::from_bytes(&seed))
+}
+
+/// The API key to act as, if one is given: `ANASTRO_KEY` (the secret), or
+/// `key_file` (a file holding it). None: this device.
+pub fn api_key(key_file: Option<&Path>) -> anyhow::Result<Option<SecretKey>> {
+    api_key_from(key_file, std::env::var("ANASTRO_KEY").ok())
+}
+
+fn api_key_from(key_file: Option<&Path>, env: Option<String>) -> anyhow::Result<Option<SecretKey>> {
+    if let Some(path) = key_file {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading the API key in {}", path.display()))?;
+        return parse_api_key(&text)
+            .with_context(|| format!("{}", path.display()))
+            .map(Some);
+    }
+    match env {
+        Some(secret) if !secret.trim().is_empty() => {
+            parse_api_key(&secret).context("ANASTRO_KEY").map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn default_path() -> PathBuf {
     std::env::home_dir()
         .unwrap_or_default()
@@ -316,5 +365,34 @@ impl Session {
 
     pub async fn close(self) {
         self.endpoint.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_keys_round_trip_and_select_the_identity() {
+        let key = SecretKey::generate();
+        let secret = format_api_key(&key);
+        assert!(secret.starts_with(API_KEY_PREFIX));
+        assert_eq!(parse_api_key(&format!(" {secret}\n")).unwrap().public(), key.public());
+        assert!(parse_api_key(&secret.replace(API_KEY_PREFIX, "anastro_at_")).is_err());
+        assert!(parse_api_key(&secret[..secret.len() - 2]).is_err());
+
+        // A key file wins over ANASTRO_KEY; neither means this device.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ci.key");
+        let other = SecretKey::generate();
+        std::fs::write(&file, format!("{}\n", format_api_key(&other))).unwrap();
+        let picked = |f: Option<&Path>, env: Option<&str>| {
+            api_key_from(f, env.map(str::to_owned)).map(|k| k.map(|k| k.public()))
+        };
+        assert_eq!(picked(Some(&file), Some(&secret)).unwrap(), Some(other.public()));
+        assert_eq!(picked(None, Some(&secret)).unwrap(), Some(key.public()));
+        assert_eq!(picked(None, Some("  ")).unwrap(), None);
+        assert_eq!(picked(None, None).unwrap(), None);
+        assert!(picked(None, Some("nonsense")).is_err());
     }
 }

@@ -4,7 +4,7 @@
 //! personal org. Projects are named within it.
 
 use anastro_api_types::orgs::{
-    AuditEvent, Member, Org, Project, ProjectInference, ServiceAccount, ServiceAccountToken,
+    AuditEvent, Member, Org, Project, ProjectInference, ServiceAccount,
 };
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -43,7 +43,7 @@ pub enum OrgCmd {
         #[command(subcommand)]
         cmd: InviteCmd,
     },
-    /// Service accounts and their short-lived tokens (§18.4).
+    /// Service accounts, which act with API keys (§18.4).
     #[command(name = "service-account", alias = "service-accounts")]
     ServiceAccount {
         #[command(subcommand)]
@@ -311,22 +311,13 @@ pub enum ServiceAccountCmd {
         #[arg(long)]
         role: String,
     },
-    /// Print a short-lived token for it, for `Authorization: Bearer`.
-    Token {
-        name: String,
-        #[arg(short = 'p', long)]
-        project: Option<String>,
-        /// How long it lasts: 90s, 30m, 1h, ... up to 24h.
-        #[arg(long, default_value = "1h")]
-        ttl: String,
-    },
-    /// Make every token it was issued so far stop working.
-    RevokeTokens {
+    /// Make every API key it was given so far stop working.
+    RevokeKeys {
         name: String,
         #[arg(short = 'p', long)]
         project: Option<String>,
     },
-    /// Delete it, and its tokens with it.
+    /// Delete it, and its keys with it.
     Delete {
         name: String,
         #[arg(short = 'p', long)]
@@ -857,41 +848,24 @@ async fn service_account_cmd(
                 )
                 .await?;
             println!(
-                "created service account {} ({}); get it a token with `anastroctl org service-account token {}{}`",
+                "created service account {} ({}); give it a key with `anastroctl account key create --service-account {}{} --ttl 30d`",
                 s.name,
                 s.id,
                 s.name,
-                p.map(|p| format!(" --project {p}")).unwrap_or_default()
+                p.map(|p| format!(" --sa-project {p}")).unwrap_or_default()
             );
         }
-        ServiceAccountCmd::Token {
-            name,
-            project: p,
-            ttl,
-        } => {
-            let s = service_account(session, &org, p.as_deref(), &name).await?;
-            let token: ServiceAccountToken = session
-                .call(
-                    None,
-                    Method::POST,
-                    &format!("/v1/service-accounts/{}/tokens", s.id),
-                    Some(&json!({ "ttl_seconds": parse_ttl(&ttl)? })),
-                )
-                .await?;
-            eprintln!("expires {}", token.expires_at.format(&Rfc3339)?);
-            println!("{}", token.token);
-        }
-        ServiceAccountCmd::RevokeTokens { name, project: p } => {
+        ServiceAccountCmd::RevokeKeys { name, project: p } => {
             let s = service_account(session, &org, p.as_deref(), &name).await?;
             let _: () = session
                 .call(
                     None,
                     Method::POST,
-                    &format!("/v1/service-accounts/{}/revoke-tokens", s.id),
+                    &format!("/v1/service-accounts/{}/revoke-keys", s.id),
                     None,
                 )
                 .await?;
-            println!("revoked every token of {}", s.name);
+            println!("revoked every API key of {}", s.name);
         }
         ServiceAccountCmd::Delete { name, project: p } => {
             let s = service_account(session, &org, p.as_deref(), &name).await?;

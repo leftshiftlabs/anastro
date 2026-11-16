@@ -5,7 +5,7 @@ pub(crate) mod live;
 pub mod policy;
 pub mod resource;
 pub mod settings;
-pub mod token;
+pub mod key;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -26,18 +26,18 @@ pub use policy::Policies;
 use policy::{ResourceSpec, Scope, Source};
 pub use resource::{Access, Kind, Resource};
 
-/// What an API token narrows its owner to (§18.2): some projects (None:
+/// What an API key narrows its owner to (§18.2): some projects (None:
 /// wherever the owner reaches) and some operations (empty: all of them).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenGrant {
+pub struct KeyGrant {
     pub id: Uuid,
     pub projects: Option<Vec<Uuid>>,
     pub scopes: Vec<String>,
 }
 
-impl TokenGrant {
-    /// Whether the token reaches `project` (None: something outside every
-    /// project, which a project-scoped token doesn't).
+impl KeyGrant {
+    /// Whether the key reaches `project` (None: something outside every
+    /// project, which a project-scoped key doesn't).
     pub fn reaches(&self, project: Option<Uuid>) -> bool {
         match (&self.projects, project) {
             (None, _) => true,
@@ -46,7 +46,7 @@ impl TokenGrant {
         }
     }
 
-    /// Whether the token's scopes include `operation` (`read`: any `GET`
+    /// Whether the key's scopes include `operation` (`read`: any `GET`
     /// that isn't a WebSocket upgrade, which a terminal is).
     pub fn allows(&self, operation: &str, method: &Method, upgrade: bool) -> bool {
         let read = matches!(*method, Method::GET | Method::HEAD) && !upgrade;
@@ -54,7 +54,7 @@ impl TokenGrant {
             || self
                 .scopes
                 .iter()
-                .any(|s| s == operation || (s == token::READ_SCOPE && read))
+                .any(|s| s == operation || (s == key::READ_SCOPE && read))
     }
 }
 
@@ -68,24 +68,21 @@ pub enum Principal {
         id: Uuid,
         name: String,
         cluster_role: Option<String>,
-        /// The device key this request came from, or `token:<id>` for an
-        /// API token (§18.2).
+        /// The device key this request came from, or `key:<endpoint ID>`
+        /// for an API key (§18.2).
         device: String,
-        /// The API token it came with, which narrows what it reaches.
-        token: Option<Arc<TokenGrant>>,
+        /// The API key it came from, which narrows what it reaches.
+        key: Option<Arc<KeyGrant>>,
     },
-    /// A service account, by one of its short-lived tokens or an API token
-    /// (§18.4). Belongs to `org`, or to `project` in it, with `role` there.
+    /// A service account, by one of its API keys (§18.4). Belongs to `org`,
+    /// or to `project` in it, with `role` there.
     ServiceAccount {
         id: Uuid,
         name: String,
         org: Uuid,
         project: Option<Uuid>,
         role: String,
-        token: Option<Arc<TokenGrant>>,
-        /// Digest of the short-lived service-account token, when it was the
-        /// credential. API tokens use `token` instead.
-        service_token: Option<String>,
+        key: Option<Arc<KeyGrant>>,
     },
     Node {
         name: String,
@@ -142,7 +139,7 @@ impl From<Identity> for Principal {
                 name,
                 cluster_role,
                 device,
-                token: None,
+                key: None,
             },
             Identity::Node { name } => Self::Node { name },
             // Enrolled so it gets past the handshake to `anastro/agent/1`
@@ -150,6 +147,8 @@ impl From<Identity> for Principal {
             // these APIs.
             Identity::Host { .. } => Self::Anonymous,
             Identity::Enrollment { id } => Self::Enrollment { id },
+            // Who a key acts as is looked up by `apid`; nodes give it nothing.
+            Identity::ApiKey { .. } => Self::Anonymous,
         }
     }
 }
@@ -162,21 +161,20 @@ impl From<anastro_db::orgs::ServiceAccount> for Principal {
             org: sa.org_id,
             project: sa.project_id,
             role: sa.role,
-            token: None,
-            service_token: None,
+            key: None,
         }
     }
 }
 
 impl Principal {
     /// Whether this request came from an enrolled device that may front a
-    /// randomized local UI origin. Bearer tokens never grant this trust.
+    /// randomized local UI origin. API keys never grant this trust.
     pub(crate) fn trusted_local_ui(&self) -> Option<settings::TrustedLocalUi> {
         matches!(
             self,
             Self::User {
                 device,
-                token: None,
+                key: None,
                 ..
             } if device.parse::<EndpointId>().is_ok()
         )
@@ -208,18 +206,18 @@ impl Principal {
         }
     }
 
-    /// The API token this request came with.
-    pub fn api_token(&self) -> Option<&TokenGrant> {
+    /// The API key this request came from.
+    pub fn api_key(&self) -> Option<&KeyGrant> {
         match self {
-            Self::User { token, .. } | Self::ServiceAccount { token, .. } => token.as_deref(),
+            Self::User { key, .. } | Self::ServiceAccount { key, .. } => key.as_deref(),
             _ => None,
         }
     }
 
     /// What proved who it is (§18.7).
     pub(crate) fn credential(&self) -> Option<&'static str> {
-        if self.api_token().is_some() {
-            return Some("api_token");
+        if self.api_key().is_some() {
+            return Some("api_key");
         }
         match self {
             Self::Anonymous => None,
@@ -227,7 +225,8 @@ impl Principal {
                 Some("pairing_key")
             }
             Self::User { .. } => Some("device_key"),
-            Self::ServiceAccount { .. } => Some("service_account_token"),
+            // Service accounts have no credential but their API keys.
+            Self::ServiceAccount { .. } => Some("api_key"),
             Self::Node { .. } => Some("node_key"),
             Self::Operator { .. } => Some("operator_key"),
             Self::Deploy { .. } => Some("deploy_key"),
@@ -382,7 +381,7 @@ async fn authorize(
             "sign in to use this operation",
         ));
     }
-    if let Some(t) = principal.api_token().filter(|_| !public) {
+    if let Some(t) = principal.api_key().filter(|_| !public) {
         let upgrade = req.headers().contains_key(header::UPGRADE);
         let refused = if !t.allows(&op.id, req.method(), upgrade) {
             Some(format!("this token's scopes don't include {}", op.id))
@@ -515,8 +514,8 @@ pub const PLAN_OPERATIONS: &[&str] = &[
     "postgres_status",
 ];
 
-/// Who is calling: a thread's, an API token's or a service account's bearer
-/// token if there is one, else the iroh peer. Other bearer tokens (the
+/// Who is calling: a thread's bearer token if there is one, else the iroh
+/// peer (a device, a node, an API key, ...). Other bearer tokens (the
 /// inference gateway's, §17.4) are left to the operation that takes them.
 async fn identify(
     gate: &Gate,
@@ -549,47 +548,6 @@ async fn identify(
             }
         };
     }
-    if let Some(bearer) = bearer
-        .as_deref()
-        .filter(|b| b.starts_with(anastro_db::api_tokens::PREFIX))
-    {
-        let Identities::Db(db) = &gate.identities else {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "tokens aren't accepted here",
-            ));
-        };
-        return match token::api_token(db, bearer).await? {
-            Some(identified) => Ok(identified),
-            None => Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid or expired token",
-            )),
-        };
-    }
-    if let Some(bearer) = bearer.filter(|b| b.starts_with(token::PREFIX)) {
-        let Identities::Db(db) = &gate.identities else {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "tokens aren't accepted here",
-            ));
-        };
-        return match token::service_account(db, &bearer).await? {
-            Some(sa) => {
-                let mut principal: Principal = sa.into();
-                let Principal::ServiceAccount { service_token, .. } = &mut principal else {
-                    unreachable!()
-                };
-                *service_token = Some(token::hash(&bearer));
-                Ok(principal)
-            }
-            None => Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid or expired token",
-            )),
-        };
-    }
-
     let held = |set: &Option<watch::Receiver<EndpointSet>>, id: &EndpointId| {
         set.as_ref().is_some_and(|keys| keys.borrow().contains(id))
     };
@@ -605,6 +563,9 @@ async fn identify(
         },
         (Some(id), Identities::Db(db)) => {
             match anastro_db::auth::identify(db, &id.to_string()).await {
+                Ok(Some(Identity::ApiKey { id })) => key::principal(db, id)
+                    .await?
+                    .unwrap_or(Principal::Anonymous),
                 Ok(identity) => identity.map_or(Principal::Anonymous, Principal::from),
                 Err(e) => {
                     tracing::error!(error = %e, "resolving principal");
@@ -749,7 +710,7 @@ async fn audit(
         Principal::User { device, .. } => Some(device.as_str()),
         _ => None,
     };
-    let token = principal.api_token().map(|t| t.id);
+    let key = principal.api_key().map(|t| t.id);
     let mut acting_as = on_behalf.acting_as;
     if acting_as.is_none()
         && let (Some(thread), Some(db)) = (on_behalf.thread, &gate.audit)
@@ -770,7 +731,7 @@ async fn audit(
         "decision": decision,
         "status": status,
         "credential": principal.credential(),
-        "token": token,
+        "key": key,
         "device": device,
         "resource": resource.map(Resource::subject),
         "org": resource.map(|r| r.org),
@@ -824,7 +785,7 @@ mod tests {
             name: "a".into(),
             cluster_role: None,
             device: "d".into(),
-            token: None,
+            key: None,
         };
         assert_eq!(
             OnBehalf::of(&device, "mcp", "/v1/projects/x"),
@@ -843,10 +804,10 @@ mod tests {
     #[test]
     fn token_grants_narrow() {
         let p = Uuid::now_v7();
-        let read = TokenGrant {
+        let read = KeyGrant {
             id: Uuid::now_v7(),
             projects: Some(vec![p]),
-            scopes: vec![token::READ_SCOPE.into()],
+            scopes: vec![key::READ_SCOPE.into()],
         };
         assert!(read.allows("get_machine", &Method::GET, false));
         assert!(!read.allows("machine_terminal", &Method::GET, true));
@@ -854,7 +815,7 @@ mod tests {
         assert!(
             read.reaches(Some(p)) && !read.reaches(Some(Uuid::now_v7())) && !read.reaches(None)
         );
-        let all = TokenGrant {
+        let all = KeyGrant {
             projects: None,
             scopes: Vec::new(),
             ..read

@@ -30,7 +30,7 @@ import {
   InterfaceSettings,
   SettingsLayout,
   ThreadSettings,
-  TokenSettings,
+  KeySettings,
 } from "./routes/settings";
 import { AboutSettings, AppearanceSettings, DefaultsSettings, DiffSettings, KeybindingSettings, NotificationSettings } from "./routes/preferences";
 import { SecretSettings } from "./routes/secrets";
@@ -146,7 +146,7 @@ const settingsPages = [
     component: AccountSettings,
   }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/devices", component: DeviceSettings }),
-  createRoute({ getParentRoute: () => settingsRoute, path: "/tokens", component: TokenSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/keys", component: KeySettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/interface", component: InterfaceSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/threads", component: ThreadSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/archived", component: ArchivedThreadSettings }),

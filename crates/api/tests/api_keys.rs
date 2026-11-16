@@ -1,7 +1,7 @@
-//! API tokens and operator recovery through the API, on real Postgres
-//! (`just test`): personal and service-account tokens as bearer tokens,
-//! narrowed to their projects and scopes; recovery links signed for with
-//! the operator bundle's key.
+//! API keys and operator recovery through the API, on real Postgres
+//! (`just test`): personal and service-account keys as enrolled endpoints,
+//! narrowed to their projects and scopes; recovery with the operator
+//! bundle's key.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,10 +22,10 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
-enum As<'a> {
+enum As {
     Anonymous,
+    /// An iroh peer: a device, or an API key.
     Device(EndpointId),
-    Token(&'a str),
 }
 
 struct Api(Router);
@@ -44,7 +44,7 @@ impl Api {
 
     async fn call(
         &self,
-        who: As<'_>,
+        who: As,
         method: Method,
         path: &str,
         body: Option<Value>,
@@ -52,9 +52,6 @@ impl Api {
         let mut req = Request::builder().method(method).uri(path);
         if body.is_some() {
             req = req.header("content-type", "application/json");
-        }
-        if let As::Token(t) = who {
-            req = req.header("authorization", format!("Bearer {t}"));
         }
         let mut req = req
             .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
@@ -68,21 +65,31 @@ impl Api {
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    async fn get(&self, who: As<'_>, path: &str) -> (StatusCode, Value) {
+    async fn get(&self, who: As, path: &str) -> (StatusCode, Value) {
         self.call(who, Method::GET, path, None).await
     }
 
-    async fn post(&self, who: As<'_>, path: &str, body: Value) -> (StatusCode, Value) {
+    async fn post(&self, who: As, path: &str, body: Value) -> (StatusCode, Value) {
         self.call(who, Method::POST, path, Some(body)).await
     }
 
-    /// A token for `who`, or the response refusing one.
-    async fn token(&self, who: As<'_>, path: &str, body: Value) -> (StatusCode, Value) {
-        self.post(who, path, body).await
+    /// Register a fresh key pair's public key with `body`; the key as a peer,
+    /// and the response.
+    async fn key(&self, who: As, path: &str, mut body: Value) -> (As, StatusCode, Value) {
+        let key = SecretKey::generate().public();
+        body["endpoint_id"] = json!(key.to_string());
+        let (status, v) = self.post(who, path, body).await;
+        (As::Device(key), status, v)
+    }
+
+    /// Who `who` is to the API: its name, or None.
+    async fn name(&self, who: As) -> Option<String> {
+        let (_, me) = self.get(who, "/v1/auth/whoami").await;
+        me["name"].as_str().map(str::to_owned)
     }
 }
 
-async fn user(pool: &PgPool, name: &str, cluster_role: Option<&str>) -> (Uuid, As<'static>) {
+async fn user(pool: &PgPool, name: &str, cluster_role: Option<&str>) -> (Uuid, As) {
     let key = SecretKey::generate().public();
     let mut tx = pool.begin().await.unwrap();
     let id = anastro_db::auth::create_user(&mut tx, name, cluster_role)
@@ -112,60 +119,52 @@ async fn org_with_projects(db: &Db, owner: Uuid) -> (Uuid, Uuid, Uuid) {
     (org.id, ids[0], ids[1])
 }
 
-fn secret(v: &Value) -> String {
-    v["token"].as_str().expect("the token, once").to_owned()
+/// Whether `endpoint` is in the enrolled set the relays and nodes admit.
+async fn enrolled(db: &Db, endpoint: As) -> bool {
+    let As::Device(id) = endpoint else {
+        return false;
+    };
+    anastro_db::auth::identities(db)
+        .await
+        .unwrap()
+        .contains_key(&id.to_string())
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
+async fn personal_keys_act_within_their_scopes(pool: PgPool) {
     let api = Api::new(pool.clone(), AuthSettings::default());
     let db = Db::from(pool.clone());
     let (alice, device) = user(&pool, "alice", Some("cluster:admin")).await;
     let (_, api_project, web_project) = org_with_projects(&db, alice).await;
 
-    // A token for everything Alice can do: shown once, stored as a hash.
-    let (status, full) = api
-        .token(
-            device,
-            "/v1/auth/tokens",
-            json!({ "name": "ci", "ttl_seconds": 3600 }),
-        )
+    // A key for everything Alice can do: only its public key is registered,
+    // and it's enrolled, so relays and nodes admit it.
+    let (full, status, made) = api
+        .key(device, "/v1/auth/keys", json!({ "name": "ci", "ttl_seconds": 3600 }))
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{full}");
-    let full_token = secret(&full);
-    assert!(full_token.starts_with("anastro_at_"));
-    assert!(full_token.starts_with(full["prefix"].as_str().unwrap()));
-    let id = full["id"].as_str().unwrap().to_owned();
-    let (leaked,): (i64,) = sqlx::query_as(
-        "select (select count(*) from core.events where payload::text like '%' || right($1, 64) || '%') \
-              + (select count(*) from auth.api_tokens where encode(secret_hash, 'hex') = right($1, 64))",
-    )
-    .bind(&full_token)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(leaked, 0, "the secret is nowhere at rest");
-    let full = As::Token(&full_token);
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let As::Device(full_id) = full else { panic!() };
+    assert_eq!(made["endpoint_id"], json!(full_id.to_string()));
+    let id = made["id"].as_str().unwrap().to_owned();
+    assert!(enrolled(&db, full).await);
     let (_, me) = api.get(full, "/v1/auth/whoami").await;
     assert_eq!(
         (&me["name"], &me["device"], &me["cluster_role"]),
         (
             &json!("alice"),
-            &json!(format!("token:{id}")),
+            &json!(format!("key:{full_id}")),
             &json!("cluster:admin")
         )
     );
     assert_eq!(
-        api.get(full, &format!("/v1/projects/{web_project}"))
-            .await
-            .0,
+        api.get(full, &format!("/v1/projects/{web_project}")).await.0,
         StatusCode::OK
     );
     assert_eq!(api.get(full, "/v1/cluster/orgs").await.0, StatusCode::OK);
-    // It makes no tokens, and takes no sensitive action: those need the
+    // It makes no keys, and takes no sensitive action: those need the
     // person's device, which can.
-    let (status, _) = api
-        .token(full, "/v1/auth/tokens", json!({ "ttl_seconds": 3600 }))
+    let (_, status, _) = api
+        .key(full, "/v1/auth/keys", json!({ "ttl_seconds": 3600 }))
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let laptop = || json!({ "endpoint_id": SecretKey::generate().public().to_string(), "name": "laptop" });
@@ -176,28 +175,40 @@ async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
         api.post(device, "/v1/auth/devices", laptop()).await.0,
         StatusCode::CREATED
     );
+    // A public key that's already somebody's can't be a key too.
+    let As::Device(laptop_key) = device else { panic!() };
+    let (status, _) = api
+        .post(
+            device,
+            "/v1/auth/keys",
+            json!({ "endpoint_id": laptop_key.to_string(), "ttl_seconds": 600 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = api
+        .post(
+            device,
+            "/v1/auth/keys",
+            json!({ "endpoint_id": full_id.to_string(), "ttl_seconds": 600 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 
     // Read-only, in one project: nothing outside it, nothing but GETs.
-    let (status, narrow) = api
-        .token(
+    let (narrow, status, made) = api
+        .key(
             device,
-            "/v1/auth/tokens",
+            "/v1/auth/keys",
             json!({ "name": "dash", "ttl_seconds": 600, "scopes": ["read"], "projects": [api_project] }),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{narrow}");
-    let narrow_token = secret(&narrow);
-    let narrow = As::Token(&narrow_token);
+    assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(
-        api.get(narrow, &format!("/v1/projects/{api_project}"))
-            .await
-            .0,
+        api.get(narrow, &format!("/v1/projects/{api_project}")).await.0,
         StatusCode::OK
     );
     assert_eq!(
-        api.get(narrow, &format!("/v1/projects/{web_project}"))
-            .await
-            .0,
+        api.get(narrow, &format!("/v1/projects/{web_project}")).await.0,
         StatusCode::FORBIDDEN
     );
     let (status, problem) = api
@@ -221,22 +232,16 @@ async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
     let (_, me) = api.get(narrow, "/v1/auth/whoami").await;
-    assert_eq!(
-        me["cluster_role"],
-        Value::Null,
-        "no cluster role in a project"
-    );
+    assert_eq!(me["cluster_role"], Value::Null, "no cluster role in a project");
 
     // One operation, wherever Alice reaches.
-    let (_, rename) = api
-        .token(
+    let (rename, _, _) = api
+        .key(
             device,
-            "/v1/auth/tokens",
+            "/v1/auth/keys",
             json!({ "ttl_seconds": 600, "scopes": ["rename_project"] }),
         )
         .await;
-    let rename_token = secret(&rename);
-    let rename = As::Token(&rename_token);
     let (status, _) = api
         .call(
             rename,
@@ -247,13 +252,11 @@ async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        api.get(rename, &format!("/v1/projects/{web_project}"))
-            .await
-            .0,
+        api.get(rename, &format!("/v1/projects/{web_project}")).await.0,
         StatusCode::FORBIDDEN
     );
 
-    // What isn't a token.
+    // What isn't a key.
     for bad in [
         json!({ "ttl_seconds": 30 }),
         json!({ "ttl_seconds": 91 * 86400 }),
@@ -261,13 +264,21 @@ async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
         json!({ "ttl_seconds": 600, "projects": [] }),
         json!({ "ttl_seconds": 600, "name": "" }),
     ] {
-        let (status, body) = api.token(device, "/v1/auth/tokens", bad.clone()).await;
+        let (_, status, body) = api.key(device, "/v1/auth/keys", bad.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
     let (status, _) = api
-        .token(
+        .post(
             device,
-            "/v1/auth/tokens",
+            "/v1/auth/keys",
+            json!({ "endpoint_id": "not-a-key", "ttl_seconds": 600 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, status, _) = api
+        .key(
+            device,
+            "/v1/auth/keys",
             json!({ "ttl_seconds": 600, "projects": [Uuid::now_v7()] }),
         )
         .await;
@@ -275,78 +286,53 @@ async fn personal_tokens_act_within_their_scopes(pool: PgPool) {
     let short = Api::new(
         pool.clone(),
         AuthSettings {
-            api_token_max: Duration::from_secs(3600),
+            api_key_max: Duration::from_secs(3600),
             ..Default::default()
         },
     );
-    let (status, _) = short
-        .token(device, "/v1/auth/tokens", json!({ "ttl_seconds": 7200 }))
+    let (_, status, _) = short
+        .key(device, "/v1/auth/keys", json!({ "ttl_seconds": 7200 }))
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "[auth] api_token_max_ttl");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "[auth] api_key_max_ttl");
 
-    // Listed without their secrets.
-    let (_, list) = api.get(device, "/v1/auth/tokens").await;
-    let list = list.as_array().unwrap();
-    assert_eq!(list.len(), 3);
-    assert!(list.iter().all(|t| t["token"].is_null()));
+    let (_, list) = api.get(device, "/v1/auth/keys").await;
+    assert_eq!(list.as_array().unwrap().len(), 3);
 
-    // Audit records name the credential and the token.
+    // Audit records name the credential and the key.
     let (n,): (i64,) = sqlx::query_as(
-        "select count(*) from core.events where type = 'audit.request' \
-         and payload->>'credential' = 'api_token' and payload->>'token' = $1",
+        "select count(*) from core.events where type = 'audit.request'          and payload->>'credential' = 'api_key' and payload->>'key' = $1",
     )
     .bind(&id)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(n >= 1, "the denied token creation, at least");
+    assert!(n >= 1, "the denied key creation, at least");
 
-    // Revoked, expired, forged, or its user disabled: no token.
+    // Revoked, expired, or its user disabled: no key, and out of the
+    // enrolled set.
     let (status, _) = api
-        .call(
-            device,
-            Method::DELETE,
-            &format!("/v1/auth/tokens/{id}"),
-            None,
-        )
+        .call(device, Method::DELETE, &format!("/v1/auth/keys/{id}"), None)
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(
-        api.get(full, "/v1/auth/whoami").await.0,
-        StatusCode::UNAUTHORIZED
-    );
-    sqlx::query(
-        "update auth.api_tokens set expires_at = now() - interval '1 second' where name = 'dash'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        api.get(narrow, "/v1/auth/whoami").await.0,
-        StatusCode::UNAUTHORIZED
-    );
-    let forged = format!(
-        "{}{}",
-        &rename_token[..rename_token.len() - 64],
-        "0".repeat(64)
-    );
-    assert_eq!(
-        api.get(As::Token(&forged), "/v1/auth/whoami").await.0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(api.get(rename, "/v1/auth/whoami").await.0, StatusCode::OK);
+    assert_eq!(api.name(full).await, None);
+    assert!(!enrolled(&db, full).await);
+    sqlx::query("update auth.api_keys set expires_at = now() - interval '1 second' where name = 'dash'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(api.name(narrow).await, None);
+    assert!(!enrolled(&db, narrow).await);
+    assert_eq!(api.name(rename).await.as_deref(), Some("alice"));
     sqlx::query("update auth.users set disabled_at = now() where name = 'alice'")
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        api.get(rename, "/v1/auth/whoami").await.0,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(api.name(rename).await, None);
+    assert!(!enrolled(&db, rename).await);
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn service_accounts_get_api_tokens(pool: PgPool) {
+async fn service_accounts_get_api_keys(pool: PgPool) {
     let api = Api::new(pool.clone(), AuthSettings::default());
     let db = Db::from(pool.clone());
     let (alice, device) = user(&pool, "alice", None).await;
@@ -358,27 +344,23 @@ async fn service_accounts_get_api_tokens(pool: PgPool) {
     else {
         panic!()
     };
-    let path = format!("/v1/service-accounts/{}/api-tokens", sa.id);
-    // Longer than its own short tokens, which last a day at most.
-    let (status, t) = api
-        .token(
+    let path = format!("/v1/service-accounts/{}/api-keys", sa.id);
+    let (key, status, made) = api
+        .key(
             device,
             &path,
             json!({ "name": "deploys", "ttl_seconds": 30 * 86400, "projects": [api_project] }),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{t}");
-    let token = secret(&t);
-    let bearer = As::Token(&token);
-    let (_, me) = api.get(bearer, "/v1/auth/whoami").await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (_, me) = api.get(key, "/v1/auth/whoami").await;
     assert_eq!(
         (&me["kind"], &me["name"]),
         (&json!("service_account"), &json!("ci"))
     );
-    // It mints no tokens of its own.
-    let (status, _) = api
-        .token(bearer, &path, json!({ "ttl_seconds": 600 }))
-        .await;
+    assert!(enrolled(&db, key).await);
+    // It makes no keys of its own.
+    let (_, status, _) = api.key(key, &path, json!({ "ttl_seconds": 600 })).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (_, list) = api.get(device, &path).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
@@ -394,27 +376,29 @@ async fn service_accounts_get_api_tokens(pool: PgPool) {
     else {
         panic!()
     };
-    let (status, _) = api
-        .token(
-            device,
-            &path,
-            json!({ "ttl_seconds": 600, "projects": [elsewhere.id] }),
-        )
+    let (_, status, _) = api
+        .key(device, &path, json!({ "ttl_seconds": 600, "projects": [elsewhere.id] }))
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    // Revoking the account's tokens revokes these too.
+    // The short-lived tokens are gone.
+    let (status, _) = api
+        .post(device, &format!("/v1/service-accounts/{}/tokens", sa.id), json!({}))
+        .await;
+    assert!(
+        matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+        "{status}"
+    );
+    // Revoking the account's keys revokes these too.
     let (status, _) = api
         .post(
             device,
-            &format!("/v1/service-accounts/{}/revoke-tokens", sa.id),
+            &format!("/v1/service-accounts/{}/revoke-keys", sa.id),
             json!({}),
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(
-        api.get(bearer, "/v1/auth/whoami").await.0,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(api.name(key).await, None);
+    assert!(!enrolled(&db, key).await);
 }
 
 /// A recovery request, signed by `key`, enrolling `device`.

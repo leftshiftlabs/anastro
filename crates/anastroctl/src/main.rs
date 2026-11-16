@@ -51,6 +51,11 @@ struct Cli {
     #[arg(long, global = true, env = "ANASTRO_ORG", help_heading = GLOBAL_OPTIONS)]
     org: Option<String>,
 
+    /// Act as the API key in this file instead of this device (§18.4). Or
+    /// put the key itself in `ANASTRO_KEY`.
+    #[arg(long, global = true, env = "ANASTRO_KEY_FILE", help_heading = GLOBAL_OPTIONS)]
+    key_file: Option<PathBuf>,
+
     /// Config repo containing anastro.toml and nodes/.
     #[arg(
         long,
@@ -209,7 +214,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: orgs::OrgCmd,
     },
-    /// Your devices and API tokens.
+    /// Your devices and API keys.
     Account {
         #[command(subcommand)]
         cmd: AccountCmd,
@@ -262,11 +267,11 @@ enum AccountCmd {
         #[command(subcommand)]
         cmd: DeviceCmd,
     },
-    /// API tokens for scripts and CI: yours, or a service account's (§18.2).
-    #[command(alias = "tokens")]
-    Token {
+    /// API keys for scripts and CI: yours, or a service account's (§18.4).
+    #[command(alias = "keys")]
+    Key {
         #[command(subcommand)]
-        cmd: TokenCmd,
+        cmd: ApiKeyCmd,
     },
 }
 
@@ -717,8 +722,9 @@ enum DeviceCmd {
 }
 
 #[derive(Subcommand)]
-enum TokenCmd {
-    /// Make a token; prints it, once.
+enum ApiKeyCmd {
+    /// Make a key pair here and register its public key; prints the secret,
+    /// once. Use it with `ANASTRO_KEY` or `--key-file`.
     Create {
         /// What it's for.
         #[arg(long)]
@@ -729,29 +735,36 @@ enum TokenCmd {
         /// Only this operation, by ID, or `read` for every GET (repeat for more).
         #[arg(long = "scope")]
         scopes: Vec<String>,
-        /// How long it lasts (`30d`, `12h`), at most [auth] api_token_max_ttl.
+        /// How long it lasts (`30d`, `12h`), at most [auth] api_key_max_ttl.
         #[arg(long)]
         ttl: String,
+        /// Register this public key (an endpoint ID) instead, made elsewhere;
+        /// no secret is printed.
+        #[arg(long, conflicts_with = "out")]
+        public_key: Option<String>,
+        /// Write the secret to this new file (mode 0600) instead of printing it.
+        #[arg(long)]
+        out: Option<PathBuf>,
         #[command(flatten)]
-        owner: TokenOwnerArgs,
+        owner: KeyOwnerArgs,
     },
-    /// List live tokens.
+    /// List live keys.
     #[command(alias = "ls")]
     List {
         #[command(flatten)]
-        owner: TokenOwnerArgs,
+        owner: KeyOwnerArgs,
     },
     /// Revoke one, by its ID.
     Revoke {
         id: String,
         #[command(flatten)]
-        owner: TokenOwnerArgs,
+        owner: KeyOwnerArgs,
     },
 }
 
 #[derive(clap::Args)]
-struct TokenOwnerArgs {
-    /// A service account's tokens rather than yours, by name.
+struct KeyOwnerArgs {
+    /// A service account's keys rather than yours, by name.
     #[arg(long)]
     service_account: Option<String>,
     /// The service account's project, if it belongs to one.
@@ -915,6 +928,7 @@ struct Ctx {
     client_file: PathBuf,
     context: Option<String>,
     org: Option<String>,
+    key_file: Option<PathBuf>,
     dir: PathBuf,
     operator_key: PathBuf,
     identity: PathBuf,
@@ -969,6 +983,8 @@ impl Ctx {
     async fn open(&self, as_operator: bool) -> anyhow::Result<Session> {
         let who = if as_operator {
             As::Operator(Box::new(config::operator_key(&self.operator_key)?))
+        } else if let Some(key) = remote::api_key(self.key_file.as_deref())? {
+            As::Key(Box::new(key))
         } else {
             As::Device
         };
@@ -1009,6 +1025,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         client_file,
         context: cli.context,
         org: cli.org,
+        key_file: cli.key_file,
         dir: cli.dir,
         as_operator: cli.as_operator,
     };
@@ -1197,36 +1214,42 @@ async fn account(ctx: &Ctx, session: &Session, cmd: AccountCmd) -> anyhow::Resul
                 auth::connect_phone(session, &context, &name, link).await
             }
         },
-        AccountCmd::Token { cmd } => {
+        AccountCmd::Key { cmd } => {
             let org = ctx.org();
-            fn owner<'a>(org: Option<&'a str>, o: &'a TokenOwnerArgs) -> auth::TokenOwner<'a> {
-                auth::TokenOwner {
+            fn owner<'a>(org: Option<&'a str>, o: &'a KeyOwnerArgs) -> auth::KeyOwner<'a> {
+                auth::KeyOwner {
                     org,
                     service_account: o.service_account.as_deref(),
                     project: o.sa_project.as_deref(),
                 }
             }
             match &cmd {
-                TokenCmd::Create {
+                ApiKeyCmd::Create {
                     name,
                     projects,
                     scopes,
                     ttl,
+                    public_key,
+                    out,
                     owner: o,
                 } => {
-                    auth::create_token(
+                    auth::create_key(
                         session,
                         owner(org, o),
-                        name.as_deref(),
-                        projects,
-                        scopes,
-                        ttl,
+                        auth::NewKey {
+                            name: name.as_deref(),
+                            projects,
+                            scopes,
+                            ttl,
+                            public_key: public_key.as_deref(),
+                            out: out.as_deref(),
+                        },
                     )
                     .await
                 }
-                TokenCmd::List { owner: o } => auth::list_tokens(session, owner(org, o)).await,
-                TokenCmd::Revoke { id, owner: o } => {
-                    auth::revoke_token(session, owner(org, o), id).await
+                ApiKeyCmd::List { owner: o } => auth::list_keys(session, owner(org, o)).await,
+                ApiKeyCmd::Revoke { id, owner: o } => {
+                    auth::revoke_key(session, owner(org, o), id).await
                 }
             }
         }

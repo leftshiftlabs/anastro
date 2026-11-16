@@ -237,7 +237,7 @@ pub struct Args {
     archive_after_settled: Option<Duration>,
 
     /// `[auth]` as `machined` renders it, with the recovery key's public half
-    /// (§18.9). Without it: the default API token cap, and no recovery.
+    /// (§18.9). Without it: the default API key cap, and no recovery.
     #[arg(long, env = "ANASTRO_AUTH_CONFIG")]
     auth_config: Option<PathBuf>,
 }

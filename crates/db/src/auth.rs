@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -34,6 +33,11 @@ pub enum Identity {
     /// An invite's or recovery link's key (§18.3), live until it's used or
     /// expires: it only redeems itself.
     Enrollment {
+        id: Uuid,
+    },
+    /// A live API key (§18.4): who it acts as is looked up by its ID, with
+    /// the projects and scopes that narrow it. It has no node API role.
+    ApiKey {
         id: Uuid,
     },
 }
@@ -76,6 +80,9 @@ pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sq
     if let Some((id,)) = enrollment {
         return Ok(Some(Identity::Enrollment { id }));
     }
+    if let Some(id) = crate::api_keys::by_endpoint(&mut conn, endpoint_id).await? {
+        return Ok(Some(Identity::ApiKey { id }));
+    }
     let user: Option<(Uuid, String, Option<String>, bool)> = sqlx::query_as(concat!(
         "select u.id, u.name, u.cluster_role, d.pairing from auth.devices d join auth.users u on u.id = d.user_id \
          where d.endpoint_id = $1 and ",
@@ -95,8 +102,8 @@ pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sq
 }
 
 /// Every endpoint allowed past the iroh handshake and the relays, and who it
-/// is (§11.4): nodes, active devices, registered host agents, and the keys of
-/// live invites and recovery links.
+/// is (§11.4): nodes, active devices, registered host agents, live API keys,
+/// and the keys of live invites and recovery links.
 pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Error> {
     let mut conn = db.read().await?;
     let devices: Vec<(String, Uuid, String, Option<String>, bool)> = sqlx::query_as(concat!(
@@ -116,7 +123,11 @@ pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Err
     )
     .fetch_all(&mut *conn)
     .await?;
+    let keys = crate::api_keys::live_endpoints(&mut conn).await?;
     let mut out = BTreeMap::new();
+    for (endpoint_id, id) in keys {
+        out.insert(endpoint_id, Identity::ApiKey { id });
+    }
     for (endpoint_id, id) in enrollments {
         out.insert(endpoint_id, Identity::Enrollment { id });
     }
@@ -484,11 +495,6 @@ pub async fn update_device_info(
     .await?
     .rows_affected();
     Ok(updated == 1)
-}
-
-/// A secret's SHA-256: what the database keeps instead of the secret.
-pub(crate) fn hash(secret: &str) -> Vec<u8> {
-    Sha256::digest(secret.as_bytes()).to_vec()
 }
 
 /// Whether `user` exists and isn't disabled.

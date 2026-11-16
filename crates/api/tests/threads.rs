@@ -3003,7 +3003,7 @@ async fn org_shredding_requires_its_owner_and_the_exact_confirmation(pool: PgPoo
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn bearer_tokens_cannot_manage_human_pins_or_workstation_mounts(pool: PgPool) {
+async fn api_keys_cannot_manage_human_pins_or_workstation_mounts(pool: PgPool) {
     let api = Api::new(pool.clone()).await;
     let (owner, user) = person(&pool, "owner").await;
     let project = project(&pool, &[(user, "owner")]).await;
@@ -3017,16 +3017,17 @@ async fn bearer_tokens_cannot_manage_human_pins_or_workstation_mounts(pool: PgPo
         .await;
     assert_eq!(status, StatusCode::CREATED, "{machine}");
     let machine = machine["id"].as_str().unwrap();
-    let (status, token) = api
+    let key = SecretKey::generate().public();
+    let (status, made) = api
         .call(
             Method::POST,
-            "/v1/auth/tokens",
+            "/v1/auth/keys",
             owner,
-            Some(json!({"name":"storage-test","ttl_seconds":3600})),
+            Some(json!({"name":"storage-test","ttl_seconds":3600,"endpoint_id":key.to_string()})),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{token}");
-    let who = Who::Token(token["token"].as_str().unwrap().to_owned());
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let who = Who::Peer(key);
     for (method, suffix, body) in [
         (Method::GET, "pins".to_owned(), None),
         (Method::PUT, "pins/test".to_owned(), Some(json!({}))),

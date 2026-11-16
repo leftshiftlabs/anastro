@@ -302,11 +302,11 @@ Where host agents fetch machines' Nix environments from. Hosts build nothing: an
 
 ## [auth]
 
-Web sign-in.
+Credentials.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `api_token_max_ttl` | string | `"90d"` | The longest an API token may last. |
+| `api_key_max_ttl` | string | `"90d"` | The longest an API key may last. |
 
 ## [integrations.github]
 

@@ -234,7 +234,7 @@ pub async fn access(
 ) -> Result<Access, sqlx::Error> {
     let in_project = resource.project.is_some();
     if principal
-        .api_token()
+        .api_key()
         .is_some_and(|t| !t.reaches(resource.project))
     {
         return Ok(Access {
@@ -351,7 +351,7 @@ pub async fn visible_projects(
         _ => return Ok(Vec::new()),
     };
     let mut seen = orgs::visible_projects(db, viewer, org).await?;
-    if let Some(t) = principal.api_token() {
+    if let Some(t) = principal.api_key() {
         seen.retain(|p| t.reaches(Some(p.id)));
     }
     Ok(seen)

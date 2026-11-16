@@ -87,5 +87,7 @@ has the long-term list, and each spec section ends with what's built so far.
 
 ## Tools
 
-- **`anastroctl api` only sends `GET`.** Use the command for an operation, or an API token over
-  HTTP.
+- **`anastroctl api` only sends `GET`.** Use the command for an operation. There's no HTTP API to
+  send other requests to; a local proxy for HTTP clients is planned (`anastroctl proxy`).
+- **No workload identity for CI yet.** A CI job stores an API key in `ANASTRO_KEY`; trading GitHub
+  Actions' OIDC token for a short-lived key is planned.

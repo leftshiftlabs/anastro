@@ -11,7 +11,7 @@ Work is isolated in `t3-b5f5fcba`, rebased through main `f6201f42`. Migrations 0
 ## Findings and fixes
 
 - Storage lifecycle endpoints require human device credentials before peer
-  extraction. API tokens cannot obtain mount grants, take over a writer,
+  extraction. API keys cannot obtain mount grants, take over a writer,
   manipulate user pins or shred an org. Shredding also requires the org owner,
   recent strong authentication and the exact destructive confirmation.
 - Writable workstation takeover shares the runner's journal, upload recovery

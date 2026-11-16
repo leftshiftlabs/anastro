@@ -31,7 +31,7 @@ import { type ComponentType, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { AccountChangedError, api, call, errorMessage } from "@/api/client";
 import {
-  apiTokensQuery,
+  apiKeysQuery,
   devicesQuery,
   projectsQuery,
   threadsQuery,
@@ -60,6 +60,7 @@ import type { TimestampFormat } from "@/lib/format";
 import type { ToolCallVisibility } from "@/lib/turns";
 import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
+import { apiKeySecret, newDeviceKey } from "@/lib/phone-link";
 import { MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, useUi } from "@/lib/store";
 import { AUTO_SETTLE_DAYS, MAX_AUTO_SETTLE_DAYS, MIN_AUTO_SETTLE_DAYS } from "@/lib/thread-list";
 import type { SettingsPath } from "@/lib/settings-search";
@@ -79,7 +80,7 @@ type Page = {
 const personal: Page[] = [
   { to: "/settings", title: "Account", icon: UserRound },
   { to: "/settings/devices", title: "Devices", icon: MonitorSmartphone },
-  { to: "/settings/tokens", title: "API tokens", icon: KeyRound },
+  { to: "/settings/keys", title: "API keys", icon: KeyRound },
   { to: "/settings/appearance", title: "Appearance", icon: Palette },
   { to: "/settings/interface", title: "Interface", icon: SlidersHorizontal },
   { to: "/settings/notifications", title: "Notifications", icon: Bell },
@@ -214,11 +215,11 @@ export function DeviceSettings() {
   );
 }
 
-/** Settings → API tokens (§18.2). */
-export function TokenSettings() {
+/** Settings → API keys (§18.4). */
+export function KeySettings() {
   return (
-    <SettingsPage title="API tokens">
-      <ApiTokens />
+    <SettingsPage title="API keys">
+      <ApiKeys />
     </SettingsPage>
   );
 }
@@ -665,74 +666,75 @@ function Devices() {
 const DAY = 86_400;
 
 /**
- * Your API tokens (§18.2): bearer tokens for scripts and CI that act as you,
- * narrowed to a project or to reading, until they expire. Shown once.
+ * Your API keys (§18.4): key pairs for scripts and CI that act as you,
+ * narrowed to a project or to reading, until they expire. This browser makes
+ * the key pair and registers only its public half; the secret is shown once.
  */
-function ApiTokens() {
+function ApiKeys() {
   const qc = useQueryClient();
-  const tokens = useQuery(apiTokensQuery);
+  const keys = useQuery(apiKeysQuery);
   const projects = useQuery(projectsQuery).data ?? [];
-  const [made, setMade] = useState<{ id: string; token: string }>();
+  const [made, setMade] = useState<{ id: string; secret: string }>();
   const revoke = useMutation({
-    mutationFn: (id: string) => call(api.DELETE("/v1/auth/tokens/{id}", { params: { path: { id } } })),
+    mutationFn: (id: string) => call(api.DELETE("/v1/auth/keys/{id}", { params: { path: { id } } })),
     onSuccess: (_, id) => {
       if (made?.id === id) setMade(undefined);
-      void qc.invalidateQueries({ queryKey: ["api-tokens"] });
+      void qc.invalidateQueries({ queryKey: ["api-keys"] });
     },
     onError: report("Revoking"),
   });
   const projectName = (id: string) => projects.find((p) => p.id === id)?.name ?? id;
   return (
     <SettingsSection
-      title="API tokens"
+      title="API keys"
       icon={<KeyRound className="size-4 text-muted-foreground" />}
-      description="Bearer tokens for scripts and CI. They act as you, narrowed to what you choose, until they expire."
-      headerAction={<CreateToken onMade={setMade} />}
+      description="Keys for scripts and CI. They act as you, narrowed to what you choose, until they expire."
+      headerAction={<CreateKey onMade={setMade} />}
     >
       {made && (
         <SettingsRow
-          title="Your new token"
-          description="Copy it now: it won't be shown again. Send it as an Authorization: Bearer header."
+          title="Your new key"
+          description="Copy it now: it won't be shown again, and the cluster never had it. Give it to anastroctl as ANASTRO_KEY."
           className="bg-success/4"
         >
           <div className="mt-2 flex items-center gap-2">
-            <CodeBox data-testid="new-token" className="flex-1">
-              {made.token}
+            <CodeBox data-testid="new-key" className="flex-1">
+              {made.secret}
             </CodeBox>
-            <CopyButton text={made.token} />
+            <CopyButton text={made.secret} />
           </div>
         </SettingsRow>
       )}
-      {tokens.isPending ? (
+      {keys.isPending ? (
         <SettingsLoading />
-      ) : tokens.isError ? (
-        <SettingsEmpty>{errorMessage(tokens.error)}</SettingsEmpty>
-      ) : tokens.data.length === 0 ? (
-        <SettingsEmpty>No API tokens.</SettingsEmpty>
+      ) : keys.isError ? (
+        <SettingsEmpty>{errorMessage(keys.error)}</SettingsEmpty>
+      ) : keys.data.length === 0 ? (
+        <SettingsEmpty>No API keys.</SettingsEmpty>
       ) : (
-        tokens.data.map((t) => (
+        keys.data.map((k) => (
           <SettingsRow
-            key={t.id}
-            data-testid={`token-${t.name}`}
+            key={k.id}
+            data-testid={`key-${k.name}`}
             title={
               <>
-                {t.name}
-                <code className="text-xs font-normal text-muted-foreground">{t.prefix}…</code>
+                {k.name}
+                <code className="text-xs font-normal text-muted-foreground">{k.endpoint_id.slice(0, 10)}…</code>
               </>
             }
             description={
               <>
-                {t.scopes.length ? t.scopes.join(", ") : "every operation"}
-                {t.projects ? ` · ${t.projects.map(projectName).join(", ")}` : " · all your projects"} · expires{" "}
-                {new Date(t.expires_at).toLocaleDateString()} · {t.last_used_at ? `used ${ago(t.last_used_at)}` : "never used"}
+                {k.scopes.length ? k.scopes.join(", ") : "every operation"}
+                {k.projects ? ` · ${k.projects.map(projectName).join(", ")}` : " · all your projects"} · expires{" "}
+                {new Date(k.expires_at).toLocaleDateString()} · {k.last_used_at ? `used ${ago(k.last_used_at)}` : "never used"}
               </>
             }
             control={
               <Confirm
-                title={`Revoke ${t.name}?`}
+                title={`Revoke ${k.name}?`}
                 description="Anything using it stops working at once."
                 action="Revoke"
-                onConfirm={() => revoke.mutate(t.id)}
+                onConfirm={() => revoke.mutate(k.id)}
                 trigger={
                   <Button size="xs" variant="destructive-outline">
                     Revoke
@@ -747,7 +749,7 @@ function ApiTokens() {
   );
 }
 
-function CreateToken({ onMade }: { onMade(t: { id: string; token: string }): void }) {
+function CreateKey({ onMade }: { onMade(k: { id: string; secret: string }): void }) {
   const qc = useQueryClient();
   const projects = useQuery(projectsQuery).data ?? [];
   const [open, setOpen] = useState(false);
@@ -756,29 +758,33 @@ function CreateToken({ onMade }: { onMade(t: { id: string; token: string }): voi
   const [readOnly, setReadOnly] = useState(false);
   const [project, setProject] = useState("*");
   const create = useMutation({
-    mutationFn: () =>
-      call(
-        api.POST("/v1/auth/tokens", {
+    mutationFn: async () => {
+      const { seed, endpointId } = await newDeviceKey();
+      const k = await call(
+        api.POST("/v1/auth/keys", {
           body: {
             name: name.trim() || undefined,
+            endpoint_id: endpointId,
             ttl_seconds: Number(days) * DAY,
             scopes: readOnly ? ["read"] : undefined,
             projects: project !== "*" ? [project] : undefined,
           },
         }),
-      ),
-    onSuccess: (t) => {
-      onMade({ id: t.id, token: t.token ?? "" });
+      );
+      return { id: k.id, secret: apiKeySecret(seed) };
+    },
+    onSuccess: (k) => {
+      onMade(k);
       setOpen(false);
       setName("");
-      void qc.invalidateQueries({ queryKey: ["api-tokens"] });
+      void qc.invalidateQueries({ queryKey: ["api-keys"] });
     },
-    onError: report("Creating a token"),
+    onError: report("Creating a key"),
   });
   return (
     <>
       <Button size="xs" onClick={() => setOpen(true)}>
-        <Plus /> New token
+        <Plus /> New key
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup className="max-w-md">
@@ -790,12 +796,12 @@ function CreateToken({ onMade }: { onMade(t: { id: string; token: string }): voi
             }}
           >
             <DialogHeader>
-              <DialogTitle>New API token</DialogTitle>
+              <DialogTitle>New API key</DialogTitle>
               <DialogDescription>It acts as you. You'll see it once.</DialogDescription>
             </DialogHeader>
             <DialogPanel>
               <Field label="Name">
-                <Input aria-label="Token name" placeholder="ci" value={name} onChange={(e) => setName(e.target.value)} />
+                <Input aria-label="Key name" placeholder="ci" value={name} onChange={(e) => setName(e.target.value)} />
               </Field>
               <div className="grid grid-cols-2 gap-3">
                 <Field label="Expires in">
@@ -813,7 +819,7 @@ function CreateToken({ onMade }: { onMade(t: { id: string; token: string }): voi
                 </Field>
                 <Field label="Project">
                   <Choice
-                    label="Token project"
+                    label="Key project"
                     className="w-full"
                     value={project}
                     onChange={setProject}
@@ -834,7 +840,7 @@ function CreateToken({ onMade }: { onMade(t: { id: string; token: string }): voi
                 Cancel
               </Button>
               <Button type="submit" disabled={create.isPending}>
-                Create token
+                Create key
               </Button>
             </DialogFooter>
           </form>

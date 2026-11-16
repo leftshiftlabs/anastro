@@ -84,7 +84,7 @@ To add someone who already has an account, use `anastroctl org member add <user>
 | Devices running `anastroctl` | `anastroctl login`, or a link ([The CLI](/using/cli/#sign-in-this-device)) | `anastroctl account device list`, `revoke <device>` |
 
 Approving a device and sending invites are sensitive: they work only from a device, never with an
-API token.
+API key.
 
 ## Recover an account
 
@@ -106,15 +106,14 @@ org role, or to one project with a project role:
 
 ```sh
 anastroctl org service-account create ci --project api --role editor
-anastroctl org service-account token ci --project api --ttl 1h       # up to 24h, printed once
-anastroctl account token create --service-account ci --sa-project api --ttl 30d --name github-actions
-anastroctl org service-account revoke-tokens ci --project api
+anastroctl account key create --service-account ci --sa-project api --ttl 30d --name github-actions
+anastroctl org service-account revoke-keys ci --project api       # every key it was given so far
 anastroctl org service-account delete ci --project api
 ```
 
-Whoever manages it issues its tokens; a service account can't mint its own. Send either kind as
-`Authorization: Bearer <token>` to the cluster's HTTPS API. For tokens of your own, see
-[The CLI](/using/cli/#tokens-for-scripts-and-ci).
+Whoever manages it gives it API keys; a service account can't give itself one. Run `anastroctl`
+with the key in `ANASTRO_KEY`. For keys of your own, see
+[The CLI](/using/cli/#keys-for-scripts-and-ci).
 
 ## Agents act as you
 

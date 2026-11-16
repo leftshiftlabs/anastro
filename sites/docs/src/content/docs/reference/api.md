@@ -69,14 +69,14 @@ admin go over iroh, and need no HTTPS API.
 | --- | --- | --- |
 | Device key | The iroh connection itself | `anastroctl`, `anastroctl ui` and the apps (the web UI goes through them), `anastroctl mcp serve`, `anastroctl inference proxy`. Each device has its own key, approved once by its key (`anastroctl login`, then `anastroctl account device approve <join string>`), or enrolled by redeeming an invite, recovery or sign-in link. |
 | Operator key | The iroh connection (`anastroctl --as-operator`) | The keys in `cluster.operator_keys`. On the node API they're admins, with no database needed. On the cluster API they may only list and drain nodes and hosts. |
-| API token | `Authorization: Bearer anastro_at_…` | Scripts and CI. Made with `anastroctl account token create --ttl <ttl>`, optionally limited to projects (`--project`) and operations (`--scope`, or `read` for every `GET`). At most `[auth] api_token_max_ttl` (90 days by default). |
-| Service-account token | `Authorization: Bearer anastro_sat_…` | Automation acting as a service account. `anastroctl org service-account token <name>`, an hour by default, a day at most. |
+| API key | The iroh connection, as its own key (`ANASTRO_KEY` or `--key-file`) | Scripts, CI and service accounts. Made with `anastroctl account key create --ttl <ttl>` (or Settings → API keys): the key pair is made on your side and only its public key is registered. Optionally limited to projects (`--project`) and operations (`--scope`, or `read` for every `GET`). At most `[auth] api_key_max_ttl` (90 days by default). |
 | Gateway token | `Authorization: Bearer agw1.…` or `x-api-key` | The inference gateway (`/v1/inference/…`) only: thread, machine and personal tokens. |
 
-Tokens are shown once and stored only as hashes. `apid` takes no cookies.
+Gateway tokens are shown once and stored only as hashes; for API keys the cluster never has the
+secret. `apid` takes no cookies.
 
 **Sensitive actions** (revealing a secret, approving devices, inviting people, issuing recovery
-links, linking inference accounts, deleting projects) need a device key. API tokens and MCP tool
+links, linking inference accounts, deleting projects) need a device key. API keys and MCP tool
 calls never qualify: they get a `403`.
 
 ## Errors
@@ -120,8 +120,7 @@ anastroctl api get /api/openapi/cluster.json -n <node>
 ```
 
 It asks the first node in the context unless `-n` names one. Only `GET` is supported; for
-anything else, use the command for it (see [anastroctl](/reference/cli/)) or an API token over
-HTTP.
+anything else, use the command for it (see [anastroctl](/reference/cli/)).
 
 For the full design, see the spec's
 [API definition](https://github.com/leftshiftlabs/anastro/blob/main/docs/spec.md#53-api-definition-openapi-is-the-contract)

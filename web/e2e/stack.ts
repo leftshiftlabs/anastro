@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { type BrowserContext, expect, type Page } from "@playwright/test";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
-/** apid's plain HTTP listener: API tokens call it directly. */
+/** apid's plain HTTP listener. */
 export const PORT = Number(process.env.E2E_APID_PORT ?? 7543);
 export const API = `http://127.0.0.1:${PORT}`;
 const IROH_PORT = Number(process.env.E2E_IROH_PORT ?? 7544);
@@ -24,7 +24,7 @@ const pgdir =
 export const databaseUrl = `postgres:///${DATABASE}?host=${pgdir}&user=anastro`;
 const target = process.env.CARGO_TARGET_DIR ?? join(root, "target");
 const anastrod = process.env.ANASTROD ?? join(target, "debug/anastrod");
-const anastroctl = process.env.ANASTROCTL ?? join(target, "debug/anastroctl");
+export const anastroctl = process.env.ANASTROCTL ?? join(target, "debug/anastroctl");
 
 /**
  * Sign `page`'s browser in: a fresh `anastroctl ui` for it, as the first

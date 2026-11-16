@@ -33,7 +33,7 @@ The old top-level account and operator commands have moved. Update scripts to us
 
 | Previous command | Current command |
 | --- | --- |
-| `devices`, `tokens` | `account device`, `account token` |
+| `devices`, `tokens` | `account device`, `account key` |
 | `apply`, `bootstrap`, `unseal`, `upgrade`, `backup`, `postgres`, `storage` | The same command under `cluster` |
 | `secret identity`, `operator-key id` | `cluster key age`, `cluster key operator` |
 | `secret init`, `secret set`, `secret ls`, `secret rm` | `cluster bundle init`, `cluster bundle set`, `cluster bundle list`, `cluster bundle delete` |
@@ -143,15 +143,16 @@ anastroctl ui
 opens the UI at a fresh `http://anastro-<random>.localhost:<port>` origin, signed in as this device. See [The web UI](/using/web-ui/).
 Thread and machine commands accept a project's name or ID with `--project`, from `project list`.
 
-## Tokens for scripts and CI
+## Keys for scripts and CI
 
 `anastroctl` signs in with a device key, which belongs on a person's computer. For scripts and CI,
-make an **API token** and send it as `Authorization: Bearer <token>`:
+make an **API key**: a key pair made where you run the command, whose public half the cluster
+registers. The secret never leaves your machine until you put it somewhere.
 
 ```sh
-anastroctl account token create --name ci --ttl 30d --project api --scope read
-anastroctl account token list
-anastroctl account token revoke <id>
+anastroctl account key create --name ci --ttl 30d --project api --scope read
+anastroctl account key list
+anastroctl account key revoke <id>
 ```
 
 | Option | Effect |
@@ -159,10 +160,21 @@ anastroctl account token revoke <id>
 | `--ttl` | Required: how long it lasts (`12h`, `30d`), at most 90 days unless your operator changed it |
 | `--project` | Only this project (repeat for more); default: everywhere you have access |
 | `--scope` | Only this operation, by ID, or `read` for every read (repeat for more); default: everything you can do |
-| `--service-account` | A [service account's](/using/teams/#service-accounts) token instead of yours |
+| `--service-account` | A [service account's](/using/teams/#service-accounts) key instead of yours |
+| `--out` | Write the secret to this new file (mode 0600) instead of printing it |
+| `--public-key` | Register a public key made elsewhere; nothing secret is printed |
 
-The token is printed once. It acts as you (or the service account), narrowed to what you chose. It
-can't create credentials or do sensitive actions such as approving devices.
+The secret is printed once, as `anastro_sk_…`. Run `anastroctl` with it in `ANASTRO_KEY`, or with
+`--key-file <file>`, and it acts as the key instead of this device: as you (or the service
+account), narrowed to what you chose. It can't create credentials or do sensitive actions such as
+approving devices.
+
+In CI, commit the client file (it holds no secret, only the cluster's nodes) and put the key in
+the CI's secrets:
+
+```sh
+ANASTRO_KEY=${{ secrets.ANASTRO_KEY }} anastroctl --anastroconfig anastro.toml machine list
+```
 
 ```sh
 curl -H "Authorization: Bearer $ANASTRO_TOKEN" \

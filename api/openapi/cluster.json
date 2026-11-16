@@ -359,6 +359,129 @@
         ]
       }
     },
+    "/v1/auth/keys": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Your API keys.",
+        "operationId": "list_api_keys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ApiKey"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Register an API key for yourself, for a script or CI: its client made\nthe key pair, and it acts as you, within its projects and scopes, until\nit expires. A key can't make another.",
+        "operationId": "create_api_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateApiKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKey"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The public key is already in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/keys/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke one of your API keys.",
+        "operationId": "revoke_api_key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "404": {
+            "description": "Not one of yours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/auth/recovery": {
       "post": {
         "tags": [
@@ -438,119 +561,6 @@
         },
         "x-roles": [
           "public"
-        ]
-      }
-    },
-    "/v1/auth/tokens": {
-      "get": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Your API tokens.",
-        "operationId": "list_api_tokens",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/ApiToken"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "authenticated"
-        ]
-      },
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Make yourself an API token, for a script or CI: it acts as you, within\nits projects and scopes, until it expires. Shown once. A token can't make\nanother.",
-        "operationId": "create_api_token",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateApiToken"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiToken"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "authenticated"
-        ]
-      }
-    },
-    "/v1/auth/tokens/{id}": {
-      "delete": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Revoke one of your API tokens.",
-        "operationId": "revoke_api_token",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Revoked"
-          },
-          "404": {
-            "description": "Not one of yours",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "authenticated"
         ]
       }
     },
@@ -9502,13 +9512,13 @@
         ]
       }
     },
-    "/v1/service-accounts/{service_account}/api-tokens": {
+    "/v1/service-accounts/{service_account}/api-keys": {
       "get": {
         "tags": [
           "service-accounts"
         ],
-        "summary": "A service account's API tokens.",
-        "operationId": "list_service_account_api_tokens",
+        "summary": "A service account's API keys.",
+        "operationId": "list_service_account_api_keys",
         "parameters": [
           {
             "name": "service_account",
@@ -9527,7 +9537,7 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "$ref": "#/components/schemas/ApiToken"
+                    "$ref": "#/components/schemas/ApiKey"
                   }
                 }
               }
@@ -9556,8 +9566,8 @@
         "tags": [
           "service-accounts"
         ],
-        "summary": "Make a service account an API token: longer-lived than its short tokens\n(up to `[auth] api_token_max_ttl`), narrowed to projects and scopes it\nreaches. Shown once.",
-        "operationId": "create_service_account_api_token",
+        "summary": "Register an API key for a service account, narrowed to projects and\nscopes it reaches, up to `[auth] api_key_max_ttl`.",
+        "operationId": "create_service_account_api_key",
         "parameters": [
           {
             "name": "service_account",
@@ -9573,7 +9583,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CreateApiToken"
+                "$ref": "#/components/schemas/CreateApiKey"
               }
             }
           },
@@ -9584,7 +9594,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiToken"
+                  "$ref": "#/components/schemas/ApiKey"
                 }
               }
             }
@@ -9606,6 +9616,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The public key is already in use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-resource": {
@@ -9618,13 +9638,13 @@
         ]
       }
     },
-    "/v1/service-accounts/{service_account}/api-tokens/{id}": {
+    "/v1/service-accounts/{service_account}/api-keys/{id}": {
       "delete": {
         "tags": [
           "service-accounts"
         ],
-        "summary": "Revoke one of a service account's API tokens.",
-        "operationId": "revoke_service_account_api_token",
+        "summary": "Revoke one of a service account's API keys.",
+        "operationId": "revoke_service_account_api_key",
         "parameters": [
           {
             "name": "service_account",
@@ -9669,13 +9689,13 @@
         ]
       }
     },
-    "/v1/service-accounts/{service_account}/revoke-tokens": {
+    "/v1/service-accounts/{service_account}/revoke-keys": {
       "post": {
         "tags": [
           "service-accounts"
         ],
-        "summary": "Make every token issued to the service account so far stop working.",
-        "operationId": "revoke_service_account_tokens",
+        "summary": "Make every API key the service account was given so far stop working.",
+        "operationId": "revoke_service_account_keys",
         "parameters": [
           {
             "name": "service_account",
@@ -9692,65 +9712,6 @@
             "description": "Revoked"
           },
           "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-resource": {
-          "kind": "service_account",
-          "path": "service_account"
-        },
-        "x-roles": [
-          "org:admin",
-          "project:owner"
-        ]
-      }
-    },
-    "/v1/service-accounts/{service_account}/tokens": {
-      "post": {
-        "tags": [
-          "service-accounts"
-        ],
-        "summary": "Issue a short-lived token for a service account, for CI or a scheduled\njob. Shown once. A service account can't mint its own.",
-        "operationId": "create_service_account_token",
-        "parameters": [
-          {
-            "name": "service_account",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateServiceAccountToken"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ServiceAccountToken"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "ttl_seconds out of range",
             "content": {
               "application/json": {
                 "schema": {
@@ -13796,12 +13757,12 @@
           }
         }
       },
-      "ApiToken": {
+      "ApiKey": {
         "type": "object",
         "required": [
           "id",
           "name",
-          "prefix",
+          "endpoint_id",
           "scopes",
           "created_at",
           "expires_at"
@@ -13810,6 +13771,10 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "endpoint_id": {
+            "type": "string",
+            "description": "Its public key, the endpoint ID it connects as."
           },
           "expires_at": {
             "type": "string",
@@ -13829,10 +13794,6 @@
           "name": {
             "type": "string"
           },
-          "prefix": {
-            "type": "string",
-            "description": "The token's first characters (`anastro_at_1a2b3c4d`), to tell it apart."
-          },
           "projects": {
             "type": [
               "array",
@@ -13848,13 +13809,6 @@
             "items": {
               "type": "string"
             }
-          },
-          "token": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The bearer token (`Authorization: Bearer …`), only when it's made:\nshown once, only a hash of it kept."
           }
         }
       },
@@ -14813,19 +14767,24 @@
           }
         }
       },
-      "CreateApiToken": {
+      "CreateApiKey": {
         "type": "object",
-        "description": "A new API token (§18.2): personal, or a service account's.",
+        "description": "A new API key (§18.2): personal, or a service account's. Its client\nmade the key pair; only the public key comes here.",
         "required": [
+          "endpoint_id",
           "ttl_seconds"
         ],
         "properties": {
+          "endpoint_id": {
+            "type": "string",
+            "description": "Its public key: an iroh endpoint ID."
+          },
           "name": {
             "type": [
               "string",
               "null"
             ],
-            "description": "What it's for, e.g. `ci`. Default: `token`."
+            "description": "What it's for, e.g. `ci`. Default: `key`."
           },
           "projects": {
             "type": [
@@ -14851,7 +14810,7 @@
           "ttl_seconds": {
             "type": "integer",
             "format": "int64",
-            "description": "How long it lasts, at most `[auth] api_token_max_ttl` (90 days by default).",
+            "description": "How long it lasts, at most `[auth] api_key_max_ttl` (90 days by default).",
             "minimum": 0
           }
         }
@@ -15136,20 +15095,6 @@
                 "type": "null"
               }
             ]
-          }
-        }
-      },
-      "CreateServiceAccountToken": {
-        "type": "object",
-        "properties": {
-          "ttl_seconds": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32",
-            "description": "How long the token lasts: default an hour, at most a day.",
-            "minimum": 0
           }
         }
       },
@@ -20613,23 +20558,6 @@
           }
         }
       },
-      "ServiceAccountToken": {
-        "type": "object",
-        "required": [
-          "token",
-          "expires_at"
-        ],
-        "properties": {
-          "expires_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "token": {
-            "type": "string",
-            "description": "A bearer token (`Authorization: Bearer …`). Shown once; only its hash\nis kept."
-          }
-        }
-      },
       "SetFileViewed": {
         "type": "object",
         "required": [
@@ -22445,7 +22373,7 @@
               },
               "device": {
                 "type": "string",
-                "description": "Endpoint ID of the device key this request came from, or\n`token:<id>` for an API token (§18.2)."
+                "description": "Endpoint ID of the device key this request came from, or\n`key:<endpoint ID>` for an API key (§18.4)."
               },
               "id": {
                 "type": "string",

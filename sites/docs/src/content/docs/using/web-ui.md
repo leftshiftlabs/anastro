@@ -85,7 +85,7 @@ Agents can read them only after an editor turns on **Agents can read these notes
 
 | Group | Pages |
 |---|---|
-| You | Account, Devices, API tokens, Appearance, Interface, Notifications, Defaults, Keybindings, Diff, Threads, Archived threads, Usage, About |
+| You | Account, Devices, API keys, Appearance, Interface, Notifications, Defaults, Keybindings, Diff, Threads, Archived threads, Usage, About |
 | Your org | General, Members, GitHub, Inference, MCP servers, Secrets |
 
 Settings has its own search (`/` or `⌘F` on a settings page). **Notifications** are off by default;

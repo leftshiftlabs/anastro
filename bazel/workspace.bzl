@@ -142,7 +142,7 @@ CRATES = {
         "license": "Apache-2.0",
         "name": "anastro-api",
         "tests": {
-            "api_tokens": "tests/api_tokens.rs",
+            "api_keys": "tests/api_keys.rs",
             "auth": "tests/auth.rs",
             "config": "tests/config.rs",
             "dwfs": "tests/dwfs.rs",

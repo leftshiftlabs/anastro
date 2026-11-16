@@ -5,7 +5,7 @@
 export type SettingsPath =
   | "/settings"
   | "/settings/devices"
-  | "/settings/tokens"
+  | "/settings/keys"
   | "/settings/appearance"
   | "/settings/interface"
   | "/settings/notifications"
@@ -26,7 +26,7 @@ export type SettingsPath =
 export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings": "Account",
   "/settings/devices": "Devices",
-  "/settings/tokens": "API tokens",
+  "/settings/keys": "API keys",
   "/settings/appearance": "Appearance",
   "/settings/interface": "Interface",
   "/settings/notifications": "Notifications",
@@ -50,7 +50,7 @@ export type SettingsSearchItem = { id: string; title: string; to: SettingsPath; 
 export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "approve-device", title: "Approve a device", to: "/settings/devices", terms: ["login", "join", "pair"] },
   { id: "devices", title: "Devices", to: "/settings/devices", terms: ["anastroctl", "laptop"] },
-  { id: "api-tokens", title: "API tokens", to: "/settings/tokens", terms: ["token", "automation", "ci"] },
+  { id: "api-keys", title: "API keys", to: "/settings/keys", terms: ["key", "token", "automation", "ci"] },
   { id: "theme", title: "Theme", to: "/settings/appearance", terms: ["appearance", "dark", "light", "system", "mode", "color scheme"] },
   { id: "contrast", title: "Contrast", to: "/settings/appearance", terms: ["accessibility", "borders", "text"] },
   { id: "effort-display", title: "Effort display", to: "/settings/appearance", terms: ["reasoning", "bars", "thinking"] },

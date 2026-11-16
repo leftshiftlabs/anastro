@@ -1,4 +1,4 @@
-//! `[auth]` as `apid` runs it (§18.9): the longest API token, the bundle's
+//! `[auth]` as `apid` runs it (§18.9): the longest API key, the bundle's
 //! recovery key, and which local UI proxy origins a request may come from.
 
 use std::path::Path;
@@ -37,9 +37,9 @@ pub(super) fn local_proxy_hostname(name: &str) -> bool {
 /// (`ANASTRO_AUTH_CONFIG`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthFile {
-    /// `[auth] api_token_max_ttl`; 0: the default, 90 days.
+    /// `[auth] api_key_max_ttl`; 0: the default, 90 days.
     #[serde(default)]
-    pub api_token_max_secs: u64,
+    pub api_key_max_secs: u64,
     /// `auth/recovery_public_key`: what `anastroctl cluster recover` dials
     /// and signs with (§18.3).
     #[serde(default)]
@@ -49,7 +49,7 @@ pub struct AuthFile {
 impl AuthFile {
     pub fn from_config(cfg: &anastro_config::Config) -> Self {
         Self {
-            api_token_max_secs: cfg.auth.api_token_max_ttl().as_secs(),
+            api_key_max_secs: cfg.auth.api_key_max_ttl().as_secs(),
             recovery_key: None,
         }
     }
@@ -57,19 +57,19 @@ impl AuthFile {
 
 /// `[auth]` settings.
 pub struct AuthSettings {
-    /// The longest API token (§18.4).
-    pub api_token_max: Duration,
+    /// The longest API key (§18.4).
+    pub api_key_max: Duration,
     /// The public half of `auth/recovery_key` (§18.3).
     pub recovery_key: Option<anastro_iroh_transport::EndpointId>,
 }
 
-/// `[auth] api_token_max_ttl`'s default.
-pub const API_TOKEN_MAX: Duration = Duration::from_secs(90 * 86400);
+/// `[auth] api_key_max_ttl`'s default.
+pub const API_KEY_MAX: Duration = Duration::from_secs(90 * 86400);
 
 impl Default for AuthSettings {
     fn default() -> Self {
         Self {
-            api_token_max: API_TOKEN_MAX,
+            api_key_max: API_KEY_MAX,
             recovery_key: None,
         }
     }
@@ -78,8 +78,8 @@ impl Default for AuthSettings {
 impl AuthSettings {
     pub fn new(file: AuthFile) -> Self {
         Self {
-            api_token_max: match file.api_token_max_secs {
-                0 => API_TOKEN_MAX,
+            api_key_max: match file.api_key_max_secs {
+                0 => API_KEY_MAX,
                 s => Duration::from_secs(s),
             },
             recovery_key: file.recovery_key.as_deref().and_then(|k| {

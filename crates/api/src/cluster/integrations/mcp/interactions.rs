@@ -166,7 +166,7 @@ async fn person(db: &Db, user: Uuid) -> Result<Principal, ApiError> {
         name,
         cluster_role,
         device: "mcp-interaction".into(),
-        token: None,
+        key: None,
     })
 }
 fn sampling_prompt(p: &Value) -> Result<String, String> {
@@ -487,7 +487,7 @@ async fn reply(
     Path((id, interaction)): Path<(Uuid, Uuid)>,
     Json(req): Json<McpInteractionReply>,
 ) -> Result<StatusCode, ApiError> {
-    if p.api_token().is_some() {
+    if p.api_key().is_some() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "a person must answer remote requests",

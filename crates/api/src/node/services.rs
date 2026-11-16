@@ -2740,12 +2740,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(dir.join("auth")).unwrap();
         std::fs::write(dir.join("auth/recovery_public_key"), "ab".repeat(32)).unwrap();
-        let extra = "[auth]\napi_token_max_ttl = \"7d\"";
+        let extra = "[auth]\napi_key_max_ttl = \"7d\"";
         let plan = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
         let f = file(&plan, "apid/auth.json");
         assert_eq!((f.mode, f.group), (0o640, Some("anastro")));
         let auth: crate::auth::settings::AuthFile = serde_json::from_str(&f.content).unwrap();
-        assert_eq!(auth.api_token_max_secs, 7 * 86400);
+        assert_eq!(auth.api_key_max_secs, 7 * 86400);
         assert_eq!(auth.recovery_key, Some("ab".repeat(32)));
         // machined's endpoint and the relay admit the same key (§18.3).
         let recovery = file(&plan, RECOVERY_KEY);

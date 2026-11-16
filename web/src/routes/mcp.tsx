@@ -75,16 +75,9 @@ export function McpSettings() {
     <SettingsPage title="Connectors">
       <SettingsSection
         title="Use Anastro from another app"
-        description="Connect an MCP client to your cluster. Sign in and select the projects and tools it may use. Revoke access in Settings → API tokens."
+        description="MCP clients on your computer, such as Claude Code, use Anastro through anastroctl, as your device."
       >
-        {window.location.protocol === "https:" ? (
-          <CodeBox>{`${window.location.origin}/mcp`}</CodeBox>
-        ) : (
-          <p className="text-xs text-muted-foreground">
-            Use your cluster's HTTPS UI address followed by /mcp. Open that
-            address to authorize the client.
-          </p>
-        )}
+        <CodeBox>anastroctl mcp serve</CodeBox>
       </SettingsSection>
       {search.mcp_connected && (
         <Alert variant="success" role="status">

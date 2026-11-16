@@ -349,7 +349,7 @@ pub struct Scope<'a> {
 }
 
 /// What proved who the caller is, the decision's context (§18.5):
-/// `device_key`, `api_token`, `mcp` (a tool call through `/mcp`), and so on.
+/// `device_key`, `api_key`, `mcp` (a tool call through `/mcp`), and so on.
 fn context(auth_method: &str) -> anyhow::Result<Context> {
     Ok(Context::from_pairs([(
         "auth_method".to_owned(),

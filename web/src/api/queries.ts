@@ -122,9 +122,9 @@ export const hostsQuery = queryOptions({
   retry: false,
 });
 
-export const apiTokensQuery = queryOptions({
-  queryKey: ["api-tokens"],
-  queryFn: () => call(api.GET("/v1/auth/tokens")),
+export const apiKeysQuery = queryOptions({
+  queryKey: ["api-keys"],
+  queryFn: () => call(api.GET("/v1/auth/keys")),
 });
 
 export const devicesQuery = queryOptions({

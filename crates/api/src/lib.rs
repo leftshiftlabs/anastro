@@ -65,7 +65,7 @@ pub struct AppState {
     /// This node's name. Bash calls record it, so that `apid` starting
     /// again knows which it left running (§14.10).
     pub node_name: Option<String>,
-    /// `[auth]`: the API token cap and the recovery key (§18.9).
+    /// `[auth]`: the API key cap and the recovery key (§18.9).
     pub auth: Arc<auth::settings::AuthSettings>,
     /// `secretd` on this node, which serves the cluster secret store (§8.2);
     /// None where it doesn't run.

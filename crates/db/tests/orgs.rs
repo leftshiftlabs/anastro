@@ -253,7 +253,8 @@ async fn projects_and_who_sees_them(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn service_account_tokens_expire_and_revoke(pool: PgPool) {
+async fn service_account_keys_expire_and_revoke(pool: PgPool) {
+    use anastro_db::api_keys::{self, NewKey, Owner};
     let db = Db::from(pool.clone());
     let alice = user(&pool, "alice").await;
     let by = "user:test";
@@ -266,53 +267,48 @@ async fn service_account_tokens_expire_and_revoke(pool: PgPool) {
         panic!("not created");
     };
     let soon = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
-    let past = time::OffsetDateTime::now_utc() - time::Duration::minutes(5);
-    orgs::add_service_account_token(&db, &sa, "live", soon, Some(alice), by)
+    let key = |endpoint: &'static str| NewKey {
+        owner: Owner::ServiceAccount(sa.id),
+        name: "ci",
+        endpoint_id: endpoint,
+        projects: None,
+        scopes: &[],
+        expires_at: soon,
+        created_by: Some(alice),
+        org: Some(org.id),
+    };
+    let live = |endpoint: &'static str| {
+        let db = db.clone();
+        async move {
+            let mut conn = db.read().await.unwrap();
+            api_keys::by_endpoint(&mut conn, endpoint).await.unwrap()
+        }
+    };
+    let first = api_keys::create(&db, &key("live")).await.unwrap();
+    assert_eq!(live("live").await, Some(first));
+    assert!(matches!(
+        api_keys::create(&db, &key("live")).await,
+        Err(api_keys::CreateError::Taken)
+    ));
+    sqlx::query("update auth.api_keys set expires_at = now() - interval '1 second' where id = $1")
+        .bind(first)
+        .execute(&pool)
         .await
         .unwrap();
-    orgs::add_service_account_token(&db, &sa, "old", past, Some(alice), by)
-        .await
-        .unwrap();
-    assert_eq!(
-        orgs::service_account_for_token(&db, "live")
-            .await
-            .unwrap()
-            .map(|s| s.id),
-        Some(sa.id)
-    );
-    assert_eq!(
-        orgs::service_account_for_token(&db, "old").await.unwrap(),
-        None
-    );
-    assert_eq!(
-        orgs::service_account_for_token(&db, "nope").await.unwrap(),
-        None
-    );
+    assert_eq!(live("live").await, None);
+    assert_eq!(live("nope").await, None);
 
-    assert!(
-        orgs::revoke_service_account_tokens(&db, sa.id, by)
-            .await
-            .unwrap()
-    );
-    assert_eq!(
-        orgs::service_account_for_token(&db, "live").await.unwrap(),
-        None
-    );
-    orgs::add_service_account_token(&db, &sa, "new", soon, Some(alice), by)
-        .await
-        .unwrap();
-    assert!(
-        orgs::service_account_for_token(&db, "new")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let second = api_keys::create(&db, &key("second")).await.unwrap();
+    assert!(orgs::revoke_service_account_keys(&db, sa.id, by).await.unwrap());
+    assert_eq!(live("second").await, None, "made before the revocation");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let third = api_keys::create(&db, &key("third")).await.unwrap();
+    assert_eq!(live("third").await, Some(third));
+    assert!(api_keys::is_live(&db, third, Owner::ServiceAccount(sa.id)).await.unwrap());
+    assert!(!api_keys::is_live(&db, second, Owner::ServiceAccount(sa.id)).await.unwrap());
 
     assert!(orgs::delete_service_account(&db, sa.id, by).await.unwrap());
-    assert_eq!(
-        orgs::service_account_for_token(&db, "new").await.unwrap(),
-        None
-    );
+    assert_eq!(live("third").await, None);
 }
 
 /// Users from before 0004 get their personal org from the migration.

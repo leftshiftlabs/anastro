@@ -193,21 +193,6 @@ pub struct CreateProjectServiceAccount {
     pub role: ProjectRole,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
-pub struct CreateServiceAccountToken {
-    /// How long the token lasts: default an hour, at most a day.
-    pub ttl_seconds: Option<u32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ServiceAccountToken {
-    /// A bearer token (`Authorization: Bearer …`). Shown once; only its hash
-    /// is kept.
-    pub token: String,
-    #[serde(with = "time::serde::rfc3339")]
-    pub expires_at: OffsetDateTime,
-}
-
 /// An audit record (§18.7), or a change it records: an event (§6.7).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AuditEvent {

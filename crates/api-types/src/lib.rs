@@ -89,7 +89,7 @@ pub enum WhoAmI {
         name: String,
         cluster_role: Option<String>,
         /// Endpoint ID of the device key this request came from, or
-        /// `token:<id>` for an API token (§18.2).
+        /// `key:<endpoint ID>` for an API key (§18.4).
         device: String,
     },
     /// A service account, by one of its tokens (§18.4).

@@ -77,6 +77,10 @@ const REMOVED: &[(&str, &str)] = &[
     ("auth.cloudflare_access", BROWSER_SIGN_IN),
     ("auth.trusted_proxies", BROWSER_SIGN_IN),
     ("api.ui_hostname", BROWSER_SIGN_IN),
+    (
+        "auth.api_token_max_ttl",
+        "API tokens became API keys (§18.4); set auth.api_key_max_ttl",
+    ),
 ];
 
 const BROWSER_SIGN_IN: &str = "browsers reach Anastro only through `anastroctl ui` or the apps, \

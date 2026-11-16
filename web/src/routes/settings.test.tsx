@@ -6,7 +6,7 @@ import { choose, fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const account = {
   "GET /v1/auth/devices": [],
-  "GET /v1/auth/tokens": [],
+  "GET /v1/auth/keys": [],
 };
 
 test("a phone can navigate settings by section name", async () => {
@@ -27,7 +27,7 @@ test("settings has a section nav, for you and for the org", async () => {
   fakeApi({ ...signedIn, ...account });
   const { router } = renderApp("/settings");
   const nav = await screen.findByRole("navigation", { name: "Settings sections" });
-  for (const name of ["Account", "Devices", "API tokens", "Interface", "Members", "Inference"])
+  for (const name of ["Account", "Devices", "API keys", "Interface", "Members", "Inference"])
     expect(within(nav).getByRole("link", { name })).toBeInTheDocument();
   expect(within(nav).getByRole("link", { name: "Account" })).toHaveAttribute("aria-current", "page");
   fireEvent.click(within(nav).getByRole("link", { name: "Devices" }));
@@ -104,56 +104,72 @@ test("Interface: the terminal's font size", async () => {
   expect(useUi.getState().terminalFontSize).toBe(20);
 });
 
-test("API tokens: made, shown once, listed and revoked", async () => {
-  type Token = Record<string, unknown>;
-  let tokens: Token[] = [];
-  const made: Token = {
-    id: "at1",
+test("API keys: made here, only the public key sent, shown once, revoked", async () => {
+  type Key = Record<string, unknown>;
+  let keys: Key[] = [];
+  const endpointId = "ab".repeat(32);
+  const made: Key = {
+    id: "k1",
     name: "ci",
-    prefix: "anastro_at_1a2b3c4d",
+    endpoint_id: endpointId,
     projects: ["p1"],
     scopes: ["read"],
     created_at: "2026-01-01T00:00:00Z",
     expires_at: "2030-01-01T00:00:00Z",
     last_used_at: null,
   };
+  const publicKey = {};
+  const privateKey = {};
+  const subtle = {
+    generateKey: vi.fn(async () => ({ publicKey, privateKey })),
+    exportKey: vi.fn(async (format: string) =>
+      format === "raw" ? new Uint8Array(32).fill(0xab).buffer : new Uint8Array(48).fill(7).buffer,
+    ),
+  };
+  vi.stubGlobal("crypto", { subtle });
   const api = fakeApi({
     ...signedIn,
     ...account,
-    "GET /v1/auth/tokens": () => tokens,
-    "POST /v1/auth/tokens": () => {
-      tokens = [made];
-      return { ...made, token: "anastro_at_secret" };
+    "GET /v1/auth/keys": () => keys,
+    "POST /v1/auth/keys": () => {
+      keys = [made];
+      return made;
     },
-    "DELETE /v1/auth/tokens/:id": () => {
-      tokens = [];
+    "DELETE /v1/auth/keys/:id": () => {
+      keys = [];
       return undefined;
     },
   });
-  renderApp("/settings/tokens");
-  expect(await screen.findByText("No API tokens.")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: /New token/ }));
-  fireEvent.change(await screen.findByRole("textbox", { name: "Token name" }), { target: { value: "ci" } });
+  renderApp("/settings/keys");
+  expect(await screen.findByText("No API keys.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /New key/ }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "Key name" }), { target: { value: "ci" } });
   await choose("Expires in", "7 days");
-  await choose("Token project", "api-server");
+  await choose("Key project", "api-server");
   fireEvent.click(screen.getByRole("switch", { name: "Read-only" }));
-  fireEvent.click(screen.getByRole("button", { name: "Create token" }));
-  expect(await screen.findByTestId("new-token")).toHaveTextContent("anastro_at_secret");
+  fireEvent.click(screen.getByRole("button", { name: "Create key" }));
+  // The seed (32 bytes of 7) becomes the secret here; only the public key is sent.
+  const secret = `anastro_sk_${"a4dqobyha4dqobyha4dqobyha4dqobyha4dqobyha4dqobyha4dq"}`;
+  expect(await screen.findByTestId("new-key")).toHaveTextContent(secret);
   expect(screen.getByText(/won't be shown again/)).toBeInTheDocument();
-  expect(api.find("POST", "/v1/auth/tokens")[0].body).toEqual({
+  const body = api.find("POST", "/v1/auth/keys")[0].body;
+  expect(body).toEqual({
     name: "ci",
+    endpoint_id: endpointId,
     ttl_seconds: 7 * 86_400,
     scopes: ["read"],
     projects: ["p1"],
   });
-  const row = await screen.findByTestId("token-ci");
-  expect(row).toHaveTextContent("anastro_at_1a2b3c4d");
+  expect(JSON.stringify(body)).not.toContain(secret.slice(11, 30));
+  const row = await screen.findByTestId("key-ci");
+  expect(row).toHaveTextContent(endpointId.slice(0, 10));
   expect(row).toHaveTextContent("api-server");
   fireEvent.click(within(row).getByRole("button", { name: "Revoke" }));
   fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Revoke" }));
-  await waitFor(() => expect(screen.queryByTestId("new-token")).toBeNull());
-  expect(api.find("DELETE", "/v1/auth/tokens/at1")).toHaveLength(1);
-  expect(await screen.findByText("No API tokens.")).toBeInTheDocument();
+  await waitFor(() => expect(screen.queryByTestId("new-key")).toBeNull());
+  expect(api.find("DELETE", "/v1/auth/keys/k1")).toHaveLength(1);
+  expect(await screen.findByText("No API keys.")).toBeInTheDocument();
+  vi.unstubAllGlobals();
 });
 
 test("devices are listed and revoked", async () => {

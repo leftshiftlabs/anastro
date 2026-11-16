@@ -140,6 +140,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your API keys. */
+        get: operations["list_api_keys"];
+        put?: never;
+        /**
+         * Register an API key for yourself, for a script or CI: its client made
+         *     the key pair, and it acts as you, within its projects and scopes, until
+         *     it expires. A key can't make another.
+         */
+        post: operations["create_api_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke one of your API keys. */
+        delete: operations["revoke_api_key"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/recovery": {
         parameters: {
             query?: never;
@@ -158,45 +197,6 @@ export interface paths {
          */
         post: operations["operator_recovery"];
         delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/auth/tokens": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Your API tokens. */
-        get: operations["list_api_tokens"];
-        put?: never;
-        /**
-         * Make yourself an API token, for a script or CI: it acts as you, within
-         *     its projects and scopes, until it expires. Shown once. A token can't make
-         *     another.
-         */
-        post: operations["create_api_token"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/auth/tokens/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** Revoke one of your API tokens. */
-        delete: operations["revoke_api_token"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2625,29 +2625,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/service-accounts/{service_account}/api-tokens": {
+    "/v1/service-accounts/{service_account}/api-keys": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** A service account's API tokens. */
-        get: operations["list_service_account_api_tokens"];
+        /** A service account's API keys. */
+        get: operations["list_service_account_api_keys"];
         put?: never;
         /**
-         * Make a service account an API token: longer-lived than its short tokens
-         *     (up to `[auth] api_token_max_ttl`), narrowed to projects and scopes it
-         *     reaches. Shown once.
+         * Register an API key for a service account, narrowed to projects and
+         *     scopes it reaches, up to `[auth] api_key_max_ttl`.
          */
-        post: operations["create_service_account_api_token"];
+        post: operations["create_service_account_api_key"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/service-accounts/{service_account}/api-tokens/{id}": {
+    "/v1/service-accounts/{service_account}/api-keys/{id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -2657,14 +2656,14 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Revoke one of a service account's API tokens. */
-        delete: operations["revoke_service_account_api_token"];
+        /** Revoke one of a service account's API keys. */
+        delete: operations["revoke_service_account_api_key"];
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/service-accounts/{service_account}/revoke-tokens": {
+    "/v1/service-accounts/{service_account}/revoke-keys": {
         parameters: {
             query?: never;
             header?: never;
@@ -2673,28 +2672,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Make every token issued to the service account so far stop working. */
-        post: operations["revoke_service_account_tokens"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/service-accounts/{service_account}/tokens": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Issue a short-lived token for a service account, for CI or a scheduled
-         *     job. Shown once. A service account can't mint its own.
-         */
-        post: operations["create_service_account_token"];
+        /** Make every API key the service account was given so far stop working. */
+        post: operations["revoke_service_account_keys"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3724,9 +3703,11 @@ export interface components {
             /** @description Answer it with `dismissed` instead: the agent goes on without. */
             dismiss?: boolean;
         };
-        ApiToken: {
+        ApiKey: {
             /** Format: date-time */
             created_at: string;
+            /** @description Its public key, the endpoint ID it connects as. */
+            endpoint_id: string;
             /** Format: date-time */
             expires_at: string;
             /** Format: uuid */
@@ -3734,15 +3715,8 @@ export interface components {
             /** Format: date-time */
             last_used_at?: string | null;
             name: string;
-            /** @description The token's first characters (`anastro_at_1a2b3c4d`), to tell it apart. */
-            prefix: string;
             projects?: string[] | null;
             scopes: string[];
-            /**
-             * @description The bearer token (`Authorization: Bearer …`), only when it's made:
-             *     shown once, only a hash of it kept.
-             */
-            token?: string | null;
         };
         /** @description GitHub's one-time code from the manifest flow's redirect. */
         AppConversion: {
@@ -4124,9 +4098,14 @@ export interface components {
             /** @description `intel`, `amd`, `apple`, `arm`, ... */
             vendor: string;
         };
-        /** @description A new API token (§18.2): personal, or a service account's. */
-        CreateApiToken: {
-            /** @description What it's for, e.g. `ci`. Default: `token`. */
+        /**
+         * @description A new API key (§18.2): personal, or a service account's. Its client
+         *     made the key pair; only the public key comes here.
+         */
+        CreateApiKey: {
+            /** @description Its public key: an iroh endpoint ID. */
+            endpoint_id: string;
+            /** @description What it's for, e.g. `ci`. Default: `key`. */
             name?: string | null;
             /** @description Only these projects (IDs). Default: wherever its owner reaches. */
             projects?: string[] | null;
@@ -4137,7 +4116,7 @@ export interface components {
             scopes?: string[] | null;
             /**
              * Format: int64
-             * @description How long it lasts, at most `[auth] api_token_max_ttl` (90 days by default).
+             * @description How long it lasts, at most `[auth] api_key_max_ttl` (90 days by default).
              */
             ttl_seconds: number;
         };
@@ -4240,13 +4219,6 @@ export interface components {
             /** Format: int64 */
             start_line?: number | null;
             start_side?: components["schemas"]["DiffSide"] | null;
-        };
-        CreateServiceAccountToken: {
-            /**
-             * Format: int32
-             * @description How long the token lasts: default an hour, at most a day.
-             */
-            ttl_seconds?: number | null;
         };
         CreateThread: {
             access?: components["schemas"]["ThreadAccess"] | null;
@@ -6194,15 +6166,6 @@ export interface components {
             /** @description An org role, or a project role when it belongs to a project. */
             role: string;
         };
-        ServiceAccountToken: {
-            /** Format: date-time */
-            expires_at: string;
-            /**
-             * @description A bearer token (`Authorization: Bearer …`). Shown once; only its hash
-             *     is kept.
-             */
-            token: string;
-        };
         SetFileViewed: {
             path: string;
             viewed: boolean;
@@ -6831,7 +6794,7 @@ export interface components {
             cluster_role?: string | null;
             /**
              * @description Endpoint ID of the device key this request came from, or
-             *     `token:<id>` for an API token (§18.2).
+             *     `key:<endpoint ID>` for an API key (§18.4).
              */
             device: string;
             /** Format: uuid */
@@ -7188,6 +7151,102 @@ export interface operations {
             };
         };
     };
+    list_api_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiKey"][];
+                };
+            };
+        };
+    };
+    create_api_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateApiKey"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiKey"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The public key is already in use */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revoke_api_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not one of yours */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     operator_recovery: {
         parameters: {
             query?: never;
@@ -7246,93 +7305,6 @@ export interface operations {
             };
             /** @description No recovery key here */
             503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_api_tokens: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiToken"][];
-                };
-            };
-        };
-    };
-    create_api_token: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateApiToken"];
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiToken"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    revoke_api_token: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Revoked */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Not one of yours */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13142,7 +13114,7 @@ export interface operations {
             };
         };
     };
-    list_service_account_api_tokens: {
+    list_service_account_api_keys: {
         parameters: {
             query?: never;
             header?: never;
@@ -13158,7 +13130,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiToken"][];
+                    "application/json": components["schemas"]["ApiKey"][];
                 };
             };
             404: {
@@ -13171,7 +13143,7 @@ export interface operations {
             };
         };
     };
-    create_service_account_api_token: {
+    create_service_account_api_key: {
         parameters: {
             query?: never;
             header?: never;
@@ -13182,7 +13154,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CreateApiToken"];
+                "application/json": components["schemas"]["CreateApiKey"];
             };
         };
         responses: {
@@ -13191,7 +13163,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiToken"];
+                    "application/json": components["schemas"]["ApiKey"];
                 };
             };
             400: {
@@ -13210,9 +13182,18 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The public key is already in use */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
-    revoke_service_account_api_token: {
+    revoke_service_account_api_key: {
         parameters: {
             query?: never;
             header?: never;
@@ -13241,7 +13222,7 @@ export interface operations {
             };
         };
     };
-    revoke_service_account_tokens: {
+    revoke_service_account_keys: {
         parameters: {
             query?: never;
             header?: never;
@@ -13260,40 +13241,6 @@ export interface operations {
                 content?: never;
             };
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    create_service_account_token: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                service_account: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateServiceAccountToken"];
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ServiceAccountToken"];
-                };
-            };
-            /** @description ttl_seconds out of range */
-            400: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -22,7 +22,7 @@ fn user(role: Option<&str>) -> Principal {
         name: "u".into(),
         cluster_role: role.map(Into::into),
         device: "d".into(),
-        token: None,
+        key: None,
     }
 }
 
@@ -33,8 +33,7 @@ fn service_account() -> Principal {
         org: Uuid::now_v7(),
         project: None,
         role: "member".into(),
-        token: None,
-        service_token: None,
+        key: None,
     }
 }
 
@@ -144,11 +143,10 @@ fn expected(
     {
         return false;
     }
-    // The hand-written rule: a service account mints no tokens.
+    // The hand-written rule: a service account makes itself no keys.
     if matches!(principal, Principal::ServiceAccount { .. })
         && [
-            "create_service_account_token",
-            "create_service_account_api_token",
+            "create_service_account_api_key",
         ]
         .contains(&op.id.as_str())
     {
@@ -293,9 +291,9 @@ fn roles_stay_with_their_resource() {
     ));
 }
 
-/// Workstation storage needs a person's device, not an API token (§13.15).
+/// Workstation storage needs a person's device, not an API key (§13.15).
 #[test]
-fn human_storage_actions_reject_api_tokens() {
+fn human_storage_actions_reject_api_keys() {
     let policies = Policies::from_spec_with_rules(&cluster_openapi(), CLUSTER_RULES).unwrap();
     let alice = user(None);
     let machine = resource(Kind::Machine, true);
@@ -321,13 +319,13 @@ fn human_storage_actions_reject_api_tokens() {
             "{operation}"
         );
         assert!(
-            !policies.decide_as(&alice, operation, Some(scope), "api_token"),
+            !policies.decide_as(&alice, operation, Some(scope), "api_key"),
             "{operation}"
         );
     }
 }
 
-/// Sensitive actions need a person's device key (§18.2): not an API token,
+/// Sensitive actions need a person's device key (§18.2): not an API key,
 /// and not a model's tool call through `/mcp`.
 #[test]
 fn sensitive_actions_need_a_device() {
@@ -344,7 +342,7 @@ fn sensitive_actions_need_a_device() {
         resource: &org,
         access: &owner,
     };
-    for method in ["device_key", "api_token", "mcp", "pairing_key"] {
+    for method in ["device_key", "api_key", "mcp", "pairing_key"] {
         let device = method == "device_key";
         assert_eq!(
             policies.decide_as(&alice, "enroll_device", None, method),
@@ -369,9 +367,9 @@ fn sensitive_actions_need_a_device() {
         // Everything else takes whatever proved who's calling.
         assert!(policies.decide_as(&alice, "list_orgs", None, method), "{method}");
     }
-    // An API token makes no credentials, and nor does a tool call.
-    for method in ["api_token", "mcp"] {
-        for op in ["create_api_token", "replace_device"] {
+    // An API key makes no credentials, and nor does a tool call.
+    for method in ["api_key", "mcp"] {
+        for op in ["create_api_key", "replace_device"] {
             assert!(!policies.decide_as(&alice, op, None, method), "{method} {op}");
         }
     }

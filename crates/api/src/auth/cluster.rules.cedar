@@ -1,15 +1,5 @@
-// A service account's tokens can't mint more of its tokens: every token is
-// narrower than what it came from, and one that renewed itself would never
-// expire (§18.4).
-@id("service-accounts-mint-no-tokens")
-forbid (
-  principal is ServiceAccount,
-  action == Action::"create_service_account_token",
-  resource
-);
-
 // Sensitive actions need a person's device key (§18.2), which proves itself on
-// every request: not an API token, and not a model calling tools through
+// every request: not an API key, and not a model calling tools through
 // `/mcp`.
 @id("sensitive-actions-need-a-device")
 forbid (
@@ -32,27 +22,25 @@ forbid (
 )
 unless { context.auth_method == "device_key" };
 
-// An API token makes no credentials, more tokens included: each is narrower
-// than what it came from (§18.4), and one that renewed itself would never
-// expire. Neither does a tool call through `/mcp`, whatever device it came
-// from.
-@id("api-tokens-make-no-credentials")
+// An API key makes no credentials, more keys included: each is narrower than
+// what it came from (§18.4), and one that renewed itself would never expire.
+// Neither does a tool call through `/mcp`, whatever device it came from.
+@id("api-keys-make-no-credentials")
 forbid (
   principal,
   action in [
-    Action::"create_api_token",
+    Action::"create_api_key",
     Action::"enroll_device",
     Action::"replace_device",
-    Action::"create_service_account_api_token",
-    Action::"create_service_account_token"
+    Action::"create_service_account_api_key"
   ],
   resource
 )
-when { ["api_token", "mcp"].contains(context.auth_method) };
+when { ["api_key", "mcp"].contains(context.auth_method) };
 
-// Pins belong to people, and workstation mounts require their enrolled device.
-// Reject bearer tokens before extracting the transport's authenticated peer.
-@id("api-tokens-manage-no-human-storage")
+// Pins belong to people, and workstation mounts require their enrolled device,
+// not an API key.
+@id("api-keys-manage-no-human-storage")
 forbid (
   principal,
   action in [
@@ -66,13 +54,13 @@ forbid (
   ],
   resource
 )
-when { context.auth_method == "api_token" };
+when { context.auth_method == "api_key" };
 
-// Nor does a service account mint itself API tokens.
-@id("service-accounts-mint-no-api-tokens")
+// Nor does a service account give itself API keys.
+@id("service-accounts-make-no-api-keys")
 forbid (
   principal is ServiceAccount,
-  action == Action::"create_service_account_api_token",
+  action == Action::"create_service_account_api_key",
   resource
 );
 

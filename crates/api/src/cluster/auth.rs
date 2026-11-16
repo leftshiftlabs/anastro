@@ -254,7 +254,7 @@ async fn replace_device(
     let Principal::User {
         id: user,
         device,
-        token: None,
+        key: None,
         ..
     } = principal
     else {
@@ -267,7 +267,7 @@ async fn replace_device(
     if old.parse::<EndpointId>().is_err() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "only a device key replaces itself, not an API token",
+            "only a device key replaces itself, not an API key",
         ));
     }
     let new: EndpointId = req.endpoint_id.parse().map_err(|_| {
@@ -326,7 +326,7 @@ async fn update_device_info(
     let Principal::User {
         id: user,
         device,
-        token: None,
+        key: None,
         ..
     } = principal
     else {
