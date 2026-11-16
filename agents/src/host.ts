@@ -52,6 +52,7 @@ import type { Socket } from "./cdp";
 import { pullRequestTools } from "./pulls";
 import { notesState, notesTools, type NotesState } from "./notes";
 import { subagentTools, SUBAGENTS_PROMPT } from "./subagents";
+import { configureAssistant, type ThreadKind } from "./assistant";
 import { todoTools, TodosDoc, type Todos, type TodosState } from "./todos";
 import { handoffText } from "./handoff";
 
@@ -145,7 +146,9 @@ export const ACTIVITY_TOLD = "anastro.activity-told";
 const ACTIVITY_REQUEST = "activity:";
 const ACTIVITY_TOLD_REQUEST = "activity-told:";
 
-const COLUMNS = "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status, clear_pending";
+const COLUMNS =
+  "thread_id, session_id, conversation_id, project_id, access, model, effort, fast, context_window, dialect, account, status, clear_pending, " +
+  "coalesce((select t.kind from threads.threads t where t.id = pi.threads.thread_id), 'thread') as kind";
 
 export type HostOptions = {
   sql: Sql;
@@ -185,6 +188,8 @@ type Row = {
   account: string | null;
   status: ThreadStatus;
   clear_pending: boolean;
+  /** An assistant's threads get its tools instead of the machine tools. */
+  kind: ThreadKind;
 };
 
 type Selection = Pick<Row, "model" | "effort" | "fast" | "context_window" | "dialect" | "account">;
@@ -499,6 +504,7 @@ export class Host {
 
   /** A thread's model provider, and a watch that keeps its status current. */
   private register(session: OpenSession, row: Row) {
+    configureAssistant(session.registry, session.deps, row.kind);
     session.models.setProvider(this.providerFor(row));
     this.observe(session, row.conversation_id);
   }
@@ -720,6 +726,7 @@ export class Host {
         account: req.account ?? null,
         status: "idle",
         clear_pending: false,
+        kind: await this.kindOf(req.thread_id),
       };
       session.models.setProvider(this.providerFor(row));
       const root = await session.harness.root(context, { agent: this.agentOf(row) });
@@ -767,6 +774,11 @@ export class Host {
       ...(row.account ? { account: row.account } : {}),
       ...(row.context_window ? { contextWindow: row.context_window } : {}),
     };
+  }
+
+  private async kindOf(thread: string): Promise<ThreadKind> {
+    const [t] = await this.opts.sql<{ kind: ThreadKind }[]>`select kind from threads.threads where id = ${thread}`;
+    return t?.kind ?? "thread";
   }
 
   /** What the thread's conversation runs with: its model and effort. */

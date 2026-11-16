@@ -2128,14 +2128,10 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
         let Some((assistant,)) = candidate else {
             break;
         };
-        let a = {
-            let r =
-                sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("{SELECT} where a.id = $1")))
-                    .bind(assistant)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            r
-        };
+        let a = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("{SELECT} where a.id = $1")))
+            .bind(assistant)
+            .fetch_one(&mut *tx)
+            .await?;
         let rows = sqlx::query(
             "select id, source, subject, payload, attempts from assistant.inbox \
              where assistant_id = $1 and status = 'pending' and available_at <= now() \
