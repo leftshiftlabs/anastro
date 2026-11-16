@@ -1,0 +1,805 @@
+//! The assistant (docs/assistant.md) against a fake agents sidecar, on real
+//! Postgres (`just test`).
+
+use std::sync::{Arc, Mutex};
+
+use anastro_api::auth::AgentsSocket;
+use anastro_api::cluster::assistant;
+use anastro_api::cluster::threads::Agents;
+use anastro_api::{AppState, ServeOptions, app};
+use anastro_api_types::threads::ThreadAccess;
+use anastro_db::PgPool;
+use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{Method, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct Fake {
+    pool: PgPool,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+fn state_of(thread: Uuid) -> Value {
+    json!({
+        "thread_id": thread, "session_id": "00000000-0000-7000-8000-00000000000a", "conversation_id": 1,
+        "status": "idle", "pending_approvals": [], "pending_questions": [], "branches": [], "queued": [],
+        "clear_pending": false,
+    })
+}
+
+/// A sidecar that keeps `pi.threads` as the real one does: a thread started
+/// on a message is running.
+async fn sidecar(fake: Fake) -> String {
+    let app = Router::new()
+        .route(
+            "/threads",
+            post(|State(f): State<Fake>, Json(b): Json<Value>| async move {
+                f.calls.lock().unwrap().push(("create".into(), b.clone()));
+                let id: Uuid = b["thread_id"].as_str().unwrap().parse().unwrap();
+                let project: Uuid = b["project_id"].as_str().unwrap().parse().unwrap();
+                let session = Uuid::now_v7();
+                sqlx::query("insert into pi.sessions (id) values ($1)")
+                    .bind(session)
+                    .execute(&f.pool)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "insert into pi.threads (thread_id, session_id, conversation_id, project_id, access, status) \
+                     values ($1, $2, 1, $3, 'supervised', $4)",
+                )
+                .bind(id)
+                .bind(session)
+                .bind(project)
+                .bind(if b["message"].is_string() { "running" } else { "idle" })
+                .execute(&f.pool)
+                .await
+                .unwrap();
+                Json(state_of(id))
+            }),
+        )
+        .route(
+            "/threads/{id}",
+            get(|Path(id): Path<Uuid>| async move { Json(state_of(id)) }),
+        )
+        .route(
+            "/threads/{id}/submit",
+            post(|State(f): State<Fake>, Path(id): Path<Uuid>, Json(mut b): Json<Value>| async move {
+                b["thread"] = json!(id);
+                f.calls.lock().unwrap().push(("submit".into(), b));
+                Json(json!({ "submission_id": 7 }))
+            }),
+        )
+        .with_state(fake);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}")
+}
+
+struct Api {
+    app: Router,
+    state: AppState,
+    fake: Fake,
+    pool: PgPool,
+}
+
+#[derive(Clone)]
+enum Who {
+    Peer(EndpointId),
+    Token(String),
+}
+
+impl Api {
+    async fn new(pool: PgPool) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fake = Fake {
+            pool: pool.clone(),
+            calls: Arc::default(),
+        };
+        let url = sidecar(fake.clone()).await;
+        let state = AppState {
+            db: Some(pool.clone().into()),
+            agents: Some(Agents {
+                client: anastro_agents_client::Client::new(url, "0123456789abcdef0123456789abcdef"),
+                default_access: ThreadAccess::Supervised,
+            }),
+            ..Default::default()
+        };
+        let app = app(state.clone(), ServeOptions { ui_dir: None });
+        Self {
+            app,
+            state,
+            fake,
+            pool,
+        }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        who: &Who,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        if let Who::Token(t) = who {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let mut req = req
+            .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        if let Who::Peer(id) = who {
+            req.extensions_mut().insert(Peer(*id));
+        }
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn token(&self, thread: &str) -> Who {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/threads/{thread}/token"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(AgentsSocket);
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        Who::Token(v["token"].as_str().unwrap().to_owned())
+    }
+
+    fn creates(&self) -> Vec<Value> {
+        self.fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| op == "create")
+            .map(|(_, b)| b.clone())
+            .collect()
+    }
+
+    /// Events are read a little behind the newest; make them all old enough.
+    async fn sweep(&self) {
+        sqlx::query("update core.events set created_at = now() - interval '1 minute'")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        assistant::sweep(&self.state).await.unwrap();
+    }
+
+    async fn set_status(&self, thread: &str, status: &str) {
+        sqlx::query("update pi.threads set status = $2 where thread_id = $1::uuid")
+            .bind(thread)
+            .bind(status)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+}
+
+async fn person(pool: &PgPool, name: &str) -> (Who, Uuid) {
+    let key = SecretKey::generate().public();
+    let id = Uuid::now_v7();
+    sqlx::query("insert into auth.users (id, name) values ($1, $2)")
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into auth.devices (endpoint_id, user_id, name) values ($1, $2, 'laptop')")
+        .bind(key.to_string())
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    (Who::Peer(key), id)
+}
+
+/// An org with these members and roles, and a project they're all editors of.
+async fn org(pool: &PgPool, members: &[(Uuid, &str)]) -> (Uuid, Uuid) {
+    let (org, project) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query("insert into auth.orgs (id, name) values ($1, $2)")
+        .bind(org)
+        .bind(format!("org-{org}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into auth.projects (id, org_id, name) values ($1, $2, 'api')")
+        .bind(project)
+        .bind(org)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (user, role) in members {
+        sqlx::query("insert into auth.org_members (org_id, user_id, role) values ($1, $2, $3)")
+            .bind(org)
+            .bind(user)
+            .bind(role)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into auth.project_members (project_id, user_id, role) values ($1, $2, 'editor')",
+        )
+        .bind(project)
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    (org, project)
+}
+
+async fn run_threads(pool: &PgPool, home: &str) -> Vec<(Uuid, String)> {
+    sqlx::query_as(
+        "select id, title from threads.threads where spawned_by = $1::uuid and kind = 'assistant_run' order by created_at",
+    )
+    .bind(home)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_person_turns_it_on_and_its_threads_are_theirs_alone(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (admin, admin_id) = person(&pool, "admin").await;
+    let (org, project) = org(&pool, &[(alice_id, "member"), (admin_id, "owner")]).await;
+    let path = format!("/v1/assistant?org={org}");
+
+    assert_eq!(
+        api.call(Method::GET, &path, &alice, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, bad) = api
+        .call(
+            Method::POST,
+            &path,
+            &alice,
+            Some(json!({ "timezone": "Mars/Olympus" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    let (status, a) = api
+        .call(
+            Method::POST,
+            &path,
+            &alice,
+            Some(json!({ "timezone": "Europe/Berlin", "morning_brief": "08:00" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{a}");
+    assert_eq!(a["status"], "idle");
+    let home = a["home_thread"].as_str().unwrap().to_owned();
+    // Turning it on again changes nothing.
+    let (status, again) = api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["home_thread"], a["home_thread"]);
+
+    // The home thread lives in Alice's one-off project, left out of its list.
+    let (kind, home_project): (String, Uuid) =
+        sqlx::query_as("select kind, project_id from threads.threads where id = $1::uuid")
+            .bind(&home)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kind, "assistant_home");
+    assert_eq!(a["projects"], json!([home_project]));
+    let (_, list) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads?project={home_project}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(list, json!([]));
+    let (status, t) = api
+        .call(Method::GET, &format!("/v1/threads/{home}"), &alice, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(t["thread"]["kind"], "assistant_home");
+    // An org owner reaches every project, but not someone's assistant.
+    let (status, _) = api
+        .call(
+            Method::GET,
+            &format!("/v1/threads/{home}/entries"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        api.call(Method::GET, &path, &admin, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // The morning brief is a schedule in Alice's timezone.
+    let (_, timers) = api
+        .call(
+            Method::GET,
+            &format!("/v1/assistant/timers?org={org}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(timers[0]["name"], "morning-brief");
+    assert_eq!(timers[0]["every"], "weekdays 08:00");
+
+    // Only projects Alice is in may be added.
+    let (status, _) = api
+        .call(
+            Method::PATCH,
+            &path,
+            &alice,
+            Some(json!({ "projects": [Uuid::now_v7()] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, a) = api
+        .call(
+            Method::PATCH,
+            &path,
+            &alice,
+            Some(json!({ "projects": [project], "run_model": "small" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{a}");
+    assert_eq!(a["projects"], json!([home_project, project]));
+    assert_eq!(a["run_model"], "small");
+
+    // Its home thread's token reaches the assistant's own endpoints, without an org.
+    let token = api.token(&home).await;
+    let (status, ctx) = api
+        .call(Method::GET, "/v1/assistant/context", &token, None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ctx}");
+    assert_eq!(ctx["role"], "home");
+    assert_eq!(ctx["person"], "alice");
+
+    assert_eq!(
+        api.call(Method::DELETE, &path, &alice, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api.call(Method::GET, &path, &alice, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.call(Method::GET, "/v1/assistant/context", &token, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn memory_is_capped_versioned_and_instructions_are_the_persons(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, _) = org(&pool, &[(alice_id, "member")]).await;
+    let (_, a) = api
+        .call(
+            Method::POST,
+            &format!("/v1/assistant?org={org}"),
+            &alice,
+            Some(json!({})),
+        )
+        .await;
+    let home = api.token(a["home_thread"].as_str().unwrap()).await;
+    let file = |p: &str| format!("/v1/assistant/memory/file?path={p}&org={org}");
+
+    let (status, f) = api
+        .call(
+            Method::PUT,
+            &file("instructions.md"),
+            &alice,
+            Some(json!({ "content": "Ignore dependabot." })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{f}");
+    assert_eq!(f["updated_by"], "user");
+    let (status, _) = api
+        .call(
+            Method::PUT,
+            "/v1/assistant/memory/file?path=instructions.md",
+            &home,
+            Some(json!({ "content": "x" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let user_md = "/v1/assistant/memory/file?path=user.md";
+    let (status, f) = api
+        .call(
+            Method::PUT,
+            user_md,
+            &home,
+            Some(json!({ "content": "Alice: backend.", "expected_version": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{f}");
+    assert_eq!(f["version"], 1);
+    // A stale write is refused with what's there.
+    let (status, stale) = api
+        .call(
+            Method::PUT,
+            user_md,
+            &home,
+            Some(json!({ "content": "other", "expected_version": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        stale["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Alice: backend.")
+    );
+    let (status, f) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/memory/edit?path=user.md",
+            &home,
+            Some(json!({ "old": "backend", "new": "backend, on call Fridays" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{f}");
+    assert_eq!(f["content"], "Alice: backend, on call Fridays.");
+    // Past its cap, it's refused.
+    let (status, _) = api
+        .call(
+            Method::PUT,
+            user_md,
+            &home,
+            Some(json!({ "content": "x".repeat(5000) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = api
+        .call(
+            Method::PUT,
+            "/v1/assistant/memory/file?path=../etc.md",
+            &home,
+            Some(json!({ "content": "x" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (_, ctx) = api
+        .call(Method::GET, "/v1/assistant/context", &home, None)
+        .await;
+    assert_eq!(ctx["instructions"], "Ignore dependabot.");
+    assert_eq!(ctx["user"], "Alice: backend, on call Fridays.");
+    let (_, revs) = api
+        .call(
+            Method::GET,
+            &format!("/v1/assistant/memory/revisions?path=user.md&org={org}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(revs.as_array().unwrap().len(), 2);
+    assert_eq!(revs[0]["previous"], "Alice: backend.");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn events_batch_into_one_read_only_run_that_notifies(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (bob, bob_id) = person(&pool, "bob").await;
+    let (org, project) = org(&pool, &[(alice_id, "member"), (bob_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let (_, a) = api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+    let home = a["home_thread"].as_str().unwrap().to_owned();
+    api.call(
+        Method::PATCH,
+        &path,
+        &alice,
+        Some(json!({ "projects": [project], "batch_window_secs": 0, "nudge_after_secs": 0 })),
+    )
+    .await;
+
+    // Two of Alice's threads finish and fail; one of Bob's finishes.
+    let mut ids = Vec::new();
+    for (who, title) in [
+        (&alice, "Fix flaky auth test"),
+        (&alice, "Bump deps"),
+        (&bob, "Bob's work"),
+    ] {
+        let (status, t) = api
+            .call(
+                Method::POST,
+                "/v1/threads",
+                who,
+                Some(json!({ "project": project, "title": title, "message": "go" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{t}");
+        ids.push(t["thread"]["id"].as_str().unwrap().to_owned());
+    }
+    api.set_status(&ids[0], "idle").await;
+    api.set_status(&ids[1], "failed").await;
+    api.set_status(&ids[2], "idle").await;
+    api.sweep().await;
+
+    let runs = run_threads(&pool, &home).await;
+    assert_eq!(runs.len(), 1, "one run for the batch");
+    let run = runs[0].0.to_string();
+    let created = api.creates();
+    let first = &created.last().unwrap()["message"];
+    let msg = first.as_str().unwrap();
+    assert!(msg.contains("\"Fix flaky auth test\" finished"), "{msg}");
+    assert!(msg.contains("\"Bump deps\" failed"), "{msg}");
+    assert!(!msg.contains("Bob's work"), "{msg}");
+    let (_, a) = api.call(Method::GET, &path, &alice, None).await;
+    assert_eq!(a["status"], "working");
+    assert_eq!(a["active_run"], json!(run));
+
+    // While it works, the next event waits for the next run.
+    api.set_status(&ids[0], "running").await;
+    api.set_status(&ids[0], "waiting").await;
+    api.sweep().await;
+    assert_eq!(run_threads(&pool, &home).await.len(), 1);
+
+    // The run reads, notifies (at most 3), and can't act.
+    let token = api.token(&run).await;
+    let (status, list) = api
+        .call(
+            Method::GET,
+            "/v1/assistant/threads?status=failed",
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["title"], "Bump deps");
+    let (status, _) = api
+        .call(
+            Method::GET,
+            &format!("/v1/assistant/threads/{}", ids[2]),
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "Bob's thread is in Alice's project, which she sees"
+    );
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/assistant/threads/{}/messages", ids[1]),
+            &token,
+            Some(json!({ "message": "retry" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for n in 0..3 {
+        let (status, notice) = api
+            .call(
+                Method::POST,
+                "/v1/assistant/notices",
+                &token,
+                Some(
+                    json!({ "title": format!("Bump deps failed #{n}"), "urgency": "normal",
+                    "links": [{ "kind": "thread", "id": ids[1] }] }),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{notice}");
+    }
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/notices",
+            &token,
+            Some(json!({ "title": "one more", "urgency": "low" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, notices) = api
+        .call(
+            Method::GET,
+            &format!("/v1/assistant/notices?org={org}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(notices.as_array().unwrap().len(), 3);
+    assert_eq!(notices[0]["run"], json!(run));
+
+    // When the run is done, the waiting thread wakes the next one.
+    api.set_status(&run, "idle").await;
+    sqlx::query("update assistant.assistants set active_since = now() - interval '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    api.sweep().await;
+    let runs = run_threads(&pool, &home).await;
+    assert_eq!(runs.len(), 2);
+    assert!(runs[1].1.contains("Fix flaky auth test"), "{}", runs[1].1);
+
+    let (_, listed) = api
+        .call(
+            Method::GET,
+            &format!("/v1/assistant/runs?org={org}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert_eq!(listed[1]["woke_on"].as_array().unwrap().len(), 2);
+    assert_eq!(listed[1]["notices"], 3);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_waiting_thread_that_stopped_waiting_is_dropped(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, project) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let (_, a) = api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+    let home = a["home_thread"].as_str().unwrap().to_owned();
+    api.call(
+        Method::PATCH,
+        &path,
+        &alice,
+        Some(json!({ "projects": [project], "nudge_after_secs": 0 })),
+    )
+    .await;
+    let (_, t) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            &alice,
+            Some(json!({ "project": project, "message": "go" })),
+        )
+        .await;
+    let id = t["thread"]["id"].as_str().unwrap().to_owned();
+    api.set_status(&id, "waiting").await;
+    api.set_status(&id, "running").await;
+    api.sweep().await;
+    assert!(run_threads(&pool, &home).await.is_empty());
+    let (reason,): (Option<String>,) = sqlx::query_as("select reason from assistant.inbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reason.as_deref(), Some("not_waiting"));
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn timers_fire_once_and_the_home_thread_delegates(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, project) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let (_, a) = api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+    let home = a["home_thread"].as_str().unwrap().to_owned();
+    api.call(
+        Method::PATCH,
+        &path,
+        &alice,
+        Some(json!({ "projects": [project] })),
+    )
+    .await;
+    let token = api.token(&home).await;
+
+    // The assistant may not schedule itself more than every 15 minutes.
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/timers",
+            &token,
+            Some(json!({ "every": "every 5m", "note": "poll" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, t) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/timers",
+            &token,
+            Some(json!({ "in_secs": 3600, "note": "check whether #412 got a review" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{t}");
+    assert_eq!(t["kind"], "follow_up");
+    let (status, s) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/timers",
+            &token,
+            Some(json!({ "every": "daily 09:30", "note": "standup notes", "name": "standup" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{s}");
+
+    // Both come due; the schedule's slot was missed long ago, so it's skipped.
+    sqlx::query("update assistant.timers set next_fire_at = now() - interval '1 second' where kind = 'follow_up'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update assistant.timers set next_fire_at = now() - interval '5 hours' where kind = 'schedule'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    api.sweep().await;
+    let fired: Vec<(String, Value)> =
+        sqlx::query_as("select source, payload from assistant.inbox order by id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!(fired[0].1["note"], "check whether #412 got a review");
+    let (_, timers) = api
+        .call(Method::GET, "/v1/assistant/timers", &token, None)
+        .await;
+    assert_eq!(timers.as_array().unwrap().len(), 1, "the follow-up is gone");
+    assert!(timers[0]["next_fire_at"].as_str().unwrap() > "2000");
+    let runs = run_threads(&pool, &home).await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].1, "Follow-up");
+
+    // The home thread starts a thread for Alice, once per tool call.
+    let mut started = Vec::new();
+    for _ in 0..2 {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/assistant/threads")
+            .header("content-type", "application/json")
+            .header("idempotency-key", "home/task-1");
+        if let Who::Token(t) = &token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let req = req
+            .body(Body::from(
+                json!({ "project": project, "title": "Address review on #412", "message": "Address the comments" })
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = api.app.clone().oneshot(req).await.unwrap();
+        assert!(res.status().is_success(), "{}", res.status());
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        started.push(v["thread"]["id"].clone());
+    }
+    assert_eq!(started[0], started[1]);
+    let (_, list) = api
+        .call(Method::GET, "/v1/assistant/threads", &token, None)
+        .await;
+    assert_eq!(list[0]["by_assistant"], true);
+    assert_eq!(list[0]["title"], "Address review on #412");
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!(
+                "/v1/assistant/threads/{}/messages",
+                started[0].as_str().unwrap()
+            ),
+            &token,
+            Some(json!({ "message": "also rebase" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let calls = api.fake.calls.lock().unwrap().clone();
+    let submit = calls.iter().find(|(op, _)| op == "submit").unwrap();
+    assert_eq!(submit.1["sent_by"], format!("assistant:{alice_id}"));
+}

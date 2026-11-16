@@ -1,6 +1,7 @@
 //! Cluster API (`anastro/api/1`, `api/openapi/cluster.json`).
 
 pub mod activity;
+pub mod assistant;
 mod auth;
 mod browse;
 mod browser;
@@ -48,6 +49,7 @@ use crate::{ApiError, AppState};
         (name = "machines", description = "Machines: sandboxes with their own workspace (§14)"),
         (name = "hosts", description = "Worker hosts machines run on"),
         (name = "threads", description = "Threads: conversations run by the agents sidecar (§14)"),
+        (name = "assistant", description = "Your assistant: an always-on agent that watches your threads (docs/assistant.md)"),
         (name = "integrations", description = "The GitHub App, repositories and git settings (§19.1, §19.2)"),
         (name = "secrets", description = "Secrets from 1Password: connections, bindings, approvals, saves (§19.4–§19.7)"),
         (name = "cluster-secrets", description = "The cluster's own secret store, served by secretd (§8.2, §8.3)"),
@@ -72,6 +74,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(machines::router())
         .merge(threads::router())
         .merge(subagents::router())
+        .merge(assistant::router())
         .merge(notes_live::router())
         .merge(integrations::router())
         .merge(secret_store::router())

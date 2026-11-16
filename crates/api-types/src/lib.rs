@@ -1,5 +1,6 @@
 //! Request and response types shared by the server and generated clients.
 
+pub mod assistant;
 pub mod credentials;
 pub mod dwfs;
 pub mod hardware;

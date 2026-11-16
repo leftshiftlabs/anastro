@@ -27,6 +27,21 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"archive_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("assistant_context:authenticated")
+permit (principal, action == Action::"assistant_context", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("assistant_context:thread")
+permit (principal in Role::"thread", action == Action::"assistant_context", resource);
+
+@id("assistant_memory_revisions:authenticated")
+permit (principal, action == Action::"assistant_memory_revisions", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("assistant_notice_feedback:authenticated")
+permit (principal, action == Action::"assistant_notice_feedback", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("attach_machine:project:editor")
 permit (principal, action == Action::"attach_machine", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -61,6 +76,13 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("call_thread_mcp_tool:thread:project:editor")
 permit (principal is Thread, action == Action::"call_thread_mcp_tool", resource)
 when { resource has project_editor && principal in resource.project_editor };
+
+@id("cancel_assistant_timer:authenticated")
+permit (principal, action == Action::"cancel_assistant_timer", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("cancel_assistant_timer:thread")
+permit (principal in Role::"thread", action == Action::"cancel_assistant_timer", resource);
 
 @id("cancel_subagent:project:editor")
 permit (principal, action == Action::"cancel_subagent", resource)
@@ -187,6 +209,19 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"decide_secret_save", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("delegate_message:thread")
+permit (principal in Role::"thread", action == Action::"delegate_message", resource);
+
+@id("delegate_thread:thread")
+permit (principal in Role::"thread", action == Action::"delegate_thread", resource);
+
+@id("delete_assistant_memory:authenticated")
+permit (principal, action == Action::"delete_assistant_memory", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("delete_assistant_memory:thread")
+permit (principal in Role::"thread", action == Action::"delete_assistant_memory", resource);
+
 @id("delete_org:org:owner")
 permit (principal, action == Action::"delete_org", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_owner && principal in resource.org_owner };
@@ -223,6 +258,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"detach_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("disable_assistant:authenticated")
+permit (principal, action == Action::"disable_assistant", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("disconnect_mcp_server:authenticated")
 permit (principal, action == Action::"disconnect_mcp_server", resource)
 when { principal is User || principal is ServiceAccount };
@@ -234,9 +273,20 @@ when { (principal is User || principal is ServiceAccount) && resource has org_me
 @id("drain_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"drain_host", resource);
 
+@id("edit_assistant_memory:authenticated")
+permit (principal, action == Action::"edit_assistant_memory", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("edit_assistant_memory:thread")
+permit (principal in Role::"thread", action == Action::"edit_assistant_memory", resource);
+
 @id("edit_queued:project:editor")
 permit (principal, action == Action::"edit_queued", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("enable_assistant:authenticated")
+permit (principal, action == Action::"enable_assistant", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("enroll_device:authenticated")
 permit (principal, action == Action::"enroll_device", resource)
@@ -261,6 +311,13 @@ permit (principal in Role::"cluster:admin", action == Action::"fs_rekey", resour
 
 @id("fs_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"fs_status", resource);
+
+@id("get_assistant:authenticated")
+permit (principal, action == Action::"get_assistant", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("get_assistant:thread")
+permit (principal in Role::"thread", action == Action::"get_assistant", resource);
 
 @id("get_git_settings:org:viewer")
 permit (principal, action == Action::"get_git_settings", resource)
@@ -427,6 +484,34 @@ permit (principal in Role::"cluster:admin", action == Action::"list_all_orgs", r
 permit (principal, action == Action::"list_api_keys", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("list_assistant_memory:authenticated")
+permit (principal, action == Action::"list_assistant_memory", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_assistant_memory:thread")
+permit (principal in Role::"thread", action == Action::"list_assistant_memory", resource);
+
+@id("list_assistant_notices:authenticated")
+permit (principal, action == Action::"list_assistant_notices", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_assistant_notices:thread")
+permit (principal in Role::"thread", action == Action::"list_assistant_notices", resource);
+
+@id("list_assistant_runs:authenticated")
+permit (principal, action == Action::"list_assistant_runs", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_assistant_runs:thread")
+permit (principal in Role::"thread", action == Action::"list_assistant_runs", resource);
+
+@id("list_assistant_timers:authenticated")
+permit (principal, action == Action::"list_assistant_timers", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("list_assistant_timers:thread")
+permit (principal in Role::"thread", action == Action::"list_assistant_timers", resource);
+
 @id("list_available_repos:project:owner")
 permit (principal, action == Action::"list_available_repos", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
@@ -589,6 +674,9 @@ when { resource has project_viewer && principal in resource.project_viewer };
 permit (principal, action == Action::"list_threads", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("list_watched_threads:thread")
+permit (principal in Role::"thread", action == Action::"list_watched_threads", resource);
+
 @id("live_project_notes:project:viewer")
 permit (principal, action == Action::"live_project_notes", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -678,6 +766,9 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"move_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("notify:thread")
+permit (principal in Role::"thread", action == Action::"notify", resource);
+
 @id("one_off_project:org:member")
 permit (principal, action == Action::"one_off_project", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
@@ -742,6 +833,20 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("put_secret_settings:project:owner")
 permit (principal, action == Action::"put_secret_settings", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("read_assistant_memory:authenticated")
+permit (principal, action == Action::"read_assistant_memory", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("read_assistant_memory:thread")
+permit (principal in Role::"thread", action == Action::"read_assistant_memory", resource);
+
+@id("read_assistant_notice:authenticated")
+permit (principal, action == Action::"read_assistant_notice", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("read_watched_thread:thread")
+permit (principal in Role::"thread", action == Action::"read_watched_thread", resource);
 
 @id("reauth_inference_account:authenticated")
 permit (principal, action == Action::"reauth_inference_account", resource)
@@ -890,6 +995,13 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("send_message:project:editor")
 permit (principal, action == Action::"send_message", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("set_assistant_timer:authenticated")
+permit (principal, action == Action::"set_assistant_timer", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("set_assistant_timer:thread")
+permit (principal in Role::"thread", action == Action::"set_assistant_timer", resource);
 
 @id("set_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"set_cluster_secret", resource);
@@ -1040,6 +1152,17 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"unpin_snapshot", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("update_assistant:authenticated")
+permit (principal, action == Action::"update_assistant", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("update_assistant_timer:authenticated")
+permit (principal, action == Action::"update_assistant_timer", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("update_assistant_timer:thread")
+permit (principal in Role::"thread", action == Action::"update_assistant_timer", resource);
+
 @id("update_device_info:authenticated")
 permit (principal, action == Action::"update_device_info", resource)
 when { principal is User || principal is ServiceAccount };
@@ -1083,12 +1206,23 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("version:public")
 permit (principal, action == Action::"version", resource);
 
+@id("wake_assistant:authenticated")
+permit (principal, action == Action::"wake_assistant", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("whoami:public")
 permit (principal, action == Action::"whoami", resource);
 
 @id("withdraw_queued:project:editor")
 permit (principal, action == Action::"withdraw_queued", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("write_assistant_memory:authenticated")
+permit (principal, action == Action::"write_assistant_memory", resource)
+when { principal is User || principal is ServiceAccount };
+
+@id("write_assistant_memory:thread")
+permit (principal in Role::"thread", action == Action::"write_assistant_memory", resource);
 
 // Hand-written rules (crates/api/src/auth/cluster.rules.cedar).
 

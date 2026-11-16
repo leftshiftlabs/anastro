@@ -30,6 +30,18 @@ pub enum ThreadStatus {
     Archived,
 }
 
+/// What a thread is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadKind {
+    #[default]
+    Thread,
+    /// An assistant's conversation with its person.
+    AssistantHome,
+    /// One of an assistant's background runs, a child of its home thread.
+    AssistantRun,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Thread {
     pub id: Uuid,
@@ -54,6 +66,9 @@ pub struct Thread {
     /// The thread whose agent started it, as a sub-agent (§14.16).
     #[serde(default)]
     pub spawned_by: Option<Uuid>,
+    /// An ordinary thread, or an assistant's (docs/assistant.md).
+    #[serde(default)]
+    pub kind: ThreadKind,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]

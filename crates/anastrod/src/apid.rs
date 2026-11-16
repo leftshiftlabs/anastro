@@ -450,6 +450,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     anastro_api::cluster::integrations::spawn(state.clone());
     anastro_api::cluster::activity::spawn(state.clone());
     anastro_api::cluster::limit_recovery::spawn(state.clone());
+    anastro_api::cluster::assistant::spawn(state.clone());
     anastro_api::cluster::threads::spawn_archive_settled(state.clone());
     anastro_api::push::spawn(state.clone());
     let app = anastro_api::app(

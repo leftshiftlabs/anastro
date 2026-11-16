@@ -67,6 +67,1320 @@
         ]
       }
     },
+    "/v1/assistant": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "get_assistant",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Assistant"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "It's off",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Turn your assistant on in an org (§2): its settings, its home thread in\nyour one-off project, and its built-in timers. Nobody does it for you.",
+        "operationId": "enable_assistant",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnableAssistant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "It was on already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Assistant"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Assistant"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Turn it off: its memory, timers, inbox and notices go; its threads stay.",
+        "operationId": "disable_assistant",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "update_assistant",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAssistant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Assistant"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/context": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "assistant_context",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssistantContext"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/memory": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "list_assistant_memory",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MemoryEntry"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/memory/edit": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Replace one exact passage, as the Edit tool does.",
+        "operationId": "edit_assistant_memory",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "`instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditMemory"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryFile"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/memory/file": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "read_assistant_memory",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "`instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryFile"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "put": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Write a whole file. Past its cap, or the total's, it's refused: curate.",
+        "operationId": "write_assistant_memory",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "`instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteMemory"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryFile"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not at `expected_version`, or over a cap",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "delete_assistant_memory",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "`instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/memory/revisions": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "assistant_memory_revisions",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "`instructions.md`, `user.md`, `tasks/<slug>.md` or `notes/<slug>.md`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MemoryRevision"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/notices": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "list_assistant_notices",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many, newest first (default 50, at most 200).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Notice"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Tell your person something (a run's `notify`, §7.1): at most 3 a run.",
+        "operationId": "notify",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Notify"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Notice"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/notices/{id}/feedback": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Useful or not (§7.5): kept on the notice, and read by the next run.",
+        "operationId": "assistant_notice_feedback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoticeFeedback"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/notices/{id}/read": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "read_assistant_notice",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "A notice, or `all`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/runs": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "list_assistant_runs",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many, newest first (default 50, at most 200).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Run"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/threads": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Its person's threads in the projects added to it, most recently active first.",
+        "operationId": "list_watched_threads",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only these statuses, comma-separated: `waiting,failed`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since_hours",
+            "in": "query",
+            "description": "Only those active since this many hours ago.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WatchedThread"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Start a thread for your person (`delegate`, home thread only).",
+        "operationId": "delegate_thread",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DelegateThread"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/threads/{id}": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "A thread's last messages: what was asked and answered, without tool calls.",
+        "operationId": "read_watched_thread",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "messages",
+            "in": "query",
+            "description": "The last this many messages (default 12, at most 50).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadTranscript"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/threads/{id}/messages": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Send one of your person's threads a message (`delegate`, home thread only):\nqueued after what it's doing, marked as through the assistant.",
+        "operationId": "delegate_message",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DelegateMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Submitted"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/timers": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "list_assistant_timers",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Timer"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "A follow-up (`at` or `in_secs`) or a schedule (`every`), §4.3.",
+        "operationId": "set_assistant_timer",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetTimer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Timer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/timers/{id}": {
+      "delete": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "cancel_assistant_timer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "update_assistant_timer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTimer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Timer"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/wake": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Ask for a run now, as a check-in: what's going on in my threads?",
+        "operationId": "wake_assistant",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/auth/devices": {
       "get": {
         "tags": [
@@ -14172,6 +15486,171 @@
           "denied"
         ]
       },
+      "Assistant": {
+        "type": "object",
+        "required": [
+          "id",
+          "org",
+          "user",
+          "status",
+          "timezone",
+          "projects",
+          "nudge_after_secs",
+          "batch_window_secs",
+          "unread",
+          "created_at"
+        ],
+        "properties": {
+          "active_run": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The run at work, if any."
+          },
+          "batch_window_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long it waits for related events to arrive together, in seconds."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "home_thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The conversation with it."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The home thread's model; the project's default when unset."
+          },
+          "nudge_after_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long a thread waits on you before it tells you, in seconds."
+          },
+          "org": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "paused_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The projects it reads and acts in; its home thread's first."
+          },
+          "run_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Background runs' model; `model` when unset."
+          },
+          "status": {
+            "$ref": "#/components/schemas/AssistantStatus"
+          },
+          "timezone": {
+            "type": "string",
+            "description": "An IANA name, such as `Europe/Berlin`: timers and hours are in it."
+          },
+          "unread": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Notices you haven't read."
+          },
+          "user": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "AssistantContext": {
+        "type": "object",
+        "description": "What the assistant knows at the start of a conversation (§5.2).",
+        "required": [
+          "role",
+          "person",
+          "timezone",
+          "now",
+          "instructions",
+          "user",
+          "index",
+          "notices",
+          "projects"
+        ],
+        "properties": {
+          "index": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryEntry"
+            },
+            "description": "The other files: path, first line, last updated."
+          },
+          "instructions": {
+            "type": "string"
+          },
+          "notices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Notice"
+            },
+            "description": "The last notices sent, newest first."
+          },
+          "now": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "person": {
+            "type": "string"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectRef"
+            }
+          },
+          "role": {
+            "type": "string",
+            "description": "`home` or `run`."
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          }
+        }
+      },
+      "AssistantStatus": {
+        "type": "string",
+        "enum": [
+          "idle",
+          "working",
+          "paused"
+        ]
+      },
       "AttachMachine": {
         "type": "object",
         "required": [
@@ -15612,6 +17091,44 @@
           "deny"
         ]
       },
+      "DelegateMessage": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "DelegateThread": {
+        "type": "object",
+        "description": "A thread the assistant starts for its person (home thread only).",
+        "required": [
+          "project",
+          "title",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "DeletedThread": {
         "type": "object",
         "description": "A deleted thread, and what became of the machines attached to it.",
@@ -15950,6 +17467,22 @@
           }
         }
       },
+      "EditMemory": {
+        "type": "object",
+        "required": [
+          "old",
+          "new"
+        ],
+        "properties": {
+          "new": {
+            "type": "string"
+          },
+          "old": {
+            "type": "string",
+            "description": "Exact text to replace; it must appear once."
+          }
+        }
+      },
       "EditQueued": {
         "type": "object",
         "description": "An edit of a queued message (§14.6): what's left out stays as it is.",
@@ -16003,6 +17536,30 @@
           "xhigh",
           "max"
         ]
+      },
+      "EnableAssistant": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "morning_brief": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Weekday morning brief at this local time (`HH:MM`); none without it."
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "EnrollDevice": {
         "type": "object",
@@ -16108,6 +17665,13 @@
           }
         ],
         "description": "What a machine boots."
+      },
+      "Feedback": {
+        "type": "string",
+        "enum": [
+          "useful",
+          "not_useful"
+        ]
       },
       "Fork": {
         "type": "object",
@@ -17361,6 +18925,47 @@
           }
         }
       },
+      "InboxItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "source",
+          "subject",
+          "summary",
+          "status",
+          "available_at"
+        ],
+        "properties": {
+          "available_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "description": "`thread`, `timer` or `feedback`."
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending`, `claimed`, `done` or `dropped`."
+          },
+          "subject": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
       "InferenceAccount": {
         "type": "object",
         "description": "An inference account linked to an org (§17.1). Never carries credentials.",
@@ -18597,6 +20202,37 @@
           }
         }
       },
+      "MemoryEntry": {
+        "type": "object",
+        "required": [
+          "path",
+          "summary",
+          "bytes",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "path": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "description": "Its first line."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "MemoryFacts": {
         "type": "object",
         "required": [
@@ -18635,6 +20271,36 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "MemoryFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "content",
+          "version",
+          "updated_by",
+          "updated_at"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "`user`, or the thread that wrote it."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },
@@ -18688,6 +20354,38 @@
             "format": "int32",
             "description": "Rated speed, MT/s.",
             "minimum": 0
+          }
+        }
+      },
+      "MemoryRevision": {
+        "type": "object",
+        "required": [
+          "id",
+          "version",
+          "changed_by",
+          "changed_at"
+        ],
+        "properties": {
+          "changed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "changed_by": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "previous": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
           }
         }
       },
@@ -18964,6 +20662,144 @@
         "properties": {
           "agent_access": {
             "type": "boolean"
+          }
+        }
+      },
+      "Notice": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "urgency",
+          "title",
+          "body",
+          "links",
+          "created_at"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "feedback": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Feedback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NoticeKind"
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NoticeLink"
+            }
+          },
+          "read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "run": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The run that sent it."
+          },
+          "title": {
+            "type": "string"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/Urgency"
+          }
+        }
+      },
+      "NoticeFeedback": {
+        "type": "object",
+        "required": [
+          "feedback"
+        ],
+        "properties": {
+          "feedback": {
+            "$ref": "#/components/schemas/Feedback"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "NoticeKind": {
+        "type": "string",
+        "enum": [
+          "message",
+          "approval",
+          "question"
+        ]
+      },
+      "NoticeLink": {
+        "type": "object",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`thread`, `run` or `pull_request`."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Notify": {
+        "type": "object",
+        "description": "What a run sends its person (`notify`).",
+        "required": [
+          "title",
+          "urgency"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NoticeLink"
+            }
+          },
+          "title": {
+            "type": "string",
+            "description": "One line."
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/Urgency"
           }
         }
       },
@@ -19522,6 +21358,22 @@
               "null"
             ],
             "description": "Who edited last, by name."
+          }
+        }
+      },
+      "ProjectRef": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },
@@ -20572,6 +22424,44 @@
           }
         }
       },
+      "Run": {
+        "type": "object",
+        "required": [
+          "thread",
+          "title",
+          "status",
+          "woke_on",
+          "notices",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "notices": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ThreadStatus"
+          },
+          "thread": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "woke_on": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxItem"
+            },
+            "description": "What woke it, oldest first."
+          }
+        }
+      },
       "SaveApproval": {
         "type": "string",
         "enum": [
@@ -21037,6 +22927,48 @@
           },
           "value": {
             "type": "string"
+          }
+        }
+      },
+      "SetTimer": {
+        "type": "object",
+        "required": [
+          "note"
+        ],
+        "properties": {
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Once, at this time."
+          },
+          "every": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recurring: `every 4h`, `every 30m`, `daily 08:00`, `weekdays 08:00`."
+          },
+          "in_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Once, this many seconds from now."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A schedule's name, unique; setting one that exists replaces it."
+          },
+          "note": {
+            "type": "string",
+            "description": "What to do when it fires."
           }
         }
       },
@@ -21575,6 +23507,10 @@
             "type": "string",
             "format": "uuid"
           },
+          "kind": {
+            "$ref": "#/components/schemas/ThreadKind",
+            "description": "An ordinary thread, or an assistant's (docs/assistant.md)."
+          },
           "last_activity_at": {
             "type": "string",
             "format": "date-time",
@@ -21845,6 +23781,15 @@
           }
         }
       },
+      "ThreadKind": {
+        "type": "string",
+        "description": "What a thread is for.",
+        "enum": [
+          "thread",
+          "assistant_home",
+          "assistant_run"
+        ]
+      },
       "ThreadMatch": {
         "type": "object",
         "description": "A thread a search found (§15.5): by its title, or by a message.",
@@ -22028,6 +23973,34 @@
           }
         }
       },
+      "ThreadTranscript": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "status",
+          "messages"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The last messages, oldest first: `user:` or `assistant:` and the text."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ThreadStatus"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "ThreadUsage": {
         "type": "object",
         "required": [
@@ -22155,6 +24128,53 @@
           "review_comment"
         ]
       },
+      "Timer": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "note",
+          "next_fire_at",
+          "created_by",
+          "enabled"
+        ],
+        "properties": {
+          "created_by": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "every": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A schedule's: `every 4h`, `daily 08:00`, `weekdays 08:00`."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`follow_up` (once) or `schedule`."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_fire_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "note": {
+            "type": "string"
+          }
+        }
+      },
       "TodoStatus": {
         "type": "string",
         "enum": [
@@ -22239,6 +24259,68 @@
             "description": "Tokens per UTC day; 0 removes the budget."
           },
           "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateAssistant": {
+        "type": "object",
+        "description": "What `PATCH /v1/assistant` changes; what's left out stays as it is.",
+        "properties": {
+          "batch_window_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty to clear."
+          },
+          "nudge_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "paused_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Pause background runs until then; null resumes them."
+          },
+          "projects": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The whole list; your one-off project stays in it."
+          },
+          "resume": {
+            "type": "boolean"
+          },
+          "run_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty to clear."
+          },
+          "timezone": {
             "type": [
               "string",
               "null"
@@ -22455,6 +24537,37 @@
             "description": "Snooze it until then, which un-settles it; `null` wakes it."
           }
         }
+      },
+      "UpdateTimer": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "every": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Urgency": {
+        "type": "string",
+        "enum": [
+          "low",
+          "normal",
+          "high"
+        ]
       },
       "UsageEntry": {
         "type": "object",
@@ -22751,6 +24864,53 @@
           }
         }
       },
+      "WatchedThread": {
+        "type": "object",
+        "description": "One of its person's threads, as the assistant sees it.",
+        "required": [
+          "id",
+          "project",
+          "project_name",
+          "title",
+          "status",
+          "last_activity_at",
+          "by_assistant"
+        ],
+        "properties": {
+          "by_assistant": {
+            "type": "boolean",
+            "description": "Started by the assistant."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "last_activity_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ThreadStatus"
+          },
+          "title": {
+            "type": "string"
+          },
+          "waiting_on": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`approval` or `question`, when waiting."
+          }
+        }
+      },
       "WhoAmI": {
         "oneOf": [
           {
@@ -22996,6 +25156,25 @@
             "format": "uuid"
           }
         }
+      },
+      "WriteMemory": {
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "expected_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Refused unless the file is at this version (0: doesn't exist yet)."
+          }
+        }
       }
     }
   },
@@ -23043,6 +25222,10 @@
     {
       "name": "threads",
       "description": "Threads: conversations run by the agents sidecar (§14)"
+    },
+    {
+      "name": "assistant",
+      "description": "Your assistant: an always-on agent that watches your threads (docs/assistant.md)"
     },
     {
       "name": "integrations",

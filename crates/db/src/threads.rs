@@ -75,6 +75,8 @@ pub struct Thread {
     pub side_of: Option<Uuid>,
     /// The thread whose agent started it, as a sub-agent (§14.16).
     pub spawned_by: Option<Uuid>,
+    /// `thread`, or an assistant's `assistant_home` or `assistant_run`.
+    pub kind: String,
     pub created_at: OffsetDateTime,
     pub archived_at: Option<OffsetDateTime>,
     /// The sidecar's run state (`pi.threads.status`); absent until it has the thread.
@@ -99,7 +101,7 @@ pub struct Thread {
 }
 
 const SELECT: &str = "select t.id, t.project_id, t.title, t.acting_as, t.created_by, t.access, coalesce(p.model, t.model) as model, \
-     t.forked_from, t.forked_at_entry, t.side_of, t.spawned_by, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
+     t.forked_from, t.forked_at_entry, t.side_of, t.spawned_by, t.kind, t.created_at, t.archived_at, p.status, p.session_id, p.conversation_id, \
      p.effort, p.fast, p.waiting_on, p.clear_pending, greatest(t.created_at, p.updated_at) as last_activity_at, \
      (select jsonb_build_object('id', r.id, 'reset_at', r.reset_at, 'auto_resume', r.auto_resume, \
           'resume_at', case when r.auto_resume then greatest(r.reset_at, \
@@ -162,6 +164,27 @@ pub async fn create(db: &Db, new: NewThread<'_>) -> Result<Thread, sqlx::Error> 
     Ok(thread)
 }
 
+/// Make a new thread an assistant's (docs/assistant.md): its home thread,
+/// or one of its runs, a child of the home thread. Before the sidecar has it.
+pub async fn set_kind(
+    db: &Db,
+    id: Uuid,
+    kind: &str,
+    spawned_by: Option<(Uuid, &str)>,
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query(
+        "update threads.threads set kind = $2, spawned_by = $3, spawned_call = $4 where id = $1",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(spawned_by.map(|s| s.0))
+    .bind(spawned_by.map(|s| s.1))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Where a fork was made, once the sidecar has picked the entry.
 pub async fn set_forked_at(db: &Db, id: Uuid, entry: i64) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
@@ -218,7 +241,7 @@ pub async fn list(
         Listed::Archived => " and t.archived_at is not null",
     };
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SELECT} where t.project_id = $1{filter} and t.side_of is null and t.spawned_by is null order by t.created_at desc limit $2"
+        "{SELECT} where t.project_id = $1{filter} and t.side_of is null and t.spawned_by is null and t.kind = 'thread' order by t.created_at desc limit $2"
     )))
     .bind(project)
     .bind(limit)
@@ -279,7 +302,7 @@ pub async fn archive_settled(
         "select t.id from threads.threads t left join pi.threads p on p.thread_id = t.id \
          cross join lateral (select greatest(t.created_at, p.updated_at) as active, \
            now() - make_interval(secs => $1) as cutoff) a \
-         where t.archived_at is null and t.spawned_by is null and t.side_of is null \
+         where t.archived_at is null and t.spawned_by is null and t.side_of is null and t.kind = 'thread' \
            and coalesce(p.status, 'idle') in ('idle', 'failed') and a.active < a.cutoff \
            and not exists (select from threads.thread_user_state s \
              join auth.users u on u.id = s.user_id and u.disabled_at is null \

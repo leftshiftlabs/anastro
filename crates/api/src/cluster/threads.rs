@@ -17,8 +17,8 @@ use anastro_api_types::threads::{
     CreateThread, DecideApproval, Decision, DeletedThread, EditQueued, Fork, Forked, MachineAction,
     MachineAtEntry, Question, QuestionItem, QuestionOption, QuestionStatus, QueuedMessage,
     Rollback, RolledBack, SendMessage, SpeakerRole, Steer, SteerMode, Submitted, Thread,
-    ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadMatch,
-    ThreadStatus, ThreadToken, ThreadUsage, TodoStatus, TodoStep, Todos, UpdateThread,
+    ThreadAccess, ThreadDefaults, ThreadDetail, ThreadEntries, ThreadEntry, ThreadKind,
+    ThreadMatch, ThreadStatus, ThreadToken, ThreadUsage, TodoStatus, TodoStep, Todos, UpdateThread,
     UpdateThreadState, WaitingOn,
 };
 use anastro_db::machines as db_machines;
@@ -327,6 +327,9 @@ pub(super) async fn thread_for(
     let user = person(principal)?;
     let thread = db_threads::get(db(state)?, id)
         .await?
+        // An assistant's threads are its person's alone, org admins included
+        // (docs/assistant.md §6.9).
+        .filter(|t| t.kind == "thread" || t.acting_as == user)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such thread"))?;
     Ok((thread, user))
 }
@@ -339,7 +342,7 @@ fn access(s: &str) -> ThreadAccess {
     }
 }
 
-fn status(s: &str) -> ThreadStatus {
+pub(super) fn status(s: &str) -> ThreadStatus {
     match s {
         "running" => ThreadStatus::Running,
         "waiting" => ThreadStatus::Waiting,
@@ -370,6 +373,11 @@ pub(super) fn thread(t: &db_threads::Thread, live: Option<&str>) -> Thread {
         forked_at_entry: t.forked_at_entry,
         side_of: t.side_of,
         spawned_by: t.spawned_by,
+        kind: match t.kind.as_str() {
+            "assistant_home" => ThreadKind::AssistantHome,
+            "assistant_run" => ThreadKind::AssistantRun,
+            _ => ThreadKind::Thread,
+        },
         created_at: t.created_at,
         archived_at: t.archived_at,
         waiting_on: match t.waiting_on.as_deref() {
@@ -487,7 +495,7 @@ pub(super) fn live_status(s: agents::ThreadStateStatus) -> &'static str {
     }
 }
 
-fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetail {
+pub(super) fn detail(t: &db_threads::Thread, s: Option<agents::ThreadState>) -> ThreadDetail {
     match s {
         Some(s) => ThreadDetail {
             thread: Thread {
@@ -703,6 +711,19 @@ pub(super) async fn start(
     req: CreateThread,
     attached: Option<Vec<agents::Attachment>>,
 ) -> Result<ThreadDetail, ApiError> {
+    start_kind(state, user, req, attached, "thread", None).await
+}
+
+/// [`start`] for a thread of another kind, linked to its parent by `spawned_by`
+/// (a parent thread and the call that started it) before the sidecar has it.
+pub(super) async fn start_kind(
+    state: &AppState,
+    user: Uuid,
+    req: CreateThread,
+    attached: Option<Vec<agents::Attachment>>,
+    kind: &str,
+    spawned_by: Option<(Uuid, &str)>,
+) -> Result<ThreadDetail, ApiError> {
     let db = db(state)?;
     let sidecar = sidecar(state)?;
     let access = req.access.unwrap_or(sidecar.default_access);
@@ -723,6 +744,9 @@ pub(super) async fn start(
         },
     )
     .await?;
+    if kind != "thread" || spawned_by.is_some() {
+        db_threads::set_kind(db, t.id, kind, spawned_by).await?;
+    }
     let created = sidecar
         .client
         .create_thread(&agents::CreateThread {
@@ -831,7 +855,7 @@ const EXCERPT_AFTER: usize = 100;
 
 /// A message entry's text and who said it: what you wrote, or the agent's
 /// answer without its thinking and tool calls.
-fn spoken(record: &str) -> Option<(SpeakerRole, String)> {
+pub(super) fn spoken(record: &str) -> Option<(SpeakerRole, String)> {
     let e: serde_json::Value = serde_json::from_str(record).ok()?;
     let role = match e["kind"].as_str()? {
         "pi.user" => SpeakerRole::User,

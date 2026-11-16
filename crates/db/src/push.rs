@@ -127,7 +127,7 @@ pub async fn waiting(db: &Db, user: Uuid) -> Result<i64, sqlx::Error> {
         "select count(*) from threads.threads t \
            join pi.threads w on w.thread_id = t.id and w.status = 'waiting' \
            join auth.users u on u.id = $1 \
-          where t.archived_at is null and t.side_of is null and t.spawned_by is null and {SEES}"
+          where t.archived_at is null and t.side_of is null and t.spawned_by is null and t.kind = 'thread' and {SEES}"
     )))
     .bind(user)
     .fetch_one(&mut *conn)
