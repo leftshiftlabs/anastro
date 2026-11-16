@@ -102,8 +102,10 @@ fn file(status: StatusCode, rel: &str, bytes: Bytes) -> Response {
     let mut res = (status, bytes).into_response();
     let h = res.headers_mut();
     let html = rel.ends_with(".html");
-    // The Browser tab's DevTools (`web/public/devtools/<version>/`), framed
-    // by the UI's own pages.
+    // The Browser tab's DevTools (`web/public/devtools/<version>/`): it shows
+    // what a machine's page sends it, so its pages are sandboxed into an origin
+    // of their own however they're opened, framed by the UI alone, and load
+    // their files (static, public) across origins.
     let devtools = rel.starts_with("devtools/");
     h.insert(
         header::CONTENT_TYPE,
@@ -121,6 +123,12 @@ fn file(status: StatusCode, rel: &str, bytes: Bytes) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if devtools {
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
     if html && devtools {
         h.insert(
             header::X_FRAME_OPTIONS,
@@ -128,7 +136,7 @@ fn file(status: StatusCode, rel: &str, bytes: Bytes) -> Response {
         );
         h.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("frame-ancestors 'self'"),
+            HeaderValue::from_static(DEVTOOLS_CSP),
         );
     } else if html {
         // Never framed: a page acting as the user must not be clickjacked.
@@ -140,6 +148,11 @@ fn file(status: StatusCode, rel: &str, bytes: Bytes) -> Response {
     }
     res
 }
+
+/// A DevTools page's policy: an origin of its own (`sandbox` without
+/// `allow-same-origin`), with scripts, links opened in windows of their own,
+/// and saving files; framed only by the UI.
+const DEVTOOLS_CSP: &str = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; frame-ancestors 'self'";
 
 fn content_type(rel: &str) -> &'static str {
     let ext = rel.rsplit_once('.').map_or("", |(_, e)| e);
@@ -235,6 +248,7 @@ mod tests {
         assert_eq!(header(&res, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
 
         let (status, res, _) = get(&ui, Method::GET, "/favicon.svg").await;
+        assert_eq!(header(&res, header::ACCESS_CONTROL_ALLOW_ORIGIN), "");
         assert_eq!(status, StatusCode::OK);
         assert_eq!(header(&res, header::CONTENT_TYPE), "image/svg+xml");
         assert_eq!(header(&res, header::CACHE_CONTROL), "no-cache");
@@ -245,15 +259,17 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("DevTools"));
         assert_eq!(header(&res, header::X_FRAME_OPTIONS), "SAMEORIGIN");
-        assert_eq!(
-            header(&res, header::CONTENT_SECURITY_POLICY),
-            "frame-ancestors 'self'"
-        );
+        assert_eq!(header(&res, header::CONTENT_SECURITY_POLICY), DEVTOOLS_CSP);
+        assert!(DEVTOOLS_CSP.starts_with("sandbox "));
+        assert!(!DEVTOOLS_CSP.contains("allow-same-origin"));
+        assert!(!DEVTOOLS_CSP.contains("allow-top-navigation"));
+        assert_eq!(header(&res, header::ACCESS_CONTROL_ALLOW_ORIGIN), "*");
         assert_eq!(
             header(&res, header::CACHE_CONTROL),
             "public, max-age=31536000, immutable"
         );
         let (_, res, _) = get(&ui, Method::GET, "/devtools/158.0.1/main.js").await;
+        assert_eq!(header(&res, header::ACCESS_CONTROL_ALLOW_ORIGIN), "*");
         assert_eq!(
             header(&res, header::CACHE_CONTROL),
             "public, max-age=31536000, immutable"

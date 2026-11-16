@@ -1,14 +1,14 @@
 // The Browser tab (§15.3): the machine's headless Chromium, shown as its screencast and used with your mouse and
 // keyboard, the page the agent's browser tools drive. Laid out as T3 Code's preview panel (PreviewChromeRow,
 // ServerBrowserSurface, AgentBrowserCursor; MIT, see THIRD_PARTY_NOTICES.md). DevTools opens under the page, as
-// Chrome docks it: Chrome's own, on the page's own socket (lib/devtools.ts).
+// Chrome docks it: Chrome's own, sandboxed, on the page's own socket (lib/devtools.ts).
 import { ArrowLeft, ArrowRight, Globe, KeyboardIcon, MousePointer2, MoreVertical, SquareCode, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { Machine } from "@/api/types";
 import { type AgentCursor, addressUrl, BrowserView, type BrowserState, browserUrl, toPage, toSurface } from "@/lib/browser-view";
 import { cn } from "@/lib/utils";
 import { useCompact } from "@/lib/compact";
-import { devtoolsUrl, setDevtoolsTheme } from "@/lib/devtools";
+import { DEVTOOLS_SANDBOX, devtoolsPage, devtoolsSocketUrl, hostDevtools, setDevtoolsTheme } from "@/lib/devtools";
 import { useUi } from "@/lib/store";
 import { Button } from "./ui/button";
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "./ui/menu";
@@ -47,11 +47,15 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
   useEffect(() => {
     if (state?.status === "open") setOpens((n) => n + 1);
   }, [state?.status]);
-  const devtoolsSrc = useMemo(() => {
-    if (!target) return undefined;
+  const devtoolsFrame = useRef<HTMLIFrameElement>(null);
+  const devtoolsKey = devtools && target ? `${target}:${theme}:${opens}` : undefined;
+  useEffect(() => {
+    const frame = devtoolsFrame.current;
+    if (!frame || !target) return;
+    // It gets its settings when it starts, theme among them.
     setDevtoolsTheme(theme);
-    return devtoolsUrl(machine.id, target);
-  }, [machine.id, target, theme]);
+    return hostDevtools(frame, () => devtoolsSocketUrl(machine.id, target));
+  }, [devtoolsKey, machine.id, target, theme]);
 
   useEffect(() => {
     touches.current.clear();
@@ -343,7 +347,7 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
             )
           )}
         </div>
-        {devtools && devtoolsSrc && (
+        {devtoolsKey && (
           <>
             <div
               role="separator"
@@ -364,10 +368,12 @@ export function BrowserPanel({ machine }: { machine: Machine }) {
               onLostPointerCapture={() => setDragging(false)}
             />
             <iframe
-              key={`${target}:${theme}:${opens}`}
+              ref={devtoolsFrame}
+              key={devtoolsKey}
               title={`DevTools for ${machine.name}'s browser`}
-              src={devtoolsSrc}
-              allow="clipboard-read; clipboard-write"
+              src={devtoolsPage()}
+              sandbox={DEVTOOLS_SANDBOX}
+              allow="clipboard-write"
               className={cn("block w-full shrink-0 border-0 bg-background", dragging && "pointer-events-none")}
               style={{ height: `${devtoolsShare * 100}%` }}
             />

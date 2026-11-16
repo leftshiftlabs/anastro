@@ -64,8 +64,8 @@ the built UI alongside the WASM and font assets.
 `public/devtools/<version>/` is Chrome's DevTools frontend
 (https://chromium.googlesource.com/devtools/devtools-frontend), as the headless
 shell of that Chrome version serves it, written there by
-`scripts/vendor-devtools-frontend.mjs` with a small compatibility script of our
-own (`anastro-compat.js`). It is under a BSD-style license, and the code it
+`scripts/vendor-devtools-frontend.mjs` with a host script of our own
+(`anastro-host.js`, from `scripts/devtools-host.js`). It is under a BSD-style license, and the code it
 bundles (Lighthouse, CodeMirror, Puppeteer, Lit, acorn and others) under the
 licenses in `public/devtools/licenses/`, which are also included in the built
 UI.

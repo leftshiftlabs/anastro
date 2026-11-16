@@ -14,98 +14,22 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, normalize, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const COMPAT = `// Written by scripts/vendor-devtools-frontend.mjs, and run before DevTools.
-// DevTools without a host keeps its settings in localStorage, all of it its own: here it gets the keys under
-// "devtools:" (which the app clears at sign-out) and leaves the app's alone.
-(() => {
-  const PREFIX = "devtools:";
-  let real;
-  try {
-    real = window.localStorage;
-  } catch {
-    return;
-  }
-  const keys = () => {
-    const out = [];
-    for (let i = 0; i < real.length; i++) {
-      const k = real.key(i);
-      if (k && k.startsWith(PREFIX)) out.push(k.slice(PREFIX.length));
-    }
-    return out;
-  };
-  const scoped = {
-    getItem: (k) => real.getItem(PREFIX + k),
-    setItem: (k, v) => real.setItem(PREFIX + k, String(v)),
-    removeItem: (k) => real.removeItem(PREFIX + k),
-    clear: () => keys().forEach((k) => real.removeItem(PREFIX + k)),
-    key: (i) => keys()[i] ?? null,
-    get length() {
-      return keys().length;
-    },
-  };
-  const proxy = new Proxy(scoped, {
-    get: (t, p) => (typeof p === "string" && !(p in t) ? (real.getItem(PREFIX + p) ?? undefined) : Reflect.get(t, p)),
-    set: (_, p, v) => (real.setItem(PREFIX + String(p), String(v)), true),
-    deleteProperty: (_, p) => (real.removeItem(PREFIX + String(p)), true),
-    has: (t, p) => p in t || real.getItem(PREFIX + String(p)) !== null,
-    ownKeys: () => keys(),
-    getOwnPropertyDescriptor: (_, p) => {
-      const value = typeof p === "string" ? real.getItem(PREFIX + p) : null;
-      return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
-    },
-  });
-  Object.defineProperty(window, "localStorage", { value: proxy, configurable: true });
-})();
-// WebKit (the Mac and iPhone apps) has no :host-context(): a rule with one is refused whole, and CodeMirror's style
-// modules stop at the first refusal. Such a rule goes in without those selectors (or as an empty one, to keep the
-// indices CodeMirror counts on).
-(() => {
-  const insertRule = CSSStyleSheet.prototype.insertRule;
-  const withoutHostContext = (rule) => {
-    let depth = 0;
-    let start = 0;
-    const selectors = [];
-    for (let i = 0; i < rule.length; i++) {
-      const c = rule[i];
-      if (c === "(") depth++;
-      else if (c === ")") depth--;
-      else if (depth === 0 && c === ",") (selectors.push(rule.slice(start, i)), (start = i + 1));
-      else if (depth === 0 && c === "{") {
-        selectors.push(rule.slice(start, i));
-        const kept = selectors.filter((s) => !s.includes(":host-context("));
-        return kept.length ? kept.join(",") + rule.slice(i) : null;
-      }
-    }
-    return null;
-  };
-  CSSStyleSheet.prototype.insertRule = function (rule, index) {
-    try {
-      return insertRule.call(this, rule, index);
-    } catch (e) {
-      if (e?.name !== "SyntaxError" || !String(rule).includes(":host-context(")) throw e;
-      try {
-        return insertRule.call(this, withoutHostContext(String(rule)) ?? "@media not all {}", index);
-      } catch {
-        return insertRule.call(this, "@media not all {}", index);
-      }
-    }
-  };
-})();
-// Nor ShadowRoot.getSelection(), which Chromium has.
-if (window.ShadowRoot && !ShadowRoot.prototype.getSelection) {
-  ShadowRoot.prototype.getSelection = function () {
-    return document.getSelection();
-  };
-}
-// Nor requestIdleCallback.
-if (!window.requestIdleCallback) {
-  window.requestIdleCallback = (fn, opts) => {
-    const start = Date.now();
-    return setTimeout(() => fn({ didTimeout: false, timeRemaining: () => Math.max(0, 50 - (Date.now() - start)) }), Math.min(opts?.timeout ?? 1, 1));
-  };
-  window.cancelIdleCallback = (id) => clearTimeout(id);
-}
-`;
+// DevTools' own, but with nothing from elsewhere: no scripts from Google's hosted frontend, no connections at all
+// (its socket and its files' reads are the app's, through devtools-host.js), and workers only as that starts them.
+const CSP = [
+  "default-src 'none'",
+  // Narrowed to DevTools' own directory by devtools-host.js, which can name it.
+  "script-src 'self' http: https:",
+  "worker-src blob: http: https:",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'none'",
+  "frame-src 'self' data: blob:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join("; ");
 
 const web = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(web, "public", "devtools");
@@ -214,26 +138,33 @@ try {
       if (!files.get(ref)) missing.add(ref);
     }
   }
-  const kept = [...files].filter(([, body]) => body);
+  // Its other pages start DevTools on sockets of their own: only devtools_app.html (and the frame its device mode
+  // uses) goes in.
+  const pages = new Set(["devtools_app.html", "device_mode_emulation_frame.html"]);
+  const kept = [...files].filter(([path, body]) => body && (!path.endsWith(".html") || pages.has(path)));
   if (!files.get("inspector.html")) throw new Error("the headless shell served no inspector.html");
 
   const dest = join(out, chrome);
   // Earlier versions go; the licenses beside them stay.
   for (const old of existsSync(out) ? readdirSync(out, { withFileTypes: true }) : []) {
-    if (old.isDirectory()) rmSync(join(out, old.name), { recursive: true, force: true });
+    if (old.isDirectory() && old.name !== "licenses") rmSync(join(out, old.name), { recursive: true, force: true });
   }
   for (const [path, body] of kept) {
     const file = normalize(join(dest, path));
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, body);
   }
-  // The app's own page: devtools_app.html, without inspector.html's screencast (the Browser tab is one), with the
-  // shim first.
-  writeFileSync(join(dest, "anastro-compat.js"), COMPAT);
+  // The app's page: devtools_app.html (not inspector.html, whose screencast the Browser tab has), started by
+  // devtools-host.js alone and allowed to reach nothing but its own files.
+  writeFileSync(join(dest, "anastro-host.js"), readFileSync(join(web, "scripts", "devtools-host.js")));
   const app = files.get("devtools_app.html").toString("utf8");
   const entry = '<script type="module" src="./entrypoints/devtools_app/devtools_app.js"></script>';
-  if (!app.includes(entry)) throw new Error("devtools_app.html has no entry point script to put the shim before");
-  writeFileSync(join(dest, "devtools_app.html"), app.replace(entry, `<script src="./anastro-compat.js"></script>\n${entry}`));
+  const csp = /<meta\s+http-equiv="Content-Security-Policy"\s+content="[^"]*">/;
+  if (!app.includes(entry) || !csp.test(app)) throw new Error("devtools_app.html isn't as expected: check the rewrite");
+  writeFileSync(
+    join(dest, "devtools_app.html"),
+    app.replace(csp, `<meta http-equiv="Content-Security-Policy" content="${CSP}">`).replace(entry, '<script src="./anastro-host.js"></script>'),
+  );
   writeFileSync(
     join(web, "src", "lib", "devtools-frontend.ts"),
     `// Written by scripts/vendor-devtools-frontend.mjs: Chrome ${chrome}'s DevTools frontend (${version["WebKit-Version"]}).\n` +

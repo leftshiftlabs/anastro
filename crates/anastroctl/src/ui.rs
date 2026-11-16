@@ -698,6 +698,8 @@ impl Proxy {
     pub fn handle_static<B>(&self, req: &Request<B>, response: Response<Body>) -> Response<Body> {
         let response = if let Some(response) = self.loopback_return(req) {
             response
+        } else if devtools_asset(req) && self.own_host(req.headers()) {
+            response
         } else if self.sent_from_elsewhere(req) {
             again_from_here(req.uri())
         } else if let Err(why) = self.browser_request(req) {
@@ -719,6 +721,9 @@ impl Proxy {
         }
         if req.uri().path() == SIGN_IN {
             return self.sign_in(&req);
+        }
+        if devtools_asset(&req) && self.own_host(req.headers()) {
+            return self.forward_devtools_asset(req).await;
         }
         if let Err(why) = self.browser_request(&req) {
             return page(StatusCode::FORBIDDEN, why);
@@ -857,6 +862,47 @@ impl Proxy {
             parts,
             Either::Right(Either::Left(Full::new(body))),
         ))
+    }
+
+    /// A DevTools file from the cluster (see [`devtools_asset`]): the method
+    /// and path alone, as this device.
+    async fn forward_devtools_asset(&self, req: Request<Incoming>) -> Response<Body> {
+        if let Some(dev) = &self.dev {
+            return dev.forward(req).await;
+        }
+        let mut out = Request::builder()
+            .method(req.method().clone())
+            .uri(req.uri().path())
+            .header(header::HOST, self.host.as_str());
+        for name in [
+            header::ACCEPT,
+            header::ACCEPT_ENCODING,
+            header::IF_NONE_MATCH,
+        ] {
+            if let Some(v) = req.headers().get(&name) {
+                out = out.header(name, v);
+            }
+        }
+        let Ok(out) = out.body(Full::new(Bytes::new())) else {
+            return page(StatusCode::BAD_REQUEST, "not a DevTools file");
+        };
+        let sent = match self.client().await {
+            Ok(client) => client.send_streaming(out).await,
+            Err(e) => Err(e),
+        };
+        match sent {
+            Ok(mut resp) => {
+                resp.headers_mut().remove(header::SET_COOKIE);
+                resp.map(Either::Left)
+            }
+            Err(e) => {
+                self.upstream.lock().await.client = None;
+                page(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("reaching the cluster: {e:#}"),
+                )
+            }
+        }
     }
 
     async fn forward(
@@ -1002,18 +1048,51 @@ pub fn harden<B>(mut response: Response<B>) -> Response<B> {
     response
 }
 
-/// [`harden`], except that the Browser tab's DevTools (`/devtools/`, from the
-/// UI's build) may also start its own workers from this origin, for
-/// formatting sources and reading heap snapshots.
+/// [`harden`], and for the Browser tab's DevTools (`/devtools/`, static files
+/// from the UI's build) what apid sends too: its pages sandboxed into an origin
+/// of their own however they're opened, framed by the UI alone, and its files
+/// loadable from that origin. Their worker policy is their own (DevTools'
+/// workers are blob: workers importing its files); an opaque origin can't
+/// register a service worker.
 pub fn harden_path<B>(path: &str, response: Response<B>) -> Response<B> {
     let mut response = harden(response);
     if path.starts_with("/devtools/") {
-        response.headers_mut().insert(
+        let headers = response.headers_mut();
+        headers.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("worker-src 'self' blob:"),
+            HeaderValue::from_static(
+                "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox \
+                 allow-downloads; frame-ancestors 'self'",
+            ),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
         );
     }
     response
+}
+
+/// A file of the DevTools frontend (`/devtools/<version>/...`). A sandboxed
+/// DevTools loads them from an origin of its own, without this proxy's
+/// credential or same-origin provenance; they are public, and nothing but
+/// plain file names reaches the cluster.
+pub fn devtools_asset<B>(req: &Request<B>) -> bool {
+    matches!(*req.method(), Method::GET | Method::HEAD)
+        && !req.headers().contains_key(header::UPGRADE)
+        && req.uri().query().is_none_or(|q| q == "ws=anastro")
+        && req
+            .uri()
+            .path()
+            .strip_prefix("/devtools/")
+            .is_some_and(|rest| {
+                rest.split('/').all(|s| {
+                    !s.is_empty()
+                        && !s.starts_with('.')
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
+                })
+            })
 }
 
 /// Routes owned by the cluster or the authenticated proxy, never by Vite.
@@ -1409,6 +1488,22 @@ mod tests {
             .route(
                 "/cookie",
                 get(|| async { ([(header::SET_COOKIE, "anastro_session=x")], "ok") }),
+            )
+            .route(
+                "/devtools/{*file}",
+                get(|uri: hyper::Uri, h: HeaderMap| async move {
+                    let has = |n: &str| h.contains_key(n);
+                    (
+                        [(header::SET_COOKIE, "anastro_session=x")],
+                        serde_json::json!({
+                            "uri": uri.to_string(),
+                            "cookie": has("cookie"),
+                            "authorization": has("authorization"),
+                            "origin": has("origin"),
+                        })
+                        .to_string(),
+                    )
+                }),
             )
             .route(
                 "/v1/auth/oidc/test/link",
@@ -2618,17 +2713,143 @@ mod tests {
     }
 
     #[test]
-    fn devtools_pages_may_start_their_own_workers() {
+    fn devtools_pages_are_sandboxed_and_load_across_origins() {
         let response = || Response::builder().body(()).unwrap();
         let devtools = harden_path("/devtools/158.0.1/devtools_app.html", response());
-        assert_eq!(
-            devtools.headers()[header::CONTENT_SECURITY_POLICY],
-            "worker-src 'self' blob:"
-        );
+        let csp = devtools.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.starts_with("sandbox allow-scripts "), "{csp}");
+        assert!(csp.ends_with("; frame-ancestors 'self'"), "{csp}");
+        assert!(!csp.contains("allow-same-origin") && !csp.contains("allow-top-navigation"));
+        assert_eq!(devtools.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         for path in ["/", "/v1/devtools/x", "/assets/devtools/x.js"] {
+            let r = harden_path(path, response());
             assert_eq!(
-                harden_path(path, response()).headers()[header::CONTENT_SECURITY_POLICY],
+                r.headers()[header::CONTENT_SECURITY_POLICY],
                 "worker-src blob:",
+                "{path}"
+            );
+            assert!(
+                !r.headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_plain_devtools_files_are_assets() {
+        let req = |method: Method, uri: &str| {
+            Request::builder().method(method).uri(uri).body(()).unwrap()
+        };
+        for ok in [
+            "/devtools/158.0.8127.18/devtools_app.html?ws=anastro",
+            "/devtools/158.0.8127.18/entrypoints/devtools_app/devtools_app.js",
+            "/devtools/licenses/lit.txt",
+        ] {
+            assert!(devtools_asset(&req(Method::GET, ok)), "{ok}");
+        }
+        assert!(devtools_asset(&req(Method::HEAD, "/devtools/a.js")));
+        for no in [
+            "/devtools/",
+            "/devtools/../v1/auth/whoami",
+            "/devtools/a/../../v1/x",
+            "/devtools/%2e%2e/v1/x",
+            "/devtools//v1/x",
+            "/devtools/.hidden",
+            "/devtools/a.js?x=1",
+            "/devtools/a.html?ws=evil.example",
+            "/v1/devtools/a.js",
+            "/assets/a.js",
+        ] {
+            assert!(!devtools_asset(&req(Method::GET, no)), "{no}");
+        }
+        assert!(!devtools_asset(&req(Method::POST, "/devtools/a.js")));
+        let mut upgrade = req(Method::GET, "/devtools/a.js");
+        upgrade
+            .headers_mut()
+            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        assert!(!devtools_asset(&upgrade));
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_devtools_loads_its_files_and_nothing_else() {
+        let s = stack().await;
+        // From DevTools' own origin: no credential, cross-site, Origin null.
+        let sandboxed = [
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "cors"),
+            ("sec-fetch-dest", "script"),
+            ("origin", "null"),
+            ("cookie", "anastro_session=stolen"),
+        ];
+        let (status, headers, body) = s
+            .get("/devtools/158.0.1/entrypoints/main/main.js", &sandboxed)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let seen: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            seen,
+            serde_json::json!({
+                "uri": "/devtools/158.0.1/entrypoints/main/main.js",
+                "cookie": false,
+                "authorization": false,
+                "origin": false,
+            })
+        );
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+
+        // Anything else from there is refused, API or not.
+        for path in [
+            "/v1/auth/whoami",
+            "/devtools/../v1/auth/whoami",
+            "/devtools/158.0.1/x.js?ws=evil.example",
+            "/",
+        ] {
+            let (status, _, body) = s.get(path, &sandboxed).await;
+            assert!(status.is_client_error(), "{path}: {status} {body}");
+        }
+        // And from another host name (DNS rebinding), even its files.
+        let (status, _, _) = s
+            .get(
+                "/devtools/158.0.1/entrypoints/main/main.js",
+                &[("host", "evil.example:80")],
+            )
+            .await;
+        assert!(status.is_client_error());
+    }
+
+    #[tokio::test]
+    async fn bundled_devtools_files_need_no_credential_but_pages_do() {
+        let s = stack().await;
+        let file = || {
+            Response::builder()
+                .body(Either::Right(Either::Left(Full::new(Bytes::from_static(
+                    b"x",
+                )))))
+                .unwrap()
+        };
+        let req = |path: &str| {
+            Request::get(path)
+                .header("host", s.host())
+                .header("sec-fetch-site", "cross-site")
+                .header("origin", "null")
+                .body(())
+                .unwrap()
+        };
+        let served = s
+            .proxy
+            .handle_static(&req("/devtools/158.0.1/main.js"), file());
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(served.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        for path in ["/", "/assets/index.js", "/devtools/../index.html"] {
+            assert!(
+                s.proxy
+                    .handle_static(&req(path), file())
+                    .status()
+                    .is_client_error(),
                 "{path}"
             );
         }
