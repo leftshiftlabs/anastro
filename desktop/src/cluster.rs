@@ -326,6 +326,8 @@ impl Cluster {
             let user = ui::user(&client).await?;
             if retained.is_none() {
                 report_device_info(session.clone());
+                #[cfg(target_os = "ios")]
+                crate::push::connected(session.clone());
             }
             if let Some(proxy) = &retained {
                 proxy.reconnect(connect, client).await;

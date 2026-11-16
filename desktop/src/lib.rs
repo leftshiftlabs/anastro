@@ -23,8 +23,6 @@ mod lifecycle;
 pub mod mcp;
 #[cfg(desktop)]
 mod notify;
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-mod web_auth;
 
 #[cfg(mobile)]
 mod notify {
@@ -35,6 +33,10 @@ mod notify {
 fn notify(app: AppHandle, title: String, body: String, path: Option<String>) {
     notify::show(app, title, body, path);
 }
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod web_auth;
+#[cfg(target_os = "ios")]
+mod push;
 #[cfg(target_os = "ios")]
 mod safe_area;
 #[cfg(desktop)]
@@ -103,6 +105,8 @@ pub fn run() {
     // Once built, since tao registers its scene delegate with the event loop.
     #[cfg(target_os = "ios")]
     launch_url::install();
+    #[cfg(target_os = "ios")]
+    push::install(app.handle());
     #[cfg(mobile)]
     let mut lifecycle = lifecycle::Lifecycle::default();
     app.run(move |app, event| match event {
@@ -604,6 +608,8 @@ fn take_link(app: AppHandle) -> Option<String> {
 
 #[tauri::command]
 fn set_waiting(app: AppHandle, count: u32) {
+    #[cfg(target_os = "ios")]
+    push::set_badge(count);
     if cluster(&app).set_waiting(count) {
         tray::update(&app);
     }

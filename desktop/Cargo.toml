@@ -59,7 +59,8 @@ windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
 libc = "=0.2.186"
 # The phone's device key, in the Keychain.
 security-framework = "3"
-# The URL a cold launch opens with (src/launch_url.rs).
+# The URL a cold launch opens with (src/launch_url.rs), and push
+# notifications (src/push.rs).
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSURLSession"] }

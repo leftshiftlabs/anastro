@@ -55,6 +55,9 @@ targets:
         CFBundleVersion: "0.1.0"
     entitlements:
       path: anastro-desktop_iOS/anastro-desktop_iOS.entitlements
+      properties:
+        # Push notifications (src/push.rs); export rewrites it for distribution.
+        aps-environment: development
     scheme:
       environmentVariables:
         RUST_BACKTRACE: full
