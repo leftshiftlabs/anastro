@@ -286,7 +286,7 @@ function CreateDialog({ open, onClose }: { open: boolean; onClose(): void }) {
         <DialogHeader>
           <DialogTitle>Create a GitHub App</DialogTitle>
           <DialogDescription>
-            GitHub opens with the app filled in: contents and pull requests read and write, checks and statuses read. Confirm it there and you come
+            GitHub opens with the app filled in: contents and pull requests read and write, checks, statuses and issues read. Confirm it there and you come
             back here.
           </DialogDescription>
         </DialogHeader>

@@ -383,6 +383,8 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         "https://anastro.example.com/v1/integrations/github/webhook"
     );
     assert_eq!(m["manifest"]["default_permissions"]["contents"], "write");
+    // GitHub drops `issue_comment` from an app without Issues.
+    assert_eq!(m["manifest"]["default_permissions"]["issues"], "read");
     for event in [
         "pull_request_review",
         "pull_request_review_comment",
