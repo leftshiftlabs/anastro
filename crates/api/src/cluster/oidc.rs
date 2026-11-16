@@ -9,9 +9,7 @@ use anastro_api_types::Problem;
 use anastro_api_types::redirect::SameOriginPath;
 use anastro_api_types::sessions::{
     AuthMethods, OidcFinished, OidcIdentity, OidcProviderInfo, OidcRedirect, StartOidc,
-    StartOidcEnrollment,
 };
-use anastro_db::enrollments::{self, Use};
 use anastro_db::oidc::{self, Handoff, Identity, Link, Login, Purpose, SignIn, Unlinked};
 use anastro_db::sessions::{self, AuthMethod};
 use axum::extract::{Path, Query, State};
@@ -38,7 +36,6 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(start_oidc_link))
         .routes(routes!(oidc_callback))
         .routes(routes!(finish_oidc_sign_in))
-        .routes(routes!(start_oidc_enrollment))
         .routes(routes!(list_oidc_identities))
         .routes(routes!(unlink_oidc_identity))
 }
@@ -281,72 +278,6 @@ async fn start_oidc_link(
     .await
 }
 
-/// Accept an invite by signing in with an OIDC provider: its identity
-/// becomes the new user's (§18.3).
-#[utoipa::path(
-    post,
-    path = "/v1/auth/enrollments/oidc",
-    tag = "auth",
-    operation_id = "start_oidc_enrollment",
-    extensions(("x-roles" = json!(["public"]))),
-    request_body = StartOidcEnrollment,
-    responses(
-        (status = 200, body = OidcRedirect),
-        (status = 400, description = "Not an invite", body = Problem),
-        (status = 404, body = Problem),
-    )
-)]
-async fn start_oidc_enrollment(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    Extension(source): Extension<FlowSource>,
-    headers: HeaderMap,
-    Json(req): Json<StartOidcEnrollment>,
-) -> Result<Response, ApiError> {
-    let e = enrollments::find(db(&state)?, &req.token)
-        .await?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "that link was used, has expired, or was withdrawn",
-            )
-        })?;
-    if e.kind != "invite" {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "a recovery link registers a passkey",
-        ));
-    }
-    let user_name = super::enrollments::user_name(req.user_name.as_deref())?;
-    if let Some(n) = &user_name
-        && anastro_db::orgs::find_user(db(&state)?, n).await?.is_some()
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "that name is someone's; choose another",
-        ));
-    }
-    start(
-        &state,
-        &headers,
-        &principal,
-        source,
-        &req.provider,
-        Starter {
-            purpose: Purpose::Enroll,
-            user: None,
-            session: None,
-            enrollment: Some(e.id),
-            user_name,
-        },
-        StartOidc {
-            name: req.name,
-            return_to: Some("/enroll".into()),
-        },
-    )
-    .await
-}
-
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 struct Callback {
@@ -523,41 +454,8 @@ async fn finish(state: &AppState, login: &Login, code: &str) -> Result<Option<St
             .await?;
             Some(handoff(&mut tx, user, &p.config.name, login).await?)
         }
-        Purpose::Enroll => {
-            let enrollment = login
-                .enrollment_id
-                .ok_or_else(|| fail("no invite to accept"))?;
-            if oidc::linked_user(&mut tx, &v.issuer, &v.subject)
-                .await?
-                .is_some()
-            {
-                return Err(fail(&format!(
-                    "that {} account signs in to Anastro already: sign in with it",
-                    p.config.name
-                )));
-            }
-            let user = match enrollments::use_link(&mut tx, enrollment, login.user_name.as_deref())
-                .await?
-            {
-                Use::User(u) => u,
-                Use::NameTaken => return Err(fail("that name is someone's; choose another")),
-                Use::EmailTaken => return Err(fail("a user has that email already")),
-                Use::Gone => {
-                    return Err(fail("that invite was used, has expired, or was withdrawn"));
-                }
-            };
-            oidc::link(&mut tx, user, &identity).await?;
-            oidc::apply_roles(
-                &mut tx,
-                user,
-                &p.config.name,
-                p.config.org.as_deref(),
-                &p.roles(&v.groups),
-                &by,
-            )
-            .await?;
-            Some(handoff(&mut tx, user, &p.config.name, login).await?)
-        }
+        // Invites are redeemed with their key, over iroh (§18.3).
+        Purpose::Enroll => return Err(fail("invites are accepted in the Anastro app or anastroctl")),
         Purpose::Reauth => {
             let (Some(user), Some(session)) = (login.user_id, login.session_id) else {
                 return Err(fail("nothing to re-authenticate"));

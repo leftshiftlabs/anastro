@@ -58,63 +58,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/auth/device-logins": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Ask for a new device key to be approved. Unauthenticated: the request grants
-         *     nothing until a signed-in user approves its code.
-         */
-        post: operations["start_device_login"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/auth/device-logins/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Approve a pending device login by its code, as one of your own devices.
-         *     From a web session, a sensitive action: it needs a recent passkey or OIDC
-         *     sign-in (§18.2).
-         */
-        post: operations["approve_device_login"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/auth/device-logins/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["device_login_status"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/auth/devices": {
         parameters: {
             query?: never;
@@ -196,24 +139,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/auth/enrollments/lookup": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** What a link is for, before using it. */
-        post: operations["get_enrollment"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/auth/enrollments/oidc": {
+    "/v1/auth/enrollments/redeem": {
         parameters: {
             query?: never;
             header?: never;
@@ -223,47 +149,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Accept an invite by signing in with an OIDC provider: its identity
-         *     becomes the new user's (§18.3).
+         * Redeem the invite or recovery link whose key is calling: `endpoint_id`,
+         *     the new device's own key, becomes its user's device (an invite's user made
+         *     now), and the link is spent.
          */
-        post: operations["start_oidc_enrollment"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/auth/enrollments/passkeys": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Start registering a passkey with a link. */
-        post: operations["start_enrollment"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/auth/enrollments/passkeys/complete": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Finish: the passkey is registered, the link used up (an invite's user
-         *     made, in its org and project), and this browser signed in.
-         */
-        post: operations["finish_enrollment"];
+        post: operations["redeem_enrollment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -566,11 +456,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * A recovery link for a cluster admin (the first, by default) who lost
-         *     every passkey and device, asked for by whoever holds the operator
-         *     bundle (`anastroctl cluster recover --secrets secrets.age`, §18.3): the request
-         *     is signed with its `auth/recovery_key`, which no node holds, recently,
-         *     and once.
+         * Recover a cluster admin (the first, by default) who lost every device,
+         *     with the operator bundle (`anastroctl cluster recover --secrets
+         *     secrets.age`, §18.3): the request comes over iroh from the bundle's
+         *     `auth/recovery_key`, which no node holds, is signed by it, recently, and
+         *     once, and enrolls the device it names, the one running the command.
          */
         post: operations["operator_recovery"];
         delete?: never;
@@ -2520,8 +2410,8 @@ export interface paths {
         get: operations["list_invites"];
         put?: never;
         /**
-         * Invite someone by email to the org, and optionally a project in it. The
-         *     response's link is the invite: send it to them. A sensitive action.
+         * Invite someone by email to the org, and optionally a project in it, with
+         *     the key the inviter's client put in the link it makes. A sensitive action.
          */
         post: operations["create_invite"];
         delete?: never;
@@ -4179,9 +4069,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * A recovery link for a user who lost every passkey and device. Only a
-         *     cluster admin may issue it; organization ownership grants no account
-         *     recovery authority. A sensitive action.
+         * A recovery link for a user who lost every device, with the key the
+         *     issuer's client put in it. Only a cluster admin may issue it; organization
+         *     ownership grants no account recovery authority. A sensitive action.
          */
         post: operations["create_recovery_link"];
         delete?: never;
@@ -4326,14 +4216,6 @@ export interface components {
         };
         /** @enum {string} */
         ApprovalStatus: "pending" | "approved" | "denied";
-        ApproveDevice: {
-            code: string;
-            /**
-             * Format: int32
-             * @description The device stops working after this many days. Default: never.
-             */
-            expires_in_days?: number | null;
-        };
         ApproveWebLogin: {
             code: string;
         };
@@ -4696,6 +4578,12 @@ export interface components {
         };
         CreateInvite: {
             email: string;
+            /**
+             * @description The public half of the link's key, which the inviter's client made
+             *     and puts in the link (`anastro://enroll#…`): the cluster never sees
+             *     the secret half (§18.3).
+             */
+            endpoint_id: string;
             /** @description A project of the org to add them to, by ID or name. */
             project?: string | null;
             /** @description Their role there: `owner`, `editor` (default) or `viewer`. */
@@ -4765,6 +4653,13 @@ export interface components {
         CreateProjectServiceAccount: {
             name: string;
             role: components["schemas"]["ProjectRole"];
+        };
+        /**
+         * @description A recovery link for a user who lost every device (§18.3): the public half
+         *     of its key, as for an invite.
+         */
+        CreateRecoveryLink: {
+            endpoint_id: string;
         };
         /** @description A line comment, or a reply to an existing review comment. */
         CreateReviewComment: {
@@ -4909,22 +4804,6 @@ export interface components {
         };
         /** @enum {string} */
         DeviceKind: "computer" | "phone" | "tablet";
-        DeviceLogin: {
-            /** @description What the user enters to approve the device, e.g. `KQ7-4MZ`. */
-            code: string;
-            /** Format: date-time */
-            expires_at: string;
-            /**
-             * Format: uuid
-             * @description Poll `GET /v1/auth/device-logins/{id}` with this.
-             */
-            id: string;
-        };
-        DeviceLoginState: {
-            status: components["schemas"]["DeviceLoginStatus"];
-        };
-        /** @enum {string} */
-        DeviceLoginStatus: "pending" | "approved" | "expired";
         /** @enum {string} */
         DiffSide: "LEFT" | "RIGHT";
         DiskFacts: {
@@ -5027,23 +4906,6 @@ export interface components {
              */
             nodes: components["schemas"]["ClientNode"][];
         };
-        /** @description What an invite or recovery link is for. */
-        EnrollmentInfo: {
-            email?: string | null;
-            /** Format: date-time */
-            expires_at: string;
-            /** @description `invite` or `recovery`. */
-            kind: string;
-            org?: string | null;
-            project?: string | null;
-            project_role?: string | null;
-            role?: string | null;
-            /** @description A recovery link's user. */
-            user?: string | null;
-        };
-        EnrollmentToken: {
-            token: string;
-        };
         /** @description What a machine boots. */
         Environment: {
             /** @enum {string} */
@@ -5055,17 +4917,6 @@ export interface components {
             flake: string;
             /** @enum {string} */
             kind: "nix";
-        };
-        FinishEnrollment: {
-            /** @description How the browser appears in the session list. */
-            browser?: string | null;
-            /** Format: uuid */
-            challenge: string;
-            credential: Record<string, never>;
-            /** @description The passkey's name. */
-            name?: string | null;
-            token: string;
-            user_name?: string | null;
         };
         Fork: {
             /**
@@ -5572,10 +5423,7 @@ export interface components {
              */
             url: string;
         };
-        /**
-         * @description An invite (§18.3). `link` and `url` only when it's made: the link is
-         *     its secret.
-         */
+        /** @description An invite (§18.3). */
         Invite: {
             /** Format: date-time */
             created_at: string;
@@ -5584,14 +5432,15 @@ export interface components {
             expires_at: string;
             /** Format: uuid */
             id: string;
-            /** @description `/enroll#<token>`, on the UI. */
-            link?: string | null;
+            /**
+             * @description Only when it's made: the control-plane nodes for the link, as for a
+             *     pairing link (§15.7).
+             */
+            nodes?: components["schemas"]["ClientNode"][];
             /** Format: uuid */
             project?: string | null;
             project_role?: string | null;
             role: string;
-            /** @description `https://<ui_hostname>/enroll#<token>`, with a UI hostname. */
-            url?: string | null;
         };
         IssuedToken: {
             /** Format: date-time */
@@ -6194,28 +6043,27 @@ export interface components {
             read_only: boolean;
             workspaces: boolean;
         };
+        OperatorRecovered: {
+            device: components["schemas"]["Device"];
+            user: string;
+        };
         /**
-         * @description A recovery link for a cluster admin, asked for with the operator
-         *     bundle's recovery key (`anastroctl cluster recover`, §18.3).
+         * @description A cluster admin who lost every device, recovered with the operator
+         *     bundle's recovery key (`anastroctl cluster recover`, §18.3): the request
+         *     comes over iroh from that key, and enrolls the device that sent it.
          */
         OperatorRecovery: {
             /**
              * @description JSON, base64url: `{"user": <name or ID, or null for the first admin>,
-             *     "nonce": <UUID>, "issued_at": <unix seconds>}`.
+             *     "nonce": <UUID>, "issued_at": <unix seconds>, "device": {"endpoint_id",
+             *     "name"}}`.
              */
             claims: string;
             /**
-             * @description Ed25519 over `anastro-recovery/1\n` and the decoded claims, by
+             * @description Ed25519 over `anastro-recovery/2\n` and the decoded claims, by
              *     `auth/recovery_key`, base64url.
              */
             signature: string;
-        };
-        OperatorRecoveryLink: {
-            /** Format: date-time */
-            expires_at: string;
-            link: string;
-            url?: string | null;
-            user: string;
         };
         Org: {
             /** Format: date-time */
@@ -6587,12 +6435,23 @@ export interface components {
             reason?: string | null;
             to: string;
         };
-        /** @description A recovery link (§18.3): shown once. */
         RecoveryLink: {
             /** Format: date-time */
             expires_at: string;
-            link: string;
-            url?: string | null;
+            /** @description The control-plane nodes for the link. */
+            nodes: components["schemas"]["ClientNode"][];
+        };
+        /**
+         * @description Redeem the invite or recovery link calling: enroll `endpoint_id`, the
+         *     new device's own key, as its user's device. The link's key is spent.
+         */
+        RedeemEnrollment: {
+            endpoint_id: string;
+            info?: components["schemas"]["DeviceInfo"];
+            /** @description How the device appears in the device list. */
+            name: string;
+            /** @description An invite's new user's name. Default: the email. */
+            user_name?: string | null;
         };
         RegisterPasskey: {
             /** Format: uuid */
@@ -6911,32 +6770,11 @@ export interface components {
          * @enum {string}
          */
         SpeakerRole: "user" | "assistant";
-        StartDeviceLogin: {
-            /** @description The new device's iroh endpoint ID. */
-            endpoint_id: string;
-            info?: components["schemas"]["DeviceInfo"];
-            /** @description Shown to the approver and in the device list. */
-            name: string;
-        };
-        StartEnrollment: {
-            token: string;
-            /** @description An invite's new user's name. Default: the email. */
-            user_name?: string | null;
-        };
         StartOidc: {
             /** @description For a sign-in: how the browser appears in the session list. */
             name?: string | null;
             /** @description Where the UI goes afterwards: a path on it. Default `/`. */
             return_to?: string | null;
-        };
-        /** @description Accept an invite by signing in with an OIDC provider. */
-        StartOidcEnrollment: {
-            /** @description How the browser appears in the session list. */
-            name?: string | null;
-            provider: string;
-            token: string;
-            /** @description The new user's name. Default: the email, else the provider's name for them. */
-            user_name?: string | null;
         };
         StartWebLogin: {
             /**
@@ -7593,6 +7431,26 @@ export interface components {
             kind: "thread";
             /** Format: uuid */
             project: string;
+        } | {
+            /** @description An invite's email. */
+            email?: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** @enum {string} */
+            kind: "enrollment";
+            org?: string | null;
+            project?: string | null;
+            project_role?: string | null;
+            /** @description `invite` or `recovery`. */
+            purpose: string;
+            role?: string | null;
+            /**
+             * Format: uuid
+             * @description The user it makes (an invite reserves the ID) or recovers.
+             */
+            user: string;
+            /** @description A recovery link's user's name. */
+            user_name?: string | null;
         };
         WorkstationMount: {
             /** Format: uuid */
@@ -7698,116 +7556,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    start_device_login: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["StartDeviceLogin"];
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DeviceLogin"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description The key is already enrolled */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Too many pending logins */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    approve_device_login: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ApproveDevice"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Device"];
-                };
-            };
-            /** @description No pending login with that code */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    device_login_status: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DeviceLoginState"];
                 };
             };
         };
@@ -7988,7 +7736,7 @@ export interface operations {
             };
         };
     };
-    get_enrollment: {
+    redeem_enrollment: {
         parameters: {
             query?: never;
             header?: never;
@@ -7997,50 +7745,18 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["EnrollmentToken"];
+                "application/json": components["schemas"]["RedeemEnrollment"];
             };
         };
         responses: {
-            200: {
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["EnrollmentInfo"];
+                    "application/json": components["schemas"]["Device"];
                 };
             };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    start_oidc_enrollment: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["StartOidcEnrollment"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OidcRedirect"];
-                };
-            };
-            /** @description Not an invite */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -8049,7 +7765,8 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            404: {
+            /** @description Not a link's key */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8057,78 +7774,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-        };
-    };
-    start_enrollment: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["StartEnrollment"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PasskeyChallenge"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description That name is taken */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    finish_enrollment: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["FinishEnrollment"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SignedIn"];
-                };
-            };
-            /** @description The credential didn't verify */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
+            /** @description Used, expired or withdrawn */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -8698,7 +8344,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OperatorRecoveryLink"];
+                    "application/json": components["schemas"]["OperatorRecovered"];
                 };
             };
             400: {
@@ -8709,7 +8355,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Not signed by the recovery key, or stale */
+            /** @description Not from and signed by the recovery key, or stale */
             401: {
                 headers: {
                     [name: string]: unknown;
@@ -8727,7 +8373,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description That request was used */
+            /** @description That request was used, or the device key is taken */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13227,7 +12873,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A user has that email */
+            /** @description A user has that email, or the key is taken */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -17242,7 +16888,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRecoveryLink"];
+            };
+        };
         responses: {
             201: {
                 headers: {
@@ -17261,6 +16911,15 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The key is taken */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

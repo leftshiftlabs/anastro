@@ -206,7 +206,6 @@ nodes = [
   { name = "cp3", node_id = "<endpoint id>", relay = "http://10.10.0.13:3340", addrs = ["10.10.0.13:7444"] },
   { name = "w1",  node_id = "<endpoint id>", addrs = ["10.10.0.21:7444"] },
 ]
-https_api = "https://anastro.example.com"   # optional: for anastroctl login and recover
 org       = "acme"                          # optional: the org commands act in
 ```
 
@@ -215,7 +214,6 @@ org       = "acme"                          # optional: the org commands act in
 | `node_id` | The node's endpoint ID: the part of its ticket before `@`. Pinned: iroh proves the node holds this key |
 | `relay` | The node's `node.iroh.relay_url`, if it has one |
 | `addrs` | Direct addresses to try, port 7444 |
-| `https_api` | An `https://` URL for the cluster's API, needed only by `login` and `recover` |
 
 Each context is one cluster; pick one with `--context` or `ANASTRO_CONTEXT`. List worker-only nodes
 too: `apply` pins every node's config to the endpoints listed here.

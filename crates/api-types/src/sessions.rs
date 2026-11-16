@@ -182,10 +182,13 @@ pub struct CreateInvite {
     pub project: Option<String>,
     /// Their role there: `owner`, `editor` (default) or `viewer`.
     pub project_role: Option<String>,
+    /// The public half of the link's key, which the inviter's client made
+    /// and puts in the link (`anastro://enroll#…`): the cluster never sees
+    /// the secret half (§18.3).
+    pub endpoint_id: String,
 }
 
-/// An invite (§18.3). `link` and `url` only when it's made: the link is
-/// its secret.
+/// An invite (§18.3).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Invite {
     pub id: Uuid,
@@ -197,60 +200,25 @@ pub struct Invite {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
-    /// `/enroll#<token>`, on the UI.
-    pub link: Option<String>,
-    /// `https://<ui_hostname>/enroll#<token>`, with a UI hostname.
-    pub url: Option<String>,
+    /// Only when it's made: the control-plane nodes for the link, as for a
+    /// pairing link (§15.7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<crate::ClientNode>,
 }
 
-/// A recovery link (§18.3): shown once.
+/// A recovery link for a user who lost every device (§18.3): the public half
+/// of its key, as for an invite.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateRecoveryLink {
+    pub endpoint_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RecoveryLink {
-    pub link: String,
-    pub url: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct EnrollmentToken {
-    pub token: String,
-}
-
-/// What an invite or recovery link is for.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct EnrollmentInfo {
-    /// `invite` or `recovery`.
-    pub kind: String,
-    pub email: Option<String>,
-    pub org: Option<String>,
-    pub role: Option<String>,
-    pub project: Option<String>,
-    pub project_role: Option<String>,
-    /// A recovery link's user.
-    pub user: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub expires_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct StartEnrollment {
-    pub token: String,
-    /// An invite's new user's name. Default: the email.
-    pub user_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct FinishEnrollment {
-    pub token: String,
-    pub challenge: Uuid,
-    #[schema(value_type = Object)]
-    pub credential: serde_json::Value,
-    /// The passkey's name.
-    pub name: Option<String>,
-    pub user_name: Option<String>,
-    /// How the browser appears in the session list.
-    pub browser: Option<String>,
+    /// The control-plane nodes for the link.
+    pub nodes: Vec<crate::ClientNode>,
 }
 
 /// A new API token (§18.2): personal, or a service account's.
@@ -295,31 +263,22 @@ pub struct OidcFinished {
     pub return_to: String,
 }
 
-/// Accept an invite by signing in with an OIDC provider.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct StartOidcEnrollment {
-    pub token: String,
-    pub provider: String,
-    /// The new user's name. Default: the email, else the provider's name for them.
-    pub user_name: Option<String>,
-    /// How the browser appears in the session list.
-    pub name: Option<String>,
-}
-
-/// A recovery link for a cluster admin, asked for with the operator
-/// bundle's recovery key (`anastroctl cluster recover`, §18.3).
+/// A cluster admin who lost every device, recovered with the operator
+/// bundle's recovery key (`anastroctl cluster recover`, §18.3): the request
+/// comes over iroh from that key, and enrolls the device that sent it.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct OperatorRecovery {
     /// JSON, base64url: `{"user": <name or ID, or null for the first admin>,
-    /// "nonce": <UUID>, "issued_at": <unix seconds>}`.
+    /// "nonce": <UUID>, "issued_at": <unix seconds>, "device": {"endpoint_id",
+    /// "name"}}`.
     pub claims: String,
-    /// Ed25519 over `anastro-recovery/1\n` and the decoded claims, by
+    /// Ed25519 over `anastro-recovery/2\n` and the decoded claims, by
     /// `auth/recovery_key`, base64url.
     pub signature: String,
 }
 
 /// What [`OperatorRecovery`]'s signature covers, before the claims.
-pub const RECOVERY_CONTEXT: &[u8] = b"anastro-recovery/1\n";
+pub const RECOVERY_CONTEXT: &[u8] = b"anastro-recovery/2\n";
 
 /// [`OperatorRecovery`]'s claims.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,13 +286,18 @@ pub struct RecoveryClaims {
     pub user: Option<String>,
     pub nonce: Uuid,
     pub issued_at: i64,
+    pub device: RecoveryDevice,
+}
+
+/// The device a recovery enrolls: the one running `cluster recover`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryDevice {
+    pub endpoint_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct OperatorRecoveryLink {
+pub struct OperatorRecovered {
     pub user: String,
-    pub link: String,
-    pub url: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub expires_at: OffsetDateTime,
+    pub device: crate::Device,
 }

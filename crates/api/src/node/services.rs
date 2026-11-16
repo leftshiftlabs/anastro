@@ -28,6 +28,10 @@ pub const AGENTS_LISTEN: &str = "127.0.0.1:7445";
 /// apid and the sidecar's group can enter.
 pub const AGENTS_API_SOCKET: &str = "/run/anastro-agents-api/apid.sock";
 pub const RELAY: &str = "anastro-relay.service";
+/// Under `run_dir`: the public half of the operator bundle's recovery key
+/// (§18.3), which `machined` and the relay admit beside the enrolled set.
+pub const RECOVERY_KEY: &str = "recovery-key";
+
 /// Under `run_dir`: the endpoints of the nodes the signed config names, which
 /// `machined` keeps for the relay (§11.4).
 pub const RELAY_NODES: &str = "relay-nodes";
@@ -771,6 +775,21 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     // audience, and the recovery key's public half when the node has it.
     let mut auth = crate::auth::web::AuthFile::from_config(cfg, |p| secret(p))?;
     auth.recovery_key = secret(anastro_config::RECOVERY_PUBLIC_KEY).ok();
+    // §18.3: the same key, which machined's endpoint and the relay admit, so
+    // `anastroctl cluster recover` reaches apid as it.
+    files.push(File {
+        path: run(RECOVERY_KEY),
+        content: format!(
+            "# auth/recovery_public_key, rendered by machined\n{}",
+            auth.recovery_key
+                .as_deref()
+                .map(|k| format!("{}\n", k.trim()))
+                .unwrap_or_default()
+        ),
+        mode: 0o644,
+        group: None,
+        unit: None,
+    });
     files.push(File {
         path: run("apid/auth.json"),
         content: serde_json::to_string_pretty(&auth)? + "\n",
@@ -934,6 +953,10 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
                 (
                     "ANASTRO_RELAY_NODES",
                     run(RELAY_NODES).display().to_string(),
+                ),
+                (
+                    "ANASTRO_RELAY_RECOVERY",
+                    run(RECOVERY_KEY).display().to_string(),
                 ),
             ]),
             mode: 0o644,
@@ -2617,7 +2640,7 @@ mod tests {
         );
         assert_eq!(
             file(&plan, "relay.env").content,
-            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\nANASTRO_RELAY_OPERATORS=\"/run/anastro/relay-operators\"\nANASTRO_RELAY_NODES=\"/run/anastro/relay-nodes\"\n"
+            "ANASTRO_RELAY_LISTEN=\"10.0.0.2:3340\"\nANASTRO_RELAY_OPERATORS=\"/run/anastro/relay-operators\"\nANASTRO_RELAY_NODES=\"/run/anastro/relay-nodes\"\nANASTRO_RELAY_RECOVERY=\"/run/anastro/recovery-key\"\n"
         );
         assert!(
             plan.firewall
@@ -2734,6 +2757,10 @@ mod tests {
             ("https://acme.cloudflareaccess.com", "aud-tag")
         );
         assert_eq!(auth.recovery_key, Some("ab".repeat(32)));
+        // machined's endpoint and the relay admit the same key (§18.3).
+        let recovery = file(&plan, RECOVERY_KEY);
+        assert!(recovery.content.ends_with(&format!("{}\n", "ab".repeat(32))));
+        assert_eq!(recovery.mode, 0o644);
         assert!(
             file(&plan, "apid.env")
                 .content

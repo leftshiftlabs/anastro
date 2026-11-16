@@ -149,7 +149,6 @@ write_anastroconfig() {
   {
     echo "current = \"$(cat "$state/name")\""
     echo "[contexts.$(cat "$state/name")]"
-    echo "https_api = \"http://127.0.0.1:8441\""
     echo "nodes = ["
     for n in $(nodes); do
       i=$(index "$n")

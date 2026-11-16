@@ -15,7 +15,6 @@ forbid (
 forbid (
   principal is User,
   action in [
-    Action::"approve_device_login",
     Action::"enroll_device",
     Action::"approve_web_login",
     Action::"link_inference_account",

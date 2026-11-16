@@ -7,17 +7,12 @@ use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::admission::Source;
 use crate::{Db, emit_event};
 
 pub const CLUSTER_ROLES: [&str; 3] = ["cluster:admin", "cluster:operator", "cluster:viewer"];
 pub const LOGIN_TTL: time::Duration = time::Duration::minutes(10);
-/// Device logins are unauthenticated, so the number waiting at once is capped.
+/// Browser logins are unauthenticated, so the number waiting at once is capped.
 pub const MAX_PENDING_LOGINS: i64 = 100;
-/// One network source cannot occupy more than this many pending device slots.
-pub const MAX_PENDING_LOGINS_PER_SOURCE: i64 = 8;
-/// Repeating one endpoint ID cannot create an unbounded number of rows.
-pub const MAX_PENDING_LOGINS_PER_ENDPOINT: i64 = 2;
 
 /// Who an iroh endpoint authenticates as.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +32,11 @@ pub enum Identity {
     Host {
         id: Uuid,
         node: String,
+    },
+    /// An invite's or recovery link's key (§18.3), live until it's used or
+    /// expires: it only redeems itself.
+    Enrollment {
+        id: Uuid,
     },
 }
 
@@ -69,6 +69,15 @@ pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sq
     if let Some((name,)) = node {
         return Ok(Some(Identity::Node { name }));
     }
+    let enrollment: Option<(Uuid,)> = sqlx::query_as(
+        "select id from auth.enrollments where endpoint_id = $1 and used_at is null and expires_at > now()",
+    )
+    .bind(endpoint_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((id,)) = enrollment {
+        return Ok(Some(Identity::Enrollment { id }));
+    }
     let user: Option<(Uuid, String, Option<String>, bool)> = sqlx::query_as(concat!(
         "select u.id, u.name, u.cluster_role, d.pairing from auth.devices d join auth.users u on u.id = d.user_id \
          where d.endpoint_id = $1 and ",
@@ -88,7 +97,8 @@ pub async fn identify(db: &Db, endpoint_id: &str) -> Result<Option<Identity>, sq
 }
 
 /// Every endpoint allowed past the iroh handshake and the relays, and who it
-/// is (§11.4): nodes, active devices and registered host agents.
+/// is (§11.4): nodes, active devices, registered host agents, and the keys of
+/// live invites and recovery links.
 pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Error> {
     let mut conn = db.read().await?;
     let devices: Vec<(String, Uuid, String, Option<String>, bool)> = sqlx::query_as(concat!(
@@ -102,7 +112,16 @@ pub async fn identities(db: &Db) -> Result<BTreeMap<String, Identity>, sqlx::Err
         .fetch_all(&mut *conn)
         .await?;
     let hosts = crate::machines::host_endpoints(&mut conn).await?;
+    let enrollments: Vec<(String, Uuid)> = sqlx::query_as(
+        "select endpoint_id, id from auth.enrollments \
+         where endpoint_id is not null and used_at is null and expires_at > now()",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     let mut out = BTreeMap::new();
+    for (endpoint_id, id) in enrollments {
+        out.insert(endpoint_id, Identity::Enrollment { id });
+    }
     for (endpoint_id, id, node) in hosts {
         out.insert(endpoint_id, Identity::Host { id, node });
     }
@@ -239,6 +258,17 @@ pub async fn add_device(
         &no_info(),
     )
     .await
+}
+
+/// [`add_device`], with what the device says about itself.
+pub async fn add_device_with_info(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    endpoint_id: &str,
+    name: &str,
+    info: &serde_json::Value,
+) -> Result<bool, sqlx::Error> {
+    add_device_as(tx, user_id, endpoint_id, name, None, false, info).await
 }
 
 fn no_info() -> serde_json::Value {
@@ -393,197 +423,6 @@ pub async fn replace_device(
     Ok(Replace::Replaced {
         name,
         expires_at,
-        info,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartLogin {
-    Started {
-        id: Uuid,
-        code: String,
-        expires_at: OffsetDateTime,
-    },
-    AlreadyEnrolled,
-    TooMany,
-}
-
-/// Record a device's request to be approved (§18.3). Anyone may call this: the
-/// request grants nothing until a signed-in user approves its code.
-pub async fn start_device_login(
-    db: &Db,
-    endpoint_id: &str,
-    name: &str,
-    info: &serde_json::Value,
-    source: Source,
-) -> Result<StartLogin, sqlx::Error> {
-    let mut conn = db.write().await?;
-    let mut tx = conn.begin().await?;
-    sqlx::query("select pg_advisory_xact_lock(hashtext('auth.device_logins'))")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "delete from auth.device_logins where id in (\
-           select id from auth.device_logins where expires_at <= now() limit 100\
-         )",
-    )
-    .execute(&mut *tx)
-    .await?;
-    let (enrolled,): (bool,) = sqlx::query_as(
-        "select exists (select 1 from auth.devices where endpoint_id = $1) \
-             or exists (select 1 from auth.nodes where endpoint_id = $1)",
-    )
-    .bind(endpoint_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if enrolled {
-        return Ok(StartLogin::AlreadyEnrolled);
-    }
-    let (pending, source_pending, endpoint_pending): (i64, i64, i64) = sqlx::query_as(
-        "select count(*) filter (where approved_at is null and expires_at > now()), \
-                count(*) filter (where approved_at is null and expires_at > now() and source_hash = $1), \
-                count(*) filter (where approved_at is null and expires_at > now() and endpoint_id = $2) \
-         from auth.device_logins",
-    )
-    .bind(source.bytes())
-    .bind(endpoint_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let rejected = if pending >= MAX_PENDING_LOGINS {
-        Some("global")
-    } else if source_pending >= MAX_PENDING_LOGINS_PER_SOURCE {
-        Some("source")
-    } else if endpoint_pending >= MAX_PENDING_LOGINS_PER_ENDPOINT {
-        Some("identifier")
-    } else {
-        None
-    };
-    if let Some(limit) = rejected {
-        tracing::warn!(
-            flow = "device_login",
-            limit,
-            source = source.tag(),
-            "authentication flow admission refused"
-        );
-        return Ok(StartLogin::TooMany);
-    }
-    let id = Uuid::new_v4();
-    let expires_at = OffsetDateTime::now_utc() + LOGIN_TTL;
-    // Codes are unique among live logins; retry the rare collision.
-    for _ in 0..8 {
-        let code = new_code();
-        let inserted = sqlx::query(
-            "insert into auth.device_logins (id, code, endpoint_id, name, expires_at, source_hash, info) \
-             values ($1, $2, $3, $4, $5, $6, $7) on conflict (code) do nothing",
-        )
-        .bind(id)
-        .bind(&code)
-        .bind(endpoint_id)
-        .bind(name)
-        .bind(expires_at)
-        .bind(source.bytes())
-        .bind(info)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if inserted == 1 {
-            tx.commit().await?;
-            return Ok(StartLogin::Started {
-                id,
-                code: display_code(&code),
-                expires_at,
-            });
-        }
-    }
-    Err(sqlx::Error::Protocol("no free device login code".into()))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginStatus {
-    Pending,
-    Approved,
-    Expired,
-}
-
-pub async fn device_login_status(db: &Db, id: Uuid) -> Result<LoginStatus, sqlx::Error> {
-    let mut conn = db.read().await?;
-    let row: Option<(bool, bool)> = sqlx::query_as(
-        "select approved_at is not null, expires_at > now() from auth.device_logins where id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(match row {
-        Some((true, _)) => LoginStatus::Approved,
-        Some((false, true)) => LoginStatus::Pending,
-        _ => LoginStatus::Expired,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Approve {
-    Approved {
-        endpoint_id: String,
-        name: String,
-        info: serde_json::Value,
-    },
-    NotFound,
-    AlreadyEnrolled,
-}
-
-/// Approve a pending login as a device of `user_id`.
-pub async fn approve_device_login(
-    db: &Db,
-    code: &str,
-    user_id: Uuid,
-    expires_at: Option<OffsetDateTime>,
-) -> Result<Approve, sqlx::Error> {
-    let Some(code) = normalize_code(code) else {
-        return Ok(Approve::NotFound);
-    };
-    let mut conn = db.write().await?;
-    let mut tx = conn.begin().await?;
-    let row: Option<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
-        "select id, endpoint_id, name, info from auth.device_logins \
-         where code = $1 and approved_at is null and expires_at > now() for update",
-    )
-    .bind(&code)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((id, endpoint_id, name, info)) = row else {
-        return Ok(Approve::NotFound);
-    };
-    if !add_device_as(
-        &mut tx,
-        user_id,
-        &endpoint_id,
-        &name,
-        expires_at,
-        false,
-        &info,
-    )
-    .await?
-    {
-        return Ok(Approve::AlreadyEnrolled);
-    }
-    sqlx::query(
-        "update auth.device_logins set approved_by = $2, approved_at = now() where id = $1",
-    )
-    .bind(id)
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await?;
-    emit_event(
-        &mut *tx,
-        "device.approved",
-        &format!("user:{user_id}"),
-        serde_json::json!({ "device": endpoint_id, "name": name }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Approve::Approved {
-        endpoint_id,
-        name,
         info,
     })
 }

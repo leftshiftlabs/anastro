@@ -17,7 +17,6 @@ import { useStepUp } from "./components/step-up";
 import { Rows } from "./components/ui/skeleton";
 import { Home, NewThread, NewThreadLink, OneOffThread } from "./routes/home";
 import { Machines, type MachinesSearch } from "./routes/machines";
-import { Enroll } from "./routes/enroll";
 import { Fleet } from "./routes/ops";
 import { GithubSettings, type GithubSearch } from "./routes/github";
 import { InferenceSettings } from "./routes/inference";
@@ -71,17 +70,6 @@ const signInRoute = createRoute({
 const signInFinishRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sign-in/finish", component: SignInFinish });
 
 // Invite and recovery links (§18.3), signed in or not.
-const enrollRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/enroll",
-  validateSearch: (s: Record<string, unknown>): { auth_error?: string } => ({
-    auth_error: typeof s.auth_error === "string" ? s.auth_error : undefined,
-  }),
-  component: function EnrollPage() {
-    return <Enroll error={enrollRoute.useSearch().auth_error} />;
-  },
-});
-
 // Everything else needs a signed-in user (§18.2).
 const appRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -231,7 +219,6 @@ function Failed({ error }: { error: unknown }) {
 const routeTree = rootRoute.addChildren([
   signInRoute,
   signInFinishRoute,
-  enrollRoute,
   appRoute.addChildren([
     homeRoute,
     welcomeRoute,

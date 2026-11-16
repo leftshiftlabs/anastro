@@ -54,7 +54,7 @@ just ctl node services               # also: version, restart, logs -f, postgres
 just ctl cluster apply --dry-run        # edit the repo, then sign and apply it node by node
 just ctl cluster backup status          # backup now|verify|restore -n <node> [--target-time …]
 just ctl account device list           # approve another device: `anastroctl login` there,
-                                # `just ctl account device approve <code>` here
+                                # `just ctl account device approve '<join string>'` here
 ```
 
 ### Ports and addresses

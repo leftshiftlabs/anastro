@@ -1,31 +1,25 @@
-//! Invites and recovery links (§18.3): how a new user gets a passkey, and
-//! how one who lost theirs gets another. Each is a single-use, expiring
-//! link (`/enroll#<token>`, the token in the fragment so it reaches no
-//! server log); whoever holds it registers a passkey as that user and is
-//! signed in. Tokens travel in request bodies, not paths.
+//! Invites and recovery links (§18.3): how a new user gets a device, and how
+//! one who lost theirs gets another. Each is a single-use, expiring link
+//! (`anastro://enroll#…`) carrying a key the issuer's client made; the
+//! cluster keeps only its public half. The key reaches the cluster like a
+//! device's (relays and nodes admit it while it's live), says what it's for,
+//! and redeems itself: the holder's own device key becomes the user's.
 
-use anastro_api_types::Problem;
 use anastro_api_types::sessions::{
-    CreateInvite, EnrollmentInfo, EnrollmentToken, FinishEnrollment, Invite, OperatorRecovery,
-    OperatorRecoveryLink, PasskeyChallenge, RECOVERY_CONTEXT, RecoveryClaims, RecoveryLink,
-    SignedIn, StartEnrollment,
+    CreateInvite, CreateRecoveryLink, Invite, OperatorRecovered, OperatorRecovery,
+    RECOVERY_CONTEXT, RecoveryClaims, RecoveryLink,
 };
-use anastro_db::enrollments::{self, Enrollment, Use};
-use anastro_db::passkeys::{self, Add, Ceremony};
-use anastro_db::sessions::{self, AuthMethod};
+use anastro_api_types::{Device, Problem, RedeemEnrollment};
+use anastro_db::enrollments::{self, Enrollment, Redeem};
+use anastro_iroh_transport::{EndpointId, Peer};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
 use axum::{Extension, Json};
-use serde_json::json;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
-use webauthn_rs::prelude::{Passkey, PasskeyRegistration, RegisterPublicKeyCredential};
 
+use super::auth::{client_nodes, device_info, device_name, from_json, to_json};
 use super::db;
-use super::passkeys::{bad, expired, internal, passkey_name, too_many, webauthn};
-use super::sessions::{browser_name, leave_session, session_cookie};
-use crate::auth::admission::FlowSource;
 use crate::auth::{Access, Principal, Resource};
 use crate::{ApiError, AppState};
 
@@ -35,20 +29,25 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(revoke_invite))
         .routes(routes!(create_recovery_link))
         .routes(routes!(operator_recovery))
-        .routes(routes!(get_enrollment))
-        .routes(routes!(start_enrollment))
-        .routes(routes!(finish_enrollment))
+        .routes(routes!(redeem_enrollment))
 }
 
-/// `/enroll#<token>`, and the full URL with a UI hostname.
-fn links(state: &AppState, token: &str) -> (String, Option<String>) {
-    let link = format!("/enroll#{token}");
-    let url = state
-        .auth
-        .ui_hostname
-        .as_ref()
-        .map(|h| format!("https://{h}{link}"));
-    (link, url)
+/// A link's key: an iroh endpoint ID, not already anyone's.
+fn link_key(endpoint_id: &str) -> Result<String, ApiError> {
+    let id: EndpointId = endpoint_id.parse().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "endpoint_id is not an iroh endpoint ID",
+        )
+    })?;
+    Ok(id.to_string())
+}
+
+fn key_taken() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "that key is a device's, a node's or another link's: make a new one",
+    )
 }
 
 fn email(email: &str) -> Result<String, ApiError> {
@@ -78,13 +77,12 @@ fn invite_body(e: Enrollment) -> Invite {
         project_role: e.project_role,
         created_at: e.created_at,
         expires_at: e.expires_at,
-        link: None,
-        url: None,
+        nodes: Vec::new(),
     }
 }
 
-/// Invite someone by email to the org, and optionally a project in it. The
-/// response's link is the invite: send it to them. A sensitive action.
+/// Invite someone by email to the org, and optionally a project in it, with
+/// the key the inviter's client put in the link it makes. A sensitive action.
 #[utoipa::path(
     post,
     path = "/v1/orgs/{org}/invites",
@@ -99,7 +97,7 @@ fn invite_body(e: Enrollment) -> Invite {
     responses(
         (status = 201, body = Invite),
         (status = 400, body = Problem),
-        (status = 409, description = "A user has that email", body = Problem),
+        (status = 409, description = "A user has that email, or the key is taken", body = Problem),
     )
 )]
 async fn create_invite(
@@ -113,6 +111,7 @@ async fn create_invite(
         .user()
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "only users invite"))?;
     let email = email(&req.email)?;
+    let key = link_key(&req.endpoint_id)?;
     let role = req.role.as_deref().unwrap_or("member");
     if !anastro_db::orgs::ORG_ROLES.contains(&role) {
         return Err(ApiError::new(
@@ -160,8 +159,9 @@ async fn create_invite(
             "a user has that email: add them as a member instead",
         ));
     }
-    let issued = enrollments::invite(db, org.id, &email, role, project, by).await?;
-    let (link, url) = links(&state, &issued.token);
+    let issued = enrollments::invite(db, org.id, &email, role, project, by, &key)
+        .await?
+        .ok_or_else(key_taken)?;
     Ok((
         StatusCode::CREATED,
         Json(Invite {
@@ -172,8 +172,7 @@ async fn create_invite(
             project_role: project.map(|p| p.1.to_owned()),
             created_at: time::OffsetDateTime::now_utc(),
             expires_at: issued.expires_at,
-            link: Some(link),
-            url,
+            nodes: client_nodes(&state).await?,
         }),
     ))
 }
@@ -234,9 +233,9 @@ async fn revoke_invite(
     }
 }
 
-/// A recovery link for a user who lost every passkey and device. Only a
-/// cluster admin may issue it; organization ownership grants no account
-/// recovery authority. A sensitive action.
+/// A recovery link for a user who lost every device, with the key the
+/// issuer's client put in it. Only a cluster admin may issue it; organization
+/// ownership grants no account recovery authority. A sensitive action.
 #[utoipa::path(
     post,
     path = "/v1/users/{user}/recovery-links",
@@ -244,17 +243,21 @@ async fn revoke_invite(
     operation_id = "create_recovery_link",
     extensions(("x-roles" = json!(["authenticated"]))),
     params(("user" = String, Path, description = "The user's ID or name")),
+    request_body = CreateRecoveryLink,
     responses(
         (status = 201, body = RecoveryLink),
         (status = 403, body = Problem),
         (status = 404, body = Problem),
+        (status = 409, description = "The key is taken", body = Problem),
     )
 )]
 async fn create_recovery_link(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(user): Path<String>,
+    Json(req): Json<CreateRecoveryLink>,
 ) -> Result<(StatusCode, Json<RecoveryLink>), ApiError> {
+    let key = link_key(&req.endpoint_id)?;
     let by = principal
         .user()
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "only users recover users"))?;
@@ -268,14 +271,14 @@ async fn create_recovery_link(
             "only cluster admins recover a user",
         ));
     }
-    let issued = enrollments::recovery(db, user, by).await?;
-    let (link, url) = links(&state, &issued.token);
+    let issued = enrollments::recovery(db, user, by, &key)
+        .await?
+        .ok_or_else(key_taken)?;
     Ok((
         StatusCode::CREATED,
         Json(RecoveryLink {
-            link,
-            url,
             expires_at: issued.expires_at,
+            nodes: client_nodes(&state).await?,
         }),
     ))
 }
@@ -283,11 +286,11 @@ async fn create_recovery_link(
 /// How far a recovery request's `issued_at` may be from now.
 const RECOVERY_SKEW: i64 = 300;
 
-/// A recovery link for a cluster admin (the first, by default) who lost
-/// every passkey and device, asked for by whoever holds the operator
-/// bundle (`anastroctl cluster recover --secrets secrets.age`, §18.3): the request
-/// is signed with its `auth/recovery_key`, which no node holds, recently,
-/// and once.
+/// Recover a cluster admin (the first, by default) who lost every device,
+/// with the operator bundle (`anastroctl cluster recover --secrets
+/// secrets.age`, §18.3): the request comes over iroh from the bundle's
+/// `auth/recovery_key`, which no node holds, is signed by it, recently, and
+/// once, and enrolls the device it names, the one running the command.
 #[utoipa::path(
     post,
     path = "/v1/auth/recovery",
@@ -296,18 +299,19 @@ const RECOVERY_SKEW: i64 = 300;
     extensions(("x-roles" = json!(["public"]))),
     request_body = OperatorRecovery,
     responses(
-        (status = 201, body = OperatorRecoveryLink),
+        (status = 201, body = OperatorRecovered),
         (status = 400, body = Problem),
-        (status = 401, description = "Not signed by the recovery key, or stale", body = Problem),
+        (status = 401, description = "Not from and signed by the recovery key, or stale", body = Problem),
         (status = 403, description = "Not a cluster admin", body = Problem),
-        (status = 409, description = "That request was used", body = Problem),
+        (status = 409, description = "That request was used, or the device key is taken", body = Problem),
         (status = 503, description = "No recovery key here", body = Problem),
     )
 )]
 async fn operator_recovery(
     State(state): State<AppState>,
+    peer: Option<Extension<Peer>>,
     Json(req): Json<OperatorRecovery>,
-) -> Result<(StatusCode, Json<OperatorRecoveryLink>), ApiError> {
+) -> Result<(StatusCode, Json<OperatorRecovered>), ApiError> {
     let refused = |m: &str| ApiError::new(StatusCode::UNAUTHORIZED, m);
     let key = state.auth.recovery_key.ok_or_else(|| {
         ApiError::new(
@@ -315,6 +319,11 @@ async fn operator_recovery(
             "this cluster has no auth/recovery_public_key: run `anastroctl cluster bundle init`, then `anastroctl cluster unseal`",
         )
     })?;
+    if peer.map(|Extension(p)| p.0) != Some(key) {
+        return Err(refused(
+            "recovery comes over iroh from the bundle's recovery key: run `anastroctl cluster recover`",
+        ));
+    }
     let b64 = |s: &str| data_encoding::BASE64URL_NOPAD.decode(s.as_bytes()).ok();
     let claims = b64(&req.claims)
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "claims isn't base64url"))?;
@@ -335,8 +344,10 @@ async fn operator_recovery(
             "that request is stale or from the future: check this machine's clock",
         ));
     }
+    let device = link_key(&claims.device.endpoint_id)?;
+    let name = device_name(&claims.device.name)?.to_owned();
     let db = db(&state)?;
-    let (user, name) = match &claims.user {
+    let (user, user_name) = match &claims.user {
         Some(key) => anastro_db::orgs::find_user(db, key).await?,
         None => enrollments::first_admin(db).await?,
     }
@@ -348,59 +359,34 @@ async fn operator_recovery(
             "the operator bundle recovers cluster admins",
         ));
     }
-    let issued = enrollments::recovery_link(db, claims.nonce, user, None, Some("operator_bundle"))
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "that request was used"))?;
-    tracing::warn!(user = %user, "operator bundle issued a recovery link");
-    let (link, url) = links(&state, &issued.token);
+    match enrollments::operator_recovery(db, claims.nonce, user, &device, &name).await? {
+        enrollments::OperatorRecovery::Enrolled => {}
+        enrollments::OperatorRecovery::Used => {
+            return Err(ApiError::new(StatusCode::CONFLICT, "that request was used"));
+        }
+        enrollments::OperatorRecovery::KeyTaken => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "this device's key is enrolled already; recover from another, or make a new key",
+            ));
+        }
+    }
+    tracing::warn!(user = %user, device = %device, "operator bundle recovered a cluster admin");
     Ok((
         StatusCode::CREATED,
-        Json(OperatorRecoveryLink {
-            user: name,
-            link,
-            url,
-            expires_at: issued.expires_at,
+        Json(OperatorRecovered {
+            user: user_name,
+            device: Device {
+                endpoint_id: device,
+                name,
+                approved_at: time::OffsetDateTime::now_utc(),
+                expires_at: None,
+                revoked_at: None,
+                current: false,
+                info: Default::default(),
+            },
         }),
     ))
-}
-
-async fn live(state: &AppState, token: &str) -> Result<Enrollment, ApiError> {
-    enrollments::find(db(state)?, token).await?.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_FOUND,
-            "that link was used, has expired, or was withdrawn",
-        )
-    })
-}
-
-/// What a link is for, before using it.
-#[utoipa::path(
-    post,
-    path = "/v1/auth/enrollments/lookup",
-    tag = "auth",
-    operation_id = "get_enrollment",
-    extensions(("x-roles" = json!(["public"]))),
-    request_body = EnrollmentToken,
-    responses(
-        (status = 200, body = EnrollmentInfo),
-        (status = 404, body = Problem),
-    )
-)]
-async fn get_enrollment(
-    State(state): State<AppState>,
-    Json(req): Json<EnrollmentToken>,
-) -> Result<Json<EnrollmentInfo>, ApiError> {
-    let e = live(&state, &req.token).await?;
-    Ok(Json(EnrollmentInfo {
-        kind: e.kind,
-        email: e.email,
-        org: e.org_name,
-        role: e.org_role,
-        project: e.project_name,
-        project_role: e.project_role,
-        user: e.user_name,
-        expires_at: e.expires_at,
-    }))
 }
 
 pub(crate) fn user_name(name: Option<&str>) -> Result<Option<String>, ApiError> {
@@ -416,175 +402,82 @@ pub(crate) fn user_name(name: Option<&str>) -> Result<Option<String>, ApiError> 
     Ok(Some(name.to_owned()))
 }
 
-/// Start registering a passkey with a link.
+/// Redeem the invite or recovery link whose key is calling: `endpoint_id`,
+/// the new device's own key, becomes its user's device (an invite's user made
+/// now), and the link is spent.
 #[utoipa::path(
     post,
-    path = "/v1/auth/enrollments/passkeys",
+    path = "/v1/auth/enrollments/redeem",
     tag = "auth",
-    operation_id = "start_enrollment",
+    operation_id = "redeem_enrollment",
     extensions(("x-roles" = json!(["public"]))),
-    request_body = StartEnrollment,
+    request_body = RedeemEnrollment,
     responses(
-        (status = 200, body = PasskeyChallenge),
-        (status = 404, body = Problem),
-        (status = 409, description = "That name is taken", body = Problem),
-    )
-)]
-async fn start_enrollment(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    Extension(source): Extension<FlowSource>,
-    headers: HeaderMap,
-    Json(req): Json<StartEnrollment>,
-) -> Result<Json<PasskeyChallenge>, ApiError> {
-    let e = live(&state, &req.token).await?;
-    let (origin, wa) = webauthn(&state, &headers, &principal)?;
-    let db = db(&state)?;
-    let wanted = user_name(req.user_name.as_deref())?;
-    let name = match (&e.user_name, &wanted) {
-        (Some(existing), _) => existing.clone(),
-        (None, Some(w)) => w.clone(),
-        (None, None) => e.email.clone().unwrap_or_default(),
-    };
-    if e.kind == "invite" && anastro_db::orgs::find_user(db, &name).await?.is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "that name is someone's; choose another",
-        ));
-    }
-    let exclude = passkeys::list(db, e.user_id, Some(&origin.rp_id))
-        .await?
-        .into_iter()
-        .filter_map(|p| serde_json::from_value::<Passkey>(p.passkey).ok())
-        .map(|p| p.cred_id().clone())
-        .collect();
-    let (ccr, registration) = wa
-        .start_passkey_registration(e.user_id, &name, &name, Some(exclude))
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("passkeys: {e}")))?;
-    let mut options = serde_json::to_value(&ccr).map_err(internal)?;
-    if let Some(sel) = options["publicKey"]["authenticatorSelection"].as_object_mut() {
-        sel.insert("residentKey".into(), json!("required"));
-        sel.insert("requireResidentKey".into(), json!(true));
-    }
-    let challenge = passkeys::put_enroll_challenge(
-        db,
-        e.id,
-        &origin.rp_id,
-        serde_json::to_value(&registration).map_err(internal)?,
-        source.0,
-    )
-    .await?
-    .ok_or_else(too_many)?;
-    Ok(Json(PasskeyChallenge { challenge, options }))
-}
-
-/// Finish: the passkey is registered, the link used up (an invite's user
-/// made, in its org and project), and this browser signed in.
-#[utoipa::path(
-    post,
-    path = "/v1/auth/enrollments/passkeys/complete",
-    tag = "auth",
-    operation_id = "finish_enrollment",
-    extensions(("x-roles" = json!(["public"]))),
-    request_body = FinishEnrollment,
-    responses(
-        (status = 200, body = SignedIn),
-        (status = 400, description = "The credential didn't verify", body = Problem),
-        (status = 404, body = Problem),
+        (status = 201, body = Device),
+        (status = 400, body = Problem),
+        (status = 403, description = "Not a link's key", body = Problem),
+        (status = 404, description = "Used, expired or withdrawn", body = Problem),
         (status = 409, body = Problem),
     )
 )]
-async fn finish_enrollment(
+async fn redeem_enrollment(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
-    headers: HeaderMap,
-    Json(req): Json<FinishEnrollment>,
-) -> Result<Response, ApiError> {
-    let e = live(&state, &req.token).await?;
-    let name = passkey_name(req.name.as_deref())?;
-    let browser = browser_name(req.browser.as_deref())?;
+    Json(req): Json<RedeemEnrollment>,
+) -> Result<(StatusCode, Json<Device>), ApiError> {
+    let Principal::Enrollment { id } = principal else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only an invite's or recovery link's key redeems it",
+        ));
+    };
+    let device = link_key(&req.endpoint_id)?;
+    let name = device_name(&req.name)?.to_owned();
+    let info = device_info(req.info)?;
     let wanted = user_name(req.user_name.as_deref())?;
-    let (origin, wa) = webauthn(&state, &headers, &principal)?;
-    let db = db(&state)?;
-    let challenge = passkeys::take_challenge(db, req.challenge, Ceremony::Enroll)
-        .await?
-        .filter(|c| c.enrollment_id == Some(e.id) && c.rp_id == origin.rp_id)
-        .ok_or_else(expired)?;
-    let registration: PasskeyRegistration =
-        serde_json::from_value(challenge.state).map_err(internal)?;
-    let credential: RegisterPublicKeyCredential =
-        serde_json::from_value(req.credential).map_err(bad("credential"))?;
-    let passkey = wa
-        .finish_passkey_registration(&credential, &registration)
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                format!("the passkey didn't verify: {e}"),
-            )
-        })?;
-    let mut conn = db.write().await?;
-    let mut tx = conn.begin().await?;
-    let user = match enrollments::use_link(&mut tx, e.id, wanted.as_deref()).await? {
-        Use::User(u) if u == e.user_id => u,
-        Use::NameTaken => {
+    let gone = || {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "that link was used, has expired, or was withdrawn",
+        )
+    };
+    let e: Enrollment = enrollments::get(db(&state)?, id).await?.ok_or_else(gone)?;
+    match enrollments::redeem(
+        db(&state)?,
+        e.id,
+        &device,
+        &name,
+        &to_json(&info),
+        wanted.as_deref(),
+    )
+    .await?
+    {
+        Redeem::Enrolled(_) => {}
+        Redeem::Gone => return Err(gone()),
+        Redeem::NameTaken => {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "that name is someone's; choose another",
             ));
         }
-        Use::EmailTaken => {
+        Redeem::EmailTaken => {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "a user has that email already",
             ));
         }
-        _ => return Err(ApiError::new(StatusCode::NOT_FOUND, "that link is used up")),
-    };
-    let stored = serde_json::to_value(&passkey).map_err(internal)?;
-    match passkeys::add_in(
-        &mut tx,
-        user,
-        &origin.rp_id,
-        &name,
-        passkey.cred_id(),
-        stored,
-    )
-    .await?
-    {
-        Add::Added(_) => {}
-        Add::Duplicate => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "that passkey is registered already",
-            ));
-        }
-        Add::UserGone => return Err(ApiError::new(StatusCode::NOT_FOUND, "no such user")),
+        Redeem::KeyTaken => return Err(key_taken()),
     }
-    let session = sessions::create(
-        &mut tx,
-        user,
-        &browser,
-        &format!("passkey:{name}"),
-        AuthMethod::Passkey,
-        state.auth.lifetimes,
-    )
-    .await?;
-    tx.commit().await?;
-    drop(conn);
-    leave_session(&state, &principal).await?;
-    let user_name = anastro_db::orgs::find_user(db, &user.to_string())
-        .await?
-        .map(|(_, n)| n)
-        .unwrap_or_default();
     Ok((
-        [(
-            header::SET_COOKIE,
-            session_cookie(&headers, &session.token, session.expires_at),
-        )],
-        Json(SignedIn {
-            user,
-            name: user_name,
+        StatusCode::CREATED,
+        Json(Device {
+            endpoint_id: device,
+            name,
+            approved_at: time::OffsetDateTime::now_utc(),
+            expires_at: None,
+            revoked_at: None,
+            current: false,
+            info: from_json(to_json(&info)),
         }),
-    )
-        .into_response())
+    ))
 }

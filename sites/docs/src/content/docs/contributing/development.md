@@ -39,7 +39,7 @@ just dev personal
 Replace `personal` with a context in your client file, or run `just dev` to use
 `ANASTRO_CONTEXT` or the file's current context. Your device must already be
 enrolled in that cluster. Use `anastroctl login` or
-[enroll its public key](#enroll-another-device-without-an-https-login-endpoint).
+[approve its key](#approve-another-device-by-its-key).
 The command builds the CLI from source, starts Vite,
 and opens a single-use sign-in link. Open that link rather than Vite's private
 port. Changes to React components and CSS update through HMR.
@@ -114,19 +114,20 @@ agent-sidecar changes still need their own local stack or a cluster deployment.
 Viewing a machine's dev server directly in your computer's browser needs port
 forwarding, which is not built yet; use the machine's Browser tab for now.
 
-### Enroll another device without an HTTPS login endpoint
+### Approve another device by its key
 
-For a computer that can reach the cluster's nodes over iroh, generate its key
-there with `anastroctl account device id`. From a computer already signed in,
-enroll the printed public endpoint ID:
+For a computer that can reach the cluster's nodes over iroh, print its key
+there with `anastroctl account device id` (or run `anastroctl login`, which
+prints a join string and waits). From a computer already signed in, approve it:
 
 ```sh
-cargo run -p anastroctl -- --context personal account device enroll <endpoint-id> --name anastro-dev
+cargo run -p anastroctl -- --context personal account device approve <endpoint-id-or-join-string> --name anastro-dev
 ```
 
 Add `--expires-in-days 1` for a temporary device. The private key stays on the
-new computer. If its context has a reachable `https_api`, the usual
-`anastroctl login` and `anastroctl account device approve <code>` flow also works.
+new computer. A computer without a client file for the cluster signs in with a
+link instead: `anastroctl account device link` here, `anastroctl login --enroll
+'<link>'` there.
 
 ## Run the services locally
 

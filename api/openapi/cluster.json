@@ -120,153 +120,6 @@
         ]
       }
     },
-    "/v1/auth/device-logins": {
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Ask for a new device key to be approved. Unauthenticated: the request grants\nnothing until a signed-in user approves its code.",
-        "operationId": "start_device_login",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StartDeviceLogin"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeviceLogin"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The key is already enrolled",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "Too many pending logins",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/v1/auth/device-logins/approve": {
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Approve a pending device login by its code, as one of your own devices.\nFrom a web session, a sensitive action: it needs a recent passkey or OIDC\nsign-in (§18.2).",
-        "operationId": "approve_device_login",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ApproveDevice"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Device"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "No pending login with that code",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "authenticated"
-        ]
-      }
-    },
-    "/v1/auth/device-logins/{id}": {
-      "get": {
-        "tags": [
-          "auth"
-        ],
-        "operationId": "device_login_status",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeviceLoginState"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
     "/v1/auth/devices": {
       "get": {
         "tags": [
@@ -488,77 +341,44 @@
         ]
       }
     },
-    "/v1/auth/enrollments/lookup": {
+    "/v1/auth/enrollments/redeem": {
       "post": {
         "tags": [
           "auth"
         ],
-        "summary": "What a link is for, before using it.",
-        "operationId": "get_enrollment",
+        "summary": "Redeem the invite or recovery link whose key is calling: `endpoint_id`,\nthe new device's own key, becomes its user's device (an invite's user made\nnow), and the link is spent.",
+        "operationId": "redeem_enrollment",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/EnrollmentToken"
+                "$ref": "#/components/schemas/RedeemEnrollment"
               }
             }
           },
           "required": true
         },
         "responses": {
-          "200": {
+          "201": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/EnrollmentInfo"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/v1/auth/enrollments/oidc": {
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Accept an invite by signing in with an OIDC provider: its identity\nbecomes the new user's (§18.3).",
-        "operationId": "start_oidc_enrollment",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StartOidcEnrollment"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OidcRedirect"
+                  "$ref": "#/components/schemas/Device"
                 }
               }
             }
           },
           "400": {
-            "description": "Not an invite",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a link's key",
             "content": {
               "application/json": {
                 "schema": {
@@ -568,110 +388,7 @@
             }
           },
           "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/v1/auth/enrollments/passkeys": {
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Start registering a passkey with a link.",
-        "operationId": "start_enrollment",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StartEnrollment"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PasskeyChallenge"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "That name is taken",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "x-roles": [
-          "public"
-        ]
-      }
-    },
-    "/v1/auth/enrollments/passkeys/complete": {
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "summary": "Finish: the passkey is registered, the link used up (an invite's user\nmade, in its org and project), and this browser signed in.",
-        "operationId": "finish_enrollment",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/FinishEnrollment"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SignedIn"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "The credential didn't verify",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "404": {
+            "description": "Used, expired or withdrawn",
             "content": {
               "application/json": {
                 "schema": {
@@ -1417,7 +1134,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "A recovery link for a cluster admin (the first, by default) who lost\nevery passkey and device, asked for by whoever holds the operator\nbundle (`anastroctl cluster recover --secrets secrets.age`, §18.3): the request\nis signed with its `auth/recovery_key`, which no node holds, recently,\nand once.",
+        "summary": "Recover a cluster admin (the first, by default) who lost every device,\nwith the operator bundle (`anastroctl cluster recover --secrets\nsecrets.age`, §18.3): the request comes over iroh from the bundle's\n`auth/recovery_key`, which no node holds, is signed by it, recently, and\nonce, and enrolls the device it names, the one running the command.",
         "operationId": "operator_recovery",
         "requestBody": {
           "content": {
@@ -1434,7 +1151,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OperatorRecoveryLink"
+                  "$ref": "#/components/schemas/OperatorRecovered"
                 }
               }
             }
@@ -1449,7 +1166,7 @@
             }
           },
           "401": {
-            "description": "Not signed by the recovery key, or stale",
+            "description": "Not from and signed by the recovery key, or stale",
             "content": {
               "application/json": {
                 "schema": {
@@ -1469,7 +1186,7 @@
             }
           },
           "409": {
-            "description": "That request was used",
+            "description": "That request was used, or the device key is taken",
             "content": {
               "application/json": {
                 "schema": {
@@ -8024,7 +7741,7 @@
         "tags": [
           "orgs"
         ],
-        "summary": "Invite someone by email to the org, and optionally a project in it. The\nresponse's link is the invite: send it to them. A sensitive action.",
+        "summary": "Invite someone by email to the org, and optionally a project in it, with\nthe key the inviter's client put in the link it makes. A sensitive action.",
         "operationId": "create_invite",
         "parameters": [
           {
@@ -8067,7 +7784,7 @@
             }
           },
           "409": {
-            "description": "A user has that email",
+            "description": "A user has that email, or the key is taken",
             "content": {
               "application/json": {
                 "schema": {
@@ -14812,7 +14529,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "A recovery link for a user who lost every passkey and device. Only a\ncluster admin may issue it; organization ownership grants no account\nrecovery authority. A sensitive action.",
+        "summary": "A recovery link for a user who lost every device, with the key the\nissuer's client put in it. Only a cluster admin may issue it; organization\nownership grants no account recovery authority. A sensitive action.",
         "operationId": "create_recovery_link",
         "parameters": [
           {
@@ -14825,6 +14542,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRecoveryLink"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "201": {
             "content": {
@@ -14845,6 +14572,16 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The key is taken",
             "content": {
               "application/json": {
                 "schema": {
@@ -15175,26 +14912,6 @@
           "approved",
           "denied"
         ]
-      },
-      "ApproveDevice": {
-        "type": "object",
-        "required": [
-          "code"
-        ],
-        "properties": {
-          "code": {
-            "type": "string"
-          },
-          "expires_in_days": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32",
-            "description": "The device stops working after this many days. Default: never.",
-            "minimum": 0
-          }
-        }
       },
       "ApproveWebLogin": {
         "type": "object",
@@ -16131,11 +15848,16 @@
       "CreateInvite": {
         "type": "object",
         "required": [
-          "email"
+          "email",
+          "endpoint_id"
         ],
         "properties": {
           "email": {
             "type": "string"
+          },
+          "endpoint_id": {
+            "type": "string",
+            "description": "The public half of the link's key, which the inviter's client made\nand puts in the link (`anastro://enroll#…`): the cluster never sees\nthe secret half (§18.3)."
           },
           "project": {
             "type": [
@@ -16322,6 +16044,18 @@
           },
           "role": {
             "$ref": "#/components/schemas/ProjectRole"
+          }
+        }
+      },
+      "CreateRecoveryLink": {
+        "type": "object",
+        "description": "A recovery link for a user who lost every device (§18.3): the public half\nof its key, as for an invite.",
+        "required": [
+          "endpoint_id"
+        ],
+        "properties": {
+          "endpoint_id": {
+            "type": "string"
           }
         }
       },
@@ -16752,48 +16486,6 @@
           "tablet"
         ]
       },
-      "DeviceLogin": {
-        "type": "object",
-        "required": [
-          "id",
-          "code",
-          "expires_at"
-        ],
-        "properties": {
-          "code": {
-            "type": "string",
-            "description": "What the user enters to approve the device, e.g. `KQ7-4MZ`."
-          },
-          "expires_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "Poll `GET /v1/auth/device-logins/{id}` with this."
-          }
-        }
-      },
-      "DeviceLoginState": {
-        "type": "object",
-        "required": [
-          "status"
-        ],
-        "properties": {
-          "status": {
-            "$ref": "#/components/schemas/DeviceLoginStatus"
-          }
-        }
-      },
-      "DeviceLoginStatus": {
-        "type": "string",
-        "enum": [
-          "pending",
-          "approved",
-          "expired"
-        ]
-      },
       "DiffSide": {
         "type": "string",
         "enum": [
@@ -17076,72 +16768,6 @@
           }
         }
       },
-      "EnrollmentInfo": {
-        "type": "object",
-        "description": "What an invite or recovery link is for.",
-        "required": [
-          "kind",
-          "expires_at"
-        ],
-        "properties": {
-          "email": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "expires_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "kind": {
-            "type": "string",
-            "description": "`invite` or `recovery`."
-          },
-          "org": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "project": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "project_role": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "role": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "user": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "A recovery link's user."
-          }
-        }
-      },
-      "EnrollmentToken": {
-        "type": "object",
-        "required": [
-          "token"
-        ],
-        "properties": {
-          "token": {
-            "type": "string"
-          }
-        }
-      },
       "Environment": {
         "oneOf": [
           {
@@ -17195,46 +16821,6 @@
           }
         ],
         "description": "What a machine boots."
-      },
-      "FinishEnrollment": {
-        "type": "object",
-        "required": [
-          "token",
-          "challenge",
-          "credential"
-        ],
-        "properties": {
-          "browser": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "How the browser appears in the session list."
-          },
-          "challenge": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "credential": {
-            "type": "object"
-          },
-          "name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The passkey's name."
-          },
-          "token": {
-            "type": "string"
-          },
-          "user_name": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        }
       },
       "Fork": {
         "type": "object",
@@ -18673,7 +18259,7 @@
       },
       "Invite": {
         "type": "object",
-        "description": "An invite (§18.3). `link` and `url` only when it's made: the link is\nits secret.",
+        "description": "An invite (§18.3).",
         "required": [
           "id",
           "email",
@@ -18697,12 +18283,12 @@
             "type": "string",
             "format": "uuid"
           },
-          "link": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "`/enroll#<token>`, on the UI."
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClientNode"
+            },
+            "description": "Only when it's made: the control-plane nodes for the link, as for a\npairing link (§15.7)."
           },
           "project": {
             "type": [
@@ -18719,13 +18305,6 @@
           },
           "role": {
             "type": "string"
-          },
-          "url": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "`https://<ui_hostname>/enroll#<token>`, with a UI hostname."
           }
         }
       },
@@ -20371,9 +19950,24 @@
           }
         }
       },
+      "OperatorRecovered": {
+        "type": "object",
+        "required": [
+          "user",
+          "device"
+        ],
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/Device"
+          },
+          "user": {
+            "type": "string"
+          }
+        }
+      },
       "OperatorRecovery": {
         "type": "object",
-        "description": "A recovery link for a cluster admin, asked for with the operator\nbundle's recovery key (`anastroctl cluster recover`, §18.3).",
+        "description": "A cluster admin who lost every device, recovered with the operator\nbundle's recovery key (`anastroctl cluster recover`, §18.3): the request\ncomes over iroh from that key, and enrolls the device that sent it.",
         "required": [
           "claims",
           "signature"
@@ -20381,37 +19975,11 @@
         "properties": {
           "claims": {
             "type": "string",
-            "description": "JSON, base64url: `{\"user\": <name or ID, or null for the first admin>,\n\"nonce\": <UUID>, \"issued_at\": <unix seconds>}`."
+            "description": "JSON, base64url: `{\"user\": <name or ID, or null for the first admin>,\n\"nonce\": <UUID>, \"issued_at\": <unix seconds>, \"device\": {\"endpoint_id\",\n\"name\"}}`."
           },
           "signature": {
             "type": "string",
-            "description": "Ed25519 over `anastro-recovery/1\\n` and the decoded claims, by\n`auth/recovery_key`, base64url."
-          }
-        }
-      },
-      "OperatorRecoveryLink": {
-        "type": "object",
-        "required": [
-          "user",
-          "link",
-          "expires_at"
-        ],
-        "properties": {
-          "expires_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "link": {
-            "type": "string"
-          },
-          "url": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "user": {
-            "type": "string"
+            "description": "Ed25519 over `anastro-recovery/2\\n` and the decoded claims, by\n`auth/recovery_key`, base64url."
           }
         }
       },
@@ -21514,24 +21082,48 @@
       },
       "RecoveryLink": {
         "type": "object",
-        "description": "A recovery link (§18.3): shown once.",
         "required": [
-          "link",
-          "expires_at"
+          "expires_at",
+          "nodes"
         ],
         "properties": {
           "expires_at": {
             "type": "string",
             "format": "date-time"
           },
-          "link": {
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClientNode"
+            },
+            "description": "The control-plane nodes for the link."
+          }
+        }
+      },
+      "RedeemEnrollment": {
+        "type": "object",
+        "description": "Redeem the invite or recovery link calling: enroll `endpoint_id`, the\nnew device's own key, as its user's device. The link's key is spent.",
+        "required": [
+          "endpoint_id",
+          "name"
+        ],
+        "properties": {
+          "endpoint_id": {
             "type": "string"
           },
-          "url": {
+          "info": {
+            "$ref": "#/components/schemas/DeviceInfo"
+          },
+          "name": {
+            "type": "string",
+            "description": "How the device appears in the device list."
+          },
+          "user_name": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "An invite's new user's name. Default: the email."
           }
         }
       },
@@ -22391,44 +21983,6 @@
           "assistant"
         ]
       },
-      "StartDeviceLogin": {
-        "type": "object",
-        "required": [
-          "endpoint_id",
-          "name"
-        ],
-        "properties": {
-          "endpoint_id": {
-            "type": "string",
-            "description": "The new device's iroh endpoint ID."
-          },
-          "info": {
-            "$ref": "#/components/schemas/DeviceInfo"
-          },
-          "name": {
-            "type": "string",
-            "description": "Shown to the approver and in the device list."
-          }
-        }
-      },
-      "StartEnrollment": {
-        "type": "object",
-        "required": [
-          "token"
-        ],
-        "properties": {
-          "token": {
-            "type": "string"
-          },
-          "user_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "An invite's new user's name. Default: the email."
-          }
-        }
-      },
       "StartOidc": {
         "type": "object",
         "properties": {
@@ -22445,36 +21999,6 @@
               "null"
             ],
             "description": "Where the UI goes afterwards: a path on it. Default `/`."
-          }
-        }
-      },
-      "StartOidcEnrollment": {
-        "type": "object",
-        "description": "Accept an invite by signing in with an OIDC provider.",
-        "required": [
-          "token",
-          "provider"
-        ],
-        "properties": {
-          "name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "How the browser appears in the session list."
-          },
-          "provider": {
-            "type": "string"
-          },
-          "token": {
-            "type": "string"
-          },
-          "user_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The new user's name. Default: the email, else the provider's name for them."
           }
         }
       },
@@ -24347,6 +23871,75 @@
               "project": {
                 "type": "string",
                 "format": "uuid"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An invite's or recovery link's key (§18.3): it only says what it's for\nand redeems itself, enrolling the caller's own device key.",
+            "required": [
+              "purpose",
+              "user",
+              "expires_at",
+              "kind"
+            ],
+            "properties": {
+              "email": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "An invite's email."
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "enrollment"
+                ]
+              },
+              "org": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "purpose": {
+                "type": "string",
+                "description": "`invite` or `recovery`."
+              },
+              "role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "user": {
+                "type": "string",
+                "format": "uuid",
+                "description": "The user it makes (an invite reserves the ID) or recovers."
+              },
+              "user_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "A recovery link's user's name."
               }
             }
           }

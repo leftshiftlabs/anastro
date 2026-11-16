@@ -85,7 +85,7 @@ domains can also join without an invite.
 |---|---|---|
 | Passkeys | **Settings → Account → Passkeys → Add a passkey** | `anastroctl account passkey list`, `rename <id> <name>`, `delete <id>` |
 | Identity provider accounts | **Settings → Account → Sign-in identities → Link** *provider* | `anastroctl account identity list`, `unlink <id>` |
-| Devices running `anastroctl` | `anastroctl login` ([The CLI](/using/cli/#sign-in-this-device)) | `anastroctl account device list`, `revoke <device>` |
+| Devices running `anastroctl` | `anastroctl login`, or a link ([The CLI](/using/cli/#sign-in-this-device)) | `anastroctl account device list`, `revoke <device>` |
 | Browser sessions | Signing in | **Settings → Devices & sessions**, `anastroctl account session list`, `revoke <id>` |
 
 Removing a passkey, unlinking an identity, approving a device and sending invites are sensitive:
@@ -94,15 +94,15 @@ minutes.
 
 ## Recover an account
 
-If you've lost every passkey and device, ask a cluster admin to issue a recovery link:
+If you've lost every device, ask a cluster admin to issue a recovery link:
 
 ```sh
 anastroctl org member recover <user>
 ```
 
 Org ownership alone does not permit account recovery. The link is single-use and valid for
-24 hours. Open it and register a new passkey; your other
-credentials stay as they were. A cluster admin who has lost everything recovers with the operator's
+24 hours. Open it in the Anastro app, or with `anastroctl login --enroll '<link>'`: it signs that
+device in as you, and your other devices stay as they were. A cluster admin who has lost everything recovers with the operator's
 secrets bundle instead ([Running a cluster](/operate/overview/)).
 
 ## Service accounts

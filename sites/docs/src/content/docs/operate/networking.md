@@ -54,7 +54,7 @@ A node refuses any peer right after the handshake unless it's one of:
 | Peer | Admitted because | Gets |
 |---|---|---|
 | Your operator key | It's in `cluster.operator_keys` of the config the node runs | Admin on the node API; on the cluster API, only listing, cordoning, draining and rebalancing hosts |
-| A signed-in device | A user approved it (`anastroctl login`) | What the user's roles allow |
+| A signed-in device | A user approved its key, or it redeemed a link | What the user's roles allow |
 | Another node | It's registered, or named in the node's signed config | Cluster traffic |
 | A host agent | It registered, with its node's proof | The agent protocol only |
 
@@ -122,10 +122,10 @@ and retain it with the config repo. Private-network firewall rules still apply t
 API over iroh to a port on `localhost`. It needs a device the cluster knows (see
 [the first admin](/operate/install-nodes/#the-first-admin)).
 
-`anastroctl login` (a second device) and `anastroctl cluster recover` go through the client file's
-`https_api` instead, which must be an `https://` URL that reaches `apid`. The image provides none:
-`apid` listens only on `127.0.0.1` on each node, so these need an HTTPS ingress you set up
-yourself.
+Signing in a device (`anastroctl login`, invites, recovery links) and `anastroctl cluster recover`
+go over iroh too: the nodes and relays admit a new device's key once someone approves it, a link's
+key while the link is live, and the bundle's recovery key, each only for that. Nothing needs an
+HTTPS endpoint.
 
 :::note[Not yet]
 Cloudflare Tunnel ingress. The image doesn't run `cloudflared`, and `[cloudflare]` is accepted but

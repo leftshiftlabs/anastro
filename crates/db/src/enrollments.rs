@@ -1,25 +1,21 @@
-//! Invites and recovery links (§18.3): single-use, expiring links whose
-//! holder registers a passkey as a user, and is signed in. An invite makes
-//! the user when it's accepted; a recovery link is for one who exists.
+//! Invites and recovery links (§18.3): single-use, expiring links that carry
+//! a key, whose public half is kept here. The key reaches the cluster like a
+//! device's, only to redeem itself: enrolling the holder's own device key as
+//! the user. An invite makes the user then; a recovery link is for one who
+//! exists.
 
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::sessions::{hash, random};
 use crate::{Db, emit_event};
 
 pub const INVITE_TTL: Duration = Duration::days(7);
 pub const RECOVERY_TTL: Duration = Duration::hours(24);
-/// Links start with this, so they're recognisable in a leaked log.
-pub const TOKEN_PREFIX: &str = "anastro_en_";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issued {
     pub id: Uuid,
-    /// The link's secret: shown once.
-    pub token: String,
     pub expires_at: OffsetDateTime,
 }
 
@@ -50,6 +46,7 @@ const SELECT: &str = "select e.id, e.kind, e.user_id, e.email, e.org_id, o.name 
        left join auth.projects p on p.id = e.project_id left join auth.users u on u.id = e.user_id";
 
 /// Invite `email` to `org` with `org_role`, and to one of its projects.
+/// None if `key` is a device's, a node's or another link's.
 pub async fn invite(
     db: &Db,
     org: Uuid,
@@ -57,10 +54,11 @@ pub async fn invite(
     org_role: &str,
     project: Option<(Uuid, &str)>,
     by: Uuid,
-) -> Result<Issued, sqlx::Error> {
+    key: &str,
+) -> Result<Option<Issued>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let issued = insert(
+    let Some(issued) = insert(
         &mut tx,
         Uuid::now_v7(),
         "invite",
@@ -70,8 +68,12 @@ pub async fn invite(
         project,
         Some(by),
         INVITE_TTL,
+        key,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(None);
+    };
     emit_event(
         &mut *tx,
         "org.invite.created",
@@ -81,57 +83,93 @@ pub async fn invite(
     )
     .await?;
     tx.commit().await?;
-    Ok(issued)
+    Ok(Some(issued))
 }
 
-/// A recovery link for `user`.
-pub async fn recovery(db: &Db, user: Uuid, by: Uuid) -> Result<Issued, sqlx::Error> {
-    Ok(recovery_link(db, Uuid::now_v7(), user, Some(by), None)
-        .await?
-        .expect("a new ID"))
-}
-
-/// A recovery link `id` for `user`, issued by a user, or `via` something
-/// else (`operator_bundle` for `anastroctl cluster recover`). None if `id` was
-/// issued before: one request, one link.
-pub async fn recovery_link(
+/// A recovery link for `user`, issued by a cluster admin. None if `key` is
+/// taken.
+pub async fn recovery(
     db: &Db,
-    id: Uuid,
     user: Uuid,
-    issuer: Option<Uuid>,
-    via: Option<&str>,
+    by: Uuid,
+    key: &str,
 ) -> Result<Option<Issued>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
-    let (taken,): (bool,) =
-        sqlx::query_as("select exists (select 1 from auth.enrollments where id = $1)")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if taken {
-        return Ok(None);
-    }
-    let issued = insert(
+    let Some(issued) = insert(
         &mut tx,
-        id,
+        Uuid::now_v7(),
         "recovery",
         user,
         None,
         None,
         None,
-        issuer,
+        Some(by),
         RECOVERY_TTL,
+        key,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(None);
+    };
     emit_event(
         &mut *tx,
         "user.recovery_link_created",
         &format!("user:{user}"),
-        json!({ "link": issued.id, "by": issuer, "via": via }),
+        json!({ "link": issued.id, "by": by }),
     )
     .await?;
     tx.commit().await?;
     Ok(Some(issued))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperatorRecovery {
+    Enrolled,
+    /// That request's nonce was used.
+    Used,
+    /// The device key is someone's already.
+    KeyTaken,
+}
+
+/// Recover `user` with the operator bundle (§18.3): enroll the device that
+/// asked, once per request (`nonce`), recorded like a used recovery link.
+pub async fn operator_recovery(
+    db: &Db,
+    nonce: Uuid,
+    user: Uuid,
+    device: &str,
+    name: &str,
+) -> Result<OperatorRecovery, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let used = sqlx::query(
+        "insert into auth.enrollments (id, kind, user_id, expires_at, used_at) \
+         values ($1, 'recovery', $2, now(), now()) on conflict (id) do nothing",
+    )
+    .bind(nonce)
+    .bind(user)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 0;
+    if used {
+        return Ok(OperatorRecovery::Used);
+    }
+    if key_taken(&mut tx, device).await?
+        || !crate::auth::add_device_with_info(&mut tx, user, device, name, &json!({})).await?
+    {
+        return Ok(OperatorRecovery::KeyTaken);
+    }
+    emit_event(
+        &mut *tx,
+        "user.recovered",
+        &format!("user:{user}"),
+        json!({ "link": nonce, "via": "operator_bundle", "device": device, "name": name }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(OperatorRecovery::Enrolled)
 }
 
 /// An enabled user's cluster role.
@@ -168,19 +206,22 @@ async fn insert(
     project: Option<(Uuid, &str)>,
     by: Option<Uuid>,
     ttl: Duration,
-) -> Result<Issued, sqlx::Error> {
+    key: &str,
+) -> Result<Option<Issued>, sqlx::Error> {
+    if key_taken(tx, key).await? {
+        return Ok(None);
+    }
     let issued = Issued {
         id,
-        token: random(TOKEN_PREFIX),
         expires_at: OffsetDateTime::now_utc() + ttl,
     };
     sqlx::query(
-        "insert into auth.enrollments (id, token_hash, kind, user_id, email, org_id, org_role, \
+        "insert into auth.enrollments (id, endpoint_id, kind, user_id, email, org_id, org_role, \
            project_id, project_role, issued_by, expires_at) \
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(issued.id)
-    .bind(hash(&issued.token))
+    .bind(key)
     .bind(kind)
     .bind(user)
     .bind(email)
@@ -192,19 +233,28 @@ async fn insert(
     .bind(issued.expires_at)
     .execute(&mut **tx)
     .await?;
-    Ok(issued)
+    Ok(Some(issued))
 }
 
-/// The live (unused, unexpired) link `token` is.
-pub async fn find(db: &Db, token: &str) -> Result<Option<Enrollment>, sqlx::Error> {
-    if !token.starts_with(TOKEN_PREFIX) {
-        return Ok(None);
-    }
+/// Whether `key` is a device's, a node's or a link's, so it can't be another.
+async fn key_taken(tx: &mut Transaction<'_, Postgres>, key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists (select 1 from auth.devices where endpoint_id = $1) \
+             or exists (select 1 from auth.nodes where endpoint_id = $1) \
+             or exists (select 1 from auth.enrollments where endpoint_id = $1)",
+    )
+    .bind(key)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+/// Link `id`, while it's live (unused, unexpired).
+pub async fn get(db: &Db, id: Uuid) -> Result<Option<Enrollment>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SELECT} where e.token_hash = $1 and e.used_at is null and e.expires_at > now()"
+        "{SELECT} where e.id = $1 and e.used_at is null and e.expires_at > now()"
     )))
-    .bind(hash(token))
+    .bind(id)
     .fetch_optional(&mut *conn)
     .await
 }
@@ -249,7 +299,7 @@ pub async fn revoke_invite(db: &Db, org: Uuid, id: Uuid, by: &str) -> Result<boo
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Use {
-    /// The user to register the passkey for and sign in.
+    /// The user, whose device the link enrolled.
     User(Uuid),
     /// Used, expired, or its user gone or disabled.
     Gone,
@@ -261,7 +311,7 @@ pub enum Use {
 
 /// Use link `id`, once: a recovery link's user, or an invite's new user,
 /// made now with `name` (else the email), in the invite's org and project.
-pub async fn use_link(
+async fn use_link(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     name: Option<&str>,
@@ -276,6 +326,7 @@ pub async fn use_link(
         return Ok(Use::Gone);
     };
     if e.kind == "recovery" {
+        // Still a cluster admin's to give, when it's used.
         let authorized = match e.issued_by {
             Some(issuer) => sqlx::query_scalar::<_, Uuid>(
                 "select id from auth.users where id = $1 and cluster_role = 'cluster:admin' \
@@ -285,14 +336,7 @@ pub async fn use_link(
             .fetch_optional(&mut **tx)
             .await?
             .is_some(),
-            None => sqlx::query_scalar(
-                "select exists (select 1 from core.events where type = 'user.recovery_link_created' \
-                 and subject = $1 and payload->>'link' = $2 and payload->>'via' = 'operator_bundle')",
-            )
-            .bind(format!("user:{}", e.user_id))
-            .bind(e.id.to_string())
-            .fetch_one(&mut **tx)
-            .await?,
+            None => false,
         };
         if !authorized || !crate::sessions::enabled(tx, e.user_id).await? {
             return Ok(Use::Gone);
@@ -364,6 +408,52 @@ pub async fn use_link(
     )
     .await?;
     Ok(Use::User(e.user_id))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Redeem {
+    /// The device is the user's now.
+    Enrolled(Uuid),
+    Gone,
+    NameTaken,
+    EmailTaken,
+    /// The device key is someone's already.
+    KeyTaken,
+}
+
+/// Redeem link `id` once: an invite's user made (named `user_name`, else the
+/// email), or a recovery link's user, with `device` enrolled as theirs.
+pub async fn redeem(
+    db: &Db,
+    id: Uuid,
+    device: &str,
+    name: &str,
+    info: &serde_json::Value,
+    user_name: Option<&str>,
+) -> Result<Redeem, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    if key_taken(&mut tx, device).await? {
+        return Ok(Redeem::KeyTaken);
+    }
+    let user = match use_link(&mut tx, id, user_name).await? {
+        Use::User(u) => u,
+        Use::Gone => return Ok(Redeem::Gone),
+        Use::NameTaken => return Ok(Redeem::NameTaken),
+        Use::EmailTaken => return Ok(Redeem::EmailTaken),
+    };
+    if !crate::auth::add_device_with_info(&mut tx, user, device, name, info).await? {
+        return Ok(Redeem::KeyTaken);
+    }
+    emit_event(
+        &mut *tx,
+        "device.approved",
+        &format!("user:{user}"),
+        json!({ "device": device, "name": name, "via": format!("link:{id}") }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Redeem::Enrolled(user))
 }
 
 /// Whether `by` may issue a recovery link. Only cluster admins may recover

@@ -24,11 +24,11 @@ struct ClientFile {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Context {
+    /// What the client file calls it.
+    #[serde(skip)]
+    pub name: String,
     #[serde(default)]
     pub nodes: Vec<NodeRef>,
-    /// The cluster's HTTPS API (§5.5). Used before this device is enrolled
-    /// (`anastroctl login`); everything else goes over iroh.
-    pub https_api: Option<String>,
     /// The org commands act in when `--org` doesn't say (§18.8); without
     /// either, your personal org.
     pub org: Option<String>,
@@ -57,9 +57,12 @@ pub fn load_context(path: &Path, context: Option<&str>) -> anyhow::Result<Contex
         .map(str::to_owned)
         .or(file.current.clone())
         .with_context(|| format!("{}: no `current` context; pass --context", path.display()))?;
-    file.contexts
+    let mut context = file
+        .contexts
         .remove(&name)
-        .with_context(|| format!("{}: no context {name:?}", path.display()))
+        .with_context(|| format!("{}: no context {name:?}", path.display()))?;
+    context.name = name;
+    Ok(context)
 }
 
 /// The client file's contexts by name, and its `current` one.
@@ -136,13 +139,30 @@ impl Session {
     pub async fn detached(key: SecretKey) -> anyhow::Result<Self> {
         Self::with_context(
             Context {
+                name: String::new(),
                 nodes: Vec::new(),
-                https_api: None,
                 org: None,
                 project: None,
             },
             Path::new(""),
             As::Operator(Box::new(key)),
+        )
+        .await
+    }
+
+    /// A session to `nodes`, as a key the client file doesn't hold: an
+    /// enrollment or pairing link's (§18.3), before the client file names
+    /// the cluster.
+    pub async fn reach(nodes: Vec<NodeRef>, key: SecretKey) -> anyhow::Result<Self> {
+        Self::with_context(
+            Context {
+                name: String::new(),
+                nodes,
+                org: None,
+                project: None,
+            },
+            Path::new(""),
+            As::Key(Box::new(key)),
         )
         .await
     }

@@ -151,12 +151,6 @@ export function SignInFinish() {
           // Everything cached so far was read as someone else, or nobody.
           clearSensitiveAccountState();
           qc.removeQueries();
-          // An invite accepted with OIDC is used up.
-          try {
-            window.sessionStorage.removeItem("anastro_enroll_token");
-          } catch {
-            // Nothing kept.
-          }
           router.history.replace(sameOriginPath(return_to));
         });
       } catch (error) {

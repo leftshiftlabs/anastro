@@ -108,16 +108,17 @@ a node's first config only has to be signed by a key it lists.
 
 ## A locked-out admin
 
-A cluster admin who lost every passkey and device can get a recovery link with the bundle's recovery
-key, from any machine with `secrets.age` and an identity for it:
+A cluster admin who lost every device can sign a new one in with the bundle's recovery key, from any
+machine with `secrets.age`, an identity for it and a client file naming the nodes:
 
 ```sh
 anastroctl cluster recover                    # the first admin
 anastroctl cluster recover --user <admin>
 ```
 
-It goes through the client file's `https_api`, which must reach `apid` over HTTPS (see
-[networking](/operate/networking/#the-web-ui)). Other users are recovered by an admin with
+It reaches the cluster over iroh as the recovery key itself, which the nodes and relays admit only
+for this, signs the request with it, and enrolls the device it runs on for that admin. No node holds
+the key's private half. Other users are recovered by an admin with
 `anastroctl org member recover <user>`.
 
 ## When things fail

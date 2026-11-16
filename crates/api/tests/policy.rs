@@ -370,7 +370,7 @@ fn sensitive_actions_need_fresh_auth() {
     };
     let decide = |op: &str, f: Freshness| policies.verdict(&alice, op, None, &f);
     for op in [
-        "approve_device_login",
+        "enroll_device",
         "approve_web_login",
         "remove_passkey",
     ] {
@@ -417,7 +417,7 @@ fn sensitive_actions_need_fresh_auth() {
             assert_ne!(decide(op, auth(method, 0)), Verdict::Allow, "{method} {op}");
         }
         assert_eq!(
-            decide("approve_device_login", auth(method, 0)),
+            decide("enroll_device", auth(method, 0)),
             Verdict::StepUp,
             "{method}"
         );

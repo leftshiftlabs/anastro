@@ -79,7 +79,6 @@ current = "prod"
 nodes = [
   { name = "cp1", node_id = "<endpoint id>", relay = "https://relay-1.anastro.example.com", addrs = ["10.10.0.11:7444"] },
 ]
-https_api = "https://anastro.example.com"   # needed to sign in a new device
 org       = "acme"                          # optional: the org commands act in
 project   = "api"                           # optional: the default project
 ```
@@ -88,7 +87,6 @@ project   = "api"                           # optional: the default project
 |---|---|
 | `current` | The context used when you don't pass `--context` |
 | `nodes` | Each node's `name`, its `node_id` (the key iroh checks), its `relay`, and optional direct `addrs` |
-| `https_api` | The cluster's HTTPS address. `anastroctl login` goes through it, since a device that isn't signed in yet can't reach nodes; it must be `https://` (plain `http://` only to localhost) |
 | `org` | The org commands act in when `--org` doesn't say |
 | `project` | The project scoped commands use when neither `--project` nor `ANASTRO_PROJECT` says |
 
@@ -101,17 +99,31 @@ To use another file or context, pass `--anastroconfig <file>` or `--context <nam
 
 ## Sign in this device
 
+With a link: an invite, a recovery link, or a sign-in link from one of your own devices
+(`anastroctl account device link`):
+
+```sh
+anastroctl login --enroll 'anastro://enroll#…'
+```
+
+It redeems the link for this device's own key and adds the link's cluster to the client file. The
+link's key never becomes a device, and the cluster never sees its secret half.
+
+Without a link, on a device whose client file already names the cluster's nodes:
+
 ```sh
 anastroctl login --name "work laptop"
 ```
 
-It prints a code and waits. Approve it from somewhere you're already signed in:
+It prints this device's join string, `anastro-device:<endpoint ID>?name=work%20laptop`, and waits.
+Approve exactly that key from somewhere you're already signed in:
 
-- on another device: `anastroctl account device approve <code>`
-- in the web UI: **Settings → Devices & sessions → Approve a device or browser**
+- on another device: `anastroctl account device approve '<join string>'`
+- in the web UI: **Settings → Devices → Approve a device or browser**, pasting the join string
 
-The approval shows the new device's name and a short ID, which `login` prints too: check they match
-before you approve. Codes expire after 10 minutes. Once approved, the device is one of yours:
+The approval shows the new device's name and short ID, which `login` prints too. Nothing reaches the
+cluster before the key is approved, so there's no code anyone could answer for you. Once approved,
+the device is one of yours:
 
 ```sh
 anastroctl whoami          # who the cluster thinks this device is
@@ -120,7 +132,7 @@ anastroctl account device revoke <device>   # by name or ID prefix
 ```
 
 Your first device can be enrolled by [cluster bootstrap](/operate/install-nodes/#the-first-admin).
-For native apps, use [a pairing link](/using/apps/) from an already signed-in device or browser.
+Native apps open the same links ([Apps](/using/apps/)).
 
 ## Open the web UI
 

@@ -4,13 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use anastro_api_types::sessions::{
-    ApiToken, ApprovedWebLogin, Invite, OidcIdentity, OperatorRecovery, OperatorRecoveryLink,
-    Passkey, RECOVERY_CONTEXT, RecoveryClaims, RecoveryLink, WebSession,
+    ApiToken, ApprovedWebLogin, Invite, OidcIdentity, OperatorRecovered, OperatorRecovery,
+    Passkey, RECOVERY_CONTEXT, RecoveryClaims, RecoveryDevice, RecoveryLink, WebSession,
 };
-use anastro_api_types::{
-    Device, DeviceLogin, DeviceLoginState, DeviceLoginStatus, EnrolledDevice, NodeInfo,
-    StartDeviceLogin, WhoAmI,
-};
+use anastro_api_types::{ClientNode, Device, EnrolledDevice, NodeInfo, WhoAmI};
 use anastro_iroh_transport::{EndpointId, Method, SecretKey};
 use anyhow::{Context as _, bail};
 use serde_json::json;
@@ -18,127 +15,216 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::remote::{self, Session};
-use anastroctl_lib::{device, phone};
+use anastroctl_lib::{device, enroll, phone};
 
 const POLL: Duration = Duration::from_secs(2);
 const ADMIT_WAIT: Duration = Duration::from_secs(20);
 
-/// Ask the cluster to approve this device, then wait until someone does.
-///
-/// The request goes over the HTTPS API, because the device isn't enrolled yet and
-/// so can't reach any node over iroh. Plain HTTP is refused except to this
-/// machine: on an untrusted network someone could answer with their own login
-/// code and get their key approved as yours.
+/// What `anastroctl login` prints for an approver: this device's key, and
+/// the name it suggests, e.g. `anastro-device:<endpoint ID>?name=laptop`.
+pub const JOIN_PREFIX: &str = "anastro-device:";
+
+/// A device's join string, or its bare endpoint ID: the key and its name.
+pub fn parse_join(input: &str) -> anyhow::Result<(EndpointId, Option<String>)> {
+    let input = input.trim();
+    let rest = input.strip_prefix(JOIN_PREFIX).unwrap_or(input);
+    let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let id: EndpointId = id
+        .parse()
+        .context("that isn't a device's join string (anastro-device:…) or endpoint ID")?;
+    let name = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("name="))
+        .and_then(unescape)
+        .filter(|v| !v.trim().is_empty());
+    Ok((id, name))
+}
+
+pub fn join_string(id: &EndpointId, name: &str) -> String {
+    let name: String = name
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("{JOIN_PREFIX}{id}?name={name}")
+}
+
+/// `%XX` escapes undone; None if one is malformed or the result isn't UTF-8.
+fn unescape(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Sign this device in (§18.3). With a link (an invite, a recovery link or a
+/// pairing code), redeem it and add its cluster to the client file. Without
+/// one, print this device's join string for someone signed in to approve,
+/// and wait until the nodes admit it: nothing here reaches the cluster
+/// before then, so there's nothing to intercept.
 pub async fn login(
     client_file: &Path,
     context: Option<&str>,
     name: Option<String>,
+    link: Option<&str>,
+    user_name: Option<&str>,
 ) -> anyhow::Result<()> {
-    let ctx = remote::load_context(client_file, context)?;
-    let (api, http) = https_api(ctx.https_api.as_deref(), "login")?;
-    let api = api.as_str();
-    let id = remote::device_key(client_file)?.public();
     let name = name.unwrap_or_else(hostname);
-
-    let resp = http
-        .post(format!("{api}/v1/auth/device-logins"))
-        .json(&StartDeviceLogin {
-            endpoint_id: id.to_string(),
-            name: name.clone(),
-            info: device::info(&format!("anastroctl {}", env!("CARGO_PKG_VERSION"))),
-        })
-        .send()
-        .await
-        .with_context(|| format!("reaching {api}"))?;
-    let login: DeviceLogin = checked(resp).await?.json().await?;
-
-    println!(
-        "To approve this device, run on a device that's already signed in:\n\n    anastroctl account device approve {}\n\n\
-         It will show up as {name:?} ({}). Waiting for approval (expires {})...",
-        login.code,
-        id.fmt_short(),
-        login.expires_at.format(&Rfc3339)?,
-    );
-    loop {
-        tokio::time::sleep(POLL).await;
-        let resp = http
-            .get(format!("{api}/v1/auth/device-logins/{}", login.id))
-            .send()
-            .await;
-        let state: DeviceLoginState = match resp {
-            Ok(resp) => checked(resp).await?.json().await?,
-            Err(e) => {
-                eprintln!("still waiting ({e})");
-                continue;
-            }
-        };
-        match state.status {
-            DeviceLoginStatus::Pending => {}
-            DeviceLoginStatus::Approved => {
-                if ctx.nodes.is_empty() || admitted(client_file, context).await {
-                    println!("Approved. This device is signed in.");
-                } else {
-                    println!(
-                        "Approved. The nodes haven't admitted this device yet; try again in a few seconds."
-                    );
+    let own = remote::device_key(client_file)?;
+    let info = device::info(&format!("anastroctl {}", env!("CARGO_PKG_VERSION")));
+    if let Some(link) = link {
+        let payload = enroll::parse(link)?;
+        let session = Session::reach(enroll::nodes(&payload)?, payload.key()?).await?;
+        let result = async {
+            let who = enroll::identify(&session).await?;
+            if let WhoAmI::Enrollment {
+                purpose,
+                email,
+                org,
+                role,
+                user_name: recovering,
+                ..
+            } = &who
+            {
+                match purpose.as_str() {
+                    "invite" => eprintln!(
+                        "accepting the invite for {} to {} as {}",
+                        email.as_deref().unwrap_or("you"),
+                        org.as_deref().unwrap_or("the cluster"),
+                        role.as_deref().unwrap_or("a member")
+                    ),
+                    _ => eprintln!(
+                        "recovering {}",
+                        recovering.as_deref().unwrap_or("your account")
+                    ),
                 }
-                return Ok(());
             }
-            DeviceLoginStatus::Expired => bail!("the login expired; run `anastroctl login` again"),
+            enroll::sign_in(&session, &who, &own, &name, &info, user_name).await
         }
+        .await;
+        session.close().await;
+        let signed = result?;
+        let context = enroll::add_context(client_file, &payload.context, &payload.nodes)?;
+        let session = Session::open(client_file, Some(&context), remote::As::Device).await?;
+        let admitted = enroll::admitted(&session, &signed.user).await;
+        session.close().await;
+        admitted?;
+        println!("Signed in as this device ({}), in context {context:?}.", own.public().fmt_short());
+        return Ok(());
     }
+
+    let join = join_string(&own.public(), &name);
+    let has_nodes = remote::load_context(client_file, context).is_ok_and(|c| !c.nodes.is_empty());
+    if !has_nodes {
+        println!("{join}");
+        bail!(
+            "this client file names no cluster yet. On a signed-in device, run \
+             `anastroctl account device link` and pass its link to `anastroctl login --enroll <link>`; \
+             or add the cluster's nodes to {} and approve the line above",
+            client_file.display()
+        );
+    }
+    println!(
+        "To approve this device, run on a device that's already signed in:\n\n    \
+         anastroctl account device approve '{join}'\n\n\
+         or paste it in Settings → Devices → Approve. It shows up as {name:?} ({}). \
+         Waiting (Ctrl-C to stop)…",
+        own.public().fmt_short()
+    );
+    let session = Session::open(client_file, context, remote::As::Device).await?;
+    let deadline = tokio::time::Instant::now() + LOGIN_WAIT;
+    let result = loop {
+        match session
+            .call::<WhoAmI>(None, Method::GET, "/v1/auth/whoami", None)
+            .await
+        {
+            Ok(WhoAmI::User { name, .. }) => break Ok(name),
+            _ if tokio::time::Instant::now() >= deadline => {
+                break Err(anyhow::anyhow!(
+                    "nobody approved this device within {} minutes; run `anastroctl login` again",
+                    LOGIN_WAIT.as_secs() / 60
+                ));
+            }
+            _ => tokio::time::sleep(POLL).await,
+        }
+    };
+    if result.is_ok() {
+        let _: anyhow::Result<serde_json::Value> = session
+            .call(None, Method::PUT, "/v1/auth/devices/info", Some(&json!(info)))
+            .await;
+    }
+    session.close().await;
+    println!("Approved: this device is signed in as {}.", result?);
+    Ok(())
 }
 
-/// The context's HTTPS API, and a client for it. Plain HTTP is refused but
-/// to this machine: whoever answers chooses what we're told.
-fn https_api(api: Option<&str>, what: &str) -> anyhow::Result<(String, reqwest::Client)> {
-    let api = api.with_context(|| {
-        format!("this context has no https_api; {what} goes through the cluster's HTTPS API")
-    })?;
-    let api = api.trim_end_matches('/');
-    let url = reqwest::Url::parse(api).with_context(|| format!("https_api {api:?}"))?;
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if url.scheme() != "https" && !loopback {
-        bail!("https_api must be https:// (plain http is only allowed to localhost)");
-    }
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    Ok((api.to_owned(), http))
-}
+/// How long `anastroctl login` waits for an approval.
+const LOGIN_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// A recovery link for a cluster admin (the first, by default) who has lost
-/// every passkey and device, from the operator bundle (§18.3): a request
-/// signed with its `auth/recovery_key`, over the HTTPS API, so it works from
-/// any machine with the bundle and an identity that decrypts it.
+/// Recover a cluster admin (the first, by default) who has lost every device,
+/// from the operator bundle (§18.3): a request over iroh from its
+/// `auth/recovery_key`, signed with it, that enrolls this device for them. It
+/// works from any machine with the bundle, an identity that decrypts it and a
+/// client file naming the cluster's nodes.
 pub async fn operator_recover(
     client_file: &Path,
     context: Option<&str>,
     key: &anastro_iroh_transport::SecretKey,
     user: Option<&str>,
+    name: Option<String>,
 ) -> anyhow::Result<()> {
     let ctx = remote::load_context(client_file, context)?;
-    let (api, http) = https_api(ctx.https_api.as_deref(), "recovery")?;
+    let own = remote::device_key(client_file)?;
     let claims = serde_json::to_vec(&RecoveryClaims {
         user: user.map(str::to_owned),
         nonce: uuid::Uuid::new_v4(),
         issued_at: OffsetDateTime::now_utc().unix_timestamp(),
+        device: RecoveryDevice {
+            endpoint_id: own.public().to_string(),
+            name: name.unwrap_or_else(hostname),
+        },
     })?;
     let signature = key.sign(&[RECOVERY_CONTEXT, &claims].concat());
     let b64 = |b: &[u8]| data_encoding::BASE64URL_NOPAD.encode(b);
-    let resp = http
-        .post(format!("{api}/v1/auth/recovery"))
-        .json(&OperatorRecovery {
-            claims: b64(&claims),
-            signature: b64(&signature.to_bytes()),
-        })
-        .send()
-        .await
-        .with_context(|| format!("reaching {api}"))?;
-    let link: OperatorRecoveryLink = checked(resp).await?.json().await?;
-    eprintln!("a recovery link for {}:", link.user);
-    print_link(&link.link, link.url.as_deref(), link.expires_at)
+    let session = Session::reach(ctx.nodes, key.clone()).await?;
+    let recovered: anyhow::Result<OperatorRecovered> = session
+        .call(
+            None,
+            Method::POST,
+            "/v1/auth/recovery",
+            Some(&json!(OperatorRecovery {
+                claims: b64(&claims),
+                signature: b64(&signature.to_bytes()),
+            })),
+        )
+        .await;
+    session.close().await;
+    let recovered = recovered?;
+    if admitted(client_file, context).await {
+        println!(
+            "recovered {}: this device ({}) is theirs now",
+            recovered.user,
+            short(&recovered.device.endpoint_id)
+        );
+    } else {
+        println!(
+            "recovered {}: this device ({}) is theirs; the nodes admit it within seconds",
+            recovered.user,
+            short(&recovered.device.endpoint_id)
+        );
+    }
+    Ok(())
 }
 
 /// Whose API tokens: yours, or a service account's in the current org.
@@ -277,15 +363,6 @@ async fn admitted(client_file: &Path, context: Option<&str>) -> bool {
     ok
 }
 
-async fn checked(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
-    if resp.status().is_success() {
-        return Ok(resp);
-    }
-    let status = resp.status().as_u16();
-    let body = resp.bytes().await.unwrap_or_default();
-    bail!("{}", remote::problem(status, &body))
-}
-
 fn hostname() -> String {
     std::process::Command::new("hostname")
         .output()
@@ -319,6 +396,7 @@ pub async fn whoami(session: &Session) -> anyhow::Result<()> {
         }
         WhoAmI::Node { name } => println!("node {name}"),
         WhoAmI::Thread { id, acting_as, .. } => println!("thread {id}, acting as {acting_as}"),
+        WhoAmI::Enrollment { purpose, user, .. } => println!("a {purpose} link, for user {user}"),
     }
     Ok(())
 }
@@ -358,42 +436,19 @@ pub async fn list_devices(session: &Session) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Approve a device by its join string (`anastroctl login`'s) or endpoint
+/// ID, as one of yours (§18.3). A sensitive action.
 pub async fn approve(
     session: &Session,
-    code: &str,
+    join: &str,
+    name: Option<&str>,
     expires_in_days: Option<u16>,
 ) -> anyhow::Result<()> {
-    let body = json!({ "code": code, "expires_in_days": expires_in_days });
-    let device: Device = session
-        .call(
-            None,
-            Method::POST,
-            "/v1/auth/device-logins/approve",
-            Some(&body),
-        )
-        .await?;
-    let about = device::describe(&device.info);
-    let about = if about.is_empty() {
-        String::new()
-    } else {
-        format!(", {about}")
-    };
-    println!(
-        "approved {:?} ({}{about}). If that isn't the device you expected, revoke it: anastroctl account device revoke {}",
-        device.name,
-        short(&device.endpoint_id),
-        short(&device.endpoint_id)
-    );
-    Ok(())
-}
-
-/// Enroll another device's public key over this device's signed-in connection.
-pub async fn enroll(
-    session: &Session,
-    endpoint_id: anastro_iroh_transport::EndpointId,
-    name: &str,
-    expires_in_days: Option<u16>,
-) -> anyhow::Result<()> {
+    let (endpoint_id, suggested) = parse_join(join)?;
+    let name = name
+        .map(str::to_owned)
+        .or(suggested)
+        .unwrap_or_else(|| "device".to_owned());
     let enrolled: EnrolledDevice = session
         .call(
             None,
@@ -408,8 +463,10 @@ pub async fn enroll(
         )
         .await?;
     println!(
-        "enrolled {:?} ({})",
-        enrolled.device.name, enrolled.device.endpoint_id
+        "approved {:?} ({}). If that isn't the device you expected, revoke it: anastroctl account device revoke {}",
+        enrolled.device.name,
+        short(&enrolled.device.endpoint_id),
+        short(&enrolled.device.endpoint_id)
     );
     Ok(())
 }
@@ -718,15 +775,28 @@ pub async fn unlink_identity(session: &Session, id: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// How to hand someone a link: the full URL with a UI hostname, else the
-/// path on the UI.
-fn print_link(link: &str, url: Option<&str>, expires_at: OffsetDateTime) -> anyhow::Result<()> {
-    match url {
-        Some(url) => println!("{url}"),
-        None => println!("{link}  (on the web UI: no [api] ui_hostname is set)"),
+/// A link for `key` to the cluster `session` reaches (§18.3): its nodes, as
+/// this client reaches them, with the cluster's relays where it has none.
+fn link_for(session: &Session, key: &SecretKey, cluster: &[ClientNode]) -> anyhow::Result<String> {
+    let nodes = phone_nodes(&session.context().nodes, cluster);
+    if !nodes
+        .iter()
+        .any(|n| n.relay.is_some() || !n.addrs.is_empty())
+    {
+        bail!("neither this context nor the cluster names a relay or address to reach a node by");
     }
+    let name = match session.context().name.as_str() {
+        "" => "cluster",
+        n => n,
+    };
+    Ok(phone::Payload::new(key, name, nodes).link())
+}
+
+fn print_link(link: &str, expires_at: OffsetDateTime) -> anyhow::Result<()> {
+    println!("{link}");
     eprintln!(
-        "single-use, until {}; send it privately: whoever opens it gets the account",
+        "single-use, until {}; send it privately: whoever opens it gets the account. \
+         It opens in the Anastro app, or: anastroctl login --enroll '<link>'",
         expires_at.format(&Rfc3339)?
     );
     Ok(())
@@ -742,23 +812,23 @@ pub async fn invite(
     project_role: Option<&str>,
 ) -> anyhow::Result<()> {
     let org = crate::orgs::org(session, org_flag).await?;
+    let key = SecretKey::generate();
     let invite: Invite = session
         .call(
             None,
             Method::POST,
             &format!("/v1/orgs/{}/invites", org.id),
-            Some(&json!({ "email": email, "role": role, "project": project, "project_role": project_role })),
+            Some(&json!({
+                "email": email, "role": role, "project": project, "project_role": project_role,
+                "endpoint_id": key.public().to_string(),
+            })),
         )
         .await?;
     eprintln!(
         "invited {} to {} as {}",
         invite.email, org.name, invite.role
     );
-    print_link(
-        invite.link.as_deref().unwrap_or_default(),
-        invite.url.as_deref(),
-        invite.expires_at,
-    )
+    print_link(&link_for(session, &key, &invite.nodes)?, invite.expires_at)
 }
 
 pub async fn list_invites(session: &Session, org_flag: Option<&str>) -> anyhow::Result<()> {
@@ -802,17 +872,24 @@ pub async fn revoke_invite(
     Ok(())
 }
 
-/// A recovery link for a user who lost every passkey and device (§18.3).
+/// A recovery link for a user who lost every device (§18.3).
 pub async fn recover(session: &Session, user: &str) -> anyhow::Result<()> {
+    let key = SecretKey::generate();
     let link: RecoveryLink = session
         .call(
             None,
             Method::POST,
             &format!("/v1/users/{user}/recovery-links"),
-            None,
+            Some(&json!({ "endpoint_id": key.public().to_string() })),
         )
         .await?;
-    print_link(&link.link, link.url.as_deref(), link.expires_at)
+    print_link(&link_for(session, &key, &link.nodes)?, link.expires_at)
+}
+
+/// A sign-in link for a new device of yours (§15.7): a pairing key enrolled
+/// for ten minutes, for `anastroctl login --enroll`, the desktop app or a phone.
+pub async fn device_link(session: &Session, context: &str, name: &str) -> anyhow::Result<()> {
+    connect_phone(session, context, name, true).await
 }
 
 pub async fn nodes(session: &Session) -> anyhow::Result<()> {
@@ -836,4 +913,21 @@ fn short(endpoint_id: &str) -> String {
         .parse::<EndpointId>()
         .map(|id| id.fmt_short().to_string())
         .unwrap_or_else(|_| endpoint_id.chars().take(10).collect())
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn join_strings_carry_the_key_and_name() {
+        let id = SecretKey::generate().public();
+        let join = join_string(&id, "Frank's laptop");
+        assert!(join.starts_with("anastro-device:"));
+        assert_eq!(parse_join(&join).unwrap(), (id, Some("Frank's laptop".into())));
+        assert_eq!(parse_join(&format!("  {id}\n")).unwrap(), (id, None));
+        assert_eq!(parse_join(&format!("anastro-device:{id}?name=")).unwrap(), (id, None));
+        assert!(parse_join("anastro-device:nope").is_err());
+        assert!(parse_join("KQ7-4MZ").is_err());
+    }
 }

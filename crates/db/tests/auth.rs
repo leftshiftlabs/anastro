@@ -1,7 +1,6 @@
 //! Needs Postgres: `just db-up`, then DATABASE_URL (set by `just test`).
 
-use anastro_db::admission::Source;
-use anastro_db::auth::{self, Approve, Identity, LoginStatus, StartLogin};
+use anastro_db::auth::{self, Identity};
 use anastro_db::{Db, PgPool};
 use time::{Duration, OffsetDateTime};
 
@@ -59,43 +58,20 @@ async fn nodes_register_and_rekey(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn device_login_approve_and_revoke(pool: PgPool) {
+async fn devices_are_approved_by_key_and_revoked(pool: PgPool) {
     let db = Db::from(pool.clone());
     auth::bootstrap_admin(&db, "admin", "laptop").await.unwrap();
     let (user, _) = admin(auth::identify(&db, "laptop").await.unwrap());
-
-    let StartLogin::Started { id, code, .. } =
-        auth::start_device_login(&db, "phone", "my phone", &phone_info(), Source::new("test"))
-            .await
-            .unwrap()
-    else {
-        panic!("login not started");
-    };
-    assert_eq!(
-        auth::device_login_status(&db, id).await.unwrap(),
-        LoginStatus::Pending
-    );
     assert_eq!(auth::identify(&db, "phone").await.unwrap(), None);
 
-    assert_eq!(
-        auth::approve_device_login(&db, "ZZZ-ZZZ", user, None)
+    assert!(
+        auth::enroll_device(&db, user, "phone", "my phone", None, false, &phone_info())
             .await
-            .unwrap(),
-        Approve::NotFound
-    );
-    assert_eq!(
-        auth::approve_device_login(&db, &code.to_lowercase(), user, None)
-            .await
-            .unwrap(),
-        Approve::Approved {
-            endpoint_id: "phone".into(),
-            name: "my phone".into(),
-            info: phone_info(),
-        }
+            .unwrap()
     );
     let devices = auth::list_devices(&db, user).await.unwrap();
     let phone = devices.iter().find(|d| d.endpoint_id == "phone").unwrap();
-    assert_eq!(phone.info, phone_info(), "the login's info carries over");
+    assert_eq!(phone.info, phone_info(), "the approval's info carries over");
     let laptop = devices.iter().find(|d| d.endpoint_id == "laptop").unwrap();
     assert_eq!(laptop.info, none());
 
@@ -111,32 +87,12 @@ async fn device_login_approve_and_revoke(pool: PgPool) {
             .unwrap(),
         "only its user's"
     );
-    let devices = auth::list_devices(&db, user).await.unwrap();
-    assert_eq!(
-        devices
-            .iter()
-            .find(|d| d.endpoint_id == "phone")
-            .unwrap()
-            .info,
-        newer
-    );
-    assert_eq!(
-        auth::approve_device_login(&db, &code, user, None)
-            .await
-            .unwrap(),
-        Approve::NotFound,
-        "codes are single-use"
-    );
-    assert_eq!(
-        auth::device_login_status(&db, id).await.unwrap(),
-        LoginStatus::Approved
-    );
     assert_eq!(admin(auth::identify(&db, "phone").await.unwrap()).0, user);
-    assert_eq!(
-        auth::start_device_login(&db, "phone", "again", &none(), Source::new("test"))
+    assert!(
+        !auth::enroll_device(&db, user, "phone", "again", None, false, &none())
             .await
             .unwrap(),
-        StartLogin::AlreadyEnrolled
+        "a key is enrolled once"
     );
 
     let stranger = uuid::Uuid::now_v7();
@@ -145,11 +101,10 @@ async fn device_login_approve_and_revoke(pool: PgPool) {
     assert!(!auth::revoke_device(&db, user, "phone").await.unwrap());
     assert_eq!(auth::identify(&db, "phone").await.unwrap(), None);
     assert_eq!(enrolled(&db).await, ["laptop"]);
-    assert_eq!(
-        auth::start_device_login(&db, "phone", "again", &none(), Source::new("test"))
+    assert!(
+        !auth::enroll_device(&db, user, "phone", "again", None, false, &none())
             .await
             .unwrap(),
-        StartLogin::AlreadyEnrolled,
         "a revoked key stays revoked; the device makes a new one"
     );
 }
@@ -158,12 +113,6 @@ async fn device_login_approve_and_revoke(pool: PgPool) {
 async fn node_keys_cannot_become_devices(pool: PgPool) {
     let db = Db::from(pool.clone());
     auth::register_node(&db, "cp1", "node-a").await.unwrap();
-    assert_eq!(
-        auth::start_device_login(&db, "node-a", "sneaky", &none(), Source::new("test"))
-            .await
-            .unwrap(),
-        StartLogin::AlreadyEnrolled
-    );
     assert!(!auth::bootstrap_admin(&db, "admin", "node-a").await.unwrap());
     let (users,): (i64,) = sqlx::query_as("select count(*) from auth.users")
         .fetch_one(&pool)
@@ -194,92 +143,4 @@ async fn expired_devices_and_disabled_users_are_inactive(pool: PgPool) {
         .unwrap();
     assert_eq!(auth::identify(&db, "laptop").await.unwrap(), None);
     assert!(enrolled(&db).await.is_empty());
-}
-
-#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn pending_logins_are_capped(pool: PgPool) {
-    let db = Db::from(pool.clone());
-    let mut starts = Vec::new();
-    for i in 0..auth::MAX_PENDING_LOGINS + 20 {
-        let db = db.clone();
-        starts.push(tokio::spawn(async move {
-            auth::start_device_login(
-                &db,
-                &format!("dev-{i}"),
-                "d",
-                &none(),
-                Source::new(format!("source-{i}")),
-            )
-            .await
-            .unwrap()
-        }));
-    }
-    let mut admitted = 0;
-    for start in starts {
-        admitted += matches!(start.await.unwrap(), StartLogin::Started { .. }) as i64;
-    }
-    assert_eq!(admitted, auth::MAX_PENDING_LOGINS);
-    let (stored,): (i64,) = sqlx::query_as(
-        "select count(*) from auth.device_logins where approved_at is null and expires_at > now()",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(stored, auth::MAX_PENDING_LOGINS);
-
-    sqlx::query("update auth.device_logins set expires_at = now() - interval '1 second'")
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(matches!(
-        auth::start_device_login(&db, "one-more", "d", &none(), Source::new("last"))
-            .await
-            .unwrap(),
-        StartLogin::Started { .. }
-    ));
-}
-
-#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn device_login_source_and_identifier_limits_allow_other_clients(pool: PgPool) {
-    let db = Db::from(pool);
-    let source = Source::new("office");
-    for i in 0..auth::MAX_PENDING_LOGINS_PER_SOURCE {
-        assert!(matches!(
-            auth::start_device_login(&db, &format!("office-{i}"), "d", &none(), source)
-                .await
-                .unwrap(),
-            StartLogin::Started { .. }
-        ));
-    }
-    assert_eq!(
-        auth::start_device_login(&db, "office-extra", "d", &none(), source)
-            .await
-            .unwrap(),
-        StartLogin::TooMany
-    );
-    assert!(matches!(
-        auth::start_device_login(&db, "home", "d", &none(), Source::new("home"))
-            .await
-            .unwrap(),
-        StartLogin::Started { .. }
-    ));
-
-    assert!(matches!(
-        auth::start_device_login(&db, "repeated", "d", &none(), Source::new("a"))
-            .await
-            .unwrap(),
-        StartLogin::Started { .. }
-    ));
-    assert!(matches!(
-        auth::start_device_login(&db, "repeated", "d", &none(), Source::new("b"))
-            .await
-            .unwrap(),
-        StartLogin::Started { .. }
-    ));
-    assert_eq!(
-        auth::start_device_login(&db, "repeated", "d", &none(), Source::new("c"))
-            .await
-            .unwrap(),
-        StartLogin::TooMany
-    );
 }

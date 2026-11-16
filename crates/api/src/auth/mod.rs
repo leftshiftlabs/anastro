@@ -116,6 +116,11 @@ pub enum Principal {
     },
     /// The agents sidecar on this node, over the socket only it can reach (§14.9).
     Agents,
+    /// An invite's or recovery link's key (§18.3): it says what it's for and
+    /// redeems itself, and nothing else.
+    Enrollment {
+        id: Uuid,
+    },
 }
 
 impl From<Identity> for Principal {
@@ -138,6 +143,7 @@ impl From<Identity> for Principal {
             // and `dwfs/1`, which check it themselves; it holds no role on
             // these APIs.
             Identity::Host { .. } => Self::Anonymous,
+            Identity::Enrollment { id } => Self::Enrollment { id },
         }
     }
 }
@@ -183,6 +189,7 @@ impl Principal {
             Self::Runner { endpoint } => format!("runner:{endpoint}"),
             Self::Thread { id, .. } => format!("thread:{id}"),
             Self::Agents => "agents".into(),
+            Self::Enrollment { id } => format!("enrollment:{id}"),
         }
     }
 
@@ -228,6 +235,7 @@ impl Principal {
             Self::Runner { .. } => Some("runner_key"),
             Self::Thread { .. } => Some("thread_token"),
             Self::Agents => Some("agents_socket"),
+            Self::Enrollment { .. } => Some("enrollment_key"),
         }
     }
 }
@@ -452,9 +460,15 @@ async fn authorize(
     };
 
     // A pairing key (a phone's QR code, §15.7) only says who it is and
-    // replaces itself with the phone's own key, on every API.
-    let verdict = if principal.credential() == Some("pairing_key")
-        && !PAIRING_OPERATIONS.contains(&op.id.as_str())
+    // replaces itself with the phone's own key, on every API. An invite's or
+    // recovery link's key only says what it's for and redeems itself, and
+    // the bundle's recovery key only recovers an admin (§18.3).
+    let recovery_key = peer.is_some() && peer == gate.web.recovery_key;
+    let verdict = if (principal.credential() == Some("pairing_key")
+        && !PAIRING_OPERATIONS.contains(&op.id.as_str()))
+        || (matches!(principal, Principal::Enrollment { .. })
+            && !ENROLLMENT_OPERATIONS.contains(&op.id.as_str()))
+        || (recovery_key && !RECOVERY_OPERATIONS.contains(&op.id.as_str()))
     {
         policy::Verdict::Deny
     } else {
@@ -502,6 +516,8 @@ async fn authorize(
 
 /// What a pairing key may do.
 const PAIRING_OPERATIONS: &[&str] = &["whoami", "replace_device"];
+const ENROLLMENT_OPERATIONS: &[&str] = &["whoami", "redeem_enrollment"];
+const RECOVERY_OPERATIONS: &[&str] = &["whoami", "operator_recovery"];
 
 /// Who is calling: a thread's or a service account's bearer token if there is
 /// one, else the iroh peer, else a web session's cookie. Other bearer tokens

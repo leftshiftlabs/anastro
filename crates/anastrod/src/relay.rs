@@ -33,10 +33,19 @@ pub struct Args {
     /// it has registered (§11.4).
     #[arg(long, env = "ANASTRO_RELAY_NODES")]
     nodes: Option<PathBuf>,
+
+    /// The operator bundle's recovery key, as machined renders it: allowed
+    /// too, for `anastroctl cluster recover` (§18.3).
+    #[arg(long, env = "ANASTRO_RELAY_RECOVERY")]
+    recovery: Option<PathBuf>,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let allowed = Enrolled::watch_file(args.enrolled);
+    let allowed = match args.recovery {
+        Some(path) => allowed.union(Enrolled::watch_file(path)),
+        None => allowed,
+    };
     let operators = args
         .operators
         .map(Enrolled::watch_file)

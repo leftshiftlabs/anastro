@@ -194,7 +194,6 @@ write_client() {
   {
     echo 'current = "kvm"'
     echo '[contexts.kvm]'
-    echo 'https_api = "http://127.0.0.1:8451"'
     echo 'nodes = ['
     for node in "${nodes[@]}"; do
       id=$(node_id "$node") || continue

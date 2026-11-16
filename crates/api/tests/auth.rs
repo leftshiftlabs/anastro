@@ -126,7 +126,7 @@ async fn callers_get_what_their_roles_allow(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
-async fn new_device_login_approval_and_revocation(pool: PgPool) {
+async fn approving_a_device_by_its_key_and_revoking_it(pool: PgPool) {
     let db = Db::from(pool.clone());
     let laptop = key();
     let phone = key();
@@ -135,55 +135,32 @@ async fn new_device_login_approval_and_revocation(pool: PgPool) {
         .unwrap();
     let api = Api::new(pool.clone());
 
-    let start =
-        |endpoint_id: String, name: &str| json!({ "endpoint_id": endpoint_id, "name": name });
-    let (status, _) = api
-        .call(
-            Method::POST,
-            "/v1/auth/device-logins",
-            None,
-            Some(start("nope".into(), "x")),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = api
-        .call(
-            Method::POST,
-            "/v1/auth/device-logins",
-            None,
-            Some(start(phone.to_string(), " ")),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = api
-        .call(
-            Method::POST,
-            "/v1/auth/device-logins",
-            None,
-            Some(start(laptop.to_string(), "again")),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    // Nothing takes a login from a device nobody knows: no codes, no HTTPS.
+    for path in ["/v1/auth/device-logins", "/v1/auth/device-logins/approve"] {
+        let (status, _) = api
+            .call(
+                Method::POST,
+                path,
+                None,
+                Some(json!({ "endpoint_id": phone.to_string(), "name": "phone" })),
+            )
+            .await;
+        assert!(!status.is_success(), "{path}: {status}");
+    }
+    assert_eq!(
+        api.get("/v1/auth/whoami", Some(phone)).await.1["kind"],
+        "anonymous"
+    );
 
-    let (status, login) = api
-        .call(
-            Method::POST,
-            "/v1/auth/device-logins",
-            None,
-            Some(start(phone.to_string(), "phone")),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let poll = format!("/v1/auth/device-logins/{}", login["id"].as_str().unwrap());
-    assert_eq!(api.get(&poll, None).await.1["status"], "pending");
-
-    let approve = json!({ "code": login["code"] });
+    let approve = |endpoint_id: String, name: &str| {
+        json!({ "endpoint_id": endpoint_id, "name": name, "pairing": false })
+    };
     let (status, _) = api
         .call(
             Method::POST,
-            "/v1/auth/device-logins/approve",
+            "/v1/auth/devices",
             None,
-            Some(approve.clone()),
+            Some(approve(phone.to_string(), "phone")),
         )
         .await;
     assert_eq!(
@@ -191,17 +168,26 @@ async fn new_device_login_approval_and_revocation(pool: PgPool) {
         StatusCode::UNAUTHORIZED,
         "approving needs a signed-in user"
     );
-    let (status, device) = api
+    for (body, expected) in [
+        (approve("nope".into(), "x"), StatusCode::BAD_REQUEST),
+        (approve(phone.to_string(), " "), StatusCode::BAD_REQUEST),
+        (approve(laptop.to_string(), "again"), StatusCode::CONFLICT),
+    ] {
+        let (status, _) = api
+            .call(Method::POST, "/v1/auth/devices", Some(laptop), Some(body))
+            .await;
+        assert_eq!(status, expected);
+    }
+    let (status, enrolled) = api
         .call(
             Method::POST,
-            "/v1/auth/device-logins/approve",
+            "/v1/auth/devices",
             Some(laptop),
-            Some(approve.clone()),
+            Some(approve(phone.to_string(), "phone")),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(device["name"], "phone");
-    assert_eq!(api.get(&poll, None).await.1["status"], "approved");
+    assert_eq!(status, StatusCode::CREATED, "{enrolled}");
+    assert_eq!(enrolled["device"]["name"], "phone");
 
     let (_, me) = api.get("/v1/auth/whoami", Some(phone)).await;
     assert_eq!(me["kind"], "user");
@@ -238,8 +224,8 @@ async fn new_device_login_approval_and_revocation(pool: PgPool) {
     assert_eq!(count_events(&pool, "device.revoked").await, 1);
     assert_eq!(
         count_events(&pool, "audit.request").await,
-        3,
-        "approve + two revokes"
+        6,
+        "four approvals tried + two revokes"
     );
 }
 
@@ -262,50 +248,23 @@ async fn devices_say_what_they_are(pool: PgPool) {
             .clone()
     };
 
-    let login =
+    let approve =
         |info: Value| json!({ "endpoint_id": phone.to_string(), "name": "phone", "info": info });
-    let (status, _) = api
-        .call(
-            Method::POST,
-            "/v1/auth/device-logins",
-            None,
-            Some(login(json!({ "hostname": "x".repeat(129) }))),
-        )
-        .await;
+    let post = |body: Value| api.call(Method::POST, "/v1/auth/devices", Some(laptop), Some(body));
+    let (status, _) = post(approve(json!({ "hostname": "x".repeat(129) }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = api
-        .call(
-            Method::POST,
-            "/v1/auth/device-logins",
-            None,
-            Some(login(json!({ "kind": "toaster" }))),
-        )
-        .await;
+    let (status, _) = post(approve(json!({ "kind": "toaster" }))).await;
     assert!(status.is_client_error(), "{status}");
-    let (status, started) = api
-        .call(
-            Method::POST,
-            "/v1/auth/device-logins",
-            None,
-            Some(login(json!({
-                "kind": "phone",
-                "os": "ios",
-                "os_version": " 26.1 ",
-                "model": "iPhone17,1",
-                "hostname": "",
-            }))),
-        )
-        .await;
+    let (status, enrolled) = post(approve(json!({
+        "kind": "phone",
+        "os": "ios",
+        "os_version": " 26.1 ",
+        "model": "iPhone17,1",
+        "hostname": "",
+    })))
+    .await;
     assert_eq!(status, StatusCode::CREATED);
-    let (status, device) = api
-        .call(
-            Method::POST,
-            "/v1/auth/device-logins/approve",
-            Some(laptop),
-            Some(json!({ "code": started["code"] })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    let device = &enrolled["device"];
     assert_eq!(device["info"]["kind"], "phone", "the approver sees it");
     assert_eq!(device["info"]["os_version"], "26.1");
     assert_eq!(device["info"]["hostname"], Value::Null);
@@ -659,4 +618,156 @@ async fn operator_keys_only_drain_nodes(pool: PgPool) {
         api.get("/v1/hosts", Some(key())).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// Invites and recovery links (§18.3) carry a key the issuer's client made;
+/// the cluster admits that key only to say what it's for and to redeem itself,
+/// once, enrolling the holder's own device key.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
+    let db = Db::from(pool.clone());
+    let laptop = key();
+    anastro_db::auth::bootstrap_admin(&db, "admin", &laptop.to_string())
+        .await
+        .unwrap();
+    let api = Api::new(pool.clone());
+    let (_, me) = api.get("/v1/auth/whoami", Some(laptop)).await;
+    let admin: uuid::Uuid = me["id"].as_str().unwrap().parse().unwrap();
+    let anastro_db::orgs::Created::Created(acme) = anastro_db::orgs::create_org(&db, "acme", admin)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    anastro_db::orgs::create_project(&db, acme.id, "api", None, Some(admin), "test")
+        .await
+        .unwrap();
+    let post = |who: EndpointId, path: &str, body: Value| {
+        let path = path.to_owned();
+        let api = &api;
+        async move { api.call(Method::POST, &path, Some(who), Some(body)).await }
+    };
+    let invite = |endpoint_id: String| {
+        json!({ "email": "Dana@Example.com", "project": "api", "endpoint_id": endpoint_id })
+    };
+
+    // The link's key: an endpoint ID nobody has.
+    assert_eq!(
+        post(laptop, "/v1/orgs/acme/invites", invite("nope".into())).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(laptop, "/v1/orgs/acme/invites", invite(laptop.to_string())).await.0,
+        StatusCode::CONFLICT
+    );
+    let ticket = key();
+    let (status, created) = post(laptop, "/v1/orgs/acme/invites", invite(ticket.to_string())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["email"], "dana@example.com");
+    assert!(created["nodes"].is_array() || created["nodes"].is_null());
+    assert_eq!(
+        anastro_db::auth::identities(&db).await.unwrap()[&ticket.to_string()],
+        anastro_db::auth::Identity::Enrollment {
+            id: created["id"].as_str().unwrap().parse().unwrap()
+        },
+        "relays and nodes admit the link's key"
+    );
+
+    // It says what it's for, and does nothing else.
+    let (_, what) = api.get("/v1/auth/whoami", Some(ticket)).await;
+    assert_eq!(
+        (&what["kind"], &what["purpose"], &what["email"], &what["org"]),
+        (
+            &json!("enrollment"),
+            &json!("invite"),
+            &json!("dana@example.com"),
+            &json!("acme")
+        )
+    );
+    assert_eq!(api.get("/v1/orgs", Some(ticket)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        api.get("/v1/auth/methods", Some(ticket)).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Redeemed for the invitee's own key, which can't be someone's already.
+    let redeem = |endpoint_id: String| {
+        json!({ "endpoint_id": endpoint_id, "name": "dana's laptop", "user_name": "dana" })
+    };
+    assert_eq!(
+        post(ticket, "/v1/auth/enrollments/redeem", redeem(laptop.to_string())).await.0,
+        StatusCode::CONFLICT
+    );
+    let dana = key();
+    let (status, device) =
+        post(ticket, "/v1/auth/enrollments/redeem", redeem(dana.to_string())).await;
+    assert_eq!(status, StatusCode::CREATED, "{device}");
+    let (_, me) = api.get("/v1/auth/whoami", Some(dana)).await;
+    assert_eq!((&me["kind"], &me["name"]), (&json!("user"), &json!("dana")));
+    let (_, orgs) = api.get("/v1/orgs", Some(dana)).await;
+    assert!(orgs.to_string().contains("acme"), "{orgs}");
+
+    // Once: the spent key is nobody, and it's gone from the enrolled set.
+    assert_eq!(
+        api.get("/v1/auth/whoami", Some(ticket)).await.1["kind"],
+        "anonymous"
+    );
+    assert_eq!(
+        post(ticket, "/v1/auth/enrollments/redeem", redeem(key().to_string())).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        !anastro_db::auth::identities(&db)
+            .await
+            .unwrap()
+            .contains_key(&ticket.to_string())
+    );
+
+    // An expired link's key is nobody either.
+    let late = key();
+    let (status, _) = post(
+        laptop,
+        "/v1/orgs/acme/invites",
+        json!({ "email": "eve@example.com", "endpoint_id": late.to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    sqlx::query("update auth.enrollments set expires_at = now() - interval '1 second' where endpoint_id = $1")
+        .bind(late.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(api.get("/v1/auth/whoami", Some(late)).await.1["kind"], "anonymous");
+    assert_eq!(
+        post(late, "/v1/auth/enrollments/redeem", redeem(key().to_string())).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // A recovery link, only from a cluster admin, adds a device to its user.
+    let link = key();
+    let body = json!({ "endpoint_id": link.to_string() });
+    assert_eq!(
+        post(dana, "/v1/users/admin/recovery-links", body.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, issued) = post(laptop, "/v1/users/dana/recovery-links", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let (_, what) = api.get("/v1/auth/whoami", Some(link)).await;
+    assert_eq!(
+        (&what["purpose"], &what["user_name"]),
+        (&json!("recovery"), &json!("dana"))
+    );
+    let phone = key();
+    let (status, _) = post(
+        link,
+        "/v1/auth/enrollments/redeem",
+        json!({ "endpoint_id": phone.to_string(), "name": "phone" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(api.get("/v1/auth/whoami", Some(phone)).await.1["name"], "dana");
+    assert_eq!(api.get("/v1/auth/whoami", Some(dana)).await.1["name"], "dana");
+
+    assert_eq!(count_events(&pool, "org.invite.accepted").await, 1);
+    assert_eq!(count_events(&pool, "user.recovered").await, 1);
 }

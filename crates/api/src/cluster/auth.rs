@@ -1,11 +1,11 @@
-//! Identity endpoints: who am I, device login and approval (§18.3).
+//! Identity endpoints: who am I, and devices: approving one by its key,
+//! replacing, revoking (§18.3).
 
 use anastro_api_types::{
-    ApproveDevice, ClientNode, Device, DeviceInfo, DeviceLogin, DeviceLoginState,
-    DeviceLoginStatus, EnrollDevice, EnrolledDevice, Problem, ReplaceDevice, SignedConfig,
-    StartDeviceLogin, WhoAmI,
+    ClientNode, Device, DeviceInfo, EnrollDevice, EnrolledDevice, Problem, ReplaceDevice,
+    SignedConfig, WhoAmI,
 };
-use anastro_db::auth::{self, Approve, LoginStatus, Replace, StartLogin};
+use anastro_db::auth::{self, Replace};
 use anastro_iroh_transport::EndpointId;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -15,15 +15,11 @@ use uuid::Uuid;
 
 use super::db;
 use crate::auth::Principal;
-use crate::auth::admission::FlowSource;
 use crate::{ApiError, AppState};
 
 pub fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(whoami))
-        .routes(routes!(start_device_login))
-        .routes(routes!(device_login_status))
-        .routes(routes!(approve_device_login))
         .routes(routes!(list_devices, enroll_device))
         .routes(routes!(replace_device))
         .routes(routes!(update_device_info))
@@ -87,144 +83,30 @@ async fn whoami(
         Principal::Operator { .. } | Principal::Runner { .. } | Principal::Agents => {
             WhoAmI::Anonymous
         }
+        Principal::Enrollment { id } => match enrollment(&state, id).await {
+            Some(e) => e,
+            None => WhoAmI::Anonymous,
+        },
     })
 }
 
-/// Ask for a new device key to be approved. Unauthenticated: the request grants
-/// nothing until a signed-in user approves its code.
-#[utoipa::path(
-    post,
-    path = "/v1/auth/device-logins",
-    tag = "auth",
-    operation_id = "start_device_login",
-    extensions(("x-roles" = json!(["public"]))),
-    request_body = StartDeviceLogin,
-    responses(
-        (status = 201, body = DeviceLogin),
-        (status = 400, body = Problem),
-        (status = 409, description = "The key is already enrolled", body = Problem),
-        (status = 429, description = "Too many pending logins", body = Problem),
-    )
-)]
-async fn start_device_login(
-    State(state): State<AppState>,
-    Extension(source): Extension<FlowSource>,
-    Json(req): Json<StartDeviceLogin>,
-) -> Result<(StatusCode, Json<DeviceLogin>), ApiError> {
-    let endpoint_id: EndpointId = req.endpoint_id.parse().map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "endpoint_id is not an iroh endpoint ID",
-        )
-    })?;
-    let name = device_name(&req.name)?;
-    let info = device_info(req.info)?;
-    match auth::start_device_login(
-        db(&state)?,
-        &endpoint_id.to_string(),
-        name,
-        &to_json(&info),
-        source.0,
-    )
-    .await?
-    {
-        StartLogin::Started {
-            id,
-            code,
-            expires_at,
-        } => Ok((
-            StatusCode::CREATED,
-            Json(DeviceLogin {
-                id,
-                code,
-                expires_at,
-            }),
-        )),
-        StartLogin::AlreadyEnrolled => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "this key is already enrolled; generate a new device key",
-        )),
-        StartLogin::TooMany => Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many pending device logins; try again later",
-        )),
-    }
-}
-
-#[utoipa::path(
-    get,
-    path = "/v1/auth/device-logins/{id}",
-    tag = "auth",
-    operation_id = "device_login_status",
-    extensions(("x-roles" = json!(["public"]))),
-    params(("id" = Uuid, Path)),
-    responses((status = 200, body = DeviceLoginState))
-)]
-async fn device_login_status(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<DeviceLoginState>, ApiError> {
-    let status = match auth::device_login_status(db(&state)?, id).await? {
-        LoginStatus::Pending => DeviceLoginStatus::Pending,
-        LoginStatus::Approved => DeviceLoginStatus::Approved,
-        LoginStatus::Expired => DeviceLoginStatus::Expired,
-    };
-    Ok(Json(DeviceLoginState { status }))
-}
-
-/// Approve a pending device login by its code, as one of your own devices.
-/// From a web session, a sensitive action: it needs a recent passkey or OIDC
-/// sign-in (§18.2).
-#[utoipa::path(
-    post,
-    path = "/v1/auth/device-logins/approve",
-    tag = "auth",
-    operation_id = "approve_device_login",
-    extensions(("x-roles" = json!(["authenticated"]))),
-    request_body = ApproveDevice,
-    responses(
-        (status = 200, body = Device),
-        (status = 404, description = "No pending login with that code", body = Problem),
-        (status = 409, body = Problem),
-    )
-)]
-async fn approve_device_login(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-    Json(req): Json<ApproveDevice>,
-) -> Result<Json<Device>, ApiError> {
-    let Principal::User { id: user, .. } = principal else {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "only users approve devices",
-        ));
-    };
-    let expires_at = req
-        .expires_in_days
-        .map(|d| time::OffsetDateTime::now_utc() + time::Duration::days(d.into()));
-    match auth::approve_device_login(db(&state)?, &req.code, user, expires_at).await? {
-        Approve::Approved {
-            endpoint_id,
-            name,
-            info,
-        } => Ok(Json(Device {
-            endpoint_id,
-            name,
-            approved_at: time::OffsetDateTime::now_utc(),
-            expires_at,
-            revoked_at: None,
-            current: false,
-            info: from_json(info),
-        })),
-        Approve::NotFound => Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "no pending device login with that code",
-        )),
-        Approve::AlreadyEnrolled => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "that key is already enrolled",
-        )),
-    }
+/// What an invite's or recovery link's key is for, while it's live.
+async fn enrollment(state: &AppState, id: Uuid) -> Option<WhoAmI> {
+    let e = anastro_db::enrollments::get(state.db.as_ref()?, id)
+        .await
+        .ok()
+        .flatten()?;
+    Some(WhoAmI::Enrollment {
+        purpose: e.kind,
+        user: e.user_id,
+        user_name: e.user_name,
+        email: e.email,
+        org: e.org_name,
+        role: e.org_role,
+        project: e.project_name,
+        project_role: e.project_role,
+        expires_at: e.expires_at,
+    })
 }
 
 /// Your devices, including revoked and expired ones.
@@ -324,16 +206,7 @@ async fn enroll_device(
             "that key is already enrolled",
         ));
     }
-    let relays = control_plane_relays(&state);
-    let nodes = auth::list_nodes(db)
-        .await?
-        .into_iter()
-        .map(|n| ClientNode {
-            relay: relays.get(&n.name).cloned(),
-            name: n.name,
-            node_id: n.endpoint_id,
-        })
-        .collect();
+    let nodes = client_nodes(&state).await?;
     Ok((
         StatusCode::CREATED,
         Json(EnrolledDevice {
@@ -471,6 +344,21 @@ async fn update_device_info(
     }
 }
 
+/// The control-plane nodes a new device reaches, by their relays, for its
+/// client file or a link (§5.5).
+pub(crate) async fn client_nodes(state: &AppState) -> Result<Vec<ClientNode>, ApiError> {
+    let relays = control_plane_relays(state);
+    Ok(auth::list_nodes(db(state)?)
+        .await?
+        .into_iter()
+        .map(|n| ClientNode {
+            relay: relays.get(&n.name).cloned(),
+            name: n.name,
+            node_id: n.endpoint_id,
+        })
+        .collect())
+}
+
 /// The control-plane nodes' relays, from this node's signed config
 /// (`iroh.control_plane_relays`); none when `apid` wasn't told where it is.
 fn control_plane_relays(state: &AppState) -> std::collections::BTreeMap<String, String> {
@@ -528,7 +416,7 @@ async fn revoke_device(
 
 /// A device's own description, trimmed: each field at most 128 printable
 /// characters, and empty ones dropped.
-fn device_info(info: DeviceInfo) -> Result<DeviceInfo, ApiError> {
+pub(crate) fn device_info(info: DeviceInfo) -> Result<DeviceInfo, ApiError> {
     let field = |value: Option<String>, what: &str| -> Result<Option<String>, ApiError> {
         let Some(value) = value else { return Ok(None) };
         let value = value.trim();
@@ -551,16 +439,16 @@ fn device_info(info: DeviceInfo) -> Result<DeviceInfo, ApiError> {
     })
 }
 
-fn to_json(info: &DeviceInfo) -> serde_json::Value {
+pub(crate) fn to_json(info: &DeviceInfo) -> serde_json::Value {
     serde_json::to_value(info).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 /// Stored info; none, if this build can't read it.
-fn from_json(value: serde_json::Value) -> DeviceInfo {
+pub(crate) fn from_json(value: serde_json::Value) -> DeviceInfo {
     serde_json::from_value(value).unwrap_or_default()
 }
 
-fn device_name(name: &str) -> Result<&str, ApiError> {
+pub(crate) fn device_name(name: &str) -> Result<&str, ApiError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err(ApiError::new(

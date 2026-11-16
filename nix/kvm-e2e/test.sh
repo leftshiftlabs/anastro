@@ -120,13 +120,13 @@ wait_for 60 "cluster:admin" sh -c "docker exec $c anastroctl --anastroconfig $cl
 step "a second device logs in, approved by the first (§18.3)"
 laptop=/var/lib/operator/laptop/client.toml
 on mkdir -p /var/lib/operator/laptop
-on sh -c "sed 's|^\[contexts.e2e\]$|&\nhttps_api = \"http://127.0.0.1:7443\"|' $client > $laptop"
+on cp "$client" "$laptop"
 on sh -c "anastroctl --anastroconfig $laptop login --name laptop > /tmp/login.out 2>&1; echo \$? > /tmp/login.code" &
 waiter=$!
-wait_for 30 "a login code" on grep -q 'device approve' /tmp/login.out
-login_code=$(on awk '/device approve/ { print $NF }' /tmp/login.out)
-[[ "$login_code" =~ ^[A-Z0-9]{3}-[A-Z0-9]{3}$ ]] || fail "invalid login code in /tmp/login.out"
-ctl account device approve "$login_code"
+wait_for 30 "the laptop's join string" on grep -q 'anastro-device:' /tmp/login.out
+join=$(on grep -o "anastro-device:[^' ]*" /tmp/login.out | head -1)
+[[ "$join" =~ ^anastro-device:[0-9a-f]{64}\?name=laptop$ ]] || fail "invalid join string in /tmp/login.out: $join"
+ctl account device approve "$join"
 wait "$waiter"
 expect 0 "$(on cat /tmp/login.code)" "anastroctl login"
 contains "admin (cluster:admin)" "$(on anastroctl --anastroconfig "$laptop" whoami)" "the laptop's user"

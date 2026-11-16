@@ -248,9 +248,12 @@ async fn a_device_signs_a_browser_in(pool: PgPool) {
 
     // A session signed in by a device's code approves no devices or other
     // sign-ins until it re-authenticates with a passkey or OIDC.
-    for path in [
-        "/v1/auth/device-logins/approve",
-        "/v1/auth/web-logins/approve",
+    for (path, body) in [
+        (
+            "/v1/auth/devices",
+            json!({ "endpoint_id": "nope", "name": "x" }),
+        ),
+        ("/v1/auth/web-logins/approve", json!({ "code": "KQ7-4MZ" })),
     ] {
         let (status, _, problem) = api
             .call(
@@ -258,7 +261,7 @@ async fn a_device_signs_a_browser_in(pool: PgPool) {
                 path,
                 Call {
                     cookie: Some(&cookie),
-                    body: Some(json!({ "code": "KQ7-4MZ" })),
+                    body: Some(body),
                     ..Default::default()
                 },
             )

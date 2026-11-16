@@ -729,15 +729,42 @@ function Identities() {
   );
 }
 
-/** Approve a new device or browser by its code: a sensitive action (§18.3). */
+/** A device's join string (`anastroctl login` prints it), or its bare endpoint ID: the key, and the name it suggests. */
+export function parseJoin(input: string): { endpointId: string; name?: string } | undefined {
+  const text = input.trim();
+  const rest = text.startsWith("anastro-device:") ? text.slice("anastro-device:".length) : text;
+  const [id, query = ""] = rest.split("?", 2);
+  if (!/^[0-9a-f]{64}$/i.test(id)) return undefined;
+  let name: string | undefined;
+  try {
+    name = new URLSearchParams(query).get("name")?.trim() || undefined;
+  } catch {
+    name = undefined;
+  }
+  return { endpointId: id.toLowerCase(), name };
+}
+
+/** Approve a new device by its key, or a browser by its code: sensitive actions (§18.3). */
 function Approve() {
+  const [join, setJoin] = useState("");
   const [code, setCode] = useState("");
   const [done, setDone] = useState<string>();
-  const approve = useMutation({
-    mutationFn: (what: "device" | "browser") =>
-      what === "device"
-        ? call(api.POST("/v1/auth/device-logins/approve", { body: { code } })).then((d) => `device ${d.name}${deviceSummary(d.info) ? ` (${deviceSummary(d.info)})` : ""}`)
-        : call(api.POST("/v1/auth/web-logins/approve", { body: { code } })).then((b) => `browser ${b.name}`),
+  const device = parseJoin(join);
+  const approveDevice = useMutation({
+    mutationFn: () =>
+      call(
+        api.POST("/v1/auth/devices", {
+          body: { endpoint_id: device?.endpointId ?? "", name: device?.name ?? "device", pairing: false },
+        }),
+      ).then((d) => `device ${d.device.name}`),
+    onSuccess: (what) => {
+      setDone(`Approved ${what}.`);
+      setJoin("");
+    },
+    onError: report("Approving"),
+  });
+  const approveBrowser = useMutation({
+    mutationFn: () => call(api.POST("/v1/auth/web-logins/approve", { body: { code } })).then((b) => `browser ${b.name}`),
     onSuccess: (what) => {
       setDone(`Approved ${what}.`);
       setCode("");
@@ -747,9 +774,32 @@ function Approve() {
   return (
     <SettingsSection title="Approve a device or browser">
       <SettingsRow
-        title="Code"
-        description="The six characters a new device or browser shows (anastroctl login, or a sign-in page). It becomes one of yours."
+        title="Device"
+        description="The line anastroctl login prints (anastro-device:…), or a device's endpoint ID. Its key becomes one of your devices."
         status={done && <span className="text-success-foreground">{done}</span>}
+        control={
+          <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => e.preventDefault()}>
+            <Input
+              aria-label="Device"
+              placeholder="anastro-device:…"
+              size="sm"
+              font="mono"
+              className="w-72"
+              value={join}
+              onChange={(e) => {
+                setDone(undefined);
+                setJoin(e.target.value);
+              }}
+            />
+            <Button variant="outline" size="sm" disabled={!device || approveDevice.isPending} onClick={() => approveDevice.mutate()}>
+              Approve device
+            </Button>
+          </form>
+        }
+      />
+      <SettingsRow
+        title="Browser"
+        description="The six characters a sign-in page shows."
         control={
           <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => e.preventDefault()}>
             <Input
@@ -764,10 +814,7 @@ function Approve() {
                 setCode(e.target.value);
               }}
             />
-            <Button variant="outline" size="sm" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("device")}>
-              Approve device
-            </Button>
-            <Button variant="outline" size="sm" disabled={!code.trim() || approve.isPending} onClick={() => approve.mutate("browser")}>
+            <Button variant="outline" size="sm" disabled={!code.trim() || approveBrowser.isPending} onClick={() => approveBrowser.mutate()}>
               Approve browser
             </Button>
           </form>

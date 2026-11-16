@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ago } from "@/lib/format";
+import { enrollLink, newDeviceKey, reachableNodes } from "@/lib/phone-link";
 import { useCurrent } from "@/lib/org";
 import { report, SettingsPage } from "./settings";
 
@@ -212,21 +213,28 @@ function InviteDialog({ org }: { org: Org }) {
   const [role, setRole] = useState<OrgRole>("member");
   const [project, setProject] = useState("*");
   const [projectRole, setProjectRole] = useState("editor");
-  const [sent, setSent] = useState<Invite>();
+  const [sent, setSent] = useState<{ invite: Invite; link: string }>();
   const invite = useMutation({
-    mutationFn: () =>
-      call(
+    // The link carries a key this browser makes; the cluster keeps only its
+    // public half, and admits it only to redeem itself (§18.3).
+    mutationFn: async () => {
+      const { seed, endpointId } = await newDeviceKey();
+      const created = await call(
         api.POST("/v1/orgs/{org}/invites", {
           params: { path: { org: org.id } },
           body: {
             email: email.trim(),
             role,
+            endpoint_id: endpointId,
             ...(project !== "*" ? { project, project_role: projectRole } : {}),
           },
         }),
-      ),
-    onSuccess: (i) => {
-      setSent(i);
+      );
+      const nodes = await reachableNodes(created.nodes ?? []);
+      return { invite: created, link: enrollLink(seed, "cluster", nodes) };
+    },
+    onSuccess: (s) => {
+      setSent(s);
       void qc.invalidateQueries({ queryKey: ["orgs", org.id, "invites"] });
     },
     meta: inlineStepUp,
@@ -236,7 +244,7 @@ function InviteDialog({ org }: { org: Org }) {
     setEmail("");
     invite.reset();
   };
-  const link = sent && (sent.url ?? window.location.origin + (sent.link ?? ""));
+  const link = sent?.link;
   return (
     <>
       <Button
@@ -253,9 +261,10 @@ function InviteDialog({ org }: { org: Org }) {
           {sent && link ? (
             <>
               <DialogHeader>
-                <DialogTitle>Invite link for {sent.email}</DialogTitle>
+                <DialogTitle>Invite link for {sent.invite.email}</DialogTitle>
                 <DialogDescription>
-                  Send it privately. It works once, until {new Date(sent.expires_at).toLocaleString()}.
+                  Send it privately. It opens in the Anastro app, or with anastroctl login --enroll. It works once, until{" "}
+                  {new Date(sent.invite.expires_at).toLocaleString()}.
                 </DialogDescription>
               </DialogHeader>
               <DialogPanel>
@@ -278,7 +287,7 @@ function InviteDialog({ org }: { org: Org }) {
             >
               <DialogHeader>
                 <DialogTitle>Invite to {org.name}</DialogTitle>
-                <DialogDescription>They accept with a passkey, or by signing in with a provider.</DialogDescription>
+                <DialogDescription>They accept in the Anastro app or anastroctl, which signs their device in.</DialogDescription>
               </DialogHeader>
               <DialogPanel>
                 <Field label="Email">

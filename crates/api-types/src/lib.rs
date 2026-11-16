@@ -111,16 +111,24 @@ pub enum WhoAmI {
         project: Uuid,
         acting_as: Uuid,
     },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct StartDeviceLogin {
-    /// The new device's iroh endpoint ID.
-    pub endpoint_id: String,
-    /// Shown to the approver and in the device list.
-    pub name: String,
-    #[serde(default)]
-    pub info: DeviceInfo,
+    /// An invite's or recovery link's key (§18.3): it only says what it's for
+    /// and redeems itself, enrolling the caller's own device key.
+    Enrollment {
+        /// `invite` or `recovery`.
+        purpose: String,
+        /// The user it makes (an invite reserves the ID) or recovers.
+        user: Uuid,
+        /// A recovery link's user's name.
+        user_name: Option<String>,
+        /// An invite's email.
+        email: Option<String>,
+        org: Option<String>,
+        role: Option<String>,
+        project: Option<String>,
+        project_role: Option<String>,
+        #[serde(with = "time::serde::rfc3339")]
+        expires_at: OffsetDateTime,
+    },
 }
 
 /// What a device says about itself, to tell a phone from a laptop in the
@@ -150,36 +158,6 @@ pub enum DeviceKind {
     Tablet,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DeviceLogin {
-    /// Poll `GET /v1/auth/device-logins/{id}` with this.
-    pub id: Uuid,
-    /// What the user enters to approve the device, e.g. `KQ7-4MZ`.
-    pub code: String,
-    #[serde(with = "time::serde::rfc3339")]
-    pub expires_at: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceLoginStatus {
-    Pending,
-    Approved,
-    Expired,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DeviceLoginState {
-    pub status: DeviceLoginStatus,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ApproveDevice {
-    pub code: String,
-    /// The device stops working after this many days. Default: never.
-    pub expires_in_days: Option<u16>,
-}
-
 /// A key enrolled outright as one of your devices: the phone a signed-in
 /// browser shows a QR code to, with the key the browser made for it.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -204,6 +182,19 @@ pub struct ReplaceDevice {
     /// What the new key's device says about itself. Default: the old key's.
     #[serde(default)]
     pub info: Option<DeviceInfo>,
+}
+
+/// Redeem the invite or recovery link calling: enroll `endpoint_id`, the
+/// new device's own key, as its user's device. The link's key is spent.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RedeemEnrollment {
+    pub endpoint_id: String,
+    /// How the device appears in the device list.
+    pub name: String,
+    #[serde(default)]
+    pub info: DeviceInfo,
+    /// An invite's new user's name. Default: the email.
+    pub user_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

@@ -150,10 +150,23 @@ fn command() -> clap::Command {
 #[derive(Subcommand)]
 enum Cmd {
     /// Ask the cluster to approve this device, and wait until a signed-in device does.
+    /// Sign this device in (§18.3).
+    ///
+    /// With `--enroll`, redeem an invite, a recovery link or a sign-in link,
+    /// and add its cluster to the client file. Without it, print this
+    /// device's join string for a signed-in device to approve
+    /// (`anastroctl account device approve`), and wait.
     Login {
         /// How this device appears in device lists (default: the hostname).
         #[arg(long)]
         name: Option<String>,
+        /// An `anastro://enroll#…` link: an invite, a recovery link, or
+        /// `anastroctl account device link`'s.
+        #[arg(long, value_name = "LINK")]
+        enroll: Option<String>,
+        /// An invite's new user's name (default: the email).
+        #[arg(long, requires = "enroll")]
+        user_name: Option<String>,
     },
     /// Who the cluster thinks this device is.
     Whoami,
@@ -385,11 +398,12 @@ enum ClusterCmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
-    /// A recovery link for a cluster admin who lost every passkey and device (§18.3).
+    /// Sign this device in as a cluster admin who lost every device (§18.3).
     ///
-    /// For the first admin, by default. It's signed with the operator
-    /// bundle's recovery key, so it works from any machine with the bundle
-    /// and an identity for it.
+    /// For the first admin, by default. It reaches the cluster over iroh as
+    /// the operator bundle's recovery key, and signs the request with it, so
+    /// it works from any machine with the bundle, an identity for it and a
+    /// client file naming the nodes.
     Recover {
         /// The bundle (default: the config repo's secrets.age).
         #[arg(long)]
@@ -397,6 +411,9 @@ enum ClusterCmd {
         /// The admin, by name or ID.
         #[arg(long)]
         user: Option<String>,
+        /// How this device appears in their device list (default: the hostname).
+        #[arg(long)]
+        name: Option<String>,
     },
     /// This machine's keys: the one that signs configs, and the one that opens the bundle.
     #[command(alias = "keys")]
@@ -661,24 +678,26 @@ enum DeviceCmd {
     /// List your devices.
     #[command(alias = "ls")]
     List,
-    /// Enroll a device by its public endpoint ID, without an HTTPS login endpoint.
-    Enroll {
-        /// The new device's `anastroctl account device id` output.
-        endpoint_id: anastro_iroh_transport::EndpointId,
-        /// How it appears in your device list.
+    /// Approve a device by its key, as one of yours: the join string
+    /// `anastroctl login` prints, or an endpoint ID (`account device id`).
+    #[command(alias = "enroll")]
+    Approve {
+        /// `anastro-device:<endpoint ID>?name=…`, or the bare endpoint ID.
+        device: String,
+        /// How it appears in your device list (default: the name it suggests).
         #[arg(long)]
-        name: String,
+        name: Option<String>,
         /// The device stops working after this many days.
         #[arg(long)]
         expires_in_days: Option<u16>,
     },
-    /// Approve a device waiting in `anastroctl login`, as one of yours.
-    Approve {
-        /// The code `anastroctl login` printed, e.g. KQ7-4MZ.
-        code: String,
-        /// The device stops working after this many days.
-        #[arg(long)]
-        expires_in_days: Option<u16>,
+    /// Print a one-time sign-in link for a new device of yours: for
+    /// `anastroctl login --enroll`, the desktop app or a phone. It works once,
+    /// within ten minutes.
+    Link {
+        /// What to call it among your devices.
+        #[arg(long, default_value = "new device")]
+        name: String,
     },
     /// Revoke one of your devices, by name or endpoint ID prefix.
     Revoke { device: String },
@@ -1001,8 +1020,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         as_operator: cli.as_operator,
     };
     match cli.cmd {
-        Cmd::Login { name } => {
-            auth::login(&ctx.client_file, ctx.context(), name).await?;
+        Cmd::Login {
+            name,
+            enroll,
+            user_name,
+        } => {
+            auth::login(
+                &ctx.client_file,
+                ctx.context(),
+                name,
+                enroll.as_deref(),
+                user_name.as_deref(),
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Whoami => {
@@ -1154,15 +1184,15 @@ async fn account(ctx: &Ctx, session: &Session, cmd: AccountCmd) -> anyhow::Resul
         AccountCmd::Device { cmd } => match cmd {
             DeviceCmd::Id => unreachable!("needs no session"),
             DeviceCmd::List => auth::list_devices(session).await,
-            DeviceCmd::Enroll {
-                endpoint_id,
+            DeviceCmd::Approve {
+                device,
                 name,
                 expires_in_days,
-            } => auth::enroll(session, endpoint_id, &name, expires_in_days).await,
-            DeviceCmd::Approve {
-                code,
-                expires_in_days,
-            } => auth::approve(session, &code, expires_in_days).await,
+            } => auth::approve(session, &device, name.as_deref(), expires_in_days).await,
+            DeviceCmd::Link { name } => {
+                let context = session.context().name.clone();
+                auth::device_link(session, &context, &name).await
+            }
             DeviceCmd::Revoke { device } => auth::revoke(session, &device).await,
             DeviceCmd::ConnectPhone { name, link } => {
                 let context = match ctx.context.clone() {
@@ -1402,7 +1432,11 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        ClusterCmd::Recover { secrets, user } => {
+        ClusterCmd::Recover {
+            secrets,
+            user,
+            name,
+        } => {
             let path = match secrets {
                 Some(p) => p,
                 None => Repo::load(&ctx.dir)?.root.join(secrets::BUNDLE),
@@ -1419,7 +1453,8 @@ async fn cluster(ctx: &Ctx, cmd: ClusterCmd) -> anyhow::Result<ExitCode> {
                 },
             )?;
             let key = secrets::recovery_key(seed)?;
-            auth::operator_recover(&ctx.client_file, ctx.context(), &key, user.as_deref()).await?;
+            auth::operator_recover(&ctx.client_file, ctx.context(), &key, user.as_deref(), name)
+                .await?;
             Ok(ExitCode::SUCCESS)
         }
         ClusterCmd::Key { cmd } => {

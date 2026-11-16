@@ -240,17 +240,17 @@ test("a sensitive action that wants a fresh sign-in asks to confirm it's you", a
   const api = fakeApi({
     ...signedIn,
     ...account,
-    "POST /v1/auth/device-logins/approve": stepUp,
+    "POST /v1/auth/devices": stepUp,
   });
   renderApp("/settings/devices");
-  fireEvent.change(await screen.findByRole("textbox", { name: "Code" }), { target: { value: "kq7-4mz" } });
+  fireEvent.change(await screen.findByRole("textbox", { name: "Device" }), { target: { value: "anastro-device:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?name=work%20laptop" } });
   fireEvent.click(screen.getByRole("button", { name: "Approve device" }));
   const dialog = await screen.findByRole("dialog");
   expect(dialog).toHaveTextContent("Confirm it's you");
   expect(dialog).toHaveTextContent("in the last 5 min");
   expect(screen.getByRole("button", { name: /Use a passkey/ })).toBeInTheDocument();
   expect(await screen.findByRole("button", { name: "Continue with Google" })).toBeInTheDocument();
-  expect(api.find("POST", "/v1/auth/device-logins/approve")[0].body).toEqual({ code: "kq7-4mz" });
+  expect(api.find("POST", "/v1/auth/devices")[0].body).toEqual({ endpoint_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "work laptop", pairing: false });
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
@@ -259,7 +259,7 @@ test("a failed reauthentication clears account-owned drafts and attachments", as
   fakeApi({
     ...signedIn,
     ...account,
-    "POST /v1/auth/device-logins/approve": stepUp,
+    "POST /v1/auth/devices": stepUp,
     "POST /v1/auth/passkeys/reauths": () =>
       new Response(JSON.stringify({ title: "Reauthentication failed", status: 400, detail: "that passkey could not confirm the account" }), {
         status: 400,
@@ -267,7 +267,7 @@ test("a failed reauthentication clears account-owned drafts and attachments", as
       }),
   });
   renderApp("/settings/devices");
-  fireEvent.change(await screen.findByRole("textbox", { name: "Code" }), { target: { value: "kq7-4mz" } });
+  fireEvent.change(await screen.findByRole("textbox", { name: "Device" }), { target: { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } });
   fireEvent.click(screen.getByRole("button", { name: "Approve device" }));
   await screen.findByRole("dialog");
   useUi.getState().setDraft("t1", "reauth secret");
@@ -369,7 +369,7 @@ test("members: roles changed, people removed and invited by admins", async () =>
       role: "member",
       created_at: "2026-01-01T00:00:00Z",
       expires_at: "2030-01-01T00:00:00Z",
-      link: "/enroll#anastro_en_x",
+      nodes: [{ name: "cp1", node_id: "b".repeat(64), relay: "https://relay.example.com/" }],
     },
   });
   useUi.setState({ org: "o2" });
@@ -390,8 +390,13 @@ test("members: roles changed, people removed and invited by admins", async () =>
   fireEvent.click(screen.getByRole("button", { name: /Invite$/ }));
   fireEvent.change(await screen.findByRole("textbox", { name: "Email" }), { target: { value: "alice@example.com" } });
   fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
-  expect(await screen.findByTestId("invite-link")).toHaveTextContent(`${window.location.origin}/enroll#anastro_en_x`);
-  expect(api.find("POST", "/v1/orgs/o2/invites")[0].body).toEqual({ email: "alice@example.com", role: "member" });
+  // The link carries a key this browser made; the cluster gets only its public half.
+  expect(await screen.findByTestId("invite-link")).toHaveTextContent(/^anastro:\/\/enroll#/);
+  const body = api.find("POST", "/v1/orgs/o2/invites")[0].body as { endpoint_id: string };
+  expect(body).toEqual({ email: "alice@example.com", role: "member", endpoint_id: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  const payload = JSON.parse(atob(screen.getByTestId("invite-link").textContent!.split("#")[1].replace(/-/g, "+").replace(/_/g, "/")));
+  expect(payload.nodes[0].relay).toBe("https://relay.example.com/");
+  expect(payload.key).not.toContain(body.endpoint_id);
 });
 
 test("a personal org has no invites", async () => {

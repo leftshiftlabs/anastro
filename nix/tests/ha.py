@@ -52,8 +52,7 @@ def node_ids():
 
 def make_client(m, who):
     """Client files for one device key in /var/lib/operator/<who>: both.toml (relay + direct
-    address hints) and relay.toml (relay only). Login goes to this node's own apid
-    over loopback HTTP. Returns the device's endpoint ID."""
+    address hints) and relay.toml (relay only). Returns the device's endpoint ID."""
     ids = node_ids()
     for variant, direct in (("both", True), ("relay", False)):
         entries = []
@@ -63,7 +62,7 @@ def make_client(m, who):
                 e += f', addrs = ["192.168.1.{i}:7444"]'
             entries.append("{ " + e + " }")
         text = (
-            'current = "ha"\n[contexts.ha]\nhttps_api = "http://127.0.0.1:7443"\n'
+            'current = "ha"\n[contexts.ha]\n'
             + "nodes = ["
             + ", ".join(entries)
             + "]\n"
@@ -94,11 +93,9 @@ def login(m, who, approver):
         f"systemd-run --unit=login-{who} -p StandardOutput=file:{out} -p StandardError=file:{out} "
         + anastroctl(who, "relay", f"login --name {who}")
     )
-    code = m.wait_until_succeeds(
-        f"grep -o 'approve [0-9A-Z]\\{{3\\}}-[0-9A-Z]\\{{3\\}}' {out} | cut -d' ' -f2", timeout=60
-    ).strip()
-    m.succeed(anastroctl(approver, "relay", f"account device approve {code.lower()}"))
-    m.wait_until_succeeds(f"grep -q 'Approved.' {out}", timeout=30)
+    join = m.wait_until_succeeds(f"grep -o 'anastro-device:[^ ]*' {out} | head -1 | tr -d \"'\"", timeout=60).strip()
+    m.succeed(anastroctl(approver, "relay", f"account device approve {shlex.quote(join)}"))
+    m.wait_until_succeeds(f"grep -q 'Approved' {out}", timeout=30)
 
 
 def sync_standby(m):
@@ -829,13 +826,22 @@ def copied():
     cp1.wait_until_succeeds(f"{OTHER} | jq -e '[.[] | select(.State == \"streaming\")] | length == 2'", timeout=300)
 
 
-# Requests through cp1's apid during a switch: a write (an unauthenticated
-# device login) and a read (/healthz). Slower than single mode's: device
-# logins are capped, and an HA switch restarts every Patroni.
+# Requests through cp1's apid during a switch: a write (the operator's device
+# approving a fresh probe key, over iroh) and a read (/healthz). Slower than
+# single mode's: an HA switch restarts every Patroni.
 HA_APID_CLIENT = """
+mkdir -p /tmp/probe-keys
+i=0
 while true; do
-  curl -s -m 60 -o /dev/null -w '%{http_code} %{time_total}\\n' -X POST -H 'content-type: application/json' \\
-    -d '{"endpoint_id": "'"$1"'", "name": "probe"}' http://127.0.0.1:7443/v1/auth/device-logins >> /tmp/apid-writes
+  i=$((i + 1))
+  start=$(date +%s.%N)
+  key=$(anastroctl --anastroconfig /var/lib/operator/operator/both.toml --operator-key /tmp/probe-keys/$i.key cluster key operator)
+  if timeout 60 anastroctl --anastroconfig /var/lib/operator/operator/both.toml account device approve "$key" --name probe >/dev/null 2>&1; then
+    code=201
+  else
+    code=500
+  fi
+  awk -v c=$code -v s=$start -v e=$(date +%s.%N) 'BEGIN { printf "%s %.3f\\n", c, e - s }' >> /tmp/apid-writes
   curl -s -m 60 -o /dev/null -w '%{http_code} %{time_total}\\n' http://127.0.0.1:7443/healthz >> /tmp/apid-reads
   sleep 1
 done
@@ -847,10 +853,9 @@ def through_apid(switch):
     """Run `switch` under requests through apid: they wait out the pause, none fails."""
     global ha_switches
     ha_switches += 1
-    probe = s3.succeed(f"{S3CTL} --operator-key /var/lib/operator/s3/probe.key cluster key operator").strip()
     cp1.succeed(f"printf %s {shlex.quote(HA_APID_CLIENT)} > /tmp/apid-client.sh && rm -f /tmp/apid-writes /tmp/apid-reads")
     cp1.succeed(
-        f"systemd-run --unit=apid-client-{ha_switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh {probe}"
+        f"systemd-run --unit=apid-client-{ha_switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh"
     )
     # A few before the switch, so the count below doesn't hang on how long it takes.
     cp1.wait_until_succeeds("[ $(wc -l < /tmp/apid-writes) -ge 3 ]")
@@ -865,7 +870,7 @@ def through_apid(switch):
         slowest = max((float(r[1]) for r in results), default=0.0)
         print(f"{path}: {len(results)} requests, {len(failed)} failed, slowest {slowest:.3f}s")
         assert len(results) > 3 and not failed, (path, len(results), failed)
-    sql(cp1, "delete from auth.device_logins")
+    sql(cp1, "delete from auth.devices where name = 'probe'")
     return out
 
 

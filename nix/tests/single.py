@@ -558,12 +558,22 @@ auto_cutover    = false
 """
 
 
-# Requests through apid during a switch: a write (an unauthenticated device
-# login) and a read (/healthz), each logged with its status and duration.
+# Requests through apid during a switch: a write (the admin approving a fresh
+# probe key as a device, over iroh) and a read (/healthz), each logged with its
+# status and duration. Nothing writes the database unauthenticated (§18.3).
 APID_CLIENT = """
+mkdir -p /tmp/probe-keys
+i=0
 while true; do
-  curl -s -m 60 -o /dev/null -w '%{http_code} %{time_total}\\n' -X POST -H 'content-type: application/json' \\
-    -d '{"endpoint_id": "'"$1"'", "name": "probe"}' http://127.0.0.1:7443/v1/auth/device-logins >> /tmp/apid-writes
+  i=$((i + 1))
+  start=$(date +%s.%N)
+  key=$(anastroctl --anastroconfig /var/lib/operator/client.toml --operator-key /tmp/probe-keys/$i.key cluster key operator)
+  if timeout 60 anastroctl --anastroconfig /var/lib/operator/client.toml account device approve "$key" --name probe >/dev/null 2>&1; then
+    code=201
+  else
+    code=500
+  fi
+  awk -v c=$code -v s=$start -v e=$(date +%s.%N) 'BEGIN { printf "%s %.3f\\n", c, e - s }' >> /tmp/apid-writes
   curl -s -m 60 -o /dev/null -w '%{http_code} %{time_total}\\n' http://127.0.0.1:7443/healthz >> /tmp/apid-reads
   sleep 0.05
 done
@@ -576,10 +586,9 @@ def through_apid(switch):
     apid pauses rather than stops, so none of them fail: they wait."""
     global switches
     switches += 1
-    stranger = node1.succeed(f"{ctl} --operator-key /var/lib/operator/stranger.key cluster key operator").strip()
     node1.succeed(f"printf %s {shlex.quote(APID_CLIENT)} > /tmp/apid-client.sh && rm -f /tmp/apid-writes /tmp/apid-reads")
     node1.succeed(
-        f"systemd-run --unit=apid-client-{switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh {stranger}"
+        f"systemd-run --unit=apid-client-{switches} -p Environment=PATH=/run/current-system/sw/bin sh /tmp/apid-client.sh"
     )
     node1.wait_until_succeeds("test -s /tmp/apid-reads")
     out = switch()
@@ -592,8 +601,8 @@ def through_apid(switch):
         assert len(results) > 5 and not failed, (path, len(results), failed)
         slowest = max(float(r[1]) for r in results)
         print(f"{path}: {len(results)} requests, none failed, slowest {slowest:.3f}s")
-    # Device logins are capped; these were only ever probes.
-    psql("delete from auth.device_logins", db="anastro")
+    # These were only ever probes.
+    psql("delete from auth.devices where name = 'probe'", db="anastro")
     return out
 
 

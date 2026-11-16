@@ -94,8 +94,9 @@ async fn passkey_recovery_keeps_reserved_capacity_and_expiry_recovers(pool: PgPo
     else {
         panic!("admin wasn't created");
     };
-    let recovery = anastro_db::enrollments::recovery(&db, admin, admin)
+    let recovery = anastro_db::enrollments::recovery(&db, admin, admin, "recovery-link-key")
         .await
+        .unwrap()
         .unwrap();
     let public_cap = passkeys::MAX_PENDING_CHALLENGES - passkeys::RESERVED_PENDING_CHALLENGES;
     fill_public_passkeys(&pool, public_cap).await;

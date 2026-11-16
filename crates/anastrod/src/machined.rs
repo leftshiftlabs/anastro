@@ -265,8 +265,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         tracing::warn!("--iroh-allow-any: accepting every iroh peer");
         None
     } else {
-        // The config's operator keys get in whatever the database says.
-        Some(Enrolled::from_receiver(endpoints).union(Enrolled::from_receiver(store.operators())))
+        // The config's operator keys get in whatever the database says, and
+        // so does the bundle's recovery key (§18.3), which only recovers an admin.
+        let recovery = Enrolled::watch_file(
+            args.run_dir
+                .join(anastro_api::node::services::RECOVERY_KEY),
+        );
+        Some(
+            Enrolled::from_receiver(endpoints)
+                .union(Enrolled::from_receiver(store.operators()))
+                .union(recovery),
+        )
     };
     let objects = enrolled
         .as_ref()

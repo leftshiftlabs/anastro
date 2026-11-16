@@ -30,7 +30,7 @@ These work with every command. Each command's own options are listed under it.
 
 | Command | Description |
 | --- | --- |
-| [`login`](#anastroctl-login) | Ask the cluster to approve this device, and wait until a signed-in device does. |
+| [`login`](#anastroctl-login) | Ask the cluster to approve this device, and wait until a signed-in device does. Sign this device in. |
 | [`whoami`](#anastroctl-whoami) | Who the cluster thinks this device is. |
 | [`ui`](#anastroctl-ui) | Open the web UI in your browser, signed in as you. |
 | [`thread`](#anastroctl-thread) | Threads: conversations with an agent that works on machines. |
@@ -48,7 +48,9 @@ These work with every command. Each command's own options are listed under it.
 
 ## anastroctl login
 
-Ask the cluster to approve this device, and wait until a signed-in device does.
+Ask the cluster to approve this device, and wait until a signed-in device does. Sign this device in.
+
+With `--enroll`, redeem an invite, a recovery link or a sign-in link, and add its cluster to the client file. Without it, print this device's join string for a signed-in device to approve (`anastroctl account device approve`), and wait.
 
 ```sh
 anastroctl login [OPTIONS]
@@ -57,6 +59,8 @@ anastroctl login [OPTIONS]
 | Option | Description |
 | --- | --- |
 | `--name <NAME>` | How this device appears in device lists (default: the hostname). |
+| `--enroll <LINK>` | An `anastro://enroll#…` link: an invite, a recovery link, or `anastroctl account device link`'s. |
+| `--user-name <USER_NAME>` | An invite's new user's name (default: the email). |
 
 ## anastroctl whoami
 
@@ -1696,8 +1700,8 @@ anastroctl account device [OPTIONS] <COMMAND>
 | --- | --- |
 | [`id`](#anastroctl-account-device-id) | Print this device's endpoint ID (creating its key if needed), for enrollment. |
 | [`list`](#anastroctl-account-device-list) | List your devices. |
-| [`enroll`](#anastroctl-account-device-enroll) | Enroll a device by its public endpoint ID, without an HTTPS login endpoint. |
-| [`approve`](#anastroctl-account-device-approve) | Approve a device waiting in `anastroctl login`, as one of yours. |
+| [`approve`](#anastroctl-account-device-approve) | Approve a device by its key, as one of yours: the join string `anastroctl login` prints, or an endpoint ID (`account device id`). |
+| [`link`](#anastroctl-account-device-link) | Print a one-time sign-in link for a new device of yours: for `anastroctl login --enroll`, the desktop app or a phone. It works once, within ten minutes. |
 | [`revoke`](#anastroctl-account-device-revoke) | Revoke one of your devices, by name or endpoint ID prefix. |
 | [`connect-phone`](#anastroctl-account-device-connect-phone) | Show a QR code that signs a phone's Anastro app in as you. |
 
@@ -1717,38 +1721,34 @@ List your devices.
 anastroctl account device list [OPTIONS]
 ```
 
-## anastroctl account device enroll
-
-Enroll a device by its public endpoint ID, without an HTTPS login endpoint.
-
-```sh
-anastroctl account device enroll [OPTIONS] --name <NAME> <ENDPOINT_ID>
-```
-
-| Argument | Description |
-| --- | --- |
-| `<ENDPOINT_ID>` | The new device's `anastroctl account device id` output. |
-
-| Option | Description |
-| --- | --- |
-| `--name <NAME>` | How it appears in your device list. |
-| `--expires-in-days <EXPIRES_IN_DAYS>` | The device stops working after this many days. |
-
 ## anastroctl account device approve
 
-Approve a device waiting in `anastroctl login`, as one of yours.
+Approve a device by its key, as one of yours: the join string `anastroctl login` prints, or an endpoint ID (`account device id`).
 
 ```sh
-anastroctl account device approve [OPTIONS] <CODE>
+anastroctl account device approve [OPTIONS] <DEVICE>
 ```
 
 | Argument | Description |
 | --- | --- |
-| `<CODE>` | The code `anastroctl login` printed, e.g. KQ7-4MZ. |
+| `<DEVICE>` | `anastro-device:<endpoint ID>?name=…`, or the bare endpoint ID. |
 
 | Option | Description |
 | --- | --- |
+| `--name <NAME>` | How it appears in your device list (default: the name it suggests). |
 | `--expires-in-days <EXPIRES_IN_DAYS>` | The device stops working after this many days. |
+
+## anastroctl account device link
+
+Print a one-time sign-in link for a new device of yours: for `anastroctl login --enroll`, the desktop app or a phone. It works once, within ten minutes.
+
+```sh
+anastroctl account device link [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--name <NAME>` | What to call it among your devices. Default: `"new device"`. |
 
 ## anastroctl account device revoke
 
@@ -2597,7 +2597,7 @@ anastroctl cluster [OPTIONS] <COMMAND>
 | [`unseal`](#anastroctl-cluster-unseal) | Send nodes the secrets their configs need, from secrets.age. |
 | [`upgrade`](#anastroctl-cluster-upgrade) | Move nodes to another OS image version, one at a time. |
 | [`release`](#anastroctl-cluster-release) | OS image releases. |
-| [`recover`](#anastroctl-cluster-recover) | A recovery link for a cluster admin who lost every passkey and device. |
+| [`recover`](#anastroctl-cluster-recover) | Sign this device in as a cluster admin who lost every device. |
 | [`key`](#anastroctl-cluster-key) | This machine's keys: the one that signs configs, and the one that opens the bundle. |
 | [`bundle`](#anastroctl-cluster-bundle) | The secrets bundle: secrets.age in the config repo. |
 | [`secret`](#anastroctl-cluster-secret) | The cluster secret store in Postgres, through secretd. |
@@ -2794,9 +2794,9 @@ anastroctl cluster release sign [OPTIONS] --secure-boot-certificate <SECURE_BOOT
 
 ## anastroctl cluster recover
 
-A recovery link for a cluster admin who lost every passkey and device.
+Sign this device in as a cluster admin who lost every device.
 
-For the first admin, by default. It's signed with the operator bundle's recovery key, so it works from any machine with the bundle and an identity for it.
+For the first admin, by default. It reaches the cluster over iroh as the operator bundle's recovery key, and signs the request with it, so it works from any machine with the bundle, an identity for it and a client file naming the nodes.
 
 ```sh
 anastroctl cluster recover [OPTIONS]
@@ -2806,6 +2806,7 @@ anastroctl cluster recover [OPTIONS]
 | --- | --- |
 | `--secrets <SECRETS>` | The bundle (default: the config repo's secrets.age). |
 | `--user <USER>` | The admin, by name or ID. |
+| `--name <NAME>` | How this device appears in their device list (default: the hostname). |
 
 ## anastroctl cluster key
 

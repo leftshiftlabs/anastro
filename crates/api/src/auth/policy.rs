@@ -507,7 +507,8 @@ impl Policies {
         };
         let mut parents = HashSet::new();
         let who = match principal {
-            Principal::Anonymous => uid("Anonymous", "anonymous"),
+            // Admitted only to public operations, which the gate narrows further.
+            Principal::Anonymous | Principal::Enrollment { .. } => uid("Anonymous", "anonymous"),
             Principal::User {
                 id, cluster_role, ..
             } => {

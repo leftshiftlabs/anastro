@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anastro_api::auth::web::WebAuth;
 use anastro_api::{AppState, ServeOptions, app};
-use anastro_api_types::sessions::{RECOVERY_CONTEXT, RecoveryClaims};
+use anastro_api_types::sessions::{RECOVERY_CONTEXT, RecoveryClaims, RecoveryDevice};
 use anastro_db::orgs::{self, Created};
 use anastro_db::{Db, PgPool};
 use anastro_iroh_transport::{EndpointId, Peer, SecretKey};
@@ -420,12 +420,22 @@ async fn service_accounts_get_api_tokens(pool: PgPool) {
     );
 }
 
-/// A recovery request, signed by `key`.
-fn recovery(key: &SecretKey, user: Option<&str>, nonce: Uuid, issued_at: i64) -> Value {
+/// A recovery request, signed by `key`, enrolling `device`.
+fn recovery(
+    key: &SecretKey,
+    user: Option<&str>,
+    nonce: Uuid,
+    issued_at: i64,
+    device: EndpointId,
+) -> Value {
     let claims = serde_json::to_vec(&RecoveryClaims {
         user: user.map(str::to_owned),
         nonce,
         issued_at,
+        device: RecoveryDevice {
+            endpoint_id: device.to_string(),
+            name: "laptop".into(),
+        },
     })
     .unwrap();
     let sig = key.sign(&[RECOVERY_CONTEXT, &claims].concat());
@@ -447,60 +457,75 @@ async fn the_operator_bundle_recovers_admins(pool: PgPool) {
             ..Default::default()
         },
     );
+    let bundle = As::Device(key.public());
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let laptop = SecretKey::generate().public();
 
-    // The first admin, by default: a recovery link for them.
-    let request = recovery(&key, None, Uuid::new_v4(), now);
-    let (status, link) = api
-        .post(As::Anonymous, "/v1/auth/recovery", request.clone())
+    // Only over iroh from the recovery key itself, even when signed by it.
+    let request = recovery(&key, None, Uuid::new_v4(), now, laptop);
+    let stranger = As::Device(SecretKey::generate().public());
+    for who in [As::Anonymous, stranger] {
+        let (status, body) = api.post(who, "/v1/auth/recovery", request.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    // And the recovery key does nothing else, public or not.
+    assert_eq!(
+        api.get(As::Device(key.public()), "/v1/auth/methods").await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // The first admin, by default: this device is theirs now.
+    let (status, recovered) = api
+        .post(As::Device(key.public()), "/v1/auth/recovery", request.clone())
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{link}");
-    assert_eq!(link["user"], "admin");
-    let token = link["link"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("/enroll#")
-        .unwrap();
-    let (status, info) = api
+    assert_eq!(status, StatusCode::CREATED, "{recovered}");
+    assert_eq!(recovered["user"], "admin");
+    assert_eq!(recovered["device"]["endpoint_id"], laptop.to_string());
+    let (_, me) = api.get(As::Device(laptop), "/v1/auth/whoami").await;
+    assert_eq!((&me["kind"], &me["name"]), (&json!("user"), &json!("admin")));
+    // Once per request, and a key that's enrolled isn't enrolled again.
+    let (status, _) = api.post(bundle, "/v1/auth/recovery", request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = api
         .post(
-            As::Anonymous,
-            "/v1/auth/enrollments/lookup",
-            json!({ "token": token }),
+            As::Device(key.public()),
+            "/v1/auth/recovery",
+            recovery(&key, None, Uuid::new_v4(), now, laptop),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        (&info["kind"], &info["user"]),
-        (&json!("recovery"), &json!("admin"))
-    );
-    // Once per request.
-    let (status, _) = api.post(As::Anonymous, "/v1/auth/recovery", request).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     // Stale, someone else's key, tampered with: refused.
-    let stale = recovery(&key, None, Uuid::new_v4(), now - 600);
-    let forged = recovery(&SecretKey::generate(), None, Uuid::new_v4(), now);
-    let mut tampered = recovery(&key, None, Uuid::new_v4(), now);
+    let other = SecretKey::generate().public();
+    let stale = recovery(&key, None, Uuid::new_v4(), now - 600, other);
+    let forged = recovery(&SecretKey::generate(), None, Uuid::new_v4(), now, other);
+    let mut tampered = recovery(&key, None, Uuid::new_v4(), now, other);
     tampered["claims"] = json!(
         B64.encode(
             &serde_json::to_vec(&RecoveryClaims {
                 user: Some("bob".into()),
                 nonce: Uuid::new_v4(),
                 issued_at: now,
+                device: RecoveryDevice {
+                    endpoint_id: other.to_string(),
+                    name: "laptop".into(),
+                },
             })
             .unwrap()
         )
     );
     for bad in [stale, forged, tampered] {
-        let (status, body) = api.post(As::Anonymous, "/v1/auth/recovery", bad).await;
+        let (status, body) = api
+            .post(As::Device(key.public()), "/v1/auth/recovery", bad)
+            .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     }
     // Only cluster admins.
     let (status, _) = api
         .post(
-            As::Anonymous,
+            As::Device(key.public()),
             "/v1/auth/recovery",
-            recovery(&key, Some("bob"), Uuid::new_v4(), now),
+            recovery(&key, Some("bob"), Uuid::new_v4(), now, other),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -508,14 +533,14 @@ async fn the_operator_bundle_recovers_admins(pool: PgPool) {
     let keyless = Api::new(pool.clone(), WebAuth::default());
     let (status, _) = keyless
         .post(
-            As::Anonymous,
+            As::Device(key.public()),
             "/v1/auth/recovery",
-            recovery(&key, None, Uuid::new_v4(), now),
+            recovery(&key, None, Uuid::new_v4(), now, other),
         )
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (events,): (i64,) = sqlx::query_as(
-        "select count(*) from core.events where type = 'user.recovery_link_created' and payload->>'via' = 'operator_bundle'",
+        "select count(*) from core.events where type = 'user.recovered' and payload->>'via' = 'operator_bundle'",
     )
     .fetch_one(&pool)
     .await

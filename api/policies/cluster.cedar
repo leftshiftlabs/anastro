@@ -23,10 +23,6 @@ permit (principal in Role::"cluster:admin", action == Action::"admit_host", reso
 permit (principal, action == Action::"answer_question", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
-@id("approve_device_login:authenticated")
-permit (principal, action == Action::"approve_device_login", resource)
-when { principal is User || principal is ServiceAccount };
-
 @id("approve_web_login:authenticated")
 permit (principal, action == Action::"approve_web_login", resource)
 when { principal is User || principal is ServiceAccount };
@@ -240,9 +236,6 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"detach_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
-@id("device_login_status:public")
-permit (principal, action == Action::"device_login_status", resource);
-
 @id("disconnect_mcp_server:authenticated")
 permit (principal, action == Action::"disconnect_mcp_server", resource)
 when { principal is User || principal is ServiceAccount };
@@ -261,9 +254,6 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("enroll_device:authenticated")
 permit (principal, action == Action::"enroll_device", resource)
 when { principal is User || principal is ServiceAccount };
-
-@id("finish_enrollment:public")
-permit (principal, action == Action::"finish_enrollment", resource);
 
 @id("finish_oidc_sign_in:public")
 permit (principal, action == Action::"finish_oidc_sign_in", resource);
@@ -298,9 +288,6 @@ permit (principal in Role::"cluster:admin", action == Action::"fs_rekey", resour
 
 @id("fs_status:cluster:viewer")
 permit (principal in Role::"cluster:viewer", action == Action::"fs_status", resource);
-
-@id("get_enrollment:public")
-permit (principal, action == Action::"get_enrollment", resource);
 
 @id("get_git_settings:org:viewer")
 permit (principal, action == Action::"get_git_settings", resource)
@@ -801,6 +788,9 @@ when { principal is User || principal is ServiceAccount };
 @id("rebalance_hosts:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"rebalance_hosts", resource);
 
+@id("redeem_enrollment:public")
+permit (principal, action == Action::"redeem_enrollment", resource);
+
 @id("regenerate_thread_title:project:editor")
 permit (principal, action == Action::"regenerate_thread_title", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -1017,21 +1007,12 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"spin_down_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
-@id("start_device_login:public")
-permit (principal, action == Action::"start_device_login", resource);
-
-@id("start_enrollment:public")
-permit (principal, action == Action::"start_enrollment", resource);
-
 @id("start_github_app_manifest:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"start_github_app_manifest", resource);
 
 @id("start_github_user_link:authenticated")
 permit (principal, action == Action::"start_github_user_link", resource)
 when { principal is User || principal is ServiceAccount };
-
-@id("start_oidc_enrollment:public")
-permit (principal, action == Action::"start_oidc_enrollment", resource);
 
 @id("start_oidc_link:authenticated")
 permit (principal, action == Action::"start_oidc_link", resource)
@@ -1202,7 +1183,6 @@ forbid (
 forbid (
   principal is User,
   action in [
-    Action::"approve_device_login",
     Action::"enroll_device",
     Action::"approve_web_login",
     Action::"link_inference_account",

@@ -1,16 +1,19 @@
 //! `anastro://enroll#<payload>`: the QR code a signed-in browser (Settings →
 //! Devices) or `anastroctl account device connect-phone` shows to connect a phone
-//! (§15.7). The payload (`anastroctl_lib::phone`) is a pairing key enrolled
-//! for ten minutes and only to replace itself, and the nodes to reach, each
-//! by its relay and direct addresses. The app keeps the nodes as
-//! its client file, connects with the pairing key once to swap in a key it
-//! makes and keeps in the Keychain, then connects as itself.
+//! (§15.7), or an invite or recovery link (§18.3). The payload
+//! (`anastroctl_lib::phone`) is a key and the nodes to reach, each by its
+//! relay and direct addresses: a pairing key enrolled for ten minutes and only
+//! to replace itself, or a link's key, which only redeems itself. The app keeps
+//! the nodes as its client file, connects with the link's key once to enroll a
+//! key it makes and keeps in the Keychain (`anastroctl_lib::enroll`), then
+//! connects as itself.
 //!
 //! A desktop signs in the same way, from the start page: it swaps in
 //! anastroctl's device key (beside the client file) and adds the cluster to
 //! the client file. A link only proposes that there, for the person to
 //! confirm, since any web page can open one.
 
+#[cfg(desktop)]
 use std::path::Path;
 
 use anastroctl_lib::phone::{Node, Payload};
@@ -62,6 +65,7 @@ fn payload(url: &tauri::Url) -> anyhow::Result<Payload> {
 #[cfg(target_os = "ios")]
 async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String> {
     use anastro_iroh_transport::{Method, SecretKey};
+    use anastroctl_lib::enroll;
     use anastroctl_lib::remote::{As, Session};
 
     let payload = payload(url)?;
@@ -85,23 +89,16 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
     let own = SecretKey::generate();
     crate::keychain::store(crate::keychain::PENDING, &own)?;
     let session = Session::open(&file, Some(&context), As::Key(Box::new(pairing))).await?;
-    let swapped: anyhow::Result<serde_json::Value> = session
-        .call(
-            None,
-            Method::POST,
-            "/v1/auth/devices/replace",
-            Some(&serde_json::json!({
-                "endpoint_id": own.public().to_string(),
-                "info": crate::device_info(),
-            })),
-        )
-        .await;
+    let info = crate::device_info();
+    let swapped = async {
+        let who = enroll::identify(&session).await?;
+        enroll::sign_in(&session, &who, &own, &device_name(&info), &info, None).await
+    }
+    .await;
     session.close().await;
     if let Err(e) = swapped {
         let _ = crate::keychain::delete(crate::keychain::PENDING);
-        return Err(e.context(
-            "swapping in this phone's own key (is the code more than ten minutes old, or used?)",
-        ));
+        return Err(e.context("signing this phone in with the code"));
     }
     crate::keychain::store(crate::keychain::DEVICE, &own)?;
     crate::keychain::delete(crate::keychain::PENDING)?;
@@ -164,17 +161,23 @@ async fn pair(app: &tauri::AppHandle, url: &tauri::Url) -> anyhow::Result<String
 async fn pair_device(
     reach: &Path,
     context: &str,
-    pairing: anastro_iroh_transport::SecretKey,
+    link: anastro_iroh_transport::SecretKey,
     own: anastro_iroh_transport::SecretKey,
 ) -> anyhow::Result<()> {
-    use anastro_iroh_transport::Method;
+    use anastro_api_types::WhoAmI;
+    use anastroctl_lib::enroll;
     use anastroctl_lib::remote::{As, Session};
 
-    let pairing = Session::open(reach, Some(context), As::Key(Box::new(pairing))).await?;
+    let link = Session::open(reach, Some(context), As::Key(Box::new(link))).await?;
     let result = async {
-        let expected = user_id(&pairing)
+        let who = enroll::identify(&link)
             .await
             .context("checking the sign-in link (is it more than ten minutes old, or used?)")?;
+        let expected = match &who {
+            WhoAmI::Enrollment { user, .. } => user.to_string(),
+            WhoAmI::User { id, .. } => id.to_string(),
+            _ => bail!("the cluster doesn't know the sign-in link"),
+        };
         let session = Session::open(reach, Some(context), As::Key(Box::new(own.clone()))).await?;
         let result = async {
             // Desktop and CLI share this key. It may already be enrolled, even
@@ -188,19 +191,11 @@ async fn pair_device(
                 );
                 return Ok(());
             }
-            let swapped: anyhow::Result<serde_json::Value> = pairing
-                .call(
-                    None,
-                    Method::POST,
-                    "/v1/auth/devices/replace",
-                    Some(&serde_json::json!({
-                        "endpoint_id": own.public().to_string(),
-                        "info": crate::device_info(),
-                    })),
-                )
-                .await;
-            swapped.context("swapping in this computer's device key")?;
-            admitted(&session, &expected)
+            let info = crate::device_info();
+            enroll::sign_in(&link, &who, &own, &device_name(&info), &info, None)
+                .await
+                .context("enrolling this computer's device key")?;
+            enroll::admitted(&session, &expected)
                 .await
                 .context("connecting with this computer's device key")
         }
@@ -209,8 +204,16 @@ async fn pair_device(
         result
     }
     .await;
-    pairing.close().await;
+    link.close().await;
     result
+}
+
+/// How this device appears in the user's device list when a link enrolls it.
+fn device_name(info: &anastro_api_types::DeviceInfo) -> String {
+    info.hostname
+        .clone()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "Anastro app".into())
 }
 
 #[cfg(desktop)]
@@ -226,104 +229,9 @@ async fn user_id(session: &anastroctl_lib::remote::Session) -> anyhow::Result<St
     }
 }
 
-/// Whether the nodes take the key the session holds, within seconds of the swap.
 #[cfg(desktop)]
-async fn admitted(session: &anastroctl_lib::remote::Session, expected: &str) -> anyhow::Result<()> {
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        match user_id(session).await {
-            Ok(user) if user == expected => return Ok(()),
-            _ if tries < 20 => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
-            Ok(_) => bail!("this computer is signed in to a different account"),
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// The client file's name for the link's cluster: a context naming one of its
-/// nodes already, or a new one appended under the link's name (`-2`, `-3`, …
-/// if that's taken), made `current` if the file has none.
-#[cfg(desktop)]
-fn add_context(file: &Path, name: &str, nodes: &[Node]) -> anyhow::Result<String> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
-    };
-    let doc: toml::Table =
-        toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
-    let contexts = doc.get("contexts").and_then(|c| c.as_table());
-    let ids: Vec<&str> = nodes.iter().map(|n| n.node_id.as_str()).collect();
-    for (k, v) in contexts.into_iter().flatten() {
-        let known = v
-            .get("nodes")
-            .and_then(|n| n.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|n| n.get("node_id")?.as_str());
-        if known.into_iter().any(|id| ids.contains(&id)) {
-            return Ok(k.clone());
-        }
-    }
-    let taken = |n: &str| contexts.is_some_and(|c| c.contains_key(n));
-    let mut chosen = name.to_owned();
-    let mut n = 2;
-    while taken(&chosen) {
-        chosen = format!("{name}-{n}");
-        n += 1;
-    }
-    #[derive(Serialize)]
-    struct Added<'a> {
-        contexts: std::collections::BTreeMap<&'a str, ClientContext>,
-    }
-    let added = toml::to_string(&Added {
-        contexts: [(
-            chosen.as_str(),
-            ClientContext {
-                nodes: nodes.to_vec(),
-            },
-        )]
-        .into(),
-    })?;
-    let mut out = String::new();
-    if doc.get("current").is_none() {
-        out.push_str(&format!(
-            "current = {}\n",
-            toml::Value::String(chosen.clone())
-        ));
-    }
-    out.push_str(&text);
-    if !text.is_empty() && !text.ends_with('\n') {
-        out.push('\n');
-    }
-    if !text.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(&added);
-    write_private(file, out.as_bytes())?;
-    Ok(chosen)
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut f = options
-        .open(&tmp)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
-}
+use anastroctl_lib::enroll::add_context;
+use anastroctl_lib::enroll::write_private;
 
 #[cfg(test)]
 mod tests {
@@ -385,10 +293,16 @@ mod tests {
                             } else {
                                 None
                             };
+                            // A pairing key's device is `pairing:<key>`, as the gate names it.
+                            let device = if peer == pairing_id {
+                                format!("pairing:{peer}")
+                            } else {
+                                peer.to_string()
+                            };
                             Json(match user {
                                 Some(id) => json!({
                                     "kind": "user", "id": id, "name": "admin",
-                                    "cluster_role": null, "device": peer.to_string()
+                                    "cluster_role": null, "device": device
                                 }),
                                 None => json!({ "kind": "anonymous" }),
                             })
@@ -450,53 +364,5 @@ mod tests {
             assert_eq!(state.lock().unwrap().1, swaps);
             assert_eq!(std::fs::read(&key_file).unwrap(), own.to_bytes());
         }
-    }
-
-    fn node(id: &str) -> Node {
-        Node {
-            name: "cp1".into(),
-            node_id: id.into(),
-            relay: Some("https://r.example.com".into()),
-            addrs: vec!["10.0.0.1:7444".into()],
-        }
-    }
-
-    #[test]
-    fn adds_a_cluster_to_the_client_file() {
-        let dir = std::env::temp_dir().join(format!("anastro-enroll-{}", std::process::id()));
-        let file = dir.join("config.toml");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // No file: the cluster, current.
-        assert_eq!(add_context(&file, "home", &[node("aa")]).unwrap(), "home");
-        let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(doc["current"].as_str(), Some("home"));
-        assert_eq!(
-            doc["contexts"]["home"]["nodes"][0]["node_id"].as_str(),
-            Some("aa")
-        );
-
-        // The same cluster again: the context it has.
-        assert_eq!(
-            add_context(&file, "other", &[node("bb"), node("aa")]).unwrap(),
-            "home"
-        );
-
-        // Another cluster by a name in use: a name of its own, and `current` left be.
-        std::fs::write(
-            &file,
-            format!("# mine\n{}", std::fs::read_to_string(&file).unwrap()),
-        )
-        .unwrap();
-        assert_eq!(add_context(&file, "home", &[node("cc")]).unwrap(), "home-2");
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("# mine"));
-        let doc: toml::Table = toml::from_str(&text).unwrap();
-        assert_eq!(doc["current"].as_str(), Some("home"));
-        assert_eq!(
-            doc["contexts"]["home-2"]["nodes"][0]["node_id"].as_str(),
-            Some("cc")
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

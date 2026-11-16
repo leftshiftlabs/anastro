@@ -59,16 +59,15 @@ register on and sealed nodes ask their peers for secrets on.
 Cloudflare Tunnel isn't built: the image runs no `cloudflared`, and the `[cloudflare]` config
 table is accepted but ignored. So there's no public HTTPS endpoint out of the box. Browsers reach
 the API through `anastroctl ui`, which listens on loopback and forwards over iroh as your device,
-or through an ingress you put in front of `apid` yourself. `anastroctl login` and
-`anastroctl cluster recover` need an HTTPS API (`https_api` in the client file); plain HTTP is allowed
-only to `localhost`.
+or through an ingress you put in front of `apid` yourself. Signing in devices and recovering an
+admin go over iroh, and need no HTTPS API.
 :::
 
 ## Authentication
 
 | Credential | Sent as | Used by |
 | --- | --- | --- |
-| Device key | The iroh connection itself | `anastroctl`, `anastroctl ui`, `anastroctl inference proxy`. Each device has its own key, approved once with `anastroctl login` and `anastroctl account device approve <code>`. |
+| Device key | The iroh connection itself | `anastroctl`, `anastroctl ui`, `anastroctl inference proxy`. Each device has its own key, approved once by its key (`anastroctl login`, then `anastroctl account device approve <join string>`), or enrolled by redeeming an invite, recovery or sign-in link. |
 | Operator key | The iroh connection (`anastroctl --as-operator`) | The keys in `cluster.operator_keys`. On the node API they're admins, with no database needed. On the cluster API they may only list and drain nodes and hosts. |
 | Web session | Cookie `anastro_session` (`HttpOnly`, `SameSite=Strict`, and `Secure` except over plain HTTP to loopback) | The web UI. Signed in by a code another device approves, a passkey, an OIDC provider, or Cloudflare Access. Accepted only from the UI's own origin. |
 | API token | `Authorization: Bearer anastro_at_…` | Scripts and CI. Made with `anastroctl account token create --ttl <ttl>`, optionally limited to projects (`--project`) and operations (`--scope`, or `read` for every `GET`). At most `[auth] api_token_max_ttl` (90 days by default). |

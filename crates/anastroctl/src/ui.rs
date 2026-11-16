@@ -1669,7 +1669,7 @@ mod tests {
                 relay: Some("https://relay.example.com".parse().unwrap()),
                 addrs: vec![],
             }],
-            https_api: None,
+            name: String::new(),
             org: None,
             project: None,
         };
