@@ -29,8 +29,9 @@ scheduler and the agent runtime built in. You keep the cluster's configuration i
   over a stopped machine's workspace for local editing.
 - **GitHub workflows**: repository-scoped credentials for `git` and `gh`, signed API commits,
   pull request reviews and comments, and ordered PR stacks.
-- **MCP in both directions**: give threads remote tools, resources and prompts with per-user
-  authentication, or connect an external MCP client to Anastro with scoped OAuth grants.
+- **MCP in both directions**: connectors give threads tools, resources and prompts from remote MCP
+  servers with per-user authentication, and MCP clients on your computer use Anastro through
+  `anastroctl mcp serve`.
 - **A self-managing cluster**: 1, 3 or 5 control-plane nodes, built-in Postgres with automatic
   failover, backups and point-in-time restore, A/B upgrades that roll back on their own.
 - **Credentials kept on the control plane**: link a ChatGPT or Claude plan, or an OpenAI or Anthropic API key,
@@ -78,6 +79,19 @@ Link a model account in Settings, then start a one-off thread or create a projec
 Production requires your own Secure Boot keys and an external signing step. Follow
 [Build images](https://docs.anastro.dev/operate/build-images/) for that path. Development
 images cannot be signed or admitted as production upgrade releases.
+
+## Who changes the cluster
+
+Every config a node runs is signed by an operator key, and people hold those keys. CI will be
+able to apply configs on push with a **deploy key** (not built yet), and it can change only
+upgrades and operational tuning: release channel, version and window, garbage collection,
+repacking, backup policy, observability and drain settings. Nodes refuse anything else it signs.
+
+**Machines are managed by a person with an operator key**, never by CI. That covers machine
+settings, guest images and environments, threads and the agent runtime, and adding or changing
+nodes. These decide what code runs inside machines and which hosts receive their workloads, git
+tokens and secrets: a bad guest image or a rogue worker gets every secret its machines are given.
+See [who may change what](https://docs.anastro.dev/operate/config-repo/#who-may-change-what).
 
 ## Documentation
 

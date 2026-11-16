@@ -161,6 +161,35 @@ A config that references a secret the node doesn't have is refused, naming it: r
 already run signed it, and refuse one issued before the one they run. To rotate the operator key,
 add the new key, apply with the old one, then remove the old key and apply with the new one.
 
+## Who may change what
+
+Operator keys can change anything, so keep them with people, ideally on a hardware key. For
+applying from CI on push, a **deploy key** is planned. It isn't built yet: until it is, every
+config is signed with an operator key.
+
+A deploy key is a built-in role with a fixed list of what it may change, set by Anastro releases
+and not by config. Nodes compare its config with the one they run and refuse it if anything else
+changed. It can also cordon, drain and uncordon hosts during a rollout.
+
+| Who | May change |
+|---|---|
+| Deploy key (CI) | `[upgrade]` except `image`, `[upgrade.download]`, `[filesystem.gc]`, `[filesystem.repack]`, `[filesystem.leases]`, `[backup.policy]`, `[observability]`, `[machines.drain]` |
+| Operator key (a person) | Everything, including everything below |
+
+:::caution[Machines are managed by a person]
+Machine settings (`[machines]`, `[machines.nix]`, `[machines.history]`), guest images and
+environments, `[threads]`, `[pidurable]`, and node files (adding or changing a node, worker or
+control plane) are signed with an operator key, never by CI. They decide what code runs inside
+machines and which hosts receive their workloads, git tokens and secrets: a bad guest image or a
+rogue worker gets every secret its machines are given. The trust roots (`[cluster]`, `[auth]`,
+`[api]`, `[cloudflare]`, `[iroh]`, `[network]`, `[secrets]`, `[storage]`, `[integrations]`) are
+operator-only too.
+:::
+
+Planned with it: a plan on pull requests from a read-only key. Today `anastroctl cluster apply
+--dry-run` connects with the operator key too, so don't give it to CI. Run applies from a protected
+GitHub environment with required reviewers, so a changed workflow can't use the key on its own.
+
 ## The client file
 
 `anastroctl` finds nodes through `~/.config/anastro/config.toml` (or `--anastroconfig`,
