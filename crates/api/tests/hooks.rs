@@ -89,12 +89,22 @@ impl Cluster {
     }
 
     async fn claim(&self, who: EndpointId, state: &str, claim: &str) -> (StatusCode, Value) {
+        self.claim_with(who, state, claim, None).await
+    }
+
+    async fn claim_with(
+        &self,
+        who: EndpointId,
+        state: &str,
+        claim: &str,
+        verifier: Option<&str>,
+    ) -> (StatusCode, Value) {
         let mut req = Request::builder()
             .method(Method::POST)
             .uri("/v1/redirects/claim")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({ "state": state, "claim": claim }).to_string(),
+                json!({ "state": state, "claim": claim, "verifier": verifier }).to_string(),
             ))
             .unwrap();
         req.extensions_mut().insert(Peer(who));
@@ -189,11 +199,14 @@ async fn redirects_go_back_to_the_client_that_started_them(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(
-        location.as_deref(),
-        Some("anastro://redirects/done?flow=github&state=s-app")
-    );
-    // A terminal's page says so, whatever the URL claims to be.
+    // With the landing's one-time code, which only this browser's device gets.
+    let location = location.unwrap();
+    let app_code = location
+        .strip_prefix("anastro://redirects/done?flow=github&state=s-app&verifier=")
+        .unwrap_or_else(|| panic!("{location}"))
+        .to_owned();
+    // A terminal's page says so, whatever the URL claims to be, and shows
+    // the code to type into anastroctl.
     let (status, location, body) = c
         .hook(
             Method::GET,
@@ -203,6 +216,12 @@ async fn redirects_go_back_to_the_client_that_started_them(pool: PgPool) {
         .await;
     assert_eq!((status, location), (StatusCode::OK, None));
     assert!(body.contains("terminal"), "{body}");
+    let cli_code = body
+        .split("anastroctl in your terminal: ")
+        .nth(1)
+        .and_then(|rest| rest.get(..9))
+        .unwrap_or_else(|| panic!("{body}"))
+        .to_owned();
     // The first redirect wins; unknown states and flows are refused.
     for uri in [
         "/v1/redirects/github?code=evil&state=s-app",
@@ -216,23 +235,48 @@ async fn redirects_go_back_to_the_client_that_started_them(pool: PgPool) {
         );
     }
 
-    // Only its user, with its claim secret, once.
+    // Only its user, with its claim secret and the browser's code, once.
     assert_eq!(
-        c.claim(c.bob.1, "s-app", "k-app").await.0,
+        c.claim_with(c.bob.1, "s-app", "k-app", Some(&app_code)).await.0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        c.claim(c.alice.1, "s-app", "wrong").await.0,
+        c.claim_with(c.alice.1, "s-app", "wrong", Some(&app_code)).await.0,
         StatusCode::NOT_FOUND
     );
-    let (status, body) = c.claim(c.alice.1, "s-app", "k-app").await;
+    assert_eq!(
+        c.claim(c.alice.1, "s-app", "k-app").await.0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    let (status, body) = c.claim_with(c.alice.1, "s-app", "k-app", Some(&app_code)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["code"], "c0de");
     assert_eq!(
-        c.claim(c.alice.1, "s-app", "k-app").await.0,
+        c.claim_with(c.alice.1, "s-app", "k-app", Some(&app_code)).await.0,
         StatusCode::NOT_FOUND
     );
-    assert_eq!(c.claim(c.alice.1, "s-cli", "k-cli").await.1["code"], "t3rm");
+    // Typed however: case and dashes don't matter.
+    let typed = cli_code.to_lowercase().replace('-', "");
+    assert_eq!(
+        c.claim_with(c.alice.1, "s-cli", "k-cli", Some(&typed)).await.1["code"],
+        "t3rm"
+    );
+
+    // Someone who starts a flow and sends its link to another person's
+    // browser gets the redirect, never its code; guessing spends it.
+    c.flow(c.bob.0, "cli", "s-sent", "k-sent", day).await;
+    let (status, _, _) = c
+        .hook(Method::GET, "/v1/redirects/github?code=v1ct1m&state=s-sent", "a")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        c.claim_with(c.bob.1, "s-sent", "k-sent", Some("0000-0000")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        c.claim(c.bob.1, "s-sent", "k-sent").await.0,
+        StatusCode::NOT_FOUND
+    );
 
     // An expired flow takes no redirect.
     c.flow(

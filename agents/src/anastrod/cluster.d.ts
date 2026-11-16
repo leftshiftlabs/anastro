@@ -4089,6 +4089,12 @@ export interface components {
         ClaimRedirect: {
             claim: string;
             state: string;
+            /**
+             * @description The code the landing gave the browser that came back: in the apps'
+             *     `anastro://redirects/done` link, or shown to type into anastroctl.
+             *     Without it, a landed redirect answers 428; a wrong one spends it.
+             */
+            verifier?: string | null;
         };
         /**
          * @description What a claim linked: installations made since the install began that the
@@ -6485,6 +6491,12 @@ export interface components {
              * @description Whose access the thread uses (§18.6).
              */
             acting_as: string;
+            /**
+             * Format: int64
+             * @description Where among your active threads, lowest first; none until you move
+             *     it, which lists it before those you moved, newest first.
+             */
+            active_order?: number | null;
             /** Format: date-time */
             archived_at?: string | null;
             /** @description Off: being inactive never settles it. */
@@ -6790,6 +6802,11 @@ export interface components {
          *     (§14.13); what's left out stays as it is.
          */
         UpdateThreadState: {
+            /**
+             * Format: int64
+             * @description Where among your active threads, lowest first.
+             */
+            active_order?: number | null;
             /** @description Let being inactive settle it (the default), or not. */
             auto_settle?: boolean | null;
             /** Format: int64 */
@@ -11190,7 +11207,25 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Not the code the browser was given: the redirect is spent */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The browser came back: send its code as `verifier` */
+            428: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13353,7 +13388,25 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Not the code the browser was given: the redirect is spent */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The browser came back: send its code as `verifier` */
+            428: {
                 headers: {
                     [name: string]: unknown;
                 };

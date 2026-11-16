@@ -111,9 +111,10 @@ test("claims a link the tunnel's redirect store kept, from the app's return", as
     "POST /v1/redirects/claim": { code: "fr0m-store" },
     "POST /v1/integrations/github/user": link,
   });
-  renderApp("/settings?redirect_state=us");
+  renderApp("/settings?redirect_state=us&redirect_verifier=7K2Q-M9XD");
   expect(await screen.findByTestId("github-link-outcome")).toHaveTextContent("Linked GitHub account frank.");
-  expect(fake.find("POST", "/v1/redirects/claim")[0]!.body).toEqual({ state: "us", claim: "k" });
+  // With the landing's code, which binds the claim to this device's browser.
+  expect(fake.find("POST", "/v1/redirects/claim")[0]!.body).toEqual({ state: "us", claim: "k", verifier: "7K2Q-M9XD" });
   expect(fake.find("POST", "/v1/integrations/github/user")[0]!.body).toEqual({ code: "fr0m-store", state: "us" });
 });
 

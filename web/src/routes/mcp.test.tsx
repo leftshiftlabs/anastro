@@ -260,9 +260,9 @@ test("an app back from the tunnel's redirect store claims the connection it star
     "GET /v1/mcp-servers/s1/tools": tools,
     "POST /v1/mcp/oauth/claim": { server: "linear" },
   });
-  renderApp("/settings/mcp?redirect_state=st");
+  renderApp("/settings/mcp?redirect_state=st&redirect_verifier=7K2Q-M9XD");
   expect(await screen.findByText(/Connected linear/)).toBeInTheDocument();
-  expect(fake.find("POST", "/v1/mcp/oauth/claim")[0]!.body).toEqual({ state: "st", claim: "k" });
+  expect(fake.find("POST", "/v1/mcp/oauth/claim")[0]!.body).toEqual({ state: "st", claim: "k", verifier: "7K2Q-M9XD" });
 });
 
 test("a return this app didn't start claims nothing", async () => {

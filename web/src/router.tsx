@@ -139,9 +139,14 @@ const settingsPages = [
     getParentRoute: () => settingsRoute,
     path: "/",
     // GitHub comes back here from linking your account.
-    validateSearch: (s: Record<string, unknown>): { code?: string; state?: string } => ({
+    validateSearch: (
+      s: Record<string, unknown>,
+    ): { code?: string; state?: string; redirect_state?: string; redirect_verifier?: string } => ({
       ...(typeof s.code === "string" && { code: s.code }),
       ...(typeof s.state === "string" && { state: s.state }),
+      // An app back from the tunnel's redirect store (§11.5).
+      ...(typeof s.redirect_state === "string" && { redirect_state: s.redirect_state }),
+      ...(typeof s.redirect_verifier === "string" && { redirect_verifier: s.redirect_verifier }),
     }),
     component: AccountSettings,
   }),
@@ -181,6 +186,7 @@ const settingsPages = [
       mcp_error: typeof s.mcp_error === "string" ? s.mcp_error : undefined,
       // An app back from the tunnel's redirect store (§11.5).
       ...(typeof s.redirect_state === "string" && { redirect_state: s.redirect_state }),
+      ...(typeof s.redirect_verifier === "string" && { redirect_verifier: s.redirect_verifier }),
     }),
     component: McpSettings,
   }),

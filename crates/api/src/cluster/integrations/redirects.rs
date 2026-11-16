@@ -7,13 +7,18 @@
 //!    state, and gives the client a claim secret.
 //! 2. The browser lands on `GET /v1/redirects/{flow}` on the hooks hostname,
 //!    which keeps the parameters under the state's SHA-256, never redeems
-//!    anything, and sends an app back through `anastro://redirects/done`
-//!    (with the state only) or tells a terminal to look at itself.
-//! 3. The client claims the parameters over iroh with its claim secret, as
-//!    the user who started the flow, and finishes as it would have.
+//!    anything, and makes a one-time landing code: an app gets it back
+//!    through `anastro://redirects/done` (with the state), and a terminal's
+//!    user reads it off the page and types it into anastroctl.
+//! 3. The client claims the parameters over iroh with its claim secret and
+//!    the landing code, as the user who started the flow, and finishes as it
+//!    would have.
 //!
 //! The client kind comes from the flow, not the URL, so a link can't send
-//! someone's browser to another kind of client.
+//! someone's browser to another kind of client. The landing code binds the
+//! claim to the browser that came back: someone who starts a flow and sends
+//! its link to another person gets their redirect, but never its code. A
+//! wrong code spends the redirect, so it can't be guessed.
 
 use std::collections::HashMap;
 
@@ -101,12 +106,14 @@ pub(crate) async fn land(
         .map(|(k, v)| (k.clone(), json!(v)))
         .collect();
     let params = serde_json::Value::Object(params);
-    match store::land_redirect(db, &state_hash(st), &flow, &params).await {
+    let code = landing_code();
+    match store::land_redirect(db, &state_hash(st), &flow, &params, &verifier_hash(&code)).await {
         Ok(Some(client)) if client == "desktop" || client == "ios" => {
             let mut back = url::Url::parse("anastro://redirects/done").expect("static URL");
             back.query_pairs_mut()
                 .append_pair("flow", &flow)
-                .append_pair("state", st);
+                .append_pair("state", st)
+                .append_pair("verifier", &code);
             let mut res = StatusCode::FOUND.into_response();
             if let Ok(v) = HeaderValue::from_str(back.as_str()) {
                 res.headers_mut().insert(header::LOCATION, v);
@@ -115,7 +122,10 @@ pub(crate) async fn land(
         }
         Ok(Some(_)) => page(
             StatusCode::OK,
-            "Done. Go back to your terminal: anastroctl is finishing up.",
+            &format!(
+                "Done. Type this code into anastroctl in your terminal: {code}. \
+                 Only type it into a terminal where you started this yourself, and never give it to anyone."
+            ),
         ),
         Ok(None) => page(
             StatusCode::GONE,
@@ -129,6 +139,33 @@ pub(crate) async fn land(
             )
         }
     }
+}
+
+/// Eight characters of Crockford's base32 (40 bits), as `XXXX-XXXX`: short
+/// enough to type, and a wrong one spends the redirect.
+fn landing_code() -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let chars: String = anastro_integrations::seal::random::<8>()
+        .iter()
+        .map(|b| ALPHABET[usize::from(*b) % 32] as char)
+        .collect();
+    format!("{}-{}", &chars[..4], &chars[4..])
+}
+
+/// A landing code's hash, however it was typed: case, dashes and spaces
+/// don't matter, and the letters Crockford's base32 leaves out read as the
+/// digits they look like.
+pub(super) fn verifier_hash(code: &str) -> Vec<u8> {
+    let normal: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        })
+        .collect();
+    state_hash(&normal)
 }
 
 fn page(status: StatusCode, message: &str) -> Response {
@@ -184,6 +221,8 @@ pub(super) fn claimed(v: &serde_json::Value) -> ClaimedRedirect {
         (status = 200, body = ClaimedRedirect),
         (status = 202, description = "The provider hasn't redirected yet: ask again"),
         (status = 404, body = Problem),
+        (status = 403, description = "Not the code the browser was given: the redirect is spent", body = Problem),
+        (status = 428, description = "The browser came back: send its code as `verifier`", body = Problem),
     )
 )]
 async fn claim_redirect(
@@ -195,12 +234,61 @@ async fn claim_redirect(
     let user = principal
         .user()
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "only a user claims a redirect"))?;
-    match store::claim_redirect(db, &state_hash(&req.state), user, &state_hash(&req.claim)).await? {
+    match claim(db, &req, user).await? {
         Claim::Landed(v) => Ok(Json(claimed(&v)).into_response()),
         Claim::Waiting => Ok(StatusCode::ACCEPTED.into_response()),
+        Claim::NeedsVerifier => Err(needs_verifier()),
+        Claim::WrongVerifier => Err(wrong_verifier()),
         Claim::Unknown => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "no such redirect: it expired, was claimed, or isn't yours",
         )),
+    }
+}
+
+/// Claim `req`'s redirect as `user`.
+pub(super) async fn claim(
+    db: &anastro_db::Db,
+    req: &ClaimRedirect,
+    user: uuid::Uuid,
+) -> Result<Claim, ApiError> {
+    let verifier = req.verifier.as_deref().map(verifier_hash);
+    Ok(store::claim_redirect(
+        db,
+        &state_hash(&req.state),
+        user,
+        &state_hash(&req.claim),
+        verifier.as_deref(),
+    )
+    .await?)
+}
+
+pub(super) fn needs_verifier() -> ApiError {
+    ApiError::new(
+        StatusCode::PRECONDITION_REQUIRED,
+        "the browser came back: send the code it was given as `verifier`",
+    )
+}
+
+pub(super) fn wrong_verifier() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "that isn't the code the browser was given: start again",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landing_codes_read_back_however_typed() {
+        let code = landing_code();
+        assert_eq!(code.len(), 9);
+        assert_eq!(&code[4..5], "-");
+        assert_eq!(verifier_hash(&code), verifier_hash(&code.to_lowercase().replace('-', " ")));
+        assert_eq!(verifier_hash("0O1I-L2AB"), verifier_hash("0011 12ab"));
+        assert_ne!(verifier_hash("0000-0000"), verifier_hash("0000-0001"));
+        assert_ne!(landing_code(), landing_code());
     }
 }

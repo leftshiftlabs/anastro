@@ -55,10 +55,12 @@ pub fn link_return(url: &Url) -> Option<String> {
 }
 
 /// The tunnel's redirect store sending this app back (§11.5):
-/// `anastro://redirects/done?flow=…&state=…`, with the flow's name and state
-/// and nothing else. The page for the flow (Settings for a GitHub account,
-/// Settings → Connectors for a connector) claims what the provider sent with
-/// the secret it kept, so another app claiming this scheme gets no code.
+/// `anastro://redirects/done?flow=…&state=…&verifier=…`, with the flow's
+/// name, its state and the landing's one-time code, and nothing else. The
+/// page for the flow (Settings for a GitHub account, Settings → Connectors
+/// for a connector) claims what the provider sent with the secret it kept
+/// and that code, so another app claiming this scheme gets no provider code,
+/// and someone who sent this device's browser their own flow gets nothing.
 pub fn redirect_return(url: &Url) -> Option<String> {
     if url.scheme() != "anastro" || url.host_str() != Some("redirects") || url.path() != "/done" {
         return None;
@@ -77,12 +79,19 @@ pub fn redirect_return(url: &Url) -> Option<String> {
         Some(_) => return None,
     };
     let state = only("state")??;
-    (!state.is_empty()
+    let verifier = only("verifier")?;
+    let valid = !state.is_empty()
         && state.len() <= 256
         && state
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
-    .then(|| format!("{page}?redirect_state={state}"))
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && verifier.as_deref().is_none_or(|v| {
+            !v.is_empty() && v.len() <= 16 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid.then(|| match verifier {
+        Some(v) => format!("{page}?redirect_state={state}&redirect_verifier={v}"),
+        None => format!("{page}?redirect_state={state}"),
+    })
 }
 
 #[tauri::command]
@@ -323,6 +332,10 @@ mod tests {
             done("anastro://redirects/done?flow=connector&state=Ab-_9").as_deref(),
             Some("/settings/mcp?redirect_state=Ab-_9")
         );
+        assert_eq!(
+            done("anastro://redirects/done?flow=github&state=Ab-_9&verifier=7K2Q-M9XD").as_deref(),
+            Some("/settings?redirect_state=Ab-_9&redirect_verifier=7K2Q-M9XD")
+        );
         for bad in [
             "anastro://redirects/done?flow=other&state=a",
             "anastro://redirects/done?flow=github&flow=connector&state=a",
@@ -330,6 +343,9 @@ mod tests {
             "anastro://redirects/done?state=",
             "anastro://redirects/done?state=a&state=b",
             "anastro://redirects/done?state=a%26code%3D1",
+            "anastro://redirects/done?state=a&verifier=",
+            "anastro://redirects/done?state=a&verifier=x%26code%3D1",
+            "anastro://redirects/done?state=a&verifier=a&verifier=b",
             "anastro://redirects/other?state=a",
             "https://redirects/done?state=a",
         ] {

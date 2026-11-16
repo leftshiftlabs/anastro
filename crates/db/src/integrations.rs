@@ -1742,16 +1742,18 @@ pub async fn land_redirect(
     state_hash: &[u8],
     flow: &str,
     params: &serde_json::Value,
+    verifier_hash: &[u8],
 ) -> Result<Option<String>, sqlx::Error> {
     let mut conn = db.write().await?;
     sqlx::query_scalar(
-        "update integrations.redirects set params = $3 \
+        "update integrations.redirects set params = $3, verifier_hash = $4 \
          where state_hash = $1 and flow = $2 and params is null and expires_at > now() \
          returning client",
     )
     .bind(state_hash)
     .bind(flow)
     .bind(params)
+    .bind(verifier_hash)
     .fetch_optional(&mut *conn)
     .await
 }
@@ -1763,20 +1765,25 @@ pub enum Claim {
     Landed(serde_json::Value),
     /// The flow is the caller's, but the redirect hasn't come back yet.
     Waiting,
+    /// It landed, and the claim needs the code the landing gave the browser.
+    NeedsVerifier,
+    /// Another code: the redirect is spent, and the flow starts again.
+    WrongVerifier,
     Unknown,
 }
 
 /// The parameters of a redirect `user` started, for the holder of its claim
-/// secret, once.
+/// secret with the code its landing gave the browser, once.
 pub async fn claim_redirect(
     db: &Db,
     state_hash: &[u8],
     user: Uuid,
     claim_hash: &[u8],
+    verifier_hash: Option<&[u8]>,
 ) -> Result<Claim, sqlx::Error> {
     let mut conn = db.write().await?;
-    let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
-        "select params from integrations.redirects \
+    let row: Option<(Option<serde_json::Value>, Option<Vec<u8>>)> = sqlx::query_as(
+        "select params, verifier_hash from integrations.redirects \
          where state_hash = $1 and user_id = $2 and claim_hash = $3 and expires_at > now()",
     )
     .bind(state_hash)
@@ -1786,8 +1793,16 @@ pub async fn claim_redirect(
     .await?;
     Ok(match row {
         None => Claim::Unknown,
-        Some((None,)) => Claim::Waiting,
-        Some((Some(_),)) => {
+        Some((None, _)) => Claim::Waiting,
+        Some((Some(_), _)) if verifier_hash.is_none() => Claim::NeedsVerifier,
+        Some((Some(_), stored)) if stored.as_deref() != verifier_hash => {
+            sqlx::query("delete from integrations.redirects where state_hash = $1")
+                .bind(state_hash)
+                .execute(&mut *conn)
+                .await?;
+            Claim::WrongVerifier
+        }
+        Some((Some(_), _)) => {
             let taken: Option<serde_json::Value> = sqlx::query_scalar(
                 "delete from integrations.redirects where state_hash = $1 and params is not null \
                  returning params",

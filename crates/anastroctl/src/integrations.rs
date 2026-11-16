@@ -380,27 +380,61 @@ async fn wait(
 /// Wait for a redirect to land in the tunnel's redirect store (§11.5), and
 /// take its code: once, with the claim secret only this client holds.
 async fn claim_redirect(session: &Session, state: &str, claim: &str) -> anyhow::Result<String> {
-    let body = json!({ "state": state, "claim": claim });
+    let v = claim_landed(session, "/v1/redirects/claim", state, claim, "GitHub").await?;
+    let r: anastro_api_types::integrations::ClaimedRedirect = serde_json::from_value(v)?;
+    if let Some(e) = r.error {
+        bail!(
+            "GitHub said {e}{}",
+            r.error_description
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default()
+        );
+    }
+    r.code.context("GitHub's redirect had no code")
+}
+
+/// Claim what landed in the redirect store at `path`, polling until the
+/// browser comes back. The page it lands on shows a one-time code, which
+/// binds the claim to that browser: ask for it then.
+pub(crate) async fn claim_landed(
+    session: &Session,
+    path: &str,
+    state: &str,
+    claim: &str,
+    provider: &str,
+) -> anyhow::Result<Value> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
+    let mut verifier: Option<String> = None;
     loop {
-        // 202 (no body yet) until the browser comes back.
-        let v: Value = session
-            .call(None, Method::POST, "/v1/redirects/claim", Some(&body))
-            .await?;
-        if !v.is_null() {
-            let r: anastro_api_types::integrations::ClaimedRedirect = serde_json::from_value(v)?;
-            if let Some(e) = r.error {
-                bail!(
-                    "GitHub said {e}{}",
-                    r.error_description
-                        .map(|d| format!(": {d}"))
-                        .unwrap_or_default()
-                );
-            }
-            return r.code.context("GitHub's redirect had no code");
+        let body = json!({ "state": state, "claim": claim, "verifier": verifier });
+        match session.call::<Value>(None, Method::POST, path, Some(&body)).await {
+            // 202 (no body yet) until the browser comes back.
+            Ok(v) if !v.is_null() => return Ok(v),
+            Ok(_) => {}
+            Err(e) => match e
+                .downcast_ref::<anastro_dwfsd::control::Status>()
+                .map(|s| s.code.as_u16())
+            {
+                Some(428) if verifier.is_none() => {
+                    let code = tokio::task::spawn_blocking(|| -> anyhow::Result<String> {
+                        eprint!("Type the code the browser shows: ");
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line)?;
+                        Ok(line.trim().to_owned())
+                    })
+                    .await??;
+                    if code.is_empty() {
+                        bail!("no code: start again");
+                    }
+                    verifier = Some(code);
+                    continue;
+                }
+                Some(403) => bail!("that isn't the code the browser showed: start again"),
+                _ => return Err(e),
+            },
         }
         if tokio::time::Instant::now() >= deadline {
-            bail!("gave up waiting for GitHub after 15 minutes");
+            bail!("gave up waiting for {provider} after 15 minutes");
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }

@@ -1336,6 +1336,8 @@ async fn mcp_oauth_callback(State(state): State<AppState>, Query(q): Query<Callb
         (status = 202, description = "The authorization server hasn't redirected yet: ask again"),
         (status = 400, body = Problem),
         (status = 404, body = Problem),
+        (status = 403, description = "Not the code the browser was given: the redirect is spent", body = Problem),
+        (status = 428, description = "The browser came back: send its code as `verifier`", body = Problem),
     )
 )]
 async fn mcp_oauth_claim(
@@ -1345,17 +1347,16 @@ async fn mcp_oauth_claim(
 ) -> Result<Response, ApiError> {
     let (_, db) = integrations(&state)?;
     let user = user_of(&principal)?;
-    let landed = match anastro_db::integrations::claim_redirect(
-        db,
-        &state_hash(&req.state),
-        user,
-        &state_hash(&req.claim),
-    )
-    .await?
-    {
+    let landed = match super::redirects::claim(db, &req, user).await? {
         anastro_db::integrations::Claim::Landed(v) => super::redirects::claimed(&v),
         anastro_db::integrations::Claim::Waiting => {
             return Ok(StatusCode::ACCEPTED.into_response());
+        }
+        anastro_db::integrations::Claim::NeedsVerifier => {
+            return Err(super::redirects::needs_verifier());
+        }
+        anastro_db::integrations::Claim::WrongVerifier => {
+            return Err(super::redirects::wrong_verifier());
         }
         anastro_db::integrations::Claim::Unknown => {
             return Err(ApiError::new(

@@ -1552,7 +1552,8 @@ async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
     );
     let state = start["state"].as_str().unwrap().to_owned();
     let claim = start["claim"].as_str().unwrap().to_owned();
-    let body = |claim: &str| json!({ "state": state, "claim": claim });
+    let verifier = std::cell::RefCell::new(None::<String>);
+    let body = |claim: &str| json!({ "state": state, "claim": claim, "verifier": *verifier.borrow() });
     // Nothing has come back yet.
     let (status, _, _) = c
         .send(
@@ -1568,12 +1569,19 @@ async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
     assert_eq!(status, StatusCode::ACCEPTED);
 
     // The authorization server sends the browser to the hooks hostname.
-    let (status, location) = land(&c, start["authorization_url"].as_str().unwrap()).await;
+    let (status, location, page) = land(&c, start["authorization_url"].as_str().unwrap()).await;
     assert_eq!(
         (status, location),
         (StatusCode::OK, None),
         "a terminal's page"
     );
+    // Its code, to type into anastroctl: the claim needs it.
+    let code = page
+        .split("anastroctl in your terminal: ")
+        .nth(1)
+        .and_then(|rest| rest.get(..9))
+        .unwrap_or_else(|| panic!("{page}"))
+        .to_owned();
     assert!(
         fake.state.lock().unwrap().access.is_empty(),
         "the landing redeems nothing"
@@ -1594,6 +1602,19 @@ async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+    let (status, _, _) = c
+        .send(
+            Method::POST,
+            "/v1/mcp/oauth/claim",
+            Call {
+                peer: Some(c.bob.1),
+                body: Some(body(&claim)),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "without the code");
+    *verifier.borrow_mut() = Some(code);
     let done = c
         .ok(
             Method::POST,
@@ -1626,10 +1647,10 @@ async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // An app is sent back through `anastro://`, with the flow and the state
-    // only, never the code.
+    // An app is sent back through `anastro://`, with the flow, the state and
+    // the landing's code, never the provider's.
     let start = connect_as(&c, id, "desktop").await;
-    let (status, location) = land(&c, start["authorization_url"].as_str().unwrap()).await;
+    let (status, location, _) = land(&c, start["authorization_url"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::FOUND);
     let back = url::Url::parse(&location.unwrap()).unwrap();
     assert_eq!(
@@ -1638,7 +1659,7 @@ async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
     );
     let pairs: Vec<(String, String)> = back.query_pairs().into_owned().collect();
     assert_eq!(
-        pairs,
+        pairs[..2],
         [
             ("flow".to_owned(), "connector".to_owned()),
             (
@@ -1647,6 +1668,8 @@ async fn connector_oauth_finishes_through_the_redirect_store(pool: PgPool) {
             ),
         ]
     );
+    assert_eq!(pairs[2].0, "verifier");
+    assert_eq!(pairs.len(), 3);
 }
 
 async fn connect_as(c: &Cluster, id: &str, client: &str) -> Value {
@@ -1660,7 +1683,7 @@ async fn connect_as(c: &Cluster, id: &str, client: &str) -> Value {
 }
 
 /// Follow the authorization server to the hooks hostname, and land there.
-async fn land(c: &Cluster, url: &str) -> (StatusCode, Option<String>) {
+async fn land(c: &Cluster, url: &str) -> (StatusCode, Option<String>, String) {
     let res = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1689,5 +1712,7 @@ async fn land(c: &Cluster, url: &str) -> (StatusCode, Option<String>) {
         .headers()
         .get("location")
         .map(|v| v.to_str().unwrap().to_owned());
-    (res.status(), location)
+    let status = res.status();
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    (status, location, String::from_utf8_lossy(&body).into_owned())
 }

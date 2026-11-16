@@ -50,7 +50,7 @@ const handled = new Set<string>();
 function useLinkReturn(): Outcome | undefined {
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const search = useSearch({ strict: false }) as { code?: string; state?: string; redirect_state?: string };
+  const search = useSearch({ strict: false }) as { code?: string; state?: string; redirect_state?: string; redirect_verifier?: string };
   // With the tunnel, the app comes back with the state only, and claims the
   // code GitHub sent to the hooks hostname (§11.5).
   const state = search.state ?? search.redirect_state;
@@ -64,7 +64,9 @@ function useLinkReturn(): Outcome | undefined {
       if (pending?.kind !== "user" || pending.state !== state) throw new Error("this browser didn't start that link: start again");
       let code = search.code;
       if (!code && pending.claim) {
-        const claimed = await call(api.POST("/v1/redirects/claim", { body: { state, claim: pending.claim } }));
+        const claimed = await call(
+          api.POST("/v1/redirects/claim", { body: { state, claim: pending.claim, verifier: search.redirect_verifier } }),
+        );
         if (claimed?.error) throw new Error(claimed.error_description ?? claimed.error);
         code = claimed?.code ?? undefined;
       }
@@ -79,7 +81,7 @@ function useLinkReturn(): Outcome | undefined {
         void qc.invalidateQueries({ queryKey: ["github"] });
         void navigate({ to: PAGE, search: {}, replace: true });
       });
-  }, [once, state, search.code, qc, navigate]);
+  }, [once, state, search.code, search.redirect_verifier, qc, navigate]);
   return outcome;
 }
 

@@ -43,7 +43,7 @@ import { ago } from "@/lib/format";
 import { useCurrent } from "@/lib/org";
 import { report, SettingsPage } from "./settings";
 
-export type McpSearch = { mcp_connected?: string; mcp_error?: string; redirect_state?: string };
+export type McpSearch = { mcp_connected?: string; mcp_error?: string; redirect_state?: string; redirect_verifier?: string };
 
 /**
  * The apps name themselves, so with the tunnel on the cluster sends the authorization server's
@@ -65,7 +65,7 @@ const claimed = new Set<string>();
  * claim what the authorization server sent with the secret kept on leaving,
  * and let `apid` finish connecting. 202 until the redirect has landed.
  */
-function useConnectorReturn(state: string | undefined) {
+function useConnectorReturn(state: string | undefined, verifier: string | undefined) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   useEffect(() => {
@@ -82,7 +82,7 @@ function useConnectorReturn(state: string | undefined) {
     const finish = async (): Promise<string> => {
       if (pending?.state !== state) throw new Error("this app didn't start that connection: connect again");
       for (let i = 0; i < 30; i++) {
-        const r = await api.POST("/v1/mcp/oauth/claim", { body: { state, claim: pending.claim } });
+        const r = await api.POST("/v1/mcp/oauth/claim", { body: { state, claim: pending.claim, verifier } });
         if (r.response.status === 202) {
           await new Promise((done) => setTimeout(done, 1000));
           continue;
@@ -96,7 +96,7 @@ function useConnectorReturn(state: string | undefined) {
       .then((server) => navigate({ to: "/settings/mcp", search: { mcp_connected: server }, replace: true }))
       .catch((e: unknown) => navigate({ to: "/settings/mcp", search: { mcp_error: errorMessage(e) }, replace: true }))
       .finally(() => void qc.invalidateQueries({ queryKey: ["mcp"] }));
-  }, [state, navigate, qc]);
+  }, [state, verifier, navigate, qc]);
 }
 
 const auths = ["none", "header", "user_header", "oauth"] as const;
@@ -126,7 +126,7 @@ const statuses: Record<
 export function McpSettings() {
   const search = useSearch({ strict: false }) as McpSearch;
   const { org } = useCurrent();
-  useConnectorReturn(search.redirect_state);
+  useConnectorReturn(search.redirect_state, search.redirect_verifier);
   return (
     <SettingsPage title="Connectors">
       <SettingsSection

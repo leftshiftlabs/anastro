@@ -6027,7 +6027,27 @@
               }
             }
           },
+          "403": {
+            "description": "Not the code the browser was given: the redirect is spent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "The browser came back: send its code as `verifier`",
             "content": {
               "application/json": {
                 "schema": {
@@ -9607,7 +9627,27 @@
           "202": {
             "description": "The provider hasn't redirected yet: ask again"
           },
+          "403": {
+            "description": "Not the code the browser was given: the redirect is spent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "The browser came back: send its code as `verifier`",
             "content": {
               "application/json": {
                 "schema": {
@@ -14748,6 +14788,13 @@
           },
           "state": {
             "type": "string"
+          },
+          "verifier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The code the landing gave the browser that came back: in the apps'\n`anastro://redirects/done` link, or shown to type into anastroctl.\nWithout it, a landed redirect answers 428; a wrong one spends it."
           }
         }
       },
@@ -21468,6 +21515,14 @@
             "format": "uuid",
             "description": "Whose access the thread uses (§18.6)."
           },
+          "active_order": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Where among your active threads, lowest first; none until you move\nit, which lists it before those you moved, newest first."
+          },
           "archived_at": {
             "type": [
               "string",
@@ -22348,6 +22403,14 @@
         "type": "object",
         "description": "What `PATCH /v1/threads/{id}/state` changes of your state of a thread\n(§14.13); what's left out stays as it is.",
         "properties": {
+          "active_order": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Where among your active threads, lowest first."
+          },
           "auto_settle": {
             "type": [
               "boolean",

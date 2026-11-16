@@ -260,6 +260,11 @@ impl ClientKind {
 pub struct ClaimRedirect {
     pub state: String,
     pub claim: String,
+    /// The code the landing gave the browser that came back: in the apps'
+    /// `anastro://redirects/done` link, or shown to type into anastroctl.
+    /// Without it, a landed redirect answers 428; a wrong one spends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
 }
 
 /// A provider's redirect, as it landed on the hooks hostname.
