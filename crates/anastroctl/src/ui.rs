@@ -660,7 +660,8 @@ impl Proxy {
         if let Some(response) = self.loopback_return(&req) {
             return harden(response);
         }
-        harden(self.handle_inner(req).await)
+        let path = req.uri().path().to_owned();
+        harden_path(&path, self.handle_inner(req).await)
     }
 
     /// GitHub's return to [`LOOPBACK_CALLBACK`] on this proxy's port at a
@@ -709,7 +710,7 @@ impl Proxy {
         } else {
             response
         };
-        harden(response)
+        harden_path(req.uri().path(), response)
     }
 
     async fn handle_inner(&self, req: Request<Incoming>) -> Response<Body> {
@@ -998,6 +999,20 @@ pub fn harden<B>(mut response: Response<B>) -> Response<B> {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    response
+}
+
+/// [`harden`], except that the Browser tab's DevTools (`/devtools/`, from the
+/// UI's build) may also start its own workers from this origin, for
+/// formatting sources and reading heap snapshots.
+pub fn harden_path<B>(path: &str, response: Response<B>) -> Response<B> {
+    let mut response = harden(response);
+    if path.starts_with("/devtools/") {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("worker-src 'self' blob:"),
+        );
+    }
     response
 }
 
@@ -2600,6 +2615,23 @@ mod tests {
             "/.anastroctl/no-service-workers/"
         );
         assert_eq!(malicious[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn devtools_pages_may_start_their_own_workers() {
+        let response = || Response::builder().body(()).unwrap();
+        let devtools = harden_path("/devtools/158.0.1/devtools_app.html", response());
+        assert_eq!(
+            devtools.headers()[header::CONTENT_SECURITY_POLICY],
+            "worker-src 'self' blob:"
+        );
+        for path in ["/", "/v1/devtools/x", "/assets/devtools/x.js"] {
+            assert_eq!(
+                harden_path(path, response()).headers()[header::CONTENT_SECURITY_POLICY],
+                "worker-src blob:",
+                "{path}"
+            );
+        }
     }
 
     #[test]

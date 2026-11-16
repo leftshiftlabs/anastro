@@ -481,7 +481,7 @@ fn local_ui(dir: &Path, path: &str) -> Option<Response<ui::Body>> {
         dir.join("index.html")
     };
     let bytes = std::fs::read(&file).ok()?;
-    Some(ui_response(&file, Bytes::from(bytes)))
+    Some(ui_response(path, &file, Bytes::from(bytes)))
 }
 
 fn ui_path(path: &str) -> Option<&str> {
@@ -517,10 +517,10 @@ fn bundled_ui_response(
     } else {
         ("index.html", bundled("index.html")?)
     };
-    Some(ui_response(Path::new(name), Bytes::from_static(bytes)))
+    Some(ui_response(path, Path::new(name), Bytes::from_static(bytes)))
 }
 
-fn ui_response(file: &Path, bytes: Bytes) -> Response<ui::Body> {
+fn ui_response(path: &str, file: &Path, bytes: Bytes) -> Response<ui::Body> {
     let kind = match file.extension().and_then(|e| e.to_str()) {
         Some("html") => "text/html; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
@@ -533,7 +533,8 @@ fn ui_response(file: &Path, bytes: Bytes) -> Response<ui::Body> {
         Some("txt") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
-    ui::harden(
+    ui::harden_path(
+        path,
         Response::builder()
             .header(header::CONTENT_TYPE, kind)
             .header(header::CACHE_CONTROL, "no-store")
@@ -709,7 +710,7 @@ mod tests {
             ("terminal.wasm", "application/wasm"),
             ("licenses.txt", "text/plain; charset=utf-8"),
         ] {
-            let response = ui_response(Path::new(name), Bytes::new());
+            let response = ui_response(&format!("/{name}"), Path::new(name), Bytes::new());
             assert_eq!(response.headers()[header::CONTENT_TYPE], expected, "{name}");
             assert_hardened(&response);
         }

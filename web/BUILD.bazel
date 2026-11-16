@@ -16,6 +16,7 @@ copy_to_bin(
     srcs = glob([
         "src/**",
         "e2e/**",
+        "public/**",
     ]) + [
         "THIRD_PARTY_NOTICES.md",
         "dev-tunnel.mjs",

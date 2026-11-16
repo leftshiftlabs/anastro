@@ -32,6 +32,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       ../web/vite.config.ts
       ../web/playwright.config.ts
       ../web/src
+      # Chrome's DevTools frontend, copied into the build as it is.
+      ../web/public
       ../web/e2e
       # Settings → About shows it (src/routes/preferences.tsx).
       ../web/THIRD_PARTY_NOTICES.md

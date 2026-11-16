@@ -1,8 +1,9 @@
 //! The web UI at `/` (§15.1): the build embedded at compile time
 //! (`ANASTRO_UI_DIST`, see `build.rs`), or a directory (`apid --ui-dir`) read
 //! on each request, for development. Paths that aren't files are the SPA's own
-//! routes and get `index.html`; Vite's content-hashed `assets/` are cached for
-//! good, everything else is revalidated.
+//! routes and get `index.html`; Vite's content-hashed `assets/` and the
+//! versioned DevTools frontend under `devtools/<version>/` are cached for good,
+//! everything else is revalidated.
 
 use std::path::PathBuf;
 
@@ -92,20 +93,25 @@ pub(crate) async fn serve(ui: Ui, req: Request<Body>) -> Response {
 /// A path the SPA's router handles: not under `assets/`, and with no file
 /// extension, so a missing script or image is a 404 rather than HTML.
 fn client_route(rel: &str) -> bool {
-    !rel.starts_with("assets/") && !rel.rsplit('/').next().unwrap_or(rel).contains('.')
+    !rel.starts_with("assets/")
+        && !rel.starts_with("devtools/")
+        && !rel.rsplit('/').next().unwrap_or(rel).contains('.')
 }
 
 fn file(status: StatusCode, rel: &str, bytes: Bytes) -> Response {
     let mut res = (status, bytes).into_response();
     let h = res.headers_mut();
     let html = rel.ends_with(".html");
+    // The Browser tab's DevTools (`web/public/devtools/<version>/`), framed
+    // by the UI's own pages.
+    let devtools = rel.starts_with("devtools/");
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type(rel)),
     );
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if rel.starts_with("assets/") {
+        HeaderValue::from_static(if rel.starts_with("assets/") || devtools {
             "public, max-age=31536000, immutable"
         } else {
             "no-cache"
@@ -115,7 +121,16 @@ fn file(status: StatusCode, rel: &str, bytes: Bytes) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if html {
+    if html && devtools {
+        h.insert(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("SAMEORIGIN"),
+        );
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'self'"),
+        );
+    } else if html {
         // Never framed: a page acting as the user must not be clickjacked.
         h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
         h.insert(
@@ -158,6 +173,11 @@ mod tests {
 
     static FILES: &[(&str, &[u8])] = &[
         ("assets/index-abc123.js", b"console.log(1)"),
+        (
+            "devtools/158.0.1/devtools_app.html",
+            b"<!doctype html><title>DevTools</title>",
+        ),
+        ("devtools/158.0.1/main.js", b"export {}"),
         ("favicon.svg", b"<svg/>"),
         ("index.html", b"<!doctype html><div id=root></div>"),
     ];
@@ -219,8 +239,35 @@ mod tests {
         assert_eq!(header(&res, header::CONTENT_TYPE), "image/svg+xml");
         assert_eq!(header(&res, header::CACHE_CONTROL), "no-cache");
 
+        // The Browser tab's DevTools: versioned, and framed by the UI alone.
+        let (status, res, body) =
+            get(&ui, Method::GET, "/devtools/158.0.1/devtools_app.html").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("DevTools"));
+        assert_eq!(header(&res, header::X_FRAME_OPTIONS), "SAMEORIGIN");
+        assert_eq!(
+            header(&res, header::CONTENT_SECURITY_POLICY),
+            "frame-ancestors 'self'"
+        );
+        assert_eq!(
+            header(&res, header::CACHE_CONTROL),
+            "public, max-age=31536000, immutable"
+        );
+        let (_, res, _) = get(&ui, Method::GET, "/devtools/158.0.1/main.js").await;
+        assert_eq!(
+            header(&res, header::CACHE_CONTROL),
+            "public, max-age=31536000, immutable"
+        );
+
         // A missing file is not the app; neither are the API's paths.
-        for missing in ["/assets/index-old.js", "/logo.png", "/v1/nope", "/api/nope"] {
+        for missing in [
+            "/assets/index-old.js",
+            "/logo.png",
+            "/v1/nope",
+            "/api/nope",
+            "/devtools/157.0.1/devtools_app.html",
+            "/devtools/158.0.1/panels",
+        ] {
             assert_eq!(
                 get(&ui, Method::GET, missing).await.0,
                 StatusCode::NOT_FOUND,
