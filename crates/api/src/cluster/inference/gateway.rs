@@ -75,7 +75,7 @@ async fn responses(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     gateway(&state, &principal, &headers, body, Dialect::Responses, None).await
 }
@@ -100,7 +100,7 @@ async fn chat_completions(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     gateway(
         &state,
@@ -133,7 +133,7 @@ async fn messages(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     gateway(&state, &principal, &headers, body, Dialect::Messages, None).await
 }
@@ -158,7 +158,7 @@ async fn anthropic_messages(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Response {
     gateway(&state, &principal, &headers, body, Dialect::Messages, None).await
 }
@@ -402,21 +402,21 @@ pub(crate) async fn for_machine(
     let via = Some(machine);
     let result = match (method.as_str(), rest) {
         ("POST", "responses") => {
-            return gateway(state, &principal, headers, body, Dialect::Responses, via).await;
+            return gateway(state, &principal, headers, body.into(), Dialect::Responses, via).await;
         }
         ("POST", "chat/completions") => {
             return gateway(
                 state,
                 &principal,
                 headers,
-                body,
+                body.into(),
                 Dialect::ChatCompletions,
                 via,
             )
             .await;
         }
         ("POST", "messages" | "anthropic/v1/messages") => {
-            return gateway(state, &principal, headers, body, Dialect::Messages, via).await;
+            return gateway(state, &principal, headers, body.into(), Dialect::Messages, via).await;
         }
         ("GET", "models") => models(state, &principal, headers, via)
             .await
@@ -788,7 +788,7 @@ async fn gateway(
     state: &AppState,
     principal: &Principal,
     headers: &HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
     dialect: Dialect,
     via: Option<Uuid>,
 ) -> Response {
@@ -802,13 +802,22 @@ async fn serve(
     state: &AppState,
     principal: &Principal,
     headers: &HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
     dialect: Dialect,
     via: Option<Uuid>,
 ) -> Result<Response, Refused> {
     let inf = inference(state)?;
     let db = db(state)?;
     let caller = caller(inf, db, principal, headers, None, via).await?;
+    // Read only once the caller is known: up to 64 MiB, which nobody without
+    // a token should get to make apid hold.
+    let body = axum::body::to_bytes(body, MAX_REQUEST).await.map_err(|_| {
+        Refused::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "the request body is over 64 MiB, or was cut off",
+        )
+    })?;
     let bad = |d: &str| Refused::new(StatusCode::BAD_REQUEST, "bad_request", d);
     let body: Value =
         serde_json::from_slice(&body).map_err(|_| bad("the request body must be JSON"))?;
