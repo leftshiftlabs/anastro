@@ -49,6 +49,8 @@ test("make an API key in Settings, reach the cluster with it, and revoke it", as
   await page.getByTestId("key-ci").getByRole("button", { name: "Revoke" }).click();
   await page.getByRole("dialog", { name: "Revoke ci?" }).getByRole("button", { name: "Revoke" }).click();
   await expect(page.getByText("No API keys.")).toBeVisible();
-  await expect.poll(() => asKey(secret, "/v1/auth/whoami"), { timeout: 15_000 }).toBeNull();
+  // This stack's node admits any key (`--iroh-allow-any`), so the revoked key
+  // still connects, and the gate takes it for nobody.
+  await expect.poll(() => asKey(secret, "/v1/auth/whoami"), { timeout: 15_000 }).toMatchObject({ kind: "anonymous" });
   expect(errors).toEqual([]);
 });

@@ -64,17 +64,27 @@ test("sign in through a device, make a project, a thread and a machine", async (
   await page.getByRole("option", { name: "Say hello" }).click();
   await expect(row.getByRole("link")).toBeVisible();
   await row.getByRole("link").click();
-  await expect(page.getByRole("button", { name: /scratch.*starting/ })).toBeVisible();
-  await expect(page.getByText("starting scratch…")).toBeVisible();
+  // The header counts the thread's machines and says what's starting.
+  await expect(page.getByRole("status").filter({ hasText: "Starting scratch" })).toBeVisible();
   // Attaching it from outside the thread is a line in the thread's log, for the agent too (§14.5).
   const timeline = page.getByRole("main");
   await expect(timeline.getByText("admin attached scratch")).toBeVisible();
 
-  // Detach it from its chip's menu: a line in the log too. Then destroy it from Machines.
-  await page.getByRole("button", { name: /scratch.*starting/ }).click();
+  // Detach it from its chip's menu, among the thread's machines: a line in the
+  // log too. Then destroy it from Machines.
+  await page.getByRole("main").getByRole("button", { name: "1 machine" }).click();
+  const attached = page.getByRole("dialog", { name: "Attached machines" });
+  await attached.getByRole("button", { name: /^scratch/ }).click();
   await page.getByRole("menuitem", { name: "Detach from thread" }).click();
-  await expect(page.getByRole("button", { name: /scratch.*starting/ })).toBeHidden();
-  await expect(timeline.getByText("admin detached scratch")).toBeVisible();
+  await expect(attached.getByRole("button", { name: /^scratch/ })).toBeHidden();
+  await page.keyboard.press("Escape");
+  // Machine changes with nothing between them fold into one line, which
+  // opens to list them; a retried model call between them keeps them apart.
+  const detached = timeline.getByText("admin detached scratch");
+  const folded = timeline.getByRole("button", { name: /admin made \d+ machine changes/ });
+  await expect(detached.or(folded)).toBeVisible();
+  if (await folded.isVisible()) await folded.click();
+  await expect(detached).toBeVisible();
   if (process.env.E2E_SCREENSHOT) await page.screenshot({ path: process.env.E2E_SCREENSHOT });
   await nav.locator('a[href="/machines"]').click();
   await row.getByRole("button", { name: /Destroy/ }).click();
@@ -83,7 +93,8 @@ test("sign in through a device, make a project, a thread and a machine", async (
 
   // Signing out ends this browser's turn with the device: the UI says how to open it again.
   await nav.getByRole("button", { name: /Sign out/ }).click();
-  await expect(page).toHaveURL(/\/sign-in$/);
-  await expect(page.getByText("Open Anastro from your device")).toBeVisible();
+  // The proxy's Clear-Site-Data reloads the page, which then gets the proxy's
+  // own signed-out page: either says how to open it again.
+  await expect(page.getByText(/Open Anastro from your device|Signed out\. Open the link anastroctl ui printed/)).toBeVisible();
   expect(errors).toEqual([]);
 });
