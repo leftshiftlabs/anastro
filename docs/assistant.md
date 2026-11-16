@@ -1,0 +1,378 @@
+# The assistant: a per-user always-on agent
+
+Status: **draft design, nothing built.** Section numbers (§) refer to `docs/spec.md`. Decisions are marked **D1**, **D2**, … and collected in §13; all but the name (D12) are settled.
+
+## 1. What it is
+
+Every person gets an **assistant**: an agent that keeps working while they're away. It wakes on events and timers, remembers what it has learned, acts with that person's access and no more, and messages them only when something is worth their attention.
+
+Anastro already runs agents. What the assistant adds is the layer *above* threads: it watches the person's threads, pull requests and connected apps, starts and steers threads for them, and tells them what happened. Claude Duet can see Claude sessions on your computers but can't direct them; this one can.
+
+What it's for, concretely:
+
+- **"Your agents overnight."** A morning brief: which threads finished, which failed and why, which PRs merged, which wait on you.
+- **Nudges.** A thread has waited on your approval for two hours; CI failed on a PR one of your threads opened; a reviewer asked for changes.
+- **Delegation.** "When the reviewer on #412 replies, address the comments." The assistant sets a follow-up, wakes on the review event, and starts or steers the thread that owns the PR.
+- **Answers.** "What's going on with the auth refactor?" from the phone, answered from the threads, PRs and its own notes.
+- **Connected apps.** Read-only check-ins of the person's connectors (Linear, Sentry, …) on a schedule, surfacing what matters.
+
+**Not in v1:** a browser or computer of its own (it delegates machine work to threads), payments, an email address or phone number of its own, several assistants per person, and voice.
+
+### 1.1 Prior art
+
+| | Claude Duet | OpenAI dots | Hermes Agent | Anastro assistant |
+|---|---|---|---|---|
+| Runs on | Cloud VM with a browser | Cloud computer per dot; local access opt-in | One long-lived gateway daemon on a host | Control plane (Pi Durable); machines only through threads it starts |
+| Wakes | Checks accounts every few hours; morning brief | Schedules; idle "proactive research" | 60 s cron ticker; agent-set wakeups; process-exit watchers | Event inbox (§3) and timers (§4) |
+| Memory | Imported from Claude account | Inherited and self-formed; **not inspectable** | `MEMORY.md`/`USER.md`, hard-capped, frozen per session | Per-user files in Postgres, editable in the UI (§5) |
+| Acting | Shows the exact action before send/pay/sign/delete | Per-action rules; read-only while proactive | Dangerous-command approvals over chat; deny when unattended | Existing approvals; proactive runs read-only (§6.3) |
+| Reaching you | One thread, topic channels, push | ChatGPT, Slack, Teams | 25+ chat platforms | Assistant view, OS notifications, push (§7) |
+
+The design follows Anthropic's [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents): an agent that is **mostly asleep**, waking for bounded **runs**, with five pieces of plumbing around an ordinary agent loop: an inbox, timers, memory, permissions and an outbox. Two habits are taken from Hermes: commit an event before acknowledging it, and advance a timer before running it.
+
+## 2. Model
+
+```mermaid
+flowchart LR
+    subgraph Sources
+      EV["core.events<br/>thread status, github.*"]
+      TM["assistant.timers"]
+      CK["check-in schedule<br/>(connectors)"]
+    end
+    EV -->|"consumer cursor"| IN[("assistant.inbox")]
+    TM -->|"due: enqueue, advance"| IN
+    CK --> TM
+    IN -->|"sweeper: claim batch,<br/>one run at a time"| RUN["Run thread<br/>(Pi Durable, acting as the user)"]
+    MEM[("assistant.memory")] -->|"snapshot at start"| RUN
+    RUN -->|"memory_write"| MEM
+    RUN -->|"timer_set"| TM
+    RUN -->|"threads, PRs, connectors<br/>(as the user)"| API["apid"]
+    RUN -->|"notify / silence / ask"| OUT[("assistant.outbox")]
+    OUT -->|"dispatcher"| U["Assistant view · OS notification · push"]
+    U -->|"reply"| HOME["Home thread"]
+    HOME --> MEM
+    HOME --> TM
+```
+
+- **An assistant** is one row per person per org (`assistant.assistants`, **D1**), with its settings (§9) and a **home thread** in the person's one-off project (`auth.projects.one_off_for`, migration 0042). It exists only once the person turns it on.
+- **The home thread** is the conversation with the person. It's a thread like any other (§14), of kind `assistant_home`, left out of the sidebar as side chats are (§14.14), and shown in its own view (§10). It is where the person talks to the assistant, where the assistant's notices appear, and where replies resume work.
+- **A run** is one bounded wake-up for background work: a fresh thread of kind `assistant_run`, a child of the home thread (`spawned_by`, as sub-agents are, §14.16), started with the assistant's memory and the batch of events that woke it. It ends in one of three ways: it **notifies** (§7), it stays **silent**, or it **waits** on an approval or question. Then it's done, and the assistant sleeps (**D2**).
+- **Nothing runs between runs.** No sidecar task, no machine, no tokens. An assistant with nothing to do costs a row.
+
+Why a fresh thread per run rather than turns on the home thread:
+
+- **Cost.** A check-in every few hours misses the prompt cache whatever we do. A fresh run pays for the system prompt, memory and its events; a turn on the home thread would pay for the whole conversation, compacted or not.
+- **Isolation.** A run reads untrusted text (PR comments, connector results). Keeping it out of the home conversation means an injected instruction lives and dies with one run, and the run's narrower permissions (§6.3) bound what it can do.
+- **Waiting doesn't block.** A run waiting on an approval is just a waiting thread. The next event starts another run (§3.3), as the article's deferred tool calls do.
+- **History.** Each run is a thread the person can open: what woke it, what it read, what it did.
+
+The home thread sees the runs through its tools (`assistant_runs`, `thread_entries`) and through the notices in its context (§7.4), so "why did you tell me that?" has an answer.
+
+## 3. Inbox
+
+### 3.1 Table
+
+`assistant.inbox`:
+
+| Column | |
+|---|---|
+| `id` | bigserial |
+| `assistant_id` | |
+| `source` | `thread`, `github`, `timer`, `checkin`, `feedback`, later `webhook` |
+| `dedupe_key` | From the source: the event ID, `timer:<id>:<fire_at>`, a GitHub delivery ID. `unique (assistant_id, dedupe_key)` |
+| `subject` | What it's about, for re-authorization: `thread:<id>`, `pull_request:<id>`, `connector:<name>` |
+| `payload` | jsonb, a summary for the model: never secrets, and untrusted text marked as such (§6.4) |
+| `available_at` | When it may be claimed: now plus the batching window (§3.3) |
+| `status` | `pending` → `claimed` → `done`, or `dropped` with a reason |
+| `run_thread_id` | The run that took it |
+| `note`, `grant_id` | From the watch or timer that asked for it (§4.4, §6.3), else null |
+
+The inbox carries what the assistant **wasn't told directly**. The person's own messages go to the home thread through the thread API as they do today (§14.6: Pi's queue, steering and batching already do what an inbox would), and approval decisions and answers resume the waiting run thread in place as they do for any thread.
+
+### 3.2 Writers
+
+- **The events consumer** (`assistant-events`): the first consumer to use `core.consumer_offsets` as §6.7 describes, reading `WHERE id > last_id` up to the safe watermark on the `anastro_events` doorbell or every few seconds. It maps each event to the assistants that subscribe to it (§8) and inserts their inbox rows in the same transaction as it advances its cursor, so an event is never lost or doubled. It runs on the `schedd` leader, as the only consumer today does.
+- **The timer sweeper** (§4).
+- **Feedback** from the person on a notice (§7.5).
+
+### 3.3 The worker
+
+Every `apid` sweeps, as `limit_recovery` does (`crates/api/src/cluster/limit_recovery.rs`): every 2 s, and on the doorbell, `FOR UPDATE SKIP LOCKED` over assistants that have claimable inbox rows and **no run at work**. For each, in one transaction:
+
+1. **Re-authorize.** The person is enabled and still in the org; each row's `subject` is still visible to them (§18.5). Rows that aren't are `dropped` (`no_access`), so an event about a project they've left never reaches a model.
+2. **Batch.** Claim every claimable row, up to 50, oldest first. Several quick events become one run that answers once.
+3. **Start the run** through the sidecar with request ID `assistant-run:<first inbox id>`, so a retry after a crash finds the run already started rather than starting a second.
+4. Mark the rows `claimed` with the run's ID; once the sidecar has the run, `done`.
+
+**One run at a time per assistant** (`assistant.assistants.active_run`). Events that arrive while one works wait for the next run; they don't interrupt it. A run that is **waiting** on a person no longer counts as at work, so it doesn't hold the next run up. The person's own messages are never queued behind a run: they go to the home thread.
+
+**Batching window.** A row is claimable `[assistant] batch_window` after it arrives (30 s by default), so a burst (a PR review with twelve comments, five threads finishing together) wakes one run. Timers and `high` events skip the window.
+
+**Failures.** A run that fails to start leaves its rows `pending` with `attempts` bumped and a backoff, as `limit_recovery` backs off; after 5 attempts they're `dropped` (`start_failed`) and the assistant's status says so. A run thread that fails midway is a failed thread like any other; its rows stay `done`: they were delivered, and rerunning a run with side effects is not safe (§14.10).
+
+## 4. Timers
+
+### 4.1 Table
+
+`assistant.timers`:
+
+| Column | |
+|---|---|
+| `id`, `assistant_id` | |
+| `kind` | `follow_up` (once) or `schedule` (recurring) |
+| `name` | Unique per assistant for schedules (`morning-brief`, `checkin`) |
+| `at` / `every` | A time for follow-ups; for schedules the §4 schedule syntax extended with weekdays (`daily 08:00`, `weekdays 08:00`, `every 4h`), parsed by `config/src/schedule.rs` |
+| `timezone` | The person's, from the assistant's settings |
+| `note` | What to do when it fires, written by whoever set it |
+| `next_fire_at` | |
+| `created_by` | `user` or the run or home thread that set it |
+| `grant_id` | A pre-approval the person confirmed (§6.3), else null |
+| `enabled` | |
+
+### 4.2 Firing
+
+The same sweep as the inbox, `SKIP LOCKED` over timers with `next_fire_at <= now()`. In one transaction: insert the inbox row (`timer:<id>:<next_fire_at>` as its dedupe key), then **advance `next_fire_at`** for a schedule or delete a follow-up. A crash after the commit can't fire twice; one before it fires on the next sweep.
+
+**Missed slots.** After the cluster was down: a schedule fires once for its latest missed slot if that's within its grace (half its period, between 2 minutes and 2 hours), and otherwise skips to its next. Nobody wants six morning briefs at noon.
+
+**Quiet hours** (§9) delay a timer's run, not just its notification, unless it's `high`.
+
+### 4.3 Who sets them
+
+- **The person**, in the assistant's settings or by asking ("brief me at 8 on weekdays").
+- **The assistant**, with `timer_set({at | every, note, name?})`, `timer_list` and `timer_cancel`, from the home thread or a run. Limits: at most 50 per assistant, and schedules the assistant sets no more often than every 15 minutes; a follow-up at least a minute away.
+- **Built in**, created with the assistant and editable like the rest:
+  - `morning-brief`, `weekdays 08:00` local, off until the person sets it in onboarding;
+  - `checkin`, which reads the person's connectors (§8.3) (**D3**). It's **off until the person turns it on**; then it runs `every 4h` within working hours by default, and the person may set it to any schedule (no more often than every 15 minutes) or limit it to some connectors;
+  - `dream`, weekly (§5.4).
+
+### 4.4 Watches
+
+A follow-up on an event rather than a time ("when the reviewer on #412 replies") is a **watch**: `assistant.watches (id, assistant_id, subject, events, note, grant_id, until)`, set with `watch_set({subject, events, note, until?})` and removed with `watch_cancel`. The events consumer (§3.2) delivers events on a watched subject even when the default subscriptions (§8) wouldn't, and stamps the inbox row with the watch's `note` and `grant_id`, so the run knows why it woke and what it may do (§6.3). A watch ends at `until` (at most 14 days), when the assistant cancels it, or when its subject is gone (thread deleted, PR closed). A watch may carry a timer as its deadline ("if nobody reviews by Friday, tell me"), which fires only if the watch hasn't.
+
+## 5. Memory
+
+### 5.1 Store
+
+`assistant.memory` holds files: `(assistant_id, path, content, version, updated_by, updated_at)`, and `assistant.memory_revisions` keeps the previous content of each change for 30 days, so any change can be seen and undone. Memory lives in Postgres with the rest of the thread data (§6.6) and is backed up with it (§7).
+
+| Path | Holds | Written by |
+|---|---|---|
+| `instructions.md` | How the person wants the assistant to behave: what matters, what to ignore, tone, when to ping | The person (**D4**) |
+| `user.md` | What it has learned about them: role, projects, preferences, corrections | The assistant |
+| `tasks/<slug>.md` | One per piece of ongoing work: what's done, what's left, the threads, PRs and timers involved | The assistant |
+| `notes/<slug>.md` | Anything else worth keeping | The assistant |
+
+**Store only what can't be looked up again.** Threads, PRs, their status and history are in Anastro already, so memory holds pointers (`thread:<id>`, `pr:<repo>#<n>`) and what they mean to the person, not copies.
+
+**Caps.** 4 KiB for `instructions.md` and `user.md` each, 8 KiB per task or note, 64 KiB in all. A write past a cap is refused, with what's there, so the assistant has to curate rather than append. Hermes's experience is that the cap is what keeps memory useful.
+
+### 5.2 Loading
+
+At the start of every run and of every home-thread conversation (after a `/clear` or compaction too), the system prompt gets a **snapshot**: `instructions.md` and `user.md` in full, and an index of the rest (path, first line, last updated). Tasks and notes are read on demand. The snapshot doesn't change during the conversation, so the prompt cache stays valid; writes are on disk at once and in the next run's snapshot.
+
+The last notices sent (§7.4) are added too, so the assistant knows what it already said.
+
+### 5.3 Tools
+
+`memory_read(path)`, `memory_write(path, content, expected_version?)`, `memory_edit(path, old, new)` (an exact replacement, as the Edit tool does) and `memory_delete(path)`. Writes carry the tool call's idempotency key (§14.9), so a retried write lands once, and a stale `expected_version` is refused with the current content. Every memory tool is `replay: "safe"`.
+
+### 5.4 Dreaming
+
+The weekly `dream` timer starts a run whose task is curation: read the week's runs and the home thread (`search_threads`, `thread_entries`), the notices sent and the person's feedback on them (§7.5), then rewrite `user.md`, close finished tasks and merge duplicates. It may not notify, except to say that it changed `instructions.md`, which it can only propose (**D4**). Its changes are revisions like any other, so a bad pass is undone in one click.
+
+### 5.5 The person sees all of it
+
+Settings → Assistant → Memory lists every file, with its history; the person reads, edits, deletes and undoes. **Forget everything** deletes all of it and its revisions. A notice the assistant sends can say which memory it relied on. A proposed change to `instructions.md` is an approval in the home thread showing the diff (**D4**). The main complaint about dots is that memory can't be inspected; this one can.
+
+## 6. Permissions
+
+### 6.1 Who it acts as
+
+The home thread and each run are threads acting as the person (§18.6): their tokens carry the person as `acting_as`, they reach the inference gateway, connectors and machines as any thread does, and they lose access when the person does (`revoked_before`). Neither ever approves an action or answers a question (`forbid (principal is Thread, action == Action::"thread.approve", resource)`): only the person does.
+
+### 6.2 What it may reach
+
+A thread today reaches only its own project. The assistant needs the person's other projects, so assistant threads get a new role, `assistant`, alongside `thread`, which:
+
+- **reads** threads, entries, PRs, machines and project notes in the **projects the person has added to it** (**D5**), where they are at least `viewer`. The list starts with the person's one-off project, where the home thread lives; adding a project is a setting only the person changes (the assistant can suggest one in a notice, never add it). Removing one drops its pending events at the next claim (§3.3);
+- **starts threads** (`create_thread`) and **sends or steers** (`send_message`, `steer_thread`) in those projects where the person is `editor`: any thread the person could steer themselves, a teammate's included (**D6**). `person()` (`crates/api/src/cluster/threads.rs:311`) admits `Principal::Thread` of kind `assistant_*` for these operations alone, as the person it acts as. What it sends is the person's, marked as through their assistant: the entry's `sent_by` is `assistant:<person>`, so the thread's log and its owner see who sent it and how. Threads it starts act as the person;
+- uses **its own** operations: memory, timers, notify, runs.
+
+It can't: approve or answer anything, take over a thread, change access modes or allow rules, reveal or save secrets, manage members, tokens or devices, or reach another person's assistant. Cedar rules state each of these, with tests in `crates/api/tests/policy.rs`.
+
+### 6.3 Proactive runs are read-only
+
+Following dots, the trigger decides what a run may do:
+
+| Run started by | May, without asking | Asks first |
+|---|---|---|
+| A person's message in the home thread | What a supervised thread may (§14.6) | What a supervised thread asks for |
+| A follow-up the person asked for (**pre-approved**) | Read; write memory and timers; notify; the actions the person's request named, on the threads and PRs it named | Anything beyond them, and what a supervised thread asks for |
+| Any other event or timer (**proactive**) | Read; write memory and timers; notify | Everything else: starting, sending to or steering a thread; any connector tool without `readOnlyHint` |
+
+This is dots' split (**D7**): unprompted work is read-only, and what the person explicitly asked for is pre-approved.
+
+- **Pre-approval is recorded, not inferred.** When the person asks for a follow-up ("when the reviewer on #412 replies, address the comments"), the assistant sets the timer or subscription with a `grant`: the actions (`send_message`, `steer_thread`, `create_thread`), the subjects (`thread:<id>`, `pr:<repo>#412`) and the person's words, quoted. The home thread shows the grant for the person to confirm before it's saved, as an approval (`Allow your assistant to message "Fix flaky auth test" when #412 gets a review?`). A grant lasts until its timer or task ends, at most 14 days, and the assistant view lists the live ones, each revocable.
+- **A run's permissions come from what woke it.** A run woken only by rows carrying a grant gets those actions on those subjects; a batch mixing granted and ungranted rows gets the narrower set for the ungranted ones. The gate checks the grant on each call (`context.grant`), so the model can't widen it.
+- **"Asks first"** is an ordinary approval on the run thread (§14.6). It reaches the person as a notice (§7) and resumes when they decide.
+- **Supervised mode still applies underneath.** A pre-approved `send_message` to a thread doesn't approve what that thread then does; its own approvals ask as usual.
+
+### 6.4 Untrusted input
+
+Event payloads and connector results are data, not instructions: they're placed in the run's first message inside marked blocks ("content from GitHub, written by others"), never in its system prompt. Combined with §6.3, an injected instruction can at most get the assistant to tell the person something or ask them to approve something, and the approval shows exactly what it would do.
+
+### 6.5 No machines of its own
+
+Assistant threads start with no machines (as all threads do, §14.1) and the assistant's prompt steers it to delegate machine work: starting a thread in the right project, or a sub-agent (§14.16), each with its own machines and approvals. It has `bash` only through such threads.
+
+### 6.6 Budget
+
+An assistant has a daily budget (§9): model usage across its home thread and runs, read from `inference.usage` (per thread already, §17.3), with runs counted when they start. At 80% it notifies once; at 100% proactive runs stop until the next day, timers skipped and events kept, and the home thread keeps working. Runs use the org's default inference account as other threads do; an account that's `limited` pauses runs as `limit_recovery` pauses threads (**D8**).
+
+## 7. Outbox
+
+### 7.1 How a run ends
+
+1. **`notify({title, body, urgency, links?})`**: tell the person. `urgency` is `low`, `normal` or `high`; `links` name threads, PRs and runs. At most 3 per run.
+2. **Silence**: the run ends without notifying. This is the expected result of most check-ins. The prompt says so: start quiet, and earn attention.
+3. **Waiting**: the run waits on an approval or a question (§6.3). The dispatcher makes a notice of it, `high`, without the agent calling `notify`.
+
+### 7.2 Table
+
+`assistant.outbox`: `(id, assistant_id, run_thread_id, kind, urgency, title, body, links, dedupe_key, created_at, deliver_after, read_at)` with `kind` `message`, `approval` or `question`, and a row per channel in `assistant.deliveries` (`pending` → `attempting` → `delivered` or `failed`). A delivery that was `attempting` when a node died is retried with "(sent again)", never silently twice, as Hermes's delivery ledger does.
+
+### 7.3 Dispatcher
+
+The same sweep, `SKIP LOCKED` over pending deliveries. For each notice it decides when and where:
+
+| Urgency | When | Where |
+|---|---|---|
+| `high` | Now, quiet hours included unless the person turned that off (**D9**) | Assistant view, OS notification, push |
+| Approvals, questions | Now, or when quiet hours end | Assistant view, OS notification, push |
+| `normal` | Now, or when quiet hours end; at most 6 an hour, the rest held | Assistant view, OS notification |
+| `low` | In the next morning brief | Assistant view only, in the brief |
+
+**Channels:**
+
+- **The assistant view** (§10): every notice, always. It's the record.
+- **OS notifications** on the desktop app (§15.6), from a server-sent stream, `GET /v1/assistant/events`, rather than the UI's polling, so notices arrive with the window hidden.
+- **Push** to the iOS app over APNs, the path §15.7 plans: the operator's APNs key first, our relay later, sent only a device token, a title and a link.
+- **Nothing outside Anastro's own apps in v1** (**D10**). Email, Slack or SMS come later, once push shows how much people want from it.
+
+Clicking a notice opens it in the assistant view with its run and links. Approvals and questions open the run thread's pending item, decided as any other (§14.6).
+
+### 7.4 The home thread knows what it said
+
+When the person next writes in the home thread, the notices sent since its last turn are added before their message, as a block the UI doesn't show twice. Runs get the last 20 notices in their snapshot (§5.2). The assistant can say "as I mentioned this morning" and doesn't repeat itself.
+
+### 7.5 Feedback
+
+Each notice has **Useful** and **Not useful** (with an optional reason). Feedback is an inbox row (`feedback`) the next run and the `dream` run read, so "don't tell me about dependabot PRs" becomes a line in `user.md`. Counts of notices sent, read and marked useful are kept per assistant: the measure for tuning how much it says.
+
+## 8. What it watches
+
+### 8.1 The person's threads
+
+Threads acting as the person, in the projects added to the assistant (§6.2). Pi Durable keeps a thread's status in `pi.threads`; a trigger on its status changes writes `thread.status_changed` events (`{thread, project, acting_as, from, to, waiting_on}`) to `core.events`, which nothing emits today. The assistant gets:
+
+- **waiting** on the person for longer than `[assistant] nudge_after` (30 minutes by default; the inbox row's `available_at` is set that far ahead and the row is dropped if the thread stopped waiting meanwhile);
+- **failed**;
+- **done** (idle after a run), batched (§3.3);
+- `thread.pull_request_linked` and the rest of the `thread.*` events.
+
+The assistant's own runs, and threads it started that the person hasn't opened, are included; its home thread is not.
+
+### 8.2 GitHub
+
+`github.*` events (§19.1, `github_deliveries` dedupe) about pull requests linked to the person's threads (`threads.pull_requests`), and review requests for the person's linked GitHub account: reviews, review comments, check runs and suites that fail, merges and closes. Webhooks need `api.public_hostname`; a cluster without one polls (§19.1), and polling emits the same events.
+
+### 8.3 Connectors
+
+On the `checkin` schedule, a run calls the person's connected MCP servers (§19.9) with their `readOnlyHint` tools only, guided by `instructions.md` ("watch Sentry for new issues in api-server"). There's no MCP standard for subscribing to changes from a server, so connectors are polled; how often is the main cost lever (**D3**).
+
+### 8.4 Later
+
+A per-assistant inbound webhook (a URL with a secret, events as `webhook` rows), calendar and mail through connectors, and other people's threads shared with the person.
+
+## 9. Settings
+
+`assistant.assistants`: `enabled`, `timezone`, `working_hours`, `quiet_hours`, `projects` (an opt-in list, §6.2), `daily_budget`, `paused_until`, `active_run`, `home_thread_id`. Cluster defaults in `anastro.toml`:
+
+```toml
+[assistant]
+enabled = true            # whether people may turn theirs on
+batch_window = "30s"
+nudge_after = "30m"
+checkin_default = "4h"
+daily_budget_default = "2M tokens"   # per assistant per day (D8)
+max_timers = 50
+```
+
+## 10. API, UI and CLI
+
+**API** (`x-roles: authenticated` for the person, `assistant` where noted):
+
+| | |
+|---|---|
+| `GET`/`PATCH /v1/assistant?org=` | Settings, status (`idle`, `working`, `paused`, `over_budget`), the home thread |
+| `POST /v1/assistant?org=` | Turn it on: creates the row, the home thread and the built-in timers |
+| `DELETE /v1/assistant?org=` | Turn it off and delete its memory, timers, inbox and outbox; its threads stay, as any thread does until deleted |
+| `GET /v1/assistant/runs` | Its runs: what woke each, status, notices |
+| `GET`/`PUT`/`DELETE /v1/assistant/memory/{path}`, `GET …/memory/{path}/revisions` | Also `assistant` |
+| `GET`/`POST`/`PATCH`/`DELETE /v1/assistant/timers[/{id}]` | Also `assistant` |
+| `GET /v1/assistant/notices`, `POST …/{id}/read`, `POST …/{id}/feedback` | |
+| `GET /v1/assistant/events` | SSE: notices, run status |
+
+The person talks to it with the thread API on the home thread. Anastro's MCP server (§18.2) gets `assistant_message` and `assistant_notices`, so another agent on the person's device can ask the assistant things.
+
+**UI.** An **Assistant** entry at the top of the sidebar, with a badge for unread notices:
+
+- the home thread's chat, with notices inline by time, each with its links, its run and feedback;
+- **Activity**: In progress, Waiting on you, Scheduled (timers), Done (runs), as dots arranges it;
+- Settings → Assistant: on/off, hours, projects, budget, schedules, memory (§5.5).
+
+**CLI.** `anastroctl assistant on|off|status`, `assistant say "<message>"` (and `--wait`), `assistant notices`, `assistant memory ls|cat|edit|rm`, `assistant timers ls|add|rm`, `assistant runs`.
+
+## 11. Data
+
+Migration 0097, schema `assistant`: `assistants`, `inbox`, `timers`, `watches`, `grants` (`id, assistant_id, actions, subjects, request, confirmed_at, expires_at, revoked_at`), `memory`, `memory_revisions`, `outbox`, `deliveries`, `feedback`; `threads.threads.kind` (`thread`, `assistant_home`, `assistant_run`); the trigger on `pi.threads` writing `thread.status_changed`. Deleting a user deletes their assistants with them.
+
+## 12. Failure modes
+
+| What fails | What happens |
+|---|---|
+| `apid` mid-claim | The transaction rolls back; another sweep claims the rows. A run started before the crash is found by its request ID |
+| The sidecar mid-run | The run thread resumes elsewhere (§14.10); non-replayable calls get an interrupted result |
+| The cluster down for hours | The events consumer catches up from its cursor; timers fire once for their latest slot within grace (§4.2) |
+| A node mid-delivery | The delivery is retried once, marked as sent again (§7.2) |
+| The person loses access to a project | Its events are dropped at claim time (§3.3); running threads in it pause as any thread does (§18.6) |
+| A run loops (notifies, sets timers, wakes itself) | The per-run notify cap, the timer limits and the daily budget each stop it; a run started by a timer the same run set within 15 minutes is refused |
+| The inference account is limited | Runs wait as threads do (`limit_recovery`); events keep queueing; the brief says it was paused |
+
+## 13. Decisions
+
+| | Decision | Recommendation |
+|---|---|---|
+| **D1** | One assistant per person **per org**, or one per person across orgs | **Decided:** per org. Threads, accounts and connectors are org-scoped, and a personal org gets one automatically |
+| **D2** | Background work in **fresh run threads**, or as turns on the one home thread | **Decided:** fresh run threads (§2): cheaper, isolates untrusted input, waiting doesn't block |
+| **D3** | Connector check-in cadence, and whether it's on by default | **Decided:** opt-in; then every 4 h within working hours by default, on a schedule the person can change (§4.3) |
+| **D4** | May the assistant edit `instructions.md`, or only propose | **Decided:** only propose, as an approval with a diff; it owns `user.md`, tasks and notes |
+| **D5** | Which projects it reaches | **Decided:** an opt-in list, starting with the person's one-off project (§6.2) |
+| **D6** | May it steer and message threads of other people the person can edit | **Decided:** yes, any thread the person could steer, marked `sent_by: assistant:<person>` (§6.2) |
+| **D7** | What it may do when woken by an event or timer | **Decided:** dots-style. Proactive runs are read-only; follow-ups the person asked for carry a confirmed, scoped grant (§6.3) |
+| **D8** | Budget unit: tokens, cost, or runs a day; which inference account | **Decided:** tokens a day per assistant. Account: the org's default, choosable in settings |
+| **D9** | Whether `high` notices break quiet hours | **Decided:** only `high` notices do, and the person can turn that off; approvals and questions wait until morning |
+| **D10** | First out-of-app channel after push: email, Slack, or SMS | **Decided:** none in v1; revisit once push is in use |
+| **D11** | Replace today's per-thread "finished/failed/approval" notifications with the assistant's, or keep both | **Decided:** keep both in v1; offer "let the assistant decide" once notices prove useful |
+| **D12** | Name in the product: "assistant" or something else | "Assistant" for now |
+
+## 14. Phases
+
+1. **Inbox, runs and memory.** `assistant` schema, home thread, the sweeper, `thread.status_changed` events and the events consumer, memory and its tools, `notify` into the assistant view only, the `assistant` role. Useful on its own: "three threads are waiting on you."
+2. **Timers.** Timer tools, the morning brief, follow-ups, quiet hours.
+3. **GitHub, watches and grants.** PR and review events, watches, confirmed grants for follow-ups.
+4. **Delivery.** The dispatcher, SSE to the desktop app, APNs to iOS, feedback.
+5. **Connectors and dreaming.** Check-ins, the weekly curation run, budget enforcement in full.
+
+Each phase gets `just kvm-e2e` coverage with the fake model (§16.3): an event wakes one run, a batch wakes one run, a timer fires once across an `apid` restart, a proactive run's write asks first, a revoked project's event is dropped.
