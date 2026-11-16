@@ -100,7 +100,29 @@ fn check(
             "that config isn't pinned to the endpoint asking ({peer}): apply one with `anastroctl cluster apply -n {name}`"
         )));
     }
+    if let Some(mine) = state.config.operator_signed() {
+        not_superseded(&mine, signed, &name, peer)?;
+    }
     Ok((name, cfg))
+}
+
+/// A config pinning `name` to a key this node's own config doesn't must be
+/// newer than ours: an older one may be from before the operator replaced
+/// that key, and its holder is no longer `name`.
+fn not_superseded(
+    mine: &SignedConfig,
+    signed: &SignedConfig,
+    name: &str,
+    peer: &EndpointId,
+) -> Result<(), ApiError> {
+    match mine.endpoints.get(name) {
+        Some(pinned) if *pinned != peer.to_string() && signed.issued_at <= mine.issued_at => {
+            Err(forbidden(format!(
+                "this node's config, newer than that one, pins {name} to another endpoint"
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// While the node is sealed: every few seconds, ask each peer its config
@@ -189,4 +211,35 @@ async fn ask(
         anyhow::bail!("{}: {detail}", resp.status());
     }
     Ok(serde_json::from_slice::<SecretValues>(resp.body())?.values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed(issued_at: i64, endpoints: &[(&str, String)]) -> SignedConfig {
+        SignedConfig {
+            issued_at,
+            endpoints: endpoints.iter().map(|(n, e)| (n.to_string(), e.clone())).collect(),
+            config: String::new(),
+            signer: String::new(),
+            signature: String::new(),
+            wellknown: None,
+        }
+    }
+
+    #[test]
+    fn refuses_configs_for_replaced_keys() {
+        let old = anastro_iroh_transport::SecretKey::from_bytes(&[1; 32]).public();
+        let new = anastro_iroh_transport::SecretKey::from_bytes(&[2; 32]).public();
+        let mine = signed(10, &[("cp3", new.to_string())]);
+        // The old key's config, from before the operator replaced it.
+        assert!(not_superseded(&mine, &signed(5, &[("cp3", old.to_string())]), "cp3", &old).is_err());
+        assert!(not_superseded(&mine, &signed(10, &[("cp3", old.to_string())]), "cp3", &old).is_err());
+        // The key ours pins, and a newer config this node hasn't had yet.
+        assert!(not_superseded(&mine, &signed(5, &[("cp3", new.to_string())]), "cp3", &new).is_ok());
+        assert!(not_superseded(&mine, &signed(11, &[("cp3", old.to_string())]), "cp3", &old).is_ok());
+        // A node ours doesn't name.
+        assert!(not_superseded(&mine, &signed(5, &[("cp4", old.to_string())]), "cp4", &old).is_ok());
+    }
 }
