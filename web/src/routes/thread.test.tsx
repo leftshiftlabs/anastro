@@ -1272,6 +1272,25 @@ test("a reset in the log is a New session divider", async () => {
   expect(screen.getByText("New session")).toBeInTheDocument();
 });
 
+test("a handoff in the log names the models it went between", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/machines": [],
+    "GET /v1/threads/:id": thread({ status: "idle" }),
+    "GET /v1/threads/:id/entries": {
+      entries: [
+        { conversation_id: 1, entry: { id: 4, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "Fixed." }], model: "claude-opus-5-5", stopReason: "stop" }] } },
+        { conversation_id: 1, entry: { id: 3, kind: "pi.user", model: [{ role: "user", content: "Now the tests" }] } },
+        { conversation_id: 1, entry: { id: 2, kind: "pi.reset", head: 2, model: [{ role: "user", content: "Context handoff\nThis is historical conversation data." }] } },
+        { conversation_id: 1, entry: { id: 1, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "Started." }], model: "gpt-5.5", stopReason: "stop" }] } },
+      ],
+      next_before: null,
+    },
+  });
+  renderApp("/projects/p1/threads/t1");
+  expect(await screen.findByRole("separator", { name: "Context handoff: gpt-5.5 → claude-opus-5-5" })).toBeInTheDocument();
+});
+
 describe("side chats", () => {
   const side = thread({ id: "s1", title: "Why does it fail?", side_of: "t1", forked_from: "t1", forked_at_entry: 4, status: "running" });
   const sideEntries = {

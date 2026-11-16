@@ -2,7 +2,7 @@
 // the agent's answers, and between them its work, consecutive thinking and
 // tool calls grouped so a finished turn folds them into one summary line.
 import type { DraftFile } from "./drafts";
-import { bashDetails, type ActivityData, type ApprovalData, type AttachedFile, type Item, type PlanData, type QuestionData, type Steer, type TodosData, type ToolCall } from "./entries";
+import { bashDetails, type ActivityData, type ApprovalData, type AttachedFile, type Handoff, type Item, type PlanData, type QuestionData, type Steer, type TodosData, type ToolCall } from "./entries";
 import { formatDuration } from "./format";
 import { htmlRenderOf, type HtmlRender } from "./html-render";
 
@@ -42,7 +42,7 @@ export type Row =
   /** What a person did to one of the thread's machines from outside it (§14.5). */
   | { kind: "activity"; id: string; entry: number; activity: ActivityData; at?: number }
   | { kind: "activities"; id: string; entry: number; entries: Extract<Row, { kind: "activity" }>[] }
-  | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean }; session?: true }
+  | { kind: "note"; id: string; entry: number; text: string; compaction?: { active?: boolean }; session?: true; handoff?: Handoff }
   /** Sub-agents the agent started (§14.16), consecutive ones together (T3 Code's subagent rows). */
   | { kind: "subagents"; id: string; entry: number; ids: string[] }
   /** The model or effort changed between answers (T3 Code's model switch row). */
@@ -83,6 +83,8 @@ export function rows(items: Item[], running: boolean): Row[] {
   // The config of the last answer, and where your message since it is: a switch shows before what asked for it.
   let config: Config | undefined;
   let asked: number | undefined;
+  // A handoff waiting for the answer that says which model took it.
+  let handoff: Handoff | undefined;
   for (const item of items) {
     switch (item.kind) {
       case "user":
@@ -91,7 +93,14 @@ export function rows(items: Item[], running: boolean): Row[] {
         out.push({ kind: "user", id: `user-${item.id}`, entry: item.id, text: item.text, images: item.images ?? [], files: item.files ?? [], at: item.at, ...(item.steer ? { steer: item.steer } : {}) });
         break;
       case "assistant": {
-        if (item.model) {
+        if (item.model && handoff) {
+          // The handoff row says what it changed to: no switch row besides.
+          handoff.to = item.model;
+          if (item.error) handoff.failed = true;
+          handoff = undefined;
+          config = { model: item.model, ...(item.effort ? { effort: item.effort } : {}) };
+          asked = undefined;
+        } else if (item.model) {
           // A streaming answer has no effort until it's logged: it's the last one's unless its model changed.
           const effort = item.effort ?? (item.streaming && config?.model === item.model ? config.effort : undefined);
           const to = { model: item.model, ...(effort ? { effort } : {}) };
@@ -144,6 +153,16 @@ export function rows(items: Item[], running: boolean): Row[] {
         if (item.stopped && work) work.stopped = true;
         break;
       }
+      case "note":
+        if (item.handoff) {
+          flush();
+          handoff = { ...(config ? { from: config.model } : {}) };
+          out.push({ ...item, handoff, id: `note-${item.id}`, entry: item.id });
+          break;
+        }
+        flush();
+        out.push({ ...item, id: `note-${item.id}`, entry: item.id });
+        break;
       default:
         flush();
         out.push({ ...item, id: `${item.kind}-${item.id}`, entry: item.id } as Row);

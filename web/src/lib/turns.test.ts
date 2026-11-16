@@ -177,6 +177,19 @@ test("a model or effort switch shows before the message that asked for it, namin
   expect(switchLabel({ model: "a", effort: "high" }, { model: "b" })).toBe("a high → b no effort");
 });
 
+test("a context handoff names the model it came from and the one that took it, instead of a switch", () => {
+  const answer = (id: number, model: string, extra: Partial<Extract<Item, { kind: "assistant" }>> = {}): Item => ({ kind: "assistant", id, text: "ok", thinking: "", tools: [], model, ...extra });
+  const handoff: Item = { kind: "note", id: 3, text: "Context handoff", session: true, handoff: {} };
+  const before = [{ kind: "user", id: 1, text: "a" } as Item, answer(2, "gpt-5.5"), handoff];
+  const pending = rows([...before, { kind: "user", id: 4, text: "b" }], true).find((r) => r.kind === "note");
+  expect(pending).toMatchObject({ handoff: { from: "gpt-5.5" } });
+  expect(pending?.kind === "note" && pending.handoff?.to).toBeUndefined();
+
+  const out = rows([...before, { kind: "user", id: 4, text: "b" }, answer(5, "claude-opus-5-5", { error: "The model call failed." })], false);
+  expect(out.map((r) => r.kind)).toEqual(["user", "text", "note", "user", "text"]);
+  expect(out[2]).toMatchObject({ handoff: { from: "gpt-5.5", to: "claude-opus-5-5", failed: true } });
+});
+
 test("a streaming answer, which has no effort until it's logged, isn't a switch", () => {
   const answer = (id: number, model: string, effort?: string, streaming?: true): Item =>
     ({ kind: "assistant", id, text: "ok", thinking: "", tools: [], model, ...(effort ? { effort } : {}), ...(streaming ? { streaming } : {}) });

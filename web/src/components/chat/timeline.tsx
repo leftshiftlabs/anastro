@@ -24,6 +24,8 @@ import {
   Undo2Icon,
   WrenchIcon,
   XIcon,
+  ArrowRightIcon,
+  ArrowRightLeftIcon,
 } from "lucide-react";
 import { Link } from "@tanstack/react-router";
 import { isNoAccount, isNoServingAccount, usageLimit, usageLimitText } from "@/lib/model-errors";
@@ -45,7 +47,7 @@ import remarkGfm from "remark-gfm";
 import type { Approval, Question } from "@/api/types";
 import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
-import { type ActivityData, activityLabel, type AttachedFile, bashDetails, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
+import { type ActivityData, activityLabel, type AttachedFile, bashDetails, type Handoff, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
 import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { formatDuration, fullStamp, stamp, upcoming } from "@/lib/format";
@@ -69,7 +71,8 @@ import { Minimap, type MinimapItem } from "./minimap";
 import { useTimelineScroll } from "./timeline-scroll";
 import { ProposedPlanCard, TodoList } from "./plan";
 import { AssistantSelectionToolbar, QUOTABLE } from "./selection-toolbar";
-import { SubagentRows } from "./subagents";
+import { ProviderIcon } from "./provider-icon";
+import { SubagentRows, useProvider } from "./subagents";
 import { WorkLogButton, WorkLogDetails, WorkLogList, WorkLogRow, WorkLogScroller } from "./work-log";
 
 export type EntryActions = {
@@ -402,6 +405,7 @@ function RowView({
         </div>
       );
     case "note":
+      if (row.handoff) return <HandoffRow handoff={row.handoff} />;
       return (
         <div role={row.compaction ? "separator" : undefined} aria-label={row.compaction ? row.text : undefined} className="flex items-center gap-3 py-1 text-xs text-muted-foreground">
           <span className="h-px flex-1 bg-border" />
@@ -420,6 +424,40 @@ function RowView({
       );
     }
   }
+}
+
+/** T3 Code's handoff divider: the model the context came from → the one that took it. */
+function HandoffRow({ handoff }: { handoff: Handoff }) {
+  const pending = handoff.to === undefined;
+  const label = pending ? "Context handoff pending" : "Context handoff";
+  const models = [handoff.from, handoff.to].filter(Boolean).join(" → ");
+  return (
+    <div
+      role="separator"
+      aria-label={models ? `${label}: ${models}` : label}
+      className={cn("flex items-center gap-3 py-1 text-xs", handoff.failed ? "text-destructive" : "text-muted-foreground")}
+    >
+      <span className="h-px flex-1 bg-border" />
+      <span className="inline-flex min-w-0 flex-wrap items-center justify-center gap-1.5">
+        <ArrowRightLeftIcon aria-hidden className="size-3 shrink-0" />
+        <span>{label}</span>
+        {handoff.from && <HandoffModel model={handoff.from} />}
+        {handoff.from && handoff.to && <ArrowRightIcon aria-hidden className="size-3 shrink-0" />}
+        {handoff.to && <HandoffModel model={handoff.to} />}
+      </span>
+      <span className="h-px flex-1 bg-border" />
+    </div>
+  );
+}
+
+function HandoffModel({ model }: { model: string }) {
+  const p = useProvider(model);
+  return (
+    <span className="inline-flex min-w-0 items-center gap-1" title={`${p.label} · ${model}`}>
+      {p.kind && <ProviderIcon kind={p.kind} label={p.label} className="size-3" />}
+      <span className="truncate font-medium text-foreground/80">{model}</span>
+    </span>
+  );
 }
 
 function PublishedImages({ images }: { images: { src: string; name: string }[] }) {

@@ -174,7 +174,10 @@ export type Item =
   | { kind: "todos"; id: number; todos: TodosData }
   | { kind: "activity"; id: number; activity: ActivityData; at?: number }
   /** `compaction`: a compaction's summary, or one running now (`active`). */
-  | { kind: "note"; id: number; text: string; compaction?: { active?: boolean }; session?: true };
+  | { kind: "note"; id: number; text: string; compaction?: { active?: boolean }; session?: true; handoff?: Handoff };
+
+/** A context handoff (T3 Code's): the model it came from, and the one that took it, once it answers. */
+export type Handoff = { from?: string; to?: string; failed?: boolean };
 
 /** Live state of the conversation, as the `live` event carries it (Pi's `LiveState`). */
 export type Live = {
@@ -357,7 +360,11 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
         break;
       }
       case "pi.reset":
-        out.push({ kind: "note", id: e.id, text: text(m?.content).startsWith("Context handoff") ? "Context handed off" : "New session", session: true });
+        out.push(
+          text(m?.content).startsWith("Context handoff")
+            ? { kind: "note", id: e.id, text: "Context handoff", session: true, handoff: {} }
+            : { kind: "note", id: e.id, text: "New session", session: true },
+        );
         break;
       default:
         break;
