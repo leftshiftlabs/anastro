@@ -861,4 +861,38 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
 
     assert_eq!(count_events(&pool, "org.invite.accepted").await, 1);
     assert_eq!(count_events(&pool, "user.recovered").await, 1);
+
+    // An invite is still its issuer's to give when it's used: once they're
+    // no longer an admin, the invites they kept let nobody in.
+    let kept = key();
+    let (status, _) = post(
+        laptop,
+        "/v1/orgs/acme/invites",
+        json!({ "email": "mallory@example.com", "role": "admin", "endpoint_id": kept.to_string() }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    sqlx::query("update auth.users set cluster_role = null where id = $1")
+        .bind(admin)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update auth.org_members set role = 'member' where user_id = $1")
+        .bind(admin)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = post(
+        kept,
+        "/v1/auth/enrollments/redeem",
+        json!({ "endpoint_id": key().to_string(), "name": "mallory" }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::CREATED);
+    let mallory: Option<uuid::Uuid> =
+        sqlx::query_scalar("select id from auth.users where name = 'mallory'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mallory, None);
 }

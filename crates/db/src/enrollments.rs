@@ -342,6 +342,22 @@ async fn use_link(
             return Ok(Use::Gone);
         }
     } else {
+        // Still its issuer's to give, as a recovery link is: an admin removed
+        // or demoted since can't come back through invites they kept.
+        let authorized = match (e.issued_by, e.org_id) {
+            (Some(issuer), Some(org)) => sqlx::query_scalar::<_, bool>(
+                "select exists (select 1 from auth.users u where u.id = $1 and u.disabled_at is null                  and (u.cluster_role = 'cluster:admin' or exists (select 1 from auth.org_members m                  where m.org_id = $2 and m.user_id = u.id                  and (m.role = 'owner' or (m.role = 'admin' and $3 is distinct from 'owner')))))",
+            )
+            .bind(issuer)
+            .bind(org)
+            .bind(e.org_role.as_deref())
+            .fetch_one(&mut **tx)
+            .await?,
+            _ => false,
+        };
+        if !authorized {
+            return Ok(Use::Gone);
+        }
         let email = e.email.clone().unwrap_or_default();
         let name = name.unwrap_or(&email);
         let (name_taken, email_taken): (bool, bool) = sqlx::query_as(
