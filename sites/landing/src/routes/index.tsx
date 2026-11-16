@@ -38,7 +38,7 @@ const specs: [string, string][] = [
   ],
   [
     "MCP",
-    "Remote tools, resources and prompts with per-user accounts and human review for server questions. External MCP clients connect to Anastro through scoped OAuth grants over HTTPS.",
+    "Connectors bring remote tools, resources and prompts, with per-user accounts and human review for server questions. MCP clients on your computer use Anastro through anastroctl or the desktop app.",
   ],
   [
     "Apps",

@@ -194,8 +194,9 @@ resource and its org and project, then let Cedar decide.
   it over, revoking its tokens.
 
 If the acting user loses project access, the thread pauses durably and its credentials are
-fenced. Another authorized person must resume or take over the work. Remote MCP OAuth grants
-also check current project access; a grant cannot restore a role the user no longer has.
+fenced. Another authorized person must resume or take over the work. Tool calls through Anastro's
+MCP server and connector calls also check current project access, so neither can use a role the
+user no longer has.
 
 The CLI and native apps use random `.localhost` hostnames and ephemeral ports for local UI
 proxies, with authentication bound to the exact origin. Signing out or changing accounts
