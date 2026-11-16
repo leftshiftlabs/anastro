@@ -288,6 +288,7 @@ impl Cluster {
             )
             .await;
         let state = i["state"].as_str().unwrap();
+        self.link_github_as(self.alice).await;
         let (status, _) = self
             .send(
                 &self.api,
@@ -300,6 +301,48 @@ impl Cluster {
             )
             .await;
         assert_eq!(status, StatusCode::OK);
+        self.unlink_github(self.alice).await;
+    }
+
+    /// Link `who`'s GitHub account (the fake's one user).
+    async fn link_github_as(&self, who: EndpointId) {
+        let a = self
+            .ok(
+                Method::POST,
+                "/v1/integrations/github/user/authorize",
+                who,
+                Some(json!({})),
+            )
+            .await;
+        self.ok(
+            Method::POST,
+            "/v1/integrations/github/user",
+            who,
+            Some(json!({ "code": "user-code", "state": a["state"] })),
+        )
+        .await;
+    }
+
+    async fn unlink_github(&self, who: EndpointId) {
+        let (status, _) = self
+            .call(Method::DELETE, "/v1/integrations/github/user", who, None)
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    /// A signed webhook.
+    async fn webhook(&self, event: &str, payload: &Value) -> StatusCode {
+        let body = payload.to_string();
+        let req = Request::post("/v1/integrations/github/webhook")
+            .header("x-github-event", event)
+            .header(
+                "x-hub-signature-256",
+                sign_webhook(WEBHOOK_SECRET, body.as_bytes()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        self.api.clone().oneshot(req).await.unwrap().status()
     }
 }
 
@@ -450,19 +493,17 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
             .unwrap()
             .contains("/apps/anastro-test/installations/new?state=")
     );
-    let (status, body) = c
-        .send(
-            &c.api,
-            Method::GET,
-            &format!(
-                "/v1/integrations/github/setup?installation_id=77&state={}",
-                i["state"].as_str().unwrap()
-            ),
-            None,
-            None,
-        )
-        .await;
+    let setup = format!(
+        "/v1/integrations/github/setup?installation_id=77&state={}",
+        i["state"].as_str().unwrap()
+    );
+    // Her GitHub account must reach it; without one linked, the state keeps.
+    let (status, _) = c.send(&c.api, Method::GET, &setup, None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    c.link_github_as(c.alice).await;
+    let (status, body) = c.send(&c.api, Method::GET, &setup, None, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    c.unlink_github(c.alice).await;
     let list = c
         .ok(
             Method::GET,
@@ -637,7 +678,7 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         Some(json!({ "repo": "acme/api" })),
     )
     .await;
-    let hook = json!({ "action": "deleted", "installation": c.github.state.lock().unwrap().installations[&77] });
+    let hook = json!({ "action": "deleted", "installation": c.github.state.lock().unwrap().installations.remove(&77).unwrap() });
     let body = hook.to_string();
     let webhook = |sig: String| {
         Request::post("/v1/integrations/github/webhook")
@@ -2340,4 +2381,112 @@ async fn brokered_commits_and_read_only_guest_credentials(pool: PgPool) {
         c.github.minted().last().unwrap().permissions["contents"],
         "read"
     );
+}
+
+/// Webhooks and the setup redirect are only the request's word (§19.1): a
+/// replayed webhook changes nothing GitHub doesn't confirm, and a setup or
+/// link names only installations the user's own GitHub account reaches.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn github_requests_are_checked_against_github(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    let suspended = |c: &Cluster| {
+        let pool = c.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "select suspended_at is not null from integrations.github_installations where id = 77",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let inst = |c: &Cluster| c.github.state.lock().unwrap().installations[&77].clone();
+
+    // GitHub suspends it, and says so.
+    c.github.state.lock().unwrap().installations.get_mut(&77).unwrap()["suspended_at"] =
+        json!("2026-01-01T00:00:00Z");
+    let suspend = json!({ "action": "suspend", "installation": inst(&c) });
+    assert_eq!(c.webhook("installation", &suspend).await, StatusCode::NO_CONTENT);
+    assert!(suspended(&c).await);
+
+    // An old `unsuspend` replayed, or a forged `created`: GitHub still says
+    // suspended, so it stays suspended.
+    let mut old = inst(&c);
+    old["suspended_at"] = json!(null);
+    let unsuspend = json!({ "action": "unsuspend", "installation": old });
+    assert_eq!(c.webhook("installation", &unsuspend).await, StatusCode::NO_CONTENT);
+    assert!(suspended(&c).await);
+    let created = json!({ "action": "created", "installation": old });
+    assert_eq!(c.webhook("installation", &created).await, StatusCode::NO_CONTENT);
+    assert!(suspended(&c).await);
+
+    // A body seen before is ignored, even once GitHub's answer changed.
+    c.github.state.lock().unwrap().installations.get_mut(&77).unwrap()["suspended_at"] =
+        json!(null);
+    assert_eq!(c.webhook("installation", &unsuspend).await, StatusCode::NO_CONTENT);
+    assert!(suspended(&c).await, "a replayed body changes nothing");
+    let fresh = json!({ "action": "unsuspend", "installation": inst(&c), "sender": { "id": 1 } });
+    assert_eq!(c.webhook("installation", &fresh).await, StatusCode::NO_CONTENT);
+    assert!(!suspended(&c).await);
+    let seen: i64 = sqlx::query_scalar("select count(*) from integrations.github_deliveries")
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(seen, 4);
+
+    // Someone else's installation: the setup redirect can't name it, and
+    // the state keeps; nor can a link with that state.
+    c.github.install(90, "strangers", &["strangers/y"]);
+    c.github.state.lock().unwrap().user_installations = Some(vec![77]);
+    c.link_github_as(c.alice).await;
+    let i = c
+        .ok(
+            Method::POST,
+            &format!("/v1/orgs/{}/github/install", c.org),
+            c.alice,
+            None,
+        )
+        .await;
+    let state = i["state"].as_str().unwrap();
+    let (status, _) = c
+        .send(
+            &c.api,
+            Method::GET,
+            &format!("/v1/integrations/github/setup?installation_id=90&state={state}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &format!("/v1/orgs/{}/github/installations", c.org),
+            c.alice,
+            Some(json!({ "installation_id": 90, "state": state })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("select org_id from integrations.github_installations where id = 90")
+            .fetch_optional(&c.pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert_eq!(owner, None);
+
+    // One her account reaches links, with the same state.
+    c.github.install(91, "acme-labs", &["acme-labs/site"]);
+    c.github.state.lock().unwrap().user_installations = Some(vec![77, 91]);
+    let (status, body) = c
+        .send(
+            &c.api,
+            Method::GET,
+            &format!("/v1/integrations/github/setup?installation_id=91&state={state}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

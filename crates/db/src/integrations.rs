@@ -248,6 +248,34 @@ pub async fn upsert_installation(
     Ok(())
 }
 
+/// Whether a webhook with this event and body was handled in the last week.
+pub async fn delivery_seen(db: &Db, body_hash: &[u8]) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select exists(select from integrations.github_deliveries where body_hash = $1 \
+         and received_at > now() - interval '7 days')",
+    )
+    .bind(body_hash)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// A webhook handled: its body is ignored for a week, and older ones go.
+pub async fn record_delivery(db: &Db, body_hash: &[u8]) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("delete from integrations.github_deliveries where received_at <= now() - interval '7 days'")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "insert into integrations.github_deliveries (body_hash) values ($1) \
+         on conflict (body_hash) do update set received_at = now()",
+    )
+    .bind(body_hash)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// GitHub says the installation is gone (uninstalled): it leaves its org.
 pub async fn remove_installation(db: &Db, id: i64) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
@@ -269,19 +297,6 @@ pub async fn remove_installation(db: &Db, id: i64) -> Result<(), sqlx::Error> {
         .await?;
     }
     tx.commit().await
-}
-
-pub async fn set_suspended(db: &Db, id: i64, suspended: bool) -> Result<(), sqlx::Error> {
-    let mut conn = db.write().await?;
-    sqlx::query(
-        "update integrations.github_installations set suspended_at = case when $2 then now() end, \
-         updated_at = now() where id = $1",
-    )
-    .bind(id)
-    .bind(suspended)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
 }
 
 /// Installations of `org`, or every one the cluster knows.

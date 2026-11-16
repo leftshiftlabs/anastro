@@ -4206,7 +4206,7 @@
         "tags": [
           "integrations"
         ],
-        "summary": "GitHub's setup redirect after an install, carrying the state the install\nstarted with: that state, not the browser, says which org it's for.",
+        "summary": "GitHub's setup redirect after an install, carrying the state the install\nstarted with: that state says which org it's for, and the installing\nuser's GitHub account must reach the installation the redirect names.\nWithout a linked account the state keeps, for `anastroctl github\ninstallation add` once they've linked one.",
         "operationId": "github_setup",
         "parameters": [
           {
@@ -4505,7 +4505,7 @@
         "tags": [
           "integrations"
         ],
-        "summary": "Webhooks from GitHub (§19.1), signed with the app's webhook secret:\ninstallation changes, and pull request and check events, which become\nevents (§6.7).",
+        "summary": "Webhooks from GitHub (§19.1), signed with the app's webhook secret:\ninstallation changes, and pull request and check events, which become\nevents (§6.7). The signature covers the body but not when it was sent, so\na body seen before is ignored, and nothing is decided from a payload:\ninstallations are re-read from GitHub, and pull request events only mark\nwhat to fetch again.",
         "operationId": "github_webhook",
         "requestBody": {
           "content": {
@@ -7793,7 +7793,7 @@
         "tags": [
           "integrations"
         ],
-        "summary": "Link an installation to the org, with the state its install began with;\ncluster admins may link any installation that isn't another org's.",
+        "summary": "Link an installation to the org, with the state its install began with\nand the caller's GitHub account reaching it; cluster admins may link any\ninstallation that isn't another org's.",
         "operationId": "link_github_installation",
         "parameters": [
           {

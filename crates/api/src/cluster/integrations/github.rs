@@ -22,6 +22,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use serde::Deserialize;
+use sha2::Digest;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -461,8 +462,41 @@ async fn link(
     Ok(installation_body(row))
 }
 
-/// Link an installation to the org, with the state its install began with;
-/// cluster admins may link any installation that isn't another org's.
+/// Whether `user`'s own GitHub account reaches `installation`. An install's
+/// state says which org it's for, but the installation ID beside it is only
+/// the browser's word (§19.1).
+async fn reaches(
+    i: &Integrations,
+    db: &Db,
+    user: Uuid,
+    installation: i64,
+) -> Result<(), ApiError> {
+    let app = i.app(db).await?;
+    let Some((token, _)) = user_token_and_login(i, db, &app, user).await? else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "link your GitHub account in Settings → Account so Anastro can check that you can reach the installation, then run `anastroctl github installation add`",
+        ));
+    };
+    let reachable = i
+        .github()?
+        .api
+        .user_installations(&token)
+        .await
+        .map_err(github_error)?;
+    if reachable.iter().any(|r| r.id as i64 == installation) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "your GitHub account can't reach that installation",
+        ))
+    }
+}
+
+/// Link an installation to the org, with the state its install began with
+/// and the caller's GitHub account reaching it; cluster admins may link any
+/// installation that isn't another org's.
 #[utoipa::path(
     post,
     path = "/v1/orgs/{org}/github/installations",
@@ -488,10 +522,11 @@ async fn link_github_installation(
 ) -> Result<Json<GithubInstallation>, ApiError> {
     let (i, db) = integrations(&state)?;
     let me = user(&principal)?;
-    let vouched = match &req.state {
-        Some(s) => matches!(
-            store::take_state(db, &state_hash(s), Purpose::Install).await?,
-            Some((by, Some(o))) if by == me && o == org.id
+    let state = req.state.as_deref().map(state_hash);
+    let vouched = match &state {
+        Some(hash) => matches!(
+            store::peek_state(db, hash, Purpose::Install).await?,
+            Some((by, Some(o), _)) if by == me && o == org.id
         ),
         None => cluster_admin(&principal),
     };
@@ -500,6 +535,10 @@ async fn link_github_installation(
             StatusCode::FORBIDDEN,
             "link an installation with the state its install started with (`anastroctl github installation add`), or as a cluster admin",
         ));
+    }
+    if let Some(hash) = &state {
+        reaches(i, db, me, req.installation_id).await?;
+        store::take_state(db, hash, Purpose::Install).await?;
     }
     Ok(Json(link(i, db, req.installation_id, org.id, me).await?))
 }
@@ -622,7 +661,10 @@ struct Setup {
 }
 
 /// GitHub's setup redirect after an install, carrying the state the install
-/// started with: that state, not the browser, says which org it's for.
+/// started with: that state says which org it's for, and the installing
+/// user's GitHub account must reach the installation the redirect names.
+/// Without a linked account the state keeps, for `anastroctl github
+/// installation add` once they've linked one.
 #[utoipa::path(
     get,
     path = "/v1/integrations/github/setup",
@@ -643,13 +685,23 @@ async fn github_setup(
             "no installation or state",
         ));
     };
-    let Some((by, Some(org))) = store::take_state(db, &state_hash(&s), Purpose::Install).await?
-    else {
+    let hash = state_hash(&s);
+    let Some((by, Some(org), _)) = store::peek_state(db, &hash, Purpose::Install).await? else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "unknown or expired state",
         ));
     };
+    reaches(i, db, by, installation).await?;
+    if store::take_state(db, &hash, Purpose::Install)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown or expired state",
+        ));
+    }
     let linked = link(i, db, installation, org, by).await?;
     Ok(format!(
         "Installed on {} and linked to the org. You can close this tab.\n",
@@ -659,7 +711,10 @@ async fn github_setup(
 
 /// Webhooks from GitHub (§19.1), signed with the app's webhook secret:
 /// installation changes, and pull request and check events, which become
-/// events (§6.7).
+/// events (§6.7). The signature covers the body but not when it was sent, so
+/// a body seen before is ignored, and nothing is decided from a payload:
+/// installations are re-read from GitHub, and pull request events only mark
+/// what to fetch again.
 #[utoipa::path(
     post,
     path = "/v1/integrations/github/webhook",
@@ -688,16 +743,31 @@ async fn github_webhook(
     let v: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "not JSON"))?;
     let event = header("x-github-event");
+    let digest: [u8; 32] = sha2::Sha256::new()
+        .chain_update(event)
+        .chain_update(b"\n")
+        .chain_update(&body)
+        .finalize()
+        .into();
+    if store::delivery_seen(db, &digest).await? {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let action = v["action"].as_str().unwrap_or("");
     match event {
         "installation" | "installation_repositories" => {
-            let inst: Installation = serde_json::from_value(v["installation"].clone())
-                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "no installation"))?;
-            match action {
-                "deleted" => store::remove_installation(db, inst.id as i64).await?,
-                "suspend" => store::set_suspended(db, inst.id as i64, true).await?,
-                "unsuspend" => store::set_suspended(db, inst.id as i64, false).await?,
-                _ => record_installation(db, &inst).await?,
+            let id = v["installation"]["id"]
+                .as_i64()
+                .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "no installation"))?;
+            // What GitHub says now, whatever the payload's action.
+            match i
+                .github()?
+                .api
+                .installation(&app.key, id as u64)
+                .await
+                .map_err(github_error)?
+            {
+                Some(inst) => record_installation(db, &inst).await?,
+                None => store::remove_installation(db, id).await?,
             }
         }
         "pull_request"
@@ -739,6 +809,7 @@ async fn github_webhook(
         }
         _ => {}
     }
+    store::record_delivery(db, &digest).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1575,7 +1575,10 @@ export interface paths {
         };
         /**
          * GitHub's setup redirect after an install, carrying the state the install
-         *     started with: that state, not the browser, says which org it's for.
+         *     started with: that state says which org it's for, and the installing
+         *     user's GitHub account must reach the installation the redirect names.
+         *     Without a linked account the state keeps, for `anastroctl github
+         *     installation add` once they've linked one.
          */
         get: operations["github_setup"];
         put?: never;
@@ -1658,7 +1661,10 @@ export interface paths {
         /**
          * Webhooks from GitHub (§19.1), signed with the app's webhook secret:
          *     installation changes, and pull request and check events, which become
-         *     events (§6.7).
+         *     events (§6.7). The signature covers the body but not when it was sent, so
+         *     a body seen before is ignored, and nothing is decided from a payload:
+         *     installations are re-read from GitHub, and pull request events only mark
+         *     what to fetch again.
          */
         post: operations["github_webhook"];
         delete?: never;
@@ -2452,8 +2458,9 @@ export interface paths {
         get: operations["list_org_github_installations"];
         put?: never;
         /**
-         * Link an installation to the org, with the state its install began with;
-         *     cluster admins may link any installation that isn't another org's.
+         * Link an installation to the org, with the state its install began with
+         *     and the caller's GitHub account reaching it; cluster admins may link any
+         *     installation that isn't another org's.
          */
         post: operations["link_github_installation"];
         delete?: never;
