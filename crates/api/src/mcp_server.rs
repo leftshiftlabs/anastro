@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use utoipa::openapi::OpenApi;
 
-
 /// This extension is never derived from HTTP headers. Only the MCP dispatcher sets it.
 #[derive(Clone)]
 pub(crate) struct McpDispatch;

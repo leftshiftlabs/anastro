@@ -1030,8 +1030,7 @@ async fn connect_mcp_server(
         return Err(bad(format!("{} needs no connection", s.name)));
     }
     let connection_epoch = store::connection_epoch(db, s.id, user).await?;
-    let return_to =
-        return_path(req.return_to.as_deref().unwrap_or(SETTINGS))?.into_string();
+    let return_to = return_path(req.return_to.as_deref().unwrap_or(SETTINGS))?.into_string();
     let probed: Probed = serde_json::from_value(s.probe.clone()).unwrap_or_default();
     let d = i
         .mcp
@@ -1280,10 +1279,7 @@ mod back_to_tests {
     params(Callback),
     responses((status = 303, description = "Back to the UI"))
 )]
-async fn mcp_oauth_callback(
-    State(state): State<AppState>,
-    Query(q): Query<Callback>,
-) -> Response {
+async fn mcp_oauth_callback(State(state): State<AppState>, Query(q): Query<Callback>) -> Response {
     let to = match finish(&state, &q).await {
         Ok((to, name)) => back_to(&to, "mcp_connected", &name),
         Err((to, e)) => back_to(&to, "mcp_error", &e),
@@ -1302,10 +1298,7 @@ async fn mcp_oauth_callback(
 
 /// The connection's server name and where to go back to, or where to go
 /// back to and what went wrong.
-async fn finish(
-    state: &AppState,
-    q: &Callback,
-) -> Result<(String, String), (String, String)> {
+async fn finish(state: &AppState, q: &Callback) -> Result<(String, String), (String, String)> {
     let home = || SETTINGS.to_owned();
     let fail = |to: &str, e: &str| (to.to_owned(), e.to_owned());
     let (i, db) = integrations(state).map_err(|e| (home(), e.detail.unwrap_or_default()))?;

@@ -1420,9 +1420,7 @@ async fn elicitation_rechecks_access_after_human_approval(pool: PgPool) {
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn devices_reach_the_mcp_server_and_each_call_passes_the_gate(pool: PgPool) {
     let c = Cluster::new(pool).await;
-    let rpc = |id: i64, method: &str, params: Value| {
-        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-    };
+    let rpc = |id: i64, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
     let mcp = |peer: Option<EndpointId>, body: Value| Call {
         peer,
         body: Some(body),
@@ -1431,7 +1429,11 @@ async fn devices_reach_the_mcp_server_and_each_call_passes_the_gate(pool: PgPool
 
     // No device, no MCP: a bearer token or a web page is turned away.
     let (status, _, _) = c
-        .send(Method::POST, "/mcp", mcp(None, rpc(1, "initialize", json!({}))))
+        .send(
+            Method::POST,
+            "/mcp",
+            mcp(None, rpc(1, "initialize", json!({}))),
+        )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _, _) = c
@@ -1445,13 +1447,20 @@ async fn devices_reach_the_mcp_server_and_each_call_passes_the_gate(pool: PgPool
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    for path in ["/.well-known/oauth-authorization-server", "/v1/mcp/register"] {
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/v1/mcp/register",
+    ] {
         let (status, _, _) = c.send(Method::GET, path, Call::default()).await;
         assert_ne!(status, StatusCode::OK, "{path}");
     }
 
     let (status, _, init) = c
-        .send(Method::POST, "/mcp", mcp(Some(c.bob.1), rpc(1, "initialize", json!({}))))
+        .send(
+            Method::POST,
+            "/mcp",
+            mcp(Some(c.bob.1), rpc(1, "initialize", json!({}))),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(init["result"]["serverInfo"]["name"], "anastro");
@@ -1459,25 +1468,39 @@ async fn devices_reach_the_mcp_server_and_each_call_passes_the_gate(pool: PgPool
         .send(
             Method::POST,
             "/mcp",
-            mcp(Some(c.bob.1), json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+            mcp(
+                Some(c.bob.1),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            ),
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
     let (_, _, list) = c
-        .send(Method::POST, "/mcp", mcp(Some(c.bob.1), rpc(2, "tools/list", json!({}))))
+        .send(
+            Method::POST,
+            "/mcp",
+            mcp(Some(c.bob.1), rpc(2, "tools/list", json!({}))),
+        )
         .await;
     let tools = list["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|t| t["name"] == "get_project"));
 
     let get = |project: Uuid| {
-        rpc(3, "tools/call", json!({"name":"get_project","arguments":{"project":project}}))
+        rpc(
+            3,
+            "tools/call",
+            json!({"name":"get_project","arguments":{"project":project}}),
+        )
     };
     let (_, _, ok) = c
         .send(Method::POST, "/mcp", mcp(Some(c.bob.1), get(c.project)))
         .await;
     assert_eq!(ok["result"]["isError"], false, "{ok}");
-    assert_eq!(ok["result"]["structuredContent"]["body"]["id"], json!(c.project));
+    assert_eq!(
+        ok["result"]["structuredContent"]["body"]["id"],
+        json!(c.project)
+    );
 
     // The gate decides each call as the device: a stranger's key gets nothing.
     let stranger = SecretKey::generate().public();
@@ -1487,7 +1510,11 @@ async fn devices_reach_the_mcp_server_and_each_call_passes_the_gate(pool: PgPool
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert_eq!(refused["result"]["structuredContent"]["status"], 401);
     let (_, _, missing) = c
-        .send(Method::POST, "/mcp", mcp(Some(c.bob.1), get(Uuid::now_v7())))
+        .send(
+            Method::POST,
+            "/mcp",
+            mcp(Some(c.bob.1), get(Uuid::now_v7())),
+        )
         .await;
     assert_eq!(missing["result"]["isError"], true, "{missing}");
 }

@@ -605,9 +605,14 @@ async fn service_accounts_act_with_api_keys(pool: PgPool) {
     let keys = format!("/v1/service-accounts/{sa}/api-keys");
 
     assert_eq!(
-        api.call(bob, Method::POST, &keys, Some(key_body(json!({ "ttl_seconds": 600 })).0))
-            .await
-            .0,
+        api.call(
+            bob,
+            Method::POST,
+            &keys,
+            Some(key_body(json!({ "ttl_seconds": 600 })).0)
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
@@ -641,9 +646,14 @@ async fn service_accounts_act_with_api_keys(pool: PgPool) {
         "a viewer can't delete"
     );
     assert_eq!(
-        api.call(ci, Method::POST, &keys, Some(key_body(json!({ "ttl_seconds": 600 })).0))
-            .await
-            .0,
+        api.call(
+            ci,
+            Method::POST,
+            &keys,
+            Some(key_body(json!({ "ttl_seconds": 600 })).0)
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN,
         "a service account can't give itself keys"
     );
@@ -659,7 +669,10 @@ async fn service_accounts_act_with_api_keys(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
     let (_, stranger) = api
-        .get(As::Device(SecretKey::generate().public()), "/v1/auth/whoami")
+        .get(
+            As::Device(SecretKey::generate().public()),
+            "/v1/auth/whoami",
+        )
         .await;
     assert_eq!(stranger["kind"], "anonymous");
 
@@ -939,7 +952,12 @@ async fn audit_filters_by_acting_as_decision_and_time(pool: PgPool) {
     let api = Api::new(pool.clone());
     let (_, alice) = user(&pool, "alice", None).await;
     let (_, org) = api
-        .call(alice, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" })))
+        .call(
+            alice,
+            Method::POST,
+            "/v1/orgs",
+            Some(json!({ "name": "acme" })),
+        )
         .await;
     let org = org["id"].as_str().unwrap().to_owned();
     let (carol, thread) = (Uuid::now_v7(), Uuid::now_v7());
@@ -972,7 +990,10 @@ async fn audit_filters_by_acting_as_decision_and_time(pool: PgPool) {
     };
     let mine = list(format!("acting_as={carol}&action=send_message")).await;
     assert_eq!(mine.len(), 2);
-    assert!(mine.iter().all(|e| e["payload"]["acting_as"] == carol.to_string()));
+    assert!(
+        mine.iter()
+            .all(|e| e["payload"]["acting_as"] == carol.to_string())
+    );
     let denied = list(format!("acting_as={carol}&decision=deny")).await;
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0]["payload"]["decision"], "deny");

@@ -152,9 +152,7 @@ async fn approving_a_device_by_its_key_and_revoking_it(pool: PgPool) {
         "anonymous"
     );
 
-    let approve = |endpoint_id: String, name: &str| {
-        json!({ "endpoint_id": endpoint_id, "name": name, "pairing": false })
-    };
+    let approve = |endpoint_id: String, name: &str| json!({ "endpoint_id": endpoint_id, "name": name, "pairing": false });
     let (status, _) = api
         .call(
             Method::POST,
@@ -647,17 +645,19 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
         let api = &api;
         async move { api.call(Method::POST, &path, Some(who), Some(body)).await }
     };
-    let invite = |endpoint_id: String| {
-        json!({ "email": "Dana@Example.com", "project": "api", "endpoint_id": endpoint_id })
-    };
+    let invite = |endpoint_id: String| json!({ "email": "Dana@Example.com", "project": "api", "endpoint_id": endpoint_id });
 
     // The link's key: an endpoint ID nobody has.
     assert_eq!(
-        post(laptop, "/v1/orgs/acme/invites", invite("nope".into())).await.0,
+        post(laptop, "/v1/orgs/acme/invites", invite("nope".into()))
+            .await
+            .0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        post(laptop, "/v1/orgs/acme/invites", invite(laptop.to_string())).await.0,
+        post(laptop, "/v1/orgs/acme/invites", invite(laptop.to_string()))
+            .await
+            .0,
         StatusCode::CONFLICT
     );
     let ticket = key();
@@ -676,7 +676,12 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
     // It says what it's for, and does nothing else.
     let (_, what) = api.get("/v1/auth/whoami", Some(ticket)).await;
     assert_eq!(
-        (&what["kind"], &what["purpose"], &what["email"], &what["org"]),
+        (
+            &what["kind"],
+            &what["purpose"],
+            &what["email"],
+            &what["org"]
+        ),
         (
             &json!("enrollment"),
             &json!("invite"),
@@ -684,23 +689,34 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
             &json!("acme")
         )
     );
-    assert_eq!(api.get("/v1/orgs", Some(ticket)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        api.get("/v1/orgs", Some(ticket)).await.0,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(
         api.get("/v1/auth/methods", Some(ticket)).await.0,
         StatusCode::FORBIDDEN
     );
 
     // Redeemed for the invitee's own key, which can't be someone's already.
-    let redeem = |endpoint_id: String| {
-        json!({ "endpoint_id": endpoint_id, "name": "dana's laptop", "user_name": "dana" })
-    };
+    let redeem = |endpoint_id: String| json!({ "endpoint_id": endpoint_id, "name": "dana's laptop", "user_name": "dana" });
     assert_eq!(
-        post(ticket, "/v1/auth/enrollments/redeem", redeem(laptop.to_string())).await.0,
+        post(
+            ticket,
+            "/v1/auth/enrollments/redeem",
+            redeem(laptop.to_string())
+        )
+        .await
+        .0,
         StatusCode::CONFLICT
     );
     let dana = key();
-    let (status, device) =
-        post(ticket, "/v1/auth/enrollments/redeem", redeem(dana.to_string())).await;
+    let (status, device) = post(
+        ticket,
+        "/v1/auth/enrollments/redeem",
+        redeem(dana.to_string()),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{device}");
     let (_, me) = api.get("/v1/auth/whoami", Some(dana)).await;
     assert_eq!((&me["kind"], &me["name"]), (&json!("user"), &json!("dana")));
@@ -713,7 +729,13 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
         "anonymous"
     );
     assert_eq!(
-        post(ticket, "/v1/auth/enrollments/redeem", redeem(key().to_string())).await.0,
+        post(
+            ticket,
+            "/v1/auth/enrollments/redeem",
+            redeem(key().to_string())
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN
     );
     assert!(
@@ -737,9 +759,18 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(api.get("/v1/auth/whoami", Some(late)).await.1["kind"], "anonymous");
     assert_eq!(
-        post(late, "/v1/auth/enrollments/redeem", redeem(key().to_string())).await.0,
+        api.get("/v1/auth/whoami", Some(late)).await.1["kind"],
+        "anonymous"
+    );
+    assert_eq!(
+        post(
+            late,
+            "/v1/auth/enrollments/redeem",
+            redeem(key().to_string())
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN
     );
 
@@ -747,7 +778,9 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
     let link = key();
     let body = json!({ "endpoint_id": link.to_string() });
     assert_eq!(
-        post(dana, "/v1/users/admin/recovery-links", body.clone()).await.0,
+        post(dana, "/v1/users/admin/recovery-links", body.clone())
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     let (status, issued) = post(laptop, "/v1/users/dana/recovery-links", body).await;
@@ -765,8 +798,14 @@ async fn invites_and_recovery_links_redeem_their_own_key(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(api.get("/v1/auth/whoami", Some(phone)).await.1["name"], "dana");
-    assert_eq!(api.get("/v1/auth/whoami", Some(dana)).await.1["name"], "dana");
+    assert_eq!(
+        api.get("/v1/auth/whoami", Some(phone)).await.1["name"],
+        "dana"
+    );
+    assert_eq!(
+        api.get("/v1/auth/whoami", Some(dana)).await.1["name"],
+        "dana"
+    );
 
     assert_eq!(count_events(&pool, "org.invite.accepted").await, 1);
     assert_eq!(count_events(&pool, "user.recovered").await, 1);

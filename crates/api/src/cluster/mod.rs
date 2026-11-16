@@ -11,6 +11,7 @@ mod hardware;
 mod hosts;
 pub mod inference;
 pub mod integrations;
+mod keys;
 pub mod limit_recovery;
 mod machines;
 mod nodes;
@@ -24,7 +25,6 @@ mod subagents;
 mod system;
 mod terminal;
 pub mod threads;
-mod keys;
 
 use anastro_db::Db;
 use axum::http::StatusCode;

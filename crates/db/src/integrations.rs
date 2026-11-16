@@ -263,9 +263,11 @@ pub async fn delivery_seen(db: &Db, body_hash: &[u8]) -> Result<bool, sqlx::Erro
 /// A webhook handled: its body is ignored for a week, and older ones go.
 pub async fn record_delivery(db: &Db, body_hash: &[u8]) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
-    sqlx::query("delete from integrations.github_deliveries where received_at <= now() - interval '7 days'")
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "delete from integrations.github_deliveries where received_at <= now() - interval '7 days'",
+    )
+    .execute(&mut *conn)
+    .await?;
     sqlx::query(
         "insert into integrations.github_deliveries (body_hash) values ($1) \
          on conflict (body_hash) do update set received_at = now()",

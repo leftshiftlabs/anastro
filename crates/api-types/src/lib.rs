@@ -1,5 +1,6 @@
 //! Request and response types shared by the server and generated clients.
 
+pub mod credentials;
 pub mod dwfs;
 pub mod hardware;
 pub mod inference;
@@ -10,7 +11,6 @@ pub mod orgs;
 pub mod pull_requests;
 pub mod redirect;
 pub mod secrets;
-pub mod credentials;
 pub mod storage;
 pub mod threads;
 

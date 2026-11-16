@@ -955,11 +955,7 @@ pub async fn delete_service_account(db: &Db, id: Uuid, by: &str) -> Result<bool,
 }
 
 /// Reject every API key a service account was given until now.
-pub async fn revoke_service_account_keys(
-    db: &Db,
-    id: Uuid,
-    by: &str,
-) -> Result<bool, sqlx::Error> {
+pub async fn revoke_service_account_keys(db: &Db, id: Uuid, by: &str) -> Result<bool, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(

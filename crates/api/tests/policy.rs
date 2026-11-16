@@ -145,10 +145,7 @@ fn expected(
     }
     // The hand-written rule: a service account makes itself no keys.
     if matches!(principal, Principal::ServiceAccount { .. })
-        && [
-            "create_service_account_api_key",
-        ]
-        .contains(&op.id.as_str())
+        && ["create_service_account_api_key"].contains(&op.id.as_str())
     {
         return false;
     }
@@ -365,12 +362,18 @@ fn sensitive_actions_need_a_device() {
             "{method}"
         );
         // Everything else takes whatever proved who's calling.
-        assert!(policies.decide_as(&alice, "list_orgs", None, method), "{method}");
+        assert!(
+            policies.decide_as(&alice, "list_orgs", None, method),
+            "{method}"
+        );
     }
     // An API key makes no credentials, and nor does a tool call.
     for method in ["api_key", "mcp"] {
         for op in ["create_api_key", "replace_device"] {
-            assert!(!policies.decide_as(&alice, op, None, method), "{method} {op}");
+            assert!(
+                !policies.decide_as(&alice, op, None, method),
+                "{method} {op}"
+            );
         }
     }
     // A device can't do what its roles don't allow.

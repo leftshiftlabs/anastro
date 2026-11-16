@@ -3,9 +3,7 @@
 //! Commands act in one org: `--org`, else the context's `org`, else your
 //! personal org. Projects are named within it.
 
-use anastro_api_types::orgs::{
-    AuditEvent, Member, Org, Project, ProjectInference, ServiceAccount,
-};
+use anastro_api_types::orgs::{AuditEvent, Member, Org, Project, ProjectInference, ServiceAccount};
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};

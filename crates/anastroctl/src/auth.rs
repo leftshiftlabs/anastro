@@ -120,7 +120,10 @@ pub async fn login(
         let admitted = enroll::admitted(&session, &signed.user).await;
         session.close().await;
         admitted?;
-        println!("Signed in as this device ({}), in context {context:?}.", own.public().fmt_short());
+        println!(
+            "Signed in as this device ({}), in context {context:?}.",
+            own.public().fmt_short()
+        );
         return Ok(());
     }
 
@@ -161,7 +164,12 @@ pub async fn login(
     };
     if result.is_ok() {
         let _: anyhow::Result<serde_json::Value> = session
-            .call(None, Method::PUT, "/v1/auth/devices/info", Some(&json!(info)))
+            .call(
+                None,
+                Method::PUT,
+                "/v1/auth/devices/info",
+                Some(&json!(info)),
+            )
             .await;
     }
     session.close().await;
@@ -832,9 +840,15 @@ mod join_tests {
         let id = SecretKey::generate().public();
         let join = join_string(&id, "Frank's laptop");
         assert!(join.starts_with("anastro-device:"));
-        assert_eq!(parse_join(&join).unwrap(), (id, Some("Frank's laptop".into())));
+        assert_eq!(
+            parse_join(&join).unwrap(),
+            (id, Some("Frank's laptop".into()))
+        );
         assert_eq!(parse_join(&format!("  {id}\n")).unwrap(), (id, None));
-        assert_eq!(parse_join(&format!("anastro-device:{id}?name=")).unwrap(), (id, None));
+        assert_eq!(
+            parse_join(&format!("anastro-device:{id}?name=")).unwrap(),
+            (id, None)
+        );
         assert!(parse_join("anastro-device:nope").is_err());
         assert!(parse_join("KQ7-4MZ").is_err());
     }

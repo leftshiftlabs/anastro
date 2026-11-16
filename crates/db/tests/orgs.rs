@@ -299,13 +299,25 @@ async fn service_account_keys_expire_and_revoke(pool: PgPool) {
     assert_eq!(live("nope").await, None);
 
     let second = api_keys::create(&db, &key("second")).await.unwrap();
-    assert!(orgs::revoke_service_account_keys(&db, sa.id, by).await.unwrap());
+    assert!(
+        orgs::revoke_service_account_keys(&db, sa.id, by)
+            .await
+            .unwrap()
+    );
     assert_eq!(live("second").await, None, "made before the revocation");
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let third = api_keys::create(&db, &key("third")).await.unwrap();
     assert_eq!(live("third").await, Some(third));
-    assert!(api_keys::is_live(&db, third, Owner::ServiceAccount(sa.id)).await.unwrap());
-    assert!(!api_keys::is_live(&db, second, Owner::ServiceAccount(sa.id)).await.unwrap());
+    assert!(
+        api_keys::is_live(&db, third, Owner::ServiceAccount(sa.id))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !api_keys::is_live(&db, second, Owner::ServiceAccount(sa.id))
+            .await
+            .unwrap()
+    );
 
     assert!(orgs::delete_service_account(&db, sa.id, by).await.unwrap());
     assert_eq!(live("third").await, None);

@@ -2093,8 +2093,12 @@ mod tests {
         let origin = "http://00000000000000000000000000000000.anastro.localhost:7480";
         let ours = format!("{origin}{MCP_CALLBACK}?mcp_server={MCP_SERVER}");
         assert!(
-            callback_response_state(CallbackKind::Mcp, origin, &authorization(&ours, &[MCP_STATE]))
-                .is_ok()
+            callback_response_state(
+                CallbackKind::Mcp,
+                origin,
+                &authorization(&ours, &[MCP_STATE])
+            )
+            .is_ok()
         );
         for body in [
             authorization(

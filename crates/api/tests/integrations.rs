@@ -2404,10 +2404,18 @@ async fn github_requests_are_checked_against_github(pool: PgPool) {
     let inst = |c: &Cluster| c.github.state.lock().unwrap().installations[&77].clone();
 
     // GitHub suspends it, and says so.
-    c.github.state.lock().unwrap().installations.get_mut(&77).unwrap()["suspended_at"] =
-        json!("2026-01-01T00:00:00Z");
+    c.github
+        .state
+        .lock()
+        .unwrap()
+        .installations
+        .get_mut(&77)
+        .unwrap()["suspended_at"] = json!("2026-01-01T00:00:00Z");
     let suspend = json!({ "action": "suspend", "installation": inst(&c) });
-    assert_eq!(c.webhook("installation", &suspend).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        c.webhook("installation", &suspend).await,
+        StatusCode::NO_CONTENT
+    );
     assert!(suspended(&c).await);
 
     // An old `unsuspend` replayed, or a forged `created`: GitHub still says
@@ -2415,19 +2423,36 @@ async fn github_requests_are_checked_against_github(pool: PgPool) {
     let mut old = inst(&c);
     old["suspended_at"] = json!(null);
     let unsuspend = json!({ "action": "unsuspend", "installation": old });
-    assert_eq!(c.webhook("installation", &unsuspend).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        c.webhook("installation", &unsuspend).await,
+        StatusCode::NO_CONTENT
+    );
     assert!(suspended(&c).await);
     let created = json!({ "action": "created", "installation": old });
-    assert_eq!(c.webhook("installation", &created).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        c.webhook("installation", &created).await,
+        StatusCode::NO_CONTENT
+    );
     assert!(suspended(&c).await);
 
     // A body seen before is ignored, even once GitHub's answer changed.
-    c.github.state.lock().unwrap().installations.get_mut(&77).unwrap()["suspended_at"] =
-        json!(null);
-    assert_eq!(c.webhook("installation", &unsuspend).await, StatusCode::NO_CONTENT);
+    c.github
+        .state
+        .lock()
+        .unwrap()
+        .installations
+        .get_mut(&77)
+        .unwrap()["suspended_at"] = json!(null);
+    assert_eq!(
+        c.webhook("installation", &unsuspend).await,
+        StatusCode::NO_CONTENT
+    );
     assert!(suspended(&c).await, "a replayed body changes nothing");
     let fresh = json!({ "action": "unsuspend", "installation": inst(&c), "sender": { "id": 1 } });
-    assert_eq!(c.webhook("installation", &fresh).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        c.webhook("installation", &fresh).await,
+        StatusCode::NO_CONTENT
+    );
     assert!(!suspended(&c).await);
     let seen: i64 = sqlx::query_scalar("select count(*) from integrations.github_deliveries")
         .fetch_one(&c.pool)

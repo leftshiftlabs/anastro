@@ -428,7 +428,9 @@ fn auth_rules() {
         ["auth.api_key_max_ttl"]
     );
     // Every control-plane node wants the recovery key's public half (§18.3).
-    assert!(anastro_config::wanted_secrets(&defaults).contains(anastro_config::RECOVERY_PUBLIC_KEY));
+    assert!(
+        anastro_config::wanted_secrets(&defaults).contains(anastro_config::RECOVERY_PUBLIC_KEY)
+    );
 
     // Browser sign-in's settings are gone, and say so.
     let dir = std::env::temp_dir().join(format!("anastro-removed-{}", std::process::id()));
@@ -436,10 +438,17 @@ fn auth_rules() {
     for (extra, key) in [
         ("[auth]\npasskeys = true\n", "auth.passkeys"),
         ("[[auth.oidc]]\nname = \"okta\"\n", "auth.oidc"),
-        ("[api]\nui_hostname = \"ui.example.com\"\n", "api.ui_hostname"),
+        (
+            "[api]\nui_hostname = \"ui.example.com\"\n",
+            "api.ui_hostname",
+        ),
     ] {
         std::fs::write(dir.join("anastro.toml"), format!("{base}{extra}")).unwrap();
-        let err = Repo::load(&dir).unwrap().cluster_config().unwrap_err().to_string();
+        let err = Repo::load(&dir)
+            .unwrap()
+            .cluster_config()
+            .unwrap_err()
+            .to_string();
         assert!(err.contains(&format!("{key} was removed")), "{err}");
     }
     std::fs::remove_dir_all(dir).ok();

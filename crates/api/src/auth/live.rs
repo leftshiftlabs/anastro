@@ -83,7 +83,9 @@ async fn principal_is_current(app: &AppState, principal: &Principal) -> Result<b
         .as_ref()
         .expect("live authorization checked the database");
     match principal {
-        Principal::User { id, device, key, .. } => {
+        Principal::User {
+            id, device, key, ..
+        } => {
             if let Some(key) = key {
                 return anastro_db::api_keys::is_live(db, key.id, Owner::User(*id)).await;
             }

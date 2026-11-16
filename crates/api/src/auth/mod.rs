@@ -1,11 +1,11 @@
 //! Who is calling, and whether they may (§18.5). One layer in front of every
 //! operation, on both transports.
 
+pub mod key;
 pub(crate) mod live;
 pub mod policy;
 pub mod resource;
 pub mod settings;
-pub mod key;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -778,7 +778,11 @@ mod tests {
         let path = format!("/v1/threads/{thread}/token");
         let sidecar = OnBehalf::of(&Principal::Agents, "agents_socket", &path);
         assert_eq!((sidecar.thread, sidecar.acting_as), (Some(thread), None));
-        let bad = OnBehalf::of(&Principal::Agents, "agents_socket", "/v1/threads/nope/token");
+        let bad = OnBehalf::of(
+            &Principal::Agents,
+            "agents_socket",
+            "/v1/threads/nope/token",
+        );
         assert_eq!(bad.thread, None);
         let device = Principal::User {
             id: user,

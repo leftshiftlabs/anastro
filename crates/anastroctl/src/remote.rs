@@ -377,7 +377,10 @@ mod tests {
         let key = SecretKey::generate();
         let secret = format_api_key(&key);
         assert!(secret.starts_with(API_KEY_PREFIX));
-        assert_eq!(parse_api_key(&format!(" {secret}\n")).unwrap().public(), key.public());
+        assert_eq!(
+            parse_api_key(&format!(" {secret}\n")).unwrap().public(),
+            key.public()
+        );
         assert!(parse_api_key(&secret.replace(API_KEY_PREFIX, "anastro_at_")).is_err());
         assert!(parse_api_key(&secret[..secret.len() - 2]).is_err());
 
@@ -389,7 +392,10 @@ mod tests {
         let picked = |f: Option<&Path>, env: Option<&str>| {
             api_key_from(f, env.map(str::to_owned)).map(|k| k.map(|k| k.public()))
         };
-        assert_eq!(picked(Some(&file), Some(&secret)).unwrap(), Some(other.public()));
+        assert_eq!(
+            picked(Some(&file), Some(&secret)).unwrap(),
+            Some(other.public())
+        );
         assert_eq!(picked(None, Some(&secret)).unwrap(), Some(key.public()));
         assert_eq!(picked(None, Some("  ")).unwrap(), None);
         assert_eq!(picked(None, None).unwrap(), None);

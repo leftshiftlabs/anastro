@@ -465,12 +465,7 @@ async fn link(
 /// Whether `user`'s own GitHub account reaches `installation`. An install's
 /// state says which org it's for, but the installation ID beside it is only
 /// the browser's word (§19.1).
-async fn reaches(
-    i: &Integrations,
-    db: &Db,
-    user: Uuid,
-    installation: i64,
-) -> Result<(), ApiError> {
+async fn reaches(i: &Integrations, db: &Db, user: Uuid, installation: i64) -> Result<(), ApiError> {
     let app = i.app(db).await?;
     let Some((token, _)) = user_token_and_login(i, db, &app, user).await? else {
         return Err(ApiError::new(

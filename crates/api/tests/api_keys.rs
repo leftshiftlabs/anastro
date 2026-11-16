@@ -140,7 +140,11 @@ async fn personal_keys_act_within_their_scopes(pool: PgPool) {
     // A key for everything Alice can do: only its public key is registered,
     // and it's enrolled, so relays and nodes admit it.
     let (full, status, made) = api
-        .key(device, "/v1/auth/keys", json!({ "name": "ci", "ttl_seconds": 3600 }))
+        .key(
+            device,
+            "/v1/auth/keys",
+            json!({ "name": "ci", "ttl_seconds": 3600 }),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     let As::Device(full_id) = full else { panic!() };
@@ -157,7 +161,9 @@ async fn personal_keys_act_within_their_scopes(pool: PgPool) {
         )
     );
     assert_eq!(
-        api.get(full, &format!("/v1/projects/{web_project}")).await.0,
+        api.get(full, &format!("/v1/projects/{web_project}"))
+            .await
+            .0,
         StatusCode::OK
     );
     assert_eq!(api.get(full, "/v1/cluster/orgs").await.0, StatusCode::OK);
@@ -167,7 +173,8 @@ async fn personal_keys_act_within_their_scopes(pool: PgPool) {
         .key(full, "/v1/auth/keys", json!({ "ttl_seconds": 3600 }))
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let laptop = || json!({ "endpoint_id": SecretKey::generate().public().to_string(), "name": "laptop" });
+    let laptop =
+        || json!({ "endpoint_id": SecretKey::generate().public().to_string(), "name": "laptop" });
     let (status, problem) = api.post(full, "/v1/auth/devices", laptop()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(problem["type"], "about:blank", "{problem}");
@@ -176,7 +183,9 @@ async fn personal_keys_act_within_their_scopes(pool: PgPool) {
         StatusCode::CREATED
     );
     // A public key that's already somebody's can't be a key too.
-    let As::Device(laptop_key) = device else { panic!() };
+    let As::Device(laptop_key) = device else {
+        panic!()
+    };
     let (status, _) = api
         .post(
             device,
@@ -204,11 +213,15 @@ async fn personal_keys_act_within_their_scopes(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(
-        api.get(narrow, &format!("/v1/projects/{api_project}")).await.0,
+        api.get(narrow, &format!("/v1/projects/{api_project}"))
+            .await
+            .0,
         StatusCode::OK
     );
     assert_eq!(
-        api.get(narrow, &format!("/v1/projects/{web_project}")).await.0,
+        api.get(narrow, &format!("/v1/projects/{web_project}"))
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     let (status, problem) = api
@@ -232,7 +245,11 @@ async fn personal_keys_act_within_their_scopes(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
     let (_, me) = api.get(narrow, "/v1/auth/whoami").await;
-    assert_eq!(me["cluster_role"], Value::Null, "no cluster role in a project");
+    assert_eq!(
+        me["cluster_role"],
+        Value::Null,
+        "no cluster role in a project"
+    );
 
     // One operation, wherever Alice reaches.
     let (rename, _, _) = api
@@ -252,7 +269,9 @@ async fn personal_keys_act_within_their_scopes(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        api.get(rename, &format!("/v1/projects/{web_project}")).await.0,
+        api.get(rename, &format!("/v1/projects/{web_project}"))
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
 
@@ -316,10 +335,12 @@ async fn personal_keys_act_within_their_scopes(pool: PgPool) {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(api.name(full).await, None);
     assert!(!enrolled(&db, full).await);
-    sqlx::query("update auth.api_keys set expires_at = now() - interval '1 second' where name = 'dash'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update auth.api_keys set expires_at = now() - interval '1 second' where name = 'dash'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(api.name(narrow).await, None);
     assert!(!enrolled(&db, narrow).await);
     assert_eq!(api.name(rename).await.as_deref(), Some("alice"));
@@ -377,15 +398,26 @@ async fn service_accounts_get_api_keys(pool: PgPool) {
         panic!()
     };
     let (_, status, _) = api
-        .key(device, &path, json!({ "ttl_seconds": 600, "projects": [elsewhere.id] }))
+        .key(
+            device,
+            &path,
+            json!({ "ttl_seconds": 600, "projects": [elsewhere.id] }),
+        )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     // The short-lived tokens are gone.
     let (status, _) = api
-        .post(device, &format!("/v1/service-accounts/{}/tokens", sa.id), json!({}))
+        .post(
+            device,
+            &format!("/v1/service-accounts/{}/tokens", sa.id),
+            json!({}),
+        )
         .await;
     assert!(
-        matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+        matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ),
         "{status}"
     );
     // Revoking the account's keys revokes these too.
@@ -457,13 +489,20 @@ async fn the_operator_bundle_recovers_admins(pool: PgPool) {
 
     // The first admin, by default: this device is theirs now.
     let (status, recovered) = api
-        .post(As::Device(key.public()), "/v1/auth/recovery", request.clone())
+        .post(
+            As::Device(key.public()),
+            "/v1/auth/recovery",
+            request.clone(),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{recovered}");
     assert_eq!(recovered["user"], "admin");
     assert_eq!(recovered["device"]["endpoint_id"], laptop.to_string());
     let (_, me) = api.get(As::Device(laptop), "/v1/auth/whoami").await;
-    assert_eq!((&me["kind"], &me["name"]), (&json!("user"), &json!("admin")));
+    assert_eq!(
+        (&me["kind"], &me["name"]),
+        (&json!("user"), &json!("admin"))
+    );
     // Once per request, and a key that's enrolled isn't enrolled again.
     let (status, _) = api.post(bundle, "/v1/auth/recovery", request).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -547,7 +586,12 @@ async fn cookies_identify_nobody(pool: PgPool) {
     };
     let res = api.0.clone().oneshot(cookie("/v1/orgs")).await.unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    let res = api.0.clone().oneshot(cookie("/v1/auth/whoami")).await.unwrap();
+    let res = api
+        .0
+        .clone()
+        .oneshot(cookie("/v1/auth/whoami"))
+        .await
+        .unwrap();
     let body: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["kind"], "anonymous");
@@ -561,7 +605,10 @@ async fn cookies_identify_nobody(pool: PgPool) {
     ] {
         let (status, _) = api.post(device, path, json!({})).await;
         assert!(
-            matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
             "{path}: {status}"
         );
     }
