@@ -139,6 +139,26 @@ pub fn write_context(file: &Path, context: &str, doc: &WellKnown) -> anyhow::Res
         }
         nodes.push(t);
     }
+    // The document names the control plane only: workers the context lists
+    // stay, as they were.
+    let named = |t: &toml_edit::InlineTable| {
+        doc.nodes.iter().any(|n| {
+            t.get("name").and_then(|v| v.as_str()) == Some(n.name.as_str())
+                || t.get("node_id").and_then(|v| v.as_str()) == Some(n.endpoint_id.as_str())
+        })
+    };
+    let kept: Vec<toml_edit::InlineTable> = ctx
+        .get("nodes")
+        .and_then(|n| n.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_inline_table())
+        .filter(|t| !named(t))
+        .cloned()
+        .collect();
+    for t in kept {
+        nodes.push(t);
+    }
     ctx["nodes"] = toml_edit::value(nodes);
     let mut keys = toml_edit::Array::new();
     for k in &doc.operator_keys {
@@ -284,10 +304,11 @@ mod tests {
         let doc: WellKnown =
             serde_json::from_str(&signed(&k, 7, &[k.public().to_string()]).document).unwrap();
         let id = &doc.nodes[0].endpoint_id;
+        let worker = SecretKey::generate().public();
         std::fs::write(
             &file,
             format!(
-                "# mine\ncurrent = \"prod\"\n[contexts.prod]\norg = \"acme\"\nnodes = [{{ name = \"cp1\", node_id = \"{id}\", addrs = [\"10.0.0.1:7444\"] }}]\n[contexts.other]\nnodes = []\n"
+                "# mine\ncurrent = \"prod\"\n[contexts.prod]\norg = \"acme\"\nnodes = [{{ name = \"cp1\", node_id = \"{id}\", addrs = [\"10.0.0.1:7444\"] }}, {{ name = \"w1\", node_id = \"{worker}\", relay = \"https://relay-1.example.com\", addrs = [\"10.0.0.9:7444\"] }}]\n[contexts.other]\nnodes = []\n"
             ),
         )
         .unwrap();
@@ -297,6 +318,11 @@ mod tests {
         let ctx = crate::remote::load_context(&file, Some("prod")).unwrap();
         assert_eq!(ctx.org.as_deref(), Some("acme"));
         assert_eq!(ctx.nodes[0].addrs.len(), 1, "direct addresses stay");
+        // The document lists the control plane only: workers stay.
+        let w1 = ctx.nodes.iter().find(|n| n.name == "w1").expect("the worker stays");
+        assert_eq!(w1.node_id.to_string(), worker.to_string());
+        assert_eq!(w1.addrs.len(), 1);
+        assert_eq!(ctx.nodes.iter().filter(|n| n.name == "cp1").count(), 1);
         assert_eq!(
             ctx.nodes[0]
                 .relay
