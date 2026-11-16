@@ -256,6 +256,21 @@ pub async fn upsert_installation(
     Ok(())
 }
 
+/// Whether an installation has been granted `permission` at all (read or
+/// write), as GitHub last told us.
+pub async fn installation_grants(db: &Db, id: i64, permission: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar(
+        "select coalesce(permissions->>$2 in ('read', 'write'), false) \
+         from integrations.github_installations where id = $1",
+    )
+    .bind(id)
+    .bind(permission)
+    .fetch_optional(&mut *conn)
+    .await
+    .map(|g| g.unwrap_or(false))
+}
+
 /// Whether a webhook with this event and body was handled in the last week.
 pub async fn delivery_seen(db: &Db, body_hash: &[u8]) -> Result<bool, sqlx::Error> {
     let mut conn = db.read().await?;

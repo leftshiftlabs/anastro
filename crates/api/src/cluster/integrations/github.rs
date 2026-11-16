@@ -1669,14 +1669,16 @@ pub(super) async fn mint(
     } else {
         access.as_str()
     };
+    let mut permissions =
+        serde_json::json!({"contents":contents,"pull_requests":access.as_str(),"metadata":"read"});
+    // So `gh issue` works; only once the installation has accepted it, as
+    // asking for more than it has fails the whole token.
+    if store::installation_grants(db, repo.installation_id, "issues").await? {
+        permissions["issues"] = serde_json::json!("read");
+    }
     let token = settings
         .api
-        .installation_token_with(
-            &app.key,
-            repo.installation_id as u64,
-            &name,
-            serde_json::json!({"contents":contents,"pull_requests":access.as_str(),"metadata":"read"}),
-        )
+        .installation_token_with(&app.key, repo.installation_id as u64, &name, permissions)
         .await
         .map_err(github_error)?;
     let id = Uuid::now_v7();

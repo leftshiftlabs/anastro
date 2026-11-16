@@ -571,6 +571,7 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
     let minted = c.github.minted();
     assert_eq!(minted[0].repositories, ["api"]);
     assert_eq!(minted[0].permissions["contents"], "write");
+    assert_eq!(minted[0].permissions.get("issues"), None);
     assert_eq!(c.events("git.credential_minted").await, 1);
     let (status, e) = c.credential("acme/web.git").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{e}");
@@ -585,6 +586,16 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         .unwrap();
     assert_eq!(c.credential("acme/api").await.0, StatusCode::OK);
     assert_eq!(c.github.minted()[1].permissions["contents"], "read");
+
+    // Once the installation accepts Issues: read, tokens carry it for `gh issue`.
+    sqlx::query(
+        "update integrations.github_installations set permissions = permissions || '{\"issues\": \"read\"}'",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(c.credential("acme/api").await.0, StatusCode::OK);
+    assert_eq!(c.github.minted()[2].permissions["issues"], "read");
 
     // Git identity: the bot, until the acting-as user links GitHub.
     let boot = Uuid::now_v7();
@@ -672,7 +683,10 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
         .call(Method::DELETE, &format!("{repos}/acme/api"), c.alice, None)
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(c.github.revoked(), ["ghs_fake0001", "ghs_fake0002"]);
+    assert_eq!(
+        c.github.revoked(),
+        ["ghs_fake0001", "ghs_fake0002", "ghs_fake0003"]
+    );
     assert_eq!(c.credential("acme/api").await.0, StatusCode::FORBIDDEN);
 
     // Uninstalling, by webhook: a forged one is refused.

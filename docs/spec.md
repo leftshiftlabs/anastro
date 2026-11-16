@@ -2780,7 +2780,7 @@ A machine usually needs two things beyond its files: access to its project's Git
 | Pull requests: read and write | Open PRs, read PR status |
 | Metadata: read | Required by GitHub |
 | Checks and commit statuses: read | Show CI status on threads |
-| Issues: read | Receive comments on pull requests' conversations, which GitHub sends as `issue_comment` only to apps with it |
+| Issues: read | Receive comments on pull requests' conversations, which GitHub sends as `issue_comment` only to apps with it; and let agents read the repository's issues (`gh issue`): a machine's git credential carries it once the installation has accepted it |
 | Email addresses: read (account) | Offer linked users their verified emails as commit emails (§19.2) |
 | Administration: read and write (optional) | Only if the org lets Anastro set up the branch ruleset (§19.2) |
 
