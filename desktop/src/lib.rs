@@ -94,7 +94,10 @@ pub fn run() {
             cancel_sign_in,
             github_app::create_github_app,
             open_external,
-            open_auth
+            open_auth,
+            push_status,
+            push_enable,
+            push_open_settings
         ])
         .setup(|app| {
             setup(app.handle())?;
@@ -350,6 +353,49 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
     }
     open_outside(&app, &url);
     Ok(())
+}
+
+/// This phone's notifications (§15.7): whether iOS lets the app show them
+/// and whether the cluster has its token, for Settings → Notifications.
+#[cfg(target_os = "ios")]
+#[tauri::command]
+async fn push_status() -> push::Status {
+    push::status().await
+}
+
+/// Ask to notify, register, and send the token.
+#[cfg(target_os = "ios")]
+#[tauri::command]
+async fn push_enable() -> push::Status {
+    push::enable().await
+}
+
+/// Open the app's page in iOS Settings, for notifications refused once.
+#[cfg(target_os = "ios")]
+#[tauri::command]
+fn push_open_settings() {
+    push::open_settings();
+}
+
+#[cfg(not(target_os = "ios"))]
+const PHONE_ONLY: &str = "notifications from the cluster are for the iPhone app";
+
+#[cfg(not(target_os = "ios"))]
+#[tauri::command]
+fn push_status() -> Result<(), String> {
+    Err(PHONE_ONLY.into())
+}
+
+#[cfg(not(target_os = "ios"))]
+#[tauri::command]
+fn push_enable() -> Result<(), String> {
+    Err(PHONE_ONLY.into())
+}
+
+#[cfg(not(target_os = "ios"))]
+#[tauri::command]
+fn push_open_settings() -> Result<(), String> {
+    Err(PHONE_ONLY.into())
 }
 
 /// Start a provider's sign-in that ends at an `anastro://` link (§11.5): on

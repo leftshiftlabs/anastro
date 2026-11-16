@@ -71,6 +71,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "thread-notifications", title: "Thread notifications", to: "/settings/notifications", terms: ["desktop", "sound", "alert", "finished", "approval"] },
   { id: "in-app-notifications", title: "In-app notifications", to: "/settings/notifications", terms: ["toast"] },
   { id: "title-badge", title: "Tab title badge", to: "/settings/notifications", terms: ["count", "waiting", "favicon"] },
+  { id: "phone-notifications", title: "Phone notifications", to: "/settings/notifications", terms: ["iphone", "push", "apns", "ios", "test notification"] },
   { id: "default-model", title: "Default model", to: "/settings/defaults", terms: ["new thread", "model"] },
   { id: "default-access", title: "Default access mode", to: "/settings/defaults", terms: ["supervised", "full access", "permissions", "runtime mode"] },
   { id: "keybindings", title: "Keybindings", to: "/settings/keybindings", terms: ["shortcuts", "keyboard", "hotkeys"] },

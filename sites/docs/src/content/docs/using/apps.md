@@ -67,6 +67,27 @@ code or link as a sign-in credential. The browser pairing dialog requires a conf
 that relay or a node's direct address; the link does not create a network path. Revoke the phone from **Devices** or
 with `anastroctl account device revoke <device>`.
 
+## Notifications on the iPhone
+
+The cluster notifies your phone when one of your threads needs your approval or an answer,
+fails, finishes, or reaches its usage limit, with the app running or not. Tapping a
+notification opens its thread. The app's icon shows how many threads are waiting on you.
+Nothing is shown while the app is in front, where the UI tells you itself.
+
+The app asks to notify once it has connected. To check or change it later, open
+**Settings → Notifications → This phone**:
+
+- **Turn on notifications** asks again if you haven't answered yet.
+- **Open iOS Settings** appears once notifications are turned off for Anastro: allow them there
+  and come back.
+- **Send a test notification** sends one to each of your phones and says what Apple made of it.
+
+The cluster needs an APNs key to notify anyone: [`[push.apns]`](/reference/configuration/#pushapns)
+with your Apple Developer team, the key's ID, the app's bundle ID and the `.p8` key as a secret
+(`anastroctl cluster bundle set push/apns_key < AuthKey_XXXX.p8`). The app must be signed with
+that team and bundle ID. `anastroctl account device test-push` sends the same test from a
+terminal.
+
 ## Work on a small screen
 
 The sidebar becomes a drawer and the right panel becomes a full-width sheet. Thread menus,

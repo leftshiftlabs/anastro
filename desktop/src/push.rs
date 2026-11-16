@@ -9,6 +9,10 @@
 //! the app is in front: the web UI tells you itself. The badge is the count
 //! of threads waiting, from a push or from the UI while it's open.
 //!
+//! Settings → Notifications → This phone shows whether iOS lets the app
+//! notify and whether the cluster has the token, asks again, opens the app's
+//! page in iOS Settings once it's been refused, and sends a test.
+//!
 //! tao's `AppDelegate` is the app's delegate, and the notification center's:
 //! the methods are added to its class once it's registered, before the app
 //! launches, and the center's delegate is set as launching finishes, so a tap
@@ -29,18 +33,35 @@ unsafe extern "C" {}
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static DID_FINISH: OnceLock<Imp> = OnceLock::new();
 
-/// The device token, the session to send it on, and what was last sent.
+/// The device token, the session to send it on, what was last sent, whether
+/// the cluster took it, and the last thing that went wrong.
 struct State {
     token: Option<String>,
     session: Option<Arc<Session>>,
     sent: Option<(String, usize)>,
+    accepted: bool,
+    error: Option<String>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     token: None,
     session: None,
     sent: None,
+    accepted: false,
+    error: None,
 });
+
+/// This phone's notifications, for Settings → Notifications.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Status {
+    /// `not_determined`, `denied`, `authorized`, `provisional` or `ephemeral`.
+    permission: &'static str,
+    /// APNs gave the app a device token.
+    registered: bool,
+    /// The cluster took that token.
+    sent: bool,
+    error: Option<String>,
+}
 
 type DidFinish =
     unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> Bool;
@@ -131,16 +152,133 @@ pub fn connected(session: Arc<Session>) {
         return;
     };
     let _ = app.run_on_main_thread(|| {
-        // SAFETY: UIKit and UserNotifications on the main thread, with
-        // arguments of the types their selectors take.
+        // SAFETY: UserNotifications with a block of the type its selector
+        // takes.
         unsafe {
-            let center: *mut AnyObject =
-                msg_send![class!(UNUserNotificationCenter), currentNotificationCenter];
-            // Badge, sound and alert.
+            let center = center();
             let asked = RcBlock::new(|_granted: Bool, _error: *mut AnyObject| {});
-            let _: () = msg_send![center, requestAuthorizationWithOptions: 7usize, completionHandler: &*asked];
+            let _: () = msg_send![center, requestAuthorizationWithOptions: ALERT_SOUND_BADGE, completionHandler: &*asked];
+        }
+    });
+    register();
+}
+
+/// UNAuthorizationOptions: badge, sound and alert.
+const ALERT_SOUND_BADGE: usize = 7;
+
+/// The shared notification center, which may be used from any thread.
+unsafe fn center() -> *mut AnyObject {
+    // SAFETY: a class method with no arguments, returning the singleton.
+    unsafe { msg_send![class!(UNUserNotificationCenter), currentNotificationCenter] }
+}
+
+/// Register for remote notifications: iOS answers on the app delegate with a
+/// token, whatever the person allowed.
+fn register() {
+    let Some(app) = APP.get() else {
+        return;
+    };
+    let _ = app.run_on_main_thread(|| {
+        // SAFETY: UIKit on the main thread.
+        unsafe {
             let application: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
             let _: () = msg_send![application, registerForRemoteNotifications];
+        }
+    });
+}
+
+/// Whether iOS lets the app notify, and whether the cluster has the token.
+pub async fn status() -> Status {
+    let (tx, rx) = tokio::sync::oneshot::channel::<isize>();
+    {
+        let tx = Mutex::new(Some(tx));
+        let done = RcBlock::new(move |settings: *mut AnyObject| {
+            let status = if settings.is_null() {
+                0
+            } else {
+                // SAFETY: a UNNotificationSettings, whose authorizationStatus
+                // is an NSInteger.
+                unsafe { msg_send![settings, authorizationStatus] }
+            };
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(status);
+            }
+        });
+        // SAFETY: the center copies the block, which takes a
+        // UNNotificationSettings.
+        unsafe {
+            let _: () = msg_send![center(), getNotificationSettingsWithCompletionHandler: &*done];
+        }
+    }
+    let permission = match rx.await.unwrap_or(0) {
+        1 => "denied",
+        2 => "authorized",
+        3 => "provisional",
+        4 => "ephemeral",
+        _ => "not_determined",
+    };
+    let state = STATE.lock().unwrap();
+    Status {
+        permission,
+        registered: state.token.is_some(),
+        sent: state.accepted,
+        error: state.error.clone(),
+    }
+}
+
+/// Ask to notify (iOS shows its prompt only the first time), register, and
+/// give the token a few seconds to reach the cluster.
+pub async fn enable() -> Status {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    {
+        let tx = Mutex::new(Some(tx));
+        let done = RcBlock::new(move |_granted: Bool, error: *mut AnyObject| {
+            // SAFETY: an NSError or nil.
+            let why = (!error.is_null()).then(|| unsafe { describe(error) });
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(why);
+            }
+        });
+        // SAFETY: the center copies the block, which takes a BOOL and an
+        // NSError.
+        unsafe {
+            let _: () = msg_send![center(), requestAuthorizationWithOptions: ALERT_SOUND_BADGE, completionHandler: &*done];
+        }
+    }
+    if let Ok(Some(why)) = rx.await {
+        STATE.lock().unwrap().error = Some(format!("asking to notify: {why}"));
+    }
+    register();
+    send();
+    for _ in 0..25 {
+        if STATE.lock().unwrap().accepted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    status().await
+}
+
+/// The app's own page in iOS Settings, where notifications refused once are
+/// allowed again.
+pub fn open_settings() {
+    let Some(app) = APP.get() else {
+        return;
+    };
+    let _ = app.run_on_main_thread(|| {
+        // SAFETY: UIKit on the main thread; `app-settings:` is
+        // UIApplicationOpenSettingsURLString, and the handler may be nil.
+        unsafe {
+            let text = objc2_foundation::NSString::from_str("app-settings:");
+            let url: *mut AnyObject = msg_send![class!(NSURL), URLWithString: &*text];
+            if url.is_null() {
+                return;
+            }
+            let application: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+            let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+            let done: Option<&Block<dyn Fn(Bool)>> = None;
+            let _: () =
+                msg_send![application, openURL: url, options: options, completionHandler: done];
         }
     });
 }
@@ -182,7 +320,14 @@ unsafe extern "C-unwind" fn registered(
         std::slice::from_raw_parts(ptr, len).to_vec()
     };
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    STATE.lock().unwrap().token = Some(hex);
+    {
+        let mut state = STATE.lock().unwrap();
+        if state.token.as_deref() != Some(&hex) {
+            state.accepted = false;
+        }
+        state.token = Some(hex);
+        state.error = None;
+    }
     send();
 }
 
@@ -195,6 +340,7 @@ unsafe extern "C-unwind" fn not_registered(
     // SAFETY: an NSError, whose description is an NSString.
     let why = unsafe { describe(error) };
     eprintln!("registering for push notifications: {why}");
+    STATE.lock().unwrap().error = Some(format!("registering with APNs: {why}"));
 }
 
 /// In front, the web UI tells you itself: show nothing.
@@ -293,9 +439,18 @@ fn send() {
                 Some(&body),
             )
             .await;
-        if let Err(e) = sent {
-            eprintln!("sending the push token: {e:#}");
-            STATE.lock().unwrap().sent = None;
+        let mut state = STATE.lock().unwrap();
+        match sent {
+            Ok(_) => {
+                state.accepted = true;
+                state.error = None;
+            }
+            Err(e) => {
+                eprintln!("sending the push token: {e:#}");
+                state.sent = None;
+                state.accepted = false;
+                state.error = Some(format!("sending the token to the cluster: {e:#}"));
+            }
         }
     });
 }
