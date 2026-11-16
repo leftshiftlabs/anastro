@@ -613,9 +613,37 @@
             }
           },
           {
+            "name": "acting_as",
+            "in": "query",
+            "description": "Only what was done on this user's behalf: by their threads, or by a\nmodel through `/mcp`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "decision",
+            "in": "query",
+            "description": "`allow` or `deny`, for requests.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "since",
             "in": "query",
             "description": "Only records from this moment on (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Only records before this moment (RFC 3339).",
             "required": false,
             "schema": {
               "type": "string"
@@ -6286,9 +6314,37 @@
             }
           },
           {
+            "name": "acting_as",
+            "in": "query",
+            "description": "Only what was done on this user's behalf: by their threads, or by a\nmodel through `/mcp`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "decision",
+            "in": "query",
+            "description": "`allow` or `deny`, for requests.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "since",
             "in": "query",
             "description": "Only records from this moment on (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Only records before this moment (RFC 3339).",
             "required": false,
             "schema": {
               "type": "string"

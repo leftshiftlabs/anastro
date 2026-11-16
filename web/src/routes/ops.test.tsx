@@ -1,7 +1,7 @@
 import { screen, within } from "@testing-library/react";
 import { expect, test } from "vitest";
 import type { Host } from "@/api/types";
-import { fakeApi, problem, renderApp, signedIn } from "@/test/fake-api";
+import { choose, fakeApi, problem, renderApp, signedIn } from "@/test/fake-api";
 
 const GIB = 2 ** 30;
 
@@ -89,6 +89,7 @@ test("viewers can read backup status and never see worker or backup mutations", 
     "GET /v1/auth/whoami": { kind: "user", id: "u1", name: "viewer", cluster_role: "cluster:viewer" },
     "GET /v1/hosts": [host()], "GET /v1/cluster/nodes": [],
     "GET /v1/operations/backups": { node: "cp1", enabled: false, primary: true, backups: [], store: null, archiver: null, other_database: false },
+    "GET /v1/orgs/o1/audit": [],
   });
   renderApp("/fleet");
   await screen.findByTestId("host-cp1");
@@ -97,8 +98,10 @@ test("viewers can read backup status and never see worker or backup mutations", 
   await user.click(screen.getByRole("button", { name: "Backups" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("BackupsDisabled");
   expect(screen.queryByRole("button", { name: "Back up now" })).not.toBeInTheDocument();
+  // An org owner without cluster:admin sees their org's audit, and no cluster scope.
   await user.click(screen.getByRole("button", { name: "Audit" }));
-  expect(await screen.findByText("Cluster audit needs the cluster:admin role.")).toBeInTheDocument();
+  expect(await screen.findByText("No matching events.")).toBeInTheDocument();
+  expect(screen.queryByRole("combobox", { name: "Scope" })).not.toBeInTheDocument();
 });
 
 test("operators test real stores, request GC and see upgrade progress", async () => {
@@ -125,15 +128,35 @@ test("operators test real stores, request GC and see upgrade progress", async ()
   expect(screen.getByText(/automatic rollback remains armed/)).toBeInTheDocument();
 });
 
-test("admins browse and filter the audit API", async () => {
+test("admins browse the org's and the cluster's audit, filtered, with who each acted for", async () => {
   const user = (await import("@testing-library/user-event")).default.setup();
+  const now = new Date().toISOString();
   const mock = fakeApi({
     ...signedIn, "GET /v1/hosts": [], "GET /v1/cluster/nodes": [],
-    "GET /v1/cluster/audit": [{ id: 42, type: "host.removed", subject: "host:h1", payload: { by: "user:u1" }, created_at: new Date().toISOString() }],
+    "GET /v1/orgs/o1/audit": [
+      { id: 43, type: "audit.request", subject: "thread:t1", created_at: now, payload: { action: "send_message", decision: "allow", credential: "thread_token", acting_as: "u1aaaaaa-0000-0000-0000-000000000000", thread: "t1", project: "p1", resource: "project:p1", request_id: "req-1" } },
+      { id: 42, type: "audit.request", subject: "user:u1", created_at: now, payload: { action: "create_thread", decision: "deny", credential: "device_key", acting_as: "u1aaaaaa-0000-0000-0000-000000000000", via: "mcp", project: "p1", request_id: "req-2" } },
+    ],
+    "GET /v1/cluster/audit": [{ id: 7, type: "host.removed", subject: "host:h1", payload: { by: "user:u1" }, created_at: now }],
   });
   renderApp("/fleet");
   await user.click(await screen.findByRole("button", { name: "Audit" }));
+  const thread = await screen.findByTestId("audit-43");
+  expect(thread).toHaveTextContent("send_message");
+  expect(thread).toHaveTextContent("Thread");
+  expect(thread).toHaveTextContent("user:u1aaaaaa…");
+  expect(within(thread).getByRole("link", { name: /thread t1/ })).toHaveAttribute("href", "/projects/p1/threads/t1");
+  const mcp = screen.getByTestId("audit-42");
+  expect(mcp).toHaveTextContent("via mcp");
+  expect(mcp).toHaveTextContent("Denied");
+
+  await user.type(screen.getByRole("textbox", { name: "Acting as" }), "u1");
+  await choose("Decision", "Denied");
+  const last = mock.find("GET", "/v1/orgs/o1/audit").at(-1)?.query;
+  expect(last?.get("acting_as")).toBe("u1");
+  expect(last?.get("decision")).toBe("deny");
+
+  await choose("Scope", "Whole cluster");
   expect(await screen.findByText("host.removed")).toBeInTheDocument();
-  await user.type(screen.getByRole("textbox", { name: "Event type" }), "host.removed");
-  expect(mock.find("GET", "/v1/cluster/audit").at(-1)?.query.get("action")).toBe("host.removed");
+  expect(mock.find("GET", "/v1/cluster/audit").at(-1)?.query.get("decision")).toBe("deny");
 });

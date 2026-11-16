@@ -1046,7 +1046,14 @@ pub struct AuditFilter {
     pub actor: Option<String>,
     /// An operation ID (`create_project`) or an event type (`org.member.added`).
     pub action: Option<String>,
+    /// Only what was done on this user's behalf (§18.7): by their threads,
+    /// or by a model through `/mcp`.
+    pub acting_as: Option<Uuid>,
+    /// `allow` or `deny`, for requests.
+    pub decision: Option<String>,
     pub since: Option<OffsetDateTime>,
+    /// Only records before this moment.
+    pub until: Option<OffsetDateTime>,
     /// Only records before this ID, for paging back.
     pub before: Option<i64>,
     pub limit: i64,
@@ -1069,13 +1076,16 @@ pub async fn audit_events(db: &Db, f: &AuditFilter) -> Result<Vec<Event>, sqlx::
     sqlx::query_as(
         "select id, type, subject, payload, created_at from core.events \
          where (type = 'audit.request' or split_part(type, '.', 1) in \
-                ('org', 'project', 'service_account', 'device', 'user', 'secret')) \
+                ('org', 'project', 'service_account', 'device', 'user', 'secret', 'mcp')) \
          and ($1::uuid is null or payload->>'org' = $1::text) \
          and ($2::uuid is null or payload->>'project' = $2::text) \
          and ($3::text is null or subject = $3 or payload->>'by' = $3) \
          and ($4::text is null or type = $4 or payload->>'action' = $4) \
          and ($5::timestamptz is null or created_at >= $5) \
          and ($6::bigint is null or id < $6) \
+         and ($8::uuid is null or payload->>'acting_as' = $8::text) \
+         and ($9::text is null or payload->>'decision' = $9) \
+         and ($10::timestamptz is null or created_at < $10) \
          order by id desc limit $7",
     )
     .bind(f.org)
@@ -1085,6 +1095,9 @@ pub async fn audit_events(db: &Db, f: &AuditFilter) -> Result<Vec<Event>, sqlx::
     .bind(f.since)
     .bind(f.before)
     .bind(f.limit)
+    .bind(f.acting_as)
+    .bind(&f.decision)
+    .bind(f.until)
     .fetch_all(&mut *conn)
     .await
 }

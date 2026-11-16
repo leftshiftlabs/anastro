@@ -1331,7 +1331,7 @@ anastroctl org member [OPTIONS] [COMMAND]
 | [`add`](#anastroctl-org-member-add) | Add a user, by name or ID. |
 | [`set-role`](#anastroctl-org-member-set-role) | Change a member's role. |
 | [`remove`](#anastroctl-org-member-remove) | Remove a member. |
-| [`recover`](#anastroctl-org-member-recover) | A recovery link for a user who lost every passkey and device. |
+| [`recover`](#anastroctl-org-member-recover) | A recovery link for a user who lost every device. |
 
 ## anastroctl org member list
 
@@ -1384,7 +1384,7 @@ anastroctl org member remove [OPTIONS] <USER>
 
 ## anastroctl org member recover
 
-A recovery link for a user who lost every passkey and device.
+A recovery link for a user who lost every device.
 
 ```sh
 anastroctl org member recover [OPTIONS] <USER>
@@ -1669,7 +1669,10 @@ anastroctl org audit [OPTIONS]
 | `--user <USER>` | Only what this user did (`user:<id>`, or a user name). |
 | `-p, --project <PROJECT>` | Only this project's records. |
 | `--action <ACTION>` | An operation ID (`create_project`) or event type (`org.member.added`). |
+| `--acting-as <ACTING_AS>` | Only what was done on this user's behalf, by their threads or through `/mcp` (`user:<id>`, a user ID, or a user name). |
+| `--decision <DECISION>` | Only allowed or only denied requests. One of `allow`, `deny`. |
 | `--since <SINCE>` | From this moment on (RFC 3339). |
+| `--until <UNTIL>` | Before this moment (RFC 3339). |
 | `--limit <LIMIT>` | Default: `50`. |
 
 ## anastroctl account
@@ -2862,7 +2865,7 @@ anastroctl cluster secret set [OPTIONS] <PATH>
 
 A secret's versions and consumers; with --reveal, its value.
 
-A reveal needs a recent passkey or OIDC sign-in from a browser (a device key is one). Every reveal is audited.
+A reveal needs a device key. Every reveal is audited.
 
 ```sh
 anastroctl cluster secret get [OPTIONS] <PATH>

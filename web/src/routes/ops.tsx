@@ -15,7 +15,8 @@ import { NO_WORKERS } from "@/lib/placement";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Audit, Backups, Storage, Upgrades, useClusterAccess } from "./operations";
+import { Audit } from "./audit";
+import { Backups, Storage, Upgrades, useClusterAccess } from "./operations";
 
 const views = ["Fleet", "Backups", "Upgrades", "Storage", "Audit"] as const;
 export function Fleet() {

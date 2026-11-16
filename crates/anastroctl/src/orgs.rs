@@ -275,9 +275,19 @@ pub struct AuditArgs {
     /// An operation ID (`create_project`) or event type (`org.member.added`).
     #[arg(long)]
     action: Option<String>,
+    /// Only what was done on this user's behalf, by their threads or through
+    /// `/mcp` (`user:<id>`, a user ID, or a user name).
+    #[arg(long)]
+    acting_as: Option<String>,
+    /// Only allowed or only denied requests.
+    #[arg(long, value_parser = ["allow", "deny"])]
+    decision: Option<String>,
     /// From this moment on (RFC 3339).
     #[arg(long)]
     since: Option<String>,
+    /// Before this moment (RFC 3339).
+    #[arg(long)]
+    until: Option<String>,
     #[arg(long, default_value_t = 50)]
     limit: u16,
 }
@@ -509,10 +519,16 @@ pub async fn org_cmd(session: &Session, flag: Option<&str>, cmd: OrgCmd) -> anyh
         OrgCmd::Audit(args) => {
             let org = org(session, flag).await?;
             let mut query = vec![format!("limit={}", args.limit)];
-            if let Some(u) = args.user {
-                let actor = if u.contains(':') {
-                    u
-                } else {
+            // A user as `user:<id>`, a bare ID, or a member's name.
+            let user_id = |u: String| {
+                let org = &org;
+                async move {
+                    if let Some(id) = u.strip_prefix("user:") {
+                        return anyhow::Ok(id.to_owned());
+                    }
+                    if uuid::Uuid::parse_str(&u).is_ok() {
+                        return Ok(u);
+                    }
                     let found: Vec<Member> = session
                         .call(
                             None,
@@ -525,9 +541,27 @@ pub async fn org_cmd(session: &Session, flag: Option<&str>, cmd: OrgCmd) -> anyh
                         .into_iter()
                         .find(|m| m.name == u)
                         .with_context(|| format!("no member {u:?} in {}", org.name))?;
-                    format!("user:{}", m.user_id)
+                    Ok(m.user_id.to_string())
+                }
+            };
+            if let Some(u) = args.user {
+                let actor = if u.contains(':') {
+                    u
+                } else {
+                    format!("user:{}", user_id(u).await?)
                 };
                 query.push(format!("actor={}", seg(&actor)));
+            }
+            if let Some(u) = args.acting_as {
+                query.push(format!("acting_as={}", user_id(u).await?));
+            }
+            if let Some(d) = args.decision {
+                query.push(format!("decision={d}"));
+            }
+            if let Some(s) = args.until {
+                time::OffsetDateTime::parse(&s, &Rfc3339)
+                    .with_context(|| format!("--until {s:?} isn't RFC 3339"))?;
+                query.push(format!("until={}", seg(&s)));
             }
             if let Some(p) = args.project {
                 query.push(format!("project={}", project(session, &org, &p).await?.id));
@@ -559,8 +593,15 @@ pub async fn org_cmd(session: &Session, flag: Option<&str>, cmd: OrgCmd) -> anyh
                         )
                     })
                     .unwrap_or_else(|| e.type_.clone());
+                let behalf = e.payload["acting_as"]
+                    .as_str()
+                    .map(|u| {
+                        let via = e.payload["via"].as_str().map(|v| format!(" via {v}"));
+                        format!(" for user:{u}{}", via.unwrap_or_default())
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "{} {:<52} {}",
+                    "{} {:<52} {}{behalf}",
                     e.created_at.format(&Rfc3339)?,
                     e.subject,
                     what.trim_end()

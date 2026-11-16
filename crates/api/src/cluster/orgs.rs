@@ -544,10 +544,19 @@ pub(crate) struct AuditQuery {
     actor: Option<String>,
     /// An operation ID (`create_project`) or event type (`org.member.added`).
     action: Option<String>,
+    /// Only what was done on this user's behalf: by their threads, or by a
+    /// model through `/mcp`.
+    acting_as: Option<Uuid>,
+    /// `allow` or `deny`, for requests.
+    decision: Option<String>,
     /// Only records from this moment on (RFC 3339).
     #[serde(default, with = "time::serde::rfc3339::option")]
     #[param(value_type = Option<String>)]
     since: Option<time::OffsetDateTime>,
+    /// Only records before this moment (RFC 3339).
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[param(value_type = Option<String>)]
+    until: Option<time::OffsetDateTime>,
     /// Only records older than this ID, to page back.
     before: Option<i64>,
     /// At most this many, newest first (default 100, at most 1000).
@@ -561,7 +570,10 @@ impl AuditQuery {
             project: self.project,
             actor: self.actor,
             action: self.action,
+            acting_as: self.acting_as,
+            decision: self.decision,
             since: self.since,
+            until: self.until,
             before: self.before,
             limit: self.limit.unwrap_or(100).clamp(1, 1000).into(),
         }

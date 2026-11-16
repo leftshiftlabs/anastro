@@ -356,6 +356,7 @@ async fn authorize(
     } else {
         principal.credential().unwrap_or("none")
     };
+    let on_behalf = OnBehalf::of(&principal, auth_method, req.uri().path());
     let public = op.roles.iter().any(|r| r == policy::PUBLIC);
     if principal == Principal::Anonymous && !public {
         tracing::info!(operation = op.id, "denied anonymous");
@@ -378,7 +379,10 @@ async fn authorize(
         };
         if let Some(why) = refused {
             tracing::info!(principal = %principal.subject(), operation = op.id, "denied by token scope");
-            audit(gate, &principal, &op.id, None, "deny", None, request_id).await;
+            audit(
+                gate, &principal, &on_behalf, &op.id, None, "deny", None, request_id,
+            )
+            .await;
             return Err(ApiError::new(StatusCode::FORBIDDEN, why));
         }
     }
@@ -431,7 +435,10 @@ async fn authorize(
     let resource = scope.as_ref().map(|(r, _)| r);
     if !allowed {
         tracing::info!(principal = %principal.subject(), operation = op.id, auth_method, "denied");
-        audit(gate, &principal, &op.id, resource, "deny", None, request_id).await;
+        audit(
+            gate, &principal, &on_behalf, &op.id, resource, "deny", None, request_id,
+        )
+        .await;
         return Err(ApiError::new(StatusCode::FORBIDDEN, "not allowed"));
     }
 
@@ -448,7 +455,7 @@ async fn authorize(
     if mutating && principal != Principal::Anonymous {
         let status = Some(response.status().as_u16());
         audit(
-            gate, &principal, &op.id, resource, "allow", status, request_id,
+            gate, &principal, &on_behalf, &op.id, resource, "allow", status, request_id,
         )
         .await;
     }
@@ -635,9 +642,51 @@ fn decode(s: &str) -> Option<String> {
 /// One audit record (§18.7): who, by what credential, did what to which
 /// resource, and what was decided. Records carry the resource's org and
 /// project, so an org's audit log is a filter.
+/// Who a request is on behalf of, for its audit record (§18.7), when the
+/// caller isn't simply acting for itself.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct OnBehalf {
+    /// The user the caller acts for: a thread's acting-as user, or the
+    /// device's own user when a model calls tools through `/mcp`.
+    pub acting_as: Option<Uuid>,
+    /// The thread it acts in, when there is one.
+    pub thread: Option<Uuid>,
+    /// How it came: `mcp` for a tool call through `/mcp`.
+    pub via: Option<&'static str>,
+}
+
+impl OnBehalf {
+    pub(crate) fn of(principal: &Principal, auth_method: &str, path: &str) -> Self {
+        match principal {
+            Principal::Thread { id, acting_as, .. } => Self {
+                acting_as: Some(*acting_as),
+                thread: Some(*id),
+                via: None,
+            },
+            // The sidecar's own socket acts for the thread its path names;
+            // the thread's acting-as user is looked up when it's recorded.
+            Principal::Agents => Self {
+                thread: path
+                    .strip_prefix("/v1/threads/")
+                    .and_then(|rest| rest.split('/').next())
+                    .and_then(|id| id.parse().ok()),
+                ..Self::default()
+            },
+            Principal::User { id, .. } if auth_method == "mcp" => Self {
+                acting_as: Some(*id),
+                thread: None,
+                via: Some("mcp"),
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn audit(
     gate: &Gate,
     principal: &Principal,
+    on_behalf: &OnBehalf,
     operation: &str,
     resource: Option<&Resource>,
     decision: &str,
@@ -648,11 +697,22 @@ async fn audit(
         Principal::User { device, .. } => Some(device.as_str()),
         _ => None,
     };
-    let acting_as = match principal {
-        Principal::Thread { acting_as, .. } => Some(*acting_as),
-        _ => None,
-    };
     let token = principal.api_token().map(|t| t.id);
+    let mut acting_as = on_behalf.acting_as;
+    if acting_as.is_none()
+        && let (Some(thread), Some(db)) = (on_behalf.thread, &gate.audit)
+    {
+        acting_as = async {
+            let mut conn = db.read().await.ok()?;
+            sqlx::query_scalar::<_, Uuid>("select acting_as from threads.threads where id = $1")
+                .bind(thread)
+                .fetch_optional(&mut *conn)
+                .await
+                .ok()
+                .flatten()
+        }
+        .await;
+    }
     let payload = serde_json::json!({
         "action": operation,
         "decision": decision,
@@ -665,6 +725,8 @@ async fn audit(
         "project": resource.and_then(|r| r.project),
         "request_id": request_id,
         "acting_as": acting_as,
+        "thread": on_behalf.thread,
+        "via": on_behalf.via,
     });
     let Some(db) = &gate.audit else {
         tracing::info!(subject = %principal.subject(), %payload, "audit");
@@ -682,6 +744,49 @@ async fn audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_records_who_a_caller_acts_for() {
+        let (thread, user) = (Uuid::now_v7(), Uuid::now_v7());
+        let t = Principal::Thread {
+            id: thread,
+            project: Uuid::now_v7(),
+            acting_as: user,
+            token_hash: Arc::new(vec![]),
+        };
+        assert_eq!(
+            OnBehalf::of(&t, "thread_token", "/v1/projects/x"),
+            OnBehalf {
+                acting_as: Some(user),
+                thread: Some(thread),
+                via: None
+            }
+        );
+        let path = format!("/v1/threads/{thread}/token");
+        let sidecar = OnBehalf::of(&Principal::Agents, "agents_socket", &path);
+        assert_eq!((sidecar.thread, sidecar.acting_as), (Some(thread), None));
+        let bad = OnBehalf::of(&Principal::Agents, "agents_socket", "/v1/threads/nope/token");
+        assert_eq!(bad.thread, None);
+        let device = Principal::User {
+            id: user,
+            name: "a".into(),
+            cluster_role: None,
+            device: "d".into(),
+            token: None,
+        };
+        assert_eq!(
+            OnBehalf::of(&device, "mcp", "/v1/projects/x"),
+            OnBehalf {
+                acting_as: Some(user),
+                thread: None,
+                via: Some("mcp")
+            }
+        );
+        assert_eq!(
+            OnBehalf::of(&device, "device_key", "/v1/projects/x"),
+            OnBehalf::default()
+        );
+    }
 
     #[test]
     fn token_grants_narrow() {

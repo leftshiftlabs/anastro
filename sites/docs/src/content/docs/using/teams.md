@@ -131,14 +131,16 @@ Every change and every refused request by a signed-in person is recorded. Org ow
 read the org's log:
 
 ```sh
-anastroctl org audit --since 2026-11-01T00:00:00Z
+anastroctl org audit --since 2026-11-01T00:00:00Z --until 2026-11-08T00:00:00Z
 anastroctl org audit --user alice --action org.member.added
+anastroctl org audit --acting-as alice --decision deny   # what agents did for alice, refused
 anastroctl org audit --project api --limit 200
 ```
 
-:::note[Not yet]
-The audit log in the web UI.
-:::
+Each record says who acted and, when an agent acted for someone, who: a thread's requests are
+recorded with the person it acts as, and a model's tool calls through `anastroctl mcp serve` with
+your user and `via mcp`. In the web UI, **Ops → Audit** shows the same log, the org's for its
+owners and admins and the whole cluster's for cluster admins, with the same filters.
 
 ## Next
 

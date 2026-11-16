@@ -954,6 +954,54 @@ async fn changes_and_requests_are_audited(pool: PgPool) {
     assert_eq!(filtered.as_array().unwrap().len(), 1);
 }
 
+/// Audit records say who a request was on behalf of, and the list filters
+/// by it, by decision and by a time range (§18.7).
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn audit_filters_by_acting_as_decision_and_time(pool: PgPool) {
+    let api = Api::new(pool.clone());
+    let (_, alice) = user(&pool, "alice", None).await;
+    let (_, org) = api
+        .call(alice, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" })))
+        .await;
+    let org = org["id"].as_str().unwrap().to_owned();
+    let (carol, thread) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut conn = pool.acquire().await.unwrap();
+    for (subject, decision, acting_as) in [
+        (format!("thread:{thread}"), "allow", Some(carol)),
+        (format!("thread:{thread}"), "deny", Some(carol)),
+        ("user:someone".to_owned(), "allow", None),
+    ] {
+        anastro_db::emit_event(
+            &mut *conn,
+            "audit.request",
+            &subject,
+            json!({
+                "action": "send_message", "decision": decision, "org": org,
+                "acting_as": acting_as, "thread": thread,
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    drop(conn);
+    let list = |q: String| {
+        let api = &api;
+        async move {
+            let (status, v) = api.get(alice, &format!("/v1/orgs/acme/audit?{q}")).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            v.as_array().unwrap().clone()
+        }
+    };
+    let mine = list(format!("acting_as={carol}&action=send_message")).await;
+    assert_eq!(mine.len(), 2);
+    assert!(mine.iter().all(|e| e["payload"]["acting_as"] == carol.to_string()));
+    let denied = list(format!("acting_as={carol}&decision=deny")).await;
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0]["payload"]["decision"], "deny");
+    assert!(list("until=2000-01-01T00:00:00Z".into()).await.is_empty());
+    assert_eq!(list("action=send_message".into()).await.len(), 3);
+}
+
 /// What the machines and threads APIs build on: a machine resolves to its
 /// project and org, and project roles decide.
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

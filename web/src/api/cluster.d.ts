@@ -7370,8 +7370,17 @@ export interface operations {
                 actor?: string;
                 /** @description An operation ID (`create_project`) or event type (`org.member.added`). */
                 action?: string;
+                /**
+                 * @description Only what was done on this user's behalf: by their threads, or by a
+                 *     model through `/mcp`.
+                 */
+                acting_as?: string;
+                /** @description `allow` or `deny`, for requests. */
+                decision?: string;
                 /** @description Only records from this moment on (RFC 3339). */
                 since?: string;
+                /** @description Only records before this moment (RFC 3339). */
+                until?: string;
                 /** @description Only records older than this ID, to page back. */
                 before?: number;
                 /** @description At most this many, newest first (default 100, at most 1000). */
@@ -11254,8 +11263,17 @@ export interface operations {
                 actor?: string;
                 /** @description An operation ID (`create_project`) or event type (`org.member.added`). */
                 action?: string;
+                /**
+                 * @description Only what was done on this user's behalf: by their threads, or by a
+                 *     model through `/mcp`.
+                 */
+                acting_as?: string;
+                /** @description `allow` or `deny`, for requests. */
+                decision?: string;
                 /** @description Only records from this moment on (RFC 3339). */
                 since?: string;
+                /** @description Only records before this moment (RFC 3339). */
+                until?: string;
                 /** @description Only records older than this ID, to page back. */
                 before?: number;
                 /** @description At most this many, newest first (default 100, at most 1000). */

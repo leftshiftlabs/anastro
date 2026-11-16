@@ -68,7 +68,7 @@ has the long-term list, and each spec section ends with what's built so far.
   HTTPS endpoint with OAuth is planned as an option, off by default.
 - **Connectors' limits.** Remote-server URL elicitation and image/audio sampling are
   unsupported; forms accept a bounded set of flat field schemas.
-- **No audit view in the web UI**, and audit events aren't exported over OTLP. Read them with
+- **Audit events aren't exported over OTLP.** Read them in Ops → Audit or with
   `anastroctl org audit`.
 - **Worker removal is guarded by durable workspace state.** Drain the host and release its
   leases first. Stopped DWFS machines can detach only after their checkpoints are Portable.

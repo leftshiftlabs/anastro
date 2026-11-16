@@ -1,10 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { whoamiQuery } from "@/api/queries";
 import { SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Rows } from "@/components/ui/skeleton";
 import { ago, bytes } from "@/lib/format";
 
@@ -70,22 +68,6 @@ export function Storage() {
       {gc.isError && <Failure error={gc.error} />}
     </SettingsSection>
   </>;
-}
-
-export function Audit() {
-  const { admin } = useClusterAccess();
-  const [kind, setKind] = useState("");
-  const [before, setBefore] = useState<number | undefined>();
-  const audit = useQuery({ queryKey: ["cluster-audit", kind, before], queryFn: () => call(api.GET("/v1/cluster/audit", { params: { query: { action: kind || undefined, before, limit: 100 } } })), enabled: admin });
-  if (!admin) return <p className="text-sm text-muted-foreground">Cluster audit needs the cluster:admin role.</p>;
-  return <SettingsSection title="Cluster audit" description="Authorization decisions and state changes, newest first.">
-    <div className="flex gap-2 p-4"><Input aria-label="Event type" placeholder="Filter by event type" value={kind} onChange={e => { setKind(e.target.value); setBefore(undefined); }} /><Button onClick={() => { setBefore(undefined); void audit.refetch(); }}>Refresh</Button></div>
-    {audit.isPending ? <Rows /> : audit.isError ? <Failure error={audit.error} /> : <>
-      {audit.data.length === 0 && <p className="p-4 text-sm">No matching events.</p>}
-      {audit.data.map(e => <SettingsRow key={e.id} title={e.type} description={`${ago(e.created_at)} · ${e.subject}`} status={<pre className="max-w-full overflow-auto text-xs">{JSON.stringify(e.payload, null, 2)}</pre>} />)}
-      {audit.data.length === 100 && <Button onClick={() => setBefore(audit.data.at(-1)?.id)}>Older events</Button>}
-    </>}
-  </SettingsSection>;
 }
 
 /** GC reports can gain fields as storage evolves; keep the full report available. */
