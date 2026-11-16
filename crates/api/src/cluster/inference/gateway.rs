@@ -295,7 +295,9 @@ pub(super) async fn caller(
             models: claims.models,
         });
     }
-    let Principal::User { id, .. } = principal else {
+    // Without a token, only a signed-in device (§17.4): an API key's scopes
+    // and project limit are the gate's, which public operations skip.
+    let Principal::User { id, key: None, .. } = principal else {
         return Err(unauthorized(
             "send a gateway token as `Authorization: Bearer <token>` or `x-api-key`",
         ));
@@ -1381,7 +1383,7 @@ async fn usage_of(
     };
     let user = if q.all {
         let role = match principal {
-            Principal::User { id, .. } if presented(headers).is_none() => {
+            Principal::User { id, key: None, .. } if presented(headers).is_none() => {
                 store::org_role(db, caller.org, *id).await?
             }
             _ => None,

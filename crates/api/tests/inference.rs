@@ -1254,6 +1254,28 @@ async fn codex_device_login_refresh_and_reauth(pool: PgPool) {
     assert_eq!(sent[0].1["instructions"], "Be brief.");
     assert_eq!(header(&sent[0].0, "originator"), "codex_cli_rs");
 
+    // An API key isn't a device: the gate skips its scopes on this public
+    // operation, so it needs a gateway token like anything else.
+    let api_key = SecretKey::generate().public();
+    let (status, made) = c
+        .call(
+            Method::POST,
+            "/v1/auth/keys",
+            Some(owner.key),
+            Some(json!({ "endpoint_id": api_key.to_string(), "ttl_seconds": 3600, "scopes": ["read"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    for (method, path, body) in [
+        (Method::POST, "/v1/inference/responses", Some(request.clone())),
+        (Method::GET, "/v1/inference/usage?all=true", None),
+    ] {
+        let (status, _, _) = c
+            .call_on(0, method, path, Some(api_key), &[("anastro-org", "acme")], body)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
     // An expired access token: the gateway refreshes once and retries.
     c.fake.lock().unwrap().access = "expired".into();
     let (status, _, _) = c
