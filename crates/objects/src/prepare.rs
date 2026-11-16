@@ -87,13 +87,62 @@ pub async fn prepare(args: PrepareArgs) -> anyhow::Result<()> {
     if let Some(source) = &args.credential_generation {
         advance_generation(dir, source)?;
     }
-    run(Command::new("chown")
-        .arg(format!("{0}:{0}", args.owner))
-        .arg(dir)
-        .arg(dir.join("meta"))
-        .arg(dir.join("data")))
-    .await?;
+    // System users' IDs are allocated at each boot, in name order, so a
+    // release that adds a user can move Garage's: what Garage wrote under
+    // its old ID would then be unreadable. Re-own anything that isn't its.
+    let uid = id(&args.owner, "-u").await?;
+    let gid = id(&args.owner, "-g").await?;
+    let moved = reown(dir, uid, gid)?;
+    if moved > 0 {
+        tracing::warn!(moved, uid, gid, dir = %dir.display(), "re-owned Garage's files for its current user ID");
+    }
     Ok(())
+}
+
+async fn id(user: &str, flag: &str) -> anyhow::Result<u32> {
+    let out = Command::new("id")
+        .arg(flag)
+        .arg(user)
+        .output()
+        .await
+        .context("id")?;
+    if !out.status.success() {
+        bail!(
+            "id {flag} {user}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .with_context(|| format!("id {flag} {user}"))
+}
+
+/// Give `dir` and everything under it, on the same filesystem and without
+/// following links, to `uid:gid`; how many entries it changed.
+fn reown(dir: &Path, uid: u32, gid: u32) -> anyhow::Result<usize> {
+    use std::os::unix::fs::MetadataExt;
+    let root_dev = std::fs::symlink_metadata(dir)?.dev();
+    let mut changed = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta =
+            std::fs::symlink_metadata(&path).with_context(|| format!("{}", path.display()))?;
+        if meta.dev() != root_dev {
+            continue;
+        }
+        if meta.uid() != uid || meta.gid() != gid {
+            std::os::unix::fs::lchown(&path, Some(uid), Some(gid))
+                .with_context(|| format!("chown {}", path.display()))?;
+            changed += 1;
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                stack.push(entry?.path());
+            }
+        }
+    }
+    Ok(changed)
 }
 
 fn advance_generation(dir: &Path, source: &Path) -> anyhow::Result<()> {
@@ -146,6 +195,19 @@ async fn run(cmd: &mut Command) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reown_changes_only_what_isnt_already_the_owners() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("anastro-reown-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("meta")).unwrap();
+        std::fs::write(dir.join("meta/db.lmdb"), b"x").unwrap();
+        std::os::unix::fs::symlink("/nonexistent", dir.join("meta/link")).unwrap();
+        let me = std::fs::metadata(&dir).unwrap();
+        // Unprivileged, the only owner a test can give is its own.
+        assert_eq!(super::reown(&dir, me.uid(), me.gid()).unwrap(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     use super::advance_generation;
 
     #[test]
