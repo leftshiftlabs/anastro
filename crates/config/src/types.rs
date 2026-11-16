@@ -111,6 +111,8 @@ pub struct Config {
     #[serde(default)]
     pub integrations: Integrations,
     #[serde(default)]
+    pub push: Push,
+    #[serde(default)]
     pub git: Git,
     #[serde(default)]
     pub secrets: Secrets,
@@ -906,6 +908,29 @@ pub struct OnePasswordIntegration {
     /// start only (§19.8), the only choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<String>,
+}
+
+/// `[push]` (§15.7): notifications on people's phones.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Push {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apns: Option<Apns>,
+}
+
+/// `[push.apns]`: the operator's own APNs key, for the iOS app signed with
+/// their team and bundle ID. Without it phones get no notifications.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Apns {
+    /// The Apple Developer team that signs the app (ten characters).
+    pub team_id: String,
+    /// The key's ID, as Certificates, Identifiers & Profiles → Keys shows it.
+    pub key_id: String,
+    /// The app's bundle ID, which pushes are addressed to.
+    pub bundle_id: String,
+    /// The key itself, the `.p8` file's contents.
+    pub key: SecretRef,
 }
 
 /// `[git]` (§19.8).

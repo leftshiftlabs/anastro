@@ -81,6 +81,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/devices/push": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Push this phone's notifications to its APNs device token (§15.7). The
+         *     app sends it each time it connects; revoking the device drops it.
+         */
+        put: operations["set_push_token"];
+        post?: never;
+        /** Stop pushing this phone's notifications. */
+        delete: operations["clear_push_token"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/devices/push/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a test notification to each of your phones, to check the cluster's
+         *     APNs key (`[push.apns]`) and the phones' tokens.
+         */
+        post: operations["test_push"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/auth/devices/replace": {
         parameters: {
             query?: never;
@@ -5924,6 +5965,21 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
+        /** @description What a test notification did on one of your phones. */
+        PushTestResult: {
+            delivered: boolean;
+            endpoint_id: string;
+            /** @description Why APNs refused it, with its status: `BadDeviceToken (400)`. */
+            error?: string | null;
+            name: string;
+        };
+        /** @description A phone's APNs device token, for its notifications (§15.7). */
+        PushToken: {
+            /** @description APNs's sandbox issued it: a development-signed app. */
+            sandbox?: boolean;
+            /** @description The token, hex, as the app was given it. */
+            token: string;
+        };
         /**
          * @description What the agent asks a person with `user_ask` (§14.6): one to four
          *     questions, each with options, answered together.
@@ -7087,6 +7143,92 @@ export interface operations {
             };
             /** @description The caller isn't an active device key */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_push_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PushToken"];
+            };
+        };
+        responses: {
+            /** @description Kept */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller isn't an active device key */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    clear_push_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No longer pushed, if it was */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    test_push: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What each phone's notification did; none without a phone */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PushTestResult"][];
+                };
+            };
+            /** @description The cluster has no APNs key */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

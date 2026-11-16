@@ -8,6 +8,7 @@ pub mod hooks;
 mod mcp_server;
 pub mod node;
 mod problem;
+pub mod push;
 mod ui;
 
 use std::path::PathBuf;
@@ -76,6 +77,9 @@ pub struct AppState {
     pub operators: Option<tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet>>,
     /// Its `cluster.deploy_keys`, admitted to the same operations (§4.4).
     pub deployers: Option<tokio::sync::watch::Receiver<anastro_iroh_transport::EndpointSet>>,
+    /// The operator's APNs key, for phones' notifications (§15.7); None
+    /// without `[push.apns]`.
+    pub push: Option<Arc<push::Apns>>,
 }
 
 /// Follow the operator keys in `machined`'s signed config at `path`, as it

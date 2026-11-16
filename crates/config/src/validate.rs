@@ -614,6 +614,38 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         );
     }
 
+    if let Some(apns) = &cfg.push.apns {
+        let apple_id = |s: &str| {
+            s.len() == 10
+                && s.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        };
+        if !apple_id(&apns.team_id) {
+            err(
+                "push.apns.team_id",
+                "a team ID is ten letters and digits, like KNBPD99JQM".into(),
+            );
+        }
+        if !apple_id(&apns.key_id) {
+            err(
+                "push.apns.key_id",
+                "a key ID is ten letters and digits, as the key's page shows it".into(),
+            );
+        }
+        let bundle = |s: &str| {
+            s.split('.').count() >= 2
+                && s.split('.').all(|p| {
+                    !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        };
+        if !bundle(&apns.bundle_id) {
+            err(
+                "push.apns.bundle_id",
+                "a bundle ID is reverse-DNS, like com.example.anastro".into(),
+            );
+        }
+    }
+
     let schedules = [
         (
             "backup.policy.base_backup",

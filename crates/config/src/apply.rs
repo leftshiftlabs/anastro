@@ -64,6 +64,7 @@ const MODES: &[(&str, Mode)] = &[
     ("ui", Mode::Live),
     ("auth", Mode::Live),
     ("integrations", Mode::Live),
+    ("push", Mode::Live),
     ("secrets", Mode::Live),
     ("observability", Mode::Live),
     ("upgrade", Mode::Live),

@@ -189,6 +189,104 @@
         ]
       }
     },
+    "/v1/auth/devices/push": {
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Push this phone's notifications to its APNs device token (§15.7). The\napp sends it each time it connects; revoking the device drops it.",
+        "operationId": "set_push_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Kept"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The caller isn't an active device key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Stop pushing this phone's notifications.",
+        "operationId": "clear_push_token",
+        "responses": {
+          "204": {
+            "description": "No longer pushed, if it was"
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/auth/devices/push/test": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Send a test notification to each of your phones, to check the cluster's\nAPNs key (`[push.apns]`) and the phones' tokens.",
+        "operationId": "test_push",
+        "responses": {
+          "200": {
+            "description": "What each phone's notification did; none without a phone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PushTestResult"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The cluster has no APNs key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/auth/devices/replace": {
       "post": {
         "tags": [
@@ -19915,6 +20013,50 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "PushTestResult": {
+        "type": "object",
+        "description": "What a test notification did on one of your phones.",
+        "required": [
+          "endpoint_id",
+          "name",
+          "delivered"
+        ],
+        "properties": {
+          "delivered": {
+            "type": "boolean"
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why APNs refused it, with its status: `BadDeviceToken (400)`."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "PushToken": {
+        "type": "object",
+        "description": "A phone's APNs device token, for its notifications (§15.7).",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "sandbox": {
+            "type": "boolean",
+            "description": "APNs's sandbox issued it: a development-signed app."
+          },
+          "token": {
+            "type": "string",
+            "description": "The token, hex, as the app was given it."
           }
         }
       },

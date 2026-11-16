@@ -150,6 +150,26 @@ pub struct DeviceInfo {
     pub client: Option<String>,
 }
 
+/// A phone's APNs device token, for its notifications (§15.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PushToken {
+    /// The token, hex, as the app was given it.
+    pub token: String,
+    /// APNs's sandbox issued it: a development-signed app.
+    #[serde(default)]
+    pub sandbox: bool,
+}
+
+/// What a test notification did on one of your phones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PushTestResult {
+    pub endpoint_id: String,
+    pub name: String,
+    pub delivered: bool,
+    /// Why APNs refused it, with its status: `BadDeviceToken (400)`.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {

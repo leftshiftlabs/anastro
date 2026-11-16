@@ -2,8 +2,8 @@
 //! replacing, revoking (§18.3).
 
 use anastro_api_types::{
-    ClientNode, Device, DeviceInfo, EnrollDevice, EnrolledDevice, Problem, ReplaceDevice,
-    SignedConfig, WhoAmI,
+    ClientNode, Device, DeviceInfo, EnrollDevice, EnrolledDevice, Problem, PushTestResult,
+    PushToken, ReplaceDevice, SignedConfig, WhoAmI,
 };
 use anastro_db::auth::{self, Replace};
 use anastro_iroh_transport::EndpointId;
@@ -23,6 +23,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_devices, enroll_device))
         .routes(routes!(replace_device))
         .routes(routes!(update_device_info))
+        .routes(routes!(set_push_token, clear_push_token))
+        .routes(routes!(test_push))
         .routes(routes!(revoke_device))
 }
 
@@ -344,6 +346,134 @@ async fn update_device_info(
             "the caller isn't an active device key",
         ))
     }
+}
+
+/// The calling device key, which only a device key is (not a token).
+fn calling_device(principal: Principal, what: &str) -> Result<(Uuid, String), ApiError> {
+    match principal {
+        Principal::User {
+            id,
+            device,
+            token: None,
+            ..
+        } if !device.contains(':') => Ok((id, device)),
+        _ => Err(ApiError::new(StatusCode::FORBIDDEN, what)),
+    }
+}
+
+/// Push this phone's notifications to its APNs device token (§15.7). The
+/// app sends it each time it connects; revoking the device drops it.
+#[utoipa::path(
+    put,
+    path = "/v1/auth/devices/push",
+    tag = "auth",
+    operation_id = "set_push_token",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    request_body = PushToken,
+    responses(
+        (status = 204, description = "Kept"),
+        (status = 400, body = Problem),
+        (status = 404, description = "The caller isn't an active device key", body = Problem),
+    )
+)]
+async fn set_push_token(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(body): Json<PushToken>,
+) -> Result<StatusCode, ApiError> {
+    let (user, device) = calling_device(principal, "only a device key takes notifications")?;
+    let token = body.token.trim().to_ascii_lowercase();
+    if !(16..=200).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "an APNs device token is hex",
+        ));
+    }
+    if anastro_db::push::set_token(db(&state)?, user, &device, &token, body.sandbox).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "the caller isn't an active device key",
+        ))
+    }
+}
+
+/// Stop pushing this phone's notifications.
+#[utoipa::path(
+    delete,
+    path = "/v1/auth/devices/push",
+    tag = "auth",
+    operation_id = "clear_push_token",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    responses(
+        (status = 204, description = "No longer pushed, if it was"),
+    )
+)]
+async fn clear_push_token(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<StatusCode, ApiError> {
+    let (user, device) = calling_device(principal, "only a device key takes notifications")?;
+    anastro_db::push::clear_token(db(&state)?, user, &device).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Send a test notification to each of your phones, to check the cluster's
+/// APNs key (`[push.apns]`) and the phones' tokens.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/devices/push/test",
+    tag = "auth",
+    operation_id = "test_push",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    responses(
+        (status = 200, description = "What each phone's notification did; none without a phone", body = Vec<PushTestResult>),
+        (status = 503, description = "The cluster has no APNs key", body = Problem),
+    )
+)]
+async fn test_push(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Vec<PushTestResult>>, ApiError> {
+    let Principal::User { id: user, .. } = principal else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only a person has phones",
+        ));
+    };
+    let Some(apns) = state.push.clone() else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the cluster has no APNs key: set [push.apns] in its config",
+        ));
+    };
+    let db = db(&state)?;
+    let badge = anastro_db::push::waiting(db, user).await?;
+    let note = crate::push::Notification {
+        alert: Some(crate::push::Alert {
+            title: "Test notification".into(),
+            body: "Anastro can reach this phone.".into(),
+            thread: None,
+            link: None,
+        }),
+        badge,
+    };
+    let mut out = Vec::new();
+    for r in anastro_db::push::devices(db, user).await? {
+        let sent = apns.send_to(db, &r, &note).await;
+        let error = match sent {
+            crate::push::Sent::Delivered => None,
+            crate::push::Sent::BadToken(why) | crate::push::Sent::Failed(why) => Some(why),
+        };
+        out.push(PushTestResult {
+            endpoint_id: r.endpoint_id,
+            name: r.name,
+            delivered: error.is_none(),
+            error,
+        });
+    }
+    Ok(Json(out))
 }
 
 /// The control-plane nodes a new device reaches, by their relays, for its

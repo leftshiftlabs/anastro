@@ -724,6 +724,18 @@ pub fn plan(cfg: &Config, layout: &Layout) -> anyhow::Result<Plan> {
     if cfg.cloudflare.enabled {
         apid_env.push(("ANASTRO_HOOKS_LISTEN", HOOKS_LISTEN.into()));
     }
+    // §15.7: the operator's APNs key, for phones' notifications.
+    if let Some(apns) = &cfg.push.apns {
+        apid_creds.add(
+            layout,
+            "apns-key",
+            apns.key.path(),
+            Some("ANASTRO_APNS_KEY_FILE"),
+        )?;
+        apid_env.push(("ANASTRO_APNS_TEAM_ID", apns.team_id.clone()));
+        apid_env.push(("ANASTRO_APNS_KEY_ID", apns.key_id.clone()));
+        apid_env.push(("ANASTRO_APNS_TOPIC", apns.bundle_id.clone()));
+    }
     // §8.2: the cluster secret store, which apid serves through secretd.
     let secretd = secretd_runs(cfg, layout);
     if secretd {
@@ -2897,6 +2909,36 @@ mod tests {
         );
         let without = plan(&cfg(r#""cp1""#, "cp1", ""), &layout(&dir)).unwrap();
         assert!(!creds(&without, APID).contains("inference-kek"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn apns_key_goes_to_apid() {
+        let dir = std::env::temp_dir().join(format!("anastro-svc-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("push")).unwrap();
+        std::fs::write(dir.join("push/apns_key"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        let extra = "[push.apns]\nteam_id = \"KNBPD99JQM\"\nkey_id = \"ABC123DEFG\"\nbundle_id = \"com.example.anastro\"\nkey = \"secret:push/apns_key\"";
+        let with = plan(&cfg(r#""cp1""#, "cp1", extra), &layout(&dir)).unwrap();
+        let conf = creds(&with, APID);
+        assert!(
+            conf.contains(&format!(
+                "LoadCredential=apns-key:{}/push/apns_key\n",
+                dir.display()
+            )),
+            "{conf}"
+        );
+        assert!(conf.contains("Environment=\"ANASTRO_APNS_KEY_FILE=%d/apns-key\"\n"));
+        let env = &file(&with, "apid.env").content;
+        for want in [
+            "ANASTRO_APNS_TEAM_ID=\"KNBPD99JQM\"",
+            "ANASTRO_APNS_KEY_ID=\"ABC123DEFG\"",
+            "ANASTRO_APNS_TOPIC=\"com.example.anastro\"",
+        ] {
+            assert!(env.contains(want), "{want} in {env}");
+        }
+        let without = plan(&cfg(r#""cp1""#, "cp1", ""), &layout(&dir)).unwrap();
+        assert!(!creds(&without, APID).contains("apns-key"));
+        assert!(!file(&without, "apid.env").content.contains("APNS"));
         std::fs::remove_dir_all(dir).ok();
     }
 

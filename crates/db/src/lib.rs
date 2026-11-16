@@ -16,6 +16,7 @@ pub mod object_quota;
 pub mod orgs;
 mod pause;
 pub mod pull_requests;
+pub mod push;
 pub mod secrets;
 pub mod threads;
 

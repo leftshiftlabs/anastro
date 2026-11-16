@@ -241,6 +241,17 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_ARCHIVE_AFTER_SETTLED", value_parser = duration)]
     archive_after_settled: Option<Duration>,
 
+    /// `[push.apns]` (§15.7): the operator's APNs key (`.p8`), its team and
+    /// key IDs, and the app's bundle ID. Without them phones aren't told.
+    #[arg(long, env = "ANASTRO_APNS_KEY_FILE", requires_all = ["apns_team_id", "apns_key_id", "apns_topic"])]
+    apns_key_file: Option<PathBuf>,
+    #[arg(long, env = "ANASTRO_APNS_TEAM_ID")]
+    apns_team_id: Option<String>,
+    #[arg(long, env = "ANASTRO_APNS_KEY_ID")]
+    apns_key_id: Option<String>,
+    #[arg(long, env = "ANASTRO_APNS_TOPIC")]
+    apns_topic: Option<String>,
+
     /// `[auth]` as `machined` renders it, with the recovery key's public half
     /// (§18.9). Without it: the default API key cap, and no recovery.
     #[arg(long, env = "ANASTRO_AUTH_CONFIG")]
@@ -278,6 +289,22 @@ fn inference(args: &Args) -> anyhow::Result<Option<std::sync::Arc<anastro_api::I
     }
     tracing::info!("inference gateway enabled");
     Ok(Some(std::sync::Arc::new(inf)))
+}
+
+fn push(args: &Args) -> anyhow::Result<Option<Arc<anastro_api::push::Apns>>> {
+    let (Some(path), Some(team), Some(key_id), Some(topic)) = (
+        &args.apns_key_file,
+        &args.apns_team_id,
+        &args.apns_key_id,
+        &args.apns_topic,
+    ) else {
+        return Ok(None);
+    };
+    let key =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let apns = anastro_api::push::Apns::new(team, key_id, topic, &key)?;
+    tracing::info!(team, key_id, topic, "push notifications through APNs");
+    Ok(Some(Arc::new(apns)))
 }
 
 fn integrations(
@@ -407,6 +434,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         steer_grace: args.steer_grace,
         archive_after_settled: args.archive_after_settled,
         integrations: integrations(&args)?,
+        push: push(&args)?,
         node_name: args.node_name.clone(),
         secrets: args
             .secretd_socket
@@ -423,6 +451,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     anastro_api::cluster::activity::spawn(state.clone());
     anastro_api::cluster::limit_recovery::spawn(state.clone());
     anastro_api::cluster::threads::spawn_archive_settled(state.clone());
+    anastro_api::push::spawn(state.clone());
     let app = anastro_api::app(
         state.clone(),
         ServeOptions {

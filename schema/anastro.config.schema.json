@@ -197,6 +197,10 @@
         }
       }
     },
+    "push": {
+      "$ref": "#/$defs/Push",
+      "default": {}
+    },
     "git": {
       "$ref": "#/$defs/Git",
       "default": {
@@ -1346,6 +1350,52 @@
         }
       },
       "additionalProperties": false
+    },
+    "Push": {
+      "description": "`[push]` (§15.7): notifications on people's phones.",
+      "type": "object",
+      "properties": {
+        "apns": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Apns"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Apns": {
+      "description": "`[push.apns]`: the operator's own APNs key, for the iOS app signed with\ntheir team and bundle ID. Without it phones get no notifications.",
+      "type": "object",
+      "properties": {
+        "team_id": {
+          "description": "The Apple Developer team that signs the app (ten characters).",
+          "type": "string"
+        },
+        "key_id": {
+          "description": "The key's ID, as Certificates, Identifiers & Profiles → Keys shows it.",
+          "type": "string"
+        },
+        "bundle_id": {
+          "description": "The app's bundle ID, which pushes are addressed to.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The key itself, the `.p8` file's contents.",
+          "$ref": "#/$defs/SecretRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "team_id",
+        "key_id",
+        "bundle_id",
+        "key"
+      ]
     },
     "Git": {
       "description": "`[git]` (§19.8).",

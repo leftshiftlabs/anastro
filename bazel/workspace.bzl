@@ -157,6 +157,7 @@ CRATES = {
             "notes": "tests/notes.rs",
             "orgs": "tests/orgs.rs",
             "policy": "tests/policy.rs",
+            "push": "tests/push.rs",
             "rebalance": "tests/rebalance.rs",
             "secret_store": "tests/secret_store.rs",
             "system": "tests/system.rs",
@@ -223,6 +224,7 @@ CRATES = {
             "object_quota": "tests/object_quota.rs",
             "orgs": "tests/orgs.rs",
             "pause": "tests/pause.rs",
+            "push": "tests/push.rs",
             "secrets": "tests/secrets.rs",
             "threads": "tests/threads.rs"
         },
