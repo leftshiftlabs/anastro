@@ -1842,6 +1842,14 @@ async fn set_assistant_timer(
     {
         return Err(bad("a follow-up is at least a minute away"));
     }
+    // A run that wakes itself again soon is a loop (§12).
+    if let (Some(at), Caller::Run(_)) = (at, caller)
+        && at < now + time::Duration::minutes(15)
+    {
+        return Err(bad(
+            "a background run's follow-up is at least 15 minutes away: if it can't wait, tell your person now",
+        ));
+    }
     let name = req.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
     if let Some(n) = name
         && (n.len() > 64

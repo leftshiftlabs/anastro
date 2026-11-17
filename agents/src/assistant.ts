@@ -211,7 +211,7 @@ function assistantTools(deps: ToolDeps): Extension {
         "Wake yourself later: once (`in_minutes` or `at`, an RFC 3339 time) or on a schedule (`every`: `every 4h`, " +
         "`daily 08:00`, `weekdays 08:00`, in your person's timezone; at most every 15 minutes). `note` says what to do " +
         "when it fires: the run it starts sees only the note and your memory, so be specific (thread IDs, PR numbers). " +
-        "A schedule with a `name` replaces the one with that name.",
+        "A schedule with a `name` replaces the one with that name. In a background run a follow-up is at least 15 minutes away.",
       parameters: obj({
         note: str({ minLength: 1 }),
         in_minutes: opt(int({ minimum: 1, maximum: 60 * 24 * 30 })),

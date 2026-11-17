@@ -1222,6 +1222,17 @@ async fn its_rules_grants_hours_and_budget_hold(pool: PgPool) {
     assert_eq!(status, StatusCode::FORBIDDEN, "but nothing else");
     settle(&api, &pool, &run).await;
 
+    // A run can't wake itself again soon (§12).
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/timers",
+            &run_token,
+            Some(json!({ "in_secs": 120, "note": "check again" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
     // A proactive run asks before delegating.
     api.call(
         Method::POST,

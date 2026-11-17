@@ -456,4 +456,4 @@ What's built (migrations 0102 and 0103), and where it differs from the design ab
 - **Web**: the Assistant page (inbox with approvals, questions, grants and proposals decided in place; chat with suggested prompts and unseen notices; memory with history; timers, watches and grants) and Settings → Assistant (projects, hours, check-ins, models, budget, class rules, auto-review, pause, turn off).
 - **CLI**: `anastroctl assistant on|off|status|model|say|notices|memory|timers|runs`.
 
-Not built: `just kvm-e2e` coverage with the fake model (§14); a notice saying which memory it relied on; per-account pinning; the reviewer's "Approved by review" entry and **Undo**; and refusing a run started by a timer the same run set within 15 minutes (§12).
+Not built: `just kvm-e2e` coverage with the fake model (§14); a notice saying which memory it relied on; per-account pinning; the reviewer's "Approved by review" entry and **Undo**. A run can't set a follow-up less than 15 minutes away, which keeps it from waking itself in a loop (§12).
