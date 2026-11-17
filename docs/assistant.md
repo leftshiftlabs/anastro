@@ -440,7 +440,7 @@ Each phase gets `just kvm-e2e` coverage with the fake model (spec §16.3): an ev
 
 ## 15. Prototype
 
-What's built (migrations 0102 and 0103), and where it differs from the design above:
+What's built (migrations 0102 to 0104), and where it differs from the design above:
 
 - **Inbox and runs** (`crates/api/src/cluster/assistant.rs`): the sweep runs on every apid (events consumer, timers, run starts, pushes). The events consumer holds its cursor row `FOR UPDATE SKIP LOCKED` rather than running on the `schedd` leader. Instead of a safe watermark it advances to the newest committed event and reads the last 2,000 ids of the last ten minutes again each pass; every row an event makes is keyed by it, so reading again changes nothing, and an event a transaction commits late is still read unless it commits more than ten minutes or 2,000 events late.
 - **Timers**: follow-ups and schedules (`every`, `daily`, `weekdays`, `weekly <day>`), the built-in `morning-brief`, `checkin` (off until turned on) and `dream`; quiet hours hold rows that aren't `high`, check-ins outside working hours are dropped, and missed slots are skipped past their grace.
@@ -455,5 +455,6 @@ What's built (migrations 0102 and 0103), and where it differs from the design ab
 - **Privacy**: thread resources carry `assistant_of`, and a cluster rule forbids every other user (org and cluster admins included) and every service account; the thread handlers check too.
 - **Web**: the Assistant page (inbox with approvals, questions, grants and proposals decided in place; chat with suggested prompts and unseen notices; memory with history; timers, watches and grants) and Settings → Assistant (projects, hours, check-ins, models, budget, class rules, auto-review, pause, turn off).
 - **CLI**: `anastroctl assistant on|off|status|model|say|notices|memory|timers|runs`.
+- **End to end**: `nix/kvm-e2e/test-assistant.sh`, after the lane's thread checks, on its fake model: its chat answers; a finished thread wakes one run and two finishing together wake one between them; a follow-up that came due while `apid` was down fires once when it's back; a background run's write to its person's thread asks first and lands once approved; an event from a project taken off its list before it ran is dropped.
 
-Not built: `just kvm-e2e` coverage with the fake model (§14). A run can't set a follow-up less than 15 minutes away, which keeps it from waking itself in a loop (§12).
+Everything §14 lists is built. A run can't set a follow-up less than 15 minutes away, which keeps it from waking itself in a loop (§12).

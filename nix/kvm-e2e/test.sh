@@ -7,7 +7,8 @@
 # a rollout rebooting the node, which saves the machine and restores it
 # where it was, checkpoints, history, restore, a machine from a snapshot,
 # destroy, and the host listing; then GC over the workspaces store
-# (test-gc.sh), and test-threads.sh has threads drive machines; all on node1 while it's the
+# (test-gc.sh), test-threads.sh has threads drive machines, and test-assistant.sh
+# runs the assistant on its fake model; all on node1 while it's the
 # cluster's only host. Then the worker-only node2 joins, and machines run
 # there with their workspaces, and move between the two: gracefully, then
 # live (a process in the machine counting on through each move, which a
@@ -444,6 +445,7 @@ expect 0 "$(ctl cluster host list | awk '$1 == "node1" { print $3 }')" "node1's 
 # threads' machines land on node1, beside apid and the sidecar they restart.
 . "$(dirname "$0")/test-gc.sh"
 "$(dirname "$0")/test-threads.sh" "$c" "$project"
+"$(dirname "$0")/test-assistant.sh" "$c" "$project"
 
 step "the worker-only node2 runs only the host agent and dwfsd (§2.3)"
 for unit in anastro-hostagent anastro-dwfsd; do
