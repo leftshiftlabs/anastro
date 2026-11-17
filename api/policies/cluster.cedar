@@ -1152,6 +1152,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"unpin_snapshot", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("unread_assistant_notice:authenticated")
+permit (principal, action == Action::"unread_assistant_notice", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("update_assistant:authenticated")
 permit (principal, action == Action::"update_assistant", resource)
 when { principal is User || principal is ServiceAccount };

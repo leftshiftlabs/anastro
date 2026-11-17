@@ -854,6 +854,51 @@
         ]
       }
     },
+    "/v1/assistant/notices/{id}/unread": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Back to unread, to come back to it.",
+        "operationId": "unread_assistant_notice",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/assistant/runs": {
       "get": {
         "tags": [
@@ -1330,6 +1375,15 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
             "content": {
               "application/json": {
                 "schema": {
@@ -11939,6 +11993,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "An assistant's chat",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-resource": {
@@ -15498,6 +15562,7 @@
           "nudge_after_secs",
           "batch_window_secs",
           "unread",
+          "urgent",
           "created_at"
         ],
         "properties": {
@@ -15536,6 +15601,14 @@
               "null"
             ],
             "description": "The home thread's model; the project's default when unset."
+          },
+          "next_timer_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When its next timer fires, if one is on."
           },
           "nudge_after_secs": {
             "type": "integer",
@@ -15579,6 +15652,11 @@
             "type": "integer",
             "format": "int64",
             "description": "Notices you haven't read."
+          },
+          "urgent": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Of those, the ones that need you: approvals, questions and `high` ones."
           },
           "user": {
             "type": "string",

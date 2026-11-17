@@ -803,3 +803,169 @@ async fn timers_fire_once_and_the_home_thread_delegates(pool: PgPool) {
     let submit = calls.iter().find(|(op, _)| op == "submit").unwrap();
     assert_eq!(submit.1["sent_by"], format!("assistant:{alice_id}"));
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn its_chat_stays_its_runs_only_read_and_notices_come_back(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, _) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let (_, a) = api
+        .call(
+            Method::POST,
+            &path,
+            &alice,
+            Some(json!({ "timezone": "UTC" })),
+        )
+        .await;
+    let home = a["home_thread"].as_str().unwrap().to_owned();
+
+    // Its chat stays while it's on.
+    for (method, op) in [
+        (Method::POST, format!("/v1/threads/{home}/archive")),
+        (Method::DELETE, format!("/v1/threads/{home}")),
+    ] {
+        let (status, body) = api.call(method, &op, &alice, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{op}: {body}");
+    }
+
+    // A check-in reads as one to its person; its run takes no messages.
+    let (status, _) = api
+        .call(
+            Method::POST,
+            &format!("/v1/assistant/wake?org={org}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    api.sweep().await;
+    let runs = run_threads(&pool, &home).await;
+    assert_eq!(runs.len(), 1);
+    let run = runs[0].0;
+    let (_, listed) = api
+        .call(
+            Method::GET,
+            &format!("/v1/assistant/runs?org={org}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(
+        listed[0]["woke_on"][0]["summary"],
+        "You asked for a check-in"
+    );
+    for op in ["messages", "steer", "retry"] {
+        let (status, body) = api
+            .call(
+                Method::POST,
+                &format!("/v1/threads/{run}/{op}"),
+                &alice,
+                Some(json!({ "message": "do more", "mode": "next_round" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{op}: {body}");
+    }
+
+    // An approval it raised counts as urgent until read, and comes back on unread.
+    let token = api.token(&run.to_string()).await;
+    let (status, n) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/notices",
+            &token,
+            Some(json!({ "title": "Deploy waits on you", "urgency": "high" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{n}");
+    let (_, a) = api.call(Method::GET, &path, &alice, None).await;
+    assert_eq!(
+        (a["unread"].as_i64(), a["urgent"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert!(a["next_timer_at"].is_null());
+    let id = n["id"].as_str().unwrap();
+    for (op, unread) in [("read", 0), ("unread", 1)] {
+        let (status, _) = api
+            .call(
+                Method::POST,
+                &format!("/v1/assistant/notices/{id}/{op}?org={org}"),
+                &alice,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, a) = api.call(Method::GET, &path, &alice, None).await;
+        assert_eq!(a["unread"], unread, "after {op}");
+    }
+
+    // A file reads as its heading and first line.
+    let file = format!("/v1/assistant/memory/file?path=user.md&org={org}");
+    let (status, _) = api
+        .call(
+            Method::PUT,
+            &file,
+            &alice,
+            Some(json!({ "content": "# Alice\n\n- Backend, on call Fridays\n", "expected_version": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, files) = api
+        .call(
+            Method::GET,
+            &format!("/v1/assistant/memory?org={org}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(files[0]["summary"], "Alice: Backend, on call Fridays");
+
+    // A schedule changed to nonsense is refused, not kept.
+    let (_, t) = api
+        .call(
+            Method::POST,
+            &format!("/v1/assistant/timers?org={org}"),
+            &alice,
+            Some(json!({ "every": "every 4h", "note": "look around" })),
+        )
+        .await;
+    let timer = format!(
+        "/v1/assistant/timers/{}?org={org}",
+        t["id"].as_str().unwrap()
+    );
+    let (status, _) = api
+        .call(
+            Method::PATCH,
+            &timer,
+            &alice,
+            Some(json!({ "every": "sometimes" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, t) = api
+        .call(
+            Method::PATCH,
+            &timer,
+            &alice,
+            Some(json!({ "every": "daily 09:00", "note": "the brief" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(
+        (t["every"].as_str(), t["note"].as_str()),
+        (Some("daily 09:00"), Some("the brief"))
+    );
+    let (_, a) = api.call(Method::GET, &path, &alice, None).await;
+    assert_eq!(a["next_timer_at"], t["next_fire_at"]);
+
+    // Its chat gone with its project, turning it on again starts another.
+    sqlx::query("delete from threads.threads where id = $1::uuid")
+        .bind(&home)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, a) = api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let again = a["home_thread"].as_str().expect("a new chat");
+    assert_ne!(again, home);
+}

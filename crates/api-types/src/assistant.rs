@@ -45,6 +45,11 @@ pub struct Assistant {
     pub active_run: Option<Uuid>,
     /// Notices you haven't read.
     pub unread: i64,
+    /// Of those, the ones that need you: approvals, questions and `high` ones.
+    pub urgent: i64,
+    /// When its next timer fires, if one is on.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub next_timer_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }

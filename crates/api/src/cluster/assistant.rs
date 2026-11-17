@@ -49,6 +49,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(wake_assistant))
         .routes(routes!(list_assistant_notices, notify))
         .routes(routes!(read_assistant_notice))
+        .routes(routes!(unread_assistant_notice))
         .routes(routes!(assistant_notice_feedback))
         .routes(routes!(list_assistant_runs))
         .routes(routes!(list_assistant_memory))
@@ -115,6 +116,8 @@ struct Row {
     created_at: OffsetDateTime,
     working: bool,
     unread: i64,
+    urgent: i64,
+    next_timer_at: Option<OffsetDateTime>,
 }
 
 const SELECT: &str = "select a.id, a.org_id, a.user_id, a.timezone, a.projects, a.model, a.run_model, \
@@ -123,7 +126,10 @@ const SELECT: &str = "select a.id, a.org_id, a.user_id, a.timezone, a.projects, 
      a.paused_until, a.home_thread_id, a.active_run, a.created_at, \
      (a.active_run is not null and (a.active_since > now() - make_interval(secs => 20) \
        or exists (select from pi.threads p where p.thread_id = a.active_run and p.status = 'running'))) as working, \
-     (select count(*) from assistant.outbox o where o.assistant_id = a.id and o.read_at is null) as unread \
+     (select count(*) from assistant.outbox o where o.assistant_id = a.id and o.read_at is null) as unread, \
+     (select count(*) from assistant.outbox o where o.assistant_id = a.id and o.read_at is null \
+       and (o.urgency = 'high' or o.kind <> 'message')) as urgent, \
+     (select min(t.next_fire_at) from assistant.timers t where t.assistant_id = a.id and t.enabled) as next_timer_at \
      from assistant.assistants a";
 
 fn view(a: &Row) -> Assistant {
@@ -151,6 +157,8 @@ fn view(a: &Row) -> Assistant {
         home_thread: a.home_thread_id,
         active_run: if a.working { a.active_run } else { None },
         unread: a.unread,
+        urgent: a.urgent,
+        next_timer_at: a.next_timer_at,
         created_at: a.created_at,
     }
 }
@@ -295,6 +303,27 @@ async fn enable_assistant(
     let user = person_of(&principal)?;
     let org = q.org.ok_or_else(|| bad("name the org: ?org=<id>"))?;
     if let Some(a) = by_user(&state, org, user).await? {
+        // On already; its chat is gone only if its project was: start another.
+        if a.home_thread_id.is_none() {
+            let project =
+                anastro_db::orgs::one_off_project(db(&state)?, org, user, &format!("user:{user}"))
+                    .await?
+                    .id;
+            let home = start_home(&state, user, project, a.model.clone()).await?;
+            let mut conn = db(&state)?.write().await?;
+            sqlx::query(
+                "update assistant.assistants set home_thread_id = $2, \
+                   projects = array_prepend($3, array_remove(projects, $3)) where id = $1",
+            )
+            .bind(a.id)
+            .bind(home)
+            .bind(project)
+            .execute(&mut *conn)
+            .await?;
+            drop(conn);
+            let a = by_id(&state, a.id).await?.ok_or_else(off)?;
+            return Ok((StatusCode::OK, Json(view(&a))));
+        }
         return Ok((StatusCode::OK, Json(view(&a))));
     }
     let db = db(&state)?;
@@ -344,22 +373,11 @@ async fn enable_assistant(
             return Ok((StatusCode::OK, Json(view(&a))));
         }
     }
-    let home = threads::start_kind(
+    let home = start_home(
         &state,
         user,
-        CreateThread {
-            project: home_project,
-            title: "Assistant".into(),
-            message: None,
-            attachments: Vec::new(),
-            model: req.model.clone().filter(|m| !m.is_empty()),
-            effort: None,
-            fast: None,
-            access: Some(ThreadAccess::Supervised),
-        },
-        None,
-        "assistant_home",
-        None,
+        home_project,
+        req.model.clone().filter(|m| !m.is_empty()),
     )
     .await;
     let home = match home {
@@ -377,7 +395,7 @@ async fn enable_assistant(
     let mut tx = conn.begin().await?;
     sqlx::query("update assistant.assistants set home_thread_id = $2 where id = $1")
         .bind(id)
-        .bind(home.thread.id)
+        .bind(home)
         .execute(&mut *tx)
         .await?;
     if let Some(at) = brief {
@@ -398,13 +416,41 @@ async fn enable_assistant(
         &mut *tx,
         "assistant.enabled",
         &format!("assistant:{id}"),
-        serde_json::json!({ "org": org, "user": user, "home_thread": home.thread.id }),
+        serde_json::json!({ "org": org, "user": user, "home_thread": home }),
     )
     .await?;
     tx.commit().await?;
     drop(conn);
     let a = by_id(&state, id).await?.ok_or_else(off)?;
     Ok((StatusCode::CREATED, Json(view(&a))))
+}
+
+/// The assistant's chat with its person, in their one-off project.
+async fn start_home(
+    state: &AppState,
+    user: Uuid,
+    project: Uuid,
+    model: Option<String>,
+) -> Result<Uuid, ApiError> {
+    let home = threads::start_kind(
+        state,
+        user,
+        CreateThread {
+            project,
+            title: "Assistant".into(),
+            message: None,
+            attachments: Vec::new(),
+            model,
+            effort: None,
+            fast: None,
+            access: Some(ThreadAccess::Supervised),
+        },
+        None,
+        "assistant_home",
+        None,
+    )
+    .await?;
+    Ok(home.thread.id)
 }
 
 const MORNING_BRIEF: &str = "Morning brief: what happened since the last brief. Which of my threads finished, \
@@ -645,17 +691,38 @@ async fn assistant_context(
 fn entry(path: &str, content: &str, version: i32, at: OffsetDateTime) -> MemoryEntry {
     MemoryEntry {
         path: path.into(),
-        summary: content
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect(),
+        summary: memory_summary(content),
         bytes: content.len() as i64,
         version,
         updated_at: at,
     }
+}
+
+/// A file in a line: its heading, then its first line of text, so `# Frank`
+/// over "Backend, on call Fridays" reads "Frank: Backend, on call Fridays".
+fn memory_summary(content: &str) -> String {
+    let mut lines = content
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '>']).trim())
+        .filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    let line = match first.strip_prefix('#') {
+        Some(h) => {
+            let head = h.trim_start_matches('#').trim();
+            match lines.find(|l| !l.starts_with('#')) {
+                Some(body) if !head.is_empty() => format!("{head}: {body}"),
+                Some(body) => body.to_owned(),
+                None => head.to_owned(),
+            }
+        }
+        None => first.to_owned(),
+    };
+    let mut c = line.chars();
+    let mut out: String = c.by_ref().take(120).collect();
+    if c.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 // Notices
@@ -855,6 +922,36 @@ async fn read_assistant_notice(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Back to unread, to come back to it.
+#[utoipa::path(
+    post, path = "/v1/assistant/notices/{id}/unread", tag = "assistant", operation_id = "unread_assistant_notice",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path), OrgQuery),
+    responses((status = 204), (status = 404, body = Problem))
+)]
+async fn unread_assistant_notice(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<OrgQuery>,
+) -> Result<StatusCode, ApiError> {
+    person_of(&principal)?;
+    let (a, _) = resolve(&state, &principal, q.org).await?;
+    let mut conn = db(&state)?.write().await?;
+    let n = sqlx::query(
+        "update assistant.outbox set read_at = null where assistant_id = $1 and id = $2",
+    )
+    .bind(a.id)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "no such notice"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Useful or not (§7.5): kept on the notice, and read by the next run.
 #[utoipa::path(
     post, path = "/v1/assistant/notices/{id}/feedback", tag = "assistant", operation_id = "assistant_notice_feedback",
@@ -991,20 +1088,57 @@ async fn inbox_items(
         .collect())
 }
 
-/// One line about an inbox row, for people and for the run's first message.
+/// One line about an inbox row, for its person: what woke a run.
 fn summary(source: &str, p: &serde_json::Value) -> String {
     let s = |k: &str| p[k].as_str().unwrap_or("").to_owned();
     match source {
         "thread" => match s("event").as_str() {
             "waiting" => format!(
-                "\"{}\" waits on your {} (since {})",
+                "\"{}\" waited on your {}",
                 s("title"),
-                p["waiting_on"].as_str().unwrap_or("input"),
-                s("at")
+                match p["waiting_on"].as_str() {
+                    Some("approval") => "approval",
+                    Some("question") => "answer",
+                    _ => "reply",
+                }
             ),
             "failed" => format!("\"{}\" failed", s("title")),
             _ => format!("\"{}\" finished", s("title")),
         },
+        "timer" => match p["name"].as_str() {
+            Some(name) => timer_label(name),
+            None => format!("Follow-up: {}", s("note")),
+        },
+        "feedback" => format!(
+            "You marked \"{}\" {}",
+            s("notice"),
+            s("feedback").replace('_', " ")
+        ),
+        "manual" => "You asked for a check-in".to_owned(),
+        _ => s("note"),
+    }
+}
+
+/// A built-in timer's name as people read it: `morning-brief` is "Morning brief".
+fn timer_label(name: &str) -> String {
+    let words = name.replace('-', " ");
+    let mut c = words.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// The same row as the run's first message tells it (§6.5).
+fn prompt_line(source: &str, p: &serde_json::Value) -> String {
+    let s = |k: &str| p[k].as_str().unwrap_or("").to_owned();
+    match source {
+        "thread" if s("event") == "waiting" => format!(
+            "\"{}\" waits on your person's {} (since {})",
+            s("title"),
+            p["waiting_on"].as_str().unwrap_or("input"),
+            s("at")
+        ),
+        "thread" => summary(source, p),
         "timer" => match p["name"].as_str() {
             Some(name) => format!("schedule {name}: {}", s("note")),
             None => format!("follow-up: {}", s("note")),
@@ -1423,6 +1557,41 @@ async fn insert_timer(
     Ok(timer_of(&row))
 }
 
+/// Whether `every` is a schedule, no more often than the caller may set one.
+async fn check_every(
+    conn: &mut sqlx::PgConnection,
+    every: &str,
+    tz: &str,
+    caller: Caller,
+) -> Result<(), ApiError> {
+    let (next, period): (Option<OffsetDateTime>, Option<f64>) = sqlx::query_as(
+        "select assistant.next_fire($1, $2, now()), \
+           extract(epoch from assistant.next_fire($1, $2, assistant.next_fire($1, $2, now())) \
+             - assistant.next_fire($1, $2, now()))::double precision",
+    )
+    .bind(every)
+    .bind(tz)
+    .fetch_one(&mut *conn)
+    .await?;
+    if next.is_none() {
+        return Err(bad(
+            "every: `every 30m`, `every 4h`, `daily 08:00` or `weekdays 08:00`",
+        ));
+    }
+    let floor = if caller.is_assistant() {
+        15 * 60
+    } else {
+        5 * 60
+    };
+    if period.unwrap_or(0.0) < floor as f64 {
+        return Err(bad(format!(
+            "a schedule fires at most every {} minutes",
+            floor / 60
+        )));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     get, path = "/v1/assistant/timers", tag = "assistant", operation_id = "list_assistant_timers",
     extensions(("x-roles" = json!(["authenticated", "thread"]))),
@@ -1497,31 +1666,7 @@ async fn set_assistant_timer(
     let mut conn = db(&state)?.write().await?;
     let mut tx = conn.begin().await?;
     if let Some(every) = every {
-        let (next, period): (Option<OffsetDateTime>, Option<f64>) = sqlx::query_as(
-            "select assistant.next_fire($1, $2, now()), \
-               extract(epoch from assistant.next_fire($1, $2, assistant.next_fire($1, $2, now())) \
-                 - assistant.next_fire($1, $2, now()))::double precision",
-        )
-        .bind(every)
-        .bind(&a.timezone)
-        .fetch_one(&mut *tx)
-        .await?;
-        if next.is_none() {
-            return Err(bad(
-                "every: `every 30m`, `every 4h`, `daily 08:00` or `weekdays 08:00`",
-            ));
-        }
-        let floor = if caller.is_assistant() {
-            15 * 60
-        } else {
-            5 * 60
-        };
-        if period.unwrap_or(0.0) < floor as f64 {
-            return Err(bad(format!(
-                "a schedule fires at most every {} minutes",
-                floor / 60
-            )));
-        }
+        check_every(&mut tx, every, &a.timezone, caller).await?;
     }
     sqlx::query("select from assistant.assistants where id = $1 for update")
         .bind(a.id)
@@ -1558,7 +1703,7 @@ async fn set_assistant_timer(
     patch, path = "/v1/assistant/timers/{id}", tag = "assistant", operation_id = "update_assistant_timer",
     extensions(("x-roles" = json!(["authenticated", "thread"]))),
     params(("id" = Uuid, Path), OrgQuery), request_body = UpdateTimer,
-    responses((status = 200, body = Timer), (status = 404, body = Problem))
+    responses((status = 200, body = Timer), (status = 404, body = Problem), (status = 422, body = Problem))
 )]
 async fn update_assistant_timer(
     State(state): State<AppState>,
@@ -1567,8 +1712,18 @@ async fn update_assistant_timer(
     Query(q): Query<OrgQuery>,
     Json(req): Json<UpdateTimer>,
 ) -> Result<Json<Timer>, ApiError> {
-    let (a, _) = resolve(&state, &principal, q.org).await?;
+    let (a, caller) = resolve(&state, &principal, q.org).await?;
     let mut conn = db(&state)?.write().await?;
+    if let Some(every) = req.every.as_deref().map(str::trim) {
+        check_every(&mut conn, every, &a.timezone, caller).await?;
+    }
+    if req
+        .note
+        .as_deref()
+        .is_some_and(|n| n.trim().is_empty() || n.len() > 2000)
+    {
+        return Err(bad("note: what to do when it fires, 1 to 2000 bytes"));
+    }
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "update assistant.timers set enabled = coalesce($3, enabled), note = coalesce($4, note), \
            every = case when kind = 'schedule' then coalesce($5, every) else every end, \
@@ -2321,7 +2476,7 @@ fn run_title(rows: &[(i64, String, serde_json::Value, i32)]) -> String {
     let head = match first.1.as_str() {
         "timer" => first.2["name"]
             .as_str()
-            .map_or_else(|| "Follow-up".to_owned(), |n| n.replace('-', " ")),
+            .map_or_else(|| "Follow-up".to_owned(), timer_label),
         "manual" => "Check-in".to_owned(),
         _ => summary(&first.1, &first.2),
     };
@@ -2352,7 +2507,7 @@ fn run_message(rows: &[(i64, String, serde_json::Value, i32)]) -> String {
          Update your memory if you learned something worth keeping.\n\n<events>\n",
     );
     for (n, (id, source, p, _)) in rows.iter().enumerate() {
-        let line = summary(source, p);
+        let line = prompt_line(source, p);
         let detail = match source.as_str() {
             "thread" => format!(
                 " [thread:{} in project {}]",

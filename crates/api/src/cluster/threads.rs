@@ -334,6 +334,22 @@ pub(super) async fn thread_for(
     Ok((thread, user))
 }
 
+/// What a person may not do to an assistant's own threads: its home chat
+/// stays while the assistant is on, and its background runs only read
+/// (docs/assistant.md §6.4), so nobody steers them.
+fn refuse(t: &db_threads::Thread, op: &str) -> Result<(), ApiError> {
+    let why = match (t.kind.as_str(), op) {
+        ("assistant_home", "archive" | "delete") => {
+            "this is your assistant's chat: turn the assistant off to remove it"
+        }
+        ("assistant_run", "message" | "retry") => {
+            "this is a background run of your assistant, which only reads: ask in its chat instead"
+        }
+        _ => return Ok(()),
+    };
+    Err(ApiError::new(StatusCode::CONFLICT, why))
+}
+
 fn access(s: &str) -> ThreadAccess {
     if s == "full" {
         ThreadAccess::Full
@@ -1303,14 +1319,15 @@ async fn update_thread_state(
         ("x-resource" = json!({ "kind": "thread", "path": "id" })),
     ),
     params(("id" = Uuid, Path)),
-    responses((status = 200, body = ThreadDetail), (status = 404, body = Problem))
+    responses((status = 200, body = ThreadDetail), (status = 404, body = Problem), (status = 409, description = "An assistant's chat", body = Problem))
 )]
 async fn archive_thread(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ThreadDetail>, ApiError> {
-    let (_, user) = thread_for(&state, &principal, id).await?;
+    let (t, user) = thread_for(&state, &principal, id).await?;
+    refuse(&t, "archive")?;
     anastro_db::limit_recovery::cancel(db(&state)?, id).await?;
     let db = db(&state)?;
     db_threads::archive(db, id, user).await?;
@@ -1442,6 +1459,7 @@ async fn delete_thread(
     Query(q): Query<DeleteQuery>,
 ) -> Result<Json<DeletedThread>, ApiError> {
     let (t, user) = thread_for(&state, &principal, id).await?;
+    refuse(&t, "delete")?;
     let mut deleted = DeletedThread {
         id,
         detached: Vec::new(),
@@ -1551,7 +1569,8 @@ async fn send_message(
     Path(id): Path<Uuid>,
     Json(req): Json<SendMessage>,
 ) -> Result<Json<Submitted>, ApiError> {
-    let (_, user) = thread_for(&state, &principal, id).await?;
+    let (t, user) = thread_for(&state, &principal, id).await?;
+    refuse(&t, "message")?;
     let message = Message {
         text: req.message,
         attachments: attachments(req.attachments)?,
@@ -1592,7 +1611,8 @@ async fn steer_thread(
     Path(id): Path<Uuid>,
     Json(req): Json<Steer>,
 ) -> Result<Json<Submitted>, ApiError> {
-    let (_, user) = thread_for(&state, &principal, id).await?;
+    let (t, user) = thread_for(&state, &principal, id).await?;
+    refuse(&t, "message")?;
     let message = Message {
         text: req.message,
         attachments: attachments(req.attachments)?,
@@ -2394,7 +2414,8 @@ async fn retry_thread(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Submitted>, ApiError> {
-    thread_for(&state, &principal, id).await?;
+    let (t, _) = thread_for(&state, &principal, id).await?;
+    refuse(&t, "retry")?;
     // With what a message would configure it with: a thread that failed for
     // its account or dialect takes the current ones.
     let (model, serves) = settings(&state, id, None).await?;

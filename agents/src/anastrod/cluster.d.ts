@@ -191,6 +191,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/assistant/notices/{id}/unread": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Back to unread, to come back to it. */
+        post: operations["unread_assistant_notice"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/assistant/runs": {
         parameters: {
             query?: never;
@@ -4152,6 +4169,11 @@ export interface components {
             /** @description The home thread's model; the project's default when unset. */
             model?: string | null;
             /**
+             * Format: date-time
+             * @description When its next timer fires, if one is on.
+             */
+            next_timer_at?: string | null;
+            /**
              * Format: int64
              * @description How long a thread waits on you before it tells you, in seconds.
              */
@@ -4172,6 +4194,11 @@ export interface components {
              * @description Notices you haven't read.
              */
             unread: number;
+            /**
+             * Format: int64
+             * @description Of those, the ones that need you: approvals, questions and `high` ones.
+             */
+            urgent: number;
             /** Format: uuid */
             user: string;
         };
@@ -8148,6 +8175,36 @@ export interface operations {
             };
         };
     };
+    unread_assistant_notice: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_assistant_runs: {
         parameters: {
             query?: {
@@ -8445,6 +8502,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -15436,6 +15501,15 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An assistant's chat */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
