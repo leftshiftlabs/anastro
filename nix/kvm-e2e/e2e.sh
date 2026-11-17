@@ -162,9 +162,17 @@ seed() {
     done
   fi
   # The garage store's gateway key and Garage's secrets (§12.5), in this
-  # copy's bundle only.
+  # copy's bundle only. Otherwise the store goes: a writable garage store
+  # runs Garage on storage nodes whether workspaces use it yet or not, and
+  # its secrets are only made here.
   if [ "$store" = garage ]; then
     host_ctl --identity "$root/nix/dev/age.key" -C "$share/repo" cluster bundle init >/dev/null
+  else
+    awk '/^\[/ { skip = ($0 == "[storage.garage-workspaces]") } !skip' \
+      "$share/repo/anastro.toml" >"$share/repo/anastro.toml.new"
+    mv "$share/repo/anastro.toml.new" "$share/repo/anastro.toml"
+    ! grep -q '^provider *= "garage"' "$share/repo/anastro.toml" ||
+      die "couldn't take the garage store out of the $store lane's config"
   fi
   echo "$store" >"$share/store"
   echo "$smoke" >"$share/smoke"
