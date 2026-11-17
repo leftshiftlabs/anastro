@@ -30,10 +30,10 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_PACKAGE_COOLDOWN_EXEMPT", value_delimiter = ',')]
     pub cooldown_exempt: Vec<String>,
 
-    /// Refuse (503) what can't be checked because OSV can't be reached,
-    /// rather than allow it.
-    #[arg(long, env = "ANASTRO_PACKAGE_FAIL_CLOSED", default_value_t = false, action = clap::ArgAction::Set)]
-    pub fail_closed: bool,
+    /// Allow, and log, what can't be checked because OSV can't be reached,
+    /// rather than refuse it (503).
+    #[arg(long, env = "ANASTRO_PACKAGE_FAIL_OPEN", default_value_t = false, action = clap::ArgAction::Set)]
+    pub fail_open: bool,
 
     #[arg(
         long,
@@ -70,7 +70,7 @@ const PYPI_JSON: &str = "application/vnd.pypi.simple.v1+json";
 pub struct Firewall {
     cooldown: Option<Duration>,
     exempt: Vec<String>,
-    fail_closed: bool,
+    fail_open: bool,
     npm: String,
     pypi: String,
     pypi_files: String,
@@ -120,7 +120,7 @@ impl Firewall {
                 .filter(|e| !e.trim().is_empty())
                 .map(|e| e.trim().to_owned())
                 .collect(),
-            fail_closed: args.fail_closed,
+            fail_open: args.fail_open,
             npm: base("npm upstream", &args.npm_upstream)?,
             pypi: base("PyPI upstream", &args.pypi_upstream)?,
             pypi_files: base("PyPI files upstream", &args.pypi_files_upstream)?,
@@ -157,7 +157,7 @@ impl Firewall {
     ) -> Result<Option<std::sync::Arc<Report>>, Refusal> {
         match self.osv.report(eco, name).await {
             Ok(r) => Ok(Some(r)),
-            Err(e) if self.fail_closed => Err(Refusal::Unchecked(format!("{e:#}"))),
+            Err(e) if !self.fail_open => Err(Refusal::Unchecked(format!("{e:#}"))),
             Err(e) => {
                 tracing::warn!(%machine, ecosystem = eco.osv(), package = name, error = format!("{e:#}"), "OSV unavailable: allowed unchecked");
                 Ok(None)
@@ -177,7 +177,7 @@ impl Firewall {
         };
         match self.osv.malware(eco, name, &report, versions).await {
             Ok(m) => Ok((m, report.every().to_vec())),
-            Err(e) if self.fail_closed => Err(Refusal::Unchecked(format!("{e:#}"))),
+            Err(e) if !self.fail_open => Err(Refusal::Unchecked(format!("{e:#}"))),
             Err(e) => {
                 tracing::warn!(%machine, ecosystem = eco.osv(), package = name, error = format!("{e:#}"), "OSV unavailable: allowed unchecked");
                 Ok((HashMap::new(), report.every().to_vec()))

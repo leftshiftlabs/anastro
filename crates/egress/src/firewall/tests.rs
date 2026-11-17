@@ -129,7 +129,7 @@ async fn fake() -> (Firewall, Fake) {
     let args = Args {
         cooldown: "1d".into(),
         cooldown_exempt: vec!["@myorg/*".into(), "Fresh_Py".into()],
-        fail_closed: false,
+        fail_open: false,
         npm_upstream: base,
         pypi_upstream: format!("http://{addr}/simple/"),
         pypi_files_upstream: format!("http://{addr}/files/"),
@@ -236,22 +236,19 @@ async fn osv_down_fails_open_or_closed() {
     f.osv_down.store(true, Ordering::Relaxed);
     let (status, _, _, _) =
         body(fw.handle(M, NPM, req("/evil/-/evil-1.0.0.tgz", None)).await).await;
-    assert_eq!(status, StatusCode::OK, "allowed unchecked");
-    let mut closed = fw;
-    closed.fail_closed = true;
-    let (status, _, doc, _) = body(
-        closed
-            .handle(M, NPM, req("/other/-/other-1.0.0.tgz", None))
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "refused by default"
+    );
+    let mut open = fw;
+    open.fail_open = true;
+    let (status, _, _, _) = body(
+        open.handle(M, NPM, req("/other/-/other-1.0.0.tgz", None))
             .await,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        doc["error"]
-            .as_str()
-            .unwrap()
-            .contains("couldn't reach OSV")
-    );
+    assert_eq!(status, StatusCode::OK, "allowed unchecked");
 }
 
 #[tokio::test]

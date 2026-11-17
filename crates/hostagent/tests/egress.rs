@@ -234,7 +234,7 @@ async fn machines_web_connections_go_through_the_proxy() {
         firewall: anastro_egress::firewall::Args {
             cooldown: "1d".into(),
             cooldown_exempt: Vec::new(),
-            fail_closed: false,
+            fail_open: false,
             npm_upstream: format!("http://{WEB_IP}:8080/npm/"),
             pypi_upstream: format!("http://{WEB_IP}:8080/simple/"),
             pypi_files_upstream: format!("http://{WEB_IP}:8080/files/"),

@@ -1444,7 +1444,7 @@ fn worker(
                 "ANASTRO_PACKAGE_COOLDOWN_EXEMPT",
                 pf.cooldown_exempt.join(","),
             ),
-            ("ANASTRO_PACKAGE_FAIL_CLOSED", pf.fail_closed.to_string()),
+            ("ANASTRO_PACKAGE_FAIL_OPEN", pf.fail_open.to_string()),
             ("ANASTRO_NPM_UPSTREAM", pf.upstream.npm.clone()),
             ("ANASTRO_PYPI_UPSTREAM", pf.upstream.pypi.clone()),
             (
@@ -3404,7 +3404,7 @@ mod tests {
         );
         assert_eq!(
             file(&plan, "egress.env").content,
-            "ANASTRO_PACKAGE_COOLDOWN=\"1d\"\nANASTRO_PACKAGE_COOLDOWN_EXEMPT=\"\"\nANASTRO_PACKAGE_FAIL_CLOSED=\"false\"\n\
+            "ANASTRO_PACKAGE_COOLDOWN=\"1d\"\nANASTRO_PACKAGE_COOLDOWN_EXEMPT=\"\"\nANASTRO_PACKAGE_FAIL_OPEN=\"false\"\n\
              ANASTRO_NPM_UPSTREAM=\"https://registry.npmjs.org/\"\nANASTRO_PYPI_UPSTREAM=\"https://pypi.org/simple/\"\n\
              ANASTRO_PYPI_FILES_UPSTREAM=\"https://files.pythonhosted.org/\"\n"
         );

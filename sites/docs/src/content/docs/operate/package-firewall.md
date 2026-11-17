@@ -63,6 +63,8 @@ Nothing changes until a package is held back:
   ```text
   evil-pkg@1.0.0 is malware (MAL-2025-1234); the package firewall refused it
   ```
+- If OSV can't be reached, registry requests that need a check fail with `503` and a body saying
+  so, until it's back. Set `fail_open` to serve them unchecked instead.
 
 ## Configure it
 
@@ -73,7 +75,7 @@ In `anastro.toml`, then `anastroctl cluster apply`:
 enabled = true                         # default
 cooldown = "1d"                        # "0s" turns the cooldown off
 cooldown_exempt = ["@acme/*", "acme-utils"]
-fail_closed = false                    # what to do when OSV can't be reached
+fail_open = false                      # what to do when OSV can't be reached
 
 [machines.package_firewall.upstream]   # where packages come from
 npm = "https://registry.npmjs.org/"
@@ -86,7 +88,7 @@ pypi_files = "https://files.pythonhosted.org/"
 | `enabled` | `true` | Run the firewall on Linux workers. See [Turn it off](#turn-it-off). |
 | `cooldown` | `"1d"` | How old a version must be before machines see it, as a duration (`12h`, `2d`). `"0s"` turns it off. |
 | `cooldown_exempt` | `[]` | Packages the cooldown skips: exact names, or prefixes ending in `*` (`@acme/*`). Use it for your own packages, which you want the minute you publish them. Malware is still checked. |
-| `fail_closed` | `false` | When OSV can't be reached: `false` serves the package unchecked and logs a warning; `true` refuses with `503`. |
+| `fail_open` | `false` | When OSV can't be reached: `false` refuses with `503`; `true` serves the package unchecked and logs a warning. |
 | `upstream.npm`, `upstream.pypi`, `upstream.pypi_files` | The public registries | Fetch from another registry, such as a mirror or a vendor's scanning proxy. Each must be an `http(s)` URL ending in `/`. |
 
 Machines still use the public hostnames; only the firewall talks to the upstream. Credentials for
@@ -122,9 +124,9 @@ anastroctl node logs -n w1 egress -f
 | `connection` | A connection passed through, with the machine, `host`, destination, bytes `sent` and `received`, and `secs` |
 | `checked` | A registry connection from a machine it checks |
 | `left out` | A version hidden from a version list, with `reason`: `cooldown` or `malware: <ids>` |
-| `refused` | A malware download (`403`), or one refused because OSV couldn't be reached and `fail_closed` is on (`503`) |
+| `refused` | A malware download (`403`), or one refused because OSV couldn't be reached (`503`) |
 | `served with known vulnerabilities` | A download with known CVEs, and their IDs |
-| `OSV unavailable: allowed unchecked` | OSV couldn't be reached, and `fail_closed` is off |
+| `OSV unavailable: allowed unchecked` | OSV couldn't be reached, and `fail_open` is on |
 | `refused: encrypted client hello` | A connection that hid its hostname |
 | `refused: a registry connection from no known machine` | A registry connection from an address the host agent hadn't listed |
 | `TLS with the machine failed: does the client trust the machine's CA?` | A program in the machine that doesn't use the system certificates (below) |
@@ -139,6 +141,7 @@ Machines are named by ID: match it with `anastroctl machine list`.
 | A release you published minutes ago can't be installed | The cooldown | Add the package to `cooldown_exempt`, or pin its exact URL |
 | Open web connections drop on every machine on a worker | `anastro-egress` restarted (an upgrade, or `anastroctl node restart -n <node> egress`) | Clients that retry recover. A host agent restart doesn't drop them |
 | A machine started before the firewall came on isn't checked | It doesn't trust its certificate authority yet | Restart it |
+| Installs fail with `503` and "couldn't reach OSV" | The worker can't reach `api.osv.dev` | Let workers reach it ([Ports](/reference/ports/)), or set `fail_open = true` |
 | Poetry installs a version that's inside the cooldown | Poetry reads PyPI's JSON API, which isn't filtered yet | None yet. Its downloads are still checked for malware |
 
 Inside a machine, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` all point at

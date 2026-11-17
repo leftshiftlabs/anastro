@@ -158,7 +158,7 @@
           "enabled": true,
           "cooldown": "1d",
           "cooldown_exempt": [],
-          "fail_closed": false,
+          "fail_open": false,
           "upstream": {
             "npm": "https://registry.npmjs.org/",
             "pypi": "https://pypi.org/simple/",
@@ -1114,7 +1114,7 @@
             "enabled": true,
             "cooldown": "1d",
             "cooldown_exempt": [],
-            "fail_closed": false,
+            "fail_open": false,
             "upstream": {
               "npm": "https://registry.npmjs.org/",
               "pypi": "https://pypi.org/simple/",
@@ -1240,8 +1240,8 @@
           },
           "default": []
         },
-        "fail_closed": {
-          "description": "When OSV can't be reached: refuse what can't be checked (`503`)\nrather than allow it and log.",
+        "fail_open": {
+          "description": "When OSV can't be reached: allow what can't be checked, and log it,\nrather than refuse it (`503`).",
           "type": "boolean",
           "default": false
         },

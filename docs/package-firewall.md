@@ -162,9 +162,9 @@ Other rules:
 - Results are cached in memory, LRU, 50,000 packages, for 5 minutes, clean
   results included. Concurrent lookups of a package share one call.
 - OSV calls time out after 10 s. If OSV can't be reached:
-  - `fail_closed = false` (the default): allowed, with a warning naming the
-    package;
-  - `fail_closed = true`: `503`.
+  - `fail_open = false` (the default): `503`, naming the package and saying
+    OSV couldn't be reached;
+  - `fail_open = true`: allowed, with a warning naming the package.
 - Records that aren't malware aren't acted on. A download of a version with
   any is logged with their IDs.
 
@@ -246,7 +246,7 @@ Other rules:
 enabled = true              # default
 cooldown = "1d"             # "0s": no cooldown
 cooldown_exempt = []        # "@myorg/*", "requests"
-fail_closed = false         # OSV unreachable: allow and log (false) or 503 (true)
+fail_open = false           # OSV unreachable: 503 (false) or allow and log (true)
 
 [machines.package_firewall.upstream]   # defaults: the public registries
 npm = "https://registry.npmjs.org/"
@@ -267,7 +267,7 @@ pypi_files = "https://files.pythonhosted.org/"
 |---|---|
 | `cooldown` | `ANASTRO_PACKAGE_COOLDOWN` |
 | `cooldown_exempt` | `ANASTRO_PACKAGE_COOLDOWN_EXEMPT` |
-| `fail_closed` | `ANASTRO_PACKAGE_FAIL_CLOSED` |
+| `fail_open` | `ANASTRO_PACKAGE_FAIL_OPEN` |
 | `upstream.npm` | `ANASTRO_NPM_UPSTREAM` |
 | `upstream.pypi` | `ANASTRO_PYPI_UPSTREAM` |
 | `upstream.pypi_files` | `ANASTRO_PYPI_FILES_UPSTREAM` |
@@ -333,7 +333,7 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   - PyPI names, file versions, filtering, URL rewriting, HTML both ways.
 - **Firewall tests** against a fake registry and a fake OSV on loopback
   (`crates/egress/src/firewall/tests.rs`): metadata filtering, cooldown
-  exemptions, refusals, both `fail_closed` settings, PyPI JSON and HTML.
+  exemptions, refusals, both `fail_open` settings, PyPI JSON and HTML.
 - **Rules** (`crates/hostagent/src/net.rs`): the redirect, the accept for
   redirected connections, the QUIC drop.
 - **On Linux** (`crates/hostagent/tests/egress.rs`, run with

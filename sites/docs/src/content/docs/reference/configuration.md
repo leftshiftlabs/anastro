@@ -276,7 +276,7 @@ The package firewall (`docs/package-firewall.md`): on Linux workers, machines' w
 | `enabled` | boolean | `true` |  |
 | `cooldown` | string | `"1d"` | Versions published less than this long ago are left out of metadata, so installs pick the release before. `0s`: no cooldown. |
 | `cooldown_exempt` | array of string | `[]` | Package names the cooldown doesn't hold back. A trailing `*` matches any rest: `@myorg/*`. |
-| `fail_closed` | boolean | `false` | When OSV can't be reached: refuse what can't be checked (`503`) rather than allow it and log. |
+| `fail_open` | boolean | `false` | When OSV can't be reached: allow what can't be checked, and log it, rather than refuse it (`503`). |
 
 ## [machines.package_firewall.upstream]
 

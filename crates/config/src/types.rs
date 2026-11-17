@@ -721,9 +721,9 @@ pub struct PackageFirewall {
     /// Package names the cooldown doesn't hold back. A trailing `*` matches
     /// any rest: `@myorg/*`.
     pub cooldown_exempt: Vec<String>,
-    /// When OSV can't be reached: refuse what can't be checked (`503`)
-    /// rather than allow it and log.
-    pub fail_closed: bool,
+    /// When OSV can't be reached: allow what can't be checked, and log it,
+    /// rather than refuse it (`503`).
+    pub fail_open: bool,
     pub upstream: PackageUpstreams,
 }
 
@@ -733,7 +733,7 @@ impl Default for PackageFirewall {
             enabled: true,
             cooldown: "1d".into(),
             cooldown_exempt: Vec::new(),
-            fail_closed: false,
+            fail_open: false,
             upstream: PackageUpstreams::default(),
         }
     }

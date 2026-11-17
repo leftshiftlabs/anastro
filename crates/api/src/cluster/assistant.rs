@@ -31,7 +31,6 @@ use time::OffsetDateTime;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-
 use super::db;
 use super::exec::IDEMPOTENCY_KEY;
 use super::threads::{self, Message};
