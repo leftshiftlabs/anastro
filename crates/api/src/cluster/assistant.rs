@@ -31,7 +31,6 @@ use time::OffsetDateTime;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use anastro_agents_client as agents;
 
 use super::db;
 use super::exec::IDEMPOTENCY_KEY;
