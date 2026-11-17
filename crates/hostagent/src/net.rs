@@ -11,6 +11,12 @@
 //! traffic reaches machines through `apid` and the host agent, not over IP.
 //! The rules are one nftables table per family, replaced as a whole; the host
 //! agent loads them again when the host's routes change.
+//!
+//! With the egress proxy on (`anastrod egress`, `docs/package-firewall.md`),
+//! every new TCP connection a machine opens to port 80 or 443 on the
+//! internet goes to it, on the host's address on the bridge, and it passes
+//! the connection on (or checks it, for the package registries). QUIC
+//! (UDP 443) is dropped, so clients fall back to TCP rather than around it.
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -151,6 +157,17 @@ pub struct Network {
     pub deny: Vec<String>,
     /// Who opens the taps (the user `cloud-hypervisor` runs as).
     pub tap_user: Option<String>,
+    /// The egress proxy machines' web connections go through.
+    pub egress: Option<Egress>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Egress {
+    /// Where it listens, on the host's address on the bridge.
+    pub port: u16,
+    /// What the host agent tells it of the machines
+    /// ([`anastro_egress::Machines`]).
+    pub machines: std::path::PathBuf,
 }
 
 /// One machine's place on the bridge.
@@ -208,8 +225,20 @@ impl Network {
         let deny = merged(self.deny.iter().chain(routed).cloned());
         let mut s =
             format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
+        // The proxy: only what the rule below sent it, not a machine dialing
+        // the host's address itself.
+        let proxy = self
+            .egress
+            .as_ref()
+            .map(|e| {
+                format!(
+                    "    iifname \"{br}\" tcp dport {} ct status dnat accept\n",
+                    e.port
+                )
+            })
+            .unwrap_or_default();
         s += &format!(
-            "  chain input {{\n    type filter hook input priority -5; policy accept;\n    iifname \"{br}\" ct state established,related accept\n    iifname \"{br}\" drop\n  }}\n"
+            "  chain input {{\n    type filter hook input priority -5; policy accept;\n    iifname \"{br}\" ct state established,related accept\n{proxy}    iifname \"{br}\" drop\n  }}\n"
         );
         s += &format!(
             "  chain forward {{\n    type filter hook forward priority -5; policy accept;\n    oifname \"{br}\" ct state established,related accept\n    oifname \"{br}\" drop\n"
@@ -220,9 +249,30 @@ impl Network {
                 deny.join(", ")
             );
         }
+        if self.egress.is_some() {
+            s += &format!("    iifname \"{br}\" udp dport 443 drop\n");
+        }
         s += &format!(
             "    iifname \"{br}\" ip saddr != {cidr} drop\n    iifname \"{br}\" meta nfproto ipv6 drop\n  }}\n"
         );
+        // To the proxy: web connections to the internet, not to the host
+        // (which input drops) nor where machines may never go (which forward
+        // drops).
+        if let Some(e) = &self.egress {
+            s += &format!(
+                "  chain prerouting {{\n    type nat hook prerouting priority dstnat; policy accept;\n    iifname \"{br}\" fib daddr type local return\n"
+            );
+            if !deny.is_empty() {
+                s += &format!(
+                    "    iifname \"{br}\" ip daddr {{ {} }} return\n",
+                    deny.join(", ")
+                );
+            }
+            s += &format!(
+                "    iifname \"{br}\" ip saddr {cidr} tcp dport {{ 80, 443 }} redirect to :{}\n  }}\n",
+                e.port
+            );
+        }
         // The machines' traffic, not the host's own from its address on the bridge.
         let host = self.gateway();
         s += &format!(
@@ -404,6 +454,7 @@ mod tests {
             dns: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9)],
             deny: DEFAULT_DENY.iter().map(|s| s.to_string()).collect(),
             tap_user: None,
+            egress: None,
         }
     }
 
@@ -457,6 +508,29 @@ mod tests {
             "iifname \"antap1\" ether saddr 02:00:00:00:00:00 ip saddr 10.213.0.2 accept",
             "iifname \"antap1\" ether saddr 02:00:00:00:00:00 arp saddr ether 02:00:00:00:00:00 arp saddr ip 10.213.0.2 accept",
             "iifname \"antap*\" drop",
+        ] {
+            assert!(rules.contains(line), "missing {line:?} in\n{rules}");
+        }
+    }
+
+    #[test]
+    fn web_connections_go_through_the_proxy() {
+        let mut n = network();
+        let port = n.port(1, Uuid::nil(), Some("antap1")).unwrap();
+        let off = n.ruleset(std::slice::from_ref(&port), &[]);
+        assert!(!off.contains("prerouting") && !off.contains("udp dport 443"));
+        n.egress = Some(Egress {
+            port: 7449,
+            machines: "/x".into(),
+        });
+        let rules = n.ruleset(std::slice::from_ref(&port), &["203.0.113.0/24".to_owned()]);
+        for line in [
+            "iifname \"anbr0\" ct state established,related accept\n    iifname \"anbr0\" tcp dport 7449 ct status dnat accept\n    iifname \"anbr0\" drop",
+            "iifname \"anbr0\" udp dport 443 drop",
+            "type nat hook prerouting priority dstnat; policy accept;\n    iifname \"anbr0\" fib daddr type local return",
+            "iifname \"anbr0\" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, \
+             192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } return",
+            "iifname \"anbr0\" ip saddr 10.213.0.0/16 tcp dport { 80, 443 } redirect to :7449",
         ] {
             assert!(rules.contains(line), "missing {line:?} in\n{rules}");
         }

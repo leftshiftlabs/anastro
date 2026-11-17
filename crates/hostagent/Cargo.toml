@@ -8,10 +8,12 @@ publish.workspace = true
 [dependencies]
 anastro-agent-proto = { workspace = true, features = ["tokio"] }
 anastro-api-types.workspace = true
+anastro-egress.workspace = true
 anastro-hardware.workspace = true
 anastro-iroh-transport.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 blake3.workspace = true
 bytes = "1"
 clap.workspace = true

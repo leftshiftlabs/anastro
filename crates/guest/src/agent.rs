@@ -1316,6 +1316,10 @@ fn base_env() -> BTreeMap<&'static str, &'static str> {
         ("LANG", "C.UTF-8"),
         ("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
         ("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt"),
+        // Node and Bun, and Python's requests, which bring their own CAs
+        // otherwise: the system's, with the package firewall's (init.rs).
+        ("NODE_EXTRA_CA_CERTS", "/etc/ssl/certs/ca-certificates.crt"),
+        ("REQUESTS_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt"),
         // nix-ld runs binaries built for other Linuxes with these (rootfs.nix).
         ("NIX_LD", "/usr/lib/nix-ld/ld.so"),
         ("NIX_LD_LIBRARY_PATH", "/usr/lib/nix-ld/lib"),

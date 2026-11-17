@@ -22,6 +22,7 @@ anastro-db = { path = "crates/db" }
 anastro-inference = { path = "crates/inference" }
 anastro-integrations = { path = "crates/integrations" }
 anastro-dwfs-control = { path = "crates/dwfs-control" }
+anastro-egress = { path = "crates/egress" }
 anastro-fakehost = { path = "crates/fakehost" }
 anastro-guest = { path = "crates/guest" }
 anastro-hardware = { path = "crates/hardware" }

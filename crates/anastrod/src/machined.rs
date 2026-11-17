@@ -243,6 +243,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             dwfsd: Path::new("/etc/systemd/system")
                 .join(services::DWFSD)
                 .exists(),
+            egress: Path::new("/etc/systemd/system")
+                .join(services::EGRESS)
+                .exists(),
             patroni_watchdog: args.patroni_watchdog,
         }
     });

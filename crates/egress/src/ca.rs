@@ -1,0 +1,184 @@
+//! Each machine's own CA, which only that machine trusts and which may only
+//! name [`REGISTRY_HOSTS`](crate::REGISTRY_HOSTS) (name constraints). The host
+//! agent makes it when the machine first boots with the firewall on, keeps it
+//! in the machine's record (a live move takes it along), and gives the
+//! certificate to the guest on its kernel command line. Its key never enters
+//! the guest, though nothing would follow if it did: a machine's CA vouches
+//! for names to that machine alone.
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use time::{Duration, OffsetDateTime};
+
+const CN: &str = "Anastro package firewall";
+
+fn ca_params() -> CertificateParams {
+    let mut p = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, CN);
+    p.distinguished_name = dn;
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    p.name_constraints = Some(NameConstraints {
+        permitted_subtrees: crate::REGISTRY_HOSTS
+            .iter()
+            .map(|h| GeneralSubtree::DnsName((*h).to_owned()))
+            .collect(),
+        excluded_subtrees: Vec::new(),
+    });
+    p
+}
+
+/// A new CA: its certificate, then its key, PEM.
+pub fn generate() -> anyhow::Result<String> {
+    let key = KeyPair::generate()?;
+    let mut p = ca_params();
+    let now = OffsetDateTime::now_utc();
+    p.not_before = now - Duration::days(1);
+    p.not_after = now + Duration::days(3650);
+    let cert = p.self_signed(&key)?;
+    Ok(format!("{}{}", cert.pem(), key.serialize_pem()))
+}
+
+/// The `label` block of `pem`, whole.
+fn block<'a>(pem: &'a str, label: &str) -> anyhow::Result<&'a str> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem.find(&begin).with_context(|| format!("no {label}"))?;
+    let stop = start
+        + pem[start..]
+            .find(&end)
+            .with_context(|| format!("no {label}"))?
+        + end.len();
+    Ok(&pem[start..stop])
+}
+
+/// The certificate's DER in `pem`, for the guest.
+pub fn certificate(pem: &str) -> anyhow::Result<Vec<u8>> {
+    let cert = block(pem, "CERTIFICATE")?;
+    let b64: String = cert
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .flat_map(|l| l.split_whitespace())
+        .collect();
+    use base64::Engine;
+    Ok(base64::engine::general_purpose::STANDARD.decode(b64)?)
+}
+
+/// A machine's CA, ready to sign leaves.
+pub struct Ca {
+    issuer: Issuer<'static, KeyPair>,
+}
+
+impl Ca {
+    pub fn from_pem(pem: &str) -> anyhow::Result<Self> {
+        let key = KeyPair::from_pem(block(pem, "PRIVATE KEY")?).context("the CA's key")?;
+        Ok(Self {
+            issuer: Issuer::new(ca_params(), key),
+        })
+    }
+
+    /// A certificate for `host` with `key`, good for a week.
+    pub fn leaf(&self, host: &str, key: &KeyPair) -> anyhow::Result<CertificateDer<'static>> {
+        let mut p = CertificateParams::new(vec![host.to_owned()])?;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, host);
+        p.distinguished_name = dn;
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.use_authority_key_identifier_extension = true;
+        let now = OffsetDateTime::now_utc();
+        p.not_before = now - Duration::hours(1);
+        p.not_after = now + Duration::days(7);
+        Ok(p.signed_by(key, &self.issuer)?.der().clone())
+    }
+
+    /// A TLS server config presenting a certificate for `host`.
+    pub fn server_config(
+        &self,
+        host: &str,
+        key: &KeyPair,
+    ) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+        let leaf = self.leaf(host, key)?;
+        let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf], private)?;
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Arc::new(cfg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::client::danger::ServerCertVerifier;
+
+    use super::*;
+
+    #[test]
+    fn a_leaf_chains_to_its_machines_ca_only() {
+        let pem = generate().unwrap();
+        let der = certificate(&pem).unwrap();
+        let other = certificate(&generate().unwrap()).unwrap();
+        let ca = Ca::from_pem(&pem).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let leaf = ca.leaf("registry.npmjs.org", &key).unwrap();
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verify = |anchor: &[u8], host: &str| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(anchor.to_vec())).unwrap();
+            let v = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()
+            .unwrap();
+            v.verify_server_cert(
+                &leaf,
+                &[],
+                &rustls::pki_types::ServerName::try_from(host.to_owned()).unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+        };
+        assert!(verify(&der, "registry.npmjs.org").is_ok());
+        assert!(
+            verify(&other, "registry.npmjs.org").is_err(),
+            "another machine's CA"
+        );
+        assert!(verify(&der, "example.com").is_err(), "not the leaf's name");
+
+        // Nor can the CA vouch for any name past its constraints.
+        let evil = ca.leaf("example.com", &key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(der.clone())).unwrap();
+        let v = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        assert!(
+            v.verify_server_cert(
+                &evil,
+                &[],
+                &rustls::pki_types::ServerName::try_from("example.com").unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+            .is_err()
+        );
+        // It fits on a kernel command line.
+        assert!(der.len() < 700, "{} bytes", der.len());
+    }
+}

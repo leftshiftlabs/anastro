@@ -21,6 +21,6 @@ docker run --rm --privileged \
     # The image'"'"'s toolchain, not the newest stable rust-toolchain.toml asks for.
     export RUSTUP_TOOLCHAIN=$(rustup default | cut -d" " -f1)
     apt-get update -qq >/dev/null
-    apt-get install -y -qq iproute2 nftables e2fsprogs procps >/dev/null
+    apt-get install -y -qq iproute2 nftables e2fsprogs procps curl >/dev/null
     cargo test "$@"
   ' bash "$@"

@@ -291,7 +291,7 @@ cmd_deploy() {
     running "$node" || continue
     docker exec "$(container "$node")" sh -c \
       'systemctl restart anastro-machined.service anastro-apid.service
-       systemctl try-restart anastro-schedd.service anastro-keyd.service anastro-dwfsd.service anastro-hostagent.service anastro-relay.service anastro-agents.service' &&
+       systemctl try-restart anastro-schedd.service anastro-keyd.service anastro-dwfsd.service anastro-egress.service anastro-hostagent.service anastro-relay.service anastro-agents.service' &&
       log "restarted anastrod on $node"
   done
 }

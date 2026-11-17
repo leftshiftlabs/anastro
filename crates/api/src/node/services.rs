@@ -63,6 +63,9 @@ pub const HOSTAGENT: &str = "anastro-hostagent.service";
 /// The DWFS runner beside the host agent, on a worker with the filesystem on
 /// (§13.2).
 pub const DWFSD: &str = "anastro-dwfsd.service";
+/// The machines' egress proxy and package firewall, beside the host agent
+/// on a Linux worker (`docs/package-firewall.md`).
+pub const EGRESS: &str = "anastro-egress.service";
 /// Garage, and its gateway, on a storage node (§12.5).
 pub const GARAGE: &str = "anastro-garage.service";
 pub const OBJECTS: &str = "anastro-objects.service";
@@ -135,6 +138,8 @@ pub struct Layout {
     pub meminfo: PathBuf,
     /// The image has `anastro-dwfsd.service`.
     pub dwfsd: bool,
+    /// The image has `anastro-egress.service`.
+    pub egress: bool,
     /// Patroni requires the watchdog (§6.1). Off only where nodes share a
     /// kernel, and so its one watchdog (the KVM dev cluster's containers).
     pub patroni_watchdog: bool,
@@ -1428,6 +1433,34 @@ fn worker(
         "ANASTRO_NIX_TRUSTED_PUBLIC_KEYS",
         nix.trusted_public_keys.join(" "),
     ));
+    // The egress proxy first: the host agent sends machines' connections to it.
+    let pf = &cfg.machines.package_firewall;
+    let egress = pf.enabled && layout.egress;
+    if egress {
+        env.push(("ANASTRO_PACKAGE_FIREWALL", "true".into()));
+        let vars = [
+            ("ANASTRO_PACKAGE_COOLDOWN", pf.cooldown.clone()),
+            (
+                "ANASTRO_PACKAGE_COOLDOWN_EXEMPT",
+                pf.cooldown_exempt.join(","),
+            ),
+            ("ANASTRO_PACKAGE_FAIL_CLOSED", pf.fail_closed.to_string()),
+            ("ANASTRO_NPM_UPSTREAM", pf.upstream.npm.clone()),
+            ("ANASTRO_PYPI_UPSTREAM", pf.upstream.pypi.clone()),
+            (
+                "ANASTRO_PYPI_FILES_UPSTREAM",
+                pf.upstream.pypi_files.clone(),
+            ),
+        ];
+        files.push(File {
+            path: layout.run_dir.join("egress.env"),
+            content: env_file(&vars),
+            mode: 0o644,
+            group: None,
+            unit: Some(EGRESS),
+        });
+        services.push(("egress".into(), EGRESS.into()));
+    }
     files.push(File {
         path: layout.run_dir.join("hostagent.env"),
         content: env_file(&env),
@@ -2638,6 +2671,7 @@ mod tests {
             apid_control: "/run/anastro-apid/control.sock".into(),
             meminfo: "/nonexistent/meminfo".into(),
             dwfsd: true,
+            egress: true,
             patroni_watchdog: true,
         }
     }
@@ -3364,10 +3398,32 @@ mod tests {
             format!(
                 "ANASTRO_DEDICATED_WORKER=\"false\"\nANASTRO_VM_DIR_CAP=\"50%\"\nANASTRO_MAX_CPU=\"50%\"\nANASTRO_MAX_MEMORY=\"{max}\"\nANASTRO_DENY_EGRESS=\"10.0.0.0/24\"\n\
                  ANASTRO_NIX_SUBSTITUTERS=\"https://cache.nixos.org\"\n\
-                 ANASTRO_NIX_TRUSTED_PUBLIC_KEYS=\"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\"\n"
+                 ANASTRO_NIX_TRUSTED_PUBLIC_KEYS=\"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=\"\n\
+                 ANASTRO_PACKAGE_FIREWALL=\"true\"\n"
             )
         );
+        assert_eq!(
+            file(&plan, "egress.env").content,
+            "ANASTRO_PACKAGE_COOLDOWN=\"1d\"\nANASTRO_PACKAGE_COOLDOWN_EXEMPT=\"\"\nANASTRO_PACKAGE_FAIL_CLOSED=\"false\"\n\
+             ANASTRO_NPM_UPSTREAM=\"https://registry.npmjs.org/\"\nANASTRO_PYPI_UPSTREAM=\"https://pypi.org/simple/\"\n\
+             ANASTRO_PYPI_FILES_UPSTREAM=\"https://files.pythonhosted.org/\"\n"
+        );
         assert!(!plan.services.iter().any(|(_, u)| u == DWFSD));
+        // Off, or an image without the proxy: machines go straight out.
+        for (enabled, image) in [(false, true), (true, false)] {
+            let mut off = c.clone();
+            off.machines.package_firewall.enabled = enabled;
+            let mut l = layout.clone();
+            l.egress = image;
+            let plan = super::plan(&off, &l).unwrap();
+            assert!(
+                !file(&plan, "hostagent.env")
+                    .content
+                    .contains("PACKAGE_FIREWALL")
+            );
+            assert!(!plan.services.iter().any(|(_, u)| u == EGRESS));
+            assert!(!plan.files.iter().any(|f| f.path.ends_with("egress.env")));
+        }
         let cpus = std::thread::available_parallelism().unwrap().get() * 50;
         assert_eq!(
             file(&plan, "workloads.slice.d/50-anastro.conf").content,
@@ -3397,7 +3453,7 @@ mod tests {
         fs_layout.secrets_dir = fs_dir.clone();
         let plan = super::plan(&fs, &fs_layout).unwrap();
         let units: Vec<&str> = plan.services.iter().map(|(_, u)| u.as_str()).collect();
-        assert_eq!(units[units.len() - 2..], [DWFSD, HOSTAGENT]);
+        assert_eq!(units[units.len() - 3..], [EGRESS, DWFSD, HOSTAGENT]);
         std::fs::remove_dir_all(fs_dir).ok();
 
         // 60% and Postgres's 25% leave less than 2 GiB of 8.
@@ -3442,7 +3498,7 @@ mod tests {
         let plan = plan(&c, &layout).unwrap();
         assert!(!plan.ha);
         let names: Vec<_> = plan.services.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["dwfsd", "hostagent"]);
+        assert_eq!(names, ["egress", "dwfsd", "hostagent"]);
         assert!(plan.firewall.is_none());
         assert!(plan.patroni_url().is_none());
         let mut nix = c.clone();
@@ -3466,7 +3522,7 @@ mod tests {
         let mut without_dwfsd = layout.clone();
         without_dwfsd.dwfsd = false;
         let plan = super::plan(&c, &without_dwfsd).unwrap();
-        assert_eq!(plan.services.len(), 1);
+        assert_eq!(plan.services.len(), 2);
 
         c.node.as_mut().unwrap().roles.clear();
         let e = format!("{:#}", super::plan(&c, &layout).unwrap_err());

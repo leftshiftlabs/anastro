@@ -41,6 +41,9 @@ enum Role {
     Relay(relay::Args),
     /// Worker host agent: runs machines as Cloud Hypervisor microVMs (§2.3).
     Hostagent(Box<anastro_hostagent::Args>),
+    /// Machines' egress proxy and package firewall, beside the host agent
+    /// (`docs/package-firewall.md`).
+    Egress(Box<anastro_egress::Args>),
     /// DWFS runner: mounts workspaces with Linux FUSE or macOS NFS (§13.2).
     Dwfsd(Box<anastro_dwfsd::Args>),
     /// Gateway in front of Garage for a `garage` workspaces store (§12.5).
@@ -91,6 +94,7 @@ async fn run(role: Role) -> anyhow::Result<()> {
         Role::Keyd(args) => anastro_keyd::run(args, shutdown_signal()).await,
         Role::Schedd(args) => schedd::run(args).await,
         Role::Hostagent(args) => anastro_hostagent::run(*args).await,
+        Role::Egress(args) => anastro_egress::run(*args).await,
         Role::Opd(args) => anastro_integrations::opd::server::run(*args).await,
         Role::Dwfsd(args) => anastro_dwfsd::run(*args).await,
         Role::Objects(args) => anastro_objects::run(*args).await,

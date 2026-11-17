@@ -352,6 +352,44 @@ fn empty_sections_mean_defaults() {
 }
 
 #[test]
+fn package_firewall_rules() {
+    let issues = |section: &str| -> Vec<String> {
+        let toml = format!(
+            "[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n[machines]\nidle_spin_down = \"15m\"\ndestroy_after_archive = \"7d\"\n[machines.package_firewall]\n{section}"
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        validate(&cfg).into_iter().map(|i| i.path).collect()
+    };
+    let bare: Config =
+        toml::from_str("[cluster]\nname = \"t\"\nid = \"c_1\"\ncontrol_plane = [\"a\"]\n").unwrap();
+    let pf = &bare.machines.package_firewall;
+    assert!(pf.enabled);
+    assert_eq!(pf.cooldown, "1d");
+    assert_eq!(pf.upstream.npm, "https://registry.npmjs.org/");
+    assert!(issues("cooldown = \"0s\"\ncooldown_exempt = [\"@myorg/*\", \"requests\"]\n[machines.package_firewall.upstream]\nnpm = \"https://socket.example/npm/\"").is_empty());
+    assert_eq!(
+        issues("cooldown = \"a while\""),
+        ["machines.package_firewall.cooldown"]
+    );
+    assert_eq!(
+        issues("cooldown_exempt = [\"*lodash\", \"\"]"),
+        [
+            "machines.package_firewall.cooldown_exempt",
+            "machines.package_firewall.cooldown_exempt"
+        ]
+    );
+    assert_eq!(
+        issues(
+            "[machines.package_firewall.upstream]\nnpm = \"https://socket.example/npm\"\npypi = \"ftp://x/\""
+        ),
+        [
+            "machines.package_firewall.upstream.npm",
+            "machines.package_firewall.upstream.pypi"
+        ]
+    );
+}
+
+#[test]
 fn upgrade_durations() {
     let cfg = |window: &str| -> Config {
         toml::from_str(&format!(

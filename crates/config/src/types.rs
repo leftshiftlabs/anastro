@@ -688,6 +688,8 @@ pub struct Machines {
     pub drain: MachineDrain,
     #[serde(default)]
     pub nix: MachineNix,
+    #[serde(default)]
+    pub package_firewall: PackageFirewall,
 }
 
 impl Default for Machines {
@@ -698,6 +700,65 @@ impl Default for Machines {
             history: MachineHistory::default(),
             drain: MachineDrain::default(),
             nix: MachineNix::default(),
+            package_firewall: PackageFirewall::default(),
+        }
+    }
+}
+
+/// The package firewall (`docs/package-firewall.md`): on Linux workers,
+/// machines' web connections go through each host's egress proxy, which
+/// decrypts and checks those to the public npm and PyPI registries. Versions
+/// OSV reports as malware are left out of metadata and refused as downloads,
+/// and versions newer than `cooldown` are left out of metadata. A machine
+/// whose env sets `ANASTRO_PACKAGE_FIREWALL=off` is passed through.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackageFirewall {
+    pub enabled: bool,
+    /// Versions published less than this long ago are left out of
+    /// metadata, so installs pick the release before. `0s`: no cooldown.
+    pub cooldown: String,
+    /// Package names the cooldown doesn't hold back. A trailing `*` matches
+    /// any rest: `@myorg/*`.
+    pub cooldown_exempt: Vec<String>,
+    /// When OSV can't be reached: refuse what can't be checked (`503`)
+    /// rather than allow it and log.
+    pub fail_closed: bool,
+    pub upstream: PackageUpstreams,
+}
+
+impl Default for PackageFirewall {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cooldown: "1d".into(),
+            cooldown_exempt: Vec::new(),
+            fail_closed: false,
+            upstream: PackageUpstreams::default(),
+        }
+    }
+}
+
+/// Where the firewall fetches from: the public registries, or a commercial
+/// or self-hosted firewall in front of them (Socket, Endor, JFrog, Nexus,
+/// ...). Each is an http(s) URL ending in `/`. The firewall's own checks
+/// still run in front of it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackageUpstreams {
+    pub npm: String,
+    /// The simple index (PEP 503).
+    pub pypi: String,
+    /// Where the index's files are.
+    pub pypi_files: String,
+}
+
+impl Default for PackageUpstreams {
+    fn default() -> Self {
+        Self {
+            npm: "https://registry.npmjs.org/".into(),
+            pypi: "https://pypi.org/simple/".into(),
+            pypi_files: "https://files.pythonhosted.org/".into(),
         }
     }
 }

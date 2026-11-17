@@ -113,6 +113,12 @@ pub struct Hello {
     /// The read-only root it booted, resolved: the target must have the
     /// same.
     pub rootfs: Option<PathBuf>,
+    /// Its package firewall CA, and whether the guest trusts it: the target's
+    /// egress proxy goes on with the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_ca: Option<String>,
+    #[serde(default)]
+    pub egress_trusted: bool,
 }
 
 /// What goes over the stream.
@@ -607,6 +613,8 @@ async fn send_inner(
         disk_bytes: std::fs::metadata(m.disk())?.len(),
         dir: m.dir().to_owned(),
         rootfs,
+        egress_ca: record.egress_ca.clone(),
+        egress_trusted: record.egress_trusted,
     };
     let stream = tokio::select! {
         s = dialer.dial(out, m.id, &hello) => s?,
@@ -1002,6 +1010,8 @@ pub async fn prepare(
             r.tap = Some(hello.tap.clone());
             r.booted = None;
             r.session = None;
+            r.egress_ca = hello.egress_ca.clone();
+            r.egress_trusted = hello.egress_trusted;
         })?;
         let owner = mgr.prepare_dir(&m)?;
         let disk = m.disk();

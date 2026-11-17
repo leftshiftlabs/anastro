@@ -923,6 +923,40 @@ in
       };
     };
 
+    # The machines' egress proxy and package firewall (docs/package-firewall.md),
+    # beside the host agent on a worker with [machines.package_firewall] on
+    # (machined starts it). Its own unit, so a host agent restart leaves
+    # machines' connections be. Root without capabilities: it reads what the
+    # host agent writes in its state directory (the machines and their CAs,
+    # root's alone) and listens on the bridge's address, which the host agent
+    # makes.
+    systemd.services.anastro-egress = {
+      description = "Anastro egress proxy";
+      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      environment.RUST_LOG = "info";
+      serviceConfig = hardening // {
+        ExecStart = "${anastrod} egress";
+        EnvironmentFile = "${runDir}/egress.env";
+        Restart = "always";
+        RestartSec = 2;
+        # Two per machine connection.
+        LimitNOFILE = 1048576;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+        ];
+      };
+    };
+
     # §13.2: the DWFS runner beside the host agent, on a worker with the
     # filesystem on (machined starts it). Root, for FUSE mounts, in the host's
     # mount namespace: virtiofsd shares the mounts from there, so nothing that

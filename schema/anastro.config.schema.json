@@ -153,6 +153,17 @@
           "trusted_public_keys": [
             "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
           ]
+        },
+        "package_firewall": {
+          "enabled": true,
+          "cooldown": "1d",
+          "cooldown_exempt": [],
+          "fail_closed": false,
+          "upstream": {
+            "npm": "https://registry.npmjs.org/",
+            "pypi": "https://pypi.org/simple/",
+            "pypi_files": "https://files.pythonhosted.org/"
+          }
         }
       }
     },
@@ -1096,6 +1107,20 @@
               "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
             ]
           }
+        },
+        "package_firewall": {
+          "$ref": "#/$defs/PackageFirewall",
+          "default": {
+            "enabled": true,
+            "cooldown": "1d",
+            "cooldown_exempt": [],
+            "fail_closed": false,
+            "upstream": {
+              "npm": "https://registry.npmjs.org/",
+              "pypi": "https://pypi.org/simple/",
+              "pypi_files": "https://files.pythonhosted.org/"
+            }
+          }
         }
       },
       "additionalProperties": false,
@@ -1193,6 +1218,64 @@
         "substituters",
         "trusted_public_keys"
       ]
+    },
+    "PackageFirewall": {
+      "description": "The package firewall (`docs/package-firewall.md`): on Linux workers,\nmachines' web connections go through each host's egress proxy, which\ndecrypts and checks those to the public npm and PyPI registries. Versions\nOSV reports as malware are left out of metadata and refused as downloads,\nand versions newer than `cooldown` are left out of metadata. A machine\nwhose env sets `ANASTRO_PACKAGE_FIREWALL=off` is passed through.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "cooldown": {
+          "description": "Versions published less than this long ago are left out of\nmetadata, so installs pick the release before. `0s`: no cooldown.",
+          "type": "string",
+          "default": "1d"
+        },
+        "cooldown_exempt": {
+          "description": "Package names the cooldown doesn't hold back. A trailing `*` matches\nany rest: `@myorg/*`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "fail_closed": {
+          "description": "When OSV can't be reached: refuse what can't be checked (`503`)\nrather than allow it and log.",
+          "type": "boolean",
+          "default": false
+        },
+        "upstream": {
+          "$ref": "#/$defs/PackageUpstreams",
+          "default": {
+            "npm": "https://registry.npmjs.org/",
+            "pypi": "https://pypi.org/simple/",
+            "pypi_files": "https://files.pythonhosted.org/"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PackageUpstreams": {
+      "description": "Where the firewall fetches from: the public registries, or a commercial\nor self-hosted firewall in front of them (Socket, Endor, JFrog, Nexus,\n...). Each is an http(s) URL ending in `/`. The firewall's own checks\nstill run in front of it.",
+      "type": "object",
+      "properties": {
+        "npm": {
+          "type": "string",
+          "default": "https://registry.npmjs.org/"
+        },
+        "pypi": {
+          "description": "The simple index (PEP 503).",
+          "type": "string",
+          "default": "https://pypi.org/simple/"
+        },
+        "pypi_files": {
+          "description": "Where the index's files are.",
+          "type": "string",
+          "default": "https://files.pythonhosted.org/"
+        }
+      },
+      "additionalProperties": false
     },
     "Inference": {
       "type": "object",

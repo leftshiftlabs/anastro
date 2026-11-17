@@ -224,6 +224,16 @@ pub struct Args {
     #[arg(long)]
     pub no_network: bool,
 
+    /// `[machines.package_firewall] enabled`: machines' web connections go
+    /// through the egress proxy (`anastrod egress`), which checks the package
+    /// registries'. Linux only.
+    #[arg(long, env = "ANASTRO_PACKAGE_FIREWALL", default_value_t = false, action = clap::ArgAction::Set)]
+    pub package_firewall: bool,
+
+    /// Where the egress proxy listens, on the host's address on the bridge.
+    #[arg(long, env = "ANASTRO_EGRESS_PORT", default_value_t = anastro_egress::PORT)]
+    pub egress_port: u16,
+
     /// `node.worker.max_cpu`: a share (`50%`) or a count.
     #[arg(long, env = "ANASTRO_MAX_CPU")]
     pub max_cpu: Option<String>,
@@ -332,6 +342,10 @@ mod runtime {
             dns: args.dns.clone(),
             deny: deny.clone(),
             tap_user: args.vm_user.clone(),
+            egress: args.package_firewall.then(|| net::Egress {
+                port: args.egress_port,
+                machines: args.state_dir.join("egress.json"),
+            }),
         });
         let capacity = inventory::capacity(
             &args.vm_dir,

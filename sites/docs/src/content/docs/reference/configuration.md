@@ -267,6 +267,27 @@ Where host agents fetch machines' Nix environments from. Hosts build nothing: an
 | `substituters` | array of string | `["https://cache.nixos.org"]` |  |
 | `trusted_public_keys` | array of string | `["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]` |  |
 
+## [machines.package_firewall]
+
+The package firewall (`docs/package-firewall.md`): on Linux workers, machines' web connections go through each host's egress proxy, which decrypts and checks those to the public npm and PyPI registries. Versions OSV reports as malware are left out of metadata and refused as downloads, and versions newer than `cooldown` are left out of metadata. A machine whose env sets `ANASTRO_PACKAGE_FIREWALL=off` is passed through.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` |  |
+| `cooldown` | string | `"1d"` | Versions published less than this long ago are left out of metadata, so installs pick the release before. `0s`: no cooldown. |
+| `cooldown_exempt` | array of string | `[]` | Package names the cooldown doesn't hold back. A trailing `*` matches any rest: `@myorg/*`. |
+| `fail_closed` | boolean | `false` | When OSV can't be reached: refuse what can't be checked (`503`) rather than allow it and log. |
+
+## [machines.package_firewall.upstream]
+
+Where the firewall fetches from: the public registries, or a commercial or self-hosted firewall in front of them (Socket, Endor, JFrog, Nexus,...). Each is an http(s) URL ending in `/`. The firewall's own checks still run in front of it.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `npm` | string | `"https://registry.npmjs.org/"` |  |
+| `pypi` | string | `"https://pypi.org/simple/"` | The simple index (PEP 503). |
+| `pypi_files` | string | `"https://files.pythonhosted.org/"` | Where the index's files are. |
+
 ## [inference]
 
 | Key | Type | Default | Description |

@@ -3021,6 +3021,7 @@ mod tests {
             apid_control: root.join("apid-control"),
             meminfo: root.join("meminfo"),
             dwfsd: false,
+            egress: false,
             patroni_watchdog: false,
         }
     }

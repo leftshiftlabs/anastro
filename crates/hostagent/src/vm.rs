@@ -161,7 +161,19 @@ pub(crate) struct Record {
     /// `saved/` rather than booting it.
     #[serde(default)]
     pub(crate) saved: Option<Saved>,
+    /// Its own CA for the package firewall (`docs/package-firewall.md`):
+    /// certificate then key, PEM. Made the first time it boots with the
+    /// egress proxy on, and kept, live moves included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) egress_ca: Option<String>,
+    /// The running VM was booted trusting it.
+    #[serde(default)]
+    pub(crate) egress_trusted: bool,
 }
+
+/// A machine whose env sets this to `off` has its registry connections
+/// passed through unchecked, like any other.
+pub const PACKAGE_FIREWALL_ENV: &str = "ANASTRO_PACKAGE_FIREWALL";
 
 /// What a saved VM was, to restore it only into what it left.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -649,6 +661,8 @@ impl Manager {
                         incoming: d.incoming.clone(),
                         moved_out: None,
                         saved: None,
+                        egress_ca: None,
+                        egress_trusted: false,
                     };
                     let dir = self
                         .settings
@@ -1301,6 +1315,12 @@ impl Manager {
         if let Some((uid, gid)) = owner {
             std::os::unix::fs::chown(&disk, Some(uid), Some(gid))?;
         }
+        // A VM booted now trusts its CA if the proxy is on; one restored
+        // goes on as it was.
+        if record.saved.is_none() {
+            self.trust_egress(m)?;
+        }
+        let record = &m.record();
         let port = self.plug(m).await?;
         self.start_virtiofsd(m, &workspace).await?;
         let mut api = self.start_vmm(m).await?;
@@ -1317,12 +1337,15 @@ impl Manager {
                     let _ = api.shutdown_vmm().await;
                     let _ = self.supervisor.stop(&m.vm_unit()).await;
                     api = self.start_vmm(m).await?;
+                    self.trust_egress(m)?;
+                    self.firewall().await?;
                     false
                 }
             },
             None => false,
         };
         if !restored {
+            let record = &m.record();
             api.create(&self.vm_config(m, record, &guest, port.as_ref()))
                 .await?;
             api.boot().await?;
@@ -1599,6 +1622,17 @@ impl Manager {
             cmdline.push(' ');
             cmdline.push_str(&net.cmdline(port, &hostname(&record.spec.name)));
         }
+        // The guest's init adds it to the system's trusted certificates.
+        if record.egress_trusted
+            && let Some(der) = record
+                .egress_ca
+                .as_deref()
+                .and_then(|pem| anastro_egress::ca::certificate(pem).ok())
+        {
+            use base64::Engine;
+            cmdline.push_str(" anastro.ca=");
+            cmdline.push_str(&base64::engine::general_purpose::STANDARD.encode(der));
+        }
         let off = || ch::Console {
             mode: "Off".into(),
             file: None,
@@ -1858,20 +1892,63 @@ impl Manager {
         self.machines.lock().expect("machines").remove(&m.id);
     }
 
-    /// The machines' firewall, for the taps that are up.
+    /// Whether the VM about to boot trusts its CA: with the egress proxy on,
+    /// it does, and gets one if it has none.
+    pub(crate) fn trust_egress(&self, m: &Machine) -> anyhow::Result<()> {
+        let on = self
+            .settings
+            .net
+            .as_ref()
+            .is_some_and(|n| n.egress.is_some());
+        let ca = match (on, m.record().egress_ca) {
+            (true, None) => Some(anastro_egress::ca::generate().context("its egress CA")?),
+            (_, ca) => ca,
+        };
+        m.update(|r| {
+            r.egress_ca = ca;
+            r.egress_trusted = on;
+        })
+    }
+
+    /// The machines' firewall, for the taps that are up, and what the egress
+    /// proxy is told of them.
     pub(crate) async fn firewall(&self) -> anyhow::Result<()> {
         let Some(net) = &self.settings.net else {
             return Ok(());
         };
         let _lock = self.net_lock.lock().await;
-        let ports: Vec<Port> = {
+        let (ports, egress): (Vec<Port>, Vec<anastro_egress::Machine>) = {
             let machines = self.machines.lock().expect("machines");
-            machines
+            let tapped: Vec<_> = machines
                 .values()
                 .filter(|m| m.tapped.load(Ordering::Relaxed))
-                .filter_map(|m| m.port(net))
-                .collect()
+                .filter_map(|m| Some((m, m.port(net)?)))
+                .collect();
+            let egress = tapped
+                .iter()
+                .map(|(m, port)| {
+                    let r = m.record();
+                    let off = r
+                        .spec
+                        .env
+                        .get(PACKAGE_FIREWALL_ENV)
+                        .is_some_and(|v| v.eq_ignore_ascii_case("off"));
+                    anastro_egress::Machine {
+                        id: m.id,
+                        ip: port.ip,
+                        ca: r.egress_ca.filter(|_| r.egress_trusted && !off),
+                    }
+                })
+                .collect();
+            (tapped.into_iter().map(|(_, p)| p).collect(), egress)
         };
+        if let Some(e) = &net.egress {
+            let mut egress = egress;
+            egress.sort_by_key(|m| m.ip);
+            let json = serde_json::to_vec(&anastro_egress::Machines { machines: egress })?;
+            anastro_iroh_transport::write_atomic(&e.machines, &json, 0o600)
+                .context("telling the egress proxy of the machines")?;
+        }
         #[cfg(target_os = "linux")]
         {
             let routed = net.routes().await.context("reading the host's routes")?;
@@ -2189,6 +2266,17 @@ pub mod tests {
         dwfsd: Option<Dwfsd>,
         nix: Option<Arc<crate::envs::NixEnvs>>,
     ) -> Arc<Manager> {
+        open_networked(dir, image, vmm, dwfsd, nix, None).await
+    }
+
+    pub async fn open_networked(
+        dir: &Path,
+        image: &Path,
+        vmm: &Arc<fake::Vmm>,
+        dwfsd: Option<Dwfsd>,
+        nix: Option<Arc<crate::envs::NixEnvs>>,
+        net: Option<Network>,
+    ) -> Arc<Manager> {
         let image = image.to_owned();
         std::fs::create_dir_all(&image).unwrap();
         std::fs::write(image.join("kernel"), "").unwrap();
@@ -2206,7 +2294,7 @@ pub mod tests {
                 virtiofsd: "virtiofsd".into(),
                 virtiofsd_sandbox: "none".into(),
                 vm_user: None,
-                net: None,
+                net,
                 capacity: Resources {
                     cpus: 8,
                     memory_bytes: 16 << 30,
@@ -2238,6 +2326,75 @@ pub mod tests {
 
     fn state(seen: &[ObservedMachine], id: Uuid) -> Option<ObservedState> {
         seen.iter().find(|m| m.machine_id == id).map(|m| m.state)
+    }
+
+    /// With the egress proxy on, a machine boots trusting a CA of its own,
+    /// which the proxy is told of; one whose env turns the firewall off is
+    /// listed without it. Not on Linux, where plugging a machine in makes a
+    /// real tap.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn machines_boot_trusting_their_own_ca() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vmm = Arc::new(fake::Vmm::default());
+        let list = dir.path().join("egress.json");
+        let net = Network {
+            bridge: "anbr0".into(),
+            cidr: "10.213.0.0/16".parse().unwrap(),
+            dns: Vec::new(),
+            deny: Vec::new(),
+            tap_user: None,
+            egress: Some(crate::net::Egress {
+                port: anastro_egress::PORT,
+                machines: list.clone(),
+            }),
+        };
+        let manager = open_networked(
+            dir.path(),
+            &dir.path().join("image"),
+            &vmm,
+            None,
+            None,
+            Some(net),
+        )
+        .await;
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut off = spec("off");
+        off.env.insert(PACKAGE_FIREWALL_ENV.into(), "off".into());
+        let run = [
+            desired(a, 1, DesiredState::Running, spec("on")),
+            desired(b, 1, DesiredState::Running, off),
+        ];
+        until(&manager, &run, |s| {
+            s.len() == 2 && s.iter().all(|m| m.state == ObservedState::Running)
+        })
+        .await;
+        let cmdline = |id: Uuid| {
+            vmm.vms.lock().unwrap()[&format!("anastro-vm-{id}")]
+                .lock()
+                .unwrap()
+                .config
+                .clone()
+                .unwrap()
+                .payload
+                .cmdline
+        };
+        let ca = |id: Uuid| manager.get(id).unwrap().record().egress_ca.unwrap();
+        let (ca_a, ca_b) = (ca(a), ca(b));
+        assert_ne!(ca_a, ca_b, "each its own");
+        use base64::Engine;
+        let der = |pem: &str| {
+            base64::engine::general_purpose::STANDARD
+                .encode(anastro_egress::ca::certificate(pem).unwrap())
+        };
+        assert!(cmdline(a).contains(&format!(" anastro.ca={}", der(&ca_a))));
+        assert!(cmdline(b).contains(&format!(" anastro.ca={}", der(&ca_b))));
+        let told: anastro_egress::Machines =
+            serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        let entry = |id: Uuid| told.machines.iter().find(|m| m.id == id).unwrap().clone();
+        assert_eq!(entry(a).ca.as_deref(), Some(ca_a.as_str()));
+        assert_eq!(entry(b).ca, None, "the firewall is off for it");
+        assert_ne!(entry(a).ip, entry(b).ip);
     }
 
     #[tokio::test]

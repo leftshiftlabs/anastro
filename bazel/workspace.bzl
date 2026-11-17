@@ -88,6 +88,7 @@ CRATES = {
             "//crates/db:anastro_db",
             "//crates/dwfs-control:dwfs_control",
             "//crates/dwfsd:anastro_dwfsd",
+            "//crates/egress:anastro_egress",
             "//crates/hardware:anastro_hardware",
             "//crates/hostagent:anastro_hostagent",
             "//crates/inference:anastro_inference",
@@ -339,6 +340,22 @@ CRATES = {
         },
         "version": "0.1.0"
     },
+    "crates/egress": {
+        "bins": {},
+        "build_script": None,
+        "declared_features": [],
+        "deps": [],
+        "dev_deps": [],
+        "edition": "2024",
+        "examples": {},
+        "features": [],
+        "lib": "anastro_egress",
+        "lib_root": "src/lib.rs",
+        "license": "Apache-2.0",
+        "name": "anastro-egress",
+        "tests": {},
+        "version": "0.1.0"
+    },
     "crates/fakehost": {
         "bins": {},
         "build_script": None,
@@ -421,6 +438,7 @@ CRATES = {
         "deps": [
             "//crates/agent-proto:anastro_agent_proto",
             "//crates/api-types:anastro_api_types",
+            "//crates/egress:anastro_egress",
             "//crates/hardware:anastro_hardware",
             "//crates/iroh-transport:anastro_iroh_transport"
         ],

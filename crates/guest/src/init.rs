@@ -7,9 +7,11 @@
 //! orphans.
 //!
 //! Kernel command line: `anastro.disk=<dev>` (default `/dev/vdb`),
-//! `anastro.hostname=<name>`, `anastro.dns=<ip>[,<ip>...]`. The network is the
-//! kernel's own `ip=` configuration, which also brings up `lo`: without it,
-//! not even that is up.
+//! `anastro.hostname=<name>`, `anastro.dns=<ip>[,<ip>...]`, and
+//! `anastro.ca=<base64 DER>`, the machine's package firewall CA, which init
+//! adds to the system's trusted certificates (`docs/package-firewall.md`).
+//! The network is the kernel's own `ip=` configuration, which also brings up
+//! `lo`: without it, not even that is up.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsString};
@@ -124,6 +126,9 @@ fn setup() -> anyhow::Result<()> {
             .map(|ip| format!("nameserver {ip}\n"))
             .collect();
         let _ = fs::write("/etc/resolv.conf", conf);
+    }
+    if let Err(e) = trust_egress_ca(cmdline.get("anastro.ca").map(String::as_str)) {
+        log(format!("init: the package firewall's CA: {e:#}"));
     }
 
     if let Err(e) = register_image() {
@@ -713,6 +718,47 @@ fn cmdline() -> anyhow::Result<HashMap<String, String>> {
         .collect())
 }
 
+/// The trusted certificates everything reads (`SSL_CERT_FILE`,
+/// `NODE_EXTRA_CA_CERTS`, ...): in the image, a link to its CA bundle.
+const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+const IMAGE_CA_BUNDLE: &str = "/nix/var/nix/gcroots/cacert/etc/ssl/certs/ca-bundle.crt";
+
+/// `base` with `der` appended, PEM.
+fn with_ca(base: &str, der: &[u8]) -> String {
+    let b64 = data_encoding::BASE64.encode(der);
+    let mut out = base.trim_end().to_owned();
+    out.push_str(
+        "\n\n# Anastro package firewall (this machine's own)\n-----BEGIN CERTIFICATE-----\n",
+    );
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// The machine's CA added to the image's trusted certificates, or, without
+/// one, the image's again (a boot before may have added one).
+fn trust_egress_ca(ca: Option<&str>) -> anyhow::Result<()> {
+    let base = Path::new(IMAGE_CA_BUNDLE);
+    let Some(ca) = ca else {
+        if fs::symlink_metadata(CA_BUNDLE).is_ok_and(|m| m.is_file()) && base.exists() {
+            fs::remove_file(CA_BUNDLE)?;
+            symlink(IMAGE_CA_BUNDLE, CA_BUNDLE)?;
+        }
+        return Ok(());
+    };
+    let der = data_encoding::BASE64
+        .decode(ca.as_bytes())
+        .context("anastro.ca: not base64")?;
+    let bundle = fs::read_to_string(base).with_context(|| format!("reading {IMAGE_CA_BUNDLE}"))?;
+    let tmp = format!("{CA_BUNDLE}.tmp");
+    fs::write(&tmp, with_ca(&bundle, &der))?;
+    fs::rename(&tmp, CA_BUNDLE)?;
+    Ok(())
+}
+
 /// Makes `/` an overlay of the image's root, and moves into it.
 fn overlay_root(cmdline: &HashMap<String, String>) -> anyhow::Result<()> {
     let disk = cmdline
@@ -808,6 +854,30 @@ fn is_ext4(dev: &str) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ca_goes_after_the_images() {
+        let bundle = with_ca(
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            &[1u8; 100],
+        );
+        assert!(bundle.starts_with(
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n\n# Anastro"
+        ));
+        let ours = bundle
+            .rsplit("-----BEGIN CERTIFICATE-----\n")
+            .next()
+            .unwrap();
+        let b64: String = ours
+            .lines()
+            .take_while(|l| !l.starts_with("-----"))
+            .collect();
+        assert_eq!(
+            data_encoding::BASE64.decode(b64.as_bytes()).unwrap(),
+            [1u8; 100]
+        );
+        assert!(ours.lines().all(|l| l.len() <= 64));
+    }
 
     const LIVE_ID: &str = "LIVE_ID";
 

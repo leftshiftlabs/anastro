@@ -482,8 +482,43 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
         ("machines.history.keep_age", &cfg.machines.history.keep_age),
         ("machines.drain.max_pause", &cfg.machines.drain.max_pause),
         ("machines.drain.timeout", &cfg.machines.drain.timeout),
+        (
+            "machines.package_firewall.cooldown",
+            &cfg.machines.package_firewall.cooldown,
+        ),
     ] {
         duration(path, value, &mut err);
+    }
+    let up = &cfg.machines.package_firewall.upstream;
+    for (path, url) in [
+        ("machines.package_firewall.upstream.npm", &up.npm),
+        ("machines.package_firewall.upstream.pypi", &up.pypi),
+        (
+            "machines.package_firewall.upstream.pypi_files",
+            &up.pypi_files,
+        ),
+    ] {
+        let host = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .and_then(|r| r.split('/').next())
+            .unwrap_or("");
+        if host.is_empty() || !url.ends_with('/') || url.contains(char::is_whitespace) {
+            err(
+                path,
+                format!(
+                    "{url:?} must be an http(s) URL ending in /, e.g. https://registry.npmjs.org/"
+                ),
+            );
+        }
+    }
+    for e in &cfg.machines.package_firewall.cooldown_exempt {
+        if e.trim().is_empty() || e.contains(',') || e[..e.len().saturating_sub(1)].contains('*') {
+            err(
+                "machines.package_firewall.cooldown_exempt",
+                format!("{e:?}: a package name, or a prefix ending in *"),
+            );
+        }
     }
 
     let download = &cfg.upgrade.download;
