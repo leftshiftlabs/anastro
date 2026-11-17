@@ -158,3 +158,23 @@ test("a thread's menu adds it to a board", async () => {
   await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/cards")).toHaveLength(1));
   expect(api.find("POST", "/v1/projects/p1/boards/b1/cards")[0].body).toEqual({ thread: "t1", column: "c1" });
 });
+
+test("⌘K opens a project's boards and makes new ones", async () => {
+  const api = setup({ "POST /v1/projects/:project/boards": detail() });
+  const { router } = renderApp("/projects/p1");
+  await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.keyDown(document.body, { key: "k", code: "KeyK", ctrlKey: true });
+  const dialog = await screen.findByRole("dialog", { name: "Command palette" });
+  const query = within(dialog).getByRole("combobox");
+  fireEvent.change(query, { target: { value: "release" } });
+  fireEvent.click(await within(dialog).findByRole("option", { name: /Release/ }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p1/boards/b1"));
+
+  fireEvent.keyDown(document.body, { key: "k", code: "KeyK", ctrlKey: true });
+  const again = await screen.findByRole("dialog", { name: "Command palette" });
+  fireEvent.click(await within(again).findByRole("option", { name: /New board/ }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "Board name" }), { target: { value: "Bugs" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create board" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards")).toHaveLength(1));
+  expect(api.find("POST", "/v1/projects/p1/boards")[0].body).toEqual({ name: "Bugs", template: "simple" });
+});
