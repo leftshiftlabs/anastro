@@ -17,6 +17,34 @@ pub enum AssistantStatus {
     Working,
     /// Its person paused it.
     Paused,
+    /// It used its daily budget: background runs wait for tomorrow (§6.7).
+    OverBudget,
+    /// Its model is no longer served: background runs wait for another (§6.8).
+    ModelUnavailable,
+}
+
+/// What an action class's calls do (§6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Rule {
+    /// Go ahead.
+    Act,
+    /// Go ahead once the reviewer model approves.
+    Review,
+    /// Ask the person first.
+    Ask,
+}
+
+/// The classes of what the assistant's tools do (§6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionClass {
+    Read,
+    #[serde(rename = "self")]
+    Own,
+    Delegate,
+    Outward,
+    Destructive,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -43,6 +71,27 @@ pub struct Assistant {
     pub home_thread: Option<Uuid>,
     /// The run at work, if any.
     pub active_run: Option<Uuid>,
+    pub effort: Option<String>,
+    pub fast: bool,
+    pub run_effort: Option<String>,
+    pub run_fast: bool,
+    /// Auto-review's model; the org's default when unset.
+    pub review_model: Option<String>,
+    /// `HH:MM-HH:MM` in its timezone: when connector check-ins run.
+    pub working_hours: String,
+    /// `weekdays` or `daily`.
+    pub working_days: String,
+    /// `HH:MM-HH:MM`: timers and notices wait them out, but for `high` ones.
+    pub quiet_hours: Option<String>,
+    /// Whether `high` notices break quiet hours.
+    pub quiet_high: bool,
+    /// Model tokens a day across its chat and runs.
+    pub daily_budget: i64,
+    /// Of which used today, in its timezone.
+    pub used_today: i64,
+    /// Your rules by class, over the defaults; and by tool, over those.
+    pub class_rules: std::collections::BTreeMap<String, Rule>,
+    pub tool_rules: std::collections::BTreeMap<String, Rule>,
     /// Notices you haven't read.
     pub unread: i64,
     /// Of those, the ones that need you: approvals, questions and `high` ones.
@@ -86,6 +135,23 @@ pub struct UpdateAssistant {
     pub paused_until: Option<OffsetDateTime>,
     #[serde(default)]
     pub resume: bool,
+    /// Empty to clear.
+    pub effort: Option<String>,
+    pub fast: Option<bool>,
+    /// Empty to clear.
+    pub run_effort: Option<String>,
+    pub run_fast: Option<bool>,
+    /// Empty to clear.
+    pub review_model: Option<String>,
+    pub working_hours: Option<String>,
+    pub working_days: Option<String>,
+    /// Empty to clear.
+    pub quiet_hours: Option<String>,
+    pub quiet_high: Option<bool>,
+    pub daily_budget: Option<i64>,
+    /// The whole map: a class's rule, `destructive` never `act`.
+    pub class_rules: Option<std::collections::BTreeMap<String, Rule>>,
+    pub tool_rules: Option<std::collections::BTreeMap<String, Rule>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -344,4 +410,179 @@ pub struct DelegateThread {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct DelegateMessage {
     pub message: String,
+    /// `queue` (the default) waits for its current work; `next_round` and
+    /// `interrupt` steer it.
+    pub mode: Option<crate::threads::SteerMode>,
+}
+
+/// A pre-approval its person confirmed for a follow-up (§6.4).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Grant {
+    pub id: Uuid,
+    /// `create_thread`, `send_message`, `steer_thread`.
+    pub actions: Vec<String>,
+    /// `thread:<id>`, `pr:<repo>#<n>`, `project:<id>`.
+    pub subjects: Vec<String>,
+    /// What the person asked, quoted.
+    pub request: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub confirmed_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RequestGrant {
+    pub actions: Vec<String>,
+    pub subjects: Vec<String>,
+    /// The person's words, quoted.
+    pub request: String,
+    /// How long it lasts, at most 14.
+    pub days: Option<i64>,
+}
+
+/// A follow-up on an event rather than a time (§4.4).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Watch {
+    pub id: Uuid,
+    /// `thread:<id>` or `pr:<repo>#<n>`.
+    pub subject: String,
+    /// `finished`, `failed`, `waiting`, `review`, `comment`, `checks`, `merged`, `closed`; any when empty.
+    pub events: Vec<String>,
+    pub note: String,
+    pub grant: Option<Uuid>,
+    /// Its deadline timer, if it has one.
+    pub deadline: Option<Uuid>,
+    pub created_by: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub until: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SetWatch {
+    pub subject: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    pub note: String,
+    /// At most 14.
+    pub days: Option<i64>,
+    /// A confirmed grant the runs it wakes may act on.
+    pub grant: Option<Uuid>,
+    /// If nothing happens by then, a follow-up fires with this note.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub deadline: Option<OffsetDateTime>,
+    pub deadline_note: Option<String>,
+}
+
+/// A change the assistant proposes to what only its person writes (D4).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Proposal {
+    pub id: Uuid,
+    pub path: String,
+    pub content: String,
+    /// What it has now.
+    pub current: String,
+    pub reason: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// `accepted` or `rejected`, once decided.
+    pub decision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Propose {
+    pub content: String,
+    pub reason: String,
+}
+
+/// What a tool call of the assistant's may do, and why (§6.3, §6.4).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GateRequest {
+    pub tool: String,
+    /// What it does, in a line.
+    pub summary: String,
+    #[schema(value_type = Object)]
+    pub args: serde_json::Value,
+    /// Its description, for the reviewer.
+    #[serde(default)]
+    pub description: String,
+    /// `thread:<id>` it acts on, if any.
+    pub subject: Option<String>,
+    /// An MCP tool's annotations.
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub destructive: bool,
+    /// Not an MCP tool but one of the assistant's own: its class.
+    pub class: Option<ActionClass>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GateVerdict {
+    /// Go ahead.
+    Act,
+    /// Ask the person.
+    Ask,
+    /// Don't: `reason` says why.
+    Deny,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Gate {
+    pub verdict: GateVerdict,
+    pub class: ActionClass,
+    /// The reviewer's, or why it asks.
+    pub reason: Option<String>,
+    /// Whether the reviewer approved it.
+    pub reviewed: bool,
+}
+
+/// One of auto-review's verdicts.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Review {
+    pub id: Uuid,
+    pub thread: Option<Uuid>,
+    pub tool: String,
+    pub summary: String,
+    /// `approve`, `deny` or `escalate`.
+    pub verdict: String,
+    pub reason: String,
+    pub model: Option<String>,
+    /// `overruled` or `flagged`, if the person disagreed.
+    pub outcome: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+/// What auto-review has done lately, to tune it by.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ReviewCounts {
+    pub approved: i64,
+    pub denied: i64,
+    pub escalated: i64,
+    /// Escalations the person approved anyway.
+    pub overruled: i64,
+    /// Approvals the person said it shouldn't have made.
+    pub flagged: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Reviews {
+    pub counts: ReviewCounts,
+    pub recent: Vec<Review>,
+}
+
+/// What the assistant's event stream sends.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AssistantEvent {
+    /// A notice that may go out now: OS notifications show it.
+    Notice { notice: Notice },
+    /// Its status changed.
+    Status { assistant: Box<Assistant> },
 }

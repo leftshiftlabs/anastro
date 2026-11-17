@@ -1571,7 +1571,7 @@ async fn send_message(
 ) -> Result<Json<Submitted>, ApiError> {
     let (t, user) = thread_for(&state, &principal, id).await?;
     refuse(&t, "message")?;
-    let message = Message {
+    let mut message = Message {
         text: req.message,
         attachments: attachments(req.attachments)?,
         model: model_name(req.model)?,
@@ -1581,6 +1581,9 @@ async fn send_message(
         request_id: req.request_id,
         sent_by: format!("user:{user}"),
     };
+    if t.kind == "assistant_home" {
+        super::assistant::home_message(&state, id, &mut message).await?;
+    }
     submit(&state, id, message, SteerMode::Queue).await
 }
 
@@ -1613,7 +1616,7 @@ async fn steer_thread(
 ) -> Result<Json<Submitted>, ApiError> {
     let (t, user) = thread_for(&state, &principal, id).await?;
     refuse(&t, "message")?;
-    let message = Message {
+    let mut message = Message {
         text: req.message,
         attachments: attachments(req.attachments)?,
         model: model_name(req.model)?,
@@ -1623,6 +1626,9 @@ async fn steer_thread(
         request_id: req.request_id,
         sent_by: format!("user:{user}"),
     };
+    if t.kind == "assistant_home" {
+        super::assistant::home_message(&state, id, &mut message).await?;
+    }
     submit(&state, id, message, req.mode).await
 }
 
@@ -1851,7 +1857,31 @@ async fn decide_approval(
 ) -> Result<Json<Approval>, ApiError> {
     let (t, user) = thread_for(&state, &principal, id).await?;
     let sidecar = sidecar(&state)?;
-    if req.remember {
+    // The assistant's threads go by its own rules (docs/assistant.md §6.3):
+    // "always allow" sets the tool to act, and an approved escalation
+    // overrules its reviewer.
+    if t.kind != "thread" {
+        let tool = sidecar
+            .client
+            .thread_state(&id)
+            .await
+            .ok()
+            .and_then(|live| {
+                live.pending_approvals
+                    .into_iter()
+                    .find(|a| a.id == approval_id)
+                    .map(|a| a.tool)
+            });
+        super::assistant_gate::decided(
+            &state,
+            id,
+            tool.as_deref(),
+            matches!(req.decision, Decision::Approve),
+            req.remember,
+        )
+        .await?;
+    }
+    if req.remember && t.kind == "thread" {
         if !access.has("project:owner") {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,

@@ -1045,7 +1045,20 @@ pub(crate) async fn sample(
     prompt: &str,
     max_tokens: u64,
 ) -> Result<(String, String), Refused> {
-    let s = serving(inf, db, on.org, None).await?.ok_or_else(|| {
+    sample_with(inf, db, on, None, system, prompt, max_tokens).await
+}
+
+/// `sample`, on `model` when given (and the org serves it), else the org's default.
+pub(crate) async fn sample_with(
+    inf: &Inference,
+    db: &Db,
+    on: OnBehalf,
+    model: Option<&str>,
+    system: &str,
+    prompt: &str,
+    max_tokens: u64,
+) -> Result<(String, String), Refused> {
+    let s = serving(inf, db, on.org, model).await?.ok_or_else(|| {
         Refused::new(
             StatusCode::NOT_FOUND,
             "no_account",

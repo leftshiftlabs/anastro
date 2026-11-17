@@ -321,6 +321,272 @@
         ]
       }
     },
+    "/v1/assistant/events": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Its notices as they may go out, and its status as it changes: what the\ndesktop app shows as OS notifications, and the web app follows.",
+        "operationId": "assistant_events",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`notice` and `status` events as SSE"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/gate": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Before one of its tool calls that isn't plainly its own business: act,\nask its person, or don't (§6.3). A `review` rule asks the reviewer model.",
+        "operationId": "assistant_gate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Gate"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/grants": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Its grants: waiting for its person, live, and recently ended.",
+        "operationId": "list_assistant_grants",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Grant"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Ask its person to pre-approve a follow-up (§6.4): what it may do, on\nwhat, in their words. It's a notice they confirm or decline.",
+        "operationId": "request_assistant_grant",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestGrant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Grant"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/grants/{id}": {
+      "delete": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Decline a grant, or revoke one you confirmed: what it allowed asks again.",
+        "operationId": "revoke_assistant_grant",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/grants/{id}/confirm": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Confirm a grant your assistant asked for.",
+        "operationId": "confirm_assistant_grant",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Grant"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/assistant/memory": {
       "get": {
         "tags": [
@@ -899,6 +1165,254 @@
         ]
       }
     },
+    "/v1/assistant/proposals": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "list_assistant_proposals",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Propose a new `instructions.md`: its person writes that file, so the\nassistant only proposes, and they accept or reject the change (D4).",
+        "operationId": "propose_assistant_instructions",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Propose"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/proposals/{id}": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Accept or reject a proposed change to your instructions.",
+        "operationId": "decide_assistant_proposal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideProposal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Proposal"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/reviews": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Auto-review's verdicts of the last 30 days, and its latest ones.",
+        "operationId": "list_assistant_reviews",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Reviews"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/reviews/{id}/flag": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "\"Shouldn't have\": an approval the reviewer made that its person\ndisagrees with, counted against the reviewer and read by the next run.",
+        "operationId": "flag_assistant_review",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/assistant/runs": {
       "get": {
         "tags": [
@@ -1432,6 +1946,160 @@
         },
         "x-roles": [
           "authenticated"
+        ]
+      }
+    },
+    "/v1/assistant/watches": {
+      "get": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "list_assistant_watches",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Watch"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      },
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Wake on an event about a thread or pull request rather than at a time\n(§4.4), with what to do, and a grant if its person confirmed one.",
+        "operationId": "set_assistant_watch",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetWatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Watch"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
+        ]
+      }
+    },
+    "/v1/assistant/watches/{id}": {
+      "delete": {
+        "tags": [
+          "assistant"
+        ],
+        "operationId": "cancel_assistant_watch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated",
+          "thread"
         ]
       }
     },
@@ -15282,6 +15950,17 @@
           "app"
         ]
       },
+      "ActionClass": {
+        "type": "string",
+        "description": "The classes of what the assistant's tools do (§6.3).",
+        "enum": [
+          "read",
+          "self",
+          "delegate",
+          "outward",
+          "destructive"
+        ]
+      },
       "AddMcpServer": {
         "type": "object",
         "description": "`POST /v1/orgs/{org}/mcp-servers`.",
@@ -15561,6 +16240,15 @@
           "projects",
           "nudge_after_secs",
           "batch_window_secs",
+          "fast",
+          "run_fast",
+          "working_hours",
+          "working_days",
+          "quiet_high",
+          "daily_budget",
+          "used_today",
+          "class_rules",
+          "tool_rules",
           "unread",
           "urgent",
           "created_at"
@@ -15579,9 +16267,33 @@
             "format": "int64",
             "description": "How long it waits for related events to arrive together, in seconds."
           },
+          "class_rules": {
+            "type": "object",
+            "description": "Your rules by class, over the defaults; and by tool, over those.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Rule"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "daily_budget": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Model tokens a day across its chat and runs."
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fast": {
+            "type": "boolean"
           },
           "home_thread": {
             "type": [
@@ -15634,6 +16346,33 @@
             },
             "description": "The projects it reads and acts in; its home thread's first."
           },
+          "quiet_high": {
+            "type": "boolean",
+            "description": "Whether `high` notices break quiet hours."
+          },
+          "quiet_hours": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`HH:MM-HH:MM`: timers and notices wait them out, but for `high` ones."
+          },
+          "review_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Auto-review's model; the org's default when unset."
+          },
+          "run_effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_fast": {
+            "type": "boolean"
+          },
           "run_model": {
             "type": [
               "string",
@@ -15648,6 +16387,15 @@
             "type": "string",
             "description": "An IANA name, such as `Europe/Berlin`: timers and hours are in it."
           },
+          "tool_rules": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Rule"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "unread": {
             "type": "integer",
             "format": "int64",
@@ -15658,9 +16406,22 @@
             "format": "int64",
             "description": "Of those, the ones that need you: approvals, questions and `high` ones."
           },
+          "used_today": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Of which used today, in its timezone."
+          },
           "user": {
             "type": "string",
             "format": "uuid"
+          },
+          "working_days": {
+            "type": "string",
+            "description": "`weekdays` or `daily`."
+          },
+          "working_hours": {
+            "type": "string",
+            "description": "`HH:MM-HH:MM` in its timezone: when connector check-ins run."
           }
         }
       },
@@ -15726,7 +16487,9 @@
         "enum": [
           "idle",
           "working",
-          "paused"
+          "paused",
+          "over_budget",
+          "model_unavailable"
         ]
       },
       "AttachMachine": {
@@ -17137,6 +17900,18 @@
           }
         }
       },
+      "DecideProposal": {
+        "type": "object",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "type": "string",
+            "description": "`accept` or `reject`."
+          }
+        }
+      },
       "DecideSave": {
         "type": "object",
         "description": "Approve (optionally renamed, or to another enabled write vault) or reject.",
@@ -17177,6 +17952,17 @@
         "properties": {
           "message": {
             "type": "string"
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SteerMode",
+                "description": "`queue` (the default) waits for its current work; `next_round` and\n`interrupt` steer it."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -18107,6 +18893,91 @@
           }
         }
       },
+      "Gate": {
+        "type": "object",
+        "required": [
+          "verdict",
+          "class",
+          "reviewed"
+        ],
+        "properties": {
+          "class": {
+            "$ref": "#/components/schemas/ActionClass"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reviewer's, or why it asks."
+          },
+          "reviewed": {
+            "type": "boolean",
+            "description": "Whether the reviewer approved it."
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/GateVerdict"
+          }
+        }
+      },
+      "GateRequest": {
+        "type": "object",
+        "description": "What a tool call of the assistant's may do, and why (§6.3, §6.4).",
+        "required": [
+          "tool",
+          "summary",
+          "args"
+        ],
+        "properties": {
+          "args": {
+            "type": "object"
+          },
+          "class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ActionClass",
+                "description": "Not an MCP tool but one of the assistant's own: its class."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": {
+            "type": "string",
+            "description": "Its description, for the reviewer."
+          },
+          "destructive": {
+            "type": "boolean"
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "An MCP tool's annotations."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`thread:<id>` it acts on, if any."
+          },
+          "summary": {
+            "type": "string",
+            "description": "What it does, in a line."
+          },
+          "tool": {
+            "type": "string"
+          }
+        }
+      },
+      "GateVerdict": {
+        "type": "string",
+        "enum": [
+          "act",
+          "ask",
+          "deny"
+        ]
+      },
       "GatewayToken": {
         "type": "object",
         "required": [
@@ -18434,6 +19305,64 @@
           "vendor": {
             "type": "string",
             "description": "`nvidia`, `amd`, `intel`, `apple`, or the PCI vendor ID."
+          }
+        }
+      },
+      "Grant": {
+        "type": "object",
+        "description": "A pre-approval its person confirmed for a follow-up (§6.4).",
+        "required": [
+          "id",
+          "actions",
+          "subjects",
+          "request",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`create_thread`, `send_message`, `steer_thread`."
+          },
+          "confirmed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "request": {
+            "type": "string",
+            "description": "What the person asked, quoted."
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "subjects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`thread:<id>`, `pr:<repo>#<n>`, `project:<id>`."
           }
         }
       },
@@ -21518,6 +22447,63 @@
           }
         }
       },
+      "Proposal": {
+        "type": "object",
+        "description": "A change the assistant proposes to what only its person writes (D4).",
+        "required": [
+          "id",
+          "path",
+          "content",
+          "current",
+          "reason",
+          "created_at"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "current": {
+            "type": "string",
+            "description": "What it has now."
+          },
+          "decision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`accepted` or `rejected`, once decided."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "Propose": {
+        "type": "object",
+        "required": [
+          "content",
+          "reason"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
       "PullRequestActed": {
         "type": "object",
         "description": "What GitHub did, and as whom.",
@@ -22390,6 +23376,40 @@
           }
         }
       },
+      "RequestGrant": {
+        "type": "object",
+        "required": [
+          "actions",
+          "subjects",
+          "request"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long it lasts, at most 14."
+          },
+          "request": {
+            "type": "string",
+            "description": "The person's words, quoted."
+          },
+          "subjects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "RestoreMachine": {
         "type": "object",
         "description": "`POST /v1/machines/{id}/restore` (§14.8).",
@@ -22422,6 +23442,96 @@
           }
         }
       },
+      "Review": {
+        "type": "object",
+        "description": "One of auto-review's verdicts.",
+        "required": [
+          "id",
+          "tool",
+          "summary",
+          "verdict",
+          "reason",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`overruled` or `flagged`, if the person disagreed."
+          },
+          "reason": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string",
+            "description": "`approve`, `deny` or `escalate`."
+          }
+        }
+      },
+      "ReviewCounts": {
+        "type": "object",
+        "description": "What auto-review has done lately, to tune it by.",
+        "required": [
+          "approved",
+          "denied",
+          "escalated",
+          "overruled",
+          "flagged"
+        ],
+        "properties": {
+          "approved": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "denied": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "escalated": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "flagged": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Approvals the person said it shouldn't have made."
+          },
+          "overruled": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Escalations the person approved anyway."
+          }
+        }
+      },
       "ReviewVerdict": {
         "type": "string",
         "enum": [
@@ -22429,6 +23539,24 @@
           "approve",
           "request_changes"
         ]
+      },
+      "Reviews": {
+        "type": "object",
+        "required": [
+          "counts",
+          "recent"
+        ],
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/ReviewCounts"
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Review"
+            }
+          }
+        }
       },
       "Rollback": {
         "type": "object",
@@ -22501,6 +23629,15 @@
             ]
           }
         }
+      },
+      "Rule": {
+        "type": "string",
+        "description": "What an action class's calls do (§6.3).",
+        "enum": [
+          "act",
+          "review",
+          "ask"
+        ]
       },
       "Run": {
         "type": "object",
@@ -23047,6 +24184,57 @@
           "note": {
             "type": "string",
             "description": "What to do when it fires."
+          }
+        }
+      },
+      "SetWatch": {
+        "type": "object",
+        "required": [
+          "subject",
+          "note"
+        ],
+        "properties": {
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "At most 14."
+          },
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "If nothing happens by then, a follow-up fires with this note."
+          },
+          "deadline_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "grant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "A confirmed grant the runs it wakes may act on."
+          },
+          "note": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
           }
         }
       },
@@ -24355,6 +25543,39 @@
             ],
             "format": "int64"
           },
+          "class_rules": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The whole map: a class's rule, `destructive` never `act`.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Rule"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "daily_budget": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty to clear."
+          },
+          "fast": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "model": {
             "type": [
               "string",
@@ -24388,8 +25609,41 @@
             },
             "description": "The whole list; your one-off project stays in it."
           },
+          "quiet_high": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "quiet_hours": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty to clear."
+          },
           "resume": {
             "type": "boolean"
+          },
+          "review_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty to clear."
+          },
+          "run_effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty to clear."
+          },
+          "run_fast": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "run_model": {
             "type": [
@@ -24399,6 +25653,30 @@
             "description": "Empty to clear."
           },
           "timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_rules": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Rule"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "working_days": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "working_hours": {
             "type": [
               "string",
               "null"
@@ -24939,6 +26217,60 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "Watch": {
+        "type": "object",
+        "description": "A follow-up on an event rather than a time (§4.4).",
+        "required": [
+          "id",
+          "subject",
+          "events",
+          "note",
+          "created_by",
+          "until"
+        ],
+        "properties": {
+          "created_by": {
+            "type": "string"
+          },
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Its deadline timer, if it has one."
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`finished`, `failed`, `waiting`, `review`, `comment`, `checks`, `merged`, `closed`; any when empty."
+          },
+          "grant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "note": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string",
+            "description": "`thread:<id>` or `pr:<repo>#<n>`."
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },

@@ -15,7 +15,7 @@ use anastro_api_types::Problem;
 use anastro_api_types::assistant::{
     Assistant, AssistantContext, AssistantStatus, DelegateMessage, DelegateThread, EditMemory,
     EnableAssistant, Feedback, InboxItem, MemoryEntry, MemoryFile, MemoryQuery, MemoryRevision,
-    Notice, NoticeFeedback, NoticeKind, Notify, OrgQuery, ProjectRef, Run, SetTimer,
+    Notice, NoticeFeedback, NoticeKind, Notify, OrgQuery, ProjectRef, Rule, Run, SetTimer,
     ThreadTranscript, ThreadsQuery, Timer, UpdateAssistant, UpdateTimer, Urgency, WatchedThread,
     WriteMemory,
 };
@@ -30,6 +30,8 @@ use sqlx::Row as _;
 use time::OffsetDateTime;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
+
+use anastro_agents_client as agents;
 
 use super::db;
 use super::exec::IDEMPOTENCY_KEY;
@@ -84,15 +86,15 @@ const CAP_TOTAL: i64 = 64 * 1024;
 /// Notices in a conversation's snapshot (§7.4).
 const RECENT_NOTICES: i64 = 20;
 
-fn bad(detail: impl Into<String>) -> ApiError {
+pub(super) fn bad(detail: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, detail)
 }
 
-fn forbidden(detail: impl Into<String>) -> ApiError {
+pub(super) fn forbidden(detail: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, detail)
 }
 
-fn off() -> ApiError {
+pub(super) fn off() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "your assistant is off in this org: turn it on first",
@@ -100,27 +102,41 @@ fn off() -> ApiError {
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
-struct Row {
-    id: Uuid,
-    org_id: Uuid,
-    user_id: Uuid,
-    timezone: String,
-    projects: Vec<Uuid>,
-    model: Option<String>,
-    run_model: Option<String>,
-    nudge_after_secs: i64,
-    batch_window_secs: i64,
-    paused_until: Option<OffsetDateTime>,
-    home_thread_id: Option<Uuid>,
-    active_run: Option<Uuid>,
-    created_at: OffsetDateTime,
-    working: bool,
-    unread: i64,
-    urgent: i64,
-    next_timer_at: Option<OffsetDateTime>,
+pub(super) struct Row {
+    pub(super) id: Uuid,
+    pub(super) org_id: Uuid,
+    pub(super) user_id: Uuid,
+    pub(super) timezone: String,
+    pub(super) projects: Vec<Uuid>,
+    pub(super) model: Option<String>,
+    pub(super) run_model: Option<String>,
+    pub(super) nudge_after_secs: i64,
+    pub(super) batch_window_secs: i64,
+    pub(super) paused_until: Option<OffsetDateTime>,
+    pub(super) home_thread_id: Option<Uuid>,
+    pub(super) active_run: Option<Uuid>,
+    pub(super) created_at: OffsetDateTime,
+    pub(super) working: bool,
+    pub(super) unread: i64,
+    pub(super) urgent: i64,
+    pub(super) next_timer_at: Option<OffsetDateTime>,
+    pub(super) effort: Option<String>,
+    pub(super) fast: bool,
+    pub(super) run_effort: Option<String>,
+    pub(super) run_fast: bool,
+    pub(super) review_model: Option<String>,
+    pub(super) working_hours: String,
+    pub(super) working_days: String,
+    pub(super) quiet_hours: Option<String>,
+    pub(super) quiet_high: bool,
+    pub(super) daily_budget: i64,
+    pub(super) used_today: i64,
+    pub(super) run_blocked: Option<String>,
+    pub(super) class_rules: serde_json::Value,
+    pub(super) tool_rules: serde_json::Value,
 }
 
-const SELECT: &str = "select a.id, a.org_id, a.user_id, a.timezone, a.projects, a.model, a.run_model, \
+pub(super) const SELECT: &str = "select a.id, a.org_id, a.user_id, a.timezone, a.projects, a.model, a.run_model, \
      extract(epoch from a.nudge_after)::bigint as nudge_after_secs, \
      extract(epoch from a.batch_window)::bigint as batch_window_secs, \
      a.paused_until, a.home_thread_id, a.active_run, a.created_at, \
@@ -129,10 +145,16 @@ const SELECT: &str = "select a.id, a.org_id, a.user_id, a.timezone, a.projects, 
      (select count(*) from assistant.outbox o where o.assistant_id = a.id and o.read_at is null) as unread, \
      (select count(*) from assistant.outbox o where o.assistant_id = a.id and o.read_at is null \
        and (o.urgency = 'high' or o.kind <> 'message')) as urgent, \
-     (select min(t.next_fire_at) from assistant.timers t where t.assistant_id = a.id and t.enabled) as next_timer_at \
+     (select min(t.next_fire_at) from assistant.timers t where t.assistant_id = a.id and t.enabled) as next_timer_at, \
+     a.effort, a.fast, a.run_effort, a.run_fast, a.review_model, a.working_hours, a.working_days, \
+     a.quiet_hours, a.quiet_high, a.daily_budget, a.run_blocked, a.class_rules, a.tool_rules, \
+     (select coalesce(sum(u.input_tokens + u.output_tokens), 0)::bigint from inference.usage u \
+       where u.thread_id in (select t.id from threads.threads t where t.id = a.home_thread_id \
+           or (t.spawned_by = a.home_thread_id and t.kind = 'assistant_run')) \
+         and u.at >= (date_trunc('day', now() at time zone a.timezone) at time zone a.timezone)) as used_today \
      from assistant.assistants a";
 
-fn view(a: &Row) -> Assistant {
+pub(super) fn view(a: &Row) -> Assistant {
     let paused = a
         .paused_until
         .is_some_and(|p| p > OffsetDateTime::now_utc());
@@ -144,6 +166,10 @@ fn view(a: &Row) -> Assistant {
             AssistantStatus::Paused
         } else if a.working {
             AssistantStatus::Working
+        } else if a.run_blocked.is_some() {
+            AssistantStatus::ModelUnavailable
+        } else if a.used_today >= a.daily_budget {
+            AssistantStatus::OverBudget
         } else {
             AssistantStatus::Idle
         },
@@ -156,6 +182,19 @@ fn view(a: &Row) -> Assistant {
         paused_until: a.paused_until,
         home_thread: a.home_thread_id,
         active_run: if a.working { a.active_run } else { None },
+        effort: a.effort.clone(),
+        fast: a.fast,
+        run_effort: a.run_effort.clone(),
+        run_fast: a.run_fast,
+        review_model: a.review_model.clone(),
+        working_hours: a.working_hours.clone(),
+        working_days: a.working_days.clone(),
+        quiet_hours: a.quiet_hours.clone(),
+        quiet_high: a.quiet_high,
+        daily_budget: a.daily_budget,
+        used_today: a.used_today,
+        class_rules: serde_json::from_value(a.class_rules.clone()).unwrap_or_default(),
+        tool_rules: serde_json::from_value(a.tool_rules.clone()).unwrap_or_default(),
         unread: a.unread,
         urgent: a.urgent,
         next_timer_at: a.next_timer_at,
@@ -165,25 +204,29 @@ fn view(a: &Row) -> Assistant {
 
 /// Who is calling: the person, or one of the assistant's own threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Caller {
+pub(super) enum Caller {
     Person,
     Home(Uuid),
     Run(Uuid),
 }
 
 impl Caller {
-    fn actor(&self) -> String {
+    pub(super) fn actor(&self) -> String {
         match self {
             Caller::Person => "user".into(),
             Caller::Home(t) | Caller::Run(t) => format!("thread:{t}"),
         }
     }
-    fn is_assistant(&self) -> bool {
+    pub(super) fn is_assistant(&self) -> bool {
         !matches!(self, Caller::Person)
     }
 }
 
-async fn by_user(state: &AppState, org: Uuid, user: Uuid) -> Result<Option<Row>, ApiError> {
+pub(super) async fn by_user(
+    state: &AppState,
+    org: Uuid,
+    user: Uuid,
+) -> Result<Option<Row>, ApiError> {
     let mut conn = db(state)?.read().await?;
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{SELECT} where a.org_id = $1 and a.user_id = $2"
@@ -194,7 +237,7 @@ async fn by_user(state: &AppState, org: Uuid, user: Uuid) -> Result<Option<Row>,
     .await?)
 }
 
-async fn by_id(state: &AppState, id: Uuid) -> Result<Option<Row>, ApiError> {
+pub(super) async fn by_id(state: &AppState, id: Uuid) -> Result<Option<Row>, ApiError> {
     let mut conn = db(state)?.read().await?;
     Ok(
         sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} where a.id = $1")))
@@ -206,7 +249,7 @@ async fn by_id(state: &AppState, id: Uuid) -> Result<Option<Row>, ApiError> {
 
 /// The assistant the request is about, and who asks: a person names the org;
 /// a thread token is the assistant's home thread or one of its runs.
-async fn resolve(
+pub(super) async fn resolve(
     state: &AppState,
     principal: &Principal,
     org: Option<Uuid>,
@@ -245,14 +288,14 @@ async fn resolve(
     }
 }
 
-fn person_of(principal: &Principal) -> Result<Uuid, ApiError> {
+pub(super) fn person_of(principal: &Principal) -> Result<Uuid, ApiError> {
     match principal {
         Principal::User { id, .. } => Ok(*id),
         _ => Err(forbidden("only its person does this")),
     }
 }
 
-async fn valid_timezone(state: &AppState, tz: &str) -> Result<(), ApiError> {
+pub(super) async fn valid_timezone(state: &AppState, tz: &str) -> Result<(), ApiError> {
     let mut conn = db(state)?.read().await?;
     let known: bool =
         sqlx::query_scalar("select exists (select from pg_timezone_names where name = $1)")
@@ -398,6 +441,38 @@ async fn enable_assistant(
         .bind(home)
         .execute(&mut *tx)
         .await?;
+    // Connector check-ins, off until turned on, and the weekly tidy (§4.3).
+    let (checkin, dream) = (
+        insert_timer(
+            &mut tx,
+            id,
+            "schedule",
+            Some("checkin"),
+            Some("every 4h"),
+            CHECKIN,
+            None,
+            "user",
+            &tz,
+        )
+        .await?,
+        insert_timer(
+            &mut tx,
+            id,
+            "schedule",
+            Some("dream"),
+            Some("weekly sun 18:00"),
+            DREAM,
+            None,
+            "user",
+            &tz,
+        )
+        .await?,
+    );
+    sqlx::query("update assistant.timers set enabled = false where id = $1")
+        .bind(checkin.id)
+        .execute(&mut *tx)
+        .await?;
+    let _ = dream;
     if let Some(at) = brief {
         insert_timer(
             &mut tx,
@@ -453,11 +528,21 @@ async fn start_home(
     Ok(home.thread.id)
 }
 
-const MORNING_BRIEF: &str = "Morning brief: what happened since the last brief. Which of my threads finished, \
+pub(super) const CHECKIN: &str = "Check my connected apps for anything that needs me.";
+pub(super) const DREAM: &str =
+    "Tidy your memory: what you learned this week, tasks that are done, duplicates.";
+
+pub(super) const MORNING_BRIEF: &str = "Morning brief: what happened since the last brief. Which of my threads finished, \
      which failed and why, which wait on me, and anything in your notes that's due. Short, most important first; \
      say nothing at all if nothing happened.";
 
-fn valid_hhmm(s: &str) -> bool {
+/// `HH:MM-HH:MM`.
+pub(super) fn valid_window(s: &str) -> bool {
+    s.split_once('-')
+        .is_some_and(|(a, b)| valid_hhmm(a) && valid_hhmm(b))
+}
+
+pub(super) fn valid_hhmm(s: &str) -> bool {
     let Some((h, m)) = s.split_once(':') else {
         return false;
     };
@@ -521,8 +606,83 @@ async fn update_assistant(
         }
     }
     let clear = |v: &Option<String>| v.as_ref().map(|s| (!s.is_empty()).then(|| s.clone()));
+    for (name, w) in [
+        ("working_hours", req.working_hours.as_deref()),
+        (
+            "quiet_hours",
+            req.quiet_hours.as_deref().filter(|q| !q.is_empty()),
+        ),
+    ] {
+        if let Some(w) = w
+            && !valid_window(w)
+        {
+            return Err(bad(format!("{name}: expected HH:MM-HH:MM")));
+        }
+    }
+    if let Some(d) = &req.working_days
+        && d != "weekdays"
+        && d != "daily"
+    {
+        return Err(bad("working_days: `weekdays` or `daily`"));
+    }
+    if req.daily_budget.is_some_and(|b| b < 10_000) {
+        return Err(bad("daily_budget: at least 10000 tokens"));
+    }
+    for e in [&req.effort, &req.run_effort].into_iter().flatten() {
+        if !e.is_empty()
+            && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&e.as_str())
+        {
+            return Err(bad("effort: off, minimal, low, medium, high, xhigh or max"));
+        }
+    }
+    if let Some(rules) = &req.class_rules {
+        for (class, rule) in rules {
+            match (class.as_str(), rule) {
+                ("destructive", Rule::Act) => {
+                    return Err(bad(
+                        "destructive actions can't be set to act: review or ask",
+                    ));
+                }
+                ("read" | "self" | "delegate" | "outward" | "destructive", _) => {}
+                _ => return Err(bad(format!("class_rules: no class {class}"))),
+            }
+        }
+    }
+    let models_changed = req.model.is_some() || req.run_model.is_some();
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    sqlx::query(
+        "update assistant.assistants set \
+           effort = case when $2 then $3 else effort end, fast = coalesce($4, fast), \
+           run_effort = case when $5 then $6 else run_effort end, run_fast = coalesce($7, run_fast), \
+           review_model = case when $8 then $9 else review_model end, \
+           working_hours = coalesce($10, working_hours), working_days = coalesce($11, working_days), \
+           quiet_hours = case when $12 then $13 else quiet_hours end, quiet_high = coalesce($14, quiet_high), \
+           daily_budget = coalesce($15, daily_budget), \
+           class_rules = coalesce($16, class_rules), tool_rules = coalesce($17, tool_rules), \
+           run_blocked = case when $18 then null else run_blocked end \
+         where id = $1",
+    )
+    .bind(a.id)
+    .bind(req.effort.is_some())
+    .bind(clear(&req.effort).flatten())
+    .bind(req.fast)
+    .bind(req.run_effort.is_some())
+    .bind(clear(&req.run_effort).flatten())
+    .bind(req.run_fast)
+    .bind(req.review_model.is_some())
+    .bind(clear(&req.review_model).flatten())
+    .bind(&req.working_hours)
+    .bind(&req.working_days)
+    .bind(req.quiet_hours.is_some())
+    .bind(clear(&req.quiet_hours).flatten())
+    .bind(req.quiet_high)
+    .bind(req.daily_budget)
+    .bind(req.class_rules.as_ref().map(|r| serde_json::to_value(r).unwrap_or_default()))
+    .bind(req.tool_rules.as_ref().map(|r| serde_json::to_value(r).unwrap_or_default()))
+    .bind(models_changed)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "update assistant.assistants set \
            timezone = coalesce($2, timezone), projects = coalesce($3, projects), \
@@ -727,7 +887,11 @@ fn memory_summary(content: &str) -> String {
 
 // Notices
 
-async fn notices(state: &AppState, assistant: Uuid, limit: i64) -> Result<Vec<Notice>, ApiError> {
+pub(super) async fn notices(
+    state: &AppState,
+    assistant: Uuid,
+    limit: i64,
+) -> Result<Vec<Notice>, ApiError> {
     let mut conn = db(state)?.read().await?;
     let rows = sqlx::query(
         "select id, kind, urgency, title, body, links, run_thread_id, created_at, read_at, feedback \
@@ -811,6 +975,21 @@ async fn notify(
             "you're talking with your person in this thread: tell them here",
         ));
     };
+    {
+        let mut conn = db(&state)?.read().await?;
+        let dream: bool = sqlx::query_scalar(
+            "select exists (select from assistant.inbox where run_thread_id = $1 and payload ->> 'name' = 'dream')",
+        )
+        .bind(run)
+        .fetch_one(&mut *conn)
+        .await?;
+        if dream {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "the weekly tidy doesn't notify: propose changes to your person's instructions with instructions_propose",
+            ));
+        }
+    }
     let title = req.title.trim();
     if title.is_empty() || title.chars().count() > 200 {
         return Err(bad("title: one line, 1 to 200 characters"));
@@ -1089,7 +1268,7 @@ async fn inbox_items(
 }
 
 /// One line about an inbox row, for its person: what woke a run.
-fn summary(source: &str, p: &serde_json::Value) -> String {
+pub(super) fn summary(source: &str, p: &serde_json::Value) -> String {
     let s = |k: &str| p[k].as_str().unwrap_or("").to_owned();
     match source {
         "thread" => match s("event").as_str() {
@@ -1120,7 +1299,7 @@ fn summary(source: &str, p: &serde_json::Value) -> String {
 }
 
 /// A built-in timer's name as people read it: `morning-brief` is "Morning brief".
-fn timer_label(name: &str) -> String {
+pub(super) fn timer_label(name: &str) -> String {
     let words = name.replace('-', " ");
     let mut c = words.chars();
     c.next()
@@ -1294,7 +1473,7 @@ async fn write_assistant_memory(
     .await
 }
 
-async fn put(
+pub(super) async fn put(
     state: &AppState,
     assistant: Uuid,
     path: &str,
@@ -1509,7 +1688,7 @@ async fn assistant_memory_revisions(
 
 // Timers
 
-fn timer_of(r: &sqlx::postgres::PgRow) -> Timer {
+pub(super) fn timer_of(r: &sqlx::postgres::PgRow) -> Timer {
     Timer {
         id: r.get("id"),
         kind: r.get("kind"),
@@ -1522,10 +1701,11 @@ fn timer_of(r: &sqlx::postgres::PgRow) -> Timer {
     }
 }
 
-const TIMER_COLUMNS: &str = "id, kind, name, every, note, next_fire_at, created_by, enabled";
+pub(super) const TIMER_COLUMNS: &str =
+    "id, kind, name, every, note, next_fire_at, created_by, enabled";
 
 #[allow(clippy::too_many_arguments)]
-async fn insert_timer(
+pub(super) async fn insert_timer(
     tx: &mut sqlx::PgConnection,
     assistant: Uuid,
     kind: &str,
@@ -1558,7 +1738,7 @@ async fn insert_timer(
 }
 
 /// Whether `every` is a schedule, no more often than the caller may set one.
-async fn check_every(
+pub(super) async fn check_every(
     conn: &mut sqlx::PgConnection,
     every: &str,
     tz: &str,
@@ -1923,13 +2103,53 @@ async fn read_watched_thread(
     }))
 }
 
-fn home_only(caller: Caller) -> Result<Uuid, ApiError> {
-    match caller {
-        Caller::Home(t) => Ok(t),
-        _ => Err(forbidden(
-            "a background run only reads and notifies: ask your person, who can tell you in your home thread",
-        )),
+/// Whether the caller may delegate `action` on `subject`: its chat may (its
+/// gate has asked its rules first, §6.3); a run only with a confirmed grant
+/// that covers it, or once its person approved this very call (§6.4).
+async fn may_delegate(
+    state: &AppState,
+    a: &Row,
+    caller: Caller,
+    tool: &str,
+    action: &str,
+    subject: &str,
+) -> Result<Uuid, ApiError> {
+    let run = match caller {
+        Caller::Home(t) => return Ok(t),
+        Caller::Run(r) => r,
+        Caller::Person => return Err(forbidden("that's for the assistant's own threads")),
+    };
+    {
+        let mut conn = db(state)?.read().await?;
+        if let Some(grants) = super::assistant_gate::run_grants(&mut conn, a.id, run).await? {
+            for g in &grants {
+                if super::assistant_gate::covers(&mut conn, g, action, subject).await? {
+                    return Ok(run);
+                }
+            }
+        }
     }
+    let target = subject.split_once(':').map_or("", |(_, v)| v);
+    if let Some(agents) = state.agents.as_ref()
+        && let Ok(live) = agents.client.thread_state(&run).await
+        && live.pending_approvals.iter().any(|p| {
+            p.tool == tool
+                && matches!(p.status, agents::ApprovalStatus::Approved)
+                && p.args
+                    .get(if action == "create_thread" {
+                        "project"
+                    } else {
+                        "thread"
+                    })
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v == target)
+        })
+    {
+        return Ok(run);
+    }
+    Err(forbidden(
+        "a background run only reads and notifies unless your person confirmed a grant for this, or approved it: ask them",
+    ))
 }
 
 /// Start a thread for your person (`delegate`, home thread only).
@@ -1946,7 +2166,15 @@ async fn delegate_thread(
     Json(req): Json<DelegateThread>,
 ) -> Result<(StatusCode, Json<ThreadDetail>), ApiError> {
     let (a, caller) = resolve(&state, &principal, None).await?;
-    let home = home_only(caller)?;
+    let home = may_delegate(
+        &state,
+        &a,
+        caller,
+        "thread_start",
+        "create_thread",
+        &format!("project:{}", req.project),
+    )
+    .await?;
     let db = db(&state)?;
     if !a.projects.contains(&req.project) {
         return Err(ApiError::new(
@@ -2039,7 +2267,21 @@ async fn delegate_message(
     Json(req): Json<DelegateMessage>,
 ) -> Result<Json<Submitted>, ApiError> {
     let (a, caller) = resolve(&state, &principal, None).await?;
-    home_only(caller)?;
+    let mode = req.mode.unwrap_or(SteerMode::Queue);
+    let action = if mode == SteerMode::Queue {
+        "send_message"
+    } else {
+        "steer_thread"
+    };
+    may_delegate(
+        &state,
+        &a,
+        caller,
+        "thread_send",
+        action,
+        &format!("thread:{id}"),
+    )
+    .await?;
     let t = readable(&state, &a, id).await?;
     if t.kind != "thread" {
         return Err(forbidden("that's one of your own threads"));
@@ -2070,9 +2312,99 @@ async fn delegate_message(
             request_id,
             sent_by: format!("assistant:{}", a.user_id),
         },
-        SteerMode::Queue,
+        mode,
     )
     .await
+}
+
+/// Where the notices sent since its last turn begin, in a message to its chat (§7.4).
+pub(crate) const NOTICES_OPEN: &str = "<assistant-notices>";
+const NOTICES_CLOSE: &str = "</assistant-notices>";
+
+/// A message to its chat without the notices put before it.
+pub(crate) fn strip_notices(text: &str) -> &str {
+    match text.strip_prefix(NOTICES_OPEN) {
+        Some(rest) => rest
+            .split_once(NOTICES_CLOSE)
+            .map_or(text, |(_, after)| after.trim_start()),
+        None => text,
+    }
+}
+
+fn effort_of(s: Option<&str>) -> Option<anastro_api_types::inference::Effort> {
+    s.and_then(|e| serde_json::from_value(serde_json::Value::String(e.to_owned())).ok())
+}
+
+/// A person's message to their assistant's chat. Its model follows the
+/// assistant's settings, and a model picked in the chat becomes the setting
+/// (§6.8); the notices sent since its last turn go before it, so it knows
+/// what it already said (§7.4).
+pub(super) async fn home_message(
+    state: &AppState,
+    thread: Uuid,
+    message: &mut Message,
+) -> Result<(), ApiError> {
+    let a: Option<Row> = {
+        let mut conn = db(state)?.read().await?;
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{SELECT} where a.home_thread_id = $1"
+        )))
+        .bind(thread)
+        .fetch_optional(&mut *conn)
+        .await?
+    };
+    let Some(a) = a else { return Ok(()) };
+    let mut conn = db(state)?.write().await?;
+    match &message.model {
+        Some(m) if a.model.as_deref() != Some(m) => {
+            sqlx::query(
+                "update assistant.assistants set model = $2, run_blocked = null where id = $1",
+            )
+            .bind(a.id)
+            .bind(m)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Some(_) => {}
+        None => message.model = a.model.clone(),
+    }
+    if message.effort.is_none() {
+        message.effort = effort_of(a.effort.as_deref());
+    }
+    if message.fast.is_none() && a.fast {
+        message.fast = Some(true);
+    }
+    let rows: Vec<(Uuid, String, String, String, String, OffsetDateTime)> = sqlx::query_as(
+        "select id, kind, urgency, title, body, created_at from assistant.outbox \
+         where assistant_id = $1 and in_home_at is null order by created_at limit 20",
+    )
+    .bind(a.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !rows.is_empty() {
+        let mut block = format!(
+            "{NOTICES_OPEN}\nWhat you told your person since your last turn here (they see these already; don't repeat them):\n"
+        );
+        for (_, kind, urgency, title, body, at) in &rows {
+            let at = at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default();
+            let body: String = body.chars().take(400).collect();
+            block.push_str(&format!("- [{at}] {urgency} {kind}: {title}"));
+            if !body.is_empty() {
+                block.push_str(&format!(": {body}"));
+            }
+            block.push('\n');
+        }
+        block.push_str(NOTICES_CLOSE);
+        message.text = format!("{block}\n\n{}", message.text);
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+        sqlx::query("update assistant.outbox set in_home_at = now() where id = any($1)")
+            .bind(&ids)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
 }
 
 // The sweep (§3.3, §4.2): every apid, every 2 s.
@@ -2097,6 +2429,7 @@ pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
     consume_events(state).await?;
     fire_timers(state).await?;
     start_runs(state).await?;
+    super::assistant_delivery::deliver_pushes(state).await?;
     Ok(())
 }
 
@@ -2127,23 +2460,46 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
         return Ok(());
     };
     for (id, kind, p) in &events {
-        if kind != "thread.status_changed" {
-            continue;
+        if kind == "thread.status_changed" {
+            thread_event(&mut tx, *id, p).await?;
+        } else if let Some(event) = kind.strip_prefix("github.") {
+            github_event(&mut tx, *id, event, p).await?;
         }
-        let to = p["to"].as_str().unwrap_or("");
-        let from = p["from"].as_str().unwrap_or("");
-        let thread: Option<Uuid> = p["thread"].as_str().and_then(|s| s.parse().ok());
-        let Some(thread) = thread else { continue };
-        match p["kind"].as_str() {
-            Some("assistant_run") => {
-                if to == "waiting" {
-                    // A run that asks first (§6.4): its person hears at once.
-                    let kind = if p["waiting_on"] == "question" {
-                        "question"
-                    } else {
-                        "approval"
-                    };
-                    sqlx::query(
+    }
+    sqlx::query(
+        "update core.consumer_offsets set last_id = $1, updated_at = now() where consumer = 'assistant-events'",
+    )
+    .bind(newest)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A thread of a person's changed status: its assistant hears if it
+/// finished, failed or waits on them (§8.1), and a watch on it fires (§4.4);
+/// a run that asks first is a notice at once (§6.4).
+async fn thread_event(
+    tx: &mut sqlx::PgConnection,
+    id: i64,
+    p: &serde_json::Value,
+) -> Result<(), ApiError> {
+    let to = p["to"].as_str().unwrap_or("");
+    let from = p["from"].as_str().unwrap_or("");
+    let thread: Option<Uuid> = p["thread"].as_str().and_then(|s| s.parse().ok());
+    let Some(thread) = thread else {
+        return Ok(());
+    };
+    match p["kind"].as_str() {
+        Some("assistant_run") => {
+            if to == "waiting" {
+                // A run that asks first (§6.4): its person hears at once.
+                let kind = if p["waiting_on"] == "question" {
+                    "question"
+                } else {
+                    "approval"
+                };
+                sqlx::query(
                         "insert into assistant.outbox (id, assistant_id, run_thread_id, kind, urgency, title, links, dedupe_key) \
                          select $1, a.id, $2, $3, 'high', $4, $5, $6 from assistant.assistants a \
                            join threads.threads t on t.id = $2 and t.spawned_by = a.home_thread_id \
@@ -2161,28 +2517,28 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
                     .bind(format!("event:{id}"))
                     .execute(&mut *tx)
                     .await?;
-                }
-                continue;
             }
-            Some("thread") => {}
-            _ => continue,
+            return Ok(());
         }
-        let event = match (from, to) {
-            (_, "waiting") => "waiting",
-            ("running", "failed") => "failed",
-            ("running", "idle") => "done",
-            _ => continue,
-        };
-        let (Some(project), Some(user)) = (
-            p["project"].as_str().and_then(|s| s.parse::<Uuid>().ok()),
-            p["acting_as"].as_str().and_then(|s| s.parse::<Uuid>().ok()),
-        ) else {
-            continue;
-        };
-        let at = OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or_default();
-        sqlx::query(
+        Some("thread") => {}
+        _ => return Ok(()),
+    }
+    let event = match (from, to) {
+        (_, "waiting") => "waiting",
+        ("running", "failed") => "failed",
+        ("running", "idle") => "done",
+        _ => return Ok(()),
+    };
+    let (Some(project), Some(user)) = (
+        p["project"].as_str().and_then(|s| s.parse::<Uuid>().ok()),
+        p["acting_as"].as_str().and_then(|s| s.parse::<Uuid>().ok()),
+    ) else {
+        return Ok(());
+    };
+    let at = OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    sqlx::query(
             "insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, available_at) \
              select a.id, 'thread', $1, $2, $3, now() + case when $6 then a.nudge_after else a.batch_window end \
              from assistant.assistants a where a.user_id = $4 and $5 = any(a.projects) \
@@ -2199,14 +2555,105 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
         .bind(event == "waiting")
         .execute(&mut *tx)
         .await?;
-    }
-    sqlx::query(
-        "update core.consumer_offsets set last_id = $1, updated_at = now() where consumer = 'assistant-events'",
+    fire_watches(
+        tx,
+        id,
+        &format!("thread:{thread}"),
+        match event {
+            "done" => "finished",
+            e => e,
+        },
+        p,
     )
-    .bind(newest)
+    .await?;
+    Ok(())
+}
+
+/// Watches on `subject` that want `event` (any, when they name none) put a
+/// row in their assistant's inbox, with their note and grant (§4.4); the
+/// first event beats a watch's deadline.
+async fn fire_watches(
+    tx: &mut sqlx::PgConnection,
+    id: i64,
+    subject: &str,
+    event: &str,
+    p: &serde_json::Value,
+) -> Result<(), ApiError> {
+    let fired: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "with w as (select * from assistant.watches where subject = $1 and until_at > now() \
+           and (cardinality(events) = 0 or $2 = any(events))), \
+         ins as (insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, note, grant_id, urgency) \
+           select w.assistant_id, 'watch', 'watch:' || w.id || ':event:' || $3, w.subject, \
+             jsonb_build_object('watch', w.id, 'event', $2, 'subject', w.subject, 'details', $4::jsonb, 'note', w.note), \
+             w.note, w.grant_id, 'high' from w on conflict do nothing) \
+         select id, deadline from w",
+    )
+    .bind(subject)
+    .bind(event)
+    .bind(id.to_string())
+    .bind(p)
+    .fetch_all(&mut *tx)
+    .await?;
+    let deadlines: Vec<Uuid> = fired.iter().filter_map(|f| f.1).collect();
+    if !deadlines.is_empty() {
+        sqlx::query("delete from assistant.timers where id = any($1)")
+            .bind(&deadlines)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("update assistant.watches set deadline = null where deadline = any($1)")
+            .bind(&deadlines)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A pull request's event from GitHub (§8.2): its watches fire, and the
+/// assistants of the people whose threads it's linked to hear of what
+/// matters: a review, a comment, failing checks, a merge or close.
+async fn github_event(
+    tx: &mut sqlx::PgConnection,
+    id: i64,
+    event: &str,
+    p: &serde_json::Value,
+) -> Result<(), ApiError> {
+    let (Some(repo), Some(number)) = (p["repo"].as_str(), p["number"].as_i64()) else {
+        return Ok(());
+    };
+    let action = p["action"].as_str().unwrap_or("");
+    let failed = matches!(
+        p["conclusion"].as_str(),
+        Some("failure" | "timed_out" | "action_required" | "startup_failure")
+    );
+    let what = match (event, action) {
+        ("pull_request", "closed") if p["merged"] == true || p["state"] == "merged" => "merged",
+        ("pull_request", "closed") => "closed",
+        ("pull_request_review", "submitted") => "review",
+        ("pull_request_review_comment" | "issue_comment", "created") => "comment",
+        ("check_suite" | "check_run", "completed") if failed => "checks",
+        _ => return Ok(()),
+    };
+    let subject = format!("pr:{}#{number}", repo.to_ascii_lowercase());
+    fire_watches(tx, id, &subject, what, p).await?;
+    sqlx::query(
+        "insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, available_at) \
+         select distinct on (a.id) a.id, 'github', $1, $2, \
+           jsonb_build_object('event', $3, 'repo', $4, 'number', $5, 'thread', t.id, 'title', t.title, \
+             'project', t.project_id, 'conclusion', $6::text), \
+           now() + a.batch_window \
+         from threads.pull_requests pr join threads.threads t on t.id = pr.thread_id \
+           join assistant.assistants a on a.user_id = t.acting_as and t.project_id = any(a.projects) \
+         where pr.repo = $4 and pr.number = $5 and t.kind = 'thread' and t.archived_at is null \
+         on conflict do nothing",
+    )
+    .bind(format!("event:{id}"))
+    .bind(&subject)
+    .bind(what)
+    .bind(repo.to_ascii_lowercase())
+    .bind(number)
+    .bind(p["conclusion"].as_str())
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -2233,9 +2680,10 @@ pub async fn fire_timers(state: &AppState) -> Result<(), ApiError> {
         let missed = kind == "schedule" && r.get::<bool, _>("missed");
         if !missed {
             sqlx::query(
-                "insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload) \
-                 select assistant_id, 'timer', $2, 'timer:' || id, \
-                   jsonb_build_object('timer', id, 'name', name, 'note', note, 'kind', kind) \
+                "insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, grant_id, note) \
+                 select assistant_id, case when name = 'checkin' then 'checkin' else 'timer' end, $2, 'timer:' || id, \
+                   jsonb_build_object('timer', id, 'name', name, 'note', note, 'kind', kind, 'model', model), \
+                   grant_id, note \
                  from assistant.timers where id = $1 on conflict do nothing",
             )
             .bind(id)
@@ -2271,6 +2719,7 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
         let candidate: Option<(Uuid,)> = sqlx::query_as(
             "select a.id from assistant.assistants a \
              where a.home_thread_id is not null and (a.paused_until is null or a.paused_until <= now()) \
+               and a.run_blocked is null \
                and exists (select from assistant.inbox i where i.assistant_id = a.id and i.status = 'pending' \
                  and i.available_at <= now() and i.source <> 'feedback') \
                and not (a.active_run is not null and (a.active_since > now() - make_interval(secs => $1) \
@@ -2288,7 +2737,7 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
             .fetch_one(&mut *tx)
             .await?;
         let rows = sqlx::query(
-            "select id, source, subject, payload, attempts from assistant.inbox \
+            "select id, source, subject, payload, attempts, urgency from assistant.inbox \
              where assistant_id = $1 and status = 'pending' and available_at <= now() \
              order by id limit $2 for update",
         )
@@ -2362,7 +2811,79 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
                 None => kept.push((id, source, payload, r.get::<i32, _>("attempts"))),
             }
         }
-        if kept.iter().all(|k| k.1 == "feedback") {
+        // Hours and budget (§4.2, §6.7, §8.3): what can't run now waits, or
+        // is let go.
+        let urgent: std::collections::HashSet<i64> = rows
+            .iter()
+            .filter(|r| r.get::<String, _>("urgency") == "high")
+            .map(|r| r.get::<i64, _>("id"))
+            .collect();
+        let (quiet_end, working, tomorrow): (Option<OffsetDateTime>, bool, OffsetDateTime) =
+            sqlx::query_as(
+                "select assistant.window_end($1, $2, now()), \
+                   assistant.window_end($3, $2, now()) is not null \
+                     and ($4 = 'daily' or extract(isodow from now() at time zone $2) < 6), \
+                   (date_trunc('day', now() at time zone $2) + interval '1 day') at time zone $2",
+            )
+            .bind(&a.quiet_hours)
+            .bind(&a.timezone)
+            .bind(&a.working_hours)
+            .bind(&a.working_days)
+            .fetch_one(&mut *tx)
+            .await?;
+        let over = a.used_today >= a.daily_budget;
+        if a.used_today * 5 >= a.daily_budget * 4 {
+            warn_budget(&mut tx, &a, over).await?;
+        }
+        let mut runnable = Vec::new();
+        for k in kept {
+            let (id, source) = (k.0, k.1.as_str());
+            let timed = matches!(source, "timer" | "checkin");
+            let (status, reason, at) = if source == "checkin" && !working {
+                ("dropped", Some("outside_working_hours"), None)
+            } else if over && timed {
+                ("dropped", Some("over_budget"), None)
+            } else if over {
+                ("pending", None, Some(tomorrow))
+            } else if let Some(end) = quiet_end.filter(|_| !urgent.contains(&id)) {
+                ("pending", None, Some(end))
+            } else {
+                runnable.push(k);
+                continue;
+            };
+            sqlx::query(
+                "update assistant.inbox set status = $2, reason = coalesce($3, reason), \
+                   available_at = coalesce($4, available_at) where id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(reason)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let kept = runnable;
+        if kept.is_empty() || kept.iter().all(|k| k.1 == "feedback") {
+            tx.commit().await?;
+            continue;
+        }
+        // A schedule's own model, else the runs' (§6.8); a model no longer
+        // served stops runs until its person picks another.
+        let timer_models: std::collections::HashSet<Option<&str>> = kept
+            .iter()
+            .filter(|k| k.1 != "feedback")
+            .map(|k| k.2["model"].as_str())
+            .collect();
+        let model = match timer_models.iter().next() {
+            Some(Some(m)) if timer_models.len() == 1 => Some((*m).to_owned()),
+            _ => a.run_model.clone().or(a.model.clone()),
+        };
+        if let (Some(inf), Some(m)) = (state.inference.as_ref(), model.as_deref())
+            && super::inference::serving(inf, db(state)?, a.org_id, Some(m))
+                .await?
+                .is_none_or(|s| s.model != m)
+        {
+            model_unavailable(&mut tx, &a, m).await?;
             tx.commit().await?;
             continue;
         }
@@ -2389,7 +2910,8 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
         let started = match existing {
             Some(run) => Ok(run),
             None => {
-                let message = run_message(&kept);
+                let context = run_context(&mut tx, &a, &kept).await?;
+                let message = format!("{}{context}", run_message(&kept));
                 let title = run_title(&kept);
                 let start = threads::start_kind(
                     state,
@@ -2399,9 +2921,9 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
                         title,
                         message: Some(message),
                         attachments: Vec::new(),
-                        model: a.run_model.clone().or(a.model.clone()),
-                        effort: None,
-                        fast: None,
+                        model,
+                        effort: effort_of(a.run_effort.as_deref().or(a.effort.as_deref())),
+                        fast: Some(a.run_fast),
                         access: Some(ThreadAccess::Supervised),
                     },
                     None,
@@ -2466,6 +2988,137 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// Once a day, at 80% of its budget, and again when it's used (§6.7).
+async fn warn_budget(tx: &mut sqlx::PgConnection, a: &Row, over: bool) -> Result<(), ApiError> {
+    let warned: bool = sqlx::query_scalar(
+        "update assistant.assistants set budget_warned_on = (now() at time zone timezone)::date \
+         where id = $1 and budget_warned_on is distinct from (now() at time zone timezone)::date returning true",
+    )
+    .bind(a.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(false);
+    if !warned && !over {
+        return Ok(());
+    }
+    let (title, key) = if over {
+        (
+            "Your assistant used today's budget: background runs wait for tomorrow",
+            format!("budget-over:{}", OffsetDateTime::now_utc().date()),
+        )
+    } else {
+        (
+            "Your assistant has used 80% of today's budget",
+            format!("budget-80:{}", OffsetDateTime::now_utc().date()),
+        )
+    };
+    sqlx::query(
+        "insert into assistant.outbox (id, assistant_id, kind, urgency, title, body, links, dedupe_key) \
+         values ($1, $2, 'message', 'normal', $3, $4, '[]', $5) on conflict do nothing",
+    )
+    .bind(Uuid::now_v7())
+    .bind(a.id)
+    .bind(title)
+    .bind(format!(
+        "{} of {} tokens. Its chat keeps working; you can raise the budget in its settings.",
+        a.used_today, a.daily_budget
+    ))
+    .bind(key)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Its model isn't served any more (§6.8): runs wait, and its person hears once.
+async fn model_unavailable(
+    tx: &mut sqlx::PgConnection,
+    a: &Row,
+    model: &str,
+) -> Result<(), ApiError> {
+    sqlx::query("update assistant.assistants set run_blocked = 'model_unavailable' where id = $1")
+        .bind(a.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "insert into assistant.outbox (id, assistant_id, kind, urgency, title, body, links, dedupe_key) \
+         values ($1, $2, 'message', 'normal', $3, $4, '[]', $5) on conflict do nothing",
+    )
+    .bind(Uuid::now_v7())
+    .bind(a.id)
+    .bind("Your assistant's model is no longer available")
+    .bind(format!(
+        "{model} isn't served by your org's accounts any more, so background runs wait. Pick another model in its settings and they pick up what queued meanwhile."
+    ))
+    .bind(format!("model-unavailable:{model}:{}", OffsetDateTime::now_utc().unix_timestamp() / 86400))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// What a run is told besides what woke it: the grants it may act on (§6.4),
+/// and for its built-in schedules, their task: the brief's low notices, the
+/// connector check-in (§8.3), the weekly tidy (§5.4).
+async fn run_context(
+    tx: &mut sqlx::PgConnection,
+    a: &Row,
+    rows: &[(i64, String, serde_json::Value, i32)],
+) -> Result<String, ApiError> {
+    let mut out = String::new();
+    let names: Vec<&str> = rows.iter().filter_map(|r| r.2["name"].as_str()).collect();
+    let grants: Vec<(String, Vec<String>, Vec<String>)> = sqlx::query_as(
+        "select distinct g.request, g.actions, g.subjects from assistant.inbox i \
+           join assistant.grants g on g.id = i.grant_id \
+         where i.id = any($1) and g.confirmed_at is not null and g.revoked_at is null and g.expires_at > now()",
+    )
+    .bind(rows.iter().map(|r| r.0).collect::<Vec<_>>())
+    .fetch_all(&mut *tx)
+    .await?;
+    if !grants.is_empty() {
+        out.push_str("\n\nYour person pre-approved this follow-up. You may, without asking first (a reviewer still checks each call against it):\n");
+        for (request, actions, subjects) in &grants {
+            out.push_str(&format!(
+                "- {} on {} (they asked: \"{request}\")\n",
+                actions.join(", "),
+                subjects.join(", ")
+            ));
+        }
+        out.push_str("Anything else, or on anything else, asks them first.");
+    }
+    if names.contains(&"morning-brief") {
+        let low: Vec<(String, String)> = sqlx::query_as(
+            "select title, body from assistant.outbox where assistant_id = $1 and urgency = 'low' \
+               and created_at > now() - interval '1 day' order by created_at",
+        )
+        .bind(a.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !low.is_empty() {
+            out.push_str("\n\nLow-priority things you noted since the last brief, to fold in if they still matter:\n");
+            for (title, body) in low {
+                out.push_str(&format!(
+                    "- {title}: {}\n",
+                    body.chars().take(300).collect::<String>()
+                ));
+            }
+        }
+    }
+    if names.contains(&"checkin") {
+        out.push_str(
+            "\n\nThis is a connector check-in: look at your person's connected apps with read-only tools only \
+             (instructions.md may say which and what for). Tell them only about something new that needs them.",
+        );
+    }
+    if names.contains(&"dream") {
+        out.push_str(
+            "\n\nThis is your weekly tidy-up. Read this week's runs (assistant_runs), your recent notices and your \
+             person's feedback on them, and your home thread; then rewrite user.md with what you learned, close tasks \
+             that are done, and merge duplicate notes. Don't notify: if your person's instructions should change, \
+             propose it with instructions_propose.",
+        );
+    }
+    Ok(out)
 }
 
 fn run_title(rows: &[(i64, String, serde_json::Value, i32)]) -> String {

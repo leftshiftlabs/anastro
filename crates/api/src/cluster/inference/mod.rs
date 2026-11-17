@@ -11,7 +11,7 @@ pub(crate) mod agent;
 mod gateway;
 mod reach;
 
-pub(crate) use gateway::{OnBehalf, Serving, complete, sample, serving};
+pub(crate) use gateway::{OnBehalf, Serving, complete, sample, sample_with, serving};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

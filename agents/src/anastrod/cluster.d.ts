@@ -75,6 +75,101 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/assistant/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Its notices as they may go out, and its status as it changes: what the
+         *     desktop app shows as OS notifications, and the web app follows.
+         */
+        get: operations["assistant_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/gate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Before one of its tool calls that isn't plainly its own business: act,
+         *     ask its person, or don't (§6.3). A `review` rule asks the reviewer model.
+         */
+        post: operations["assistant_gate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Its grants: waiting for its person, live, and recently ended. */
+        get: operations["list_assistant_grants"];
+        put?: never;
+        /**
+         * Ask its person to pre-approve a follow-up (§6.4): what it may do, on
+         *     what, in their words. It's a notice they confirm or decline.
+         */
+        post: operations["request_assistant_grant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/grants/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Decline a grant, or revoke one you confirmed: what it allowed asks again. */
+        delete: operations["revoke_assistant_grant"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/grants/{id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm a grant your assistant asked for. */
+        post: operations["confirm_assistant_grant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/assistant/memory": {
         parameters: {
             query?: never;
@@ -208,6 +303,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/assistant/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_assistant_proposals"];
+        put?: never;
+        /**
+         * Propose a new `instructions.md`: its person writes that file, so the
+         *     assistant only proposes, and they accept or reject the change (D4).
+         */
+        post: operations["propose_assistant_instructions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/proposals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Accept or reject a proposed change to your instructions. */
+        post: operations["decide_assistant_proposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Auto-review's verdicts of the last 30 days, and its latest ones. */
+        get: operations["list_assistant_reviews"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/reviews/{id}/flag": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * "Shouldn't have": an approval the reviewer made that its person
+         *     disagrees with, counted against the reviewer and read by the next run.
+         */
+        post: operations["flag_assistant_review"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/assistant/runs": {
         parameters: {
             query?: never;
@@ -324,6 +493,42 @@ export interface paths {
         /** Ask for a run now, as a check-in: what's going on in my threads? */
         post: operations["wake_assistant"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/watches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_assistant_watches"];
+        put?: never;
+        /**
+         * Wake on an event about a thread or pull request rather than at a time
+         *     (§4.4), with what to do, and a grant if its person confirmed one.
+         */
+        post: operations["set_assistant_watch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/assistant/watches/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["cancel_assistant_watch"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4039,6 +4244,11 @@ export interface components {
         AccountStatus: "active" | "needs_reauth" | "limited" | "not_eligible" | "revoked";
         /** @enum {string} */
         ActingKind: "user" | "app";
+        /**
+         * @description The classes of what the assistant's tools do (§6.3).
+         * @enum {string}
+         */
+        ActionClass: "read" | "self" | "delegate" | "outward" | "destructive";
         /** @description `POST /v1/orgs/{org}/mcp-servers`. */
         AddMcpServer: {
             /**
@@ -4157,8 +4367,19 @@ export interface components {
              * @description How long it waits for related events to arrive together, in seconds.
              */
             batch_window_secs: number;
+            /** @description Your rules by class, over the defaults; and by tool, over those. */
+            class_rules: {
+                [key: string]: components["schemas"]["Rule"];
+            };
             /** Format: date-time */
             created_at: string;
+            /**
+             * Format: int64
+             * @description Model tokens a day across its chat and runs.
+             */
+            daily_budget: number;
+            effort?: string | null;
+            fast: boolean;
             /**
              * Format: uuid
              * @description The conversation with it.
@@ -4184,11 +4405,22 @@ export interface components {
             paused_until?: string | null;
             /** @description The projects it reads and acts in; its home thread's first. */
             projects: string[];
+            /** @description Whether `high` notices break quiet hours. */
+            quiet_high: boolean;
+            /** @description `HH:MM-HH:MM`: timers and notices wait them out, but for `high` ones. */
+            quiet_hours?: string | null;
+            /** @description Auto-review's model; the org's default when unset. */
+            review_model?: string | null;
+            run_effort?: string | null;
+            run_fast: boolean;
             /** @description Background runs' model; `model` when unset. */
             run_model?: string | null;
             status: components["schemas"]["AssistantStatus"];
             /** @description An IANA name, such as `Europe/Berlin`: timers and hours are in it. */
             timezone: string;
+            tool_rules: {
+                [key: string]: components["schemas"]["Rule"];
+            };
             /**
              * Format: int64
              * @description Notices you haven't read.
@@ -4199,8 +4431,17 @@ export interface components {
              * @description Of those, the ones that need you: approvals, questions and `high` ones.
              */
             urgent: number;
+            /**
+             * Format: int64
+             * @description Of which used today, in its timezone.
+             */
+            used_today: number;
             /** Format: uuid */
             user: string;
+            /** @description `weekdays` or `daily`. */
+            working_days: string;
+            /** @description `HH:MM-HH:MM` in its timezone: when connector check-ins run. */
+            working_hours: string;
         };
         /** @description What the assistant knows at the start of a conversation (§5.2). */
         AssistantContext: {
@@ -4219,7 +4460,7 @@ export interface components {
             user: string;
         };
         /** @enum {string} */
-        AssistantStatus: "idle" | "working" | "paused";
+        AssistantStatus: "idle" | "working" | "paused" | "over_budget" | "model_unavailable";
         AttachMachine: {
             /** @description Take it from the thread that holds it. Project owners only. */
             force?: boolean;
@@ -4746,6 +4987,10 @@ export interface components {
             /** @description Always allow this command (or action) in the project. Project owners only. */
             remember?: boolean;
         };
+        DecideProposal: {
+            /** @description `accept` or `reject`. */
+            decision: string;
+        };
         /** @description Approve (optionally renamed, or to another enabled write vault) or reject. */
         DecideSave: {
             approve: boolean;
@@ -4757,6 +5002,7 @@ export interface components {
         Decision: "approve" | "deny";
         DelegateMessage: {
             message: string;
+            mode?: components["schemas"]["SteerMode"] | null;
         };
         /** @description A thread the assistant starts for its person (home thread only). */
         DelegateThread: {
@@ -5099,6 +5345,31 @@ export interface components {
              */
             restore_target?: string | null;
         };
+        Gate: {
+            class: components["schemas"]["ActionClass"];
+            /** @description The reviewer's, or why it asks. */
+            reason?: string | null;
+            /** @description Whether the reviewer approved it. */
+            reviewed: boolean;
+            verdict: components["schemas"]["GateVerdict"];
+        };
+        /** @description What a tool call of the assistant's may do, and why (§6.3, §6.4). */
+        GateRequest: {
+            args: Record<string, never>;
+            class?: components["schemas"]["ActionClass"] | null;
+            /** @description Its description, for the reviewer. */
+            description?: string;
+            destructive?: boolean;
+            /** @description An MCP tool's annotations. */
+            read_only?: boolean;
+            /** @description `thread:<id>` it acts on, if any. */
+            subject?: string | null;
+            /** @description What it does, in a line. */
+            summary: string;
+            tool: string;
+        };
+        /** @enum {string} */
+        GateVerdict: "act" | "ask" | "deny";
         GatewayToken: {
             /** Format: date-time */
             expires_at: string;
@@ -5214,6 +5485,25 @@ export interface components {
             pci_address?: string | null;
             /** @description `nvidia`, `amd`, `intel`, `apple`, or the PCI vendor ID. */
             vendor: string;
+        };
+        /** @description A pre-approval its person confirmed for a follow-up (§6.4). */
+        Grant: {
+            /** @description `create_thread`, `send_message`, `steer_thread`. */
+            actions: string[];
+            /** Format: date-time */
+            confirmed_at?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** @description What the person asked, quoted. */
+            request: string;
+            /** Format: date-time */
+            revoked_at?: string | null;
+            /** @description `thread:<id>`, `pr:<repo>#<n>`, `project:<id>`. */
+            subjects: string[];
         };
         /** @description One stop in a review guide: a place in the change, and what to see there. */
         GuideStop: {
@@ -6329,6 +6619,24 @@ export interface components {
             needed: components["schemas"]["SecretNeed"][];
             settings: components["schemas"]["SecretSettings"];
         };
+        /** @description A change the assistant proposes to what only its person writes (D4). */
+        Proposal: {
+            content: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description What it has now. */
+            current: string;
+            /** @description `accepted` or `rejected`, once decided. */
+            decision?: string | null;
+            /** Format: uuid */
+            id: string;
+            path: string;
+            reason: string;
+        };
+        Propose: {
+            content: string;
+            reason: string;
+        };
         /** @description What GitHub did, and as whom. */
         PullRequestActed: {
             acting_as: components["schemas"]["GithubActingAs"];
@@ -6602,6 +6910,17 @@ export interface components {
             endpoint_id: string;
             info?: components["schemas"]["DeviceInfo"] | null;
         };
+        RequestGrant: {
+            actions: string[];
+            /**
+             * Format: int64
+             * @description How long it lasts, at most 14.
+             */
+            days?: number | null;
+            /** @description The person's words, quoted. */
+            request: string;
+            subjects: string[];
+        };
         /** @description `POST /v1/machines/{id}/restore` (§14.8). */
         RestoreMachine: {
             /** @description A snapshot in the machine's history. */
@@ -6613,8 +6932,48 @@ export interface components {
             /** Format: int32 */
             version?: number | null;
         };
+        /** @description One of auto-review's verdicts. */
+        Review: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            model?: string | null;
+            /** @description `overruled` or `flagged`, if the person disagreed. */
+            outcome?: string | null;
+            reason: string;
+            summary: string;
+            /** Format: uuid */
+            thread?: string | null;
+            tool: string;
+            /** @description `approve`, `deny` or `escalate`. */
+            verdict: string;
+        };
+        /** @description What auto-review has done lately, to tune it by. */
+        ReviewCounts: {
+            /** Format: int64 */
+            approved: number;
+            /** Format: int64 */
+            denied: number;
+            /** Format: int64 */
+            escalated: number;
+            /**
+             * Format: int64
+             * @description Approvals the person said it shouldn't have made.
+             */
+            flagged: number;
+            /**
+             * Format: int64
+             * @description Escalations the person approved anyway.
+             */
+            overruled: number;
+        };
         /** @enum {string} */
         ReviewVerdict: "comment" | "approve" | "request_changes";
+        Reviews: {
+            counts: components["schemas"]["ReviewCounts"];
+            recent: components["schemas"]["Review"][];
+        };
         Rollback: {
             /**
              * Format: int64
@@ -6648,6 +7007,11 @@ export interface components {
             path: string;
             value?: string | null;
         };
+        /**
+         * @description What an action class's calls do (§6.3).
+         * @enum {string}
+         */
+        Rule: "act" | "review" | "ask";
         Run: {
             /** Format: date-time */
             created_at: string;
@@ -6835,6 +7199,27 @@ export interface components {
             name?: string | null;
             /** @description What to do when it fires. */
             note: string;
+        };
+        SetWatch: {
+            /**
+             * Format: int64
+             * @description At most 14.
+             */
+            days?: number | null;
+            /**
+             * Format: date-time
+             * @description If nothing happens by then, a follow-up fires with this note.
+             */
+            deadline?: string | null;
+            deadline_note?: string | null;
+            events?: string[];
+            /**
+             * Format: uuid
+             * @description A confirmed grant the runs it wakes may act on.
+             */
+            grant?: string | null;
+            note: string;
+            subject: string;
         };
         /** @description Deliberate confirmation of cryptographic org destruction. */
         ShredOrg: {
@@ -7293,6 +7678,15 @@ export interface components {
         UpdateAssistant: {
             /** Format: int64 */
             batch_window_secs?: number | null;
+            /** @description The whole map: a class's rule, `destructive` never `act`. */
+            class_rules?: {
+                [key: string]: components["schemas"]["Rule"];
+            } | null;
+            /** Format: int64 */
+            daily_budget?: number | null;
+            /** @description Empty to clear. */
+            effort?: string | null;
+            fast?: boolean | null;
             /** @description Empty to clear. */
             model?: string | null;
             /** Format: int64 */
@@ -7304,10 +7698,23 @@ export interface components {
             paused_until?: string | null;
             /** @description The whole list; your one-off project stays in it. */
             projects?: string[] | null;
+            quiet_high?: boolean | null;
+            /** @description Empty to clear. */
+            quiet_hours?: string | null;
             resume?: boolean;
+            /** @description Empty to clear. */
+            review_model?: string | null;
+            /** @description Empty to clear. */
+            run_effort?: string | null;
+            run_fast?: boolean | null;
             /** @description Empty to clear. */
             run_model?: string | null;
             timezone?: string | null;
+            tool_rules?: {
+                [key: string]: components["schemas"]["Rule"];
+            } | null;
+            working_days?: string | null;
+            working_hours?: string | null;
         };
         UpdateConnection: {
             label?: string | null;
@@ -7496,6 +7903,26 @@ export interface components {
             /** Format: date-time */
             last_failed_time?: string | null;
             last_failed_wal?: string | null;
+        };
+        /** @description A follow-up on an event rather than a time (§4.4). */
+        Watch: {
+            created_by: string;
+            /**
+             * Format: uuid
+             * @description Its deadline timer, if it has one.
+             */
+            deadline?: string | null;
+            /** @description `finished`, `failed`, `waiting`, `review`, `comment`, `checks`, `merged`, `closed`; any when empty. */
+            events: string[];
+            /** Format: uuid */
+            grant?: string | null;
+            /** Format: uuid */
+            id: string;
+            note: string;
+            /** @description `thread:<id>` or `pr:<repo>#<n>`. */
+            subject: string;
+            /** Format: date-time */
+            until: string;
         };
         /** @description One of its person's threads, as the assistant sees it. */
         WatchedThread: {
@@ -7828,6 +8255,189 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AssistantContext"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    assistant_events: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description `notice` and `status` events as SSE */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    assistant_gate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GateRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Gate"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_assistant_grants: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Grant"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    request_assistant_grant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RequestGrant"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Grant"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revoke_assistant_grant: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    confirm_assistant_grant: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Grant"];
                 };
             };
             404: {
@@ -8205,6 +8815,171 @@ export interface operations {
             };
         };
     };
+    list_assistant_proposals: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    propose_assistant_instructions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Propose"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    decide_assistant_proposal: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideProposal"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_assistant_reviews: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Reviews"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    flag_assistant_review: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_assistant_runs: {
         parameters: {
             query?: {
@@ -8532,6 +9307,108 @@ export interface operations {
         requestBody?: never;
         responses: {
             202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_assistant_watches: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Watch"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_assistant_watch: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetWatch"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Watch"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancel_assistant_watch: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };

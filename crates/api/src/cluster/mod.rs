@@ -2,6 +2,9 @@
 
 pub mod activity;
 pub mod assistant;
+mod assistant_delivery;
+mod assistant_follow;
+pub(crate) mod assistant_gate;
 mod auth;
 mod browse;
 mod browser;
@@ -75,6 +78,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(threads::router())
         .merge(subagents::router())
         .merge(assistant::router())
+        .merge(assistant_gate::router())
+        .merge(assistant_follow::router())
+        .merge(assistant_delivery::router())
         .merge(notes_live::router())
         .merge(integrations::router())
         .merge(secret_store::router())

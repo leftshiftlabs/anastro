@@ -811,6 +811,7 @@ pub(crate) async fn github_webhook(
                     "repo": repo, "action": action,
                     "number": number,
                     "state": v["pull_request"]["state"].as_str().or(v["state"].as_str()),
+                    "merged": v["pull_request"]["merged"].as_bool(),
                     "conclusion": v["check_suite"]["conclusion"].as_str()
                         .or(v["check_run"]["conclusion"].as_str()),
                     "sha": v["pull_request"]["head"]["sha"].as_str().or(v["sha"].as_str()),
