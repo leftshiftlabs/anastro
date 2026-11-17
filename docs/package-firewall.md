@@ -130,10 +130,8 @@ The registry hosts are fixed in code, not configured:
   address, CA) to `/var/lib/anastro-hostagent/egress.json` (root-only)
   whenever its taps change. The proxy reloads it when it changes, and before
   refusing an address it doesn't know.
-- **Opting a machine out:** if the cluster allows it
-  (`allow_machine_opt_out`), a machine whose env sets
-  `ANASTRO_PACKAGE_FIREWALL=off` is listed without its CA, so its registry
-  connections pass through like any other.
+- **No opting out:** a machine can't turn the firewall off for itself,
+  whatever its env says. The cluster's `enabled` is the only switch.
 
 ## 4. Checks
 
@@ -249,7 +247,6 @@ enabled = true              # default
 cooldown = "1d"             # "0s": no cooldown
 cooldown_exempt = []        # "@myorg/*", "requests"
 fail_closed = false         # OSV unreachable: allow and log (false) or 503 (true)
-allow_machine_opt_out = false   # honor a machine's ANASTRO_PACKAGE_FIREWALL=off
 
 [machines.package_firewall.upstream]   # defaults: the public registries
 npm = "https://registry.npmjs.org/"
@@ -262,10 +259,9 @@ pypi_files = "https://files.pythonhosted.org/"
   `cooldown_exempt` entries are names or prefixes ending in `*`.
 - `machined` (`crates/api/src/node/services.rs`) starts `anastro-egress`
   before the host agent, renders `/run/anastro/egress.env`, and sets
-  `ANASTRO_PACKAGE_FIREWALL=true` in `hostagent.env`, with
-  `ANASTRO_PACKAGE_FIREWALL_OPT_OUT=true` when `allow_machine_opt_out` is
-  set. It does all of this only if the image has the unit, so an image
-  without it keeps machines on plain NAT.
+  `ANASTRO_PACKAGE_FIREWALL=true` in `hostagent.env`. It does all three only
+  if the image has the unit, so an image without it keeps machines on plain
+  NAT.
 
 | Setting | Env var (egress) |
 |---|---|
@@ -287,14 +283,8 @@ Vendor credentials for an upstream aren't supported yet (§10).
   leave the plan, so `anastro-egress` stays up, unused, until the node
   reboots. Machines booted while it was off have `egress_trusted = false`
   and pass through after it's turned back on, until their next boot.
-- **One machine:** only if the cluster sets `allow_machine_opt_out = true`;
-  otherwise the variable does nothing, and whether machines are checked is
-  the operator's call alone. With it set, `ANASTRO_PACKAGE_FIREWALL=off` in
-  the machine's env gets the proxy the machine with no CA, so its registry
-  connections are spliced like any other: still redirected, still logged.
-  A machine's env is fixed at creation, so this is set when it's made.
-  Changing `allow_machine_opt_out` restarts the host agent, which rewrites
-  the proxy's list, so it applies to running machines at once.
+- There's no switch for one machine or project: a machine's env can't turn
+  it off, and neither can anyone without the cluster config.
 - There's no switch for the hostname log alone.
 
 User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
@@ -305,8 +295,7 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   containers inside a machine (`RUN npm install` in a Dockerfile) and Nix's
   `fetchurl`, which uses the bundle shipped in nixpkgs, fail with certificate
   errors on those five hosts. The fix is adding
-  `/etc/ssl/certs/ca-certificates.crt` to the container, or, where the
-  cluster allows it, the machine's `ANASTRO_PACKAGE_FIREWALL=off`.
+  `/etc/ssl/certs/ca-certificates.crt` to the container.
 - **QUIC** is dropped everywhere, not only for registries. Browsers and
   HTTP/3 clients fall back to TCP.
 - **Restarts:** a restart of `anastro-egress` (a deploy) resets the machines'
@@ -321,7 +310,7 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
    per-machine hostname logging.
 2. **Decrypt and check the registry hosts. Built.** The per-machine CA and
    its delivery to the guest, the malware check, the cooldown, vendor
-   upstreams, and the per-machine opt-out.
+   upstreams.
 3. **macOS workers. Not done.** Tart machines use Softnet: there is no
    nftables, so the redirect would be a pf `rdr` on the vmnet bridge, with
    the original destination from pf (`DIOCNATLOOK`). None of that has been
@@ -377,12 +366,8 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   feed alongside OSV.
 - **The PyPI JSON API** (`/pypi/{project}/json`, which Poetry reads) and
   npm's per-version documents, filtered as the index is.
-- **Visibility:** refusals in the machine's activity and in the UI, and a
-  per-project setting next to the machine defaults.
+- **Visibility:** refusals in the machine's activity and in the UI.
 - **Upstream credentials:** a secret reference for a vendor token.
-- **Updating the list of machines when only a machine's env changes**
-  (turning the opt-out on or off). Today the list is rewritten when taps
-  change, so a change waits for the machine's next start.
 
 ## 10. Open questions
 

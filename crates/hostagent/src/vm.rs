@@ -171,11 +171,6 @@ pub(crate) struct Record {
     pub(crate) egress_trusted: bool,
 }
 
-/// A machine whose env sets this to `off` has its registry connections
-/// passed through unchecked, like any other, if the cluster allows it
-/// (`[machines.package_firewall] allow_machine_opt_out`).
-pub const PACKAGE_FIREWALL_ENV: &str = "ANASTRO_PACKAGE_FIREWALL";
-
 /// What a saved VM was, to restore it only into what it left.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saved {
@@ -1918,7 +1913,6 @@ impl Manager {
             return Ok(());
         };
         let _lock = self.net_lock.lock().await;
-        let opt_out = net.egress.as_ref().is_some_and(|e| e.opt_out);
         let (ports, egress): (Vec<Port>, Vec<anastro_egress::Machine>) = {
             let machines = self.machines.lock().expect("machines");
             let tapped: Vec<_> = machines
@@ -1930,15 +1924,10 @@ impl Manager {
                 .iter()
                 .map(|(m, port)| {
                     let r = m.record();
-                    let off = opt_out
-                        && r.spec
-                            .env
-                            .get(PACKAGE_FIREWALL_ENV)
-                            .is_some_and(|v| v.eq_ignore_ascii_case("off"));
                     anastro_egress::Machine {
                         id: m.id,
                         ip: port.ip,
-                        ca: r.egress_ca.filter(|_| r.egress_trusted && !off),
+                        ca: r.egress_ca.filter(|_| r.egress_trusted),
                     }
                 })
                 .collect();
@@ -2331,18 +2320,11 @@ pub mod tests {
     }
 
     /// With the egress proxy on, a machine boots trusting a CA of its own,
-    /// which the proxy is told of; one whose env turns the firewall off is
-    /// listed without it, if the cluster lets machines opt out. Not on
-    /// Linux, where plugging a machine in makes a real tap.
+    /// which the proxy is told of, whatever its env says. Not on Linux, where plugging a machine in makes a
+    /// real tap.
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn machines_boot_trusting_their_own_ca() {
-        boot_trusting_their_own_ca(true).await;
-        boot_trusting_their_own_ca(false).await;
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn boot_trusting_their_own_ca(opt_out: bool) {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vmm = Arc::new(fake::Vmm::default());
         let list = dir.path().join("egress.json");
@@ -2355,7 +2337,6 @@ pub mod tests {
             egress: Some(crate::net::Egress {
                 port: anastro_egress::PORT,
                 machines: list.clone(),
-                opt_out,
             }),
         };
         let manager = open_networked(
@@ -2369,7 +2350,8 @@ pub mod tests {
         .await;
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let mut off = spec("off");
-        off.env.insert(PACKAGE_FIREWALL_ENV.into(), "off".into());
+        off.env
+            .insert("ANASTRO_PACKAGE_FIREWALL".into(), "off".into());
         let run = [
             desired(a, 1, DesiredState::Running, spec("on")),
             desired(b, 1, DesiredState::Running, off),
@@ -2402,15 +2384,11 @@ pub mod tests {
             serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
         let entry = |id: Uuid| told.machines.iter().find(|m| m.id == id).unwrap().clone();
         assert_eq!(entry(a).ca.as_deref(), Some(ca_a.as_str()));
-        if opt_out {
-            assert_eq!(entry(b).ca, None, "the firewall is off for it");
-        } else {
-            assert_eq!(
-                entry(b).ca.as_deref(),
-                Some(ca_b.as_str()),
-                "it can't opt out"
-            );
-        }
+        assert_eq!(
+            entry(b).ca.as_deref(),
+            Some(ca_b.as_str()),
+            "a machine can't turn it off"
+        );
         assert_ne!(entry(a).ip, entry(b).ip);
     }
 

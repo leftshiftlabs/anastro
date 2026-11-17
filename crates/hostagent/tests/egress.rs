@@ -206,7 +206,6 @@ async fn machines_web_connections_go_through_the_proxy() {
         egress: Some(Egress {
             port: anastro_egress::PORT,
             machines: machines.clone(),
-            opt_out: false,
         }),
     };
     network.apply(&[], &[]).await.unwrap();
@@ -302,7 +301,8 @@ async fn machines_web_connections_go_through_the_proxy() {
     assert!(ok && out == "direct", "{out}");
     assert_eq!(*heard.lock().unwrap(), [Some("example.com".to_owned())]);
 
-    // A machine with the firewall off: its registry connections pass too.
+    // A machine booted before the firewall came on, which doesn't trust a
+    // CA yet: its registry connections pass too.
     tell(None, "10.213.0.2");
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let _ = curl(format!("{registry} https://registry.npmjs.org/lodash")).await;

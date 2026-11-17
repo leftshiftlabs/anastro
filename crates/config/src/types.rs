@@ -709,7 +709,8 @@ impl Default for Machines {
 /// machines' web connections go through each host's egress proxy, which
 /// decrypts and checks those to the public npm and PyPI registries. Versions
 /// OSV reports as malware are left out of metadata and refused as downloads,
-/// and versions newer than `cooldown` are left out of metadata.
+/// and versions newer than `cooldown` are left out of metadata. `enabled` is
+/// the only way to turn it off: machines can't opt out.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PackageFirewall {
@@ -723,9 +724,6 @@ pub struct PackageFirewall {
     /// When OSV can't be reached: refuse what can't be checked (`503`)
     /// rather than allow it and log.
     pub fail_closed: bool,
-    /// Let a machine whose env sets `ANASTRO_PACKAGE_FIREWALL=off` pass
-    /// through unchecked. Off, the variable does nothing.
-    pub allow_machine_opt_out: bool,
     pub upstream: PackageUpstreams,
 }
 
@@ -736,7 +734,6 @@ impl Default for PackageFirewall {
             cooldown: "1d".into(),
             cooldown_exempt: Vec::new(),
             fail_closed: false,
-            allow_machine_opt_out: false,
             upstream: PackageUpstreams::default(),
         }
     }

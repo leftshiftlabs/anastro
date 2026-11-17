@@ -159,7 +159,6 @@
           "cooldown": "1d",
           "cooldown_exempt": [],
           "fail_closed": false,
-          "allow_machine_opt_out": false,
           "upstream": {
             "npm": "https://registry.npmjs.org/",
             "pypi": "https://pypi.org/simple/",
@@ -1116,7 +1115,6 @@
             "cooldown": "1d",
             "cooldown_exempt": [],
             "fail_closed": false,
-            "allow_machine_opt_out": false,
             "upstream": {
               "npm": "https://registry.npmjs.org/",
               "pypi": "https://pypi.org/simple/",
@@ -1222,7 +1220,7 @@
       ]
     },
     "PackageFirewall": {
-      "description": "The package firewall (`docs/package-firewall.md`): on Linux workers,\nmachines' web connections go through each host's egress proxy, which\ndecrypts and checks those to the public npm and PyPI registries. Versions\nOSV reports as malware are left out of metadata and refused as downloads,\nand versions newer than `cooldown` are left out of metadata.",
+      "description": "The package firewall (`docs/package-firewall.md`): on Linux workers,\nmachines' web connections go through each host's egress proxy, which\ndecrypts and checks those to the public npm and PyPI registries. Versions\nOSV reports as malware are left out of metadata and refused as downloads,\nand versions newer than `cooldown` are left out of metadata. `enabled` is\nthe only way to turn it off: machines can't opt out.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -1244,11 +1242,6 @@
         },
         "fail_closed": {
           "description": "When OSV can't be reached: refuse what can't be checked (`503`)\nrather than allow it and log.",
-          "type": "boolean",
-          "default": false
-        },
-        "allow_machine_opt_out": {
-          "description": "Let a machine whose env sets `ANASTRO_PACKAGE_FIREWALL=off` pass\nthrough unchecked. Off, the variable does nothing.",
           "type": "boolean",
           "default": false
         },

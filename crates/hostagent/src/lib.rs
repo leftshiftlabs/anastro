@@ -230,11 +230,6 @@ pub struct Args {
     #[arg(long, env = "ANASTRO_PACKAGE_FIREWALL", default_value_t = false, action = clap::ArgAction::Set)]
     pub package_firewall: bool,
 
-    /// `[machines.package_firewall] allow_machine_opt_out`: a machine whose
-    /// env sets `ANASTRO_PACKAGE_FIREWALL=off` is passed through unchecked.
-    #[arg(long, env = "ANASTRO_PACKAGE_FIREWALL_OPT_OUT", default_value_t = false, action = clap::ArgAction::Set)]
-    pub package_firewall_opt_out: bool,
-
     /// Where the egress proxy listens, on the host's address on the bridge.
     #[arg(long, env = "ANASTRO_EGRESS_PORT", default_value_t = anastro_egress::PORT)]
     pub egress_port: u16,
@@ -350,7 +345,6 @@ mod runtime {
             egress: args.package_firewall.then(|| net::Egress {
                 port: args.egress_port,
                 machines: args.state_dir.join("egress.json"),
-                opt_out: args.package_firewall_opt_out,
             }),
         });
         let capacity = inventory::capacity(
