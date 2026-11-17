@@ -2940,6 +2940,44 @@ export interface paths {
         patch: operations["update_board_card"];
         trace?: never;
     };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make a card wait for another of the project's: it's blocked (can't
+         *     start, its column's step waits, it can't leave its column) until that's
+         *     in its own board's last column.
+         */
+        post: operations["add_board_card_dependency"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies/{on}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Stop a card waiting for another. */
+        delete: operations["remove_board_card_dependency"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/projects/{project}/boards/{board}/cards/{card}/review": {
         parameters: {
             query?: never;
@@ -3681,6 +3719,23 @@ export interface paths {
         head?: never;
         /** Edit a card's title or description. */
         patch: operations["agent_edit_card"];
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/depend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Make a card wait for another of the project's, or stop it waiting. */
+        post: operations["agent_depend"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/threads/{id}/board/cards/{card}/message": {
@@ -4670,6 +4725,8 @@ export interface components {
              * @description The first column without one.
              */
             column?: string | null;
+            /** @description Cards of the project's it waits for. */
+            depends_on?: string[];
             /** @description Markdown, at most 64 KiB. */
             description?: string | null;
             /**
@@ -4689,6 +4746,14 @@ export interface components {
              */
             position?: number | null;
             step?: components["schemas"]["Step"] | null;
+        };
+        /** @description `POST …/cards/{card}/dependencies`. */
+        AddDependency: {
+            /**
+             * Format: uuid
+             * @description The card it waits for, on any of the project's boards.
+             */
+            on: string;
         };
         /** @description `POST /v1/orgs/{org}/mcp-servers`. */
         AddMcpServer: {
@@ -4728,6 +4793,8 @@ export interface components {
             board: string;
             /** @description A column's ID or name; the first column by default. */
             column?: string | null;
+            /** @description Cards it waits for, by ID or the end of it. */
+            depends_on?: string[];
             description?: string | null;
             /** @description Start it at once, rather than leave a draft. */
             start?: boolean;
@@ -4738,6 +4805,13 @@ export interface components {
             boards: components["schemas"]["Board"][];
             /** @description The cards this thread is. */
             cards: components["schemas"]["ThreadCard"][];
+        };
+        /** @description `board_depend`. */
+        AgentDepend: {
+            /** @description The card it waits for: its ID, or the end of it. */
+            on: string;
+            /** @description Remove the dependency instead. */
+            remove?: boolean;
         };
         /** @description `board_update`. */
         AgentEditCard: {
@@ -5180,6 +5254,16 @@ export interface components {
             id: string;
             name: string;
             /**
+             * Format: uuid
+             * @description Where they go when they close unmerged.
+             */
+            on_closed?: string | null;
+            /**
+             * Format: uuid
+             * @description Where its cards go when their thread's pull requests merge.
+             */
+            on_merged?: string | null;
+            /**
              * Format: int32
              * @description 0 first.
              */
@@ -5218,6 +5302,8 @@ export interface components {
             column: string;
             /** Format: date-time */
             created_at: string;
+            /** @description The cards it waits for; it's blocked while one isn't done. */
+            depends_on?: components["schemas"]["CardDependency"][];
             /** @description Markdown. */
             description: string;
             /** Format: uuid */
@@ -5243,6 +5329,18 @@ export interface components {
             /** @description Why the column's step couldn't be sent; the card moved all the same. */
             step_error?: string | null;
         };
+        /** @enum {string} */
+        CardChecks: "passing" | "failing" | "pending";
+        /** @description A card another waits for. */
+        CardDependency: {
+            /** Format: uuid */
+            board: string;
+            /** Format: uuid */
+            card: string;
+            /** @description In its board's last column. */
+            done: boolean;
+            title: string;
+        };
         /** @description One message of a card's thread, as `board_read` gives it. */
         CardMessage: {
             /** @description `user` or `assistant`. */
@@ -5251,11 +5349,15 @@ export interface components {
         };
         /** @description A pull request linked to a card's thread (§19.1). */
         CardPullRequest: {
+            checks?: components["schemas"]["CardChecks"] | null;
             /** Format: int64 */
             number: number;
             /** @description `owner/name`. */
             repo: string;
+            state?: components["schemas"]["CardPullState"] | null;
         };
+        /** @enum {string} */
+        CardPullState: "draft" | "open" | "merged" | "closed";
         /** @description `board_read`: a card and what its thread said last. */
         CardRead: {
             /** @description Its thread's latest answer. */
@@ -8489,6 +8591,13 @@ export interface components {
         UpdateColumn: {
             gate?: components["schemas"]["ColumnGate"] | null;
             name?: string | null;
+            /** Format: uuid */
+            on_closed?: string | null;
+            /**
+             * Format: uuid
+             * @description A column of the board; `null` removes the rule.
+             */
+            on_merged?: string | null;
             /** Format: int32 */
             position?: number | null;
             step?: components["schemas"]["Step"] | null;
@@ -16136,6 +16245,84 @@ export interface operations {
             };
         };
     };
+    add_board_card_dependency: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddDependency"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It would wait for itself */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_board_card_dependency: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+                on: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     review_board_card: {
         parameters: {
             query?: never;
@@ -18028,6 +18215,58 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_depend: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentDepend"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It would wait for itself */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

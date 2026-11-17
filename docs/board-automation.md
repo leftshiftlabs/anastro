@@ -150,9 +150,8 @@ reopens it, refetching, when it's back.
 
 ## 3. Board tools for agents
 
-Status: built, except `board_depend` (with dependencies, §6).
-`crates/api/src/cluster/board_tools.rs`, `agents/src/boards.ts`, migration
-`0108_board_tools.sql`.
+Status: built. `crates/api/src/cluster/board_tools.rs`,
+`agents/src/boards.ts`, migration `0108_board_tools.sql`.
 
 ### 3.1 How they reach `apid`
 
@@ -245,8 +244,8 @@ are none:
 
 ## 5. Review gates
 
-Status: built, apart from pull request rules passing a gate (§6.2) and the
-notices (§7). `crates/api/src/cluster/gates.rs`, migration `0109_gates.sql`.
+Status: built, apart from the notices (§7).
+`crates/api/src/cluster/gates.rs`, migration `0109_gates.sql`.
 
 ### 5.1 A gate
 
@@ -298,8 +297,8 @@ in `boards.card_reviews`.
   with `force: true` (`anastroctl board card move --force`, Force past gate
   in the card's menu). It's recorded as a `force` decision, on the card
   (`forced_by`) and as a `board.card_forced` audit event. Others get 403.
-- A pull request rule (§6.2) will move a card through its gate, recorded
-  the same way: a merge on GitHub is a decision made there.
+- A pull request rule (§6.2) moves a card through its gate, recorded as a
+  `pull_request` decision: a merge on GitHub is a decision made there.
 
 ### 5.4 Agent reviewers
 
@@ -339,32 +338,52 @@ prompt and the step's summary. It reviews, then calls `board_step_done` with
 
 ## 6. Dependencies and pull request rules
 
+Status: built. `crates/api/src/cluster/board_rules.rs`, migration
+`0110_dependencies.sql`.
+
 ### 6.1 Dependencies
 
 - `boards.card_dependencies (card, depends_on)` links any two cards in a
-  project, on the same board or not. Cycles are refused (409).
+  project, on the same board or not: `POST …/cards/{card}/dependencies
+  {on}`, `DELETE …/cards/{card}/dependencies/{on}`, `depends_on` on a new
+  card, the agents' `board_depend`, `anastroctl board card depend`, and
+  Dependencies… in the card's menu. Cycles are refused (409), directly or
+  through other cards.
 - A card is **blocked** while any card it depends on isn't in its own
   board's last column.
-- A blocked card shows Blocked with what it waits on. It can't start, its
-  column's step doesn't run when it enters, and it can't leave its column.
-- When its last dependency reaches a last column, the worker unblocks it. If
-  it sits in a column with a step it hasn't run, the step runs then, which
-  starts a draft.
+- A blocked card shows Waiting for what it waits on. It can't start (409
+  `urn:anastro:problem:blocked`), its column's step doesn't run when it
+  enters (the card remembers it, `cards.step_waiting`), and it can't leave
+  its column, except by an owner's force or a pull request rule.
+- When its last dependency reaches a last column, the worker (woken by the
+  move) runs the step it waited for, which starts a draft, as whoever moved
+  it in.
 - Deleting a card drops the links to it, which may unblock others.
 
 ### 6.2 Pull request rules
 
 - A column may name where its cards go when their thread's pull request
-  **merges** (`on_merged`) and when it **closes unmerged** (`on_closed`).
-- A card with several pull requests moves on the last one to merge, or once
-  all have closed.
-- The PR's state comes from GitHub's `pull_request` webhooks when the tunnel
-  is on. Otherwise every 5 minutes the worker reads the open pull requests of
-  cards in columns with rules, through the App.
-- Cards show each pull request's state: draft, open, merged or closed, and
-  its checks passing, failing or pending. That state is kept in
-  `threads.pull_requests` (new columns `state`, `checks`, `state_at`) and
-  updated by the same webhooks and polls.
+  **merges** (`on_merged`) and when it **closes unmerged** (`on_closed`):
+  another column of the board, set with `PATCH …/columns/{column}`,
+  `anastroctl board column rules`, or Pull request rules in the column's
+  menu.
+- A card with several pull requests moves once all are merged or closed: to
+  `on_merged` if any merged, else `on_closed`. A rule moves a card once per
+  entry into the column (`cards.rule_moved`), so two columns' rules can't
+  send it back and forth; a person moving it in again arms it again.
+- Rules move as whoever moved the card into the column, while they're
+  still an editor, and pass the column's gate and the card's dependencies,
+  recorded as a `pull_request` decision: a merge on GitHub is a decision
+  made there.
+- The board worker reads card threads' pull requests from GitHub as the
+  app (at most 20 a pass): when GitHub's `pull_request`, review and check
+  webhooks mark them (the webhook bumps the link's revision, which wakes the
+  worker), and otherwise every 5 minutes while they're open. Merged and
+  closed ones are read again only when marked.
+- Cards show each pull request's state (draft, open, merged or closed) and
+  its checks (passing, failing or pending), kept in `threads.pull_requests`
+  (`state`, `checks`, `state_at`, `state_revision`); `board show` and the
+  agents' `board_get` show them too.
 
 ## 7. Notifications
 

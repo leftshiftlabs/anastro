@@ -13,7 +13,7 @@ mod gh;
 mod git;
 pub(crate) mod github;
 pub mod mcp;
-mod pulls;
+pub(super) mod pulls;
 pub(crate) mod redirects;
 mod secrets;
 

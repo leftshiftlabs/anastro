@@ -20,7 +20,7 @@ use anastro_db::threads::{self as db_threads, ProjectRole};
 use axum::http::StatusCode;
 use uuid::Uuid;
 
-use super::boards::{bad, conflict, move_to, not_found};
+use super::boards::{Pass, bad, conflict, move_to, not_found};
 use super::threads::{self, Message};
 use super::{db, subagents};
 use crate::{ApiError, AppState};
@@ -477,7 +477,7 @@ async fn advance(
     let Some(next) = columns.get(at + 1) else {
         return;
     };
-    if let Err(e) = move_to(state, project, card, next.id, None, by, None).await {
+    if let Err(e) = move_to(state, project, card, next.id, None, by, Pass::Nothing).await {
         tracing::warn!(card = %card.id, error = ?e.detail, "moving an approved card on");
     }
 }
@@ -488,7 +488,7 @@ pub async fn hold(
     state: &AppState,
     project: Uuid,
     card: &db_boards::Card,
-    force: Option<Uuid>,
+    pass: &Pass,
 ) -> Result<(), ApiError> {
     let db = db(state)?;
     let Some(column) = db_boards::column(db, card.board_id, card.column_id).await? else {
@@ -500,7 +500,11 @@ pub async fn hold(
     if card.review.as_deref() == Some("approved") {
         return Ok(());
     }
-    if let Some(by) = force {
+    if let Pass::Rule(why) = pass {
+        db_boards::decide(db, card, None, None, "pull_request", why, "approved").await?;
+        return Ok(());
+    }
+    if let Pass::Force(by) = *pass {
         if db_threads::project_role(db, by, project)
             .await?
             .is_none_or(|r| r < ProjectRole::Owner)

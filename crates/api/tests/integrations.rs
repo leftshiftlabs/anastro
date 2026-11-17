@@ -2727,3 +2727,167 @@ async fn gh_reaches_github_through_apid_with_a_token_the_machine_never_sees(pool
     let res = c.agent.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
+
+/// Pull request rules (docs/board-automation.md §6.2): the board worker
+/// reads a card's pull requests from GitHub, keeps their state for the
+/// card, and moves it when they merge or close, through its column's gate.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn pull_request_rules_move_cards_when_their_pull_requests_merge_or_close(pool: PgPool) {
+    let c = Cluster::new(pool.clone()).await;
+    c.app_installed().await;
+    c.ok(
+        Method::POST,
+        &format!("/v1/projects/{}/repos", c.project),
+        c.alice,
+        Some(json!({"repo": "acme/api", "write": true})),
+    )
+    .await;
+    sqlx::query("update auth.projects set boards = true where id = $1")
+        .bind(c.project)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let boards = format!("/v1/projects/{}/boards", c.project);
+    let board = c
+        .ok(
+            Method::POST,
+            &boards,
+            c.bob.1,
+            Some(json!({"name": "Release"})),
+        )
+        .await;
+    let col = |name: &str| {
+        board["board"]["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["name"] == name)
+            .unwrap()["id"]
+            .clone()
+    };
+    let (backlog, review, done) = (col("Backlog"), col("Review"), col("Done"));
+    // Review: on merge to Done, on close back to Backlog; and a gate the merge passes.
+    let review_path = format!("{boards}/Release/columns/{}", review.as_str().unwrap());
+    let ruled = c
+        .ok(
+            Method::PATCH,
+            &review_path,
+            c.bob.1,
+            Some(json!({"on_merged": done, "on_closed": backlog, "gate": {}})),
+        )
+        .await;
+    assert_eq!(ruled["board"]["columns"][2]["on_merged"], done);
+    // A rule names a column of the same board, not its own.
+    assert_eq!(
+        c.call(
+            Method::PATCH,
+            &review_path,
+            c.bob.1,
+            Some(json!({"on_merged": review}))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    let cards = format!("{boards}/Release/cards");
+    let mut card_of = Vec::new();
+    for (n, title) in [(12u64, "Dark mode"), (13, "Flaky test")] {
+        let (thread, _) = c.thread().await;
+        c.github
+            .pull("acme/api", n, title, &format!("anastro/{n}"), "dave-gh");
+        c.ok(
+            Method::POST,
+            &format!("/v1/threads/{thread}/pull-requests"),
+            c.bob.1,
+            Some(json!({"url": format!("acme/api#{n}")})),
+        )
+        .await;
+        let card = c
+            .ok(
+                Method::POST,
+                &cards,
+                c.bob.1,
+                Some(json!({"thread": thread, "column": review})),
+            )
+            .await;
+        card_of.push(card["card"]["id"].as_str().unwrap().to_owned());
+    }
+    let card = |b: &Value, id: &str| {
+        b["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == id)
+            .unwrap()
+            .clone()
+    };
+
+    // Read: open, and they stay.
+    anastro_api::cluster::boards::advance_done(&c.state)
+        .await
+        .unwrap();
+    let now = c
+        .ok(Method::GET, &format!("{boards}/Release"), c.carol, None)
+        .await;
+    let dark = card(&now, &card_of[0]);
+    assert_eq!(dark["column"], review);
+    assert_eq!(dark["pull_requests"][0]["state"], "open");
+    assert_eq!(dark["review"]["state"], "pending");
+
+    // One merges, one closes; GitHub's webhook marks them, and the worker moves both.
+    c.github.with_pull("acme/api", 12, |p| {
+        p.pr["state"] = json!("closed");
+        p.pr["merged"] = json!(true);
+    });
+    c.github
+        .with_pull("acme/api", 13, |p| p.pr["state"] = json!("closed"));
+    sqlx::query("update threads.pull_requests set revision = revision + 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    anastro_api::cluster::boards::advance_done(&c.state)
+        .await
+        .unwrap();
+    let now = c
+        .ok(Method::GET, &format!("{boards}/Release"), c.carol, None)
+        .await;
+    let dark = card(&now, &card_of[0]);
+    assert_eq!(dark["column"], done, "{dark}");
+    assert_eq!(dark["pull_requests"][0]["state"], "merged");
+    assert_eq!(card(&now, &card_of[1])["column"], backlog);
+    // The merge passed the gate, recorded as GitHub's decision.
+    let (decision, comment): (String, String) = sqlx::query_as(
+        "select decision, comment from boards.card_reviews where card_id = $1::uuid",
+    )
+    .bind(&card_of[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (decision.as_str(), comment.as_str()),
+        ("pull_request", "Its pull request merged on GitHub.")
+    );
+
+    // A card a rule moved back stays put: moved again into Review by a person, it waits.
+    let moved = c
+        .ok(
+            Method::PATCH,
+            &format!("{cards}/{}", card_of[1]),
+            c.bob.1,
+            Some(json!({"column": review})),
+        )
+        .await;
+    assert_eq!(moved["card"]["column"], review);
+    anastro_api::cluster::boards::advance_done(&c.state)
+        .await
+        .unwrap();
+    let now = c
+        .ok(Method::GET, &format!("{boards}/Release"), c.carol, None)
+        .await;
+    assert_eq!(
+        card(&now, &card_of[1])["column"],
+        backlog,
+        "closed again: the rule sends it back"
+    );
+}

@@ -12,6 +12,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"add_board_card", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("add_board_card_dependency:project:editor")
+permit (principal, action == Action::"add_board_card_dependency", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("add_board_column:project:editor")
 permit (principal, action == Action::"add_board_column", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -50,6 +54,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("agent_boards:thread:project:viewer")
 permit (principal is Thread, action == Action::"agent_boards", resource)
 when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("agent_depend:project:editor")
+permit (principal, action == Action::"agent_depend", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("agent_depend:thread:project:editor")
+permit (principal is Thread, action == Action::"agent_depend", resource)
+when { resource has project_editor && principal in resource.project_editor };
 
 @id("agent_edit_card:project:editor")
 permit (principal, action == Action::"agent_edit_card", resource)
@@ -1037,6 +1049,10 @@ permit (principal in Role::"cluster:admin", action == Action::"rekey_cluster_sec
 
 @id("release_workstation_mount:project:editor")
 permit (principal, action == Action::"release_workstation_mount", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("remove_board_card_dependency:project:editor")
+permit (principal, action == Action::"remove_board_card_dependency", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("remove_cluster_secret:cluster:admin")

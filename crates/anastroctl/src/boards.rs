@@ -138,6 +138,17 @@ pub enum ColumnCmd {
         #[arg(long, conflicts_with_all = ["approvers", "required", "agent_prompt", "agent_prompt_file"])]
         off: bool,
     },
+    /// Where a column's cards go when their thread's pull requests merge or close.
+    Rules {
+        board: String,
+        column: String,
+        /// A column of the board, or `none`.
+        #[arg(long)]
+        on_merged: Option<String>,
+        /// A column of the board, or `none`.
+        #[arg(long)]
+        on_closed: Option<String>,
+    },
     /// Delete an empty column.
     #[command(alias = "delete")]
     Rm { board: String, column: String },
@@ -186,6 +197,15 @@ pub enum CardCmd {
         request_changes: bool,
         #[arg(short, long)]
         message: Option<String>,
+    },
+    /// Make a card wait for another card of the project's (`--remove` to stop).
+    Depend {
+        board: String,
+        card: String,
+        /// The card it waits for, on this board, or any card's ID.
+        on: String,
+        #[arg(long)]
+        remove: bool,
     },
     /// Start a draft's thread.
     Start { board: String, card: String },
@@ -346,12 +366,33 @@ impl Boards<'_> {
                 }
                 format!("  [{}]", tags.join(", "))
             });
-            let step = format!("{step}{gate}");
+            let name = |id: Option<Uuid>| {
+                id.and_then(|i| d.board.columns.iter().find(|k| k.id == i))
+                    .map(|k| k.name.clone())
+            };
+            let rules = match (name(c.on_merged), name(c.on_closed)) {
+                (None, None) => String::new(),
+                (m, cl) => format!(
+                    "  [merged → {}, closed → {}]",
+                    m.as_deref().unwrap_or("stay"),
+                    cl.as_deref().unwrap_or("stay")
+                ),
+            };
+            let step = format!("{step}{gate}{rules}");
             println!("\n{} ({}){step}", c.name, c.cards);
             for k in d.cards.iter().filter(|k| k.column == c.id) {
                 println!("  {}", card_line(k));
                 if let Some(why) = &k.blocked {
                     println!("      blocked: {why}");
+                }
+                let waiting: Vec<&str> = k
+                    .depends_on
+                    .iter()
+                    .filter(|d| !d.done)
+                    .map(|d| d.title.as_str())
+                    .collect();
+                if !waiting.is_empty() {
+                    println!("      waits for: {}", waiting.join(", "));
                 }
             }
         }
@@ -532,6 +573,39 @@ impl Boards<'_> {
                     .await?;
                 self.show(&d)
             }
+            ColumnCmd::Rules {
+                board,
+                column,
+                on_merged,
+                on_closed,
+            } => {
+                let d = self.detail(&board).await?;
+                let col = column_of(&d, &column)?;
+                let to = |v: Option<String>| -> anyhow::Result<Option<Value>> {
+                    Ok(match v.as_deref() {
+                        None => None,
+                        Some("none") => Some(Value::Null),
+                        Some(c) => Some(json!(column_of(&d, c)?)),
+                    })
+                };
+                let mut body = json!({});
+                if let Some(v) = to(on_merged)? {
+                    body["on_merged"] = v;
+                }
+                if let Some(v) = to(on_closed)? {
+                    body["on_closed"] = v;
+                }
+                let d: BoardDetail = self
+                    .session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("{}/{}/columns/{col}", self.base, d.board.id),
+                        Some(&body),
+                    )
+                    .await?;
+                self.show(&d)
+            }
             ColumnCmd::Rm { board, column } => {
                 let d = self.detail(&board).await?;
                 let col = column_of(&d, &column)?;
@@ -634,6 +708,34 @@ impl Boards<'_> {
                     )
                     .await?;
                 self.changed(&c)
+            }
+            CardCmd::Depend {
+                board,
+                card,
+                on,
+                remove,
+            } => {
+                let d = self.detail(&board).await?;
+                let k = card_of(&d, &card)?;
+                let on = match card_of(&d, &on) {
+                    Ok(id) => id,
+                    Err(e) => on.parse().map_err(|_| e)?,
+                };
+                let path = format!("{}/{}/cards/{k}/dependencies", self.base, d.board.id);
+                let c: Card = if remove {
+                    self.session
+                        .call(None, Method::DELETE, &format!("{path}/{on}"), None)
+                        .await?
+                } else {
+                    self.session
+                        .call(None, Method::POST, &path, Some(&json!({ "on": on })))
+                        .await?
+                };
+                if self.json {
+                    return print_json(&c);
+                }
+                println!("{}", card_line(&c));
+                Ok(())
             }
             CardCmd::Start { board, card } => {
                 let d = self.detail(&board).await?;
@@ -773,7 +875,24 @@ fn card_line(c: &Card) -> String {
         });
     }
     for p in &c.pull_requests {
-        tags.push(format!("{}#{}", p.repo, p.number));
+        use anastro_api_types::boards::{CardChecks, CardPullState};
+        let state = match p.state {
+            Some(CardPullState::Draft) => " draft",
+            Some(CardPullState::Open) => " open",
+            Some(CardPullState::Merged) => " merged",
+            Some(CardPullState::Closed) => " closed",
+            None => "",
+        };
+        let checks = match p.checks {
+            Some(CardChecks::Passing) => ", checks passing",
+            Some(CardChecks::Failing) => ", checks failing",
+            Some(CardChecks::Pending) => ", checks pending",
+            None => "",
+        };
+        tags.push(format!("{}#{}{state}{checks}", p.repo, p.number));
+    }
+    if c.depends_on.iter().any(|d| !d.done) {
+        tags.push("waiting".into());
     }
     let id = c.id.to_string();
     let thread = c

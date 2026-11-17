@@ -10951,6 +10951,167 @@
         ]
       }
     },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Make a card wait for another of the project's: it's blocked (can't\nstart, its column's step waits, it can't leave its column) until that's\nin its own board's last column.",
+        "operationId": "add_board_card_dependency",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddDependency"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It would wait for itself",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies/{on}": {
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Stop a card waiting for another.",
+        "operationId": "remove_board_card_dependency",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "on",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/projects/{project}/boards/{board}/cards/{card}/review": {
       "post": {
         "tags": [
@@ -14106,6 +14267,92 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/depend": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Make a card wait for another of the project's, or stop it waiting.",
+        "operationId": "agent_depend",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentDepend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It would wait for itself",
             "content": {
               "application/json": {
                 "schema": {
@@ -17950,6 +18197,14 @@
             "format": "uuid",
             "description": "The first column without one."
           },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Cards of the project's it waits for."
+          },
           "description": {
             "type": [
               "string",
@@ -18001,6 +18256,20 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "AddDependency": {
+        "type": "object",
+        "description": "`POST …/cards/{card}/dependencies`.",
+        "required": [
+          "on"
+        ],
+        "properties": {
+          "on": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The card it waits for, on any of the project's boards."
           }
         }
       },
@@ -18101,6 +18370,13 @@
             ],
             "description": "A column's ID or name; the first column by default."
           },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cards it waits for, by ID or the end of it."
+          },
           "description": {
             "type": [
               "string",
@@ -18136,6 +18412,23 @@
               "$ref": "#/components/schemas/ThreadCard"
             },
             "description": "The cards this thread is."
+          }
+        }
+      },
+      "AgentDepend": {
+        "type": "object",
+        "description": "`board_depend`.",
+        "required": [
+          "on"
+        ],
+        "properties": {
+          "on": {
+            "type": "string",
+            "description": "The card it waits for: its ID, or the end of it."
+          },
+          "remove": {
+            "type": "boolean",
+            "description": "Remove the dependency instead."
           }
         }
       },
@@ -19280,6 +19573,22 @@
           "name": {
             "type": "string"
           },
+          "on_closed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Where they go when they close unmerged."
+          },
+          "on_merged": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Where its cards go when their thread's pull requests merge."
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -19386,6 +19695,13 @@
             "type": "string",
             "format": "date-time"
           },
+          "depends_on": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CardDependency"
+            },
+            "description": "The cards it waits for; it's blocked while one isn't done."
+          },
           "description": {
             "type": "string",
             "description": "Markdown."
@@ -19472,6 +19788,41 @@
           }
         }
       },
+      "CardChecks": {
+        "type": "string",
+        "enum": [
+          "passing",
+          "failing",
+          "pending"
+        ]
+      },
+      "CardDependency": {
+        "type": "object",
+        "description": "A card another waits for.",
+        "required": [
+          "card",
+          "board",
+          "title",
+          "done"
+        ],
+        "properties": {
+          "board": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "card": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "done": {
+            "type": "boolean",
+            "description": "In its board's last column."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "CardMessage": {
         "type": "object",
         "description": "One message of a card's thread, as `board_read` gives it.",
@@ -19497,6 +19848,16 @@
           "number"
         ],
         "properties": {
+          "checks": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardChecks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "number": {
             "type": "integer",
             "format": "int64"
@@ -19504,8 +19865,28 @@
           "repo": {
             "type": "string",
             "description": "`owner/name`."
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardPullState",
+                "description": "As GitHub last said; none until it's read."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
+      },
+      "CardPullState": {
+        "type": "string",
+        "enum": [
+          "draft",
+          "open",
+          "merged",
+          "closed"
+        ]
       },
       "CardRead": {
         "type": "object",
@@ -28694,6 +29075,21 @@
               "string",
               "null"
             ]
+          },
+          "on_closed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "on_merged": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "A column of the board; `null` removes the rule."
           },
           "position": {
             "type": [

@@ -1442,3 +1442,32 @@ async fn pull_request_events(
     });
     Ok(axum::response::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
 }
+
+/// What GitHub says of a pull request of a project's repository now, for a
+/// board card (docs/board-automation.md §6.2): `draft`, `open`, `merged` or
+/// `closed`, and its checks (`passing`, `failing`, `pending`), as the app.
+pub(crate) async fn card_pull_state(
+    state: &AppState,
+    project: Uuid,
+    repo: &str,
+    number: u64,
+) -> Result<(&'static str, Option<&'static str>), ApiError> {
+    let (i, db) = integrations(state)?;
+    let app = i.app(db).await?;
+    let (owner, name) =
+        anastro_integrations::github::parse_repo(repo).ok_or_else(|| bad("not a repository"))?;
+    let t = target(db, project, &owner, &name).await?;
+    let s = summary(i, &app, &t, number).await?;
+    let st = match s.state {
+        PullRequestState::Merged => "merged",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Open if s.draft => "draft",
+        PullRequestState::Open => "open",
+    };
+    let checks = s.checks.map(|c| match c {
+        ChecksState::Success => "passing",
+        ChecksState::Failure => "failing",
+        ChecksState::Pending => "pending",
+    });
+    Ok((st, checks))
+}

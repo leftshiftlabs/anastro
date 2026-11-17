@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use anastro_api_types::Problem;
 use anastro_api_types::boards::{
-    AddCard, AddColumn, Advance, Board, BoardColumn, BoardDetail, BoardTemplate, Card, CardChanged,
-    CardPullRequest, CreateBoard, NewColumn, RenameBoard, ReviewCard, Step, StepState,
-    ThreadBoardCard, UpdateCard, UpdateColumn,
+    AddCard, AddColumn, AddDependency, Advance, Board, BoardColumn, BoardDetail, BoardTemplate,
+    Card, CardChanged, CardChecks, CardDependency, CardPullRequest, CardPullState, CreateBoard,
+    NewColumn, RenameBoard, ReviewCard, Step, StepState, ThreadBoardCard, UpdateCard, UpdateColumn,
 };
 use anastro_api_types::threads::{CreateThread, SteerMode, ThreadAccess};
 use anastro_db::boards::{self as db_boards, Added, Changed, Created, Removed};
@@ -37,6 +37,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(start_card))
         .routes(routes!(review_card))
         .routes(routes!(thread_board_cards))
+        .routes(routes!(add_card_dependency))
+        .routes(routes!(remove_card_dependency))
 }
 
 const NAME_MAX: usize = 80;
@@ -179,6 +181,8 @@ fn column_body(c: &db_boards::Column) -> BoardColumn {
             },
         }),
         gate: super::gates::gate_of(c),
+        on_merged: c.on_merged,
+        on_closed: c.on_closed,
     }
 }
 
@@ -195,6 +199,25 @@ pub(super) fn board_body(b: &db_boards::Board, columns: &[db_boards::Column]) ->
         created_at: b.created_at,
         updated_at: b.updated_at,
     }
+}
+
+fn pull_state(s: &str) -> Option<CardPullState> {
+    Some(match s {
+        "draft" => CardPullState::Draft,
+        "open" => CardPullState::Open,
+        "merged" => CardPullState::Merged,
+        "closed" => CardPullState::Closed,
+        _ => return None,
+    })
+}
+
+fn pull_checks(s: &str) -> Option<CardChecks> {
+    Some(match s {
+        "passing" => CardChecks::Passing,
+        "failing" => CardChecks::Failing,
+        "pending" => CardChecks::Pending,
+        _ => return None,
+    })
 }
 
 pub(super) fn step_state(s: Option<&str>) -> Option<StepState> {
@@ -232,11 +255,23 @@ pub(super) async fn card_bodies(
     }
     let mut reviews = super::gates::review_bodies(state, user, cards).await?;
     let mut pulls: HashMap<Uuid, Vec<CardPullRequest>> = HashMap::new();
-    for (thread, repo, number) in db_boards::pull_requests(db, &ids).await? {
-        pulls
-            .entry(thread)
-            .or_default()
-            .push(CardPullRequest { repo, number });
+    for p in db_boards::pull_states(db, &ids).await? {
+        pulls.entry(p.thread_id).or_default().push(CardPullRequest {
+            repo: p.repo,
+            number: p.number,
+            state: p.state.as_deref().and_then(pull_state),
+            checks: p.checks.as_deref().and_then(pull_checks),
+        });
+    }
+    let mut deps: HashMap<Uuid, Vec<CardDependency>> = HashMap::new();
+    let card_ids: Vec<Uuid> = cards.iter().map(|c| c.id).collect();
+    for d in db_boards::dependencies(db, &card_ids).await? {
+        deps.entry(d.card_id).or_default().push(CardDependency {
+            card: d.depends_on,
+            board: d.board_id,
+            title: d.title,
+            done: d.done,
+        });
     }
     Ok(cards
         .iter()
@@ -252,6 +287,7 @@ pub(super) async fn card_bodies(
                 .thread_id
                 .and_then(|t| pulls.remove(&t))
                 .unwrap_or_default(),
+            depends_on: deps.remove(&c.id).unwrap_or_default(),
             review: reviews.remove(&c.id),
             step_summary: c.step_summary.clone(),
             blocked: c.blocked_reason.clone(),
@@ -428,9 +464,42 @@ pub(super) async fn run_step(
 /// running that column's step when it's another column: the card as it is
 /// now, and why its step couldn't be sent. Every move goes through here:
 /// people's, agents' and the step worker's.
-/// A gated column holds its cards until they're approved (`force`, a
-/// project owner, passes it, recorded); a gated column without a step asks
-/// for review as a card enters it.
+/// What lets a move past what holds a card in its column.
+#[derive(Debug, Clone)]
+pub(super) enum Pass {
+    Nothing,
+    /// A project owner forcing it, recorded.
+    Force(Uuid),
+    /// A pull request rule: its pull request merged or closed on GitHub.
+    Rule(String),
+}
+
+/// The problem type of a move a card's dependencies hold.
+pub const BLOCKED: &str = "urn:anastro:problem:blocked";
+
+/// Refuse to start or move a card while a card it depends on isn't done.
+pub(super) async fn not_blocked(state: &AppState, card: &db_boards::Card) -> Result<(), ApiError> {
+    let waiting: Vec<String> = db_boards::dependencies(db(state)?, &[card.id])
+        .await?
+        .into_iter()
+        .filter(|d| !d.done)
+        .map(|d| format!("\"{}\"", d.title))
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError {
+        type_: Some(BLOCKED),
+        ..ApiError::new(
+            StatusCode::CONFLICT,
+            format!("it waits for {} to be done", waiting.join(", ")),
+        )
+    })
+}
+
+/// Hold a move out of a card's column while it's blocked or its column's
+/// gate hasn't approved it; a gated column without a step asks for review
+/// as a card enters it.
 pub(super) async fn move_to(
     state: &AppState,
     project: Uuid,
@@ -438,11 +507,20 @@ pub(super) async fn move_to(
     to: Uuid,
     position: Option<i32>,
     user: Uuid,
-    force: Option<Uuid>,
+    pass: Pass,
 ) -> Result<(db_boards::Card, Option<String>), ApiError> {
     let db = db(state)?;
     if to != card.column_id {
-        super::gates::hold(state, project, card, force).await?;
+        let owner = match &pass {
+            Pass::Force(by) => db_threads::project_role(db, *by, project)
+                .await?
+                .is_some_and(|r| r == ProjectRole::Owner),
+            _ => false,
+        };
+        if !owner && !matches!(pass, Pass::Rule(_)) {
+            not_blocked(state, card).await?;
+        }
+        super::gates::hold(state, project, card, &pass).await?;
     }
     let moved = db_boards::move_card(db, card.board_id, card.id, to, position, user)
         .await?
@@ -467,6 +545,21 @@ pub(super) async fn entered(
     user: Uuid,
 ) -> Option<String> {
     if column.prompt.is_some() {
+        // A blocked card's step waits until what it depends on is done.
+        let db = match db(state) {
+            Ok(db) => db,
+            Err(e) => return Some(step_error(e)),
+        };
+        match db_boards::blocked(db, card.id).await {
+            Ok(true) => {
+                if let Err(e) = db_boards::set_step_waiting(db, card.id, true).await {
+                    tracing::warn!(card = %card.id, error = %e, "marking a blocked step");
+                }
+                return None;
+            }
+            Ok(false) => {}
+            Err(e) => return Some(e.to_string()),
+        }
         return run_step(state, project, card, column, user)
             .await
             .err()
@@ -744,6 +837,8 @@ async fn update_column(
             .step
             .map(|s| s.map(stored_step).transpose())
             .transpose()?,
+        on_merged: req.on_merged,
+        on_closed: req.on_closed,
         gate: match req.gate {
             None => None,
             Some(None) => Some(None),
@@ -871,6 +966,9 @@ async fn add_card(
         Added::OnBoard(_) => return Err(conflict("the thread is on the board already")),
         Added::NotFound => return Err(not_found("thread")),
     };
+    for on in req.depends_on {
+        depend(&state, resource.id, card.id, on, user).await?;
+    }
     let step_error = entered(&state, resource.id, &card, &column, user).await;
     Ok((
         StatusCode::CREATED,
@@ -937,7 +1035,11 @@ async fn update_card(
             to,
             req.position,
             user,
-            req.force.then_some(user),
+            if req.force {
+                Pass::Force(user)
+            } else {
+                Pass::Nothing
+            },
         )
         .await?
         .1;
@@ -986,6 +1088,7 @@ async fn start_card(
     if c.thread_id.is_some() {
         return Err(conflict("the card has a thread already"));
     }
+    not_blocked(&state, &c).await?;
     let column = db_boards::column(db, b.id, c.column_id)
         .await?
         .ok_or_else(|| not_found("column"))?;
@@ -1097,6 +1200,100 @@ async fn thread_board_cards(
     ))
 }
 
+/// Make `card` wait for `on`, refusing a cycle.
+pub(super) async fn depend(
+    state: &AppState,
+    project: Uuid,
+    card: Uuid,
+    on: Uuid,
+    by: Uuid,
+) -> Result<(), ApiError> {
+    match db_boards::add_dependency(db(state)?, project, card, on, by).await? {
+        db_boards::Depended::Added => Ok(()),
+        db_boards::Depended::NotFound => Err(not_found("card to depend on")),
+        db_boards::Depended::Cycle => Err(conflict(
+            "that card waits for this one already: a card can't wait for itself",
+        )),
+    }
+}
+
+/// Make a card wait for another of the project's: it's blocked (can't
+/// start, its column's step waits, it can't leave its column) until that's
+/// in its own board's last column.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies",
+    tag = "boards",
+    operation_id = "add_board_card_dependency",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(
+        ("project" = Uuid, Path),
+        ("board" = String, Path, description = "Its ID or name"),
+        ("card" = Uuid, Path),
+    ),
+    request_body = AddDependency,
+    responses(
+        (status = 200, body = Card),
+        (status = 404, body = Problem),
+        (status = 409, description = "It would wait for itself", body = Problem),
+    )
+)]
+async fn add_card_dependency(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board, card)): Path<(Uuid, String, Uuid)>,
+    Json(req): Json<AddDependency>,
+) -> Result<Json<Card>, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    db_boards::card(db(&state)?, b.id, card)
+        .await?
+        .ok_or_else(|| not_found("card"))?;
+    depend(&state, resource.id, card, req.on, user).await?;
+    Ok(Json(card_body(&state, user, b.id, card).await?))
+}
+
+/// Stop a card waiting for another.
+#[utoipa::path(
+    delete,
+    path = "/v1/projects/{project}/boards/{board}/cards/{card}/dependencies/{on}",
+    tag = "boards",
+    operation_id = "remove_board_card_dependency",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(
+        ("project" = Uuid, Path),
+        ("board" = String, Path, description = "Its ID or name"),
+        ("card" = Uuid, Path),
+        ("on" = Uuid, Path),
+    ),
+    responses((status = 200, body = Card), (status = 404, body = Problem))
+)]
+async fn remove_card_dependency(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board, card, on)): Path<(Uuid, String, Uuid, Uuid)>,
+) -> Result<Json<Card>, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    db_boards::card(db(&state)?, b.id, card)
+        .await?
+        .ok_or_else(|| not_found("card"))?;
+    if !db_boards::remove_dependency(db(&state)?, card, on).await? {
+        return Err(not_found("dependency"));
+    }
+    Ok(Json(card_body(&state, user, b.id, card).await?))
+}
+
 /// Remove a card; its thread stays.
 #[utoipa::path(
     delete,
@@ -1135,6 +1332,22 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
     let db = db(state)?;
     db_boards::sweep(db).await?;
     super::gates::silent_reviewers(state).await?;
+    super::board_rules::run(state).await?;
+    // Steps that waited for their cards' dependencies.
+    for card in db_boards::unblocked(db).await? {
+        let (Some(project), Some(by)) = (
+            db_boards::project_of(db, card.board_id).await?,
+            card.entered_by.or(card.created_by),
+        ) else {
+            continue;
+        };
+        let Some(column) = db_boards::column(db, card.board_id, card.column_id).await? else {
+            continue;
+        };
+        if let Err(e) = run_step(state, project, &card, &column, by).await {
+            tracing::warn!(card = %card.id, error = ?e.detail, "running an unblocked card's step");
+        }
+    }
     for id in db_boards::done_steps(db, 100).await? {
         let Some(card) = db_boards::claim_done(db, id).await? else {
             continue;
@@ -1169,7 +1382,7 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
         {
             continue;
         }
-        match move_to(state, project, &card, next.id, None, by, None).await {
+        match move_to(state, project, &card, next.id, None, by, Pass::Nothing).await {
             Ok((_, Some(e))) => tracing::warn!(card = %card.id, error = e, "running a board step"),
             Ok(_) => {}
             Err(e) => tracing::warn!(card = %card.id, error = ?e.detail, "moving a card on"),

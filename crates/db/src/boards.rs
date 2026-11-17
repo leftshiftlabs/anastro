@@ -31,6 +31,8 @@ pub struct Column {
     pub advance: String,
     /// Its gate, as stored (migration 0109); none without one.
     pub gate: Option<serde_json::Value>,
+    pub on_merged: Option<Uuid>,
+    pub on_closed: Option<Uuid>,
     /// How many cards it has.
     pub cards: i64,
 }
@@ -54,6 +56,8 @@ pub struct Card {
     pub entered_by: Option<Uuid>,
     pub forced_by: Option<Uuid>,
     pub created_by: Option<Uuid>,
+    pub step_waiting: bool,
+    pub rule_moved: bool,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
@@ -101,14 +105,14 @@ pub enum Added {
 }
 
 const BOARD: &str = "select id, project_id, name, created_at, updated_at from boards.boards";
-const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, c.gate, \
+const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, c.gate, c.on_merged, c.on_closed, \
      (select count(*) from boards.cards k where k.column_id = c.id) as cards from boards.columns c";
 const CARD_COLUMNS: &str = "id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
      step_summary, blocked_reason, review, review_round, reviewer_thread, entered_by, forced_by, created_by, \
-     created_at, updated_at";
+     step_waiting, rule_moved, created_at, updated_at";
 const CARD: &str = "select id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
      step_summary, blocked_reason, review, review_round, reviewer_thread, entered_by, forced_by, created_by, \
-     created_at, updated_at from boards.cards";
+     step_waiting, rule_moved, created_at, updated_at from boards.cards";
 
 fn unique_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))
@@ -411,6 +415,9 @@ pub struct ColumnChange {
     pub step: Option<Option<Step>>,
     /// `Some(None)` removes the gate.
     pub gate: Option<Option<serde_json::Value>>,
+    /// `Some(None)` removes the rule.
+    pub on_merged: Option<Option<Uuid>>,
+    pub on_closed: Option<Option<Uuid>>,
 }
 
 pub async fn update_column(
@@ -471,6 +478,24 @@ pub async fn update_column(
             .execute(&mut *tx)
             .await?;
         }
+    }
+    for (field, to) in [
+        ("on_merged", &change.on_merged),
+        ("on_closed", &change.on_closed),
+    ] {
+        let Some(to) = to else {
+            continue;
+        };
+        if to.is_some_and(|t| t == column || !ids.contains(&t)) {
+            return Ok(Changed::NotFound);
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update boards.columns set {field} = $2 where id = $1"
+        )))
+        .bind(column)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
     }
     if change.position.is_some() {
         place(&mut ids, column, change.position);
@@ -629,6 +654,8 @@ pub async fn move_card(
          reviewer_thread = case when $2 = column_id then reviewer_thread end, \
          forced_by = case when $2 = column_id then forced_by end, \
          entered_by = case when $2 = column_id then entered_by else $3 end, \
+         step_waiting = case when $2 = column_id then step_waiting else false end, \
+         rule_moved = case when $2 = column_id then rule_moved else false end, \
          moved_by = $3, updated_at = now() where id = $1",
     )
     .bind(card)
@@ -1066,4 +1093,295 @@ pub async fn user_name(db: &Db, user: Uuid) -> Result<Option<String>, sqlx::Erro
         .bind(user)
         .fetch_optional(&mut *conn)
         .await
+}
+
+/// One of a card's dependencies: the card it waits for, and whether that's
+/// done (in its own board's last column).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Dependency {
+    pub card_id: Uuid,
+    pub depends_on: Uuid,
+    pub board_id: Uuid,
+    pub title: String,
+    pub done: bool,
+}
+
+/// The dependencies of these cards.
+pub async fn dependencies(db: &Db, cards: &[Uuid]) -> Result<Vec<Dependency>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select d.card_id, d.depends_on, o.board_id, o.title, \
+           o.column_id = (select k.id from boards.columns k where k.board_id = o.board_id \
+                          order by k.position desc limit 1) as done \
+         from boards.card_dependencies d join boards.cards o on o.id = d.depends_on \
+         where d.card_id = any($1) order by d.created_at",
+    )
+    .bind(cards)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Whether a card waits on a dependency that isn't done.
+pub async fn blocked(db: &Db, card: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(dependencies(db, &[card]).await?.iter().any(|d| !d.done))
+}
+
+pub enum Depended {
+    Added,
+    /// The other card isn't one of the project's.
+    NotFound,
+    /// It would wait on itself.
+    Cycle,
+}
+
+/// Make `card` depend on `on`, both of the project's boards, unless `on`
+/// already waits on `card` (directly or through others).
+pub async fn add_dependency(
+    db: &Db,
+    project: Uuid,
+    card: Uuid,
+    on: Uuid,
+    by: Uuid,
+) -> Result<Depended, sqlx::Error> {
+    if card == on {
+        return Ok(Depended::Cycle);
+    }
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    // Dependencies of a project change one at a time, so two can't make a cycle together.
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 11))")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
+    let (ours,): (i64,) = sqlx::query_as(
+        "select count(*) from boards.cards c join boards.boards b on b.id = c.board_id \
+         where b.project_id = $1 and c.id = any($2)",
+    )
+    .bind(project)
+    .bind(vec![card, on])
+    .fetch_one(&mut *tx)
+    .await?;
+    if ours != 2 {
+        return Ok(Depended::NotFound);
+    }
+    let (cycle,): (bool,) = sqlx::query_as(
+        "with recursive up(id) as (select depends_on from boards.card_dependencies where card_id = $2 \
+             union select d.depends_on from boards.card_dependencies d join up on d.card_id = up.id) \
+         select exists (select from up where id = $1)",
+    )
+    .bind(card)
+    .bind(on)
+    .fetch_one(&mut *tx)
+    .await?;
+    if cycle {
+        return Ok(Depended::Cycle);
+    }
+    sqlx::query(
+        "insert into boards.card_dependencies (card_id, depends_on, created_by) values ($1, $2, $3) \
+         on conflict do nothing",
+    )
+    .bind(card)
+    .bind(on)
+    .bind(by)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Depended::Added)
+}
+
+/// Drop a dependency; false if there was none.
+pub async fn remove_dependency(db: &Db, card: Uuid, on: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    Ok(
+        sqlx::query("delete from boards.card_dependencies where card_id = $1 and depends_on = $2")
+            .bind(card)
+            .bind(on)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            > 0,
+    )
+}
+
+pub async fn set_step_waiting(db: &Db, card: Uuid, waiting: bool) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update boards.cards set step_waiting = $2, updated_at = now() where id = $1")
+        .bind(card)
+        .bind(waiting)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Cards whose step waited for their dependencies, which are all done now,
+/// in projects with boards on. Each is taken (its flag cleared) so only one
+/// worker runs its step.
+pub async fn unblocked(db: &Db) -> Result<Vec<Card>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update boards.cards c set step_waiting = false, updated_at = now() \
+         where c.step_waiting and c.board_id in (select b.id from boards.boards b \
+           join auth.projects p on p.id = b.project_id and p.boards) \
+         and not exists (select from boards.card_dependencies d join boards.cards o on o.id = d.depends_on \
+           where d.card_id = c.id and o.column_id <> (select k.id from boards.columns k \
+             where k.board_id = o.board_id order by k.position desc limit 1)) \
+         returning {CARD_COLUMNS}"
+    )))
+    .fetch_all(&mut *conn)
+    .await
+}
+
+pub async fn set_rule_moved(db: &Db, card: Uuid) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update boards.cards set rule_moved = true where id = $1")
+        .bind(card)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A linked pull request of a card's thread, and what GitHub last said of it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CardPull {
+    pub thread_id: Uuid,
+    pub project_id: Uuid,
+    pub repo: String,
+    pub number: i64,
+    pub state: Option<String>,
+    pub checks: Option<String>,
+    pub revision: i64,
+}
+
+/// Card threads' pull requests to read from GitHub again: never read, marked
+/// by a webhook since, or open and read more than `stale` ago. Merged and
+/// closed ones are read again only when marked.
+pub async fn pulls_to_read(
+    db: &Db,
+    stale: time::Duration,
+    limit: i64,
+) -> Result<Vec<CardPull>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select p.thread_id, t.project_id, p.repo, p.number, p.state, p.checks, p.revision \
+         from threads.pull_requests p join threads.threads t on t.id = p.thread_id \
+         join auth.projects project on project.id = t.project_id and project.boards \
+         where exists (select from boards.cards c where c.thread_id = p.thread_id) \
+           and (p.state_revision is distinct from p.revision \
+                or ((p.state is null or p.state in ('draft', 'open')) \
+                    and (p.state_at is null or p.state_at < now() - $1))) \
+         order by p.state_at nulls first limit $2",
+    )
+    .bind(stale)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Keep what GitHub said of a pull request, as of the revision it was read at.
+pub async fn set_pull_state(
+    db: &Db,
+    pull: &CardPull,
+    state: &str,
+    checks: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query(
+        "update threads.pull_requests set state = $4, checks = $5, state_at = now(), state_revision = $6 \
+         where thread_id = $1 and repo = $2 and number = $3",
+    )
+    .bind(pull.thread_id)
+    .bind(&pull.repo)
+    .bind(pull.number)
+    .bind(state)
+    .bind(checks)
+    .bind(pull.revision)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// GitHub couldn't be read for a pull request: try again once it's stale.
+pub async fn pull_read_failed(db: &Db, pull: &CardPull) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query(
+        "update threads.pull_requests set state_at = now(), state_revision = $4 \
+         where thread_id = $1 and repo = $2 and number = $3",
+    )
+    .bind(pull.thread_id)
+    .bind(&pull.repo)
+    .bind(pull.number)
+    .bind(pull.revision)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// A card thread's linked pull request and its state, for the card.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PullState {
+    pub thread_id: Uuid,
+    pub repo: String,
+    pub number: i64,
+    pub state: Option<String>,
+    pub checks: Option<String>,
+}
+
+/// Each card thread's linked pull requests' states, for the cards.
+pub async fn pull_states(db: &Db, threads: &[Uuid]) -> Result<Vec<PullState>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select thread_id, repo, number, state, checks from threads.pull_requests \
+         where thread_id = any($1) order by repo, number",
+    )
+    .bind(threads)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Cards in columns with a pull request rule whose thread's pull requests
+/// are all merged or closed now, and that no rule moved there: each with
+/// where its rule sends it.
+pub async fn rule_cards(db: &Db) -> Result<Vec<(Card, Uuid, &'static str)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        on_merged: Option<Uuid>,
+        on_closed: Option<Uuid>,
+        any_merged: bool,
+        all_final: bool,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "select c.id, k.on_merged, k.on_closed, \
+           coalesce(bool_or(p.state = 'merged'), false) as any_merged, \
+           coalesce(bool_and(p.state in ('merged', 'closed')), false) as all_final \
+         from boards.cards c join boards.columns k on k.id = c.column_id \
+         join boards.boards b on b.id = c.board_id join auth.projects project on project.id = b.project_id and project.boards \
+         join threads.pull_requests p on p.thread_id = c.thread_id \
+         where (k.on_merged is not null or k.on_closed is not null) and not c.rule_moved \
+         group by c.id, k.on_merged, k.on_closed",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        if !r.all_final {
+            continue;
+        }
+        let (to, why) = if r.any_merged {
+            (r.on_merged, "merged")
+        } else {
+            (r.on_closed, "closed")
+        };
+        let id = r.id;
+        let Some(to) = to else {
+            continue;
+        };
+        let card: Card = sqlx::query_as(sqlx::AssertSqlSafe(format!("{CARD} where id = $1")))
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+        out.push((card, to, why));
+    }
+    Ok(out)
 }

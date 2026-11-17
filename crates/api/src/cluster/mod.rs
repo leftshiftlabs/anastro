@@ -6,6 +6,7 @@ mod assistant_delivery;
 mod assistant_follow;
 pub(crate) mod assistant_gate;
 mod auth;
+mod board_rules;
 mod board_tools;
 pub mod boards;
 mod gates;

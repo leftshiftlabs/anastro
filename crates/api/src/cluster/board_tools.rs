@@ -7,9 +7,9 @@
 
 use anastro_api_types::Problem;
 use anastro_api_types::boards::{
-    AgentAddCard, AgentBoards, AgentEditCard, AgentMessage, AgentMoveCard, BoardDetail, Card,
-    CardChanged, CardMessage, CardRead, ReviewCard, ReviewChoice, StepDone, StepDoneResult,
-    StepVerdict, ThreadCard,
+    AgentAddCard, AgentBoards, AgentDepend, AgentEditCard, AgentMessage, AgentMoveCard,
+    BoardDetail, Card, CardChanged, CardMessage, CardRead, ReviewCard, ReviewChoice, StepDone,
+    StepDoneResult, StepVerdict, ThreadCard,
 };
 use anastro_api_types::threads::SteerMode;
 use anastro_db::boards::{self as db_boards, Added};
@@ -23,8 +23,9 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use super::boards::{
-    TITLE_MAX, bad, board_body, boards_on, card_bodies, card_body, conflict, description, detail,
-    entered, line, move_to, not_found, start_draft, step_error, step_state,
+    Pass, TITLE_MAX, bad, board_body, boards_on, card_bodies, card_body, conflict, depend,
+    description, detail, entered, line, move_to, not_blocked, not_found, start_draft, step_error,
+    step_state,
 };
 use super::db;
 use super::gates::{self, Decider};
@@ -44,6 +45,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(agent_stop_card))
         .routes(routes!(agent_read_card))
         .routes(routes!(agent_step_done))
+        .routes(routes!(agent_depend))
 }
 
 /// How many board writes a thread's agent may make in an hour.
@@ -299,6 +301,10 @@ async fn agent_add_card(
         Added::Added(c) => *c,
         Added::OnBoard(_) | Added::NotFound => return Err(not_found("board")),
     };
+    for key in &req.depends_on {
+        let on = card_of(&state, project, key).await?;
+        depend(&state, project, card.id, on.id, user).await?;
+    }
     let step_error = if column.prompt.is_none() && req.start {
         start_draft(&state, project, &card, &column, user)
             .await
@@ -393,7 +399,16 @@ async fn agent_move_card(
     let c = card_of(&state, project, &key).await?;
     let column = column_of(&state, c.board_id, &req.column).await?;
     write(&state, id).await?;
-    let (_, step_error) = move_to(&state, project, &c, column.id, req.position, user, None).await?;
+    let (_, step_error) = move_to(
+        &state,
+        project,
+        &c,
+        column.id,
+        req.position,
+        user,
+        Pass::Nothing,
+    )
+    .await?;
     Ok(Json(CardChanged {
         card: card_body(&state, user, c.board_id, c.id).await?,
         step_error,
@@ -428,6 +443,7 @@ async fn agent_start_card(
     if c.thread_id.is_some() {
         return Err(conflict("the card has a thread already"));
     }
+    not_blocked(&state, &c).await?;
     let column = db_boards::column(db(&state)?, c.board_id, c.column_id)
         .await?
         .ok_or_else(|| not_found("column"))?;
@@ -715,4 +731,43 @@ async fn agent_step_done(
     Ok(Json(StepDoneResult {
         cards: card_bodies(&state, user, &cards).await?,
     }))
+}
+
+/// Make a card wait for another of the project's, or stop it waiting.
+#[utoipa::path(
+    post,
+    path = "/v1/threads/{id}/board/cards/{card}/depend",
+    tag = "boards",
+    operation_id = "agent_depend",
+    extensions(
+        ("x-roles" = json!(["project:editor", "thread"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path), ("card" = String, Path, description = "Its ID, or the end of it")),
+    request_body = AgentDepend,
+    responses(
+        (status = 200, body = Card),
+        (status = 404, body = Problem),
+        (status = 409, description = "It would wait for itself", body = Problem),
+        (status = 429, body = Problem),
+    )
+)]
+async fn agent_depend(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((id, key)): Path<(Uuid, String)>,
+    Json(req): Json<AgentDepend>,
+) -> Result<Json<Card>, ApiError> {
+    let (project, user) = agent(&principal, id)?;
+    let c = card_of(&state, project, &key).await?;
+    let on = card_of(&state, project, &req.on).await?;
+    write(&state, id).await?;
+    if req.remove {
+        if !db_boards::remove_dependency(db(&state)?, c.id, on.id).await? {
+            return Err(not_found("dependency"));
+        }
+    } else {
+        depend(&state, project, c.id, on.id, user).await?;
+    }
+    Ok(Json(card_body(&state, user, c.board_id, c.id).await?))
 }

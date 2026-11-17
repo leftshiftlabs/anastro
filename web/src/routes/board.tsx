@@ -24,7 +24,9 @@ import {
   CheckIcon,
   EllipsisIcon,
   ExternalLinkIcon,
+  GitMergeIcon,
   GitPullRequestIcon,
+  LinkIcon,
   MessageSquareWarningIcon,
   MoveRightIcon,
   PencilIcon,
@@ -76,6 +78,8 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
   const [editing, setEditing] = useState<Card | "new" | null>(null);
   const [stepping, setStepping] = useState<BoardColumn | null>(null);
   const [gating, setGating] = useState<BoardColumn | null>(null);
+  const [ruling, setRuling] = useState<BoardColumn | null>(null);
+  const [depending, setDepending] = useState<Card | null>(null);
   const [asking, setAsking] = useState<Card | null>(null);
   const [adding, setAdding] = useState(false);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -320,6 +324,8 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
               onColumn={(body) => columnAction.mutate({ column: column.id, body })}
               onStep={() => setStepping(column)}
               onGate={() => setGating(column)}
+              onRules={() => setRuling(column)}
+              onDepend={(card) => setDepending(card)}
               onReview={(card, decision) => (decision === "approve" ? review.mutate({ card: card.id, decision }) : setAsking(card))}
             />
           ))}
@@ -343,6 +349,15 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
       />
       <StepDialog key={stepping?.id ?? "none"} p={p} column={stepping} onClose={() => setStepping(null)} onDone={refresh} />
       <GateDialog key={gating?.id ?? "no-gate"} p={p} column={gating} onClose={() => setGating(null)} onDone={refresh} />
+      <RulesDialog key={ruling?.id ?? "no-rules"} p={p} column={ruling} columns={columns.map((l) => l.column)} onClose={() => setRuling(null)} onDone={refresh} />
+      <DependenciesDialog
+        key={depending?.id ?? "no-deps"}
+        p={p}
+        card={depending ? (d.cards.find((c) => c.id === depending.id) ?? depending) : null}
+        cards={d.cards}
+        onClose={() => setDepending(null)}
+        onDone={refresh}
+      />
       <ChangesDialog
         key={asking?.id ?? "no-ask"}
         card={asking}
@@ -396,6 +411,8 @@ function Lane(props: {
   onColumn(body: { name?: string; position?: number } | "delete"): void;
   onStep(): void;
   onGate(): void;
+  onRules(): void;
+  onDepend(c: Card): void;
   onReview(c: Card, decision: "approve" | "request_changes"): void;
 }) {
   const { column, cards, compact } = props;
@@ -474,6 +491,9 @@ function Lane(props: {
             </MenuItem>
             <MenuItem onClick={props.onGate}>
               <ShieldCheckIcon /> {column.gate ? "Edit gate" : "Add gate"}
+            </MenuItem>
+            <MenuItem onClick={props.onRules}>
+              <GitMergeIcon /> Pull request rules
             </MenuItem>
             {!props.first && (
               <MenuItem onClick={() => props.onColumn({ position: column.position - 1 })}>
@@ -574,6 +594,9 @@ function SortableCard(props: Parameters<typeof Lane>[0] & { card: Card }) {
                 </MenuSubPopup>
               </MenuSub>
             )}
+            <MenuItem onClick={() => props.onDepend(card)}>
+              <LinkIcon /> Dependencies…
+            </MenuItem>
             <MenuSub>
               <MenuSubTrigger>
                 <MoveRightIcon /> Move to
@@ -617,6 +640,15 @@ function CardBody({ card, column, now, lifted }: { card: Card; column: BoardColu
         <h3 className="min-w-0 flex-1 font-medium leading-snug break-words">{card.title}</h3>
       </div>
       {!t && card.description && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{card.description}</p>}
+      {(card.depends_on ?? []).some((d) => !d.done) && (
+        <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
+          <span className="font-medium">Waiting for</span>{" "}
+          {(card.depends_on ?? [])
+            .filter((d) => !d.done)
+            .map((d) => d.title)
+            .join(", ")}
+        </p>
+      )}
       {card.blocked && (
         <p className="mt-1 line-clamp-3 text-xs text-warning-foreground">
           <span className="font-medium">Blocked:</span> {card.blocked}
@@ -651,8 +683,19 @@ function CardBody({ card, column, now, lifted }: { card: Card; column: BoardColu
           </span>
         )}
         {(card.pull_requests ?? []).map((pr) => (
-          <span key={`${pr.repo}#${pr.number}`} title={pr.repo} className="flex items-center gap-0.5">
-            <GitPullRequestIcon className="size-3" />#{pr.number}
+          <span
+            key={`${pr.repo}#${pr.number}`}
+            title={[pr.repo, pr.state, pr.checks && `checks ${pr.checks}`].filter(Boolean).join(" · ")}
+            className={cn(
+              "flex items-center gap-0.5",
+              pr.state === "merged" && "text-violet-600 dark:text-violet-300/90",
+              pr.state === "closed" && "text-muted-foreground/70 line-through",
+            )}
+          >
+            {pr.state === "merged" ? <GitMergeIcon className="size-3" /> : <GitPullRequestIcon className="size-3" />}#{pr.number}
+            {pr.checks === "failing" && <XIcon aria-label="checks failing" className="size-3 text-error-foreground" />}
+            {pr.checks === "passing" && <CheckIcon aria-label="checks passing" className="size-3 text-success-foreground" />}
+            {pr.checks === "pending" && <span aria-label="checks pending" className="size-1.5 rounded-full bg-warning" />}
           </span>
         ))}
         {t && <span className="ms-auto tabular-nums">{shortAgo(t.last_activity_at, now)}</span>}
@@ -935,6 +978,116 @@ function GateDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColu
             </Button>
           </DialogFooter>
         </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function RulesDialog({ p, column, columns, onClose, onDone }: { p: Path; column: BoardColumn | null; columns: BoardColumn[]; onClose(): void; onDone(): void }) {
+  const [merged, setMerged] = useState(column?.on_merged ?? "stay");
+  const [closed, setClosed] = useState(column?.on_closed ?? "stay");
+  const others = columns.filter((c) => c.id !== column?.id);
+  const options: [string, string][] = [["stay", "Stay"], ...others.map((c): [string, string] => [c.id, c.name])];
+  const save = useMutation({
+    mutationFn: () =>
+      call(
+        api.PATCH("/v1/projects/{project}/boards/{board}/columns/{column}", {
+          params: { path: { ...p, column: column!.id } },
+          body: { on_merged: merged === "stay" ? null : merged, on_closed: closed === "stay" ? null : closed },
+        }),
+      ),
+    onSuccess: () => onClose(),
+    onSettled: onDone,
+  });
+  return (
+    <Dialog open={column !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogPopup className="max-w-md">
+        <form
+          className="contents"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{column?.name} pull request rules</DialogTitle>
+            <DialogDescription>Where its cards go once their thread's pull requests are all merged, or all closed, on GitHub. A merge passes the column's gate.</DialogDescription>
+          </DialogHeader>
+          <DialogPanel className="flex flex-col gap-3">
+            <Choice label="When merged" value={merged} options={options} onChange={setMerged} className="w-full" />
+            <Choice label="When closed" value={closed} options={options} onChange={setClosed} className="w-full" />
+            {save.isError && <p className="text-xs text-destructive-foreground">{errorMessage(save.error)}</p>}
+          </DialogPanel>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={save.isPending}>
+              Save rules
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function DependenciesDialog({ p, card, cards, onClose, onDone }: { p: Path; card: Card | null; cards: Card[]; onClose(): void; onDone(): void }) {
+  const [adding, setAdding] = useState("");
+  const deps = card?.depends_on ?? [];
+  const choices = cards.filter((c) => c.id !== card?.id && !deps.some((d) => d.card === c.id));
+  const change = useMutation({
+    mutationFn: ({ on, remove }: { on: string; remove?: boolean }) =>
+      remove
+        ? call(api.DELETE("/v1/projects/{project}/boards/{board}/cards/{card}/dependencies/{on}", { params: { path: { ...p, card: card!.id, on } } }))
+        : call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/dependencies", { params: { path: { ...p, card: card!.id } }, body: { on } })),
+    onSuccess: () => setAdding(""),
+    onSettled: onDone,
+  });
+  return (
+    <Dialog open={card !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogPopup className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Dependencies</DialogTitle>
+          <DialogDescription>
+            "{card?.title}" waits for these: until each is in its board's last column, it can't start or leave its column, and its column's step waits.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel className="flex flex-col gap-3">
+          {deps.length > 0 && (
+            <ul aria-label="Waits for" className="flex flex-col gap-1">
+              {deps.map((d) => (
+                <li key={d.card} className="flex items-center gap-2 text-sm">
+                  {d.done ? <CheckIcon aria-label="done" className="size-3.5 text-success-foreground" /> : <span className="size-3.5" />}
+                  <span className="min-w-0 flex-1 truncate">{d.title}</span>
+                  <Button size="xs" variant="ghost" aria-label={`Stop waiting for ${d.title}`} onClick={() => change.mutate({ on: d.card, remove: true })}>
+                    <XIcon />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {choices.length > 0 && (
+            <div className="flex items-center gap-2">
+              <Choice
+                label="Wait for"
+                value={adding || "none"}
+                options={[["none", "Wait for a card…"], ...choices.map((c): [string, string] => [c.id, c.title])]}
+                onChange={(v) => setAdding(v === "none" ? "" : v)}
+                className="min-w-0 flex-1"
+              />
+              <Button size="sm" disabled={!adding || change.isPending} onClick={() => change.mutate({ on: adding })}>
+                Add
+              </Button>
+            </div>
+          )}
+          {change.isError && <p className="text-xs text-destructive-foreground">{errorMessage(change.error)}</p>}
+        </DialogPanel>
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>
+            Done
+          </Button>
+        </DialogFooter>
       </DialogPopup>
     </Dialog>
   );

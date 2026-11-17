@@ -145,6 +145,40 @@ test("a column's gate is set from its menu, and its cards show where review stan
   });
 });
 
+test("a card waits for others, shows its pull request's state, and a column gets pull request rules", async () => {
+  const d = detail();
+  d.cards[0] = { ...d.cards[0]!, depends_on: [{ card: "k2", board: "b1", title: "Fix flaky auth test", done: false }] };
+  d.cards[1] = { ...d.cards[1]!, pull_requests: [{ repo: "acme/api", number: 42, state: "merged", checks: "failing" }] };
+  const api = setup({
+    "GET /v1/projects/:project/boards/:board": d,
+    "DELETE /v1/projects/:project/boards/:board/cards/:card/dependencies/:on": d.cards[0],
+    "PATCH /v1/projects/:project/boards/:board/columns/:column": d,
+  });
+  renderApp("/projects/p1/boards/b1");
+  const dark = await screen.findByRole("article", { name: "Dark mode" });
+  expect(dark).toHaveTextContent("Waiting for Fix flaky auth test");
+  const flaky = screen.getByRole("article", { name: "Fix flaky auth test" });
+  expect(within(flaky).getByTitle("acme/api · merged · checks failing")).toBeInTheDocument();
+  expect(within(flaky).getByLabelText("checks failing")).toBeInTheDocument();
+
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Dark mode actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Dependencies…" }));
+  const dialog = await screen.findByRole("dialog", { name: "Dependencies" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Stop waiting for Fix flaky auth test" }));
+  await waitFor(() => expect(api.find("DELETE", "/v1/projects/p1/boards/b1/cards/k1/dependencies/k2")).toHaveLength(1));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+
+  await user.click(screen.getByRole("button", { name: "Plan actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Pull request rules" }));
+  const rules = await screen.findByRole("dialog", { name: "Plan pull request rules" });
+  await user.click(within(rules).getByRole("combobox", { name: "When merged" }));
+  await user.click(await screen.findByRole("option", { name: "Done" }));
+  fireEvent.click(within(rules).getByRole("button", { name: "Save rules" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")[0].body).toEqual({ on_merged: "c3", on_closed: null });
+});
+
 test("Move to moves a card, and says when the column's step wasn't sent", async () => {
   const api = setup({
     "PATCH /v1/projects/:project/boards/:board/cards/:card": { card: card({ column: "c3" }), step_error: "the agents sidecar is unavailable" },

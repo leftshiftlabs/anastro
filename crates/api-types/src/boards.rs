@@ -62,6 +62,12 @@ pub struct BoardColumn {
     pub step: Option<Step>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<ColumnGate>,
+    /// Where its cards go when their thread's pull requests merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_merged: Option<Uuid>,
+    /// Where they go when they close unmerged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_closed: Option<Uuid>,
 }
 
 /// A column's gate (docs/board-automation.md §5): its cards stay until
@@ -189,6 +195,55 @@ pub struct CardPullRequest {
     /// `owner/name`.
     pub repo: String,
     pub number: i64,
+    /// As GitHub last said; none until it's read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<CardPullState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<CardChecks>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CardPullState {
+    Draft,
+    Open,
+    Merged,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CardChecks {
+    Passing,
+    Failing,
+    Pending,
+}
+
+/// A card another waits for.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CardDependency {
+    pub card: Uuid,
+    pub board: Uuid,
+    pub title: String,
+    /// In its board's last column.
+    pub done: bool,
+}
+
+/// `POST …/cards/{card}/dependencies`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AddDependency {
+    /// The card it waits for, on any of the project's boards.
+    pub on: Uuid,
+}
+
+/// `board_depend`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AgentDepend {
+    /// The card it waits for: its ID, or the end of it.
+    pub on: String,
+    /// Remove the dependency instead.
+    #[serde(default)]
+    pub remove: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -207,6 +262,9 @@ pub struct Card {
     pub step: Option<StepState>,
     #[serde(default)]
     pub pull_requests: Vec<CardPullRequest>,
+    /// The cards it waits for; it's blocked while one isn't done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<CardDependency>,
     /// Its review at its column's gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<CardReview>,
@@ -300,6 +358,21 @@ pub struct UpdateColumn {
     )]
     #[schema(value_type = Option<ColumnGate>)]
     pub gate: Option<Option<ColumnGate>>,
+    /// A column of the board; `null` removes the rule.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schema(value_type = Option<Uuid>)]
+    pub on_merged: Option<Option<Uuid>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schema(value_type = Option<Uuid>)]
+    pub on_closed: Option<Option<Uuid>>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -322,6 +395,9 @@ pub struct AddCard {
     /// A thread of the project to put on the board; a draft without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<Uuid>,
+    /// Cards of the project's it waits for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<Uuid>,
 }
 
 /// What a card change sets; what's left out stays. A new `column` is a move.
@@ -386,6 +462,9 @@ pub struct AgentAddCard {
     /// Start it at once, rather than leave a draft.
     #[serde(default)]
     pub start: bool,
+    /// Cards it waits for, by ID or the end of it.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 /// `board_update`.

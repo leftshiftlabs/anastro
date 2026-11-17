@@ -13,7 +13,7 @@ import {
   type ToolExecutionApi,
   type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
-import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { components } from "./anastrod/cluster";
 import type { Cluster } from "./anastrod/client";
 import { gate, text, type ThreadInfo, ToolError, type ToolDeps, unwrap } from "./tools";
@@ -46,7 +46,7 @@ export function boardsPrompt(state: BoardsState | undefined): string | undefined
     "marked * has a step: a prompt each card entering it gets in its thread, which starts a draft. A card is a " +
     "thread, or a draft until it starts. Use board_list and board_get to see them, board_add to file work as a " +
     "draft, and board_move, board_start, board_message and board_stop to run cards, which a person may have to " +
-    "approve. board_read shows what a card's thread said. When this thread is a card and you've finished its " +
+    "approve. board_read shows what a card's thread said, and board_depend makes a card wait for others. When this thread is a card and you've finished its " +
     "column's step, call board_step_done with a short summary of what you did, or with verdict blocked and why " +
     "when you can't finish it. Don't delete or archive anything: people do that."
   );
@@ -59,7 +59,10 @@ export function cardLine(c: Card): string {
   const parts = [c.thread ? (c.thread.archived_at ? "archived" : c.thread.status) : "draft"];
   if (c.step) parts.push(STEP[c.step]);
   if (c.blocked) parts.push(`blocked: ${c.blocked}`);
-  for (const pr of c.pull_requests ?? []) parts.push(`${pr.repo}#${pr.number}`);
+  const waiting = (c.depends_on ?? []).filter((d) => !d.done);
+  if (waiting.length) parts.push(`waits for ${waiting.map((d) => d.card).join(", ")}`);
+  if (c.review) parts.push(`review: ${c.review.state}`);
+  for (const pr of c.pull_requests ?? []) parts.push(`${pr.repo}#${pr.number}${pr.state ? ` ${pr.state}` : ""}${pr.checks ? `, checks ${pr.checks}` : ""}`);
   return `- ${c.id} ${c.title} (${parts.join(", ")})`;
 }
 
@@ -137,6 +140,7 @@ export function boardTools(deps: ToolDeps, state: (project: string) => BoardsSta
         description: opt(str({ description: "Markdown: what to do and why" })),
         column: opt(str({ description: "a column's name or ID" })),
         start: opt(bool()),
+        depends_on: opt(arr(str(), { description: "IDs of cards it waits for: it can't start or leave its column until they're done" })),
       }),
       execute: run(async (a, info, cluster, api, context) => {
         if (a.start) {
@@ -157,6 +161,7 @@ export function boardTools(deps: ToolDeps, state: (project: string) => BoardsSta
               start: a.start ?? false,
               ...(a.description !== undefined ? { description: a.description } : {}),
               ...(a.column !== undefined ? { column: a.column } : {}),
+              ...(a.depends_on?.length ? { depends_on: a.depends_on } : {}),
             },
             signal: context.abortSignal,
           }),
@@ -261,6 +266,24 @@ export function boardTools(deps: ToolDeps, state: (project: string) => BoardsSta
         if (!r.card.thread) return text(`"${r.card.title}" is a draft: it has no thread yet.\n\n${r.card.description}`);
         const messages = r.messages.map((m) => `[${m.role}] ${m.text}`).join("\n\n");
         return text(`${cardLine(r.card).slice(2)}\n\n${messages || "(no messages yet)"}`);
+      }),
+    }),
+    defineTool({
+      name: "board_depend",
+      description:
+        "Make a card wait for another card of the project's (on any board), or with remove stop it waiting. A card " +
+        "waiting for one that isn't in its board's last column can't start or leave its column, and its column's step " +
+        "runs once they're all done.",
+      parameters: obj({ card: str({ description: "the card's ID" }), on: str({ description: "the ID of the card it waits for" }), remove: opt(bool()) }),
+      execute: run(async (a, info, cluster, _api, context) => {
+        const c = await unwrap(
+          await cluster.POST("/v1/threads/{id}/board/cards/{card}/depend", {
+            params: path(info, a.card),
+            body: { on: a.on, remove: a.remove ?? false },
+            signal: context.abortSignal,
+          }),
+        );
+        return text(`${a.remove ? "no longer waits" : "waits"}: ${cardLine(c).slice(2)}`);
       }),
     }),
     defineTool({
