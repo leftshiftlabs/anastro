@@ -2570,15 +2570,17 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
     // the last few thousand ids of the last ten minutes too: every inbox and
     // outbox row an event makes has its event in its dedupe key, so reading
     // one again changes nothing.
-    let fresh: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
-        "select id, type, payload from core.events where id > $1 \
+    // Each with when it happened: an assistant or watch hears only of what
+    // happened after it was set up, however late it's read.
+    let fresh: Vec<(i64, String, serde_json::Value, OffsetDateTime)> = sqlx::query_as(
+        "select id, type, payload, created_at from core.events where id > $1 \
            and (type = 'thread.status_changed' or type like 'github.%') order by id limit 500",
     )
     .bind(last)
     .fetch_all(&mut *tx)
     .await?;
-    let again: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
-        "select id, type, payload from core.events where id <= $1 and id > $1 - $2 \
+    let again: Vec<(i64, String, serde_json::Value, OffsetDateTime)> = sqlx::query_as(
+        "select id, type, payload, created_at from core.events where id <= $1 and id > $1 - $2 \
            and created_at > now() - interval '10 minutes' \
            and (type = 'thread.status_changed' or type like 'github.%') order by id",
     )
@@ -2600,11 +2602,11 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
         return Ok(());
     }
     let events: Vec<_> = again.into_iter().chain(fresh).collect();
-    for (id, kind, p) in &events {
+    for (id, kind, p, at) in &events {
         if kind == "thread.status_changed" {
-            thread_event(&mut tx, *id, p).await?;
+            thread_event(&mut tx, *id, *at, p).await?;
         } else if let Some(event) = kind.strip_prefix("github.") {
-            github_event(&mut tx, *id, event, p).await?;
+            github_event(&mut tx, *id, *at, event, p).await?;
         }
     }
     sqlx::query(
@@ -2623,6 +2625,7 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
 async fn thread_event(
     tx: &mut sqlx::PgConnection,
     id: i64,
+    happened: OffsetDateTime,
     p: &serde_json::Value,
 ) -> Result<(), ApiError> {
     let to = p["to"].as_str().unwrap_or("");
@@ -2683,6 +2686,7 @@ async fn thread_event(
             "insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, available_at) \
              select a.id, 'thread', $1, $2, $3, now() + case when $6 then a.nudge_after else a.batch_window end \
              from assistant.assistants a where a.user_id = $4 and $5 = any(a.projects) \
+               and a.created_at <= $7 \
              on conflict do nothing",
         )
         .bind(format!("event:{id}"))
@@ -2694,11 +2698,13 @@ async fn thread_event(
         .bind(user)
         .bind(project)
         .bind(event == "waiting")
+        .bind(happened)
         .execute(&mut *tx)
         .await?;
     fire_watches(
         tx,
         id,
+        happened,
         &format!("thread:{thread}"),
         match event {
             "done" => "finished",
@@ -2716,12 +2722,13 @@ async fn thread_event(
 async fn fire_watches(
     tx: &mut sqlx::PgConnection,
     id: i64,
+    happened: OffsetDateTime,
     subject: &str,
     event: &str,
     p: &serde_json::Value,
 ) -> Result<(), ApiError> {
     let fired: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        "with w as (select * from assistant.watches where subject = $1 and until_at > now() \
+        "with w as (select * from assistant.watches where subject = $1 and until_at > now() and created_at <= $5 \
            and (cardinality(events) = 0 or $2 = any(events))), \
          ins as (insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, note, grant_id, urgency) \
            select w.assistant_id, 'watch', 'watch:' || w.id || ':event:' || $3, w.subject, \
@@ -2733,6 +2740,7 @@ async fn fire_watches(
     .bind(event)
     .bind(id.to_string())
     .bind(p)
+    .bind(happened)
     .fetch_all(&mut *tx)
     .await?;
     let deadlines: Vec<Uuid> = fired.iter().filter_map(|f| f.1).collect();
@@ -2755,6 +2763,7 @@ async fn fire_watches(
 async fn github_event(
     tx: &mut sqlx::PgConnection,
     id: i64,
+    happened: OffsetDateTime,
     event: &str,
     p: &serde_json::Value,
 ) -> Result<(), ApiError> {
@@ -2775,7 +2784,7 @@ async fn github_event(
         _ => return Ok(()),
     };
     let subject = format!("pr:{}#{number}", repo.to_ascii_lowercase());
-    fire_watches(tx, id, &subject, what, p).await?;
+    fire_watches(tx, id, happened, &subject, what, p).await?;
     sqlx::query(
         "insert into assistant.inbox (assistant_id, source, dedupe_key, subject, payload, available_at) \
          select distinct on (a.id) a.id, 'github', $1, $2, \
@@ -2784,6 +2793,7 @@ async fn github_event(
            now() + a.batch_window \
          from threads.pull_requests pr join threads.threads t on t.id = pr.thread_id \
            join assistant.assistants a on a.user_id = t.acting_as and t.project_id = any(a.projects) \
+             and a.created_at <= $7 \
          where pr.repo = $4 and pr.number = $5 and t.kind = 'thread' and t.archived_at is null \
          on conflict do nothing",
     )
@@ -2793,6 +2803,7 @@ async fn github_event(
     .bind(repo.to_ascii_lowercase())
     .bind(number)
     .bind(p["conclusion"].as_str())
+    .bind(happened)
     .execute(&mut *tx)
     .await?;
     Ok(())

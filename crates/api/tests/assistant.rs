@@ -179,12 +179,7 @@ impl Api {
             .collect()
     }
 
-    /// Events are read a little behind the newest; make them all old enough.
     async fn sweep(&self) {
-        sqlx::query("update core.events set created_at = now() - interval '1 minute'")
-            .execute(&self.pool)
-            .await
-            .unwrap();
         assistant::sweep(&self.state).await.unwrap();
     }
 
@@ -1527,10 +1522,6 @@ async fn pull_request_events_reach_it_and_what_needs_its_person_is_pushed(pool: 
         json!({ "repo": "acme/api", "number": 412, "action": "submitted" }),
     )
     .await;
-    sqlx::query("update core.events set created_at = now() - interval '1 minute'")
-        .execute(&pool)
-        .await
-        .unwrap();
     assistant::consume_events(&api.state).await.unwrap();
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "select source, subject, note from assistant.inbox where source in ('github', 'watch') order by source",
@@ -1875,5 +1866,55 @@ async fn a_burst_that_comes_due_over_seconds_wakes_one_run(pool: PgPool) {
             // Waiting on its person is held for the nudge, not pulled in.
             (format!("thread:{}", ids[2]), "pending".into()),
         ]
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn turned_on_again_it_hears_nothing_from_before(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, project) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let on = || async {
+        api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+        api.call(
+            Method::PATCH,
+            &path,
+            &alice,
+            Some(json!({ "projects": [project], "batch_window_secs": 0 })),
+        )
+        .await;
+    };
+    on().await;
+    let (_, t) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            &alice,
+            Some(json!({ "project": project, "title": "Before", "message": "go" })),
+        )
+        .await;
+    let before = t["thread"]["id"].as_str().unwrap().to_owned();
+    api.set_status(&before, "idle").await;
+    api.sweep().await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from assistant.inbox where subject = $1")
+            .bind(format!("thread:{before}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count().await, 1);
+    // Off and on again: a new assistant, which the consumer's look back
+    // over the last ten minutes doesn't hand what happened before it.
+    let (status, _) = api.call(Method::DELETE, &path, &alice, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    on().await;
+    api.sweep().await;
+    api.sweep().await;
+    assert_eq!(
+        count().await,
+        0,
+        "the old assistant's rows went with it, and none came back"
     );
 }
