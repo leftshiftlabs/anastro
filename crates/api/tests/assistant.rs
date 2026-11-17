@@ -339,8 +339,13 @@ async fn a_person_turns_it_on_and_its_threads_are_theirs_alone(pool: PgPool) {
             None,
         )
         .await;
-    assert_eq!(timers[0]["name"], "morning-brief");
-    assert_eq!(timers[0]["every"], "weekdays 08:00");
+    let brief = timers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "morning-brief")
+        .expect("the morning brief");
+    assert_eq!(brief["every"], "weekdays 08:00");
 
     // Only projects Alice is in may be added.
     let (status, _) = api
