@@ -1,8 +1,14 @@
 # Package firewall
 
-Status: built for Linux workers (phases 1 and 2 below). **Not done yet:**
-macOS workers (phase 3) and allowlists and more ecosystems (phase 4). See
-§7.
+Status: built for Linux workers (phases 1 and 2 below), but not yet run in
+a real machine. **Remaining work:**
+
+- **Check it on the KVM cluster** (§8): a real `npm install`, `uv add` and
+  `pip install` in a machine, a live move and a reboot restore with the
+  firewall on, and the proxy's cost and what happens to machines'
+  connections when it restarts.
+- **macOS workers** (phase 3, §7). Not started.
+- **Allowlists and more ecosystems** (phase 4, §7). Not started.
 
 Machines install packages from the public registries, and nothing used to
 check what they fetched. An agent that runs `npm install` or `uv add` can
@@ -328,9 +334,13 @@ Vendor credentials for an upstream aren't supported yet (§10).
   - an unknown address is refused.
 - **Config** (`crates/config/tests/examples.rs`) and `machined`'s plan
   (`crates/api/src/node/services.rs`).
-- **Still to do on the KVM cluster:** a real `npm install`, `uv add` and
-  `pip install` in a machine, a live move with the firewall on, and a reboot
-  restore.
+- **Still to do on the KVM cluster:**
+  - a real `npm install`, `uv add` and `pip install` in a machine;
+  - a live move with the firewall on, and a reboot restore;
+  - the proxy's cost: added latency per connection, and CPU and memory
+    under a large install;
+  - restarting `anastro-egress`: spliced connections drop, so check that
+    clients retry and that new connections work once it's back.
 
 ## 9. Later
 
