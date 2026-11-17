@@ -1,3 +1,7 @@
 [alias]
 xtask = "run --quiet --package xtask --"
 
+# Test binaries take a lock per DATABASE_URL, so #[sqlx::test]s run from two
+# checkouts or sessions against one Postgres don't drop each other's databases.
+[target.'cfg(all())']
+runner = "scripts/cargo-runner.sh"

@@ -95,7 +95,14 @@ struct Api {
     state: AppState,
     fake: Fake,
     pool: PgPool,
+    _turn: tokio::sync::SemaphorePermit<'static>,
 }
+
+/// Every #[sqlx::test]'s pool borrows from one of at most 20 connections, and
+/// starting a run holds its transaction while the start (and this fake
+/// sidecar) take more: a dozen tests at once can hold them all, each waiting
+/// on one more. A few at a time can't.
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 #[derive(Clone)]
 enum Who {
@@ -105,6 +112,7 @@ enum Who {
 
 impl Api {
     async fn new(pool: PgPool) -> Self {
+        let _turn = TURNS.acquire().await.expect("never closed");
         let _ = rustls::crypto::ring::default_provider().install_default();
         let fake = Fake {
             pool: pool.clone(),
@@ -125,6 +133,7 @@ impl Api {
             state,
             fake,
             pool,
+            _turn,
         }
     }
 
