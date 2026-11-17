@@ -1,5 +1,6 @@
 //! `anastroctl`: the CLI for working in a cluster and running one.
 
+mod assistant;
 mod auth;
 mod bootstrap;
 mod config;
@@ -197,6 +198,11 @@ enum Cmd {
         /// Serve UI pages and HMR from this loopback Vite origin, with the API from the cluster.
         #[arg(long)]
         dev_url: Option<String>,
+    },
+    /// Your assistant: it watches your threads, remembers, and tells you what matters.
+    Assistant {
+        #[command(subcommand)]
+        cmd: assistant::Cmd,
     },
     /// Threads: conversations with an agent that works on machines (§14).
     #[command(alias = "threads")]
@@ -1091,6 +1097,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             .await?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Assistant { cmd } => {
+            let session = ctx.session().await?;
+            let result = assistant::run(&session, ctx.org(), cmd).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
         Cmd::Thread { cmd } => {
             let session = ctx.session().await?;
             let result = threads::run(&session, ctx.org(), cmd).await;
@@ -1764,7 +1776,7 @@ mod tests {
     #[test]
     fn the_command_tree_is_sound() {
         super::command().debug_assert();
-        assert_eq!(super::command().get_subcommands().count(), 15);
+        assert_eq!(super::command().get_subcommands().count(), 16);
     }
 
     #[test]

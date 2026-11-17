@@ -191,7 +191,7 @@ pub enum Wanted {
     Waiting,
 }
 
-fn status(s: ThreadStatus) -> &'static str {
+pub(crate) fn status(s: ThreadStatus) -> &'static str {
     match s {
         ThreadStatus::Starting => "starting",
         ThreadStatus::Idle => "idle",
@@ -218,7 +218,7 @@ fn line(s: &str) -> String {
     s.trim_end().replace('\n', "\\n")
 }
 
-fn text_of(content: &Value) -> String {
+pub(crate) fn text_of(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
@@ -358,7 +358,7 @@ async fn mark(session: &Session, thread: Uuid, change: Value) -> anyhow::Result<
     Ok(())
 }
 
-async fn detail(session: &Session, thread: Uuid) -> anyhow::Result<ThreadDetail> {
+pub(crate) async fn detail(session: &Session, thread: Uuid) -> anyhow::Result<ThreadDetail> {
     session
         .call(None, Method::GET, &format!("/v1/threads/{thread}"), None)
         .await
