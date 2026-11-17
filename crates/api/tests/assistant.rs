@@ -1557,3 +1557,69 @@ async fn pull_request_events_reach_it_and_what_needs_its_person_is_pushed(pool: 
     .unwrap();
     assert_eq!(pushes, vec!["approval"], "{p}");
 }
+
+/// An event a slower transaction commits after a later one was read still
+/// reaches the inbox, once (spec §6.7).
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn an_event_committed_late_is_not_skipped(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, project) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    api.call(
+        Method::POST,
+        &path,
+        &alice,
+        Some(json!({ "timezone": "UTC" })),
+    )
+    .await;
+    api.call(
+        Method::PATCH,
+        &path,
+        &alice,
+        Some(json!({ "projects": [project] })),
+    )
+    .await;
+    let (_, t) = api
+        .call(
+            Method::POST,
+            "/v1/threads",
+            &alice,
+            Some(json!({ "project": project, "title": "Fix auth", "message": "go" })),
+        )
+        .await;
+    let thread = t["thread"]["id"].as_str().unwrap().to_owned();
+    let event = |id: i64, to: &str| {
+        let (pool, thread) = (pool.clone(), thread.clone());
+        let to = to.to_owned();
+        async move {
+            sqlx::query(
+                "insert into core.events (id, type, subject, payload) values ($1, 'thread.status_changed', $2, $3)",
+            )
+            .bind(id)
+            .bind(format!("thread:{thread}"))
+            .bind(json!({ "thread": thread, "project": project, "acting_as": alice_id, "kind": "thread",
+                "title": "Fix auth", "from": "running", "to": to }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let next: i64 = sqlx::query_scalar("select nextval('core.events_id_seq')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    event(next + 5, "idle").await;
+    assistant::consume_events(&api.state).await.unwrap();
+    // Committed late, with a lower id than the one already read.
+    event(next + 2, "failed").await;
+    assistant::consume_events(&api.state).await.unwrap();
+    assistant::consume_events(&api.state).await.unwrap();
+    let events: Vec<String> = sqlx::query_scalar(
+        "select payload ->> 'event' from assistant.inbox where source = 'thread' order by id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(events, vec!["done", "failed"]);
+}

@@ -69,6 +69,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(delegate_message))
 }
 
+/// How far back the events consumer reads again, in ids (§3.2).
+const LOOKBACK: i64 = 2000;
+
 /// The most rows one run takes (§3.3).
 const BATCH: i64 = 50;
 /// Notices one run sends at most (§7.1).
@@ -2446,19 +2449,42 @@ pub async fn consume_events(state: &AppState) -> Result<(), ApiError> {
     let Some(last) = last else {
         return Ok(());
     };
-    // Ids are taken at insert and committed in any order: stay a little behind
-    // the newest, so an event committed late isn't skipped. A prototype's
-    // watermark; spec §6.7 describes the safe one.
-    let events: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
-        "select id, type, payload from core.events where id > $1 and created_at < now() - interval '2 seconds' \
-         order by id limit 500",
+    // Ids are taken at insert and committed in any order, so an event a
+    // slower transaction commits late can have a lower id than one already
+    // read (spec §6.7). Each pass reads past the cursor and looks back over
+    // the last few thousand ids of the last ten minutes too: every inbox and
+    // outbox row an event makes has its event in its dedupe key, so reading
+    // one again changes nothing.
+    let fresh: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
+        "select id, type, payload from core.events where id > $1 \
+           and (type = 'thread.status_changed' or type like 'github.%') order by id limit 500",
     )
     .bind(last)
     .fetch_all(&mut *tx)
     .await?;
-    let Some(newest) = events.last().map(|e| e.0) else {
-        return Ok(());
+    let again: Vec<(i64, String, serde_json::Value)> = sqlx::query_as(
+        "select id, type, payload from core.events where id <= $1 and id > $1 - $2 \
+           and created_at > now() - interval '10 minutes' \
+           and (type = 'thread.status_changed' or type like 'github.%') order by id",
+    )
+    .bind(last)
+    .bind(LOOKBACK)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Past the cursor only as far as what's committed now: the newest id in
+    // the table, read or not, so other consumers' events don't hold it back.
+    let top: Option<i64> = sqlx::query_scalar("select max(id) from core.events")
+        .fetch_one(&mut *tx)
+        .await?;
+    let newest = if fresh.len() == 500 {
+        fresh.last().map_or(last, |e| e.0)
+    } else {
+        top.unwrap_or(last).max(last)
     };
+    if fresh.is_empty() && again.is_empty() && newest == last {
+        return Ok(());
+    }
+    let events: Vec<_> = again.into_iter().chain(fresh).collect();
     for (id, kind, p) in &events {
         if kind == "thread.status_changed" {
             thread_event(&mut tx, *id, p).await?;
