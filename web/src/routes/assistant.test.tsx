@@ -266,6 +266,8 @@ test("schedules and times read as words", () => {
   expect(scheduleLabel("every 4h")).toBe("Every 4 hours");
   expect(scheduleLabel("every 1h")).toBe("Every hour");
   expect(scheduleLabel(null)).toBe("Once");
+  expect(scheduleLabel("weekly sun 18:00")).toBe("Sundays at 18:00");
+  expect(timerLabel({ name: "dream", kind: "schedule" })).toBe("Weekly tidy-up");
   expect(timerLabel({ name: "morning-brief", kind: "schedule" })).toBe("Morning brief");
   expect(timerLabel({ name: null, kind: "follow_up" })).toBe("Follow-up");
   expect(everyOf("minutes", "2", "")).toBeInstanceOf(Error);

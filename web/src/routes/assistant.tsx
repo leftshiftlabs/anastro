@@ -120,6 +120,8 @@ export function useAssistantBadge(): { unread: number; urgent: number } {
 /** `morning-brief` as people read it. */
 export function timerLabel(t: Pick<Timer, "name" | "kind">): string {
   if (!t.name) return t.kind === "follow_up" ? "Follow-up" : "Schedule";
+  const builtIn: Record<string, string> = { checkin: "Connector check-in", dream: "Weekly tidy-up", "morning-brief": "Morning brief" };
+  if (builtIn[t.name]) return builtIn[t.name];
   const words = t.name.replace(/-/g, " ");
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
@@ -135,6 +137,9 @@ export function scheduleLabel(every: string | null | undefined): string {
   }
   const d = /^(daily|weekdays) (\d\d:\d\d)$/.exec(every.trim());
   if (d) return `${d[1] === "daily" ? "Every day" : "Weekdays"} at ${d[2]}`;
+  const w = /^weekly (mon|tue|wed|thu|fri|sat|sun) (\d\d:\d\d)$/.exec(every.trim());
+  const days: Record<string, string> = { mon: "Mondays", tue: "Tuesdays", wed: "Wednesdays", thu: "Thursdays", fri: "Fridays", sat: "Saturdays", sun: "Sundays" };
+  if (w) return `${days[w[1]]} at ${w[2]}`;
   return every;
 }
 

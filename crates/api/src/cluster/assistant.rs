@@ -1303,6 +1303,11 @@ pub(super) fn summary(source: &str, p: &serde_json::Value) -> String {
 
 /// A built-in timer's name as people read it: `morning-brief` is "Morning brief".
 pub(super) fn timer_label(name: &str) -> String {
+    match name {
+        "checkin" => return "Connector check-in".into(),
+        "dream" => return "Weekly tidy-up".into(),
+        _ => {}
+    }
     let words = name.replace('-', " ");
     let mut c = words.chars();
     c.next()
