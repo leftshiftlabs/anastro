@@ -130,7 +130,8 @@ The registry hosts are fixed in code, not configured:
   address, CA) to `/var/lib/anastro-hostagent/egress.json` (root-only)
   whenever its taps change. The proxy reloads it when it changes, and before
   refusing an address it doesn't know.
-- **Opting a machine out:** a machine whose env sets
+- **Opting a machine out:** if the cluster allows it
+  (`allow_machine_opt_out`), a machine whose env sets
   `ANASTRO_PACKAGE_FIREWALL=off` is listed without its CA, so its registry
   connections pass through like any other.
 
@@ -248,6 +249,7 @@ enabled = true              # default
 cooldown = "1d"             # "0s": no cooldown
 cooldown_exempt = []        # "@myorg/*", "requests"
 fail_closed = false         # OSV unreachable: allow and log (false) or 503 (true)
+allow_machine_opt_out = false   # honor a machine's ANASTRO_PACKAGE_FIREWALL=off
 
 [machines.package_firewall.upstream]   # defaults: the public registries
 npm = "https://registry.npmjs.org/"
@@ -260,9 +262,10 @@ pypi_files = "https://files.pythonhosted.org/"
   `cooldown_exempt` entries are names or prefixes ending in `*`.
 - `machined` (`crates/api/src/node/services.rs`) starts `anastro-egress`
   before the host agent, renders `/run/anastro/egress.env`, and sets
-  `ANASTRO_PACKAGE_FIREWALL=true` in `hostagent.env`. It does all three only
-  if the image has the unit, so an image without it keeps machines on plain
-  NAT.
+  `ANASTRO_PACKAGE_FIREWALL=true` in `hostagent.env`, with
+  `ANASTRO_PACKAGE_FIREWALL_OPT_OUT=true` when `allow_machine_opt_out` is
+  set. It does all of this only if the image has the unit, so an image
+  without it keeps machines on plain NAT.
 
 | Setting | Env var (egress) |
 |---|---|
@@ -284,11 +287,14 @@ Vendor credentials for an upstream aren't supported yet (§10).
   leave the plan, so `anastro-egress` stays up, unused, until the node
   reboots. Machines booted while it was off have `egress_trusted = false`
   and pass through after it's turned back on, until their next boot.
-- **One machine:** `ANASTRO_PACKAGE_FIREWALL=off` in the machine's env. The
-  proxy gets the machine with no CA, so its registry connections are spliced
-  like any other: still redirected, still logged. A machine's env is fixed at
-  creation, so this is set when it's made. The agents' `machine_create` tool
-  takes no env, so an agent can't opt itself out.
+- **One machine:** only if the cluster sets `allow_machine_opt_out = true`;
+  otherwise the variable does nothing, and whether machines are checked is
+  the operator's call alone. With it set, `ANASTRO_PACKAGE_FIREWALL=off` in
+  the machine's env gets the proxy the machine with no CA, so its registry
+  connections are spliced like any other: still redirected, still logged.
+  A machine's env is fixed at creation, so this is set when it's made.
+  Changing `allow_machine_opt_out` restarts the host agent, which rewrites
+  the proxy's list, so it applies to running machines at once.
 - There's no switch for the hostname log alone.
 
 User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
@@ -298,9 +304,9 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
 - **Anything with its own CA bundle, on the registry hosts only.** Docker
   containers inside a machine (`RUN npm install` in a Dockerfile) and Nix's
   `fetchurl`, which uses the bundle shipped in nixpkgs, fail with certificate
-  errors on those five hosts. The fix is the machine's
-  `ANASTRO_PACKAGE_FIREWALL=off`, or adding
-  `/etc/ssl/certs/ca-certificates.crt` to the container.
+  errors on those five hosts. The fix is adding
+  `/etc/ssl/certs/ca-certificates.crt` to the container, or, where the
+  cluster allows it, the machine's `ANASTRO_PACKAGE_FIREWALL=off`.
 - **QUIC** is dropped everywhere, not only for registries. Browsers and
   HTTP/3 clients fall back to TCP.
 - **Restarts:** a restart of `anastro-egress` (a deploy) resets the machines'

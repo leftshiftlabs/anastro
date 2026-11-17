@@ -1438,6 +1438,9 @@ fn worker(
     let egress = pf.enabled && layout.egress;
     if egress {
         env.push(("ANASTRO_PACKAGE_FIREWALL", "true".into()));
+        if pf.allow_machine_opt_out {
+            env.push(("ANASTRO_PACKAGE_FIREWALL_OPT_OUT", "true".into()));
+        }
         let vars = [
             ("ANASTRO_PACKAGE_COOLDOWN", pf.cooldown.clone()),
             (
@@ -3424,6 +3427,12 @@ mod tests {
             assert!(!plan.services.iter().any(|(_, u)| u == EGRESS));
             assert!(!plan.files.iter().any(|f| f.path.ends_with("egress.env")));
         }
+        let mut opt_out = c.clone();
+        opt_out.machines.package_firewall.allow_machine_opt_out = true;
+        let opt_plan = super::plan(&opt_out, &layout).unwrap();
+        assert!(file(&opt_plan, "hostagent.env").content.ends_with(
+            "ANASTRO_PACKAGE_FIREWALL=\"true\"\nANASTRO_PACKAGE_FIREWALL_OPT_OUT=\"true\"\n"
+        ));
         let cpus = std::thread::available_parallelism().unwrap().get() * 50;
         assert_eq!(
             file(&plan, "workloads.slice.d/50-anastro.conf").content,

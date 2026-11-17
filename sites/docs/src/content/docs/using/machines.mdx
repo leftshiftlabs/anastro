@@ -239,8 +239,8 @@ On Linux workers, npm and PyPI installs go through the cluster's
   for one fails as a missing version would, such as npm's `No matching version found`.
 - Nothing else changes: the registries' usual hostnames work, with no proxy settings.
 
-To turn it off for a machine, such as one that runs Docker builds with their own certificate list,
-create it with `--env ANASTRO_PACKAGE_FIREWALL=off`.
+If your operator allows it, you can turn it off for a machine, such as one that runs Docker builds
+with their own certificate list: create it with `--env ANASTRO_PACKAGE_FIREWALL=off`.
 
 ## Spin down, resume, move or destroy
 

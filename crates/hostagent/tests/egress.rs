@@ -206,6 +206,7 @@ async fn machines_web_connections_go_through_the_proxy() {
         egress: Some(Egress {
             port: anastro_egress::PORT,
             machines: machines.clone(),
+            opt_out: false,
         }),
     };
     network.apply(&[], &[]).await.unwrap();

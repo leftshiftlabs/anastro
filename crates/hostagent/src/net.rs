@@ -168,6 +168,8 @@ pub struct Egress {
     /// What the host agent tells it of the machines
     /// ([`anastro_egress::Machines`]).
     pub machines: std::path::PathBuf,
+    /// Machines may turn it off with [`crate::vm::PACKAGE_FIREWALL_ENV`].
+    pub opt_out: bool,
 }
 
 /// One machine's place on the bridge.
@@ -522,6 +524,7 @@ mod tests {
         n.egress = Some(Egress {
             port: 7449,
             machines: "/x".into(),
+            opt_out: false,
         });
         let rules = n.ruleset(std::slice::from_ref(&port), &["203.0.113.0/24".to_owned()]);
         for line in [

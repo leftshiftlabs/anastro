@@ -74,6 +74,7 @@ enabled = true                         # default
 cooldown = "1d"                        # "0s" turns the cooldown off
 cooldown_exempt = ["@acme/*", "acme-utils"]
 fail_closed = false                    # what to do when OSV can't be reached
+allow_machine_opt_out = false          # let a machine turn it off for itself
 
 [machines.package_firewall.upstream]   # where packages come from
 npm = "https://registry.npmjs.org/"
@@ -87,6 +88,7 @@ pypi_files = "https://files.pythonhosted.org/"
 | `cooldown` | `"1d"` | How old a version must be before machines see it, as a duration (`12h`, `2d`). `"0s"` turns it off. |
 | `cooldown_exempt` | `[]` | Packages the cooldown skips: exact names, or prefixes ending in `*` (`@acme/*`). Use it for your own packages, which you want the minute you publish them. Malware is still checked. |
 | `fail_closed` | `false` | When OSV can't be reached: `false` serves the package unchecked and logs a warning; `true` refuses with `503`. |
+| `allow_machine_opt_out` | `false` | Let a machine created with `ANASTRO_PACKAGE_FIREWALL=off` skip the checks. See [For one machine](#for-one-machine). |
 | `upstream.npm`, `upstream.pypi`, `upstream.pypi_files` | The public registries | Fetch from another registry, such as a mirror or a vendor's scanning proxy. Each must be an `http(s)` URL ending in `/`. |
 
 Machines still use the public hostnames; only the firewall talks to the upstream. Credentials for
@@ -110,7 +112,15 @@ until they next start, since they weren't booted trusting their certificate auth
 
 ### For one machine
 
-Create the machine with `ANASTRO_PACKAGE_FIREWALL=off` in its environment:
+Only if the cluster allows it. By default the cluster decides alone, and a machine's environment
+can't change that. To let machines opt out, set:
+
+```toml
+[machines.package_firewall]
+allow_machine_opt_out = true
+```
+
+Then create the machine with `ANASTRO_PACKAGE_FIREWALL=off` in its environment:
 
 ```sh
 anastroctl machine create --project <project> --name builder --env ANASTRO_PACKAGE_FIREWALL=off
@@ -121,8 +131,8 @@ traffic passes through unchecked, but its connections still go through `anastro-
 still logged. A machine's environment is fixed once it's created, so to turn the firewall back
 on, create another machine `--from` its latest snapshot without the variable.
 
-Agents can't set this: their `machine_create` tool takes no environment variables. Only people
-who can create machines in the project can.
+Changing `allow_machine_opt_out` applies to running machines as soon as it's applied: turn it
+back off and machines with the variable are checked again, without restarting them.
 
 ## Read what it did
 
@@ -150,7 +160,7 @@ Machines are named by ID: match it with `anastroctl machine list`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Certificate errors on the registry hosts only, from a Docker build inside a machine or a Nix download | The program uses its own certificate list, not the machine's | Mount or copy `/etc/ssl/certs/ca-certificates.crt` into the container, or use a machine with the firewall off |
+| Certificate errors on the registry hosts only, from a Docker build inside a machine or a Nix download | The program uses its own certificate list, not the machine's | Mount or copy `/etc/ssl/certs/ca-certificates.crt` into the container, or, if the cluster allows it, use a machine with the firewall off |
 | A release you published minutes ago can't be installed | The cooldown | Add the package to `cooldown_exempt`, or pin its exact URL |
 | Open web connections drop on every machine on a worker | `anastro-egress` restarted (an upgrade, or `anastroctl node restart -n <node> egress`) | Clients that retry recover. A host agent restart doesn't drop them |
 | A machine started before the firewall came on isn't checked | It doesn't trust its certificate authority yet | Restart it |
