@@ -45,7 +45,6 @@ a pipeline: one step plans, the next implements, the next reviews.
   Supervised access (§14.6) already gates what an agent does; a column
   without `advance` already waits for a person to move the card.
 - Per-person boards. A board belongs to its project.
-- Live push of board changes. The UI polls while a board is open (§6).
 
 ## 2. Concepts
 
@@ -308,8 +307,10 @@ screen.
   its title and description, with **Start**.
 - **From a thread.** The thread menu has **Add to board**, listing the
   project's boards and their columns.
-- **Refreshing.** An open board refetches every 5 s and after each change
-  you make, as the thread list refetches every 15 s.
+- **Refreshing.** Live: the org's stream of hints
+  (`docs/board-automation.md` §2) refetches a board as it changes. While
+  the stream is down, an open board refetches every 5 s and shows a dot
+  saying it isn't live.
 - **A phone** (below 768 px, §15.7): one column fills the width, and the
   columns snap as you swipe between them, under a row of their names and
   counts that jumps to one. Dragging starts on a long press (250 ms) so a

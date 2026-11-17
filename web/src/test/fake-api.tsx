@@ -72,13 +72,15 @@ export function problem(status: number, detail: string, type = "about:blank") {
   });
 }
 
-/** An `EventSource` the test drives. */
+/** An `EventSource` the test drives. The org's live stream (`lib/live.ts`) is in `live`, not `instances`. */
 export class FakeEventSource {
   static instances: FakeEventSource[] = [];
+  static live: FakeEventSource[] = [];
   listeners = new Map<string, ((e: MessageEvent) => void)[]>();
   closed = false;
+  onerror: (() => void) | null = null;
   constructor(readonly url: string) {
-    FakeEventSource.instances.push(this);
+    (/^\/v1\/orgs\/[^/]+\/events$/.test(url) ? FakeEventSource.live : FakeEventSource.instances).push(this);
   }
   addEventListener(type: string, fn: (e: MessageEvent) => void) {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);

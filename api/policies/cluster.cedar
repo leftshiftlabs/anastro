@@ -889,6 +889,10 @@ permit (principal, action == Action::"operator_recovery", resource);
 permit (principal, action == Action::"org_audit", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("org_events:org:viewer")
+permit (principal, action == Action::"org_events", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
+
 @id("pin_snapshot:project:viewer")
 permit (principal, action == Action::"pin_snapshot", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };

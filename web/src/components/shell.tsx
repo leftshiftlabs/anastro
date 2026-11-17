@@ -22,6 +22,7 @@ import { FileSearch } from "./file-search";
 import { CustomSnoozeHost } from "./custom-snooze";
 import { DesktopLinks } from "./desktop-links";
 import { AssistantEvents } from "./assistant-events";
+import { LiveEvents } from "./live-events";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices } from "./notices";
 import { Sidebar } from "./sidebar";
@@ -163,6 +164,7 @@ export function Shell() {
           <CustomSnoozeHost />
           <ThreadNotifications />
           <AssistantEvents />
+          <LiveEvents />
           <DesktopLinks />
         </div>
       </ToastProvider>

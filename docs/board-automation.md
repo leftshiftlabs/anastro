@@ -1,6 +1,7 @@
 # Board automation
 
-Status: proposed. Nothing here is built yet. It builds on boards
+Status: being built, in the order of §15; each section says whether it
+is. It builds on boards
 (`docs/boards.md`) and takes kandev's ideas as its starting point, not its
 code.
 
@@ -89,56 +90,63 @@ feature and work in every project.
 
 ## 2. Live updates
 
-Boards poll every 5 s and thread lists every 15 s (`docs/boards.md` §6).
-Both are replaced by one stream per org.
+Status: built. `crates/api/src/cluster/live.rs`, migration
+`0107_live.sql`, `web/src/lib/live.ts`.
+
+Boards polled every 5 s and thread lists every 15 s (`docs/boards.md` §6).
+One stream per org replaces that.
 
 ### 2.1 The stream
 
-`GET /v1/orgs/{org}/events` (`text/event-stream`, any org member) sends
+`GET /v1/orgs/{org}/events` (`text/event-stream`, `org:viewer`) sends
 **hints**: what changed, by ID, never the data itself. A client refetches
 what a hint names, with its own credentials, so nothing a person may not see
-travels on the stream, and the stream needs no per-field filtering.
+travels on the stream, and the stream needs no per-field filtering. Each
+event's name is the hint's kind and its data `{project, ids}`.
 
-| Event | Data | The client refetches |
+| Event | IDs | The client refetches |
 |---|---|---|
-| `board` | `{project, board}` | that board, and the project's board list |
-| `boards` | `{project}` | the project's board list |
-| `threads` | `{project, threads: [id…]}` | the project's thread list, and any of those threads that are open |
-| `thread-state` | `{project, threads: [id…]}` | the same, only to the person whose pins, reads or snoozes changed |
-| `pull-requests` | `{project, threads: [id…]}` | those threads' pull requests, and boards showing them |
-| `triggers` | `{project}` | the project's triggers |
+| `ready` | | everything it shows: sent when the stream opens |
+| `lagged` | | everything: this apid dropped hints for a slow stream |
+| `board` | the board | that project's boards and open board |
+| `threads` | the threads | thread lists, those threads, and the project's boards |
+| `thread-state` | the threads | the same, sent only to the person whose pins, reads or snoozes changed |
+| `pull-requests` | the threads | those threads' pull requests, and the project's boards |
+| `triggers` | the triggers | the project's triggers |
 
-`apid` sends a hint only to people who can view the project (their role is
-cached for a minute, and dropped when a membership changes), and
-`thread-state` only to its person. A comment line every 25 s keeps proxies
-from closing the stream.
+`apid` sends a hint only to people who can view the project (each stream
+caches what it learned of a project for a minute, and the stream closes
+once its credential no longer reaches the org), and `thread-state` only to
+its person. A comment line every 25 s keeps proxies from closing it.
 
 ### 2.2 Where hints come from
 
-Statement-level triggers call `pg_notify('anastro_live', …)` with the
-project and the IDs they touched, on `boards.boards`, `boards.columns`,
-`boards.cards`, `boards.card_reviews`, `boards.triggers`, `threads.threads`
-(title, archive, delete), `pi.threads` (status, waiting on, model),
-`threads.thread_user_state` (with the user) and `threads.pull_requests`.
-Writes that touch many rows in one statement send one notification per
-project. Each `apid` holds one listener and fans hints out to its streams,
-so a change made through any node reaches clients on every node.
+Row triggers call `core.live_hint`, which sends `pg_notify('anastro_live',
+…)` with the kind, project and IDs, on `boards.boards`, `boards.columns`,
+`boards.cards`, `threads.threads` (any change), `pi.threads` (status,
+waiting on, model), `threads.thread_user_state` (with its person) and
+`threads.pull_requests`; the tables later parts add join them. Postgres
+folds identical notifications in one transaction, so a statement that
+touches a board's cards many times sends one hint. Each `apid` holds one
+listener and fans hints out to its streams, so a change made through any
+node, or straight in the database, reaches clients on every node.
 
-A notification's payload is at most 8000 bytes. A statement that touches
-more IDs than fit sends the project alone, and clients refetch everything of
-it.
+A notification's payload is at most 8000 bytes. A hint whose IDs don't fit
+names the project alone, and clients refetch everything of it.
 
 ### 2.3 The client
 
-The web UI opens one stream for the current org when it starts, and
-TanStack Query invalidates what each hint names. Polling stays as a fallback
-at 60 s, and only while the stream is down. On every (re)connect the client
-refetches what it shows, so a missed hint costs nothing: there's no replay
-and no `Last-Event-ID`.
+The web UI opens one stream for the current org, and TanStack Query
+invalidates what each hint names. While it's open, boards don't poll and
+thread lists poll every 60 s, for what hints don't cover. While it's down
+they poll as before (boards every 5 s, lists every 15 s), and an open board
+shows a dot saying it isn't live. Every (re)connect refetches what's shown,
+so a missed hint costs nothing: there's no replay and no `Last-Event-ID`.
 
 A browser allows few connections per origin over HTTP/1.1, which is why
-there's one stream per org rather than one per project or board. The iOS app
-closes the stream in the background and refetches when it comes back.
+there's one stream per org rather than one per project or board. The page
+closes it while hidden (the phone app in the background, a hidden tab) and
+reopens it, refetching, when it's back.
 
 ## 3. Board tools for agents
 

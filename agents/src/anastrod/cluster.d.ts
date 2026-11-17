@@ -2461,6 +2461,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/orgs/{org}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What changed in the org's projects, as server-sent events whose names
+         *     are the hint's kind (`board`, `threads`, `thread-state`,
+         *     `pull-requests`, `triggers`) and whose data is `{project, ids}`: what to
+         *     refetch. Only projects the caller can view; `thread-state` only for the
+         *     caller. An event `ready` opens the stream, and `lagged` says hints were
+         *     lost, so the client should refetch everything.
+         */
+        get: operations["org_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs/{org}/git": {
         parameters: {
             query?: never;
@@ -14309,6 +14333,28 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AuditEvent"][];
+                };
+            };
+        };
+    };
+    org_events: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Hints of what changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
                 };
             };
         };

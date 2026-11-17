@@ -71,13 +71,16 @@ test("a board: made from a project's menu, drafts added and dragged, the CLI see
   await expect(columns.getByRole("listitem", { name: "In progress" }).getByRole("article", { name: "Dark mode" })).toBeVisible();
   await page.screenshot({ path: "test-results/board-desktop.png" });
 
-  // The CLI sees the same board, and moves a card the page then shows moved.
+  // Live: the org's stream is open, so the board doesn't poll.
+  await expect(page.getByRole("status", { name: "Not live" })).toHaveCount(0);
+
+  // The CLI sees the same board, and moves a card the page then shows moved, live.
   const shown = ctl("board", "-p", project, "show", "Release");
   expect(shown).toMatch(/In progress \(1\)\n {2}\w{8} {2}Dark mode {2}\(draft\)/);
   ctl("board", "-p", project, "card", "move", "Release", "Write the docs", "review");
-  await expect(columns.getByRole("listitem", { name: "Review" }).getByRole("article", { name: "Write the docs" })).toBeVisible({ timeout: 10_000 });
+  await expect(columns.getByRole("listitem", { name: "Review" }).getByRole("article", { name: "Write the docs" })).toBeVisible({ timeout: 3_000 });
   ctl("board", "-p", project, "column", "add", "Release", "QA", "--position", "3");
-  await expect(lanes).toHaveCount(5, { timeout: 10_000 });
+  await expect(lanes).toHaveCount(5, { timeout: 3_000 });
 
   // A phone: one column a screen, a row of their names to jump between them.
   await page.setViewportSize({ width: 390, height: 844 });

@@ -1,5 +1,6 @@
 import { queryOptions } from "@tanstack/react-query";
 import { ApiError, api, call } from "./client";
+import { liveUp, pollUnlessLive } from "@/lib/live";
 import type { MachineState } from "./types";
 
 export const versionQuery = queryOptions({
@@ -48,7 +49,8 @@ export const threadsQuery = (project: string) =>
   queryOptions({
     queryKey: ["threads", { project }],
     queryFn: () => call(api.GET("/v1/threads", { params: { query: { project } } })),
-    refetchInterval: 15_000,
+    // Live hints refresh it; a slow poll stays for what they don't cover.
+    refetchInterval: () => (liveUp() ? 60_000 : 15_000),
   });
 
 /** What a new thread gets unless it asks otherwise: `[threads] default_access`. */
@@ -357,13 +359,13 @@ export const boardsQuery = (project: string) =>
   queryOptions({
     queryKey: ["boards", project],
     queryFn: () => call(api.GET("/v1/projects/{project}/boards", { params: { path: { project } } })),
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessLive(15_000),
   });
 
-/** A board and its cards; refetched often while it's open, as people share it. */
+/** A board and its cards: live hints refresh it, and while the stream is down it's polled often. */
 export const boardQuery = (project: string, board: string) =>
   queryOptions({
     queryKey: ["boards", project, board],
     queryFn: () => call(api.GET("/v1/projects/{project}/boards/{board}", { params: { path: { project, board } } })),
-    refetchInterval: 5_000,
+    refetchInterval: pollUnlessLive(5_000),
   });

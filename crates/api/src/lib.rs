@@ -36,6 +36,8 @@ pub struct AppState {
     pub readiness_file: Option<PathBuf>,
     /// The project notes this apid's editors have open, live (§15.3).
     pub notes: Arc<cluster::notes_live::NotesHub>,
+    /// This apid's live hints (docs/board-automation.md §2).
+    pub live: Arc<cluster::live::LiveHub>,
     /// The inference gateway's keys and caches (§17); None when inference
     /// isn't enabled.
     pub inference: Option<Arc<Inference>>,

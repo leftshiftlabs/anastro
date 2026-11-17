@@ -8667,6 +8667,45 @@
         ]
       }
     },
+    "/v1/orgs/{org}/events": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "What changed in the org's projects, as server-sent events whose names\nare the hint's kind (`board`, `threads`, `thread-state`,\n`pull-requests`, `triggers`) and whose data is `{project, ids}`: what to\nrefetch. Only projects the caller can view; `thread-state` only for the\ncaller. An event `ready` opens the stream, and `lagged` says hints were\nlost, so the client should refetch everything.",
+        "operationId": "org_events",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Hints of what changed",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:viewer"
+        ]
+      }
+    },
     "/v1/orgs/{org}/git": {
       "get": {
         "tags": [

@@ -48,6 +48,7 @@ import { Rows } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { cardStatus, dropPlace, lanes, moveCard, stepLabel } from "@/lib/board";
 import { useCompact } from "@/lib/compact";
+import { useLiveUp } from "@/lib/live";
 import { shortAgo } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
 
@@ -63,6 +64,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
   const qc = useQueryClient();
   const navigate = useNavigate();
   const compact = useCompact();
+  const live = useLiveUp();
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [editing, setEditing] = useState<Card | "new" | null>(null);
@@ -233,6 +235,14 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
           )
         }
       >
+        {!live && (
+          <span
+            role="status"
+            title="Not live: the board refreshes every few seconds until the connection is back"
+            className="size-2 shrink-0 rounded-full bg-warning"
+            aria-label="Not live"
+          />
+        )}
         {compact ? (
           <Button size="icon-sm" aria-label="Add card" onClick={() => setEditing("new")}>
             <PlusIcon />
