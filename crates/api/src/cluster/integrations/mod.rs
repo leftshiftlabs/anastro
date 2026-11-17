@@ -13,6 +13,7 @@ mod gh;
 mod git;
 pub(crate) mod github;
 pub mod mcp;
+pub(super) mod issues;
 pub(super) mod pulls;
 pub(crate) mod redirects;
 mod secrets;
@@ -150,6 +151,11 @@ impl Integrations {
     pub fn with_opd(mut self, opd: OpdClient) -> Self {
         self.opd = Some(opd);
         self
+    }
+
+    /// Whether GitHub's webhooks reach this cluster (a public URL).
+    pub fn webhooks(&self) -> bool {
+        self.public_url.is_some()
     }
 
     pub fn with_public_url(mut self, url: Option<String>) -> Self {

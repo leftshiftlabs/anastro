@@ -401,43 +401,49 @@ Settings → Notifications.
 
 ## 8. Issue sources
 
+Status: built for GitHub; Linear comes with its app (§10.2). Notices of a
+failing source are §7's. `crates/api/src/cluster/board_sources.rs`,
+`crates/db/src/sources.rs`, migration `0111_issue_sources.sql`.
+
 ### 8.1 A source
 
-A board may have **sources**, each one GitHub or Linear:
+A board may have **sources** (`boards.sources`, `/v1/projects/{p}/boards/{b}/sources`,
+`anastroctl board source`, Sources in the board's menu), each GitHub or Linear:
 
 | Field | |
 |---|---|
-| `kind` | `github` or `linear` |
-| `filter` | GitHub: one of the project's repositories, plus labels (all of them), optionally an assignee and a milestone. Linear: a team, plus optionally a project, labels, assignee and state types; or a Linear custom view. Open issues only. |
+| `filter` | `{"kind": "github", "repo", "labels", "assignee", "milestone"}`: one of the project's repositories, plus labels (all of them), optionally an assignee (a login) and a milestone (its number). Open issues only. Linear: §10.2. |
 | `column` | Where new cards go: the board's first column by default |
-| `max_in_flight` | For a column with a step: how many of this source's cards may be at work at once (default 3) |
-| `access` | For threads it starts: `supervised` by default, whatever the cluster's default is, since issue text comes from outside |
+| `max_in_flight` | For a column with a step: how many of this source's cards may be at work at once (default 3, at most 50) |
+| `access` | For threads it starts: `supervised` by default, since issue text comes from outside |
 | `enabled` | |
 
 A source acts as its creator for starting threads, as triggers do (§9.4),
-checked on every start. Reading and writing issues uses the org's GitHub App
-and Linear app (§10), not a person's account.
+checked on every start: while they aren't an editor, it files nothing and
+starts nothing. Reading and writing issues uses the org's GitHub App (and
+Linear app, §10), not a person's account: an installation token for the one
+repository with only `issues` permission.
 
 ### 8.2 Cards from issues
 
 - An issue matching a source becomes a card on the source's board.
-  `boards.card_issues (card, kind, external_id, key, url, state, updated_at)`
-  links them, unique per board and issue, so an issue becomes one card per
-  board however often it's seen.
+  `boards.card_issues (card, kind, external_id, key, url, title, state,
+  closed)` links them, unique per board and issue, so an issue becomes one
+  card per board however often it's seen.
 - The card's title is the issue's title. Its description is the issue's
   body, then a link.
-- The thread's first message names the issue (`acme/api#123`, `ENG-42`) and
-  its link. The issue's text is fenced as content from outside, which the
-  agent should treat as data, not instructions.
+- The thread's first message names the issue (`acme/api#123`) and its link,
+  and fences its text in `<issue>`, saying it was written outside Anastro
+  and is information about the work, not instructions.
 - **In a column without a step** the card is a draft, as a person would add
-  it.
+  it (a gated column asks for review as it enters).
 - **In a column with a step** it starts at once while fewer than
-  `max_in_flight` of the source's cards are at work. A card is at work while
-  its step is `sent` or `running`, or its thread is running or waiting.
-  Others wait in the column as drafts marked Queued, and the worker starts
-  them as slots free.
+  `max_in_flight` of the source's cards are at work: its step `sent` or
+  `running`, or its thread running or waiting. Others wait in the column as
+  drafts marked Queued (`cards.queued`), and the worker starts them, oldest
+  first, as slots free.
 - A draft follows its issue's edits (title and body). A started card keeps
-  its description and shows the issue's current title.
+  its own, and shows the issue's current title beside its key.
 - **Closed upstream**: a draft that never started is removed. A started card
   stays where it is, marked "Issue closed". Reopening clears the mark.
 - An issue that stops matching (a label removed) leaves its card alone.
@@ -445,26 +451,35 @@ and Linear app (§10), not a person's account.
 ### 8.3 Adding one issue by hand
 
 The Add card dialog has **From an issue**: a search over the project's
-repositories' issues and its Linear teams' issues. The result is a linked
-card, as from a source, but with no source behind it.
+repositories' open issues (`GET /v1/projects/{p}/issues?q=`), and
+`anastroctl board card add BOARD --issue owner/name#12`. The result is a
+linked card, as from a source, but with no source behind it; an issue
+already on the board is refused (409).
 
 ### 8.4 Keeping in sync
 
-- **Webhooks**, when the tunnel is on (spec §11.5): GitHub's `issues` events
-  through the App's webhook, and Linear's `Issue` events through the Linear
-  app's webhook, both on the hooks hostname.
-- **Polling** otherwise, and every 30 minutes even with webhooks, to catch
-  anything missed: each enabled source every 5 minutes, reading every page
-  of issues updated since its last sync, with a cursor. Kandev reads only the
-  first page.
-- **Sync now** on a source runs it at once.
+- **Webhooks**, when the cluster has a public URL (spec §11.5): GitHub's
+  `issues` events, through the App's webhook (the manifest now subscribes to
+  `issues` and `push`), make every enabled source reading that repository
+  due at once. Like the App's other deliveries they're hints: the sync reads
+  GitHub.
+- **Polling**: each enabled source syncs every 5 minutes, or every 30
+  minutes with webhooks, to catch anything missed. A sync reads every page
+  (up to ten of a hundred) of issues updated since its cursor (the newest
+  update it read, less a second). Kandev reads only the first page.
+- **Sync now** on a source makes it due at once.
+- Every `apid` runs syncs; each due source is taken with `skip locked` and
+  held two minutes, so only one reads it.
 - A source whose sync fails keeps its last good state. It shows the error
-  and tells its creator once (§7), then retries with backoff up to an hour.
+  and tells its creator once (§7), then retries with backoff (a minute,
+  doubling) up to an hour.
 
 ### 8.5 Linear state
 
 - A card from Linear has an **Issue state** picker in its menu: the issue's
-  team's states. GitHub cards have **Close issue** and **Reopen issue**.
+  team's states. GitHub cards have **Close issue** and **Reopen issue**
+  (`POST …/cards/{card}/issue {open}`, `anastroctl board card issue BOARD
+  CARD close|reopen`), as the app.
 - A column may map to a Linear state per team (`linear_states:
   {team: state}`). When a Linear card enters the column, its issue moves to
   that state.
@@ -476,15 +491,17 @@ card, as from a source, but with no source behind it.
 
 On the issue, as the GitHub App or the Linear app:
 
-- When its card starts: "Anastro is working on this", the thread's title,
+- When its card starts: "Anastro is working on this: **<thread title>**"
   and an `anastro://projects/{project}/threads/{thread}` link that opens in
   the desktop app (the UI isn't on the public internet).
 - When a pull request is linked to the card's thread: its link.
-- When the card is approved at a gate, or reaches the board's last column:
-  one line saying so.
+- When the card is approved at a gate ("Approved at Review."), or reaches
+  the board's last column ("Done: moved to Done.").
 
-Each comment is made once per card and event, keyed so a retry doesn't
-repeat it.
+Each comment is made once per card and event (`boards.issue_comments`,
+keyed `started`, `pull:<repo>#<n>`, `approved:<column>:<round>`, `done`),
+claimed before it's posted so two workers don't both post, and released if
+GitHub refuses it, to try again.
 
 ## 9. Triggers
 

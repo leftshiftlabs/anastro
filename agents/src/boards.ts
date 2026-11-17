@@ -62,6 +62,8 @@ export function cardLine(c: Card): string {
   const waiting = (c.depends_on ?? []).filter((d) => !d.done);
   if (waiting.length) parts.push(`waits for ${waiting.map((d) => d.card).join(", ")}`);
   if (c.review) parts.push(`review: ${c.review.state}`);
+  if (c.issue) parts.push(`issue ${c.issue.key}${c.issue.closed ? " closed" : ""}`);
+  if (c.queued) parts.push("queued");
   for (const pr of c.pull_requests ?? []) parts.push(`${pr.repo}#${pr.number}${pr.state ? ` ${pr.state}` : ""}${pr.checks ? `, checks ${pr.checks}` : ""}`);
   return `- ${c.id} ${c.title} (${parts.join(", ")})`;
 }

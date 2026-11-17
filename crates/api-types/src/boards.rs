@@ -265,6 +265,12 @@ pub struct Card {
     /// The cards it waits for; it's blocked while one isn't done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<CardDependency>,
+    /// The issue it is, from a source or added by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<CardIssue>,
+    /// A source's card waiting for a slot under its `max_in_flight`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
     /// Its review at its column's gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<CardReview>,
@@ -398,6 +404,10 @@ pub struct AddCard {
     /// Cards of the project's it waits for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<Uuid>,
+    /// An issue to make it from: linked, as a source's are, with its title
+    /// and body unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<IssueRef>,
 }
 
 /// What a card change sets; what's left out stays. A new `column` is a move.
@@ -551,4 +561,123 @@ pub struct ThreadBoardCard {
     pub board_name: String,
     pub column_name: String,
     pub card: Card,
+}
+
+/// What a source reads (docs/board-automation.md §8.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceFilter {
+    /// One of the project's repositories' open issues with all these labels.
+    Github {
+        /// `owner/name`.
+        repo: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+        /// A GitHub login.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee: Option<String>,
+        /// Its number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        milestone: Option<u64>,
+    },
+}
+
+/// A board's source of cards.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Source {
+    pub id: Uuid,
+    pub filter: SourceFilter,
+    /// Where new cards go; the board's first column without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<Uuid>,
+    pub max_in_flight: i32,
+    pub access: ThreadAccess,
+    pub enabled: bool,
+    /// Whom its threads act as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub synced_at: Option<OffsetDateTime>,
+    /// Why its last sync failed; it keeps its last good state meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NewSource {
+    pub filter: SourceFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<Uuid>,
+    /// 3 by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_flight: Option<i32>,
+    /// Supervised by default, since issue text comes from outside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ThreadAccess>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SourceFilter>,
+    /// `null`: the board's first column.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schema(value_type = Option<Uuid>)]
+    pub column: Option<Option<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_flight: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ThreadAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// An issue, by where it lives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IssueRef {
+    Github { repo: String, number: u64 },
+}
+
+/// A card's issue, as last read.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CardIssue {
+    /// `github` or `linear`.
+    pub kind: String,
+    /// `acme/api#12`, `ENG-42`.
+    pub key: String,
+    pub url: String,
+    /// Its title now: a started card keeps its own.
+    pub title: String,
+    /// `open` or `closed` on GitHub; the state's name on Linear.
+    pub state: String,
+    /// Closed upstream while the card was at work.
+    pub closed: bool,
+    /// From a source, rather than added by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Uuid>,
+}
+
+/// An issue a search found, to add as a card.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IssueHit {
+    pub issue: IssueRef,
+    pub key: String,
+    pub title: String,
+    pub url: String,
+}
+
+/// `POST …/cards/{card}/issue`: close or reopen its issue.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SetIssueState {
+    pub open: bool,
 }

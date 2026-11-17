@@ -820,6 +820,12 @@ pub(crate) async fn github_webhook(
             )
             .await?;
         }
+        // Hints too: the sources reading the repository sync now, from GitHub.
+        "issues" => {
+            if let Some(repo) = v["repository"]["full_name"].as_str() {
+                anastro_db::sources::github_repo_changed(db, repo).await?;
+            }
+        }
         _ => {}
     }
     store::record_delivery(db, &digest).await?;

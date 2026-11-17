@@ -11112,6 +11112,91 @@
         ]
       }
     },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/issue": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Close or reopen a card's GitHub issue, as the app.",
+        "operationId": "set_board_card_issue_state",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetIssueState"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/projects/{project}/boards/{board}/cards/{card}/review": {
       "post": {
         "tags": [
@@ -11548,6 +11633,356 @@
         ]
       }
     },
+    "/v1/projects/{project}/boards/{board}/sources": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A board's sources.",
+        "operationId": "list_board_sources",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Source"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Add a source: its issues become the board's cards, acting as you.",
+        "operationId": "create_board_source",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/sources/{source}": {
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Remove a source; its cards stay.",
+        "operationId": "delete_board_source",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Change a source; a new filter reads every issue again.",
+        "operationId": "update_board_source",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSource"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/boards/{board}/sources/{source}/sync": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Sync a source now.",
+        "operationId": "sync_board_source",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/projects/{project}/inference": {
       "get": {
         "tags": [
@@ -11647,6 +12082,66 @@
         },
         "x-roles": [
           "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/issues": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Open issues of the project's repositories, to add one as a card.",
+        "operationId": "search_project_issues",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words of the title.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IssueHit"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
         ]
       }
     },
@@ -18212,6 +18707,17 @@
             ],
             "description": "Markdown, at most 64 KiB."
           },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IssueRef",
+                "description": "An issue to make it from: linked, as a source's are, with its title\nand body unless given."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "thread": {
             "type": [
               "string",
@@ -19710,6 +20216,17 @@
             "type": "string",
             "format": "uuid"
           },
+          "issue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardIssue",
+                "description": "The issue it is, from a source or added by hand."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -19720,6 +20237,10 @@
             "items": {
               "$ref": "#/components/schemas/CardPullRequest"
             }
+          },
+          "queued": {
+            "type": "boolean",
+            "description": "A source's card waiting for a slot under its `max_in_flight`."
           },
           "review": {
             "oneOf": [
@@ -19819,6 +20340,51 @@
             "description": "In its board's last column."
           },
           "title": {
+            "type": "string"
+          }
+        }
+      },
+      "CardIssue": {
+        "type": "object",
+        "description": "A card's issue, as last read.",
+        "required": [
+          "kind",
+          "key",
+          "url",
+          "title",
+          "state",
+          "closed"
+        ],
+        "properties": {
+          "closed": {
+            "type": "boolean",
+            "description": "Closed upstream while the card was at work."
+          },
+          "key": {
+            "type": "string",
+            "description": "`acme/api#12`, `ENG-42`."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`github` or `linear`."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "From a source, rather than added by hand."
+          },
+          "state": {
+            "type": "string",
+            "description": "`open` or `closed` on GitHub; the state's name on Linear."
+          },
+          "title": {
+            "type": "string",
+            "description": "Its title now: a started card keeps its own."
+          },
+          "url": {
             "type": "string"
           }
         }
@@ -23227,6 +23793,59 @@
           }
         }
       },
+      "IssueHit": {
+        "type": "object",
+        "description": "An issue a search found, to add as a card.",
+        "required": [
+          "issue",
+          "key",
+          "title",
+          "url"
+        ],
+        "properties": {
+          "issue": {
+            "$ref": "#/components/schemas/IssueRef"
+          },
+          "key": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "IssueRef": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "repo",
+              "number",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "github"
+                ]
+              },
+              "number": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "repo": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "An issue, by where it lives."
+      },
       "IssuedToken": {
         "type": "object",
         "required": [
@@ -24569,6 +25188,43 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "NewSource": {
+        "type": "object",
+        "required": [
+          "filter"
+        ],
+        "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThreadAccess",
+                "description": "Supervised by default, since issue text comes from outside."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "filter": {
+            "$ref": "#/components/schemas/SourceFilter"
+          },
+          "max_in_flight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "3 by default."
           }
         }
       },
@@ -27243,6 +27899,18 @@
           }
         }
       },
+      "SetIssueState": {
+        "type": "object",
+        "description": "`POST …/cards/{card}/issue`: close or reopen its issue.",
+        "required": [
+          "open"
+        ],
+        "properties": {
+          "open": {
+            "type": "boolean"
+          }
+        }
+      },
       "SetOrgRole": {
         "type": "object",
         "required": [
@@ -27443,6 +28111,112 @@
             "type": "string"
           }
         }
+      },
+      "Source": {
+        "type": "object",
+        "description": "A board's source of cards.",
+        "required": [
+          "id",
+          "filter",
+          "max_in_flight",
+          "access",
+          "enabled"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/ThreadAccess"
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Where new cards go; the board's first column without one."
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whom its threads act as."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why its last sync failed; it keeps its last good state meanwhile."
+          },
+          "filter": {
+            "$ref": "#/components/schemas/SourceFilter"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "max_in_flight": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "synced_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "SourceFilter": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "One of the project's repositories' open issues with all these labels.",
+            "required": [
+              "repo",
+              "kind"
+            ],
+            "properties": {
+              "assignee": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "A GitHub login."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "github"
+                ]
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "milestone": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Its number.",
+                "minimum": 0
+              },
+              "repo": {
+                "type": "string",
+                "description": "`owner/name`."
+              }
+            }
+          }
+        ],
+        "description": "What a source reads (docs/board-automation.md §8.1)."
       },
       "SpawnSubagent": {
         "type": "object",
@@ -29237,6 +30011,52 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UpdateSource": {
+        "type": "object",
+        "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ThreadAccess"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "`null`: the board's first column."
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "filter": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SourceFilter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_in_flight": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },

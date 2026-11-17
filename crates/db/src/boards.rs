@@ -58,6 +58,7 @@ pub struct Card {
     pub created_by: Option<Uuid>,
     pub step_waiting: bool,
     pub rule_moved: bool,
+    pub queued: bool,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
@@ -109,10 +110,10 @@ const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.m
      (select count(*) from boards.cards k where k.column_id = c.id) as cards from boards.columns c";
 const CARD_COLUMNS: &str = "id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
      step_summary, blocked_reason, review, review_round, reviewer_thread, entered_by, forced_by, created_by, \
-     step_waiting, rule_moved, created_at, updated_at";
+     step_waiting, rule_moved, queued, created_at, updated_at";
 const CARD: &str = "select id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
      step_summary, blocked_reason, review, review_round, reviewer_thread, entered_by, forced_by, created_by, \
-     step_waiting, rule_moved, created_at, updated_at from boards.cards";
+     step_waiting, rule_moved, queued, created_at, updated_at from boards.cards";
 
 fn unique_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))

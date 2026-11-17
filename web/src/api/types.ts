@@ -77,4 +77,6 @@ export type CardChanged = S["CardChanged"];
 export type Step = S["Step"];
 export type ColumnGate = S["ColumnGate"];
 export type CardReview = S["CardReview"];
+export type IssueHit = S["IssueHit"];
+export type Source = S["Source"];
 export type StepState = S["StepState"];

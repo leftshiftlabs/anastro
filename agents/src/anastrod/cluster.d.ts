@@ -2978,6 +2978,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Close or reopen a card's GitHub issue, as the app. */
+        post: operations["set_board_card_issue_state"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/projects/{project}/boards/{board}/cards/{card}/review": {
         parameters: {
             query?: never;
@@ -3050,6 +3067,59 @@ export interface paths {
         patch: operations["update_board_column"];
         trace?: never;
     };
+    "/v1/projects/{project}/boards/{board}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A board's sources. */
+        get: operations["list_board_sources"];
+        put?: never;
+        /** Add a source: its issues become the board's cards, acting as you. */
+        post: operations["create_board_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/sources/{source}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a source; its cards stay. */
+        delete: operations["delete_board_source"];
+        options?: never;
+        head?: never;
+        /** Change a source; a new filter reads every issue again. */
+        patch: operations["update_board_source"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/sources/{source}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sync a source now. */
+        post: operations["sync_board_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/projects/{project}/inference": {
         parameters: {
             query?: never;
@@ -3074,6 +3144,23 @@ export interface paths {
          *     tokens also need the cluster's `inference.policy.allow_machine_tokens`.
          */
         patch: operations["update_project_inference"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open issues of the project's repositories, to add one as a card. */
+        get: operations["search_project_issues"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/projects/{project}/machine-defaults": {
@@ -4729,6 +4816,7 @@ export interface components {
             depends_on?: string[];
             /** @description Markdown, at most 64 KiB. */
             description?: string | null;
+            issue?: components["schemas"]["IssueRef"] | null;
             /**
              * Format: uuid
              * @description A thread of the project to put on the board; a draft without one.
@@ -5308,12 +5396,15 @@ export interface components {
             description: string;
             /** Format: uuid */
             id: string;
+            issue?: components["schemas"]["CardIssue"] | null;
             /**
              * Format: int32
              * @description 0 first, in its column.
              */
             position: number;
             pull_requests?: components["schemas"]["CardPullRequest"][];
+            /** @description A source's card waiting for a slot under its `max_in_flight`. */
+            queued?: boolean;
             review?: components["schemas"]["CardReview"] | null;
             step?: components["schemas"]["StepState"] | null;
             /** @description What its agent said when it finished the last step. */
@@ -5340,6 +5431,25 @@ export interface components {
             /** @description In its board's last column. */
             done: boolean;
             title: string;
+        };
+        /** @description A card's issue, as last read. */
+        CardIssue: {
+            /** @description Closed upstream while the card was at work. */
+            closed: boolean;
+            /** @description `acme/api#12`, `ENG-42`. */
+            key: string;
+            /** @description `github` or `linear`. */
+            kind: string;
+            /**
+             * Format: uuid
+             * @description From a source, rather than added by hand.
+             */
+            source?: string | null;
+            /** @description `open` or `closed` on GitHub; the state's name on Linear. */
+            state: string;
+            /** @description Its title now: a started card keeps its own. */
+            title: string;
+            url: string;
         };
         /** @description One message of a card's thread, as `board_read` gives it. */
         CardMessage: {
@@ -6540,6 +6650,21 @@ export interface components {
             project_role?: string | null;
             role: string;
         };
+        /** @description An issue a search found, to add as a card. */
+        IssueHit: {
+            issue: components["schemas"]["IssueRef"];
+            key: string;
+            title: string;
+            url: string;
+        };
+        /** @description An issue, by where it lives. */
+        IssueRef: {
+            /** @enum {string} */
+            kind: "github";
+            /** Format: int64 */
+            number: number;
+            repo: string;
+        };
         IssuedToken: {
             /** Format: date-time */
             expires_at: string;
@@ -7048,6 +7173,17 @@ export interface components {
         NewColumn: {
             name: string;
             step?: components["schemas"]["Step"] | null;
+        };
+        NewSource: {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            /** Format: uuid */
+            column?: string | null;
+            filter: components["schemas"]["SourceFilter"];
+            /**
+             * Format: int32
+             * @description 3 by default.
+             */
+            max_in_flight?: number | null;
         };
         NicFacts: {
             driver?: string | null;
@@ -7966,6 +8102,10 @@ export interface components {
             path: string;
             viewed: boolean;
         };
+        /** @description `POST …/cards/{card}/issue`: close or reopen its issue. */
+        SetIssueState: {
+            open: boolean;
+        };
         SetOrgRole: {
             role: components["schemas"]["OrgRole"];
         };
@@ -8037,6 +8177,42 @@ export interface components {
         SnapshotPin: {
             note?: string | null;
             snapshot: string;
+        };
+        /** @description A board's source of cards. */
+        Source: {
+            access: components["schemas"]["ThreadAccess"];
+            /**
+             * Format: uuid
+             * @description Where new cards go; the board's first column without one.
+             */
+            column?: string | null;
+            /** @description Whom its threads act as. */
+            created_by?: string | null;
+            enabled: boolean;
+            /** @description Why its last sync failed; it keeps its last good state meanwhile. */
+            error?: string | null;
+            filter: components["schemas"]["SourceFilter"];
+            /** Format: uuid */
+            id: string;
+            /** Format: int32 */
+            max_in_flight: number;
+            /** Format: date-time */
+            synced_at?: string | null;
+        };
+        /** @description What a source reads (docs/board-automation.md §8.1). */
+        SourceFilter: {
+            /** @description A GitHub login. */
+            assignee?: string | null;
+            /** @enum {string} */
+            kind: "github";
+            labels?: string[];
+            /**
+             * Format: int64
+             * @description Its number.
+             */
+            milestone?: number | null;
+            /** @description `owner/name`. */
+            repo: string;
         };
         /** @description `POST /v1/threads/{id}/subagents`: start a sub-agent of the thread. */
         SpawnSubagent: {
@@ -8639,6 +8815,18 @@ export interface components {
             name?: string | null;
             projects?: string[] | null;
             url?: string | null;
+        };
+        UpdateSource: {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            /**
+             * Format: uuid
+             * @description `null`: the board's first column.
+             */
+            column?: string | null;
+            enabled?: boolean | null;
+            filter?: components["schemas"]["SourceFilter"] | null;
+            /** Format: int32 */
+            max_in_flight?: number | null;
         };
         /** @description What `PATCH /v1/threads/{id}` changes; what's left out stays as it is. */
         UpdateThread: {
@@ -16323,6 +16511,50 @@ export interface operations {
             };
         };
     };
+    set_board_card_issue_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetIssueState"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     review_board_card: {
         parameters: {
             query?: never;
@@ -16578,6 +16810,200 @@ export interface operations {
             };
         };
     };
+    list_board_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_board_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewSource"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_board_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                source: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_board_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                source: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSource"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sync_board_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                source: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     get_project_inference: {
         parameters: {
             query?: never;
@@ -16631,6 +17057,38 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    search_project_issues: {
+        parameters: {
+            query: {
+                /** @description Words of the title. */
+                q: string;
+            };
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueHit"][];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

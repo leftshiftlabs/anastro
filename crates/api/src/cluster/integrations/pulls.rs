@@ -58,14 +58,14 @@ fn bad(m: impl Into<String>) -> ApiError {
 }
 
 /// A repository of the thread's project, by `owner/name`.
-struct Target {
-    owner: String,
-    name: String,
-    full: String,
-    repo: Repo,
+pub(super) struct Target {
+    pub(super) owner: String,
+    pub(super) name: String,
+    pub(super) full: String,
+    pub(super) repo: Repo,
 }
 
-async fn target(db: &Db, project: Uuid, owner: &str, name: &str) -> Result<Target, ApiError> {
+pub(super) async fn target(db: &Db, project: Uuid, owner: &str, name: &str) -> Result<Target, ApiError> {
     let (owner, name) = anastro_integrations::github::parse_repo(&format!("{owner}/{name}"))
         .ok_or_else(|| bad("not a repository"))?;
     let full = format!("{owner}/{name}");

@@ -22,6 +22,7 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   CheckIcon,
+  CircleDotIcon,
   EllipsisIcon,
   ExternalLinkIcon,
   GitMergeIcon,
@@ -41,7 +42,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { boardQuery, boardsQuery, projectMembersQuery, projectsQuery } from "@/api/queries";
-import type { BoardColumn, BoardDetail, Card, ColumnGate, Step } from "@/api/types";
+import type { BoardColumn, BoardDetail, Card, ColumnGate, IssueHit, Source, Step } from "@/api/types";
 import { ChangesDialog } from "@/components/card-gate";
 import { ConfirmDialog } from "@/components/confirm";
 import { notify } from "@/components/notices";
@@ -80,6 +81,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
   const [gating, setGating] = useState<BoardColumn | null>(null);
   const [ruling, setRuling] = useState<BoardColumn | null>(null);
   const [depending, setDepending] = useState<Card | null>(null);
+  const [sourcing, setSourcing] = useState(false);
   const [asking, setAsking] = useState<Card | null>(null);
   const [adding, setAdding] = useState(false);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -137,6 +139,12 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
         ? call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/start", { params: { path: { ...p, card } } }))
         : call(api.DELETE("/v1/projects/{project}/boards/{board}/cards/{card}", { params: { path: { ...p, card } } })),
     onError: (e, { action }) => notify(`Failed to ${action === "start" ? "start" : "remove"} the card: ${errorMessage(e)}`),
+    onSettled: refresh,
+  });
+  const issueState = useMutation({
+    mutationFn: ({ card, open }: { card: string; open: boolean }) =>
+      call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/issue", { params: { path: { ...p, card } }, body: { open } })),
+    onError: (e) => notify(`Failed to change the issue: ${errorMessage(e)}`),
     onSettled: refresh,
   });
   const review = useMutation({
@@ -290,6 +298,9 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
             <MenuItem onClick={() => setAdding(true)}>
               <PlusIcon /> Add column
             </MenuItem>
+            <MenuItem onClick={() => setSourcing(true)}>
+              <CircleDotIcon /> Sources
+            </MenuItem>
             <MenuSeparator />
             <MenuItem variant="destructive" onClick={() => setDeleting(true)}>
               <Trash2Icon /> Delete board
@@ -326,6 +337,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
               onGate={() => setGating(column)}
               onRules={() => setRuling(column)}
               onDepend={(card) => setDepending(card)}
+              onIssue={(card, open) => issueState.mutate({ card: card.id, open })}
               onReview={(card, decision) => (decision === "approve" ? review.mutate({ card: card.id, decision }) : setAsking(card))}
             />
           ))}
@@ -366,6 +378,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
         onSend={(comment) => asking && review.mutate({ card: asking.id, decision: "request_changes", comment })}
       />
       <AddColumnDialog p={p} open={adding} onOpenChange={setAdding} onDone={refresh} />
+      <SourcesDialog p={p} open={sourcing} columns={columns.map((l) => l.column)} onOpenChange={setSourcing} onDone={refresh} />
       <ConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
@@ -413,6 +426,7 @@ function Lane(props: {
   onGate(): void;
   onRules(): void;
   onDepend(c: Card): void;
+  onIssue(c: Card, open: boolean): void;
   onReview(c: Card, decision: "approve" | "request_changes"): void;
 }) {
   const { column, cards, compact } = props;
@@ -597,6 +611,16 @@ function SortableCard(props: Parameters<typeof Lane>[0] & { card: Card }) {
             <MenuItem onClick={() => props.onDepend(card)}>
               <LinkIcon /> Dependencies…
             </MenuItem>
+            {card.issue && (
+              <MenuItem render={<a href={card.issue.url} target="_blank" rel="noreferrer" />}>
+                <CircleDotIcon /> Open issue
+              </MenuItem>
+            )}
+            {card.issue?.kind === "github" && (
+              <MenuItem onClick={() => props.onIssue(card, card.issue!.state === "closed")}>
+                <CircleDotIcon /> {card.issue.state === "closed" ? "Reopen issue" : "Close issue"}
+              </MenuItem>
+            )}
             <MenuSub>
               <MenuSubTrigger>
                 <MoveRightIcon /> Move to
@@ -640,6 +664,14 @@ function CardBody({ card, column, now, lifted }: { card: Card; column: BoardColu
         <h3 className="min-w-0 flex-1 font-medium leading-snug break-words">{card.title}</h3>
       </div>
       {!t && card.description && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{card.description}</p>}
+      {card.issue && (
+        <p className="mt-1 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+          <CircleDotIcon className={cn("size-3 shrink-0", card.issue.state === "closed" ? "text-violet-600 dark:text-violet-300/90" : "text-success-foreground")} />
+          <span className="shrink-0">{card.issue.key}</span>
+          {card.thread && card.issue.title !== card.title && <span className="truncate">· {card.issue.title}</span>}
+          {card.issue.closed && <span className="shrink-0 font-medium text-warning-foreground">· Issue closed</span>}
+        </p>
+      )}
       {(card.depends_on ?? []).some((d) => !d.done) && (
         <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
           <span className="font-medium">Waiting for</span>{" "}
@@ -656,6 +688,7 @@ function CardBody({ card, column, now, lifted }: { card: Card; column: BoardColu
       )}
       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
         {status && <span className={cn("font-medium", status.tone)}>{status.label}</span>}
+        {card.queued && <span className="font-medium">Queued</span>}
         {card.review && (
           <span
             className={cn("flex items-center gap-0.5", card.review.state === "changes_requested" ? "text-warning-foreground" : card.review.can_decide ? "text-info-foreground" : "")}
@@ -721,11 +754,23 @@ function CardDialog({
   const [title, setTitle] = useState(existing?.title ?? "");
   const [description, setDescription] = useState(existing?.description ?? "");
   const [column, setColumn] = useState(existing?.column ?? columns[0]?.id ?? "");
+  const [search, setSearch] = useState("");
+  const [issue, setIssue] = useState<IssueHit | null>(null);
+  const hits = useQuery({
+    queryKey: ["issues", p.project, search.trim()],
+    queryFn: () => call(api.GET("/v1/projects/{project}/issues", { params: { path: { project: p.project }, query: { q: search.trim() } } })),
+    enabled: !existing && search.trim().length >= 2 && !issue,
+  });
   const save = useMutation({
     mutationFn: async (start: boolean) => {
       const body = { title: title.trim(), description };
       if (!existing) {
-        const made = await call(api.POST("/v1/projects/{project}/boards/{board}/cards", { ...path(p), body: { ...body, column } }));
+        const made = await call(
+          api.POST("/v1/projects/{project}/boards/{board}/cards", {
+            ...path(p),
+            body: issue ? { issue: issue.issue, column, ...(title.trim() !== issue.title ? { title: title.trim() } : {}) } : { ...body, column },
+          }),
+        );
         if (made.step_error) notify(`Added, but the column's step wasn't sent: ${made.step_error}`);
         if (start && !made.card.thread)
           await call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/start", { params: { path: { ...p, card: made.card.id } } }));
@@ -737,7 +782,7 @@ function CardDialog({
     onSuccess: () => onClose(),
     onSettled: onDone,
   });
-  const ready = title.trim().length > 0;
+  const ready = title.trim().length > 0 || issue !== null;
   const stepped = columns.find((c) => c.id === column)?.step;
   return (
     <Dialog open={card !== null} onOpenChange={(o) => !o && onClose()}>
@@ -760,8 +805,43 @@ function CardDialog({
             </DialogDescription>
           </DialogHeader>
           <DialogPanel className="flex flex-col gap-3">
+            {!existing && (
+              <div className="flex flex-col gap-1">
+                {issue ? (
+                  <p className="flex items-center gap-2 text-xs text-muted-foreground">
+                    From {issue.key}
+                    <Button type="button" size="xs" variant="ghost" onClick={() => setIssue(null)}>
+                      Not from an issue
+                    </Button>
+                  </p>
+                ) : (
+                  <Input aria-label="From an issue" placeholder="From an issue: search the project's repositories…" value={search} onChange={(e) => setSearch(e.target.value)} />
+                )}
+                {!issue && (hits.data ?? []).length > 0 && (
+                  <ul aria-label="Issues" className="flex max-h-40 flex-col overflow-y-auto rounded-md border">
+                    {(hits.data ?? []).map((h) => (
+                      <li key={h.key}>
+                        <button
+                          type="button"
+                          className="w-full px-2 py-1 text-left text-sm hover:bg-accent"
+                          onClick={() => {
+                            setIssue(h);
+                            setTitle(h.title);
+                            setDescription("");
+                          }}
+                        >
+                          <span className="text-muted-foreground">{h.key}</span> {h.title}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             <Input autoFocus aria-label="Title" placeholder="What needs doing" value={title} onChange={(e) => setTitle(e.target.value)} />
-            <Textarea aria-label="Description" placeholder="Details, in Markdown" rows={6} value={description} onChange={(e) => setDescription(e.target.value)} />
+            {!issue && (
+              <Textarea aria-label="Description" placeholder="Details, in Markdown" rows={6} value={description} onChange={(e) => setDescription(e.target.value)} />
+            )}
             {!existing && columns.length > 1 && (
               <Choice label="Column" value={column} options={columns.map((c) => [c.id, c.name] as const)} onChange={setColumn} />
             )}
@@ -1088,6 +1168,139 @@ function DependenciesDialog({ p, card, cards, onClose, onDone }: { p: Path; card
             Done
           </Button>
         </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function SourcesDialog({
+  p,
+  open,
+  columns,
+  onOpenChange,
+  onDone,
+}: {
+  p: Path;
+  open: boolean;
+  columns: BoardColumn[];
+  onOpenChange(o: boolean): void;
+  onDone(): void;
+}) {
+  const qc = useQueryClient();
+  const key = ["boards", p.project, p.board, "sources"];
+  const list = useQuery({
+    queryKey: key,
+    queryFn: () => call(api.GET("/v1/projects/{project}/boards/{board}/sources", path(p))),
+    enabled: open,
+  });
+  const repos = useQuery({
+    queryKey: ["projects", p.project, "repos"],
+    queryFn: () => call(api.GET("/v1/projects/{project}/repos", { params: { path: { project: p.project } } })),
+    enabled: open,
+  }).data ?? [];
+  const [repo, setRepo] = useState("");
+  const [labels, setLabels] = useState("");
+  const [column, setColumn] = useState("first");
+  const [most, setMost] = useState("3");
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: key });
+    onDone();
+  };
+  const add = useMutation({
+    mutationFn: () =>
+      call(
+        api.POST("/v1/projects/{project}/boards/{board}/sources", {
+          ...path(p),
+          body: {
+            filter: { kind: "github", repo: repo || repos[0]!.repo, labels: labels.split(",").map((l) => l.trim()).filter(Boolean) },
+            ...(column === "first" ? {} : { column }),
+            max_in_flight: Number.parseInt(most, 10) || 3,
+          },
+        }),
+      ),
+    onSuccess: () => setLabels(""),
+    onSettled: refresh,
+  });
+  const act = useMutation({
+    mutationFn: ({ source, what }: { source: Source; what: "sync" | "remove" | "toggle" }) =>
+      what === "sync"
+        ? call(api.POST("/v1/projects/{project}/boards/{board}/sources/{source}/sync", { params: { path: { ...p, source: source.id } } }))
+        : what === "remove"
+          ? call(api.DELETE("/v1/projects/{project}/boards/{board}/sources/{source}", { params: { path: { ...p, source: source.id } } }))
+          : call(api.PATCH("/v1/projects/{project}/boards/{board}/sources/{source}", { params: { path: { ...p, source: source.id } }, body: { enabled: !source.enabled } })),
+    onError: (e) => notify(`Failed to change the source: ${errorMessage(e)}`),
+    onSettled: refresh,
+  });
+  const name = (id: string | null | undefined) => columns.find((c) => c.id === id)?.name ?? columns[0]?.name ?? "";
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Sources</DialogTitle>
+          <DialogDescription>
+            GitHub issues that become this board's cards, as you: drafts, or started in a column with a step, a few at a time. Their threads are supervised, since issue
+            text comes from outside.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel className="flex flex-col gap-3">
+          {(list.data ?? []).length > 0 && (
+            <ul aria-label="Board sources" className="flex flex-col gap-2">
+              {(list.data ?? []).map((s) => (
+                <li key={s.id} aria-label={s.filter.repo} className="flex flex-col gap-1 rounded-md border px-2.5 py-2 text-sm">
+                  <div className="flex items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate font-medium">
+                      {s.filter.repo}
+                      {(s.filter.labels ?? []).length > 0 && <span className="font-normal text-muted-foreground"> · {(s.filter.labels ?? []).join(", ")}</span>}
+                    </span>
+                    <Switch size="sm" aria-label={`${s.filter.repo} on`} checked={s.enabled} onCheckedChange={() => act.mutate({ source: s, what: "toggle" })} />
+                    <Button size="xs" variant="ghost" onClick={() => act.mutate({ source: s, what: "sync" })}>
+                      Sync now
+                    </Button>
+                    <Button size="xs" variant="ghost" aria-label={`Remove ${s.filter.repo}`} onClick={() => act.mutate({ source: s, what: "remove" })}>
+                      <XIcon />
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Into {name(s.column)}, at most {s.max_in_flight} at once, as {s.created_by ?? "someone"}
+                    {s.synced_at ? ` · synced ${shortAgo(s.synced_at, Date.now())} ago` : " · not synced yet"}
+                  </p>
+                  {s.error && <p className="text-xs text-destructive-foreground">{s.error}</p>}
+                </li>
+              ))}
+            </ul>
+          )}
+          {repos.length === 0 ? (
+            <p className="text-xs text-muted-foreground">Add a GitHub repository to the project in its settings first.</p>
+          ) : (
+            <form
+              className="flex flex-col gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                add.mutate();
+              }}
+            >
+              <Choice label="Repository" value={repo || repos[0]!.repo} options={repos.map((r): [string, string] => [r.repo, r.repo])} onChange={setRepo} className="w-full" />
+              <Input aria-label="Labels" placeholder="Labels, all of them (comma-separated)" value={labels} onChange={(e) => setLabels(e.target.value)} />
+              <div className="flex gap-2">
+                <Choice
+                  label="Into"
+                  value={column}
+                  options={[["first", `${columns[0]?.name ?? "First column"}`], ...columns.slice(1).map((c): [string, string] => [c.id, c.name])]}
+                  onChange={setColumn}
+                />
+                <label className="flex items-center gap-2 text-sm">
+                  At most
+                  <Input aria-label="At most at once" type="number" min={1} max={50} className="w-16" value={most} onChange={(e) => setMost(e.target.value)} />
+                  at once
+                </label>
+              </div>
+              {add.isError && <p className="text-xs text-destructive-foreground">{errorMessage(add.error)}</p>}
+              <Button type="submit" size="sm" className="self-end" disabled={add.isPending}>
+                Add source
+              </Button>
+            </form>
+          )}
+        </DialogPanel>
       </DialogPopup>
     </Dialog>
   );

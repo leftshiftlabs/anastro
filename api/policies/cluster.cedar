@@ -263,6 +263,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"create_board", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("create_board_source:project:editor")
+permit (principal, action == Action::"create_board_source", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("create_inference_token:authenticated")
 permit (principal, action == Action::"create_inference_token", resource)
 when { principal is User || principal is ServiceAccount };
@@ -358,6 +362,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("delete_board_column:project:editor")
 permit (principal, action == Action::"delete_board_column", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("delete_board_source:project:editor")
+permit (principal, action == Action::"delete_board_source", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("delete_org:org:owner")
@@ -686,6 +694,10 @@ permit (principal in Role::"thread", action == Action::"list_assistant_watches",
 @id("list_available_repos:project:owner")
 permit (principal, action == Action::"list_available_repos", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("list_board_sources:project:viewer")
+permit (principal, action == Action::"list_board_sources", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_boards:project:viewer")
 permit (principal, action == Action::"list_boards", resource)
@@ -1189,6 +1201,10 @@ permit (principal in Role::"cluster:admin", action == Action::"rotate_cluster_se
 permit (principal, action == Action::"save_machine_file", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("search_project_issues:project:viewer")
+permit (principal, action == Action::"search_project_issues", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
 @id("search_threads:project:viewer")
 permit (principal, action == Action::"search_threads", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
@@ -1210,6 +1226,10 @@ when { principal is User || principal is ServiceAccount };
 
 @id("set_assistant_watch:thread")
 permit (principal in Role::"thread", action == Action::"set_assistant_watch", resource);
+
+@id("set_board_card_issue_state:project:editor")
+permit (principal, action == Action::"set_board_card_issue_state", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("set_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"set_cluster_secret", resource);
@@ -1299,6 +1319,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("submit_pull_request_review:project:editor")
 permit (principal, action == Action::"submit_pull_request_review", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("sync_board_source:project:editor")
+permit (principal, action == Action::"sync_board_source", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("take_over_thread:project:editor")
@@ -1393,6 +1417,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("update_board_column:project:editor")
 permit (principal, action == Action::"update_board_column", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("update_board_source:project:editor")
+permit (principal, action == Action::"update_board_source", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("update_device_info:authenticated")

@@ -3,6 +3,7 @@
 //! authorization, and webhook signatures. The base URLs are settings, so
 //! tests run against a recorded fake (§16.3).
 
+pub mod issues;
 pub mod pulls;
 
 use std::time::Duration;
@@ -272,7 +273,9 @@ pub fn manifest(
             "issue_comment",
             "check_suite",
             "check_run",
-            "status"
+            "status",
+            "issues",
+            "push"
         ]);
         m["setup_url"] = json!(format!("{base}/v1/integrations/github/setup"));
     } else {

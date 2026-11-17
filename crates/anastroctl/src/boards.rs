@@ -3,7 +3,9 @@
 
 use std::path::PathBuf;
 
-use anastro_api_types::boards::{Board, BoardDetail, Card, CardChanged, StepState};
+use anastro_api_types::boards::{
+    Board, BoardDetail, Card, CardChanged, Source, SourceFilter, StepState,
+};
 use anastro_api_types::threads::{ThreadStatus, WaitingOn};
 use anastro_iroh_transport::Method;
 use anyhow::{Context as _, bail};
@@ -60,6 +62,60 @@ pub enum BoardCmd {
         #[command(subcommand)]
         cmd: CardCmd,
     },
+    /// Sources: GitHub issues that become a board's cards.
+    Source {
+        #[command(subcommand)]
+        cmd: SourceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SourceCmd {
+    /// A board's sources, with when each last synced.
+    #[command(alias = "ls")]
+    List { board: String },
+    /// Add a source: a repository's open issues with all these labels.
+    Add {
+        board: String,
+        /// `owner/name`, one of the project's repositories.
+        repo: String,
+        #[arg(long, value_delimiter = ',')]
+        labels: Vec<String>,
+        #[arg(long)]
+        assignee: Option<String>,
+        /// Its number.
+        #[arg(long)]
+        milestone: Option<u64>,
+        /// Where its cards go; the first column by default.
+        #[arg(long)]
+        column: Option<String>,
+        /// At most this many at work at once, in a column with a step (default 3).
+        #[arg(long)]
+        max_in_flight: Option<i32>,
+        /// For the threads it starts (supervised by default).
+        #[arg(long, value_enum)]
+        access: Option<Access>,
+    },
+    /// Turn a source on or off, or change how many it runs at once.
+    Edit {
+        board: String,
+        source: Uuid,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        max_in_flight: Option<i32>,
+    },
+    /// Sync a source now.
+    Sync { board: String, source: Uuid },
+    /// Remove a source; its cards stay.
+    #[command(alias = "delete")]
+    Rm { board: String, source: Uuid },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum IssueState {
+    Close,
+    Reopen,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -167,8 +223,18 @@ pub enum CardCmd {
         /// The first column without one.
         #[arg(long)]
         column: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "issue")]
         thread: Option<Uuid>,
+        /// A GitHub issue to make it from: `owner/name#12`.
+        #[arg(long)]
+        issue: Option<String>,
+    },
+    /// Close or reopen a card's GitHub issue, as the app.
+    Issue {
+        board: String,
+        card: String,
+        #[arg(value_enum)]
+        to: IssueState,
     },
     /// Move a card, running the column's step.
     #[command(alias = "mv")]
@@ -294,6 +360,7 @@ async fn boards(session: &Session, project: Uuid, args: BoardArgs) -> anyhow::Re
         }
         BoardCmd::Column { cmd } => b.column(cmd).await?,
         BoardCmd::Card { cmd } => b.card(cmd).await?,
+        BoardCmd::Source { cmd } => b.source(cmd).await?,
     }
     Ok(())
 }
@@ -633,8 +700,17 @@ impl Boards<'_> {
                 description_file,
                 column,
                 thread,
+                issue,
             } => {
                 let d = self.detail(&board).await?;
+                let issue = issue
+                    .map(|i| {
+                        let (repo, n) = i.rsplit_once('#').context("an issue is owner/name#12")?;
+                        anyhow::Ok(
+                            json!({ "kind": "github", "repo": repo, "number": n.parse::<u64>()? }),
+                        )
+                    })
+                    .transpose()?;
                 let column = column.map(|c| column_of(&d, &c)).transpose()?;
                 let description = match description_file {
                     Some(f) => Some(
@@ -654,6 +730,7 @@ impl Boards<'_> {
                             "description": description,
                             "column": column,
                             "thread": thread,
+                            "issue": issue,
                         }))),
                     )
                     .await?;
@@ -737,6 +814,24 @@ impl Boards<'_> {
                 println!("{}", card_line(&c));
                 Ok(())
             }
+            CardCmd::Issue { board, card, to } => {
+                let d = self.detail(&board).await?;
+                let k = card_of(&d, &card)?;
+                let c: Card = self
+                    .session
+                    .call(
+                        None,
+                        Method::POST,
+                        &format!("{}/{}/cards/{k}/issue", self.base, d.board.id),
+                        Some(&json!({ "open": matches!(to, IssueState::Reopen) })),
+                    )
+                    .await?;
+                if self.json {
+                    return print_json(&c);
+                }
+                println!("{}", card_line(&c));
+                Ok(())
+            }
             CardCmd::Start { board, card } => {
                 let d = self.detail(&board).await?;
                 let k = card_of(&d, &card)?;
@@ -789,6 +884,131 @@ impl Boards<'_> {
             }
         }
     }
+}
+
+impl Boards<'_> {
+    async fn source(&self, cmd: SourceCmd) -> anyhow::Result<()> {
+        let sources = |board: Uuid| format!("{}/{board}/sources", self.base);
+        match cmd {
+            SourceCmd::List { board } => {
+                let id = self.id(&board).await?;
+                let list: Vec<Source> = self
+                    .session
+                    .call(None, Method::GET, &sources(id), None)
+                    .await?;
+                if self.json {
+                    return print_json(&list);
+                }
+                for s in list {
+                    print_source(&s);
+                }
+                Ok(())
+            }
+            SourceCmd::Add {
+                board,
+                repo,
+                labels,
+                assignee,
+                milestone,
+                column,
+                max_in_flight,
+                access,
+            } => {
+                let d = self.detail(&board).await?;
+                let column = column.map(|c| column_of(&d, &c)).transpose()?;
+                let body = strip_nulls(json!({
+                    "filter": strip_nulls(json!({
+                        "kind": "github", "repo": repo, "labels": labels,
+                        "assignee": assignee, "milestone": milestone,
+                    })),
+                    "column": column,
+                    "max_in_flight": max_in_flight,
+                    "access": access.map(|a| match a { Access::Full => "full", Access::Supervised => "supervised" }),
+                }));
+                let s: Source = self
+                    .session
+                    .call(None, Method::POST, &sources(d.board.id), Some(&body))
+                    .await?;
+                if self.json {
+                    return print_json(&s);
+                }
+                print_source(&s);
+                Ok(())
+            }
+            SourceCmd::Edit {
+                board,
+                source,
+                enabled,
+                max_in_flight,
+            } => {
+                let id = self.id(&board).await?;
+                let body =
+                    strip_nulls(json!({ "enabled": enabled, "max_in_flight": max_in_flight }));
+                let s: Source = self
+                    .session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("{}/{source}", sources(id)),
+                        Some(&body),
+                    )
+                    .await?;
+                if self.json {
+                    return print_json(&s);
+                }
+                print_source(&s);
+                Ok(())
+            }
+            SourceCmd::Sync { board, source } => {
+                let id = self.id(&board).await?;
+                let _: () = self
+                    .session
+                    .call(
+                        None,
+                        Method::POST,
+                        &format!("{}/{source}/sync", sources(id)),
+                        None,
+                    )
+                    .await?;
+                println!("syncing {source}");
+                Ok(())
+            }
+            SourceCmd::Rm { board, source } => {
+                let id = self.id(&board).await?;
+                let _: () = self
+                    .session
+                    .call(
+                        None,
+                        Method::DELETE,
+                        &format!("{}/{source}", sources(id)),
+                        None,
+                    )
+                    .await?;
+                println!("removed {source}");
+                Ok(())
+            }
+        }
+    }
+}
+
+fn print_source(s: &Source) {
+    let SourceFilter::Github { repo, labels, .. } = &s.filter;
+    let labels = if labels.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", labels.join(", "))
+    };
+    let state = match (&s.error, s.enabled) {
+        (Some(e), _) => format!("failing: {e}"),
+        (None, false) => "off".into(),
+        (None, true) => s
+            .synced_at
+            .map_or("not synced yet".into(), |t| format!("synced {t}")),
+    };
+    println!(
+        "{}  github {repo}{labels}  at most {} at once  {state}",
+        s.id, s.max_in_flight
+    );
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> anyhow::Result<()> {
@@ -864,6 +1084,16 @@ fn card_line(c: &Card) -> String {
     }
     if c.blocked.is_some() {
         tags.push("blocked".into());
+    }
+    if let Some(i) = &c.issue {
+        tags.push(if i.closed {
+            format!("{} closed", i.key)
+        } else {
+            i.key.clone()
+        });
+    }
+    if c.queued {
+        tags.push("queued".into());
     }
     if let Some(r) = &c.review {
         use anastro_api_types::boards::ReviewState;

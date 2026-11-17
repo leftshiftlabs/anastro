@@ -246,7 +246,7 @@ pub enum ViewedState {
 }
 
 /// `owner/repo#number` as a URL path under `/repos`.
-fn pr_path(owner: &str, repo: &str) -> Result<String> {
+pub(super) fn pr_path(owner: &str, repo: &str) -> Result<String> {
     Ok(format!("/repos/{}/{}", segment(owner)?, segment(repo)?))
 }
 
@@ -256,7 +256,7 @@ fn paged(path: &str, page: u32) -> String {
 }
 
 impl Github {
-    async fn list<T: serde::de::DeserializeOwned>(
+    pub(super) async fn list<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         token: &str,

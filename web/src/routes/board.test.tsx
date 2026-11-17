@@ -179,6 +179,53 @@ test("a card waits for others, shows its pull request's state, and a column gets
   expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")[0].body).toEqual({ on_merged: "c3", on_closed: null });
 });
 
+test("issue cards show their issue, sources are added from the board's menu, and a card comes from an issue", async () => {
+  const d = detail();
+  d.cards[1] = {
+    ...d.cards[1]!,
+    issue: { kind: "github", key: "acme/api#7", url: "https://github.com/acme/api/issues/7", title: "Auth test flakes on CI", state: "closed", closed: true },
+  };
+  d.cards[0] = { ...d.cards[0]!, queued: true };
+  const api = setup({
+    "GET /v1/projects/:project/boards/:board": d,
+    "GET /v1/projects/:project/boards/:board/sources": [],
+    "GET /v1/projects/:project/repos": [{ repo: "acme/api", installation_id: 1, write: true, added_at: AT }],
+    "POST /v1/projects/:project/boards/:board/sources": { id: "s1", filter: { kind: "github", repo: "acme/api", labels: ["bug"] }, max_in_flight: 2, access: "supervised", enabled: true },
+    "GET /v1/projects/:project/issues": [{ issue: { kind: "github", repo: "acme/api", number: 9 }, key: "acme/api#9", title: "Dark mode toggle", url: "https://github.com/acme/api/issues/9" }],
+    "POST /v1/projects/:project/boards/:board/cards/:card/issue": d.cards[1],
+  });
+  renderApp("/projects/p1/boards/b1");
+  const flaky = await screen.findByRole("article", { name: "Fix flaky auth test" });
+  expect(flaky).toHaveTextContent("acme/api#7");
+  expect(flaky).toHaveTextContent("· Auth test flakes on CI");
+  expect(flaky).toHaveTextContent("Issue closed");
+  expect(within(screen.getByRole("article", { name: "Dark mode" })).getByText("Queued")).toBeInTheDocument();
+
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Fix flaky auth test actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Reopen issue" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k2/issue")).toHaveLength(1));
+  expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k2/issue")[0].body).toEqual({ open: true });
+
+  await user.click(screen.getByRole("button", { name: "Board actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Sources" }));
+  const sources = await screen.findByRole("dialog", { name: "Sources" });
+  fireEvent.change(await within(sources).findByRole("textbox", { name: "Labels" }), { target: { value: "bug" } });
+  fireEvent.change(within(sources).getByRole("spinbutton", { name: "At most at once" }), { target: { value: "2" } });
+  fireEvent.click(within(sources).getByRole("button", { name: "Add source" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/sources")).toHaveLength(1));
+  expect(api.find("POST", "/v1/projects/p1/boards/b1/sources")[0].body).toEqual({ filter: { kind: "github", repo: "acme/api", labels: ["bug"] }, max_in_flight: 2 });
+  await user.keyboard("{Escape}");
+
+  fireEvent.click(screen.getByRole("button", { name: /Add card/ }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "From an issue" }), { target: { value: "dark" } });
+  fireEvent.click(await screen.findByRole("button", { name: /Dark mode toggle/ }));
+  expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("Dark mode toggle");
+  fireEvent.click(screen.getByRole("button", { name: "Add card" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/cards")).toHaveLength(1));
+  expect(api.find("POST", "/v1/projects/p1/boards/b1/cards")[0].body).toEqual({ issue: { kind: "github", repo: "acme/api", number: 9 }, column: "c1" });
+});
+
 test("Move to moves a card, and says when the column's step wasn't sent", async () => {
   const api = setup({
     "PATCH /v1/projects/:project/boards/:board/cards/:card": { card: card({ column: "c3" }), step_error: "the agents sidecar is unavailable" },
