@@ -1,9 +1,9 @@
 import { McpInteractions } from "@/components/chat/mcp-interactions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SubagentApprovals, SubagentBar, SubagentOf, SubagentsNeedYou } from "@/components/chat/subagents";
-import { useNavigate } from "@tanstack/react-router";
-import { ChevronDownIcon, CircleAlertIcon, HexagonIcon, Link2Icon, RotateCwIcon, XIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { BotIcon, ChevronDownIcon, CircleAlertIcon, HexagonIcon, Link2Icon, RotateCwIcon, XIcon } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { useMachineAction } from "@/api/machines";
 import { entriesQuery, machinesQuery, threadQuery } from "@/api/queries";
@@ -54,6 +54,7 @@ import { drawerOf, useUi } from "@/lib/store";
 import { capabilitiesOf, type Traits } from "@/lib/traits";
 import { closeTerminals, runInTerminal, terminalMachine } from "@/lib/terminals";
 import { editDraft, type Row, rows as toRows } from "@/lib/turns";
+import { useCurrent } from "@/lib/org";
 import { cn } from "@/lib/utils";
 
 /** A rollback waiting for you to confirm it; `edit`, the message of yours to put back in the composer. */
@@ -64,10 +65,30 @@ const NEARLY_FULL = 0.75;
 
 const busy = (s: ThreadDetail["thread"]["status"]) => s === "running" || s === "waiting" || s === "starting";
 
-export function ThreadView({ projectId, threadId }: { projectId: string; threadId: string }) {
+/**
+ * What the Assistant page puts in its chat (docs/assistant.md §10): `intro` while it's
+ * empty, `after` at its end (the notices since you last wrote), `header` beside its title.
+ */
+export type AssistantChat = { intro?: ReactNode; after?: ReactNode; header?: ReactNode };
+
+export function ThreadView({
+  projectId,
+  threadId,
+  assistant,
+}: {
+  projectId: string;
+  threadId: string;
+  /** Shown as the Assistant page's chat, not as a thread of its own. */
+  assistant?: AssistantChat;
+}) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const detail = useQuery(threadQuery(threadId));
+  // The assistant's chat lives on its page, with what it told you beside it.
+  const kind = detail.data?.thread.kind;
+  useEffect(() => {
+    if (!assistant && kind === "assistant_home") void navigate({ to: "/assistant", replace: true });
+  }, [assistant, kind, navigate]);
   const entries = useQuery({ ...entriesQuery(threadId), enabled: detail.isSuccess });
   const machines = useQuery(machinesQuery({ thread: threadId }));
   const attached = useMemo(() => (machines.data ?? []).filter((m) => m.state !== "destroyed"), [machines.data]);
@@ -379,7 +400,12 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
   useEffect(() => {
     if (waiting.length < sending.length) setSending(waiting);
   }, [waiting, sending]);
-  const shown = useMemo(() => withSent(rows, waiting), [rows, waiting]);
+  // A background run's first message is the prompt that woke it: what woke it shows instead.
+  const run = kind === "assistant_run";
+  const shown = useMemo(() => {
+    const all = withSent(rows, waiting);
+    return run ? all.filter((r) => r.kind !== "user") : all;
+  }, [rows, waiting, run]);
   const history = useMemo(() => rows.flatMap((r) => (r.kind === "user" ? [r.text] : [])), [rows]);
   const lastError = useMemo(() => rows.findLast((r) => r.kind === "text")?.error, [rows]);
   const changes = useMemo(
@@ -462,7 +488,8 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       : undefined;
   };
   const linkTo = (text: string) => promptLink(window.location.origin, text, projectId);
-  const actions = archived
+  // An archived thread, or the assistant's read-only run: nothing to roll back, edit or fork.
+  const actions = archived || run
     ? { openDiff, openTurnDiff, callChange, promptLink: linkTo }
     : {
         openTurnDiff,
@@ -484,20 +511,21 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
       <ThreadVisitWatermark threadId={threadId} />
       <ThreadHeader
         thread={t}
-        onFork={!archived && latest > 0 ? () => fork.mutate(latest) : undefined}
+        onFork={!archived && !run && latest > 0 ? () => fork.mutate(latest) : undefined}
         onRename={archived ? undefined : (title) => update.mutate({ title })}
       >
         <StatusPill status={t.status} paused={!!t.usage_limit} asking={pendingQuestions.length > 0 && pendingApprovals.length === 0} />
-        <ThreadMachines machines={attached} projectId={projectId} threadId={threadId} archived={archived} />
-        {t.status === "failed" && (
+        {(t.kind ?? "thread") === "thread" && <ThreadMachines machines={attached} projectId={projectId} threadId={threadId} archived={archived} />}
+        {t.status === "failed" && !run && (
           <Button variant="outline" size="xs" onClick={() => control.mutate("retry")}>
             <RotateCwIcon /> Retry
           </Button>
         )}
-        <SideChatsMenu thread={threadId} />
+        {assistant?.header}
+        {(t.kind ?? "thread") === "thread" && <SideChatsMenu thread={threadId} />}
         <ThreadDetails detail={d} entries={entries.data?.entries ?? []} machines={attached} context={context?.usage} />
-        <TerminalDrawerToggle />
-        <RightPanelReopen />
+        {(t.kind ?? "thread") === "thread" && <TerminalDrawerToggle />}
+        {!assistant && <RightPanelReopen />}
       </ThreadHeader>
       <ChatDropZone draftKey={draftKey} disabled={archived}>
         <ResumingBanner machines={attached} />
@@ -553,7 +581,9 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               {...actions}
               before={
                 <>
-                  <SubagentOf thread={t} />
+                  {run && <RunWokeOn threadId={threadId} />}
+                  {assistant?.intro && shown.length === 0 && assistant.intro}
+                  {!run && <SubagentOf thread={t} />}
                   {entries.data?.next_before != null && (
                     <div className="mb-4 text-center">
                       <Button size="xs" variant="ghost-muted" onClick={() => void loadOlder(qc, threadId, entries.data!.next_before!)}>
@@ -573,6 +603,7 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
               }
               after={
                 <div className="mt-4 space-y-3">
+                  {assistant?.after}
                   <SubagentsNeedYou parent={threadId} />
                   {live?.generation?.retry && (
                     <p className="rounded-xl border border-warning/32 bg-warning-surface px-3 py-2 text-xs text-warning-foreground" role="status">
@@ -597,8 +628,31 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
             />
           )}
         </div>
-        {t.spawned_by && <SubagentBar thread={t} />}
-        {!archived && (
+        {t.spawned_by && !run && <SubagentBar thread={t} />}
+        {run && (
+          <div className="mx-auto w-full max-w-(--chat-content-max-width) space-y-3 px-5 pb-4">
+            <ApprovalPanel
+              pending={pendingApprovals}
+              deciding={decide.isPending}
+              decide={(approval, decision, remember) => decide.mutate({ approval, decision, remember })}
+            />
+            <QuestionPanel
+              pending={pendingQuestions}
+              answering={respond.isPending}
+              answer={(question, answers) => respond.mutate({ question, answers })}
+            />
+            <p className="flex items-center gap-2 rounded-xl border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+              <BotIcon className="size-3.5 shrink-0" />
+              <span className="flex-1">
+                A background run of your assistant. It only reads your threads and tells you what needs you, so it can't be steered.
+              </span>
+              <Link to="/assistant" className="shrink-0 font-medium text-foreground hover:underline">
+                Talk to it
+              </Link>
+            </p>
+          </div>
+        )}
+        {!archived && !run && (
           <Composer
             draftKey={draftKey}
             running={busy(t.status)}
@@ -663,6 +717,28 @@ export function ThreadView({ projectId, threadId }: { projectId: string; threadI
         onConfirm={confirmUndo}
       />
     </>
+  );
+}
+
+/** What woke a background run, in place of the prompt it was given. */
+function RunWokeOn({ threadId }: { threadId: string }) {
+  const { org } = useCurrent();
+  const runs = useQuery({
+    queryKey: ["assistant", org?.id ?? "", "runs"],
+    enabled: !!org,
+    queryFn: () => call(api.GET("/v1/assistant/runs", { params: { query: { org: org!.id } } })),
+  });
+  const r = runs.data?.find((x) => x.thread === threadId);
+  if (!r || r.woke_on.length === 0) return null;
+  return (
+    <div className="mb-4 rounded-xl border px-3 py-2 text-sm">
+      <div className="text-xs font-medium text-muted-foreground">What woke it</div>
+      <ul className="mt-1 list-disc ps-4">
+        {r.woke_on.map((w) => (
+          <li key={w.id}>{w.summary}</li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

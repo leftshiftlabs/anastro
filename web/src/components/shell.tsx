@@ -132,7 +132,9 @@ export function Shell() {
   const compact = useCompact();
   useCompactPanels(compact);
   // Maximized, the panel takes the chat's room (T3 Code's ChatView); a sheet can't be.
-  const maximized = panel.open && !!panel.maximized && !sheet;
+  // The Assistant page has a panel of its own beside its chat.
+  const assistantPage = useRouterState({ select: (s) => s.location.pathname === "/assistant" });
+  const maximized = panel.open && !!panel.maximized && !sheet && !assistantPage;
   return (
     <TooltipProvider delay={400}>
       <ToastProvider>
@@ -147,7 +149,7 @@ export function Shell() {
             <Outlet />
             <TerminalDrawer />
           </main>
-          {sheet ? <RightPanelSheet open={panel.open} /> : panel.open && <RightPanel width={panel.width} maximized={maximized} />}
+          {assistantPage ? null : sheet ? <RightPanelSheet open={panel.open} /> : panel.open && <RightPanel width={panel.width} maximized={maximized} />}
           <Notices />
           <CommandPalette />
           <FileSearch />

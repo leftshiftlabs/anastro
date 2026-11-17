@@ -15,7 +15,7 @@ import { type AnimateLayoutChanges, defaultAnimateLayoutChanges, SortableContext
 import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useAssistantUnread } from "@/routes/assistant";
+import { useAssistantBadge } from "@/routes/assistant";
 import {
   BotIcon,
   AlarmClockIcon,
@@ -231,6 +231,11 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
           </div>
         </div>
       )}
+      {org && (
+        <div className="px-2 pb-1">
+          <AssistantLink />
+        </div>
+      )}
       <nav className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-2">
         {project && query.trim() ? (
           <SearchResults project={project} query={query.trim()} onClose={() => setQuery("")} />
@@ -240,7 +245,6 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
       </nav>
       <div className="space-y-0.5 border-t px-2 py-2">
         <UndoNotice />
-        <AssistantLink />
         <Link to="/machines" className={cn(row, "h-8 max-md:h-11 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
           <HexagonIcon className="size-4 text-machine" /> Machines
         </Link>
@@ -261,11 +265,21 @@ export function Sidebar({ drawer = false }: { drawer?: boolean }) {
 
 /** Your assistant (docs/assistant.md), with its unread notices. */
 function AssistantLink() {
-  const unread = useAssistantUnread();
+  const { unread, urgent } = useAssistantBadge();
   return (
     <Link to="/assistant" className={cn(row, "h-8 max-md:h-11 text-sidebar-muted-foreground hover:text-foreground")} activeProps={{ className: "bg-sidebar-row-active text-foreground" }}>
       <BotIcon className="size-4" /> Assistant
-      {unread > 0 && <span className="ml-auto rounded-full bg-primary px-1.5 text-[0.625rem] leading-4 font-medium text-primary-foreground tabular-nums">{unread}</span>}
+      {unread > 0 && (
+        <span
+          className={cn(
+            "ml-auto rounded-full px-1.5 text-[0.625rem] leading-4 font-medium tabular-nums",
+            urgent > 0 ? "bg-destructive text-white" : "bg-primary text-primary-foreground",
+          )}
+          aria-label={urgent > 0 ? `${unread} unread, ${urgent} need you` : `${unread} unread`}
+        >
+          {unread}
+        </span>
+      )}
     </Link>
   );
 }

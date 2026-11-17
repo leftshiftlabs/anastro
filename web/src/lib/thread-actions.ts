@@ -70,6 +70,22 @@ export function threadActionItems({ thread: t, now, days, canFind, shortcuts, re
   const at = now.getTime();
   const archived = t.status === "archived";
   const presets: SnoozePreset[] = snoozePresets(now);
+  // The assistant's chat stays while it's on, and its runs are its own: find, copy and, for the chat, rename.
+  if (t.kind === "assistant_home" || t.kind === "assistant_run") {
+    return [
+      ...(canFind ? [{ id: "find" as const, label: "Find in thread", shortcut: shortcuts?.find }] : []),
+      ...(t.kind === "assistant_home" ? [{ id: "rename" as const, label: "Rename chat", separatorBefore: true }] : []),
+      {
+        id: "copy",
+        label: "Copy",
+        separatorBefore: true,
+        children: [
+          { id: "copy-link", label: "Link" },
+          { id: "copy-id", label: "Thread ID" },
+        ],
+      },
+    ];
+  }
   return [
     ...(canFind ? [{ id: "find" as const, label: "Find in thread", shortcut: shortcuts?.find }] : []),
     t.pinned

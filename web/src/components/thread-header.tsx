@@ -5,7 +5,7 @@
 // header does.
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronDownIcon, FolderIcon } from "lucide-react";
+import { BotIcon, ChevronDownIcon, FolderIcon } from "lucide-react";
 import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from "react";
 import { projectsQuery, threadQuery } from "@/api/queries";
 import type { ThreadDetail } from "@/api/types";
@@ -104,6 +104,8 @@ export function ThreadHeader({
   // Renaming from the menu waits for it to close, so the focus it gives back doesn't end the edit.
   const renameAfterMenu = useRef(false);
   const title = t.title || "Untitled";
+  // The assistant's threads sit under it, not under the project that holds them.
+  const assistantKind = t.kind === "assistant_home" || t.kind === "assistant_run";
   // Another thread, or one you may no longer rename, ends the edit.
   const editing = renaming?.thread === t.id && onRename ? renaming.title : null;
 
@@ -192,7 +194,18 @@ export function ThreadHeader({
       <NavToggle />
       <nav aria-label="Thread breadcrumb" className="min-w-0 flex-1 overflow-clip [overflow-clip-margin:2px]">
         <ol className="m-0 flex min-w-0 list-none items-center gap-2 p-0 text-sm sm:gap-3">
-          {project && (
+          {t.kind === "assistant_run" && (
+            <>
+              <Crumb className="shrink">
+                <button type="button" onClick={() => void navigate({ to: "/assistant" })} className={cn(crumbButton, "gap-1.5")}>
+                  <BotIcon className="size-3.5 shrink-0" />
+                  <CrumbText>Assistant</CrumbText>
+                </button>
+              </Crumb>
+              <Separator />
+            </>
+          )}
+          {project && !assistantKind && (
             <>
               <Crumb className="shrink @max-[420px]/thread-header:hidden">
                 <Tooltip>
@@ -215,7 +228,7 @@ export function ThreadHeader({
               <Separator className="@max-[420px]/thread-header:hidden" />
             </>
           )}
-          {parentId && (
+          {parentId && !assistantKind && (
             <>
               <Crumb>
                 <Tooltip>

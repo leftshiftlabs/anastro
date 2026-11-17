@@ -84,6 +84,7 @@ const personal: Page[] = [
   { to: "/settings/appearance", title: "Appearance", icon: Palette },
   { to: "/settings/interface", title: "Interface", icon: SlidersHorizontal },
   { to: "/settings/notifications", title: "Notifications", icon: Bell },
+  { to: "/settings/assistant", title: "Assistant", icon: Bot },
   { to: "/settings/defaults", title: "Defaults", icon: SquarePen },
   { to: "/settings/keybindings", title: "Keybindings", icon: Keyboard },
   { to: "/settings/diff", title: "Diff", icon: FileDiff },

@@ -38,6 +38,7 @@ import { SignIn } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
 import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
+import { AssistantSettings } from "./routes/assistant-settings";
 import { AssistantPage } from "./routes/assistant";
 import {
   activateAccountStorage,
@@ -162,6 +163,7 @@ const settingsPages = [
   createRoute({ getParentRoute: () => settingsRoute, path: "/inference", component: InferenceSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/appearance", component: AppearanceSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/notifications", component: NotificationSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/assistant", component: AssistantSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/defaults", component: DefaultsSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/keybindings", component: KeybindingSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/diff", component: DiffSettings }),

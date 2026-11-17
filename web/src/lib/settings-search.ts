@@ -9,6 +9,7 @@ export type SettingsPath =
   | "/settings/appearance"
   | "/settings/interface"
   | "/settings/notifications"
+  | "/settings/assistant"
   | "/settings/defaults"
   | "/settings/keybindings"
   | "/settings/diff"
@@ -30,6 +31,7 @@ export const SETTINGS_SECTION_LABELS: Record<SettingsPath, string> = {
   "/settings/appearance": "Appearance",
   "/settings/interface": "Interface",
   "/settings/notifications": "Notifications",
+  "/settings/assistant": "Assistant",
   "/settings/defaults": "Defaults",
   "/settings/keybindings": "Keybindings",
   "/settings/diff": "Diff",
@@ -71,6 +73,10 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "thread-notifications", title: "Thread notifications", to: "/settings/notifications", terms: ["desktop", "sound", "alert", "finished", "approval"] },
   { id: "in-app-notifications", title: "In-app notifications", to: "/settings/notifications", terms: ["toast"] },
   { id: "title-badge", title: "Tab title badge", to: "/settings/notifications", terms: ["count", "waiting", "favicon"] },
+  { id: "assistant-projects", title: "What your assistant watches", to: "/settings/assistant", terms: ["assistant", "projects", "watch"] },
+  { id: "assistant-pause", title: "Pause your assistant", to: "/settings/assistant", terms: ["assistant", "pause", "resume", "quiet"] },
+  { id: "assistant-off", title: "Turn off your assistant", to: "/settings/assistant", terms: ["assistant", "forget", "memory", "delete"] },
+  { id: "assistant-model", title: "Assistant model", to: "/settings/assistant", terms: ["assistant", "background runs", "cheaper"] },
   { id: "phone-notifications", title: "Phone notifications", to: "/settings/notifications", terms: ["iphone", "push", "apns", "ios", "test notification"] },
   { id: "default-model", title: "Default model", to: "/settings/defaults", terms: ["new thread", "model"] },
   { id: "default-access", title: "Default access mode", to: "/settings/defaults", terms: ["supervised", "full access", "permissions", "runtime mode"] },

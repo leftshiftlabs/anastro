@@ -105,7 +105,7 @@ test("archived one-off threads remain available in settings", async () => {
   const archived = thread({ id: "old", project: oneOff.id, title: "Old one-off", archived_at: "2026-01-01T00:00:00Z" }).thread;
   fakeApi({ ...signedIn, "GET /v1/projects": [oneOff], "GET /v1/threads": [archived] });
   renderApp("/settings/archived");
-  expect(await screen.findByText("Old one-off")).toBeInTheDocument();
+  expect(await within(await screen.findByRole("main")).findByText("Old one-off")).toBeInTheDocument();
 });
 
 test("with no thread open, it asks you to pick one; with no project, to add one", async () => {
