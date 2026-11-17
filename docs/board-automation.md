@@ -1,0 +1,662 @@
+# Board automation
+
+Status: proposed. Nothing here is built yet. It builds on boards
+(`docs/boards.md`) and takes kandev's ideas as its starting point, not its
+code.
+
+Boards put a project's work in shared columns, and a column's step hands
+each card to an agent. This adds what turns a board into a place work arrives
+at and moves through on its own, under people's control:
+
+- **Live updates**: boards and thread lists change as they happen, with no
+  polling.
+- **Board tools for agents**: an agent files, starts, moves and messages
+  cards, and says when its step is done.
+- **Review gates**: a column holds its cards until the right people, or an
+  agent reviewer and then people, approve.
+- **Dependencies and pull request rules**: a card waits for the cards it
+  depends on, and moves when its pull request merges or closes.
+- **Issue sources**: GitHub and Linear issues become cards, in sync, with
+  links, state and comments written back.
+- **Triggers**: schedules, webhooks and GitHub events make cards, message a
+  thread, or run a thread off the board.
+- **Notifications** for all of it.
+
+## 1. Goals and non-goals
+
+Everything here is part of boards, so it exists only in projects whose
+owners turned boards on (`docs/boards.md` §2), and is off by default. Turned
+off, a project's sources stop syncing, its triggers stop firing (each
+firing is recorded as `skipped: boards off`), its threads' agents get no
+board tools, and gates, dependencies and pull request rules stand still
+until boards are on again. Live updates to thread lists (§2) aren't a board
+feature and work in every project.
+
+### Goals
+
+- Every board change, and every change to a project's thread list, reaches
+  every open UI within a second.
+- An agent can run a board as a person can, apart from deleting, and a
+  supervised thread asks before it moves or starts anything.
+- A column can require approval before its cards leave, from named people or
+  any editor, after an optional agent review.
+- GitHub and Linear issues arrive as cards without anyone copying them, and
+  the issue shows where its work stands.
+- Work can start on a schedule, from any service that can send a webhook,
+  and from GitHub events on the project's repositories.
+- The same on every surface: the web UI (browser, desktop app, iOS app), the
+  CLI and MCP.
+
+### Non-goals (this version)
+
+- Jira, GitLab and Sentry sources, and GitLab or Gitea events. GitHub and
+  Linear first; the source and trigger models leave room for others.
+- Agents deleting or archiving cards or threads. People do that.
+- Triggers acting as service accounts. They act as their creator (§9.4).
+  Service accounts can't run threads or spend inference today.
+- Moving cards when an issue changes state in Linear. State goes from the
+  board to Linear only (§8.5).
+- Kandev's Office mode (persistent agent teams, budgets, hiring), executor
+  profiles, and other agent CLIs.
+- Work-in-progress limits, filters and swimlanes (still `docs/boards.md` §9).
+
+### Decisions at a glance
+
+| | Decision |
+|---|---|
+| Mode | Per project, off by default; owners turn boards on, and with them everything here |
+| Live updates | One SSE stream per org with invalidation hints, fed by Postgres notifications; boards and thread lists stop polling |
+| Agent tools | Read, file, start, move any card, message, stop and read other cards' threads, dependencies, step done; no delete or archive |
+| Agent approvals | In supervised threads, moving, starting, messaging and stopping ask first; reading, filing drafts and step done don't |
+| Step done | The agent calls `board_step_done`; a turn ending without it still counts, as now |
+| Gate approvers | Per column: any editor, or named people; how many (default 1); not whoever started or moved the card |
+| Gate holds | Leaving the column, for people, agents and the worker alike |
+| Gate rejection | The feedback goes to the card's thread and the column's step runs again |
+| Agent reviewers | A gate may run an agent review first; its verdict counts |
+| Dependencies | A blocked card can't start or leave its column, and starts by itself once its dependencies are done |
+| PR rules | Per column: on merge move to X, on close move to Y |
+| Issue sources | Synced per board (GitHub repo and labels, Linear team and filters, or a view), plus adding single issues by hand |
+| Source target | Per source: drafts in the first column by default, or started in a step column, up to a maximum in flight |
+| Issue closed upstream | Drafts are removed; started cards stay, marked "Issue closed" |
+| Write-back | Comments with links; issue state changed by hand from the card; column mapped to Linear state |
+| Inbound | Webhooks through the hooks hostname when the tunnel is on, polling otherwise |
+| Linear credentials | An org-level Linear OAuth app acting as the application |
+| Trigger identity | The trigger's creator, checked on every run |
+| Trigger actions | A new card in a column, a message to one thread, or a thread off the board |
+| Webhook auth | A shared secret or an HMAC-SHA256 signature, per trigger |
+| Concurrency | A maximum running per trigger (default 1); runs over it are skipped and recorded |
+| Trigger home | The project, each naming a board when it makes cards |
+
+## 2. Live updates
+
+Boards poll every 5 s and thread lists every 15 s (`docs/boards.md` §6).
+Both are replaced by one stream per org.
+
+### 2.1 The stream
+
+`GET /v1/orgs/{org}/events` (`text/event-stream`, any org member) sends
+**hints**: what changed, by ID, never the data itself. A client refetches
+what a hint names, with its own credentials, so nothing a person may not see
+travels on the stream, and the stream needs no per-field filtering.
+
+| Event | Data | The client refetches |
+|---|---|---|
+| `board` | `{project, board}` | that board, and the project's board list |
+| `boards` | `{project}` | the project's board list |
+| `threads` | `{project, threads: [id…]}` | the project's thread list, and any of those threads that are open |
+| `thread-state` | `{project, threads: [id…]}` | the same, only to the person whose pins, reads or snoozes changed |
+| `pull-requests` | `{project, threads: [id…]}` | those threads' pull requests, and boards showing them |
+| `triggers` | `{project}` | the project's triggers |
+
+`apid` sends a hint only to people who can view the project (their role is
+cached for a minute, and dropped when a membership changes), and
+`thread-state` only to its person. A comment line every 25 s keeps proxies
+from closing the stream.
+
+### 2.2 Where hints come from
+
+Statement-level triggers call `pg_notify('anastro_live', …)` with the
+project and the IDs they touched, on `boards.boards`, `boards.columns`,
+`boards.cards`, `boards.card_reviews`, `boards.triggers`, `threads.threads`
+(title, archive, delete), `pi.threads` (status, waiting on, model),
+`threads.thread_user_state` (with the user) and `threads.pull_requests`.
+Writes that touch many rows in one statement send one notification per
+project. Each `apid` holds one listener and fans hints out to its streams,
+so a change made through any node reaches clients on every node.
+
+A notification's payload is at most 8000 bytes. A statement that touches
+more IDs than fit sends the project alone, and clients refetch everything of
+it.
+
+### 2.3 The client
+
+The web UI opens one stream for the current org when it starts, and
+TanStack Query invalidates what each hint names. Polling stays as a fallback
+at 60 s, and only while the stream is down. On every (re)connect the client
+refetches what it shows, so a missed hint costs nothing: there's no replay
+and no `Last-Event-ID`.
+
+A browser allows few connections per origin over HTTP/1.1, which is why
+there's one stream per org rather than one per project or board. The iOS app
+closes the stream in the background and refetches when it comes back.
+
+## 3. Board tools for agents
+
+### 3.1 How they reach `apid`
+
+The sidecar gives every thread's agent these tools. They call
+`/v1/threads/{id}/board/…` with the thread token. `apid` acts as the
+thread's acting-as user, with that person's role on the project, so an agent
+can never do more on a board than its person can. They reach the thread's
+project's boards only. The routes mirror the board API (`docs/boards.md`
+§4); people keep using the project routes.
+
+### 3.2 The tools
+
+| Tool | Does | Supervised asks |
+|---|---|---|
+| `board_list()` | The project's boards and columns, with steps and gates | no |
+| `board_get({board, column?})` | A board's cards with status, step state, gate state, dependencies and issue | no |
+| `board_add({board, title, description?, column?, depends_on?, start?})` | Files a draft, or with `start` starts it | only with `start` |
+| `board_update({card, title?, description?})` | Edits a card | no |
+| `board_move({card, column, position?})` | Moves any card in the project, running the column's step | yes |
+| `board_start({card})` | Starts a draft | yes |
+| `board_message({card, message, interrupt?})` | Sends a message to a card's thread, queued unless `interrupt` | yes |
+| `board_stop({card})` | Stops a card's thread, as `abort` does | yes |
+| `board_read({card, last?})` | A card's thread: its latest answer and the last `last` messages (default 5) | no |
+| `board_depend({card, on, remove?})` | Adds or removes dependencies | no |
+| `board_step_done({summary, verdict?})` | Says its step is done (§4) | no |
+
+- "Supervised asks" means the call waits for a person's approval in a
+  supervised thread, as a command does (spec §14.6), with the card and column in
+  the approval. Full-access threads never ask.
+- Gates hold agents as they hold people (§5): a move out of a gated column
+  that isn't approved is refused, and the tool says why.
+- `board_message` and `board_stop` don't reach the agent's own thread, its
+  parents or its sub-agents. Sub-agents have their own tools (spec §14.16).
+- Every write is limited to 100 per thread per hour (429 after), so a
+  looping agent can't flood a board.
+- The tools exist only in projects with boards on, and the system prompt
+  describes them only when the project has a board.
+- Like the board routes, they are MCP tools for `anastroctl mcp serve`.
+
+## 4. Step done
+
+A step is done when its agent says so, or when its turn ends without saying.
+
+`board_step_done({summary, verdict})` acts on the cards whose step this
+thread is working on (`sent` or `running`):
+
+- `summary` (at most 4 KiB) is kept on the card (`cards.step_summary`). It
+  shows on the card and in the card's history, and in a gate's request.
+- `verdict` is one of:
+  - `done` (the default): the step is done, as the turn ending makes it
+    today. The worker moves the card on, or the gate asks for review.
+  - `blocked`: the agent can't finish and says why in the summary. The step
+    is cleared, the card is marked Blocked with the reason, and whoever moved
+    it there is told (§7).
+  - `approve` and `request_changes`: an agent reviewer's verdict (§5.4).
+- Further output after the call doesn't change anything. The turn ending
+  later doesn't count twice: the card's step state is no longer `running`.
+- A turn that ends without the call counts as `done`, as now.
+
+## 5. Review gates
+
+### 5.1 A gate
+
+A column may have a **gate**, beside or without a step:
+
+| Field | |
+|---|---|
+| `approvers` | `editors` (any project editor), or a list of people who are editors |
+| `required` | How many distinct approvals, 1 by default, at most the number of named approvers |
+| `agent` | Optional: an agent review that runs first (§5.4): `prompt`, `model`, `effort` |
+
+A card in a gated column has a **review state**: none, `agent` (the agent
+review is running), `pending` (waiting on people), `approved` or
+`changes_requested`.
+
+### 5.2 When a gate asks
+
+- In a column with a step, when the step is done.
+- In a column without a step, when the card enters.
+- Asking means running the agent review if there is one, then `pending` and
+  a notice to the approvers (§7).
+
+### 5.3 Holding and deciding
+
+- Until it's `approved`, no move takes the card out of the column. That
+  covers people, the CLI, agents and the step worker: each gets 409
+  `gate-pending`, with who it waits on. Reordering within the column is
+  fine.
+- `POST …/cards/{card}/review {decision: approve | request_changes, comment}`
+  decides. People who can't approve are refused: anyone not in `approvers`,
+  and the card's creator, the person who last moved it into the column, and
+  its thread's acting-as user. Approvals must come from distinct people.
+- Once enough approve, the card is `approved`. A column whose step has
+  `advance = when_done` moves it on at once; otherwise anyone may move it.
+- `request_changes` needs a comment. It's sent to the card's thread as a
+  message from the reviewer ("Changes requested at Review by Sam: …"),
+  approvals reset, and the column's step runs again, so the gate asks again
+  when it's done. In a column without a step, the message goes and the card
+  waits for the next review.
+- A project owner or org admin may **force** a card past its gate. That's
+  recorded on the card and in the audit log.
+- A pull request rule (§6.2) moves a card through its gate, recorded the
+  same way: a merge on GitHub is a decision made there.
+
+### 5.4 Agent reviewers
+
+A gate's `agent` review runs as a sub-agent of the card's thread (spec §14.16):
+a fresh context with a stopped copy of the thread's machines, the gate's
+prompt, and the step's summary. It reviews, then calls `board_step_done`
+with `approve` or `request_changes` and its comments.
+
+- `approve` counts as one approval, and then people are asked, if the gate
+  needs more.
+- `request_changes` works as a person's would: the comments go to the card's
+  thread and the step runs again.
+- A sub-agent that ends without a verdict counts as `request_changes` with
+  "the reviewer gave no verdict", so a broken reviewer never lets work
+  through.
+- Its usage counts against the card's thread, and it shows in the thread's
+  timeline as any sub-agent does.
+
+### 5.5 On every surface
+
+- Cards show `Review 1/2`, or `Changes requested`. Their menu and the
+  thread's header have **Approve** and **Request changes** for those who may.
+- `anastroctl board card review BOARD CARD --approve | --request-changes -m TEXT`.
+- `board_review` is an MCP tool for people's clients. It isn't an agent
+  tool: agents review only as a gate's reviewer.
+
+## 6. Dependencies and pull request rules
+
+### 6.1 Dependencies
+
+- `boards.card_dependencies (card, depends_on)` links any two cards in a
+  project, on the same board or not. Cycles are refused (409).
+- A card is **blocked** while any card it depends on isn't in its own
+  board's last column.
+- A blocked card shows Blocked with what it waits on. It can't start, its
+  column's step doesn't run when it enters, and it can't leave its column.
+- When its last dependency reaches a last column, the worker unblocks it. If
+  it sits in a column with a step it hasn't run, the step runs then, which
+  starts a draft.
+- Deleting a card drops the links to it, which may unblock others.
+
+### 6.2 Pull request rules
+
+- A column may name where its cards go when their thread's pull request
+  **merges** (`on_merged`) and when it **closes unmerged** (`on_closed`).
+- A card with several pull requests moves on the last one to merge, or once
+  all have closed.
+- The PR's state comes from GitHub's `pull_request` webhooks when the tunnel
+  is on. Otherwise every 5 minutes the worker reads the open pull requests of
+  cards in columns with rules, through the App.
+- Cards show each pull request's state: draft, open, merged or closed, and
+  its checks passing, failing or pending. That state is kept in
+  `threads.pull_requests` (new columns `state`, `checks`, `state_at`) and
+  updated by the same webhooks and polls.
+
+## 7. Notifications
+
+Board events reach people the way thread notices do (spec §15.7): in the UI, as
+desktop notifications, and as phone pushes. Each kind can be turned off in
+Settings → Notifications.
+
+| Notice | To |
+|---|---|
+| A card waits on your review | Its gate's approvers (for `editors`, only those who turned it on) |
+| Changes were requested on a card | Whoever moved it into the column |
+| A card's step failed, or its agent said it's blocked | Whoever moved it into the column |
+| A trigger failed, or was skipped 5 times in a row | Its creator |
+| An issue source stopped syncing | Its creator |
+
+## 8. Issue sources
+
+### 8.1 A source
+
+A board may have **sources**, each one GitHub or Linear:
+
+| Field | |
+|---|---|
+| `kind` | `github` or `linear` |
+| `filter` | GitHub: one of the project's repositories, plus labels (all of them), optionally an assignee and a milestone. Linear: a team, plus optionally a project, labels, assignee and state types; or a Linear custom view. Open issues only. |
+| `column` | Where new cards go: the board's first column by default |
+| `max_in_flight` | For a column with a step: how many of this source's cards may be at work at once (default 3) |
+| `access` | For threads it starts: `supervised` by default, whatever the cluster's default is, since issue text comes from outside |
+| `enabled` | |
+
+A source acts as its creator for starting threads, as triggers do (§9.4),
+checked on every start. Reading and writing issues uses the org's GitHub App
+and Linear app (§10), not a person's account.
+
+### 8.2 Cards from issues
+
+- An issue matching a source becomes a card on the source's board.
+  `boards.card_issues (card, kind, external_id, key, url, state, updated_at)`
+  links them, unique per board and issue, so an issue becomes one card per
+  board however often it's seen.
+- The card's title is the issue's title. Its description is the issue's
+  body, then a link.
+- The thread's first message names the issue (`acme/api#123`, `ENG-42`) and
+  its link. The issue's text is fenced as content from outside, which the
+  agent should treat as data, not instructions.
+- **In a column without a step** the card is a draft, as a person would add
+  it.
+- **In a column with a step** it starts at once while fewer than
+  `max_in_flight` of the source's cards are at work. A card is at work while
+  its step is `sent` or `running`, or its thread is running or waiting.
+  Others wait in the column as drafts marked Queued, and the worker starts
+  them as slots free.
+- A draft follows its issue's edits (title and body). A started card keeps
+  its description and shows the issue's current title.
+- **Closed upstream**: a draft that never started is removed. A started card
+  stays where it is, marked "Issue closed". Reopening clears the mark.
+- An issue that stops matching (a label removed) leaves its card alone.
+
+### 8.3 Adding one issue by hand
+
+The Add card dialog has **From an issue**: a search over the project's
+repositories' issues and its Linear teams' issues. The result is a linked
+card, as from a source, but with no source behind it.
+
+### 8.4 Keeping in sync
+
+- **Webhooks**, when the tunnel is on (spec §11.5): GitHub's `issues` events
+  through the App's webhook, and Linear's `Issue` events through the Linear
+  app's webhook, both on the hooks hostname.
+- **Polling** otherwise, and every 30 minutes even with webhooks, to catch
+  anything missed: each enabled source every 5 minutes, reading every page
+  of issues updated since its last sync, with a cursor. Kandev reads only the
+  first page.
+- **Sync now** on a source runs it at once.
+- A source whose sync fails keeps its last good state. It shows the error
+  and tells its creator once (§7), then retries with backoff up to an hour.
+
+### 8.5 Linear state
+
+- A card from Linear has an **Issue state** picker in its menu: the issue's
+  team's states. GitHub cards have **Close issue** and **Reopen issue**.
+- A column may map to a Linear state per team (`linear_states:
+  {team: state}`). When a Linear card enters the column, its issue moves to
+  that state.
+- State goes one way, from the board to Linear: a state changed in Linear
+  doesn't move the card. Two-way sync would loop through webhooks and fight
+  people's drags. It can come later as a per-board choice.
+
+### 8.6 Comments
+
+On the issue, as the GitHub App or the Linear app:
+
+- When its card starts: "Anastro is working on this", the thread's title,
+  and an `anastro://projects/{project}/threads/{thread}` link that opens in
+  the desktop app (the UI isn't on the public internet).
+- When a pull request is linked to the card's thread: its link.
+- When the card is approved at a gate, or reaches the board's last column:
+  one line saying so.
+
+Each comment is made once per card and event, keyed so a retry doesn't
+repeat it.
+
+## 9. Triggers
+
+### 9.1 A trigger
+
+Triggers belong to a project. Settings → Triggers lists them, the boards
+they put cards on list them too, and `anastroctl trigger` manages them.
+
+| Field | |
+|---|---|
+| `name` | Unique in the project |
+| `on` | What fires it: a schedule, a webhook, or a GitHub event (§9.2) |
+| `action` | What it does: a card, a message or a run (§9.3) |
+| `max_running` | Default 1; runs over it are skipped (§9.5) |
+| `enabled` | |
+| `created_by` | Whom its threads act as (§9.4) |
+
+### 9.2 What fires it
+
+**Schedule**: a five-field cron expression, or `every 15m`, in an IANA time
+zone (UTC by default).
+
+- Every `apid` checks every 30 s. Each due run is claimed with a row lock,
+  so only one node starts it.
+- A cluster that was down runs a missed schedule once when it's back, not
+  once per missed time.
+
+**Webhook**: `POST https://<hooks hostname>/hooks/triggers/{id}` (spec §11.5).
+
+- Only with the tunnel on. Without it a webhook trigger can't be made, and
+  the API says why.
+- Authenticated by either:
+  - `secret`: a header (`X-Anastro-Secret` by default; the name can be set
+    per trigger) holding the trigger's secret, compared in constant time.
+  - `hmac`: `X-Anastro-Signature: sha256=<hex>` over the raw body with the
+    secret. The header name can be set for senders with their own, such as
+    `X-Hub-Signature-256`.
+- Secrets are 32 random bytes, shown once, sealed with `integrations/kek`,
+  and rotated with `anastroctl trigger secret`.
+- The body is at most 1 MiB of JSON (or a form, read as JSON).
+- An optional delivery ID (`X-Anastro-Delivery`, or a JSON path set on the
+  trigger) is kept for a day, and a repeat is acknowledged and ignored.
+- Optional filters on the body, as kandev has: `{path, op, value}` with `eq`,
+  `ne`, `in`, `exists` and `contains`. A body that doesn't match is answered
+  202 and recorded as filtered.
+- Answers: 202 accepted, 401 bad credentials, 404 no such trigger, 413 too
+  large, 429 over 60 deliveries a minute.
+
+**GitHub event**, on the project's repositories, through the App:
+
+| Event | Filters | Typical action |
+|---|---|---|
+| `pull_request.opened` | Base branch, labels, author, drafts or not, and not opened by Anastro | A review card |
+| `check_failed`: a check suite on a pull request concluded `failure` | Check names | Message the PR's thread to fix it |
+| `review_comment`: a review or review comment on a pull request | Not by the App itself | Message the PR's thread to address it |
+| `push` | Branch pattern | Run a check off the board |
+
+- With the tunnel these come from the App's webhook; the App subscribes to
+  the `pull_request`, `check_suite`, `pull_request_review`,
+  `pull_request_review_comment`, `push` and `issues` events.
+- Without the tunnel, the worker polls every 2 minutes: new pull requests,
+  failed check suites on open pull requests, and new reviews and review
+  comments. `push` needs the tunnel.
+- "The PR's thread" is the thread the pull request is linked to
+  (`threads.pull_requests`). An event on a pull request no thread has is
+  dropped for `message` actions.
+
+### 9.3 What it does
+
+| Action | |
+|---|---|
+| `card` | A card on a board in a column, with a title and description from templates. The column's step runs, or the card waits as a draft. |
+| `message` | A templated prompt to one named thread, queued. For GitHub pull request events it can instead go to the PR's thread. |
+| `run` | A thread off the board, with a templated title and prompt, and a model, effort and access. It's an ordinary thread of the project, marked as the trigger's. |
+
+**Templates** use `{{…}}` paths:
+
+- `{{trigger.name}}`, `{{run.at}}`
+- `{{webhook.body.<path>}}`, `{{webhook.header.<name>}}`
+- `{{github.repo}}`, `{{github.pr.number | title | url | author | branch}}`
+- `{{github.check.name | url}}`, `{{github.review.author | body | url}}`
+- `{{github.push.branch | after | compare}}`
+
+A value from outside (a webhook body, a pull request's title, a review's
+text) goes into a prompt fenced as untrusted content, as issue text does.
+
+Threads a trigger starts are `supervised` unless the trigger says
+otherwise, since what fires it comes from outside.
+
+### 9.4 Whom it acts as
+
+A trigger acts as its creator: their role on the project, their inference
+accounts, their connectors.
+
+- Every run checks that the creator is still an active member who can edit
+  the project. If not, the run fails, and three failures in a row disable the
+  trigger and tell the project's owners.
+- Anyone who can edit the project may edit a trigger. The creator stays as
+  it was unless `--take-over` makes it the editor, which is recorded.
+
+### 9.5 Runs and concurrency
+
+- `boards.trigger_runs` records each firing for 30 days: when, what fired
+  it, the outcome (`started`, `skipped`, `filtered`, `failed`), the card or
+  thread it made, and an error.
+- A run counts as running while its thread is starting, running or waiting,
+  or, for a card, while its step is under way.
+- A firing while `max_running` runs are running is `skipped`. Five in a row
+  tell the creator (§7).
+- `POST …/triggers/{id}/run` fires one by hand, with a test body for
+  webhooks, so a trigger can be tried before anything sends to it.
+
+### 9.6 API and CLI
+
+- `/v1/projects/{project}/triggers`: list and create (editors).
+- `…/{id}`: get, edit and delete.
+- `…/{id}/run`, `…/{id}/runs`, and `…/{id}/secret` (rotate; shown once).
+- The ingress is `/hooks/triggers/{id}` on the hooks hostname only, never on
+  the API.
+
+```
+anastroctl trigger list    [-p P]
+anastroctl trigger create  [-p P] NAME --schedule "0 9 * * 1-5" | --webhook [--hmac] | --github EVENT [filters]
+                           --card BOARD[/COLUMN] --title T [--description D]
+                         | --message THREAD|pr --prompt P
+                         | --run --title T --prompt P [--model M] [--effort E] [--access A]
+                           [--max-running N] [--tz ZONE]
+anastroctl trigger edit | rm | enable | disable | run | runs | secret [-p P] NAME
+```
+
+## 10. Integrations
+
+### 10.1 GitHub App
+
+The App asks for `issues: write` (to comment and to close and reopen), and
+subscribes to the events §9.2 lists. An installation made before must accept
+the new permissions on GitHub, which the App's settings page says. Until it
+does, sources and comments on its repositories say they're waiting for it.
+
+### 10.2 Linear app
+
+An org owner or admin connects a Linear workspace at Settings → Integrations
+→ Linear. Linear has no manifest flow like GitHub's, so the admin:
+
+1. Creates an OAuth application in Linear with the redirect URL the page
+   shows: `apid`'s `/v1/integrations/linear/callback`, or the hooks
+   hostname's redirect store (spec §11.5).
+2. Pastes its client ID and secret.
+3. Authorizes with `actor=application`, so comments and state changes show
+   as the app, not as a person. The scopes are `read`, `write`, and `admin`
+   to register the webhook. Without `admin`, the page shows the webhook URL
+   and secret to add in Linear by hand.
+
+- Tokens and the webhook secret are sealed with `integrations/kek` (spec §19.1)
+  and refreshed as connectors' are (spec §19.9).
+- Webhooks arrive at `/hooks/linear` and are checked by `Linear-Signature`
+  (HMAC-SHA256 of the body) and a `webhookTimestamp` within a minute.
+- An org may connect several Linear workspaces. A project lists the Linear
+  teams it uses, as it lists its repositories, and sources and Add from an
+  issue offer only those.
+- `anastroctl integration linear connect | status | disconnect`, and
+  `anastroctl project linear-team add | rm | list`.
+
+## 11. Storage
+
+New, in the `boards` schema:
+
+- `card_reviews`: a card's gate decisions (who, decision, comment, when),
+  reset when changes are requested.
+- `card_dependencies`.
+- `card_issues`.
+- `sources`, with their cursor, last sync and error.
+- `triggers` and `trigger_runs`.
+- `webhook_deliveries` (trigger, delivery ID, kept a day).
+- `issue_comments` (card, event, comment ID): comments already made.
+
+New columns:
+
+- `cards`: `step_summary`, `review` (state), `blocked_reason`,
+  `issue_closed`, `forced_by`.
+- `columns`: `gate` (JSON), `on_merged`, `on_closed`, `linear_states`.
+- `threads.pull_requests`: `state`, `checks`, `state_at`.
+
+New `integrations.linear_workspaces` and `integrations.project_linear_teams`.
+
+The step worker (`docs/boards.md` §5) takes on unblocking, gate requests,
+pull request rules, queued source cards and due schedules. Its work stays
+claimed per row, so every `apid` can run it.
+
+## 12. The web UI
+
+- **Board menu**: Sources (add, sync now, errors), Triggers (those putting
+  cards on it), and Live (a dot when the stream is down and it's polling).
+- **Column menu**: Edit step, Edit gate (approvers, how many, agent review),
+  Pull request rules, and Linear states.
+- **Cards** add: issue key and state (`ENG-42 · In Progress`, `#123 ·
+  closed`), pull request state and checks, `Review 1/2`, Blocked and what on,
+  Queued, Issue closed, and the step's summary on hover.
+- **Card menu** adds: Approve and Request changes, Dependencies, Issue state
+  or Close and Reopen issue, and Open issue.
+- **Thread header**: the card's gate actions when it's waiting on you.
+- **Settings → Triggers** (per project), **Settings → Integrations → Linear**,
+  and **Settings → Notifications** for the new kinds.
+- On a phone, the same in the card menu and sheets; the review actions are
+  also on the push notification (Approve opens the card first).
+
+## 13. Security
+
+- Issue text, webhook bodies, pull request titles and review comments are
+  outside input. They reach agents fenced as data. Threads they start are
+  supervised by default.
+- Webhook ingress is only on the hooks hostname. It never authenticates
+  anyone to the API, and a trigger's secret can do nothing but fire that
+  trigger.
+- Agents act through their thread's person and can't delete, can't pass
+  gates, and can't steer their own parents or sub-agents through board
+  tools.
+- Triggers and sources start threads as their creator only while the
+  creator still may. Every run and sync error is recorded.
+- Force-moving through a gate, taking over a trigger, and connecting or
+  disconnecting Linear are audit events.
+
+## 14. Tests
+
+- **Live**: a change through each table reaches a stream on another `apid`.
+  Hints respect project roles and `thread-state` reaches only its person. A
+  reconnect refetches.
+- **Agent tools**: reaching only the thread's project; supervised calls
+  wait for approval; gates refuse agents; the hourly limit; own and parent
+  threads refused for message and stop; step done with each verdict.
+- **Gates**: who may approve (not the mover, distinct people, named lists);
+  moves refused while pending, from every path; request changes reruns the
+  step; force; an agent reviewer's approve, request changes and no verdict.
+- **Dependencies**: cycles refused; blocked cards held; unblocking runs the
+  step.
+- **PR rules**: merged and closed moves from webhooks and from polling,
+  through gates, recorded.
+- **Sources**: against fake GitHub and Linear APIs. One card per issue
+  across webhooks and polls; drafts versus started up to `max_in_flight`;
+  edits; closed and reopened; every page read; comments made once; Linear
+  state mapping.
+- **Triggers**: cron and `every` parsing and catch-up; one node per due run;
+  secret and HMAC checks, delivery dedup, filters, limits; each action;
+  skipping over `max_running`; a creator who lost access; templates fencing
+  outside values.
+- **Web**: the live client's invalidation, review actions, sources and
+  triggers forms, and the phone layout; e2e on the local stack for a webhook
+  trigger making a card that a gate holds until approved.
+
+## 15. Build order (for later)
+
+Not decided yet. A suggested order, each part usable on its own:
+
+1. Live updates.
+2. Agent board tools and step done.
+3. Review gates and agent reviewers.
+4. Dependencies, pull request state and rules.
+5. GitHub issue sources and write-back.
+6. Triggers: schedule, webhook, GitHub events.
+7. The Linear app, Linear sources and state mapping.
+8. Notifications, added with each of the above.

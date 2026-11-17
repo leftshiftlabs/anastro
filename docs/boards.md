@@ -1,6 +1,7 @@
 # Boards
 
-Status: proposed. Nothing here is built yet.
+Status: built on the `boards` branch, as described except where §9 says
+otherwise; not yet on main.
 
 A project's threads are a list today (§15.2): each person orders, pins,
 snoozes and settles them for themselves (§14.15). That works for following
@@ -14,8 +15,10 @@ a pipeline: one step plans, the next implements, the next reviews.
 
 ### Goals
 
-- Anyone who can edit a project can make boards in it, as many as they want,
-  from the web UI or `anastroctl`.
+- Boards are a mode each project chooses: off by default, turned on by its
+  owners (§2). Projects that don't want them see nothing of them.
+- Anyone who can edit a project with boards on can make boards in it, as
+  many as they want, from the web UI or `anastroctl`.
 - A board's columns and the cards in them are shared by the project's
   members, unlike the per-person thread list.
 - A card is a thread, or a draft that becomes one when it starts. A thread
@@ -49,7 +52,7 @@ a pipeline: one step plans, the next implements, the next reviews.
   unique in the project) and its columns in order. A project has none until
   someone makes one.
 - **Column.** A name (at most 40 characters, unique on the board), a place
-  among the board's columns, and optionally a step (§3).
+  among the board's columns, and optionally a step (§3). A board has 1 to 20.
 - **Card.** On one board, in one column, at a place among that column's
   cards. It has a title (one line, at most 200 characters), a description
   (Markdown, at most 64 KiB), and a thread, or none.
@@ -62,13 +65,34 @@ a pipeline: one step plans, the next implements, the next reviews.
     archived; unarchiving brings the thread back to where its card is.
   - Deleting a card or a board leaves its threads as they are.
 
+### Turning boards on
+
+Boards are off in every project until one of its owners (or an org owner or
+admin) turns them on: in the project's settings (a **Boards** switch),
+`anastroctl project boards on|off`, or `PATCH /v1/projects/{project}/settings
+{"boards": true}`. The project's `boards` field says which they are, and the
+change is an audit event (`project.boards`).
+
+While they're off:
+
+- The project shows nothing of boards: no board rows in the sidebar, no New
+  board in its menu or the palette, no Add to board in a thread's menu. A
+  board's link shows "Boards are off" with a link to the settings.
+- Every board route answers 409 with the problem type
+  `urn:anastro:problem:boards-off`, and the CLI says how to turn them on.
+- Its boards are kept as they are. Cards keep their threads, and threads keep
+  working. A step that finishes leaves its card `done`, and the step worker
+  moves it on only once boards are on again.
+
+Turning them back on brings everything back as it was.
+
 ### Who may do what
 
 The project's roles (§18.5), as for threads:
 
 | | Viewer | Editor |
 |---|---|---|
-| See boards, columns and cards | ✓ | ✓ |
+| See boards, columns and cards (when boards are on) | ✓ | ✓ |
 | Make, rename and delete boards and columns; set steps | | ✓ |
 | Add, edit, move, start and remove cards | | ✓ |
 
@@ -156,7 +180,9 @@ The prompts are a starting point, edited like any other step.
 ## 4. API
 
 Everything is under the project, so its roles decide (`x-resource` kind
-`project`), and a board, column or card of another project is a 404. Every
+`project`), and a board, column or card of another project is a 404. `{board}`
+is the board's ID or its name. Only people call them: a service account's
+key is refused (403), as for threads. Every
 route is an MCP tool for `anastroctl mcp serve` (`x-mcp`) except deletes.
 
 | Route | Role | |
@@ -230,11 +256,16 @@ create table boards.cards (
 ```
 
 A trigger on `pi.threads`' status (as `threads.queue_push` is, migration
-0099) keeps each card's step state: `running`, `waiting` or `starting` moves
-`sent` to `running`; `idle` from any other status moves `running` to `done`
-and rings `pg_notify('anastro_boards')`; `failed` and `archived` clear it.
+0099) keeps each card's step state: `running` or `waiting` moves `sent` to
+`running`; `idle` from any other status moves `running` to `done` and rings
+`pg_notify('anastro_boards')`; `failed` and `archived` clear it.
 
-Every `apid` runs a step worker (`crates/api/src/boards.rs`, like
+A draft's thread is made before the card knows it, so the trigger can miss
+the start of its first run. Starting one marks its step `running` straight
+away, and the worker's pass first sweeps: a `running` card whose thread has
+gone idle since the card last changed is `done`.
+
+Every `apid` runs a step worker (`crates/api/src/cluster/boards.rs`, like
 `push::spawn`): it listens on `anastro_boards`, also wakes every 30 s, and
 claims each `done` card with `update … set step = null where id = $1 and
 step = 'done' returning`, so only one `apid` handles each. For a column with
@@ -287,7 +318,10 @@ screen.
 
 Boards are named within a project. `--project` (`-p`, `ANASTRO_PROJECT`)
 defaults to the context's project, as for `thread`. A board is its
-name or ID; a card is its ID, a unique prefix of it, or its exact title.
+name or ID, and a column its name (case doesn't matter) or ID. A card is its
+ID, a unique start or end of it, or its exact title; `show` prints each
+card's last eight characters, since a v7 ID's first ones are the time it
+was made.
 
 ```
 anastroctl board list   [--project P]
@@ -332,12 +366,9 @@ API's answer on all of them.
 
 ## 9. Later
 
-- Cards from GitHub issues, and an issue's card moving to Done when the pull
-  request that closes it merges.
-- Live pull request and check state on cards.
-- Board tools for agents (`board_add`, `board_move`): an agent that plans
-  can file the follow-up work as drafts.
+`docs/board-automation.md` specifies the next part: live updates, board
+tools for agents, review gates, dependencies and pull request rules, GitHub
+and Linear issue sources, triggers, and notifications. Still later:
+
 - Column limits (work in progress), filters by person, model or status, and
   swimlanes by repository.
-- Pushing board changes over SSE in place of polling.
-- Scheduled cards: a draft that starts on a schedule or a webhook.
