@@ -168,6 +168,7 @@ export function ThreadHeader({
     now: new Date(),
     days,
     canFind: true,
+    boards: !!project?.boards,
     canFork: !!onFork,
     regenerating: actions.regenerating === t.id,
     shortcuts: {

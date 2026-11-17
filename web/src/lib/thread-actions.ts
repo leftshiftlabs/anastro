@@ -59,6 +59,8 @@ export type ThreadMenuState = {
   days: number | null;
   /** The thread is on screen, so find can open in it. */
   canFind: boolean;
+  /** Its project has boards on, so it can be put on one. */
+  boards?: boolean;
   shortcuts?: { pin?: string; settle?: string; find?: string; copyReference?: string };
   /** Its title is being made again. */
   regenerating?: boolean;
@@ -67,7 +69,7 @@ export type ThreadMenuState = {
 };
 
 /** The thread's menu, in T3 Code's order. */
-export function threadActionItems({ thread: t, now, days, canFind, shortcuts, regenerating, canFork }: ThreadMenuState): ThreadActionItem[] {
+export function threadActionItems({ thread: t, now, days, canFind, boards, shortcuts, regenerating, canFork }: ThreadMenuState): ThreadActionItem[] {
   const at = now.getTime();
   const archived = t.status === "archived";
   const presets: SnoozePreset[] = snoozePresets(now);
@@ -131,7 +133,7 @@ export function threadActionItems({ thread: t, now, days, canFind, shortcuts, re
       ],
     },
     ...(canFork && !archived ? [{ id: "fork" as const, label: "Fork thread" }] : []),
-    ...(archived || t.side_of || t.spawned_by ? [] : [{ id: "add-to-board" as const, label: "Add to board…" }]),
+    ...(!boards || archived || t.side_of || t.spawned_by ? [] : [{ id: "add-to-board" as const, label: "Add to board…" }]),
     ...(archived
       ? []
       : [{ id: "archive" as const, label: "Archive thread", separatorBefore: true, disabled: t.status === "running" || t.status === "waiting" }]),

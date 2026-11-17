@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import type { BoardDetail, Card } from "@/api/types";
-import { fakeApi, renderApp, signedIn, thread } from "@/test/fake-api";
+import { api as apiProject, fakeApi, ios, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const AT = "2026-11-16T00:00:00Z";
 
@@ -50,6 +50,7 @@ function setup(extra: Record<string, unknown> = {}) {
   const d = detail();
   return fakeApi({
     ...signedIn,
+    "GET /v1/projects": [{ ...apiProject, boards: true }, ios],
     "GET /v1/projects/:project/boards": (_: unknown, p: Record<string, string>) => (p.project === "p1" ? [d.board] : []),
     "GET /v1/projects/:project/boards/:board": d,
     "PATCH /v1/projects/:project/boards/:board/cards/:card": { card: d.cards[0] },
@@ -177,4 +178,31 @@ test("⌘K opens a project's boards and makes new ones", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Create board" }));
   await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards")).toHaveLength(1));
   expect(api.find("POST", "/v1/projects/p1/boards")[0].body).toEqual({ name: "Bugs", template: "simple" });
+});
+
+test("with boards off, a project shows none, and its owner turns them on in settings", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/projects/:project/boards": [detail().board],
+    "GET /v1/projects/:project/boards/:board": detail(),
+    "GET /v1/projects/:project/members": [{ user_id: "u1", name: "frank", role: "owner", created_at: AT }],
+    "GET /v1/projects/:project/repos": [],
+    "GET /v1/projects/:project/repos/available": [],
+    "PATCH /v1/projects/:project/settings": { ...apiProject, boards: true },
+  });
+  renderApp("/projects/p1/boards/b1");
+  expect(await screen.findByText("Boards are off")).toBeInTheDocument();
+  expect(api.find("GET", "/v1/projects/p1/boards/b1")).toHaveLength(0);
+  expect(screen.queryByRole("list", { name: "api-server boards" })).not.toBeInTheDocument();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "api-server actions" }));
+  expect(screen.queryByRole("menuitem", { name: "New board" })).not.toBeInTheDocument();
+  await user.keyboard("{Escape}");
+
+  fireEvent.click(screen.getByRole("link", { name: "settings" }));
+  const toggle = await screen.findByRole("switch", { name: "Boards" });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1/settings")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/projects/p1/settings")[0].body).toEqual({ boards: true });
 });

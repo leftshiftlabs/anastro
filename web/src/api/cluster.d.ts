@@ -3313,6 +3313,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/projects/{project}/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change the project's settings: turn boards on or off (docs/boards.md §2).
+         *     Turned off, its boards stay as they are, hidden, and their steps wait.
+         */
+        patch: operations["update_project_settings"];
+        trace?: never;
+    };
     "/v1/redirects/claim": {
         parameters: {
             query?: never;
@@ -6817,6 +6837,8 @@ export interface components {
             type?: string;
         };
         Project: {
+            /** @description Boards are on (docs/boards.md §2); off by default. */
+            boards?: boolean;
             /** Format: date-time */
             created_at: string;
             /** @description What the UI shows: as people typed it, or `name` when they didn't. */
@@ -6897,6 +6919,11 @@ export interface components {
             bindings: components["schemas"]["SecretBinding"][];
             needed: components["schemas"]["SecretNeed"][];
             settings: components["schemas"]["SecretSettings"];
+        };
+        /** @description What `PATCH /v1/projects/{project}/settings` changes; what's left out stays. */
+        ProjectSettings: {
+            /** @description Turn boards on or off (docs/boards.md §2). */
+            boards?: boolean | null;
         };
         /** @description A change the assistant proposes to what only its person writes (D4). */
         Proposal: {
@@ -15350,6 +15377,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Boards are off for the project */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     create_board: {
@@ -15424,6 +15460,15 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Boards are off for the project */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16575,6 +16620,39 @@ export interface operations {
             };
             /** @description The name is taken */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_project_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectSettings"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

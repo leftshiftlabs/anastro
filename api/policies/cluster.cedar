@@ -1319,6 +1319,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"update_project_notes", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("update_project_settings:project:owner")
+permit (principal, action == Action::"update_project_settings", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("update_thread:project:editor")
 permit (principal, action == Action::"update_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

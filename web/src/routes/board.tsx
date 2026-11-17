@@ -57,8 +57,9 @@ const path = (p: Path) => ({ params: { path: p } });
 
 export function BoardView({ projectId, boardId }: { projectId: string; boardId: string }) {
   const p = { project: projectId, board: boardId };
-  const query = useQuery(boardQuery(projectId, boardId));
   const project = useQuery(projectsQuery).data?.find((x) => x.id === projectId);
+  const off = project !== undefined && !project.boards;
+  const query = useQuery({ ...boardQuery(projectId, boardId), enabled: !!project?.boards });
   const qc = useQueryClient();
   const navigate = useNavigate();
   const compact = useCompact();
@@ -136,6 +137,25 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
   );
 
   const d = query.data;
+  if (off) {
+    return (
+      <>
+        <PageHeader title="Board" />
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>Boards are off</EmptyTitle>
+            <EmptyDescription>
+              {project.display_name}'s owners turn boards on in its{" "}
+              <Link to="/projects/$projectId/settings" params={{ projectId }}>
+                settings
+              </Link>
+              .
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      </>
+    );
+  }
   if (query.isPending) {
     return (
       <>

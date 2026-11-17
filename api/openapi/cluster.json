@@ -10392,6 +10392,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Boards are off for the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         },
         "x-mcp": true,
@@ -10517,6 +10527,16 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Boards are off for the project",
             "content": {
               "application/json": {
                 "schema": {
@@ -12548,6 +12568,64 @@
             }
           }
         },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/settings": {
+      "patch": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Change the project's settings: turn boards on or off (docs/boards.md §2).\nTurned off, its boards stay as they are, hidden, and their steps wait.",
+        "operationId": "update_project_settings",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
         "x-resource": {
           "kind": "project",
           "path": "project"
@@ -23575,6 +23653,10 @@
           "created_at"
         ],
         "properties": {
+          "boards": {
+            "type": "boolean",
+            "description": "Boards are on (docs/boards.md §2); off by default."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -23749,6 +23831,19 @@
           },
           "settings": {
             "$ref": "#/components/schemas/SecretSettings"
+          }
+        }
+      },
+      "ProjectSettings": {
+        "type": "object",
+        "description": "What `PATCH /v1/projects/{project}/settings` changes; what's left out stays.",
+        "properties": {
+          "boards": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Turn boards on or off (docs/boards.md §2)."
           }
         }
       },

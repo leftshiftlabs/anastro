@@ -4,7 +4,8 @@
 use anastro_api_types::Problem;
 use anastro_api_types::orgs::{
     CreateProject, CreateProjectServiceAccount, Member, NotesSettings, Project, ProjectInference,
-    ProjectInferenceSettings, ProjectNotes, RenameProject, ServiceAccount, SetProjectRole,
+    ProjectInferenceSettings, ProjectNotes, ProjectSettings, RenameProject, ServiceAccount,
+    SetProjectRole,
 };
 use anastro_db::orgs::{self, Created, Delete, Remove, Rename, SetMember};
 use axum::extract::{Path, Query, State};
@@ -26,6 +27,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(list_projects, create_project))
         .routes(routes!(one_off_project))
         .routes(routes!(get_project, rename_project, delete_project))
+        .routes(routes!(update_project_settings))
         .routes(routes!(get_project_notes, update_project_notes))
         .routes(routes!(get_project_inference, update_project_inference))
         .routes(routes!(get_machine_defaults, set_machine_defaults))
@@ -50,6 +52,7 @@ fn project_body(p: orgs::Project) -> Project {
         name,
         one_off_for: p.one_off_for,
         created_at: p.created_at,
+        boards: p.boards,
     }
 }
 
@@ -223,6 +226,36 @@ async fn rename_project(
         Rename::NotFound => {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "no such project"));
         }
+    }
+    get_project(State(state), Extension(resource)).await
+}
+
+/// Change the project's settings: turn boards on or off (docs/boards.md §2).
+/// Turned off, its boards stay as they are, hidden, and their steps wait.
+#[utoipa::path(
+    patch,
+    path = "/v1/projects/{project}/settings",
+    tag = "projects",
+    operation_id = "update_project_settings",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:owner"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = uuid::Uuid, Path)),
+    request_body = ProjectSettings,
+    responses((status = 200, body = Project), (status = 404, body = Problem))
+)]
+async fn update_project_settings(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Json(req): Json<ProjectSettings>,
+) -> Result<Json<Project>, ApiError> {
+    if let Some(on) = req.boards
+        && !orgs::set_project_boards(db(&state)?, resource.id, on, &principal.subject()).await?
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "no such project"));
     }
     get_project(State(state), Extension(resource)).await
 }

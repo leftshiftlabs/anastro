@@ -11,6 +11,7 @@ import type { AvailableRepo, Org, Project, ProjectRole } from "@/api/types";
 import { Confirm } from "@/components/confirm";
 import { MachineDefaults } from "@/components/machine-defaults";
 import { Choice, PageBody, PageHeader } from "@/components/page";
+import { notify } from "@/components/notices";
 import { SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { ErrorAlert } from "@/components/error-alert";
 import { Badge } from "@/components/ui/badge";
@@ -56,6 +57,7 @@ export function ProjectSettings({ project }: { project: Project }) {
         ) : (
           <>
             <Members org={org} project={project} owner={owner} myId={myId} />
+            <Boards project={project} owner={owner} />
             <Repositories project={project} owner={owner} />
             <ProjectSecrets org={org} project={project} />
             <MachineTokens project={project} />
@@ -64,6 +66,29 @@ export function ProjectSettings({ project }: { project: Project }) {
         )}
       </PageBody>
     </>
+  );
+}
+
+/** Boards on or off (docs/boards.md §2): owners choose, off by default. */
+function Boards({ project, owner }: { project: Project; owner: boolean }) {
+  const qc = useQueryClient();
+  const set = useMutation({
+    mutationFn: (boards: boolean) => call(api.PATCH("/v1/projects/{project}/settings", { params: { path: { project: project.id } }, body: { boards } })),
+    onSuccess: (p) => {
+      qc.setQueryData<Project[]>(["projects"], (list) => list?.map((x) => (x.id === p.id ? p : x)));
+      void qc.invalidateQueries({ queryKey: ["projects"] });
+    },
+    onError: (e) => notify(`Failed to change boards: ${errorMessage(e)}`),
+  });
+  const on = set.isPending ? !!set.variables : !!project.boards;
+  return (
+    <SettingsSection title="Boards">
+      <SettingsRow
+        title="Boards"
+        description={`Shared columns of cards for this project's work, with steps that hand cards to agents. Turned off, its boards are kept but hidden and still.${owner ? "" : " The project's owners turn them on."}`}
+        control={<Switch aria-label="Boards" checked={on} disabled={!owner || set.isPending} onCheckedChange={(v) => set.mutate(v)} />}
+      />
+    </SettingsSection>
   );
 }
 

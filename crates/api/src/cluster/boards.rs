@@ -266,12 +266,30 @@ async fn card_body(
     Ok(card_bodies(state, user, &[c]).await?.remove(0))
 }
 
-/// The project's board named by the path.
+/// The problem type of a board call in a project whose boards are off.
+pub const BOARDS_OFF: &str = "urn:anastro:problem:boards-off";
+
+/// Refuse board calls in a project whose boards are off (docs/boards.md §2).
+async fn boards_on(state: &AppState, project: Uuid) -> Result<(), ApiError> {
+    if anastro_db::orgs::project_boards(db(state)?, project).await? {
+        return Ok(());
+    }
+    Err(ApiError {
+        type_: Some(BOARDS_OFF),
+        ..ApiError::new(
+            StatusCode::CONFLICT,
+            "boards are off for this project; a project owner turns them on in its settings",
+        )
+    })
+}
+
+/// The project's board named by the path, once its boards are on.
 async fn board_of(
     state: &AppState,
     resource: &Resource,
     board: &str,
 ) -> Result<db_boards::Board, ApiError> {
+    boards_on(state, resource.id).await?;
     db_boards::find(db(state)?, resource.id, board)
         .await?
         .ok_or_else(|| not_found("board"))
@@ -416,12 +434,17 @@ fn step_error(e: ApiError) -> String {
         ("x-resource" = json!({ "kind": "project", "path": "project" })),
     ),
     params(("project" = Uuid, Path)),
-    responses((status = 200, body = Vec<Board>), (status = 404, body = Problem))
+    responses(
+        (status = 200, body = Vec<Board>),
+        (status = 404, body = Problem),
+        (status = 409, description = "Boards are off for the project", body = Problem),
+    )
 )]
 async fn list_boards(
     State(state): State<AppState>,
     Extension(resource): Extension<Resource>,
 ) -> Result<Json<Vec<Board>>, ApiError> {
+    boards_on(&state, resource.id).await?;
     let db = db(&state)?;
     let boards = db_boards::list(db, resource.id).await?;
     let ids: Vec<Uuid> = boards.iter().map(|b| b.id).collect();
@@ -458,6 +481,7 @@ async fn create_board(
     Json(req): Json<CreateBoard>,
 ) -> Result<(StatusCode, Json<BoardDetail>), ApiError> {
     let user = threads::person(&principal)?;
+    boards_on(&state, resource.id).await?;
     let name = line("a board's name", &req.name, NAME_MAX)?;
     let columns = match req.columns {
         Some(c) if c.is_empty() || c.len() > COLUMNS_MAX => {
@@ -487,7 +511,11 @@ async fn create_board(
         ("x-resource" = json!({ "kind": "project", "path": "project" })),
     ),
     params(("project" = Uuid, Path), ("board" = String, Path, description = "Its ID or name")),
-    responses((status = 200, body = BoardDetail), (status = 404, body = Problem))
+    responses(
+        (status = 200, body = BoardDetail),
+        (status = 404, body = Problem),
+        (status = 409, description = "Boards are off for the project", body = Problem),
+    )
 )]
 async fn get_board(
     State(state): State<AppState>,

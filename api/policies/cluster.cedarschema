@@ -311,7 +311,8 @@ action "add_board_card",
   "update_board_card",
   "update_board_column",
   "update_project_inference",
-  "update_project_notes" appliesTo {
+  "update_project_notes",
+  "update_project_settings" appliesTo {
   principal: [User, ServiceAccount, Node, Operator, Runner, Thread, Agents, Anonymous],
   resource: [Project],
   context: AuthContext,

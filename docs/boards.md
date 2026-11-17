@@ -16,8 +16,10 @@ a pipeline: one step plans, the next implements, the next reviews.
 
 ### Goals
 
-- Anyone who can edit a project can make boards in it, as many as they want,
-  from the web UI or `anastroctl`.
+- Boards are a mode each project chooses: off by default, turned on by its
+  owners (§2). Projects that don't want them see nothing of them.
+- Anyone who can edit a project with boards on can make boards in it, as
+  many as they want, from the web UI or `anastroctl`.
 - A board's columns and the cards in them are shared by the project's
   members, unlike the per-person thread list.
 - A card is a thread, or a draft that becomes one when it starts. A thread
@@ -64,13 +66,34 @@ a pipeline: one step plans, the next implements, the next reviews.
     archived; unarchiving brings the thread back to where its card is.
   - Deleting a card or a board leaves its threads as they are.
 
+### Turning boards on
+
+Boards are off in every project until one of its owners (or an org owner or
+admin) turns them on: in the project's settings (a **Boards** switch),
+`anastroctl project boards on|off`, or `PATCH /v1/projects/{project}/settings
+{"boards": true}`. The project's `boards` field says which they are, and the
+change is an audit event (`project.boards`).
+
+While they're off:
+
+- The project shows nothing of boards: no board rows in the sidebar, no New
+  board in its menu or the palette, no Add to board in a thread's menu. A
+  board's link shows "Boards are off" with a link to the settings.
+- Every board route answers 409 with the problem type
+  `urn:anastro:problem:boards-off`, and the CLI says how to turn them on.
+- Its boards are kept as they are. Cards keep their threads, and threads keep
+  working. A step that finishes leaves its card `done`, and the step worker
+  moves it on only once boards are on again.
+
+Turning them back on brings everything back as it was.
+
 ### Who may do what
 
 The project's roles (§18.5), as for threads:
 
 | | Viewer | Editor |
 |---|---|---|
-| See boards, columns and cards | ✓ | ✓ |
+| See boards, columns and cards (when boards are on) | ✓ | ✓ |
 | Make, rename and delete boards and columns; set steps | | ✓ |
 | Add, edit, move, start and remove cards | | ✓ |
 
@@ -190,7 +213,7 @@ route is an MCP tool for `anastroctl mcp serve` (`x-mcp`) except deletes.
 
 ## 5. Storage and the step worker
 
-Migration `0102_boards.sql`, a `boards` schema:
+Migration `0105_boards.sql`, a `boards` schema:
 
 ```sql
 create table boards.boards (

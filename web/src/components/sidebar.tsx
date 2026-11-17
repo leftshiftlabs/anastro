@@ -427,9 +427,11 @@ function ProjectFolder({ project, current, open, onOpen, children }: { project: 
                 <MenuItem onClick={() => setRenaming(project.display_name)}>
                   <PencilIcon /> Rename project
                 </MenuItem>
-                <MenuItem onClick={() => openNewBoard(project)}>
-                  <SquareKanbanIcon /> New board
-                </MenuItem>
+                {project.boards && !project.one_off_for && (
+                  <MenuItem onClick={() => openNewBoard(project)}>
+                    <SquareKanbanIcon /> New board
+                  </MenuItem>
+                )}
                 <MenuItem onClick={() => void navigate({ to: "/projects/$projectId/settings", params: { projectId: project.id } })}>
                   <Settings2Icon /> Project settings
                 </MenuItem>
@@ -720,6 +722,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
             now: new Date(),
             days,
             canFind: true,
+            boards: !!scopedProjects.find((p) => p.id === menuThreads[0].project)?.boards,
             shortcuts: { pin: shortcutLabel("thread.pin"), settle: shortcutLabel("thread.settle") },
             regenerating: actions.regenerating === menuThreads[0].id,
           })
@@ -865,7 +868,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
       <ul className="space-y-0.5">
         {projects.map((p) => (
           <ProjectFolder key={p.id} project={p} current={p.id === project?.id} open={folders[p.id] ?? true} onOpen={(o) => setFolder(p.id, o)}>
-            {(folders[p.id] ?? true) && <ProjectBoards project={p} />}
+            {(folders[p.id] ?? true) && p.boards && <ProjectBoards project={p} />}
             {threadsOf(groupOf(p.id))}
           </ProjectFolder>
         ))}

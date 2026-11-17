@@ -20,7 +20,17 @@ test("a board: made from a project's menu, drafts added and dragged, the CLI see
   await signIn(page);
   const org = await post(page, "/v1/orgs", { name: "boards" });
   const project = await post(page, "/v1/projects", { org, name: "web" });
+
+  // Off by default: no New board until an owner turns boards on.
   await page.goto(at(page, `/projects/${project}`));
+  await page.getByRole("button", { name: "web actions" }).click();
+  await expect(page.getByRole("menuitem", { name: "Project settings" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "New board" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  expect(ctl("project", "boards", "-p", project)).toContain("boards are off for web");
+  expect(() => ctl("board", "-p", project, "list")).toThrow(/anastroctl project boards on/);
+  expect(ctl("project", "boards", "-p", project, "on")).toContain("boards are on for web");
+  await page.reload();
 
   // New board, from the project's menu in the sidebar.
   await page.getByRole("button", { name: "web actions" }).click();

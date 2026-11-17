@@ -162,6 +162,16 @@ pub enum CardCmd {
 
 pub async fn run(session: &Session, org: Option<&str>, args: BoardArgs) -> anyhow::Result<()> {
     let project = crate::orgs::project_id(session, org, args.project.name(session)?).await?;
+    boards(session, project, args).await.map_err(|e| {
+        if format!("{e:#}").contains("boards are off") {
+            e.context("boards are off for this project: an owner turns them on with `anastroctl project boards on`")
+        } else {
+            e
+        }
+    })
+}
+
+async fn boards(session: &Session, project: Uuid, args: BoardArgs) -> anyhow::Result<()> {
     let base = format!("/v1/projects/{project}/boards");
     let b = Boards {
         session,

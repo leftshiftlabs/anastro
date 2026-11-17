@@ -203,7 +203,19 @@ async fn person(pool: &PgPool, name: &str) -> (Peer, Uuid) {
     (Peer(key), id)
 }
 
+/// A project with its boards on, as most of these tests want.
 async fn project(pool: &PgPool, members: &[(Uuid, &str)]) -> Uuid {
+    let p = project_off(pool, members).await;
+    sqlx::query("update auth.projects set boards = true where id = $1")
+        .bind(p)
+        .execute(pool)
+        .await
+        .unwrap();
+    p
+}
+
+/// A project as one is made: boards off.
+async fn project_off(pool: &PgPool, members: &[(Uuid, &str)]) -> Uuid {
     let (org, project) = (Uuid::now_v7(), Uuid::now_v7());
     sqlx::query("insert into auth.orgs (id, name) values ($1, $2)")
         .bind(org)
@@ -811,4 +823,153 @@ async fn drafts_start_by_hand_and_a_failed_step_still_moves_the_card(pool: PgPoo
     assert!(moved["card"].get("step").is_none());
     assert!(moved["step_error"].as_str().is_some(), "{moved}");
     assert_eq!(api.calls("submit")[0]["effort"], "high");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn boards_are_off_until_an_owner_turns_them_on(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (olive, olive_id) = person(&pool, "olive").await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project_off(&pool, &[(olive_id, "owner"), (alice_id, "editor")]).await;
+    let boards = format!("/v1/projects/{p}/boards");
+
+    let project = api
+        .ok(Method::GET, &format!("/v1/projects/{p}"), &alice, None)
+        .await;
+    assert_eq!(project["boards"], false);
+    let (status, body) = api
+        .call(
+            Method::POST,
+            &boards,
+            &alice,
+            Some(json!({ "name": "Work" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["type"], "urn:anastro:problem:boards-off");
+    assert_eq!(
+        api.call(Method::GET, &boards, &alice, None).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // Editors can't turn them on; owners can.
+    let settings = format!("/v1/projects/{p}/settings");
+    assert_eq!(
+        api.call(
+            Method::PATCH,
+            &settings,
+            &alice,
+            Some(json!({ "boards": true }))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let on = api
+        .ok(
+            Method::PATCH,
+            &settings,
+            &olive,
+            Some(json!({ "boards": true })),
+        )
+        .await;
+    assert_eq!(on["boards"], true);
+    let made = api
+        .ok(
+            Method::POST,
+            &boards,
+            &alice,
+            Some(json!({ "name": "Work" })),
+        )
+        .await;
+    let board = format!("{boards}/{}", made["board"]["id"].as_str().unwrap());
+
+    // Off again: hidden and still, and back as they were when turned on.
+    let card = api
+        .ok(
+            Method::POST,
+            &format!("{board}/cards"),
+            &alice,
+            Some(json!({ "title": "Keep me" })),
+        )
+        .await;
+    api.ok(
+        Method::PATCH,
+        &settings,
+        &olive,
+        Some(json!({ "boards": false })),
+    )
+    .await;
+    assert_eq!(
+        api.call(Method::GET, &board, &alice, None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        api.call(
+            Method::DELETE,
+            &format!("{board}/cards/{}", card["card"]["id"].as_str().unwrap()),
+            &alice,
+            None
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    api.ok(
+        Method::PATCH,
+        &settings,
+        &olive,
+        Some(json!({ "boards": true })),
+    )
+    .await;
+    let back = api.ok(Method::GET, &board, &alice, None).await;
+    assert_eq!(back["cards"][0]["title"], "Keep me");
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn finished_steps_wait_while_boards_are_off(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project(&pool, &[(alice_id, "editor")]).await;
+    let b = api
+        .ok(
+            Method::POST,
+            &format!("/v1/projects/{p}/boards"),
+            &alice,
+            Some(json!({ "name": "Pipeline", "template": "pipeline" })),
+        )
+        .await;
+    let base = format!(
+        "/v1/projects/{p}/boards/{}",
+        b["board"]["id"].as_str().unwrap()
+    );
+    let plan = column(&b, "Plan").to_owned();
+    let build = column(&b, "Build").to_owned();
+    let moved = api
+        .ok(
+            Method::POST,
+            &format!("{base}/cards"),
+            &alice,
+            Some(json!({ "title": "Dark mode", "column": plan })),
+        )
+        .await;
+    let id = moved["card"]["id"].as_str().unwrap().to_owned();
+    let thread = moved["card"]["thread"]["id"].as_str().unwrap().to_owned();
+    api.run(&thread, "running").await;
+    api.run(&thread, "idle").await;
+
+    let set = |on: bool| {
+        sqlx::query("update auth.projects set boards = $2 where id = $1")
+            .bind(p)
+            .bind(on)
+            .execute(&pool)
+    };
+    set(false).await.unwrap();
+    advance_done(&api.state).await.unwrap();
+    set(true).await.unwrap();
+    let now = card(&api, &base, &alice, &id).await;
+    assert_eq!(now["column"], json!(plan));
+    assert_eq!(now["step"], "done");
+    advance_done(&api.state).await.unwrap();
+    assert_eq!(card(&api, &base, &alice, &id).await["column"], json!(build));
 }

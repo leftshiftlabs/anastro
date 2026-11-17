@@ -198,6 +198,14 @@ pub enum ProjectCmd {
         #[command(subcommand)]
         cmd: Option<crate::notes::NotesCmd>,
     },
+    /// Turn the project's boards on or off (docs/boards.md §2), or say which
+    /// they are. Owners turn them on; they're off by default.
+    Boards {
+        #[command(flatten)]
+        project: ProjectScope,
+        #[arg(value_enum)]
+        to: Option<crate::notes::OnOff>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -616,11 +624,38 @@ pub async fn project_cmd(
         ProjectCmd::Secret { project, cmd } => {
             return crate::integrations::secrets(session, flag, project.name(session)?, cmd).await;
         }
+        ProjectCmd::Boards { project, to } => {
+            let id = project_id(session, flag, project.name(session)?).await?;
+            let path = format!("/v1/projects/{id}");
+            let p: Project = match to {
+                None => session.call(None, Method::GET, &path, None).await?,
+                Some(to) => {
+                    let on = matches!(to, crate::notes::OnOff::On);
+                    session
+                        .call(
+                            None,
+                            Method::PATCH,
+                            &format!("{path}/settings"),
+                            Some(&serde_json::json!({ "boards": on })),
+                        )
+                        .await?
+                }
+            };
+            println!(
+                "boards are {} for {}",
+                if p.boards { "on" } else { "off" },
+                p.display_name
+            );
+            return Ok(());
+        }
         _ => {}
     }
     let org = org(session, flag).await?;
     match cmd {
-        ProjectCmd::Repo { .. } | ProjectCmd::Notes { .. } | ProjectCmd::Secret { .. } => {
+        ProjectCmd::Repo { .. }
+        | ProjectCmd::Notes { .. }
+        | ProjectCmd::Secret { .. }
+        | ProjectCmd::Boards { .. } => {
             unreachable!()
         }
         ProjectCmd::MachineDefaults {

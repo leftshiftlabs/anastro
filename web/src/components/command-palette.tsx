@@ -121,7 +121,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
   const [views, setViews] = useState<string[]>(initial ? [initial] : []);
 
   const lists = useQueries({ queries: projects.map((p) => threadsQuery(p.id)) });
-  const boards = useQuery({ ...boardsQuery(project?.id ?? ""), enabled: !!project && !project.one_off_for });
+  const boards = useQuery({ ...boardsQuery(project?.id ?? ""), enabled: !!project && !project.one_off_for && !!project.boards });
   const projectName = new Map(projects.map((p) => [p.id, p.display_name]));
   const threads = lists
     .flatMap((l) => l.data ?? [])
@@ -253,7 +253,7 @@ function Palette({ initial, close }: { initial?: string; close(): void }) {
       icon: <FolderPlusIcon className={ICON} />,
       run: openAddProject,
     },
-    ...(project && !project.one_off_for
+    ...(project && !project.one_off_for && project.boards
       ? [
           {
             kind: "action" as const,

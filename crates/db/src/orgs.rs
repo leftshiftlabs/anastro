@@ -46,6 +46,8 @@ pub struct Project {
     pub display_name: Option<String>,
     pub one_off_for: Option<Uuid>,
     pub created_at: OffsetDateTime,
+    /// Boards are on (docs/boards.md §2).
+    pub boards: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -509,7 +511,7 @@ pub async fn create_project(
     let project: Option<Project> = sqlx::query_as(
         "insert into auth.projects (id, org_id, name, display_name) values ($1, $2, $3, $4) \
          on conflict (org_id, name) do nothing \
-         returning id, org_id, name, display_name, one_off_for, created_at",
+         returning id, org_id, name, display_name, one_off_for, created_at, boards",
     )
     .bind(Uuid::now_v7())
     .bind(org)
@@ -554,7 +556,7 @@ pub async fn one_off_project(
     let created: Option<Project> = sqlx::query_as(
         "insert into auth.projects (id, org_id, name, one_off_for) values ($1, $2, $3, $4) \
          on conflict (org_id, one_off_for) do nothing \
-         returning id, org_id, name, display_name, one_off_for, created_at",
+         returning id, org_id, name, display_name, one_off_for, created_at, boards",
     )
     .bind(id)
     .bind(org)
@@ -575,7 +577,7 @@ pub async fn one_off_project(
         }
         None => {
             sqlx::query_as(
-                "select id, org_id, name, display_name, one_off_for, created_at \
+                "select id, org_id, name, display_name, one_off_for, created_at, boards \
                  from auth.projects where org_id = $1 and one_off_for = $2",
             )
             .bind(org)
@@ -599,7 +601,7 @@ pub async fn one_off_project(
 pub async fn get_project(db: &Db, id: Uuid) -> Result<Option<Project>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select id, org_id, name, display_name, one_off_for, created_at from auth.projects \
+        "select id, org_id, name, display_name, one_off_for, created_at, boards from auth.projects \
          where id = $1",
     )
     .bind(id)
@@ -629,7 +631,7 @@ pub async fn visible_projects(
     match viewer {
         Viewer::User(user) => {
             sqlx::query_as(
-                "select p.id, p.org_id, p.name, p.display_name, p.one_off_for, p.created_at from auth.projects p \
+                "select p.id, p.org_id, p.name, p.display_name, p.one_off_for, p.created_at, p.boards from auth.projects p \
                  where ($2::uuid is null or p.org_id = $2) and (\
                    exists (select 1 from auth.project_members pm where pm.project_id = p.id and pm.user_id = $1) \
                    or exists (select 1 from auth.org_members om where om.org_id = p.org_id and om.user_id = $1 \
@@ -651,7 +653,7 @@ pub async fn visible_projects(
             }
             let all = project.is_none() && matches!(role, "owner" | "admin");
             sqlx::query_as(
-                "select p.id, p.org_id, p.name, p.display_name, p.one_off_for, p.created_at from auth.projects p \
+                "select p.id, p.org_id, p.name, p.display_name, p.one_off_for, p.created_at, p.boards from auth.projects p \
                  where p.org_id = $1 and ($2 or p.id = $3) order by p.name",
             )
             .bind(sa_org)
@@ -699,6 +701,47 @@ pub async fn rename_project(
     .await?;
     tx.commit().await?;
     Ok(Rename::Renamed)
+}
+
+/// Turn a project's boards on or off (docs/boards.md §2). False if there's no such project.
+pub async fn set_project_boards(
+    db: &Db,
+    project: Uuid,
+    on: bool,
+    by: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    let org: Option<Uuid> =
+        sqlx::query_scalar("update auth.projects set boards = $2 where id = $1 returning org_id")
+            .bind(project)
+            .bind(on)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(org) = org else {
+        return Ok(false);
+    };
+    emit_event(
+        &mut *tx,
+        "project.boards",
+        &format!("project:{project}"),
+        json!({ "org": org, "project": project, "on": on, "by": by }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Whether a project's boards are on.
+pub async fn project_boards(db: &Db, project: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    Ok(
+        sqlx::query_scalar::<_, bool>("select boards from auth.projects where id = $1")
+            .bind(project)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 pub async fn delete_project(db: &Db, project: Uuid, by: &str) -> Result<Delete, sqlx::Error> {

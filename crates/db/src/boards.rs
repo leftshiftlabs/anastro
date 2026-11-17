@@ -715,7 +715,9 @@ pub async fn delete_card(db: &Db, board: Uuid, card: Uuid) -> Result<bool, sqlx:
 pub async fn done_steps(db: &Db, limit: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     let mut conn = db.read().await?;
     let rows: Vec<(Uuid,)> = sqlx::query_as(
-        "select id from boards.cards where step = 'done' order by updated_at limit $1",
+        "select c.id from boards.cards c join boards.boards b on b.id = c.board_id \
+         join auth.projects p on p.id = b.project_id and p.boards \
+         where c.step = 'done' order by c.updated_at limit $1",
     )
     .bind(limit)
     .fetch_all(&mut *conn)
