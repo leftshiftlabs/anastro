@@ -2877,13 +2877,24 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
             .bind(assistant)
             .fetch_one(&mut *tx)
             .await?;
+        // A burst of events comes due over a few seconds, each its window
+        // after it arrived: a run woken by one takes those due within one
+        // more window too, so it wakes once for them all. Rows that skip the
+        // window (watches, timers, `high` ones) still run on what they
+        // carry, and rows held for longer (a nudge, quiet hours, tomorrow's
+        // budget) stay held.
         let rows = sqlx::query(
-            "select id, source, subject, payload, attempts, urgency from assistant.inbox \
-             where assistant_id = $1 and status = 'pending' and available_at <= now() \
+            "select id, source, subject, payload, attempts, urgency from assistant.inbox i \
+             where assistant_id = $1 and status = 'pending' and (available_at <= now() or ( \
+               source in ('thread', 'github') and urgency = 'normal' \
+               and available_at <= now() + make_interval(secs => $3) \
+               and exists (select from assistant.inbox d where d.assistant_id = $1 and d.status = 'pending' \
+                 and d.available_at <= now() and d.source in ('thread', 'github') and d.urgency = 'normal'))) \
              order by id limit $2 for update",
         )
         .bind(assistant)
         .bind(BATCH)
+        .bind(a.batch_window_secs as f64)
         .fetch_all(&mut *tx)
         .await?;
         // Re-authorize (§3.3): the person, then each row's subject.

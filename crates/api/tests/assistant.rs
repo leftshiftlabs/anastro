@@ -1815,3 +1815,65 @@ async fn notices_name_their_memory_reviews_undo_and_an_account_pins(pool: PgPool
         .await;
     assert!(a["account"].is_null());
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn a_burst_that_comes_due_over_seconds_wakes_one_run(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, project) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let (_, a) = api.call(Method::POST, &path, &alice, Some(json!({}))).await;
+    let home = a["home_thread"].as_str().unwrap().to_owned();
+    api.call(
+        Method::PATCH,
+        &path,
+        &alice,
+        Some(json!({ "projects": [project], "batch_window_secs": 30, "nudge_after_secs": 600 })),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for title in ["First", "Second", "Waits on her"] {
+        let (_, t) = api
+            .call(
+                Method::POST,
+                "/v1/threads",
+                &alice,
+                Some(json!({ "project": project, "title": title, "message": "go" })),
+            )
+            .await;
+        ids.push(t["thread"]["id"].as_str().unwrap().to_owned());
+    }
+    api.set_status(&ids[0], "idle").await;
+    api.set_status(&ids[1], "idle").await;
+    api.set_status(&ids[2], "waiting").await;
+    api.sweep().await;
+    // The first came due; the second arrived a few seconds after it.
+    for (thread, secs) in [(&ids[0], -1), (&ids[1], 5)] {
+        sqlx::query(
+            "update assistant.inbox set available_at = now() + make_interval(secs => $2) \
+             where subject = 'thread:' || $1",
+        )
+        .bind(thread)
+        .bind(f64::from(secs))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    api.sweep().await;
+    let runs = run_threads(&pool, &home).await;
+    assert_eq!(runs.len(), 1, "one run for the burst");
+    let statuses: Vec<(String, String)> =
+        sqlx::query_as("select subject, status from assistant.inbox order by id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        statuses,
+        vec![
+            (format!("thread:{}", ids[0]), "done".into()),
+            (format!("thread:{}", ids[1]), "done".into()),
+            // Waiting on its person is held for the nudge, not pulled in.
+            (format!("thread:{}", ids[2]), "pending".into()),
+        ]
+    );
+}
