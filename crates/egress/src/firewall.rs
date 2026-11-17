@@ -18,6 +18,8 @@ use crate::osv::{Ecosystem, Osv, Report};
 use crate::{npm, pypi};
 
 #[derive(Debug, Clone, clap::Args)]
+// Flattened into the proxy's `Args`: a group of the same name would clash.
+#[group(id = "FirewallArgs")]
 pub struct Args {
     /// `[machines.package_firewall] cooldown`: versions published less than
     /// this long ago are left out of metadata. `0s`: no cooldown.
