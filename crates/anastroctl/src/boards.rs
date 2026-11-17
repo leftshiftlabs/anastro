@@ -115,6 +115,29 @@ pub enum ColumnCmd {
         #[arg(long, value_enum)]
         advance: Option<Advance>,
     },
+    /// Set or remove a column's gate: its cards stay until approved.
+    Gate {
+        board: String,
+        column: String,
+        /// Who may approve, by name, comma-separated; any editor without it.
+        #[arg(long, value_delimiter = ',')]
+        approvers: Vec<String>,
+        /// How many approvals it takes (default 1).
+        #[arg(long)]
+        required: Option<u32>,
+        /// An agent review that runs first, with this prompt.
+        #[arg(long, conflicts_with = "agent_prompt_file")]
+        agent_prompt: Option<String>,
+        #[arg(long)]
+        agent_prompt_file: Option<PathBuf>,
+        #[arg(long)]
+        agent_model: Option<String>,
+        #[arg(long)]
+        agent_effort: Option<String>,
+        /// Remove the gate.
+        #[arg(long, conflicts_with_all = ["approvers", "required", "agent_prompt", "agent_prompt_file"])]
+        off: bool,
+    },
     /// Delete an empty column.
     #[command(alias = "delete")]
     Rm { board: String, column: String },
@@ -144,6 +167,25 @@ pub enum CardCmd {
         column: String,
         #[arg(long)]
         position: Option<i32>,
+        /// Past a gate it isn't approved at: project owners only, recorded.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Approve a card at its column's gate, or ask for changes.
+    Review {
+        board: String,
+        card: String,
+        #[arg(
+            long,
+            conflicts_with = "request_changes",
+            required_unless_present = "request_changes"
+        )]
+        approve: bool,
+        /// With `-m`: what should change, sent to the card's thread.
+        #[arg(long, requires = "message")]
+        request_changes: bool,
+        #[arg(short, long)]
+        message: Option<String>,
     },
     /// Start a draft's thread.
     Start { board: String, card: String },
@@ -243,6 +285,11 @@ struct Boards<'a> {
 }
 
 impl Boards<'_> {
+    /// `/v1/projects/{project}`.
+    fn project(&self) -> &str {
+        self.base.trim_end_matches("/boards")
+    }
+
     /// A board's ID, by its ID or name.
     async fn id(&self, key: &str) -> anyhow::Result<Uuid> {
         if let Ok(id) = key.parse() {
@@ -285,6 +332,21 @@ impl Boards<'_> {
                 }
                 format!("  [{}]", tags.join(", "))
             });
+            let gate = c.gate.as_ref().map_or(String::new(), |g| {
+                let mut tags = vec![format!(
+                    "gate: {} approval{}",
+                    g.required,
+                    if g.required == 1 { "" } else { "s" }
+                )];
+                if g.approvers.is_some() {
+                    tags.push("named approvers".into());
+                }
+                if g.agent.is_some() {
+                    tags.push("agent review first".into());
+                }
+                format!("  [{}]", tags.join(", "))
+            });
+            let step = format!("{step}{gate}");
             println!("\n{} ({}){step}", c.name, c.cards);
             for k in d.cards.iter().filter(|k| k.column == c.id) {
                 println!("  {}", card_line(k));
@@ -404,6 +466,72 @@ impl Boards<'_> {
                     .await?;
                 self.show(&d)
             }
+            ColumnCmd::Gate {
+                board,
+                column,
+                approvers,
+                required,
+                agent_prompt,
+                agent_prompt_file,
+                agent_model,
+                agent_effort,
+                off,
+            } => {
+                let d = self.detail(&board).await?;
+                let col = column_of(&d, &column)?;
+                let gate = if off {
+                    Value::Null
+                } else {
+                    let mut g = json!({ "required": required.unwrap_or(1) });
+                    if !approvers.is_empty() {
+                        let members: Vec<Value> = self
+                            .session
+                            .call(
+                                None,
+                                Method::GET,
+                                &format!("{}/members", self.project()),
+                                None,
+                            )
+                            .await?;
+                        let mut ids = Vec::new();
+                        for name in &approvers {
+                            let m = members
+                                .iter()
+                                .find(|m| {
+                                    m["name"]
+                                        .as_str()
+                                        .is_some_and(|n| n.eq_ignore_ascii_case(name.trim()))
+                                })
+                                .with_context(|| format!("no member {name:?} of the project"))?;
+                            ids.push(m["user_id"].clone());
+                        }
+                        g["approvers"] = json!(ids);
+                    }
+                    let prompt = match agent_prompt_file {
+                        Some(f) => Some(
+                            std::fs::read_to_string(&f)
+                                .with_context(|| format!("reading {}", f.display()))?,
+                        ),
+                        None => agent_prompt,
+                    };
+                    if let Some(p) = prompt {
+                        g["agent"] = strip_nulls(
+                            json!({ "prompt": p, "model": agent_model, "effort": agent_effort }),
+                        );
+                    }
+                    g
+                };
+                let d: BoardDetail = self
+                    .session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("{}/{}/columns/{col}", self.base, d.board.id),
+                        Some(&json!({ "gate": gate })),
+                    )
+                    .await?;
+                self.show(&d)
+            }
             ColumnCmd::Rm { board, column } => {
                 let d = self.detail(&board).await?;
                 let col = column_of(&d, &column)?;
@@ -462,17 +590,47 @@ impl Boards<'_> {
                 card,
                 column,
                 position,
+                force,
             } => {
                 let d = self.detail(&board).await?;
                 let k = card_of(&d, &card)?;
                 let col = column_of(&d, &column)?;
+                let mut body = strip_nulls(json!({ "column": col, "position": position }));
+                if force {
+                    body["force"] = json!(true);
+                }
                 let c: CardChanged = self
                     .session
                     .call(
                         None,
                         Method::PATCH,
                         &format!("{}/{}/cards/{k}", self.base, d.board.id),
-                        Some(&strip_nulls(json!({ "column": col, "position": position }))),
+                        Some(&body),
+                    )
+                    .await?;
+                self.changed(&c)
+            }
+            CardCmd::Review {
+                board,
+                card,
+                approve,
+                request_changes: _,
+                message,
+            } => {
+                let d = self.detail(&board).await?;
+                let k = card_of(&d, &card)?;
+                let decision = if approve {
+                    "approve"
+                } else {
+                    "request_changes"
+                };
+                let c: CardChanged = self
+                    .session
+                    .call(
+                        None,
+                        Method::POST,
+                        &format!("{}/{}/cards/{k}/review", self.base, d.board.id),
+                        Some(&json!({ "decision": decision, "comment": message.unwrap_or_default() })),
                     )
                     .await?;
                 self.changed(&c)
@@ -604,6 +762,15 @@ fn card_line(c: &Card) -> String {
     }
     if c.blocked.is_some() {
         tags.push("blocked".into());
+    }
+    if let Some(r) = &c.review {
+        use anastro_api_types::boards::ReviewState;
+        tags.push(match r.state {
+            ReviewState::Agent => "agent reviewing".into(),
+            ReviewState::Pending => format!("review {}/{}", r.approvals, r.required),
+            ReviewState::Approved => "approved".into(),
+            ReviewState::ChangesRequested => "changes requested".into(),
+        });
     }
     for p in &c.pull_requests {
         tags.push(format!("{}#{}", p.repo, p.number));

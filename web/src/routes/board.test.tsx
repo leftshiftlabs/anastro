@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import type { BoardDetail, Card } from "@/api/types";
-import { api as apiProject, fakeApi, ios, renderApp, signedIn, thread } from "@/test/fake-api";
+import { api as apiProject, FakeEventSource, fakeApi, ios, renderApp, signedIn, thread } from "@/test/fake-api";
 
 const AT = "2026-11-16T00:00:00Z";
 
@@ -90,6 +90,59 @@ test("a card shows what its agent said: blocked and why, or the step's summary",
   expect(blocked).toHaveTextContent("The repo needs a token I don't have.");
   const planned = screen.getByRole("article", { name: "Fix flaky auth test" });
   expect(within(planned).getByTitle("Planned: three steps.")).toBeInTheDocument();
+});
+
+test("a column's gate is set from its menu, and its cards show where review stands", async () => {
+  const d = detail();
+  d.board.columns[2] = { ...d.board.columns[2]!, gate: { required: 2 } };
+  d.cards.push(
+    card({ id: "k3", column: "c3", title: "Write the docs", review: { state: "pending", approvals: 1, required: 2, waiting_on: ["any editor"], can_decide: true, can_force: false, decisions: [] } }),
+  );
+  const api = setup({
+    "GET /v1/projects/:project/boards/:board": d,
+    "GET /v1/projects/:project/members": [
+      { user_id: "u1", name: "frank", role: "owner", created_at: AT },
+      { user_id: "u2", name: "sam", role: "editor", created_at: AT },
+      { user_id: "u3", name: "vic", role: "viewer", created_at: AT },
+    ],
+    "PATCH /v1/projects/:project/boards/:board/columns/:column": d,
+    "POST /v1/projects/:project/boards/:board/cards/:card/review": { card: d.cards[2] },
+  });
+  renderApp("/projects/p1/boards/b1");
+  const done = await screen.findByRole("listitem", { name: "Done" });
+  expect(within(done).getByTitle("Gate: 2 approvals from any editor")).toBeInTheDocument();
+  const docs = within(done).getByRole("article", { name: "Write the docs" });
+  expect(within(docs).getByText("Review 1/2")).toBeInTheDocument();
+
+  // Approve, and Request changes with a comment, from the card's menu.
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Write the docs actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Approve" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k3/review")).toHaveLength(1));
+  expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k3/review")[0].body).toEqual({ decision: "approve", comment: "" });
+  await user.click(screen.getByRole("button", { name: "Write the docs actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Request changes…" }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "What should change" }), { target: { value: "Cover the CLI too." } });
+  fireEvent.click(screen.getByRole("button", { name: "Request changes" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k3/review")).toHaveLength(2));
+  expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k3/review")[1].body).toEqual({ decision: "request_changes", comment: "Cover the CLI too." });
+
+  // The Plan column gets a gate of named approvers, after an agent review.
+  await user.click(screen.getByRole("button", { name: "Plan actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Add gate" }));
+  const dialog = await screen.findByRole("dialog", { name: "Plan gate" });
+  await user.click(within(dialog).getByRole("combobox", { name: "Approvers" }));
+  await user.click(await screen.findByRole("option", { name: "These people" }));
+  const people = await within(dialog).findByRole("list", { name: "Approvers" });
+  expect(within(people).queryByText("vic")).not.toBeInTheDocument();
+  fireEvent.click(within(people).getByRole("checkbox", { name: "sam" }));
+  fireEvent.click(within(dialog).getByRole("switch", { name: "Agent review first" }));
+  fireEvent.change(within(dialog).getByRole("textbox", { name: "Review prompt" }), { target: { value: "Check the plan is complete." } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save gate" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")[0].body).toEqual({
+    gate: { required: 1, approvers: ["u2"], agent: { prompt: "Check the plan is complete." } },
+  });
 });
 
 test("Move to moves a card, and says when the column's step wasn't sent", async () => {
@@ -218,4 +271,27 @@ test("with boards off, a project shows none, and its owner turns them on in sett
   fireEvent.click(toggle);
   await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1/settings")).toHaveLength(1));
   expect(api.find("PATCH", "/v1/projects/p1/settings")[0].body).toEqual({ boards: true });
+});
+
+test("a thread whose card waits on you has Approve in its header", async () => {
+  vi.stubGlobal("EventSource", FakeEventSource);
+  const waiting = card({
+    id: "k2",
+    column: "c3",
+    title: "Fix flaky auth test",
+    thread: thread().thread,
+    review: { state: "pending", approvals: 0, required: 1, waiting_on: ["any editor"], can_decide: true, can_force: false, decisions: [] },
+  });
+  const api = setup({
+    "GET /v1/threads": [thread().thread],
+    "GET /v1/threads/:id": thread(),
+    "GET /v1/threads/:id/entries": { entries: [] },
+    "GET /v1/threads/:id/cards": [{ board: "b1", board_name: "Release", column_name: "Done", card: waiting }],
+    "POST /v1/projects/:project/boards/:board/cards/:card/review": { card: waiting },
+  });
+  renderApp("/projects/p1/threads/t1");
+  const gate = await screen.findByRole("group", { name: "Review at Done" });
+  expect(within(gate).getByText("Review 0/1")).toBeInTheDocument();
+  fireEvent.click(within(gate).getByRole("button", { name: /Approve/ }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k2/review")).toHaveLength(1));
 });

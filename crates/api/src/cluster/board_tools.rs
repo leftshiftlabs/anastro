@@ -8,7 +8,8 @@
 use anastro_api_types::Problem;
 use anastro_api_types::boards::{
     AgentAddCard, AgentBoards, AgentEditCard, AgentMessage, AgentMoveCard, BoardDetail, Card,
-    CardChanged, CardMessage, CardRead, StepDone, StepDoneResult, StepVerdict, ThreadCard,
+    CardChanged, CardMessage, CardRead, ReviewCard, ReviewChoice, StepDone, StepDoneResult,
+    StepVerdict, ThreadCard,
 };
 use anastro_api_types::threads::SteerMode;
 use anastro_db::boards::{self as db_boards, Added};
@@ -23,9 +24,10 @@ use uuid::Uuid;
 
 use super::boards::{
     TITLE_MAX, bad, board_body, boards_on, card_bodies, card_body, conflict, description, detail,
-    line, move_to, not_found, run_step, start_draft, step_error, step_state,
+    entered, line, move_to, not_found, start_draft, step_error, step_state,
 };
 use super::db;
+use super::gates::{self, Decider};
 use super::threads::{self, Message};
 use crate::auth::Principal;
 use crate::{ApiError, AppState};
@@ -297,15 +299,14 @@ async fn agent_add_card(
         Added::Added(c) => *c,
         Added::OnBoard(_) | Added::NotFound => return Err(not_found("board")),
     };
-    let step_error = if column.prompt.is_some() {
-        run_step(&state, project, &card, &column, user).await
-    } else if req.start {
-        start_draft(&state, project, &card, &column, user).await
+    let step_error = if column.prompt.is_none() && req.start {
+        start_draft(&state, project, &card, &column, user)
+            .await
+            .err()
+            .map(step_error)
     } else {
-        Ok(())
-    }
-    .err()
-    .map(step_error);
+        entered(&state, project, &card, &column, user).await
+    };
     Ok((
         StatusCode::CREATED,
         Json(CardChanged {
@@ -392,7 +393,7 @@ async fn agent_move_card(
     let c = card_of(&state, project, &key).await?;
     let column = column_of(&state, c.board_id, &req.column).await?;
     write(&state, id).await?;
-    let (_, step_error) = move_to(&state, project, &c, column.id, req.position, user).await?;
+    let (_, step_error) = move_to(&state, project, &c, column.id, req.position, user, None).await?;
     Ok(Json(CardChanged {
         card: card_body(&state, user, c.board_id, c.id).await?,
         step_error,
@@ -673,9 +674,37 @@ async fn agent_step_done(
             db_boards::step_blocked(db, id, summary).await?
         }
         StepVerdict::Approve | StepVerdict::RequestChanges => {
-            return Err(conflict(
-                "approve and request_changes are a gate reviewer's verdicts, and this thread isn't reviewing a card",
-            ));
+            let reviewing = db_boards::reviewing(db, id).await?;
+            if reviewing.is_empty() {
+                return Err(conflict(
+                    "approve and request_changes are a gate reviewer's verdicts, and this thread isn't reviewing a card",
+                ));
+            }
+            let decision = if req.verdict == StepVerdict::Approve {
+                ReviewChoice::Approve
+            } else {
+                ReviewChoice::RequestChanges
+            };
+            let mut out = Vec::new();
+            for c in reviewing {
+                let project = db_boards::project_of(db, c.board_id)
+                    .await?
+                    .ok_or_else(|| not_found("board"))?;
+                out.push(
+                    gates::decide(
+                        &state,
+                        project,
+                        &c,
+                        Decider::Agent(id),
+                        ReviewCard {
+                            decision,
+                            comment: summary.to_owned(),
+                        },
+                    )
+                    .await?,
+                );
+            }
+            out
         }
     };
     if cards.is_empty() {

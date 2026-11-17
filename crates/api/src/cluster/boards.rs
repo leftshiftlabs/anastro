@@ -9,8 +9,8 @@ use std::time::Duration;
 use anastro_api_types::Problem;
 use anastro_api_types::boards::{
     AddCard, AddColumn, Advance, Board, BoardColumn, BoardDetail, BoardTemplate, Card, CardChanged,
-    CardPullRequest, CreateBoard, NewColumn, RenameBoard, Step, StepState, UpdateCard,
-    UpdateColumn,
+    CardPullRequest, CreateBoard, NewColumn, RenameBoard, ReviewCard, Step, StepState,
+    ThreadBoardCard, UpdateCard, UpdateColumn,
 };
 use anastro_api_types::threads::{CreateThread, SteerMode, ThreadAccess};
 use anastro_db::boards::{self as db_boards, Added, Changed, Created, Removed};
@@ -35,6 +35,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(add_card))
         .routes(routes!(update_card, delete_card))
         .routes(routes!(start_card))
+        .routes(routes!(review_card))
+        .routes(routes!(thread_board_cards))
 }
 
 const NAME_MAX: usize = 80;
@@ -176,6 +178,7 @@ fn column_body(c: &db_boards::Column) -> BoardColumn {
                 Advance::Manual
             },
         }),
+        gate: super::gates::gate_of(c),
     }
 }
 
@@ -227,6 +230,7 @@ pub(super) async fn card_bodies(
             found.insert(t.id, body);
         }
     }
+    let mut reviews = super::gates::review_bodies(state, user, cards).await?;
     let mut pulls: HashMap<Uuid, Vec<CardPullRequest>> = HashMap::new();
     for (thread, repo, number) in db_boards::pull_requests(db, &ids).await? {
         pulls
@@ -248,6 +252,7 @@ pub(super) async fn card_bodies(
                 .thread_id
                 .and_then(|t| pulls.remove(&t))
                 .unwrap_or_default(),
+            review: reviews.remove(&c.id),
             step_summary: c.step_summary.clone(),
             blocked: c.blocked_reason.clone(),
             created_at: c.created_at,
@@ -423,6 +428,9 @@ pub(super) async fn run_step(
 /// running that column's step when it's another column: the card as it is
 /// now, and why its step couldn't be sent. Every move goes through here:
 /// people's, agents' and the step worker's.
+/// A gated column holds its cards until they're approved (`force`, a
+/// project owner, passes it, recorded); a gated column without a step asks
+/// for review as a card enters it.
 pub(super) async fn move_to(
     state: &AppState,
     project: Uuid,
@@ -430,8 +438,12 @@ pub(super) async fn move_to(
     to: Uuid,
     position: Option<i32>,
     user: Uuid,
+    force: Option<Uuid>,
 ) -> Result<(db_boards::Card, Option<String>), ApiError> {
     let db = db(state)?;
+    if to != card.column_id {
+        super::gates::hold(state, project, card, force).await?;
+    }
     let moved = db_boards::move_card(db, card.board_id, card.id, to, position, user)
         .await?
         .ok_or_else(|| not_found("column"))?;
@@ -441,11 +453,31 @@ pub(super) async fn move_to(
     let column = db_boards::column(db, card.board_id, to)
         .await?
         .ok_or_else(|| not_found("column"))?;
-    let err = run_step(state, project, &moved, &column, user)
-        .await
-        .err()
-        .map(step_error);
+    let err = entered(state, project, &moved, &column, user).await;
     Ok((moved, err))
+}
+
+/// A card entered a column: its step runs, or its gate asks. Why the step
+/// couldn't be sent, if it couldn't.
+pub(super) async fn entered(
+    state: &AppState,
+    project: Uuid,
+    card: &db_boards::Card,
+    column: &db_boards::Column,
+    user: Uuid,
+) -> Option<String> {
+    if column.prompt.is_some() {
+        return run_step(state, project, card, column, user)
+            .await
+            .err()
+            .map(step_error);
+    }
+    if let Some(gate) = super::gates::gate_of(column)
+        && let Err(e) = super::gates::ask(state, card, column, &gate).await
+    {
+        tracing::warn!(card = %card.id, error = ?e.detail, "asking a gate");
+    }
+    None
 }
 
 pub(super) fn step_error(e: ApiError) -> String {
@@ -712,6 +744,16 @@ async fn update_column(
             .step
             .map(|s| s.map(stored_step).transpose())
             .transpose()?,
+        gate: match req.gate {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(g)) => {
+                super::gates::validate(&state, resource.id, &g).await?;
+                Some(Some(
+                    serde_json::to_value(&g).map_err(|e| bad(e.to_string()))?,
+                ))
+            }
+        },
     };
     match db_boards::update_column(db(&state)?, b.id, column, &change).await? {
         Changed::Changed(()) => {}
@@ -829,10 +871,7 @@ async fn add_card(
         Added::OnBoard(_) => return Err(conflict("the thread is on the board already")),
         Added::NotFound => return Err(not_found("thread")),
     };
-    let step_error = run_step(&state, resource.id, &card, &column, user)
-        .await
-        .err()
-        .map(step_error);
+    let step_error = entered(&state, resource.id, &card, &column, user).await;
     Ok((
         StatusCode::CREATED,
         Json(CardChanged {
@@ -891,9 +930,17 @@ async fn update_card(
     let mut step_err = None;
     if req.column.is_some() || req.position.is_some() {
         let to = req.column.unwrap_or(before.column_id);
-        step_err = move_to(&state, resource.id, &before, to, req.position, user)
-            .await?
-            .1;
+        step_err = move_to(
+            &state,
+            resource.id,
+            &before,
+            to,
+            req.position,
+            user,
+            req.force.then_some(user),
+        )
+        .await?
+        .1;
     }
     Ok(Json(CardChanged {
         card: card_body(&state, user, b.id, card).await?,
@@ -949,6 +996,107 @@ async fn start_card(
     }))
 }
 
+/// Approve a card at its column's gate, or ask for changes (with a
+/// comment, sent to its thread, whose column step then runs again).
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{project}/boards/{board}/cards/{card}/review",
+    tag = "boards",
+    operation_id = "review_board_card",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(
+        ("project" = Uuid, Path),
+        ("board" = String, Path, description = "Its ID or name"),
+        ("card" = Uuid, Path),
+    ),
+    request_body = ReviewCard,
+    responses(
+        (status = 200, body = CardChanged),
+        (status = 400, body = Problem),
+        (status = 403, description = "You may not review it", body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "It isn't waiting for people's review", body = Problem),
+    )
+)]
+async fn review_card(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board, card)): Path<(Uuid, String, Uuid)>,
+    Json(req): Json<ReviewCard>,
+) -> Result<Json<CardChanged>, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    let c = db_boards::card(db(&state)?, b.id, card)
+        .await?
+        .ok_or_else(|| not_found("card"))?;
+    let decided = super::gates::decide(
+        &state,
+        resource.id,
+        &c,
+        super::gates::Decider::Person(user),
+        req,
+    )
+    .await;
+    let step_error = match decided {
+        Ok(_) => None,
+        // Asking for changes is recorded even when its message can't go.
+        Err(e) if e.status.is_server_error() => Some(step_error(e)),
+        Err(e) => return Err(e),
+    };
+    Ok(Json(CardChanged {
+        card: card_body(&state, user, b.id, card).await?,
+        step_error,
+    }))
+}
+
+/// The cards a thread is, on its project's boards: none while boards are off.
+#[utoipa::path(
+    get,
+    path = "/v1/threads/{id}/cards",
+    tag = "boards",
+    operation_id = "thread_board_cards",
+    extensions(
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "thread", "path": "id" })),
+    ),
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = Vec<ThreadBoardCard>), (status = 404, body = Problem))
+)]
+async fn thread_board_cards(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(thread): Extension<Resource>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<ThreadBoardCard>>, ApiError> {
+    let user = threads::person(&principal)?;
+    let Some(project) = thread.project else {
+        return Ok(Json(vec![]));
+    };
+    if !anastro_db::orgs::project_boards(db(&state)?, project).await? {
+        return Ok(Json(vec![]));
+    }
+    let found = db_boards::thread_cards(db(&state)?, id).await?;
+    let cards: Vec<db_boards::Card> = found.iter().map(|(c, ..)| c.clone()).collect();
+    let bodies = card_bodies(&state, user, &cards).await?;
+    Ok(Json(
+        found
+            .into_iter()
+            .zip(bodies)
+            .map(|((c, board_name, column_name), card)| ThreadBoardCard {
+                board: c.board_id,
+                board_name,
+                column_name,
+                card,
+            })
+            .collect(),
+    ))
+}
+
 /// Remove a card; its thread stays.
 #[utoipa::path(
     delete,
@@ -986,6 +1134,7 @@ const POLL: Duration = Duration::from_secs(30);
 pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
     let db = db(state)?;
     db_boards::sweep(db).await?;
+    super::gates::silent_reviewers(state).await?;
     for id in db_boards::done_steps(db, 100).await? {
         let Some(card) = db_boards::claim_done(db, id).await? else {
             continue;
@@ -997,6 +1146,13 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
         let Some(at) = columns.iter().position(|c| c.id == card.column_id) else {
             continue;
         };
+        // A gate asks once the step is done, and moves it on once approved.
+        if let Some(gate) = super::gates::gate_of(&columns[at]) {
+            if let Err(e) = super::gates::ask(state, &card, &columns[at], &gate).await {
+                tracing::warn!(card = %card.id, error = ?e.detail, "asking a gate");
+            }
+            continue;
+        }
         if columns[at].advance != "when_done" || columns[at].prompt.is_none() {
             continue;
         }
@@ -1013,7 +1169,7 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
         {
             continue;
         }
-        match move_to(state, project, &card, next.id, None, by).await {
+        match move_to(state, project, &card, next.id, None, by, None).await {
             Ok((_, Some(e))) => tracing::warn!(card = %card.id, error = e, "running a board step"),
             Ok(_) => {}
             Err(e) => tracing::warn!(card = %card.id, error = ?e.detail, "moving a card on"),

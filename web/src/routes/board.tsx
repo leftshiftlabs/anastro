@@ -21,21 +21,26 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
+  CheckIcon,
   EllipsisIcon,
   ExternalLinkIcon,
   GitPullRequestIcon,
+  MessageSquareWarningIcon,
   MoveRightIcon,
   PencilIcon,
   PlayIcon,
   PlusIcon,
+  ShieldCheckIcon,
+  ShieldOffIcon,
   SparklesIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
-import { boardQuery, boardsQuery, projectsQuery } from "@/api/queries";
-import type { BoardColumn, BoardDetail, Card, Step } from "@/api/types";
+import { boardQuery, boardsQuery, projectMembersQuery, projectsQuery } from "@/api/queries";
+import type { BoardColumn, BoardDetail, Card, ColumnGate, Step } from "@/api/types";
+import { ChangesDialog } from "@/components/card-gate";
 import { ConfirmDialog } from "@/components/confirm";
 import { notify } from "@/components/notices";
 import { Choice, PageHeader } from "@/components/page";
@@ -45,8 +50,9 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Input } from "@/components/ui/input";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "@/components/ui/menu";
 import { Rows } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { cardStatus, dropPlace, lanes, moveCard, stepLabel } from "@/lib/board";
+import { cardStatus, dropPlace, lanes, moveCard, reviewLabel, stepLabel } from "@/lib/board";
 import { useCompact } from "@/lib/compact";
 import { useLiveUp } from "@/lib/live";
 import { shortAgo } from "@/lib/thread-list";
@@ -69,6 +75,8 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
   const [deleting, setDeleting] = useState(false);
   const [editing, setEditing] = useState<Card | "new" | null>(null);
   const [stepping, setStepping] = useState<BoardColumn | null>(null);
+  const [gating, setGating] = useState<BoardColumn | null>(null);
+  const [asking, setAsking] = useState<Card | null>(null);
   const [adding, setAdding] = useState(false);
   const [dragging, setDragging] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -97,8 +105,13 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
     onError: (e) => notify(`Failed to delete the board: ${errorMessage(e)}`),
   });
   const move = useMutation({
-    mutationFn: ({ card, column, position }: { card: string; column: string; position: number }) =>
-      call(api.PATCH("/v1/projects/{project}/boards/{board}/cards/{card}", { params: { path: { ...p, card } }, body: { column, position } })),
+    mutationFn: ({ card, column, position, force }: { card: string; column: string; position: number; force?: boolean }) =>
+      call(
+        api.PATCH("/v1/projects/{project}/boards/{board}/cards/{card}", {
+          params: { path: { ...p, card } },
+          body: force ? { column, position, force } : { column, position },
+        }),
+      ),
     onMutate: async ({ card, column, position }) => {
       await qc.cancelQueries({ queryKey: key });
       const before = qc.getQueryData<BoardDetail>(key);
@@ -120,6 +133,16 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
         ? call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/start", { params: { path: { ...p, card } } }))
         : call(api.DELETE("/v1/projects/{project}/boards/{board}/cards/{card}", { params: { path: { ...p, card } } })),
     onError: (e, { action }) => notify(`Failed to ${action === "start" ? "start" : "remove"} the card: ${errorMessage(e)}`),
+    onSettled: refresh,
+  });
+  const review = useMutation({
+    mutationFn: ({ card, decision, comment }: { card: string; decision: "approve" | "request_changes"; comment?: string }) =>
+      call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/review", { params: { path: { ...p, card } }, body: { decision, comment: comment ?? "" } })),
+    onSuccess: (r) => {
+      setAsking(null);
+      if (r.step_error) notify(`Recorded, but the message to its thread wasn't sent: ${r.step_error}`);
+    },
+    onError: (e) => notify(`Failed to review the card: ${errorMessage(e)}`),
     onSettled: refresh,
   });
   const columnAction = useMutation({
@@ -182,10 +205,10 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
     );
   }
   const columns = lanes(d);
-  const moveTo = (card: Card, column: string, position?: number) => {
+  const moveTo = (card: Card, column: string, position?: number, force?: boolean) => {
     const at = position ?? d.cards.filter((c) => c.column === column && c.id !== card.id).length;
     if (card.column === column && position === undefined) return;
-    move.mutate({ card: card.id, column, position: at });
+    move.mutate({ card: card.id, column, position: at, force });
   };
   const onDragStart = (e: DragStartEvent) => setDragging(String(e.active.id));
   const onDragEnd = (e: DragEndEvent) => {
@@ -296,6 +319,8 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
               onCardAction={(card, action) => cardAction.mutate({ card: card.id, action })}
               onColumn={(body) => columnAction.mutate({ column: column.id, body })}
               onStep={() => setStepping(column)}
+              onGate={() => setGating(column)}
+              onReview={(card, decision) => (decision === "approve" ? review.mutate({ card: card.id, decision }) : setAsking(card))}
             />
           ))}
           {!compact && (
@@ -317,6 +342,14 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
         onDone={refresh}
       />
       <StepDialog key={stepping?.id ?? "none"} p={p} column={stepping} onClose={() => setStepping(null)} onDone={refresh} />
+      <GateDialog key={gating?.id ?? "no-gate"} p={p} column={gating} onClose={() => setGating(null)} onDone={refresh} />
+      <ChangesDialog
+        key={asking?.id ?? "no-ask"}
+        card={asking}
+        pending={review.isPending}
+        onClose={() => setAsking(null)}
+        onSend={(comment) => asking && review.mutate({ card: asking.id, decision: "request_changes", comment })}
+      />
       <AddColumnDialog p={p} open={adding} onOpenChange={setAdding} onDone={refresh} />
       <ConfirmDialog
         open={deleting}
@@ -358,10 +391,12 @@ function Lane(props: {
   projectId: string;
   columns: BoardColumn[];
   onEdit(c: Card): void;
-  onMove(c: Card, column: string, position?: number): void;
+  onMove(c: Card, column: string, position?: number, force?: boolean): void;
   onCardAction(c: Card, action: "start" | "remove"): void;
   onColumn(body: { name?: string; position?: number } | "delete"): void;
   onStep(): void;
+  onGate(): void;
+  onReview(c: Card, decision: "approve" | "request_changes"): void;
 }) {
   const { column, cards, compact } = props;
   const drop = useDroppable({ id: column.id });
@@ -414,6 +449,18 @@ function Lane(props: {
             {column.step.advance === "when_done" && <MoveRightIcon aria-label="then the next column" className="size-3" />}
           </button>
         )}
+        {column.gate && (
+          <button
+            type="button"
+            onClick={props.onGate}
+            title={gateTitle(column.gate)}
+            className="flex items-center gap-1 rounded-md px-1 text-xs text-muted-foreground hover:bg-accent"
+          >
+            <ShieldCheckIcon className="size-3" />
+            {column.gate.agent ? "Agent, then " : ""}
+            {column.gate.required}
+          </button>
+        )}
         <Menu>
           <MenuTrigger render={<Button size="icon-micro" variant="ghost-muted" className="ms-auto" aria-label={`${column.name} actions`} />}>
             <EllipsisIcon />
@@ -424,6 +471,9 @@ function Lane(props: {
             </MenuItem>
             <MenuItem onClick={props.onStep}>
               <SparklesIcon /> {column.step ? "Edit step" : "Add step"}
+            </MenuItem>
+            <MenuItem onClick={props.onGate}>
+              <ShieldCheckIcon /> {column.gate ? "Edit gate" : "Add gate"}
             </MenuItem>
             {!props.first && (
               <MenuItem onClick={() => props.onColumn({ position: column.position - 1 })}>
@@ -498,6 +548,32 @@ function SortableCard(props: Parameters<typeof Lane>[0] & { card: Card }) {
                 <PlayIcon /> Start
               </MenuItem>
             )}
+            {card.review?.can_decide && (
+              <>
+                <MenuItem onClick={() => props.onReview(card, "approve")}>
+                  <CheckIcon /> Approve
+                </MenuItem>
+                <MenuItem onClick={() => props.onReview(card, "request_changes")}>
+                  <MessageSquareWarningIcon /> Request changes…
+                </MenuItem>
+              </>
+            )}
+            {card.review?.can_force && (
+              <MenuSub>
+                <MenuSubTrigger>
+                  <ShieldOffIcon /> Force past gate to
+                </MenuSubTrigger>
+                <MenuSubPopup>
+                  {props.columns
+                    .filter((c) => c.id !== card.column)
+                    .map((c) => (
+                      <MenuItem key={c.id} onClick={() => props.onMove(card, c.id, undefined, true)}>
+                        {c.name}
+                      </MenuItem>
+                    ))}
+                </MenuSubPopup>
+              </MenuSub>
+            )}
             <MenuSub>
               <MenuSubTrigger>
                 <MoveRightIcon /> Move to
@@ -548,6 +624,15 @@ function CardBody({ card, column, now, lifted }: { card: Card; column: BoardColu
       )}
       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
         {status && <span className={cn("font-medium", status.tone)}>{status.label}</span>}
+        {card.review && (
+          <span
+            className={cn("flex items-center gap-0.5", card.review.state === "changes_requested" ? "text-warning-foreground" : card.review.can_decide ? "text-info-foreground" : "")}
+            title={card.review.waiting_on?.length ? `Waiting on ${card.review.waiting_on.join(", ")}` : undefined}
+          >
+            <ShieldCheckIcon className="size-3" />
+            {reviewLabel(card.review)}
+          </span>
+        )}
         {step && (
           <span className="text-info-foreground" title={card.step_summary ?? undefined}>
             {step}
@@ -740,6 +825,113 @@ function StepDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColu
             </Button>
             <Button type="submit" disabled={!prompt.trim() || save.isPending}>
               Save step
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function gateTitle(g: ColumnGate): string {
+  const who = g.approvers ? `${g.approvers.length} named approver${g.approvers.length === 1 ? "" : "s"}` : "any editor";
+  return `Gate: ${g.required} approval${g.required === 1 ? "" : "s"} from ${who}${g.agent ? ", after an agent review" : ""}`;
+}
+
+function GateDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColumn | null; onClose(): void; onDone(): void }) {
+  const g = column?.gate;
+  const members = useQuery({ ...projectMembersQuery(p.project), enabled: column !== null }).data ?? [];
+  const editors = members.filter((m) => m.role === "editor" || m.role === "owner");
+  const [named, setNamed] = useState(!!g?.approvers);
+  const [approvers, setApprovers] = useState<string[]>(g?.approvers ?? []);
+  const [required, setRequired] = useState(String(g?.required ?? 1));
+  const [agent, setAgent] = useState(!!g?.agent);
+  const [prompt, setPrompt] = useState(g?.agent?.prompt ?? "");
+  const [model, setModel] = useState(g?.agent?.model ?? "");
+  const save = useMutation({
+    mutationFn: (gate: ColumnGate | null) =>
+      call(api.PATCH("/v1/projects/{project}/boards/{board}/columns/{column}", { params: { path: { ...p, column: column!.id } }, body: { gate } })),
+    onSuccess: () => onClose(),
+    onSettled: onDone,
+  });
+  const n = Number.parseInt(required, 10);
+  const valid = n >= 1 && (!named || (approvers.length > 0 && n <= approvers.length)) && (!agent || prompt.trim() !== "");
+  const gate = (): ColumnGate => ({
+    required: n,
+    ...(named ? { approvers } : {}),
+    ...(agent ? { agent: { prompt: prompt.trim(), ...(model.trim() ? { model: model.trim() } : {}) } } : {}),
+  });
+  return (
+    <Dialog open={column !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogPopup className="max-w-lg">
+        <form
+          className="contents"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (valid) save.mutate(gate());
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{column?.name} gate</DialogTitle>
+            <DialogDescription>
+              Cards stay in this column until they're approved: when its step is done, or as they enter it without one. Whoever made or moved a card in doesn't
+              approve it.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel className="flex flex-col gap-3">
+            <Choice
+              label="Approvers"
+              value={named ? "named" : "editors"}
+              options={[
+                ["editors", "Any editor"],
+                ["named", "These people"],
+              ]}
+              onChange={(v) => setNamed(v === "named")}
+              className="w-full"
+            />
+            {named && (
+              <ul aria-label="Approvers" className="flex flex-col gap-1">
+                {editors.map((m) => (
+                  <li key={m.user_id}>
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={approvers.includes(m.user_id)}
+                        onChange={(e) => setApprovers(e.target.checked ? [...approvers, m.user_id] : approvers.filter((a) => a !== m.user_id))}
+                      />
+                      {m.name}
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <label className="flex items-center gap-2 text-sm">
+              Approvals needed
+              <Input aria-label="Approvals needed" type="number" min={1} className="w-20" value={required} onChange={(e) => setRequired(e.target.value)} />
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              <Switch aria-label="Agent review first" checked={agent} onCheckedChange={setAgent} />
+              Agent review first
+            </label>
+            {agent && (
+              <>
+                <Textarea aria-label="Review prompt" rows={5} placeholder="Check it builds, has tests, and does what the card asks…" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+                <Input aria-label="Reviewer model" placeholder="Model (the card's thread's by default)" value={model} onChange={(e) => setModel(e.target.value)} />
+              </>
+            )}
+            {save.isError && <p className="text-xs text-destructive-foreground">{errorMessage(save.error)}</p>}
+          </DialogPanel>
+          <DialogFooter>
+            {g && (
+              <Button type="button" variant="ghost-destructive" className="me-auto" disabled={save.isPending} onClick={() => save.mutate(null)}>
+                Remove gate
+              </Button>
+            )}
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={!valid || save.isPending}>
+              Save gate
             </Button>
           </DialogFooter>
         </form>

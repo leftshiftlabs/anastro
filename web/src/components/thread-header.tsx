@@ -3,6 +3,7 @@
 // thread it was forked from (collapsing to "..." when there isn't room),
 // and the title, which opens the thread's actions, as a right-click on the
 // header does.
+import { CardGate } from "./card-gate";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { BotIcon, ChevronDownIcon, FolderIcon } from "lucide-react";
@@ -330,6 +331,7 @@ export function ThreadHeader({
           </Crumb>
         </ol>
       </nav>
+      <CardGate thread={t.id} project={project} />
       {children}
       <Menu
         open={menuOpen && !!menu}

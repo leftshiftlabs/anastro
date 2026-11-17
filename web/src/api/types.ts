@@ -75,4 +75,6 @@ export type BoardTemplate = S["BoardTemplate"];
 export type Card = S["Card"];
 export type CardChanged = S["CardChanged"];
 export type Step = S["Step"];
+export type ColumnGate = S["ColumnGate"];
+export type CardReview = S["CardReview"];
 export type StepState = S["StepState"];

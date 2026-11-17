@@ -29,6 +29,8 @@ pub struct Column {
     pub effort: Option<String>,
     pub access: Option<String>,
     pub advance: String,
+    /// Its gate, as stored (migration 0109); none without one.
+    pub gate: Option<serde_json::Value>,
     /// How many cards it has.
     pub cards: i64,
 }
@@ -46,6 +48,12 @@ pub struct Card {
     pub moved_by: Option<Uuid>,
     pub step_summary: Option<String>,
     pub blocked_reason: Option<String>,
+    pub review: Option<String>,
+    pub review_round: i32,
+    pub reviewer_thread: Option<Uuid>,
+    pub entered_by: Option<Uuid>,
+    pub forced_by: Option<Uuid>,
+    pub created_by: Option<Uuid>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
@@ -93,12 +101,14 @@ pub enum Added {
 }
 
 const BOARD: &str = "select id, project_id, name, created_at, updated_at from boards.boards";
-const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, \
+const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, c.gate, \
      (select count(*) from boards.cards k where k.column_id = c.id) as cards from boards.columns c";
 const CARD_COLUMNS: &str = "id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
-     step_summary, blocked_reason, created_at, updated_at";
+     step_summary, blocked_reason, review, review_round, reviewer_thread, entered_by, forced_by, created_by, \
+     created_at, updated_at";
 const CARD: &str = "select id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
-     step_summary, blocked_reason, created_at, updated_at from boards.cards";
+     step_summary, blocked_reason, review, review_round, reviewer_thread, entered_by, forced_by, created_by, \
+     created_at, updated_at from boards.cards";
 
 fn unique_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))
@@ -399,6 +409,8 @@ pub struct ColumnChange {
     pub position: Option<i32>,
     /// `Some(None)` removes the step.
     pub step: Option<Option<Step>>,
+    /// `Some(None)` removes the gate.
+    pub gate: Option<Option<serde_json::Value>>,
 }
 
 pub async fn update_column(
@@ -442,6 +454,23 @@ pub async fn update_column(
         .bind(step.map(|s| s.advance.as_str()))
         .execute(&mut *tx)
         .await?;
+    }
+    if let Some(gate) = &change.gate {
+        sqlx::query("update boards.columns set gate = $2 where id = $1")
+            .bind(column)
+            .bind(gate)
+            .execute(&mut *tx)
+            .await?;
+        // Without a gate, nothing waits on one.
+        if gate.is_none() {
+            sqlx::query(
+                "update boards.cards set review = null, reviewer_thread = null, updated_at = now() \
+                 where column_id = $1 and review is not null",
+            )
+            .bind(column)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     if change.position.is_some() {
         place(&mut ids, column, change.position);
@@ -520,8 +549,8 @@ pub async fn add_card(db: &Db, board: Uuid, new: NewCard<'_>) -> Result<Added, s
     let mut ids = card_ids(&mut tx, new.column).await?;
     let id = Uuid::now_v7();
     sqlx::query(
-        "insert into boards.cards (id, board_id, column_id, position, title, description, thread_id, moved_by, created_by) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+        "insert into boards.cards (id, board_id, column_id, position, title, description, thread_id, moved_by, created_by, entered_by) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $8, $8)",
     )
     .bind(id)
     .bind(board)
@@ -596,6 +625,10 @@ pub async fn move_card(
     sqlx::query(
         "update boards.cards set column_id = $2, step = case when $2 = column_id then step end, \
          blocked_reason = case when $2 = column_id then blocked_reason end, \
+         review = case when $2 = column_id then review end, \
+         reviewer_thread = case when $2 = column_id then reviewer_thread end, \
+         forced_by = case when $2 = column_id then forced_by end, \
+         entered_by = case when $2 = column_id then entered_by else $3 end, \
          moved_by = $3, updated_at = now() where id = $1",
     )
     .bind(card)
@@ -893,4 +926,144 @@ pub async fn thread_family(db: &Db, thread: Uuid) -> Result<Vec<Uuid>, sqlx::Err
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// A gate's decision on a card, in the round it was made.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Review {
+    pub card_id: Uuid,
+    pub user_id: Option<Uuid>,
+    pub name: Option<String>,
+    pub reviewer_thread: Option<Uuid>,
+    pub decision: String,
+    pub comment: String,
+    pub at: OffsetDateTime,
+}
+
+/// The decisions of these cards' current rounds, in the columns they're in, oldest first.
+pub async fn reviews(db: &Db, cards: &[Uuid]) -> Result<Vec<Review>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(
+        "select r.card_id, r.user_id, u.name, r.reviewer_thread, r.decision, r.comment, r.at \
+         from boards.card_reviews r join boards.cards c on c.id = r.card_id \
+           and c.column_id = r.column_id and c.review_round = r.round \
+         left join auth.users u on u.id = r.user_id \
+         where r.card_id = any($1) order by r.at, r.id",
+    )
+    .bind(cards)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// A gate asks anew: a new round, waiting on `review` (`agent` or `pending`).
+pub async fn gate_ask(
+    db: &Db,
+    card: Uuid,
+    review: &str,
+    reviewer: Option<Uuid>,
+) -> Result<Option<Card>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update boards.cards set review = $2, review_round = review_round + 1, reviewer_thread = $3, \
+         forced_by = null, updated_at = now() where id = $1 returning {CARD_COLUMNS}"
+    )))
+    .bind(card)
+    .bind(review)
+    .bind(reviewer)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// Record a decision on a card in its round, and where its review stands now.
+#[allow(clippy::too_many_arguments)]
+pub async fn decide(
+    db: &Db,
+    card: &Card,
+    user: Option<Uuid>,
+    reviewer_thread: Option<Uuid>,
+    decision: &str,
+    comment: &str,
+    review: &str,
+) -> Result<Card, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query(
+        "insert into boards.card_reviews (card_id, column_id, round, user_id, reviewer_thread, decision, comment) \
+         values ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(card.id)
+    .bind(card.column_id)
+    .bind(card.review_round)
+    .bind(user)
+    .bind(reviewer_thread)
+    .bind(decision)
+    .bind(comment)
+    .execute(&mut *tx)
+    .await?;
+    let forced = if decision == "force" { user } else { None };
+    if forced.is_some() {
+        let (project,): (Uuid,) =
+            sqlx::query_as("select project_id from boards.boards where id = $1")
+                .bind(card.board_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        crate::emit_event(
+            &mut *tx,
+            "board.card_forced",
+            &format!("project:{project}"),
+            serde_json::json!({ "project": project, "board": card.board_id, "card": card.id, "column": card.column_id, "by": user }),
+        )
+        .await?;
+    }
+    let out: Card = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update boards.cards set review = $2, forced_by = coalesce($3, forced_by), \
+         reviewer_thread = case when $2 = 'agent' then reviewer_thread end, updated_at = now() \
+         where id = $1 returning {CARD_COLUMNS}"
+    )))
+    .bind(card.id)
+    .bind(review)
+    .bind(forced)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// Cards an agent reviewer is reviewing for, by its thread.
+pub async fn reviewing(db: &Db, reviewer: Uuid) -> Result<Vec<Card>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{CARD} where reviewer_thread = $1 and review = 'agent'"
+    )))
+    .bind(reviewer)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Cards whose agent reviewer stopped without a verdict: its thread is
+/// idle, failed, archived or gone, in projects with boards on.
+pub async fn silent_reviewers(db: &Db) -> Result<Vec<Card>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{CARD} where review = 'agent' and board_id in (select b.id from boards.boards b \
+           join auth.projects p on p.id = b.project_id and p.boards) \
+         and (reviewer_thread is null or exists (select from pi.threads t where t.thread_id = reviewer_thread \
+              and t.status in ('idle', 'failed', 'archived') and t.updated_at > boards.cards.updated_at))"
+    )))
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Mark a card's step to run again (`sent`) after changes were asked for.
+pub async fn step_again(db: &Db, card: Uuid) -> Result<(), sqlx::Error> {
+    step_sent(db, card).await
+}
+
+/// A person's name.
+pub async fn user_name(db: &Db, user: Uuid) -> Result<Option<String>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar("select name from auth.users where id = $1")
+        .bind(user)
+        .fetch_optional(&mut *conn)
+        .await
 }

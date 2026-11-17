@@ -2940,6 +2940,26 @@ export interface paths {
         patch: operations["update_board_card"];
         trace?: never;
     };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve a card at its column's gate, or ask for changes (with a
+         *     comment, sent to its thread, whose column step then runs again).
+         */
+        post: operations["review_board_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/projects/{project}/boards/{board}/cards/{card}/start": {
         parameters: {
             query?: never;
@@ -3771,6 +3791,23 @@ export interface paths {
          *     step this thread is working on. A turn ending without it counts as done.
          */
         post: operations["agent_step_done"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The cards a thread is, on its project's boards: none while boards are off. */
+        get: operations["thread_board_cards"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4723,6 +4760,13 @@ export interface components {
              */
             position?: number | null;
         };
+        /** @description A gate's agent reviewer: a sub-agent of the card's thread. */
+        AgentReview: {
+            effort?: components["schemas"]["Effort"] | null;
+            model?: string | null;
+            /** @description What it reviews for, at most 16 KiB. */
+            prompt: string;
+        };
         /** @description Answers to a pending question, or its dismissal. */
         AnswerQuestion: {
             /**
@@ -5131,6 +5175,7 @@ export interface components {
              * @description How many cards it has.
              */
             cards: number;
+            gate?: components["schemas"]["ColumnGate"] | null;
             /** Format: uuid */
             id: string;
             name: string;
@@ -5183,6 +5228,7 @@ export interface components {
              */
             position: number;
             pull_requests?: components["schemas"]["CardPullRequest"][];
+            review?: components["schemas"]["CardReview"] | null;
             step?: components["schemas"]["StepState"] | null;
             /** @description What its agent said when it finished the last step. */
             step_summary?: string | null;
@@ -5217,6 +5263,32 @@ export interface components {
             card: components["schemas"]["Card"];
             /** @description The last messages, oldest first. */
             messages: components["schemas"]["CardMessage"][];
+        };
+        /** @description A card's review at its column's gate. */
+        CardReview: {
+            /**
+             * Format: int32
+             * @description Approvals so far in this round.
+             */
+            approvals: number;
+            /** @description Whether you may approve or ask for changes now. */
+            can_decide?: boolean;
+            /** @description Whether you may force it past the gate (project owners and org admins). */
+            can_force?: boolean;
+            /** @description This round's decisions, oldest first. */
+            decisions?: components["schemas"]["ReviewDecision"][];
+            /** @description Who forced it past the gate. */
+            forced_by?: string | null;
+            /** Format: int32 */
+            required: number;
+            /**
+             * Format: uuid
+             * @description Its agent reviewer's thread, while it reviews.
+             */
+            reviewer_thread?: string | null;
+            state: components["schemas"]["ReviewState"];
+            /** @description Who it waits on: names, or `any editor`. */
+            waiting_on?: string[];
         };
         /** @enum {string} */
         CheckState: "pending" | "success" | "failure" | "neutral" | "skipped";
@@ -5277,6 +5349,24 @@ export interface components {
             node_id: string;
             /** @description Its `node.iroh.relay_url`, when this node's config knows it. */
             relay?: string | null;
+        };
+        /**
+         * @description A column's gate (docs/board-automation.md §5): its cards stay until
+         *     enough of the right people approve, after an optional agent review.
+         */
+        ColumnGate: {
+            agent?: components["schemas"]["AgentReview"] | null;
+            /**
+             * @description Who may approve: these people, who must be the project's editors; any
+             *     editor without them.
+             */
+            approvers?: string[] | null;
+            /**
+             * Format: int32
+             * @description How many distinct approvals it takes: 1 by default, at most the
+             *     number of named approvers.
+             */
+            required?: number;
         };
         /** @enum {string} */
         CommitSigning: "verified" | "unsigned";
@@ -7530,6 +7620,17 @@ export interface components {
             /** @description `approve`, `deny` or `escalate`. */
             verdict: string;
         };
+        /** @description `POST …/cards/{card}/review`. */
+        ReviewCard: {
+            /** @description Required to request changes: it goes to the card's thread. */
+            comment?: string;
+            decision: components["schemas"]["ReviewChoice"];
+        };
+        /**
+         * @description What a person decides at a card's gate.
+         * @enum {string}
+         */
+        ReviewChoice: "approve" | "request_changes";
         /** @description What auto-review has done lately, to tune it by. */
         ReviewCounts: {
             /** Format: int64 */
@@ -7549,6 +7650,23 @@ export interface components {
              */
             overruled: number;
         };
+        /** @description One decision of a card's current review. */
+        ReviewDecision: {
+            /** Format: date-time */
+            at: string;
+            /** @description Who: a person's name, or `agent reviewer`. */
+            by: string;
+            comment?: string;
+            /** @description `approve`, `request_changes` or `force`. */
+            decision: string;
+            /** Format: uuid */
+            user?: string | null;
+        };
+        /**
+         * @description Where a card's gate stands.
+         * @enum {string}
+         */
+        ReviewState: "agent" | "pending" | "approved" | "changes_requested";
         /** @enum {string} */
         ReviewVerdict: "comment" | "approve" | "request_changes";
         Reviews: {
@@ -8080,6 +8198,14 @@ export interface components {
         };
         /** @enum {string} */
         ThreadAccess: "supervised" | "full";
+        /** @description A card a thread is, for people: its board and the card as they see it. */
+        ThreadBoardCard: {
+            /** Format: uuid */
+            board: string;
+            board_name: string;
+            card: components["schemas"]["Card"];
+            column_name: string;
+        };
         /** @description A card a thread is, as its agent's board tools see it. */
         ThreadCard: {
             /** Format: uuid */
@@ -8348,6 +8474,11 @@ export interface components {
             column?: string | null;
             description?: string | null;
             /**
+             * @description Move it out of a gated column it isn't approved in: project owners
+             *     and org admins only, and recorded.
+             */
+            force?: boolean;
+            /**
              * Format: int32
              * @description 0-based, in the column it ends up in; the end without one.
              */
@@ -8356,6 +8487,7 @@ export interface components {
         };
         /** @description What a column change sets; what's left out stays. */
         UpdateColumn: {
+            gate?: components["schemas"]["ColumnGate"] | null;
             name?: string | null;
             /** Format: int32 */
             position?: number | null;
@@ -16004,6 +16136,68 @@ export interface operations {
             };
         };
     };
+    review_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReviewCard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description You may not review it */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It isn't waiting for people's review */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     start_board_card: {
         parameters: {
             query?: never;
@@ -18130,6 +18324,35 @@ export interface operations {
             };
             /** @description No step of this thread's is under way */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    thread_board_cards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadBoardCard"][];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

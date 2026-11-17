@@ -8,6 +8,7 @@ pub(crate) mod assistant_gate;
 mod auth;
 mod board_tools;
 pub mod boards;
+mod gates;
 pub mod live;
 mod browse;
 mod browser;

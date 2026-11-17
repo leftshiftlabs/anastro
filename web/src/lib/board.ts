@@ -1,6 +1,6 @@
 // A board's columns and cards as the page lays them out (docs/boards.md §6),
 // and the optimistic move a drag or Move to makes before the API answers.
-import type { BoardColumn, BoardDetail, Card } from "@/api/types";
+import type { BoardColumn, BoardDetail, Card, CardReview } from "@/api/types";
 import { type RowStatus, rowStatus } from "./thread-list";
 
 /** Each column with its cards, in order. */
@@ -69,4 +69,18 @@ export function stepLabel(c: Card, column: BoardColumn | undefined): string | nu
   const name = column.name;
   const verb: Record<string, string> = { plan: "Planning", build: "Building", review: "Reviewing", test: "Testing", implement: "Implementing" };
   return `${verb[name.toLowerCase()] ?? name}…`;
+}
+
+/** Where a card's gate stands: `Agent reviewing`, `Review 1/2`, `Approved` or `Changes requested`. */
+export function reviewLabel(r: CardReview): string {
+  switch (r.state) {
+    case "agent":
+      return "Agent reviewing";
+    case "pending":
+      return `Review ${r.approvals}/${r.required}`;
+    case "approved":
+      return r.forced_by ? `Forced by ${r.forced_by}` : "Approved";
+    case "changes_requested":
+      return "Changes requested";
+  }
 }

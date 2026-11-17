@@ -268,10 +268,11 @@ export function boardTools(deps: ToolDeps, state: (project: string) => BoardsSta
       description:
         "Say you've finished the step of the column this thread's card is in, with a short summary of what you did: " +
         "the card moves on, or waits for a person. With verdict blocked, say why you can't finish it instead: the card " +
-        "stays, marked blocked, and whoever moved it there is told.",
+        "stays, marked blocked, and whoever moved it there is told. A gate's reviewer gives its verdict this way: " +
+        "approve, or request_changes with what must change as the summary.",
       parameters: obj({
         summary: str({ maxLength: 4096 }),
-        verdict: opt(oneOf(["done", "blocked"] as const)),
+        verdict: opt(oneOf(["done", "blocked", "approve", "request_changes"] as const)),
       }),
       execute: run(async (a, info, cluster, _api, context) => {
         const r = await unwrap(
@@ -281,7 +282,7 @@ export function boardTools(deps: ToolDeps, state: (project: string) => BoardsSta
             signal: context.abortSignal,
           }),
         );
-        const what = a.verdict === "blocked" ? "marked blocked" : "marked done";
+        const what = { done: "marked done", blocked: "marked blocked", approve: "approved", request_changes: "asked for changes on" }[a.verdict ?? "done"];
         return text(r.cards.map((c) => `${what}: "${c.title}"`).join("\n"));
       }),
     }),

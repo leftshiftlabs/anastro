@@ -10951,6 +10951,111 @@
         ]
       }
     },
+    "/v1/projects/{project}/boards/{board}/cards/{card}/review": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Approve a card at its column's gate, or ask for changes (with a\ncomment, sent to its thread, whose column step then runs again).",
+        "operationId": "review_board_card",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "You may not review it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It isn't waiting for people's review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/projects/{project}/boards/{board}/cards/{card}/start": {
       "post": {
         "tags": [
@@ -14505,6 +14610,56 @@
         ]
       }
     },
+    "/v1/threads/{id}/cards": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "The cards a thread is, on its project's boards: none while boards are off.",
+        "operationId": "thread_board_cards",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ThreadBoardCard"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
     "/v1/threads/{id}/clear": {
       "post": {
         "tags": [
@@ -18039,6 +18194,35 @@
           }
         }
       },
+      "AgentReview": {
+        "type": "object",
+        "description": "A gate's agent reviewer: a sub-agent of the card's thread.",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string",
+            "description": "What it reviews for, at most 16 KiB."
+          }
+        }
+      },
       "AnswerQuestion": {
         "type": "object",
         "description": "Answers to a pending question, or its dismissal.",
@@ -19079,6 +19263,16 @@
             "format": "int64",
             "description": "How many cards it has."
           },
+          "gate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ColumnGate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -19211,6 +19405,17 @@
               "$ref": "#/components/schemas/CardPullRequest"
             }
           },
+          "review": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CardReview",
+                "description": "Its review at its column's gate."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "step": {
             "oneOf": [
               {
@@ -19326,6 +19531,68 @@
               "$ref": "#/components/schemas/CardMessage"
             },
             "description": "The last messages, oldest first."
+          }
+        }
+      },
+      "CardReview": {
+        "type": "object",
+        "description": "A card's review at its column's gate.",
+        "required": [
+          "state",
+          "approvals",
+          "required"
+        ],
+        "properties": {
+          "approvals": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Approvals so far in this round.",
+            "minimum": 0
+          },
+          "can_decide": {
+            "type": "boolean",
+            "description": "Whether you may approve or ask for changes now."
+          },
+          "can_force": {
+            "type": "boolean",
+            "description": "Whether you may force it past the gate (project owners and org admins)."
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewDecision"
+            },
+            "description": "This round's decisions, oldest first."
+          },
+          "forced_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who forced it past the gate."
+          },
+          "required": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reviewer_thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Its agent reviewer's thread, while it reviews."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReviewState"
+          },
+          "waiting_on": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Who it waits on: names, or `any editor`."
           }
         }
       },
@@ -19480,6 +19747,40 @@
               "null"
             ],
             "description": "Its `node.iroh.relay_url`, when this node's config knows it."
+          }
+        }
+      },
+      "ColumnGate": {
+        "type": "object",
+        "description": "A column's gate (docs/board-automation.md §5): its cards stay until\nenough of the right people approve, after an optional agent review.",
+        "properties": {
+          "agent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentReview",
+                "description": "An agent review that runs first; its approval counts as one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approvers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Who may approve: these people, who must be the project's editors; any\neditor without them."
+          },
+          "required": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many distinct approvals it takes: 1 by default, at most the\nnumber of named approvers.",
+            "minimum": 0
           }
         }
       },
@@ -25911,6 +26212,30 @@
           }
         }
       },
+      "ReviewCard": {
+        "type": "object",
+        "description": "`POST …/cards/{card}/review`.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "comment": {
+            "type": "string",
+            "description": "Required to request changes: it goes to the card's thread."
+          },
+          "decision": {
+            "$ref": "#/components/schemas/ReviewChoice"
+          }
+        }
+      },
+      "ReviewChoice": {
+        "type": "string",
+        "description": "What a person decides at a card's gate.",
+        "enum": [
+          "approve",
+          "request_changes"
+        ]
+      },
       "ReviewCounts": {
         "type": "object",
         "description": "What auto-review has done lately, to tune it by.",
@@ -25945,6 +26270,49 @@
             "description": "Escalations the person approved anyway."
           }
         }
+      },
+      "ReviewDecision": {
+        "type": "object",
+        "description": "One decision of a card's current review.",
+        "required": [
+          "by",
+          "decision",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "by": {
+            "type": "string",
+            "description": "Who: a person's name, or `agent reviewer`."
+          },
+          "comment": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "description": "`approve`, `request_changes` or `force`."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "ReviewState": {
+        "type": "string",
+        "description": "Where a card's gate stands.",
+        "enum": [
+          "agent",
+          "pending",
+          "approved",
+          "changes_requested"
+        ]
       },
       "ReviewVerdict": {
         "type": "string",
@@ -27412,6 +27780,31 @@
           "full"
         ]
       },
+      "ThreadBoardCard": {
+        "type": "object",
+        "description": "A card a thread is, for people: its board and the card as they see it.",
+        "required": [
+          "board",
+          "board_name",
+          "column_name",
+          "card"
+        ],
+        "properties": {
+          "board": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "board_name": {
+            "type": "string"
+          },
+          "card": {
+            "$ref": "#/components/schemas/Card"
+          },
+          "column_name": {
+            "type": "string"
+          }
+        }
+      },
       "ThreadCard": {
         "type": "object",
         "description": "A card a thread is, as its agent's board tools see it.",
@@ -28261,6 +28654,10 @@
               "null"
             ]
           },
+          "force": {
+            "type": "boolean",
+            "description": "Move it out of a gated column it isn't approved in: project owners\nand org admins only, and recorded."
+          },
           "position": {
             "type": [
               "integer",
@@ -28281,6 +28678,17 @@
         "type": "object",
         "description": "What a column change sets; what's left out stays.",
         "properties": {
+          "gate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ColumnGate",
+                "description": "`null` removes the gate."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",

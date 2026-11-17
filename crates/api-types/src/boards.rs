@@ -60,6 +60,112 @@ pub struct BoardColumn {
     pub cards: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<Step>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<ColumnGate>,
+}
+
+/// A column's gate (docs/board-automation.md §5): its cards stay until
+/// enough of the right people approve, after an optional agent review.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ColumnGate {
+    /// Who may approve: these people, who must be the project's editors; any
+    /// editor without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvers: Option<Vec<Uuid>>,
+    /// How many distinct approvals it takes: 1 by default, at most the
+    /// number of named approvers.
+    #[serde(default = "one")]
+    pub required: u32,
+    /// An agent review that runs first; its approval counts as one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentReview>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// A gate's agent reviewer: a sub-agent of the card's thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct AgentReview {
+    /// What it reviews for, at most 16 KiB.
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+}
+
+/// Where a card's gate stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    /// Its agent reviewer is at work.
+    Agent,
+    /// Waiting on people.
+    Pending,
+    Approved,
+    ChangesRequested,
+}
+
+/// One decision of a card's current review.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReviewDecision {
+    /// Who: a person's name, or `agent reviewer`.
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<Uuid>,
+    /// `approve`, `request_changes` or `force`.
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    #[serde(with = "time::serde::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub at: OffsetDateTime,
+}
+
+/// A card's review at its column's gate.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CardReview {
+    pub state: ReviewState,
+    /// Approvals so far in this round.
+    pub approvals: u32,
+    pub required: u32,
+    /// Who it waits on: names, or `any editor`.
+    #[serde(default)]
+    pub waiting_on: Vec<String>,
+    /// Whether you may approve or ask for changes now.
+    #[serde(default)]
+    pub can_decide: bool,
+    /// Whether you may force it past the gate (project owners and org admins).
+    #[serde(default)]
+    pub can_force: bool,
+    /// Its agent reviewer's thread, while it reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_thread: Option<Uuid>,
+    /// This round's decisions, oldest first.
+    #[serde(default)]
+    pub decisions: Vec<ReviewDecision>,
+    /// Who forced it past the gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_by: Option<String>,
+}
+
+/// What a person decides at a card's gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewChoice {
+    Approve,
+    RequestChanges,
+}
+
+/// `POST …/cards/{card}/review`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReviewCard {
+    pub decision: ReviewChoice,
+    /// Required to request changes: it goes to the card's thread.
+    #[serde(default)]
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -101,6 +207,9 @@ pub struct Card {
     pub step: Option<StepState>,
     #[serde(default)]
     pub pull_requests: Vec<CardPullRequest>,
+    /// Its review at its column's gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<CardReview>,
     /// What its agent said when it finished the last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_summary: Option<String>,
@@ -183,9 +292,19 @@ pub struct UpdateColumn {
     )]
     #[schema(value_type = Option<Step>)]
     pub step: Option<Option<Step>>,
+    /// `null` removes the gate.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schema(value_type = Option<ColumnGate>)]
+    pub gate: Option<Option<ColumnGate>>,
 }
 
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Step>>, D::Error> {
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
     Ok(Some(Option::deserialize(d)?))
 }
 
@@ -217,6 +336,10 @@ pub struct UpdateCard {
     /// 0-based, in the column it ends up in; the end without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<i32>,
+    /// Move it out of a gated column it isn't approved in: project owners
+    /// and org admins only, and recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
 }
 
 /// A card after a change that may have run its column's step.
@@ -340,4 +463,13 @@ pub struct StepDone {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StepDoneResult {
     pub cards: Vec<Card>,
+}
+
+/// A card a thread is, for people: its board and the card as they see it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadBoardCard {
+    pub board: Uuid,
+    pub board_name: String,
+    pub column_name: String,
+    pub card: Card,
 }

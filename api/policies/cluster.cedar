@@ -1122,6 +1122,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("reveal_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"reveal_cluster_secret", resource);
 
+@id("review_board_card:project:editor")
+permit (principal, action == Action::"review_board_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("revoke_api_key:authenticated")
 permit (principal, action == Action::"revoke_api_key", resource)
 when { principal is User || principal is ServiceAccount };
@@ -1296,6 +1300,10 @@ when { principal is User || principal is ServiceAccount };
 @id("test_push:authenticated")
 permit (principal, action == Action::"test_push", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("thread_board_cards:project:viewer")
+permit (principal, action == Action::"thread_board_cards", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("thread_defaults:authenticated")
 permit (principal, action == Action::"thread_defaults", resource)

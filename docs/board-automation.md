@@ -219,8 +219,8 @@ the project's ends that way.
 
 ## 4. Step done
 
-Status: built for `done` and `blocked`; `approve` and `request_changes` come
-with gates (§5) and are refused until then.
+Status: built. `approve` and `request_changes` are refused for a thread
+that isn't reviewing a card at a gate.
 
 A step is done when its agent says so, or when its turn ends without saying.
 
@@ -245,73 +245,97 @@ are none:
 
 ## 5. Review gates
 
+Status: built, apart from pull request rules passing a gate (§6.2) and the
+notices (§7). `crates/api/src/cluster/gates.rs`, migration `0109_gates.sql`.
+
 ### 5.1 A gate
 
-A column may have a **gate**, beside or without a step:
+A column may have a **gate** (`columns.gate`), beside or without a step,
+set with `PATCH …/columns/{column} {"gate": …}` (`null` removes it):
 
 | Field | |
 |---|---|
-| `approvers` | `editors` (any project editor), or a list of people who are editors |
+| `approvers` | A list of people who are the project's editors; left out, any editor |
 | `required` | How many distinct approvals, 1 by default, at most the number of named approvers |
 | `agent` | Optional: an agent review that runs first (§5.4): `prompt`, `model`, `effort` |
 
-A card in a gated column has a **review state**: none, `agent` (the agent
-review is running), `pending` (waiting on people), `approved` or
-`changes_requested`.
+A card in a gated column has a **review state** (`cards.review`): none,
+`agent` (the agent review is running), `pending` (waiting on people),
+`approved` or `changes_requested`. Each time the gate asks anew is a new
+round (`cards.review_round`); approvals count within one. Decisions are kept
+in `boards.card_reviews`.
 
 ### 5.2 When a gate asks
 
-- In a column with a step, when the step is done.
-- In a column without a step, when the card enters.
-- Asking means running the agent review if there is one, then `pending` and
-  a notice to the approvers (§7).
+- In a column with a step, when the step is done: the worker asks instead
+  of moving the card on.
+- In a column without a step, when the card enters (moved or added there).
+- Asking means running the agent review if there is one and the card has a
+  thread, then `pending` and a notice to the approvers (§7).
 
 ### 5.3 Holding and deciding
 
-- Until it's `approved`, no move takes the card out of the column. That
-  covers people, the CLI, agents and the step worker: each gets 409
-  `gate-pending`, with who it waits on. Reordering within the column is
-  fine.
+- Until it's `approved`, no move takes the card out of the column. Every
+  move goes through one path (people, the CLI, agents and the step worker),
+  which answers 409 `urn:anastro:problem:gate-pending` saying what it waits
+  on. Reordering within the column is fine.
 - `POST …/cards/{card}/review {decision: approve | request_changes, comment}`
-  decides. People who can't approve are refused: anyone not in `approvers`,
-  and the card's creator, the person who last moved it into the column, and
-  its thread's acting-as user. Approvals must come from distinct people.
+  decides (an MCP tool for people). People who can't approve get 403:
+  anyone not an editor or not in `approvers`, the card's creator, the person
+  who moved it into the column (`cards.entered_by`), and its thread's
+  acting-as user. Approvals must come from distinct people. People don't
+  decide while the agent reviewer is at work.
 - Once enough approve, the card is `approved`. A column whose step has
-  `advance = when_done` moves it on at once; otherwise anyone may move it.
-- `request_changes` needs a comment. It's sent to the card's thread as a
-  message from the reviewer ("Changes requested at Review by Sam: …"),
-  approvals reset, and the column's step runs again, so the gate asks again
-  when it's done. In a column without a step, the message goes and the card
-  waits for the next review.
-- A project owner or org admin may **force** a card past its gate. That's
-  recorded on the card and in the audit log.
-- A pull request rule (§6.2) moves a card through its gate, recorded the
-  same way: a merge on GitHub is a decision made there.
+  `advance = when_done` moves it on at once, as whoever approved last;
+  otherwise anyone may move it. Leaving the column clears its review.
+- `request_changes` needs a comment. It's sent to the card's thread as
+  "Changes requested at Review by Sam: …", approvals reset (a new round
+  begins when the gate asks again), and in a column with a step the step's
+  prompt follows the comment, so the step runs again and the gate asks again
+  when it's done; nobody decides meanwhile. In a column without a step, the
+  message goes and the card waits for the next decision.
+- A project owner or org admin may **force** a card past its gate: a move
+  with `force: true` (`anastroctl board card move --force`, Force past gate
+  in the card's menu). It's recorded as a `force` decision, on the card
+  (`forced_by`) and as a `board.card_forced` audit event. Others get 403.
+- A pull request rule (§6.2) will move a card through its gate, recorded
+  the same way: a merge on GitHub is a decision made there.
 
 ### 5.4 Agent reviewers
 
-A gate's `agent` review runs as a sub-agent of the card's thread (spec §14.16):
-a fresh context with a stopped copy of the thread's machines, the gate's
-prompt, and the step's summary. It reviews, then calls `board_step_done`
-with `approve` or `request_changes` and its comments.
+A gate's `agent` review runs as a sub-agent of the card's thread (spec
+§14.16), as the sub-agent tool starts one: a fresh context with stopped
+copies of the thread's machines, titled "Review: <card>", given the gate's
+prompt and the step's summary. It reviews, then calls `board_step_done` with
+`approve` or `request_changes` and its comments as the summary.
 
 - `approve` counts as one approval, and then people are asked, if the gate
   needs more.
 - `request_changes` works as a person's would: the comments go to the card's
-  thread and the step runs again.
-- A sub-agent that ends without a verdict counts as `request_changes` with
-  "the reviewer gave no verdict", so a broken reviewer never lets work
-  through.
+  thread as "Changes requested at Review by the agent reviewer: …", and the
+  step runs again.
+- A sub-agent that ends (idle, failed or archived) without a verdict counts
+  as `request_changes` with "The reviewer gave no verdict.", so a broken
+  reviewer never lets work through. The pi trigger wakes the worker for it.
+- If the reviewer can't be started (the card is a draft, or sub-agents are
+  at their limit), the gate asks people directly.
 - Its usage counts against the card's thread, and it shows in the thread's
   timeline as any sub-agent does.
 
 ### 5.5 On every surface
 
-- Cards show `Review 1/2`, or `Changes requested`. Their menu and the
-  thread's header have **Approve** and **Request changes** for those who may.
-- `anastroctl board card review BOARD CARD --approve | --request-changes -m TEXT`.
-- `board_review` is an MCP tool for people's clients. It isn't an agent
-  tool: agents review only as a gate's reviewer.
+- Cards show `Agent reviewing`, `Review 1/2`, `Approved`, `Forced by …` or
+  `Changes requested`, with who it waits on on hover; columns show the gate.
+  Their menu has **Approve** and **Request changes** for those who may, and
+  **Force past gate** for owners. The column menu has **Edit gate**.
+- The thread's header has Approve and Request changes while its card waits
+  on you (`GET /v1/threads/{id}/cards` lists a thread's cards for people).
+- `anastroctl board card review BOARD CARD --approve | --request-changes -m TEXT`,
+  `anastroctl board column gate BOARD COLUMN [--approvers a,b] [--required N]
+  [--agent-prompt P] [--agent-model M] | --off`, and `board show` marks
+  gates and reviews.
+- `review_board_card` is an MCP tool for people's clients. It isn't an
+  agent tool: agents review only as a gate's reviewer.
 
 ## 6. Dependencies and pull request rules
 

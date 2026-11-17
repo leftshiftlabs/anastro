@@ -244,16 +244,35 @@ async fn spawn_subagent(
     Json(req): Json<SpawnSubagent>,
 ) -> Result<(StatusCode, Json<Subagent>), ApiError> {
     let p = parent(&state, &principal, &access, id).await?;
-    let db = db(&state)?;
     let call = headers
         .get(IDEMPOTENCY_KEY)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let (made, sub) = spawn(&state, &p, req, call).await?;
+    let status = if made {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(sub)))
+}
+
+/// Start a sub-agent of `p`: whether this call made it (false when `call`
+/// started one already), and the sub-agent. A gate's agent reviewer starts
+/// this way too (docs/board-automation.md §5.4).
+pub(super) async fn spawn(
+    state: &AppState,
+    p: &db_threads::Thread,
+    req: SpawnSubagent,
+    call: Option<String>,
+) -> Result<(bool, Subagent), ApiError> {
+    let id = p.id;
+    let db = db(state)?;
     if let Some(call) = &call
         && let Some(existing) = db_threads::subagent_by_call(db, id, call).await?
     {
         let t = db_threads::get(db, existing).await?.expect("just found");
-        return Ok((StatusCode::OK, Json(describe(&state, &t).await?)));
+        return Ok((false, describe(state, &t).await?));
     }
     let task = req.task.trim();
     if task.is_empty() {
@@ -270,7 +289,7 @@ async fn spawn_subagent(
     let mut at_work = 0;
     for c in db_threads::subagents(db, id).await? {
         if matches!(
-            describe(&state, &c).await?.status,
+            describe(state, &c).await?.status,
             SubagentStatus::Running | SubagentStatus::Waiting
         ) {
             at_work += 1;
@@ -311,7 +330,7 @@ async fn spawn_subagent(
         ThreadAccess::Supervised
     };
     let child = start(
-        &state,
+        state,
         p.acting_as,
         CreateThread {
             project: p.project_id,
@@ -339,7 +358,7 @@ async fn spawn_subagent(
             .await?
             .expect("linked");
         let t = db_threads::get(db, existing).await?.expect("just found");
-        return Ok((StatusCode::OK, Json(describe(&state, &t).await?)));
+        return Ok((false, describe(state, &t).await?));
     }
 
     let actor = format!("thread:{id}");
@@ -356,7 +375,7 @@ async fn spawn_subagent(
                 Err(_) => continue,
             };
             if let Err(e) =
-                machines::copy_machine(&state, m, &snapshot, child_id, p.acting_as, false, &actor)
+                machines::copy_machine(state, m, &snapshot, child_id, p.acting_as, false, &actor)
                     .await
             {
                 tracing::warn!(machine = %m.id, subagent = %child_id, error = %e, "copying a machine for a sub-agent");
@@ -376,7 +395,7 @@ async fn spawn_subagent(
     }
 
     let _ = submit(
-        &state,
+        state,
         child_id,
         Message {
             text: task.to_owned(),
@@ -392,7 +411,7 @@ async fn spawn_subagent(
     )
     .await?;
     let t = db_threads::get(db, child_id).await?.expect("just made");
-    Ok((StatusCode::CREATED, Json(describe(&state, &t).await?)))
+    Ok((true, describe(state, &t).await?))
 }
 
 /// The thread's sub-agents, oldest first, each with where it is and its answer.
