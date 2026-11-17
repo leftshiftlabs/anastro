@@ -388,7 +388,7 @@ export class Host {
       thread: (conversationId) => {
         const thread = session.byConversation.get(conversationId);
         const row = thread === undefined ? undefined : session.threads.get(thread);
-        return row && ({ thread: row.thread_id, project: row.project_id, access: row.access } satisfies ThreadInfo);
+        return row && ({ thread: row.thread_id, project: row.project_id, access: row.access, kind: row.kind } satisfies ThreadInfo);
       },
       cluster: (thread) => this.opts.cluster(thread),
       allowRules: (project) => (this.opts.allowRules ?? ((p) => allowRules(sql, p)))(project),

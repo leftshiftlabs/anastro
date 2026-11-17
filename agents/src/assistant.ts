@@ -2,7 +2,9 @@
 // talks with its person, and its background runs. Their sessions get these
 // tools and prompt instead of the machine tools: the assistant has no
 // machines of its own and hands machine work to threads (§6.6). Runs only
-// read and notify (§6.4); the home thread may also start and message threads.
+// read and notify (§6.4) unless their person confirmed a grant; the home thread
+// may also start and message threads. Calls that reach beyond its own business
+// go through its gate (§6.3).
 import type { Context } from "@earendil-works/chord";
 import {
   defineExtension,
@@ -17,7 +19,7 @@ import {
 import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Cluster } from "./anastrod/client";
 import type { components } from "./anastrod/cluster";
-import { headers, text, type ThreadInfo, ToolError, type ToolDeps, unwrap } from "./tools";
+import { gate, headers, text, type ThreadInfo, ToolError, type ToolDeps, unwrap } from "./tools";
 
 export type ThreadKind = "thread" | "assistant_home" | "assistant_run";
 
@@ -40,6 +42,7 @@ export function configureAssistant(registry: Registry, deps: ToolDeps, kind: Thr
   if (kind === "thread") return;
   for (const name of NOT_FOR_ASSISTANTS) registry.uninstall({ name } as Extension);
   registry.install(assistantTools(deps));
+  registry.install(delegateTools(deps));
   registry.install(kind === "assistant_home" ? homeTools(deps) : runTools(deps));
 }
 
@@ -81,13 +84,17 @@ export function assistantPrompt(c: AssistantContext): string {
         `matters to them, and act for them with their access and no more. You have no machines: to get work done, ` +
         `start a thread in the right project (thread_start) or message one of theirs (thread_send); those threads ` +
         `have their own machines and ask ${person} before risky steps. When ${person} asks you to follow something ` +
-        `up later, set a timer (timer_set) with a note saying exactly what to do. Background runs wake you on events ` +
-        `and timers between conversations and notify ${person}; their notices are listed below.`
+        `up later, set a timer (timer_set) or, for "when X happens", a watch (watch_set), with a note saying exactly ` +
+        `what to do. If that later step should act (message or start threads), ask ${person} to pre-approve it with ` +
+        `grant_request and pass the grant along; without one, background runs only read and ask. Some of your calls ` +
+        `are checked against ${person}'s rules and may ask them first, or be stopped by a reviewer: take a refusal as ` +
+        `an answer and find another way. Background runs wake you on events and timers between conversations and ` +
+        `notify ${person}; their notices are listed below.`
       : `You are ${person}'s assistant in Anastro, woken for a background run. ${person} isn't watching: this run ` +
         `is a thread of its own they can open later. In a run you read (threads_list, thread_read, your memory), ` +
-        `keep your memory and timers, and tell ${person} what they need to know with notify. You can't start or ` +
-        `message threads here; if something should be done, say so in a notice and ${person} can ask you in your ` +
-        `home thread. Start quiet and earn attention: notify only what ${person} would want to hear now, in one ` +
+        `keep your memory, timers and watches, and tell ${person} what they need to know with notify. Starting or ` +
+        `messaging threads asks ${person} first unless this run was woken under a grant they confirmed, and then ` +
+        `only for what the grant names; otherwise say in a notice what should be done. Start quiet and earn attention: notify only what ${person} would want to hear now, in one ` +
         `notice where you can; end without notifying when nothing needs them. Urgency: high only for what can't ` +
         `wait (it reaches them in quiet hours); low for what can wait for the morning brief; normal otherwise.`;
   const lines = [
@@ -99,7 +106,7 @@ export function assistantPrompt(c: AssistantContext): string {
       "pointers such as thread:<id> and what they mean to your person). user.md is what you've learned about them; " +
       "tasks/<slug>.md one file per piece of ongoing work; notes/<slug>.md anything else. Files are capped (4 KiB for " +
       "user.md, 8 KiB others, 64 KiB in all): curate and merge rather than append. instructions.md is your person's " +
-      "own: follow it; you can't change it, but you can suggest a change to them.",
+      "own: follow it; you can't change it, but you can propose a change (instructions_propose).",
     "",
     `## instructions.md (from ${person})`,
     c.instructions.trim() || "(empty)",
@@ -317,6 +324,81 @@ function assistantTools(deps: ToolDeps): Extension {
       }),
     }),
     defineTool({
+      name: "watch_set",
+      description:
+        "Wake on an event rather than a time: when a thread (thread:<id>) or pull request (pr:<owner>/<repo>#<n>) has " +
+        "one of `events` (finished, failed, waiting, review, comment, checks, merged, closed; any when empty). `note` " +
+        "says what to do then; the run it wakes sees only the note, your memory and the event. `grant` is a grant your " +
+        "person confirmed, letting that run act on what it names. `deadline` (RFC 3339) fires `deadline_note` instead " +
+        "if nothing happens by then. Lasts `days` (at most 14).",
+      parameters: obj({
+        subject: str(),
+        events: opt(arr(oneOf(["finished", "failed", "waiting", "review", "comment", "checks", "merged", "closed"] as const))),
+        note: str({ minLength: 1, maxLength: 2000 }),
+        days: opt(int({ minimum: 1, maximum: 14 })),
+        grant: opt(str()),
+        deadline: opt(str()),
+        deadline_note: opt(str()),
+      }),
+      replay: "safe",
+      execute: run(async (a, _info, cluster, _api, context) => {
+        const w = await unwrap(
+          await cluster.POST("/v1/assistant/watches", {
+            body: {
+              subject: a.subject,
+              events: a.events ?? [],
+              note: a.note,
+              days: a.days ?? null,
+              grant: a.grant ?? null,
+              deadline: a.deadline ?? null,
+              deadline_note: a.deadline_note ?? null,
+            },
+            signal: context.abortSignal,
+          }),
+        );
+        return text(`watching ${w.subject} (${w.id}) until ${w.until}${w.deadline ? ", with a deadline" : ""}`);
+      }),
+    }),
+    defineTool({
+      name: "watch_list",
+      description: "Your watches: what each waits for, and until when.",
+      parameters: obj({}),
+      execute: run(async (_a, _info, cluster, _api, context) => {
+        const list = await unwrap(await cluster.GET("/v1/assistant/watches", { signal: context.abortSignal }));
+        if (list.length === 0) return text("no watches");
+        return text(
+          list
+            .map((w) => `- ${w.id}: ${w.subject} on ${w.events.length ? w.events.join(", ") : "anything"} until ${w.until}${w.grant ? ` (grant ${w.grant})` : ""}: ${w.note}`)
+            .join("\n"),
+        );
+      }),
+    }),
+    defineTool({
+      name: "watch_cancel",
+      description: "Stop a watch, and its deadline if it has one: once what it waited for is dealt with.",
+      parameters: obj({ id: str() }),
+      replay: "safe",
+      execute: run(async (a, _info, cluster, _api, context) => {
+        const res = await cluster.DELETE("/v1/assistant/watches/{id}", { params: { path: { id: a.id } }, signal: context.abortSignal });
+        if (!res.response.ok && res.response.status !== 404) return text(`cancelling ${a.id}: ${res.response.status}`, true);
+        return text(`cancelled ${a.id}`);
+      }),
+    }),
+    defineTool({
+      name: "instructions_propose",
+      description:
+        "Suggest a new instructions.md to your person: the whole file, and why. It's theirs, so you can't write it; " +
+        "they accept or reject the change. Propose only what they said or plainly showed they want.",
+      parameters: obj({ content: str({ maxLength: 4096 }), reason: str({ minLength: 1, maxLength: 1000 }) }),
+      replay: "safe",
+      execute: run(async (a, _info, cluster, _api, context) => {
+        const p = await unwrap(
+          await cluster.POST("/v1/assistant/proposals", { body: { content: a.content, reason: a.reason }, signal: context.abortSignal }),
+        );
+        return text(`proposed (${p.id}); your person decides`);
+      }),
+    }),
+    defineTool({
       name: "notices_recent",
       description: "The notices you sent your person lately, newest first, with whether they read them and their feedback.",
       parameters: obj({ limit: opt(int({ minimum: 1, maximum: 100 })) }),
@@ -394,17 +476,27 @@ function runTools(deps: ToolDeps): Extension {
   return defineExtension({ name: "anastro-assistant-run", tools: tools as never });
 }
 
-function homeTools(deps: ToolDeps): Extension {
+/** Starting and messaging its person's threads (`delegate`), behind its gate. */
+function delegateTools(deps: ToolDeps): Extension {
   const run = runner(deps);
   const tools = [
     defineTool({
       name: "thread_start",
       description:
         "Start a thread for your person in one of the projects you watch, on `message` (everything it needs: it " +
-        "doesn't see this conversation). It runs as them, with its own machines and approvals. `model` is optional.",
+        "doesn't see this conversation). It runs as them, with its own machines and approvals. `model` is optional. " +
+        "In a background run this asks your person first unless they confirmed a grant for it.",
       parameters: obj({ project: str(), title: str({ minLength: 1, maxLength: 200 }), message: str({ minLength: 1 }), model: opt(str()) }),
       replay: "safe",
       execute: run(async (a, info, cluster, api, context) => {
+        const denied = await gate(deps, info, api, context, {
+          tool: "thread_start",
+          summary: `Start a thread "${a.title}" in project ${a.project}: ${a.message.slice(0, 300)}`,
+          args: a,
+          subject: `project:${a.project}`,
+          class: "delegate",
+        });
+        if (denied) return denied;
         const d = await unwrap(
           await cluster.POST("/v1/assistant/threads", {
             body: { project: a.project, title: a.title, message: a.message, ...(a.model ? { model: a.model } : {}) },
@@ -418,20 +510,66 @@ function homeTools(deps: ToolDeps): Extension {
     defineTool({
       name: "thread_send",
       description:
-        "Send one of your person's threads a message, as through you: it takes it up after what it's doing. Use it to " +
-        "steer work they asked you to look after.",
-      parameters: obj({ id: str(), message: str({ minLength: 1 }) }),
+        "Send one of your person's threads a message, as through you. `mode`: `queue` (the default) takes it up after " +
+        "what it's doing; `next_round` steers it after its current step; `interrupt` stops what it's running first. " +
+        "A teammate's thread is outward: your person's rules decide whether that asks. In a background run this asks " +
+        "first unless they confirmed a grant for it.",
+      parameters: obj({
+        id: str(),
+        message: str({ minLength: 1 }),
+        mode: opt(oneOf(["queue", "next_round", "interrupt"] as const)),
+      }),
       replay: "safe",
       execute: run(async (a, info, cluster, api, context) => {
+        const id = a.id.replace(/^thread:/, "");
+        const denied = await gate(deps, info, api, context, {
+          tool: "thread_send",
+          summary: `${a.mode && a.mode !== "queue" ? "Steer" : "Message"} thread:${id}: ${a.message.slice(0, 300)}`,
+          args: { thread: id, message: a.message, mode: a.mode ?? "queue" },
+          subject: `thread:${id}`,
+          class: "delegate",
+        });
+        if (denied) return denied;
         await unwrap(
           await cluster.POST("/v1/assistant/threads/{id}/messages", {
-            params: { path: { id: a.id.replace(/^thread:/, "") } },
-            body: { message: a.message },
+            params: { path: { id } },
+            body: { message: a.message, ...(a.mode ? { mode: a.mode } : {}) },
             headers: headers(info, api),
             signal: context.abortSignal,
           }),
         );
         return text("sent");
+      }),
+    }),
+  ];
+  return defineExtension({ name: "anastro-assistant-delegate", tools: tools as never });
+}
+
+function homeTools(deps: ToolDeps): Extension {
+  const run = runner(deps);
+  const tools = [
+    defineTool({
+      name: "grant_request",
+      description:
+        "When your person asks you to act later on their behalf (\"when the review on #412 lands, address the comments\"), " +
+        "ask them to pre-approve it: the actions (create_thread, send_message, steer_thread), the subjects " +
+        "(thread:<id>, pr:<owner>/<repo>#<n>, project:<id>) and their words, quoted. They confirm it as a notice; " +
+        "then pass its id to watch_set or timer_set so the run it wakes may act. Lasts `days` (at most 14).",
+      parameters: obj({
+        actions: arr(oneOf(["create_thread", "send_message", "steer_thread"] as const), { minItems: 1 }),
+        subjects: arr(str(), { minItems: 1, maxItems: 10 }),
+        request: str({ minLength: 1, maxLength: 1000 }),
+        days: opt(int({ minimum: 1, maximum: 14 })),
+      }),
+      replay: "safe",
+      execute: run(async (a, _info, cluster, _api, context) => {
+        const g = await unwrap(
+          await cluster.POST("/v1/assistant/grants", {
+            body: { actions: a.actions, subjects: a.subjects, request: a.request, days: a.days ?? null },
+            signal: context.abortSignal,
+          }),
+        );
+        return text(`asked your person to confirm grant ${g.id}; it works once they do (until ${g.expires_at})`);
       }),
     }),
   ];

@@ -157,11 +157,15 @@ export function mcpTools(
         if (info === undefined)
           return text("this conversation isn't a thread", true);
         try {
+          const hints = (tool.annotations ?? {}) as { readOnlyHint?: boolean; destructiveHint?: boolean };
           const denied = await gate(deps, info, api, context, {
             tool: tool.name,
             summary: summary(tool, args ?? {}),
             args: args ?? {},
             subject: "",
+            description: tool.description ?? tool.title ?? "",
+            readOnly: hints.readOnlyHint === true,
+            destructive: hints.destructiveHint === true,
           });
           if (denied) return denied;
           const r = await unwrap(

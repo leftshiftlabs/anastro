@@ -21,7 +21,13 @@ import type { Cluster } from "./anastrod/client";
 import type { BashResult, Machine } from "./anastrod/machines";
 import { allowed, requestApproval, type AllowRule } from "./approvals";
 
-export type ThreadInfo = { thread: string; project: string; access: "supervised" | "full" };
+export type ThreadInfo = {
+  thread: string;
+  project: string;
+  access: "supervised" | "full";
+  /** The assistant's threads go by its own rules (docs/assistant.md §6.3). */
+  kind?: "thread" | "assistant_home" | "assistant_run";
+};
 
 export type ToolDeps = {
   /** The thread a conversation of this session belongs to. */
@@ -166,19 +172,64 @@ export async function resolve(cluster: Cluster, info: ThreadInfo, machine: strin
 
 const describe = (m: Machine) => `${m.name} (${m.id}): ${m.state}${m.host ? ` on ${m.host}` : ""}`;
 
-type Gate = { tool: string; summary: string; args: JsonObject; subject: string };
+type Gate = {
+  tool: string;
+  summary: string;
+  args: JsonObject;
+  subject: string;
+  /** For the assistant's gate: what the tool says of itself. */
+  description?: string;
+  readOnly?: boolean;
+  destructive?: boolean;
+  /** One of the assistant's own tools: its action class. */
+  class?: "read" | "self" | "delegate" | "outward" | "destructive";
+};
 
 /**
- * In supervised mode, ask a person first unless a project rule allows it. Returns an error result when denied,
- * `undefined` to go ahead.
+ * In supervised mode, ask a person first unless a project rule allows it; the assistant's threads ask its gate.
+ * Returns an error result when denied, `undefined` to go ahead.
  */
 export async function gate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionApi, context: Context, g: Gate) {
+  if (info.kind === "assistant_home" || info.kind === "assistant_run") return assistantGate(deps, info, api, context, g);
   if (info.access === "full") return undefined;
   if (allowed(await deps.allowRules(info.project), g.tool, g.subject)) return undefined;
   const decision = await requestApproval(api, context, { tool: g.tool, summary: g.summary, args: g.args });
   if (decision.status === "approved") return undefined;
   const why = decision.reason !== undefined ? `\nThey sent this instead: ${decision.reason}` : "";
   return text(`denied by ${decision.decidedBy ?? "a person"}: ${g.summary}${why}`, true);
+}
+
+/**
+ * The assistant's rules for a call (§6.3, §6.4): act, ask its person first, or don't, as `apid` says after its
+ * person's rules, what woke a run, and auto-review. When `apid` can't say, it asks.
+ */
+async function assistantGate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionApi, context: Context, g: Gate) {
+  let verdict: { verdict: "act" | "ask" | "deny"; reason?: string | null; reviewed: boolean } | undefined;
+  try {
+    const res = await deps.cluster(info.thread).POST("/v1/assistant/gate", {
+      body: {
+        tool: g.tool,
+        summary: g.summary,
+        args: g.args as Record<string, never>,
+        description: g.description ?? "",
+        subject: g.subject || null,
+        read_only: g.readOnly ?? false,
+        destructive: g.destructive ?? false,
+        class: g.class ?? null,
+      },
+      signal: context.abortSignal,
+    });
+    if (res.data) verdict = res.data;
+  } catch {
+    verdict = undefined;
+  }
+  if (verdict?.verdict === "act") return undefined;
+  if (verdict?.verdict === "deny") return text(`the reviewer stopped this: ${verdict.reason ?? "it didn't match what your person asked for"}`, true);
+  const why = verdict?.reason ? `\n\nWhy it asks: ${verdict.reason}` : "";
+  const decision = await requestApproval(api, context, { tool: g.tool, summary: `${g.summary}${why}`, args: g.args });
+  if (decision.status === "approved") return undefined;
+  const instead = decision.reason !== undefined ? `\nThey sent this instead: ${decision.reason}` : "";
+  return text(`denied by ${decision.decidedBy ?? "your person"}: ${g.summary}${instead}`, true);
 }
 
 export function machineTools(deps: ToolDeps): Extension {
