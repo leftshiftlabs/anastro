@@ -600,6 +600,52 @@ async fn events_batch_into_one_read_only_run_that_notifies(pool: PgPool) {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Once its person approved that call, as the run's log records it, it may.
+    let session: Uuid =
+        sqlx::query_scalar("select session_id from pi.threads where thread_id = $1::uuid")
+            .bind(&run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for (n, record) in [
+        json!({ "kind": "anastro.approval", "data": { "id": "ap1", "tool": "thread_send",
+            "args": { "thread": ids[1], "message": "retry" }, "status": "pending" } }),
+        json!({ "kind": "anastro.approval-decision", "data": { "id": "ap1", "decision": "approved" } }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "insert into pi.entries (session_id, id, conversation_id, commit_seq, record) values ($1, $2, 1, $2, $3)",
+        )
+        .bind(session)
+        .bind(100 + n as i64)
+        .bind(record.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let send = |thread: String| {
+        let token = &token;
+        let api = &api;
+        async move {
+            api.call(
+                Method::POST,
+                &format!("/v1/assistant/threads/{thread}/messages"),
+                token,
+                Some(json!({ "message": "retry" })),
+            )
+            .await
+            .0
+        }
+    };
+    let status = send(ids[1].clone()).await;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(
+        send(ids[0].clone()).await,
+        StatusCode::FORBIDDEN,
+        "only the thread approved"
+    );
     for n in 0..3 {
         let (status, notice) = api
             .call(

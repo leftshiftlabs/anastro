@@ -2247,22 +2247,34 @@ async fn may_delegate(
             }
         }
     }
+    // Or its person approved this very call: the approval and their
+    // decision are in the run's log (the sidecar lists only pending ones).
     let target = subject.split_once(':').map_or("", |(_, v)| v);
-    if let Some(agents) = state.agents.as_ref()
-        && let Ok(live) = agents.client.thread_state(&run).await
-        && live.pending_approvals.iter().any(|p| {
-            p.tool == tool
-                && matches!(p.status, agents::ApprovalStatus::Approved)
-                && p.args
-                    .get(if action == "create_thread" {
-                        "project"
-                    } else {
-                        "thread"
-                    })
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| v == target)
-        })
-    {
+    let key = if action == "create_thread" {
+        "project"
+    } else {
+        "thread"
+    };
+    let approved: bool = {
+        let mut conn = db(state)?.read().await?;
+        sqlx::query_scalar(
+            "select exists (select from pi.threads p \
+               join pi.entries r on r.session_id = p.session_id and r.record::jsonb ->> 'kind' = 'anastro.approval' \
+               join pi.entries d on d.session_id = p.session_id \
+                 and d.record::jsonb ->> 'kind' = 'anastro.approval-decision' \
+                 and d.record::jsonb -> 'data' ->> 'id' = r.record::jsonb -> 'data' ->> 'id' \
+               where p.thread_id = $1 and r.record::jsonb -> 'data' ->> 'tool' = $2 \
+                 and r.record::jsonb -> 'data' -> 'args' ->> $3 = $4 \
+                 and d.record::jsonb -> 'data' ->> 'decision' = 'approved')",
+        )
+        .bind(run)
+        .bind(tool)
+        .bind(key)
+        .bind(target)
+        .fetch_one(&mut *conn)
+        .await?
+    };
+    if approved {
         return Ok(run);
     }
     Err(forbidden(
