@@ -81,21 +81,22 @@ impl Kind {
         self != Kind::Org
     }
 
-    /// `(id, org, project)` of the resource with ID `$1`. Adding a kind is a
-    /// variant and a query here.
+    /// `(id, org, project, assistant_of)` of the resource with ID `$1`.
+    /// Adding a kind is a variant and a query here.
     fn lookup(self) -> &'static str {
         match self {
-            Kind::Org => "select id, id, null::uuid from auth.orgs where id = $1",
-            Kind::Project => "select id, org_id, id from auth.projects where id = $1",
+            Kind::Org => "select id, id, null::uuid, null::uuid from auth.orgs where id = $1",
+            Kind::Project => "select id, org_id, id, null::uuid from auth.projects where id = $1",
             Kind::ServiceAccount => {
-                "select id, org_id, project_id from auth.service_accounts where id = $1"
+                "select id, org_id, project_id, null::uuid from auth.service_accounts where id = $1"
             }
             Kind::Machine => {
-                "select m.id, p.org_id, m.project_id from machines.machines m \
+                "select m.id, p.org_id, m.project_id, null::uuid from machines.machines m \
                  join auth.projects p on p.id = m.project_id where m.id = $1"
             }
             Kind::Thread => {
-                "select t.id, p.org_id, t.project_id from threads.threads t \
+                "select t.id, p.org_id, t.project_id, \
+                   case when t.kind <> 'thread' then t.acting_as end from threads.threads t \
                  join auth.projects p on p.id = t.project_id where t.id = $1"
             }
         }
@@ -126,6 +127,9 @@ pub struct Resource {
     pub id: Uuid,
     pub org: Uuid,
     pub project: Option<Uuid>,
+    /// For an assistant's thread, its person: no one else may reach it
+    /// (docs/assistant.md §6.9).
+    pub assistant_of: Option<Uuid>,
 }
 
 impl Resource {
@@ -147,15 +151,16 @@ pub async fn resolve(db: &Db, kind: Kind, key: &str) -> Result<Option<Resource>,
         (_, Err(_)) => return Ok(None),
     };
     let mut conn = db.read().await?;
-    let row: Option<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(kind.lookup())
+    let row: Option<(Uuid, Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(kind.lookup())
         .bind(id)
         .fetch_optional(&mut *conn)
         .await?;
-    Ok(row.map(|(id, org, project)| Resource {
+    Ok(row.map(|(id, org, project, assistant_of)| Resource {
         kind,
         id,
         org,
         project,
+        assistant_of,
     }))
 }
 

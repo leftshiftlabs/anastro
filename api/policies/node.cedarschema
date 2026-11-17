@@ -50,6 +50,7 @@
   project_owner?: Group,
   project_editor?: Group,
   project_viewer?: Group,
+  assistant_of?: User,
 };
     type AuthContext = {
       auth_method: String,

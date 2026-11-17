@@ -179,6 +179,7 @@ fn resource(kind: Kind, in_project: bool) -> Resource {
         },
         org,
         project: (in_project && kind.in_project()).then(Uuid::now_v7),
+        assistant_of: None,
     }
 }
 
@@ -547,4 +548,48 @@ fn scoped_roles_need_a_resource_they_apply_to() {
         let err = operations(&spec(path, ext)).unwrap_err().to_string();
         assert!(err.contains(problem), "{err}");
     }
+}
+
+/// An assistant's threads are its person's alone (docs/assistant.md §6.9):
+/// an org admin owns every project but not someone's assistant, and a
+/// cluster admin and a service account reach none.
+#[test]
+fn an_assistant_is_its_persons_alone() {
+    let policies = Policies::from_spec_with_rules(&cluster_openapi(), CLUSTER_RULES).unwrap();
+    let person = user(None);
+    let Principal::User { id: person_id, .. } = &person else {
+        unreachable!()
+    };
+    let mut thread = resource(Kind::Thread, true);
+    thread.assistant_of = Some(*person_id);
+    let decide = |thread: &Resource, who: &Principal, org: Option<&str>, project: Option<&str>| {
+        let access = Access {
+            org: org.map(Into::into),
+            project: project.map(Into::into),
+            in_project: true,
+        };
+        policies.decide(
+            who,
+            "thread_entries",
+            Some(Scope {
+                resource: thread,
+                access: &access,
+            }),
+        )
+    };
+    assert!(decide(&thread, &person, None, Some("owner")));
+    assert!(
+        !decide(&thread, &user(None), Some("admin"), None),
+        "an org admin"
+    );
+    assert!(!decide(
+        &thread,
+        &user(Some("cluster:admin")),
+        Some("owner"),
+        None
+    ));
+    assert!(!decide(&thread, &service_account(), None, Some("owner")));
+    // Any other thread is the project's as before.
+    thread.assistant_of = None;
+    assert!(decide(&thread, &user(None), Some("admin"), None));
 }

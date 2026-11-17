@@ -82,3 +82,14 @@ unless {
     Action::"get_rebalance"
   ]
 };
+
+// An assistant is its person's alone (docs/assistant.md §6.9): no one else
+// reads or steers its home thread or runs, org owners, org admins and
+// cluster admins included, and no service account does.
+@id("an-assistant-is-its-persons-alone")
+forbid (principal is User, action, resource is Thread)
+when { resource has assistant_of && principal != resource.assistant_of };
+
+@id("service-accounts-reach-no-assistant")
+forbid (principal is ServiceAccount, action, resource is Thread)
+when { resource has assistant_of };

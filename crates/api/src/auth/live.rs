@@ -169,6 +169,7 @@ mod tests {
             id: Uuid::new_v4(),
             org: Uuid::new_v4(),
             project: None,
+            assistant_of: None,
         };
         let authorization = LiveAuthorization::new(&app, &principal, resource);
         assert!(!authorization.authorized("project:viewer").await);

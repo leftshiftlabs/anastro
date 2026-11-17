@@ -323,7 +323,8 @@ action {} appliesTo {{
     entity Machine in [Project] {{
     {org}{project}}};
     entity Thread in [Project, Role, Group] {{
-    {org}{project}}};
+    {org}{project}  assistant_of?: User,
+}};
     type AuthContext = {{
       auth_method: String,
     }};
@@ -515,6 +516,12 @@ impl Policies {
                 let res = uid(resource.kind.entity_type(), &resource.id.to_string());
                 let entry = entities.entry(res.clone()).or_default();
                 entry.0.extend(groups.attrs());
+                if let Some(person) = resource.assistant_of {
+                    entry.0.insert(
+                        "assistant_of".into(),
+                        RestrictedExpression::new_entity_uid(uid("User", &person.to_string())),
+                    );
+                }
                 match resource.kind {
                     Kind::Org | Kind::ServiceAccount => {}
                     Kind::Project => {

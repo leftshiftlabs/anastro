@@ -314,7 +314,8 @@ async fn a_person_turns_it_on_and_its_threads_are_theirs_alone(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(t["thread"]["kind"], "assistant_home");
-    // An org owner reaches every project, but not someone's assistant.
+    // An org owner reaches every project, but not someone's assistant: the
+    // policy refuses it before the handler would.
     let (status, _) = api
         .call(
             Method::GET,
@@ -323,7 +324,7 @@ async fn a_person_turns_it_on_and_its_threads_are_theirs_alone(pool: PgPool) {
             None,
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         api.call(Method::GET, &path, &admin, None).await.0,
         StatusCode::NOT_FOUND
