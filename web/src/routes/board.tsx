@@ -205,16 +205,23 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
         }
         titleLabel={d.board.name}
         context={
-          project && (
+          project &&
+          !compact && (
             <Link to="/projects/$projectId" params={{ projectId }} className="hover:text-foreground">
               {project.display_name}
             </Link>
           )
         }
       >
-        <Button size="sm" onClick={() => setEditing("new")}>
-          <PlusIcon /> Add card
-        </Button>
+        {compact ? (
+          <Button size="icon-sm" aria-label="Add card" onClick={() => setEditing("new")}>
+            <PlusIcon />
+          </Button>
+        ) : (
+          <Button size="sm" onClick={() => setEditing("new")}>
+            <PlusIcon /> Add card
+          </Button>
+        )}
         <Menu>
           <MenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="Board actions" />}>
             <EllipsisIcon />
@@ -564,6 +571,7 @@ function CardDialog({
     <Dialog open={card !== null} onOpenChange={(o) => !o && onClose()}>
       <DialogPopup className="max-w-lg">
         <form
+          className="contents"
           onSubmit={(e) => {
             e.preventDefault();
             if (ready) save.mutate(false);
@@ -640,6 +648,7 @@ function StepDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColu
     <Dialog open={column !== null} onOpenChange={(o) => !o && onClose()}>
       <DialogPopup className="max-w-lg">
         <form
+          className="contents"
           onSubmit={(e) => {
             e.preventDefault();
             if (prompt.trim()) save.mutate(step());
@@ -709,6 +718,7 @@ function AddColumnDialog({ p, open, onOpenChange, onDone }: { p: Path; open: boo
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-sm">
         <form
+          className="contents"
           onSubmit={(e) => {
             e.preventDefault();
             if (name.trim()) add.mutate();

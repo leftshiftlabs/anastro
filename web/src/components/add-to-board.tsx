@@ -54,6 +54,7 @@ function AddToBoardDialog({ thread, onClose }: { thread: Thread; onClose(): void
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogPopup className="max-w-md">
         <form
+          className="contents"
           onSubmit={(e) => {
             e.preventDefault();
             if (chosen) add.mutate();

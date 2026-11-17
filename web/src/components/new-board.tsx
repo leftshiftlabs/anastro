@@ -49,6 +49,7 @@ function NewBoardDialog({ project, onClose }: { project: Project | null; onClose
     <Dialog open={project !== null} onOpenChange={(o) => !o && onClose()}>
       <DialogPopup className="max-w-md">
         <form
+          className="contents"
           onSubmit={(e) => {
             e.preventDefault();
             if (name.trim() && project) create.mutate();
