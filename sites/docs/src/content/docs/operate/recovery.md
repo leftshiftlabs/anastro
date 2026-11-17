@@ -2,7 +2,7 @@
 title: Recovery
 description: Replace a dead node, reset one, rebuild a cluster from backups, and recover a locked-out admin.
 sidebar:
-  order: 11
+  order: 12
 ---
 
 This page covers bringing nodes and clusters back: replacing a node, resetting one, managing etcd

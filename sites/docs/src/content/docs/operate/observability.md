@@ -2,7 +2,7 @@
 title: Observability
 description: Check a cluster's health, read service logs, see built-in alerts, and export metrics over OTLP.
 sidebar:
-  order: 12
+  order: 13
 ---
 
 Every node checks itself every 30 seconds and reports what's failing and which alerts are raised.
@@ -59,7 +59,8 @@ anastroctl node restart -n cp1 apid
 ```
 
 Service names are the ones `anastroctl node services` lists: `apid`, `schedd`, `postgres`, `etcd`,
-`relay`, `agents`, `secretd`, `keyd`, `opd`, `hostagent`, `dwfsd`, and `postgres-other` during a
+`relay`, `agents`, `secretd`, `keyd`, `opd`, `hostagent`, `dwfsd`, `egress` (the
+[package firewall](/operate/package-firewall/)), and `postgres-other` during a
 Postgres major upgrade. In a 3- or 5-node cluster, `postgres` is Patroni.
 
 ## Alerts

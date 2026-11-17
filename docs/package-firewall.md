@@ -275,6 +275,24 @@ pypi_files = "https://files.pythonhosted.org/"
 
 Vendor credentials for an upstream aren't supported yet (§10).
 
+### Turning it off
+
+- **Cluster:** `enabled = false`. `machined` stops rendering `egress.env` and
+  drops `ANASTRO_PACKAGE_FIREWALL` from `hostagent.env`, so the host agent
+  restarts and rewrites `table inet anastro-machines` without the redirect:
+  plain NAT, nothing decrypted or logged. `machined` doesn't stop units that
+  leave the plan, so `anastro-egress` stays up, unused, until the node
+  reboots. Machines booted while it was off have `egress_trusted = false`
+  and pass through after it's turned back on, until their next boot.
+- **One machine:** `ANASTRO_PACKAGE_FIREWALL=off` in the machine's env. The
+  proxy gets the machine with no CA, so its registry connections are spliced
+  like any other: still redirected, still logged. A machine's env is fixed at
+  creation, so this is set when it's made. The agents' `machine_create` tool
+  takes no env, so an agent can't opt itself out.
+- There's no switch for the hostname log alone.
+
+User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
+
 ## 6. What can break
 
 - **Anything with its own CA bundle, on the registry hosts only.** Docker

@@ -228,6 +228,20 @@ the gutter's **+** to comment on them; the comment goes into your message draft.
 Creating, renaming or deleting files from the Files tab.
 :::
 
+## Installing packages
+
+On Linux workers, npm and PyPI installs go through the cluster's
+[package firewall](/operate/package-firewall/), which is on by default:
+
+- Versions [OSV](https://osv.dev) lists as malware aren't offered, and downloading one fails with
+  `403` and a message naming the advisory.
+- Versions published in the last day (your operator can change this) aren't offered yet. Asking
+  for one fails as a missing version would, such as npm's `No matching version found`.
+- Nothing else changes: the registries' usual hostnames work, with no proxy settings.
+
+To turn it off for a machine, such as one that runs Docker builds with their own certificate list,
+create it with `--env ANASTRO_PACKAGE_FIREWALL=off`.
+
 ## Spin down, resume, move or destroy
 
 ```sh

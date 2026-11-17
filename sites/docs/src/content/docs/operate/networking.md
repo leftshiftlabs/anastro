@@ -92,6 +92,10 @@ Each machine has its own address, the same on any host, and reaches the internet
 host. It can't reach other machines, its host, private and link-local ranges, the host's LAN, or any
 network the host routes to other than by its default route.
 
+Its web connections (TCP 80 and 443) go through the host's egress proxy, `anastro-egress`, which
+checks npm and PyPI packages and logs every connection's hostname; UDP 443 (QUIC) is dropped. See
+[Package firewall](/operate/package-firewall/).
+
 ## etcd peer certificates
 
 In HA clusters, etcd peers use mutual TLS with per-member identities. Keep certificates in
@@ -194,4 +198,4 @@ built. The tunnel hasn't been tested against Cloudflare itself yet.
 
 ## Next
 
-[Recovery](/operate/recovery/).
+[Package firewall](/operate/package-firewall/).

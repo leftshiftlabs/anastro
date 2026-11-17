@@ -32,6 +32,11 @@ has the long-term list, and each spec section ends with what's built so far.
   validation notes. See [Hosts](/operate/hosts/#dedicated-worker-capabilities).
 - **Mac and device-backed machines cannot live-move or save VM memory.** GPU requests need a
   Nix image with drivers; USB assigns whole isolated PCI controllers, not individual host paths.
+- **The package firewall covers npm and PyPI on Linux workers only.** macOS machines, and other
+  ecosystems (Cargo, Go, RubyGems, Maven), reach their registries unchecked. It catches malware
+  OSV knows about; the cooldown narrows the gap for the rest, without closing it. Programs with
+  their own certificate list, such as Docker builds inside a machine, fail TLS on the registry
+  hosts. See [Package firewall](/operate/package-firewall/#what-can-break).
 - **Only the workspace moves with a graceful restart on another host.** Tools and data on the
   old machine's private disk do not follow it. Keep durable work in the workspace.
 - **Workstation mounts need S3 or R2.** A node-local workspace store is inaccessible to them.
@@ -48,8 +53,8 @@ has the long-term list, and each spec section ends with what's built so far.
 - **Terminal output is scrubbed chunk by chunk** so typing stays live: a secret value split across
   two reads can get through there. Command output is scrubbed in full. Values shorter than 6
   bytes aren't scrubbed anywhere.
-- **No brokered secrets.** Agents see the values they're given; there's no egress proxy that
-  swaps in a real value for a placeholder.
+- **No brokered secrets.** Agents see the values they're given; the egress proxy doesn't swap in
+  a real value for a placeholder.
 - **GitHub.com only.** No GitHub Enterprise Server, GitLab or Gitea.
 - **The key provider is built in.** No cloud KMS, OpenBao or customer-owned keys.
 

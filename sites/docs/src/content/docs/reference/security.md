@@ -145,6 +145,12 @@ A machine reaches the internet and nothing else. The host agent's nftables rules
   VPN, a static route;
 - from any MAC or address but the machine's own, and all IPv6.
 
+A machine's web connections (TCP 80 and 443) go through its host's egress proxy, which logs each
+connection's hostname, and QUIC is dropped. For npm and PyPI, the proxy decrypts with a
+certificate authority only that machine trusts, constrained to the five registry hostnames, and
+leaves out versions OSV lists as malware and versions newer than a cooldown. See
+[Package firewall](/operate/package-firewall/).
+
 Inbound traffic reaches a machine only through `apid` and the host agent. A machine's only paths
 to the control plane are two vsock ports its host agent serves: one for git credentials and one
 for the inference gateway's model endpoints.

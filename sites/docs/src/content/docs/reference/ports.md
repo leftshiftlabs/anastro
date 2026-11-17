@@ -23,6 +23,10 @@ The image's firewall (nftables) drops inbound traffic except for these.
 | 2379, 2380 | TCP | `network.private.cidr` | etcd client and peer traffic, for Patroni's leader election only. |
 | 3340 | TCP | `network.private.cidr` | `anastrod relay`, plain HTTP, on the node's private address. Only with `iroh.run_relay = true`. |
 
+On a Linux worker, `anastro-egress` also listens on TCP 7449 at the host's address on the machines'
+bridge. Machines can't dial it: it only accepts the web connections the host agent redirects to it
+([Package firewall](/operate/package-firewall/)).
+
 The private ports are open only on control-plane nodes. A worker-only node opens just the two UDP
 ports. Postgres, Patroni and etcd run on control-plane nodes in HA mode; a single-node cluster
 runs Postgres alone.
@@ -61,7 +65,8 @@ runs Postgres alone.
 | `apid`, `schedd`, `dwfsd` | The workspaces store; the Cloudflare API, to mint R2 temporary credentials for runners. |
 | `apid`, `opd` | GitHub, 1Password, model providers, remote MCP servers. |
 | Host agents | The Nix caches in `[machines.nix] substituters`. |
-| Machines | The internet, through NAT on their host. |
+| Machines | The internet, through NAT on their host. TCP 80 and 443 go through `anastro-egress`; UDP 443 is dropped. |
+| `anastro-egress`, on Linux workers | Machines' web destinations; the npm and PyPI registries (or `[machines.package_firewall.upstream]`); OSV (`api.osv.dev`). |
 
 :::note[Not yet]
 WireGuard (UDP 51820) between control-plane nodes isn't built: `[network.wireguard]` is accepted
