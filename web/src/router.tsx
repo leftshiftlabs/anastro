@@ -40,6 +40,7 @@ import { Welcome } from "./routes/welcome";
 import { ThreadView } from "./routes/thread";
 import { AssistantSettings } from "./routes/assistant-settings";
 import { AssistantPage } from "./routes/assistant";
+import { BoardView } from "./routes/board";
 import {
   activateAccountStorage,
   clearSensitiveAccountState,
@@ -114,6 +115,15 @@ const threadRoute = createRoute({
   component: function ThreadPage() {
     const { projectId, threadId } = threadRoute.useParams();
     return <ThreadView key={threadId} projectId={projectId} threadId={threadId} />;
+  },
+});
+
+const boardRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: "/projects/$projectId/boards/$boardId",
+  component: function BoardPage() {
+    const { projectId, boardId } = boardRoute.useParams();
+    return <BoardView key={boardId} projectId={projectId} boardId={boardId} />;
   },
 });
 
@@ -229,6 +239,7 @@ const routeTree = rootRoute.addChildren([
     projectRoute,
     projectSettingsRoute,
     threadRoute,
+    boardRoute,
     machinesRoute,
     assistantRoute,
     fleetRoute,

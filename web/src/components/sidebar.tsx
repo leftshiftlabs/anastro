@@ -42,6 +42,7 @@ import {
   SearchIcon,
   ServerIcon,
   Settings2Icon,
+  SquareKanbanIcon,
   SettingsIcon,
   ShieldQuestionIcon,
   SquarePenIcon,
@@ -52,7 +53,7 @@ import {
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
-import { machinesQuery, threadQuery, threadsQuery, whoamiQuery } from "@/api/queries";
+import { boardsQuery, machinesQuery, threadQuery, threadsQuery, whoamiQuery } from "@/api/queries";
 import type { Project, Thread, ThreadMatch } from "@/api/types";
 import { MENTION_TYPE } from "@/lib/chat-context";
 import { collisionDetection, type DropSection, dropTarget, type DropVerb, dropVerb, itemId, listItems, type Marker, markerId, planDrop } from "@/lib/sidebar-drag";
@@ -98,6 +99,7 @@ import { sidebarMachines } from "@/lib/machine-list";
 import { cn } from "@/lib/utils";
 import { openCommandPalette } from "./command-palette";
 import { openAddProject } from "./add-project";
+import { openNewBoard } from "./new-board";
 import { requestCustomSnooze } from "./custom-snooze";
 import { ConfirmDialog } from "./confirm";
 import { notify } from "./notices";
@@ -425,6 +427,9 @@ function ProjectFolder({ project, current, open, onOpen, children }: { project: 
                 <MenuItem onClick={() => setRenaming(project.display_name)}>
                   <PencilIcon /> Rename project
                 </MenuItem>
+                <MenuItem onClick={() => openNewBoard(project)}>
+                  <SquareKanbanIcon /> New board
+                </MenuItem>
                 <MenuItem onClick={() => void navigate({ to: "/projects/$projectId/settings", params: { projectId: project.id } })}>
                   <Settings2Icon /> Project settings
                 </MenuItem>
@@ -447,6 +452,33 @@ function ProjectFolder({ project, current, open, onOpen, children }: { project: 
         onConfirm={() => remove.mutate()}
       />
     </li>
+  );
+}
+
+/** A project's boards (docs/boards.md §6), over its threads in its folder. */
+function ProjectBoards({ project }: { project: Project }) {
+  const boards = useQuery(boardsQuery(project.id)).data ?? [];
+  const { boardId } = useParams({ strict: false }) as { boardId?: string };
+  const drawer = useNavDrawer();
+  if (boards.length === 0) return null;
+  return (
+    <ul className="mt-0.5 space-y-0.5" aria-label={`${project.display_name} boards`}>
+      {boards.map((b) => (
+        <li key={b.id} className="list-none">
+          <Link
+            to="/projects/$projectId/boards/$boardId"
+            params={{ projectId: project.id, boardId: b.id }}
+            onClick={() => drawer.setOpen(false)}
+            aria-current={b.id === boardId ? "page" : undefined}
+            className={cn(row, "h-8 ps-9 pe-2.5 max-md:h-11", b.id === boardId && "bg-sidebar-row-active")}
+          >
+            <SquareKanbanIcon className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate text-sm text-sidebar-foreground/90">{b.name}</span>
+            <span className="text-xs tabular-nums text-sidebar-muted-foreground">{b.columns.reduce((n, c) => n + c.cards, 0)}</span>
+          </Link>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -833,6 +865,7 @@ function SidebarThreads({ project, projects, oneOffProject, canAddProject }: {
       <ul className="space-y-0.5">
         {projects.map((p) => (
           <ProjectFolder key={p.id} project={p} current={p.id === project?.id} open={folders[p.id] ?? true} onOpen={(o) => setFolder(p.id, o)}>
+            {(folders[p.id] ?? true) && <ProjectBoards project={p} />}
             {threadsOf(groupOf(p.id))}
           </ProjectFolder>
         ))}

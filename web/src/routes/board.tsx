@@ -1,0 +1,736 @@
+// A project's board (docs/boards.md §6): its columns side by side, cards
+// dragged between them (or moved with Move to), drafts started, and each
+// column's step. On a phone one column fills the width and they snap.
+import {
+  closestCorners,
+  DndContext,
+  type DragEndEvent,
+  DragOverlay,
+  type DragStartEvent,
+  KeyboardSensor,
+  MouseSensor,
+  TouchSensor,
+  useDroppable,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
+import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate } from "@tanstack/react-router";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  EllipsisIcon,
+  ExternalLinkIcon,
+  GitPullRequestIcon,
+  MoveRightIcon,
+  PencilIcon,
+  PlayIcon,
+  PlusIcon,
+  SparklesIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { api, call, errorMessage } from "@/api/client";
+import { boardQuery, boardsQuery, projectsQuery } from "@/api/queries";
+import type { BoardColumn, BoardDetail, Card, Step } from "@/api/types";
+import { ConfirmDialog } from "@/components/confirm";
+import { notify } from "@/components/notices";
+import { Choice, PageHeader } from "@/components/page";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogDescription, DialogFooter, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "@/components/ui/dialog";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuSub, MenuSubPopup, MenuSubTrigger, MenuTrigger } from "@/components/ui/menu";
+import { Rows } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
+import { cardStatus, dropPlace, lanes, moveCard, stepLabel } from "@/lib/board";
+import { useCompact } from "@/lib/compact";
+import { shortAgo } from "@/lib/thread-list";
+import { cn } from "@/lib/utils";
+
+type Path = { project: string; board: string };
+
+const path = (p: Path) => ({ params: { path: p } });
+
+export function BoardView({ projectId, boardId }: { projectId: string; boardId: string }) {
+  const p = { project: projectId, board: boardId };
+  const query = useQuery(boardQuery(projectId, boardId));
+  const project = useQuery(projectsQuery).data?.find((x) => x.id === projectId);
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const compact = useCompact();
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [editing, setEditing] = useState<Card | "new" | null>(null);
+  const [stepping, setStepping] = useState<BoardColumn | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(t);
+  }, []);
+  const key = boardQuery(projectId, boardId).queryKey;
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: key });
+    void qc.invalidateQueries({ queryKey: boardsQuery(projectId).queryKey });
+  };
+
+  const rename = useMutation({
+    mutationFn: (name: string) => call(api.PATCH("/v1/projects/{project}/boards/{board}", { ...path(p), body: { name } })),
+    onSuccess: (d) => qc.setQueryData(key, d),
+    onError: (e) => notify(`Failed to rename the board: ${errorMessage(e)}`),
+    onSettled: refresh,
+  });
+  const remove = useMutation({
+    mutationFn: () => call(api.DELETE("/v1/projects/{project}/boards/{board}", path(p))),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: boardsQuery(projectId).queryKey });
+      void navigate({ to: "/projects/$projectId", params: { projectId } });
+    },
+    onError: (e) => notify(`Failed to delete the board: ${errorMessage(e)}`),
+  });
+  const move = useMutation({
+    mutationFn: ({ card, column, position }: { card: string; column: string; position: number }) =>
+      call(api.PATCH("/v1/projects/{project}/boards/{board}/cards/{card}", { params: { path: { ...p, card } }, body: { column, position } })),
+    onMutate: async ({ card, column, position }) => {
+      await qc.cancelQueries({ queryKey: key });
+      const before = qc.getQueryData<BoardDetail>(key);
+      if (before) qc.setQueryData(key, moveCard(before, card, column, position));
+      return { before };
+    },
+    onSuccess: (r) => {
+      if (r.step_error) notify(`Moved, but the column's step wasn't sent: ${r.step_error}`);
+    },
+    onError: (e, _, ctx) => {
+      if (ctx?.before) qc.setQueryData(key, ctx.before);
+      notify(`Failed to move the card: ${errorMessage(e)}`);
+    },
+    onSettled: refresh,
+  });
+  const cardAction = useMutation({
+    mutationFn: ({ card, action }: { card: string; action: "start" | "remove" }) =>
+      action === "start"
+        ? call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/start", { params: { path: { ...p, card } } }))
+        : call(api.DELETE("/v1/projects/{project}/boards/{board}/cards/{card}", { params: { path: { ...p, card } } })),
+    onError: (e, { action }) => notify(`Failed to ${action === "start" ? "start" : "remove"} the card: ${errorMessage(e)}`),
+    onSettled: refresh,
+  });
+  const columnAction = useMutation({
+    mutationFn: ({ column, body }: { column: string; body: { name?: string; position?: number; step?: Step | null } | "delete" }) =>
+      body === "delete"
+        ? call(api.DELETE("/v1/projects/{project}/boards/{board}/columns/{column}", { params: { path: { ...p, column } } }))
+        : call(api.PATCH("/v1/projects/{project}/boards/{board}/columns/{column}", { params: { path: { ...p, column } }, body })),
+    onError: (e) => notify(`Failed to change the column: ${errorMessage(e)}`),
+    onSettled: refresh,
+  });
+
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
+    // A long press, so a swipe still scrolls between columns.
+    useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  const d = query.data;
+  if (query.isPending) {
+    return (
+      <>
+        <PageHeader title="Board" />
+        <div className="p-5">
+          <Rows n={4} />
+        </div>
+      </>
+    );
+  }
+  if (query.isError || !d) {
+    return (
+      <>
+        <PageHeader title="Board" />
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>No such board</EmptyTitle>
+            <EmptyDescription>{query.error ? errorMessage(query.error) : "It may have been deleted."}</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      </>
+    );
+  }
+  const columns = lanes(d);
+  const moveTo = (card: Card, column: string, position?: number) => {
+    const at = position ?? d.cards.filter((c) => c.column === column && c.id !== card.id).length;
+    if (card.column === column && position === undefined) return;
+    move.mutate({ card: card.id, column, position: at });
+  };
+  const onDragStart = (e: DragStartEvent) => setDragging(String(e.active.id));
+  const onDragEnd = (e: DragEndEvent) => {
+    setDragging(null);
+    if (!e.over) return;
+    const place = dropPlace(d, String(e.active.id), String(e.over.id));
+    const card = d.cards.find((c) => c.id === e.active.id);
+    if (!place || !card) return;
+    if (place.column === card.column && place.position === card.position) return;
+    move.mutate({ card: card.id, ...place });
+  };
+  const dragged = dragging ? d.cards.find((c) => c.id === dragging) : undefined;
+  const commitRename = () => {
+    const name = renaming?.trim() ?? "";
+    setRenaming(null);
+    if (name && name !== d.board.name) rename.mutate(name);
+  };
+
+  return (
+    <>
+      <PageHeader
+        title={
+          renaming !== null ? (
+            <input
+              autoFocus
+              aria-label="Board name"
+              value={renaming}
+              onChange={(e) => setRenaming(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitRename();
+                if (e.key === "Escape") setRenaming(null);
+              }}
+              onBlur={commitRename}
+              className="rounded-sm bg-background px-1 text-sm outline-none ring-1 ring-ring"
+            />
+          ) : (
+            <span onDoubleClick={() => setRenaming(d.board.name)}>{d.board.name}</span>
+          )
+        }
+        titleLabel={d.board.name}
+        context={
+          project && (
+            <Link to="/projects/$projectId" params={{ projectId }} className="hover:text-foreground">
+              {project.display_name}
+            </Link>
+          )
+        }
+      >
+        <Button size="sm" onClick={() => setEditing("new")}>
+          <PlusIcon /> Add card
+        </Button>
+        <Menu>
+          <MenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="Board actions" />}>
+            <EllipsisIcon />
+          </MenuTrigger>
+          <MenuPopup align="end">
+            <MenuItem onClick={() => setRenaming(d.board.name)}>
+              <PencilIcon /> Rename board
+            </MenuItem>
+            <MenuItem onClick={() => setAdding(true)}>
+              <PlusIcon /> Add column
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem variant="destructive" onClick={() => setDeleting(true)}>
+              <Trash2Icon /> Delete board
+            </MenuItem>
+          </MenuPopup>
+        </Menu>
+      </PageHeader>
+      {compact && <ColumnTabs columns={columns.map((l) => l.column)} />}
+      <DndContext sensors={sensors} collisionDetection={closestCorners} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={() => setDragging(null)}>
+        <div
+          role="list"
+          aria-label="Columns"
+          className={cn(
+            "flex min-h-0 flex-1 overflow-x-auto",
+            compact ? "snap-x snap-mandatory gap-0" : "gap-3 p-4",
+          )}
+        >
+          {columns.map(({ column, cards }, i) => (
+            <Lane
+              key={column.id}
+              column={column}
+              cards={cards}
+              compact={compact}
+              first={i === 0}
+              last={i === columns.length - 1}
+              now={now}
+              projectId={projectId}
+              columns={columns.map((l) => l.column)}
+              onEdit={(c) => setEditing(c)}
+              onMove={moveTo}
+              onCardAction={(card, action) => cardAction.mutate({ card: card.id, action })}
+              onColumn={(body) => columnAction.mutate({ column: column.id, body })}
+              onStep={() => setStepping(column)}
+            />
+          ))}
+          {!compact && (
+            <div className="w-64 shrink-0">
+              <Button variant="ghost" className="w-full justify-start text-muted-foreground" onClick={() => setAdding(true)}>
+                <PlusIcon /> Add column
+              </Button>
+            </div>
+          )}
+        </div>
+        <DragOverlay>{dragged ? <CardBody card={dragged} column={columns.find((l) => l.column.id === dragged.column)?.column} now={now} lifted /> : null}</DragOverlay>
+      </DndContext>
+      <CardDialog
+        key={editing === null ? "closed" : editing === "new" ? "new" : editing.id}
+        p={p}
+        card={editing}
+        columns={columns.map((l) => l.column)}
+        onClose={() => setEditing(null)}
+        onDone={refresh}
+      />
+      <StepDialog key={stepping?.id ?? "none"} p={p} column={stepping} onClose={() => setStepping(null)} onDone={refresh} />
+      <AddColumnDialog p={p} open={adding} onOpenChange={setAdding} onDone={refresh} />
+      <ConfirmDialog
+        open={deleting}
+        onOpenChange={setDeleting}
+        title={`Delete board "${d.board.name}"?`}
+        description="Its cards go with it. Their threads stay as they are."
+        action="Delete"
+        onConfirm={() => remove.mutate()}
+      />
+    </>
+  );
+}
+
+/** A phone's row of column names, each scrolling its column into view. */
+function ColumnTabs({ columns }: { columns: BoardColumn[] }) {
+  return (
+    <nav aria-label="Jump to column" className="flex shrink-0 gap-1 overflow-x-auto border-b px-3 py-1.5">
+      {columns.map((c) => (
+        <button
+          key={c.id}
+          type="button"
+          onClick={() => document.getElementById(`column-${c.id}`)?.scrollIntoView({ behavior: "smooth", inline: "start", block: "nearest" })}
+          className="shrink-0 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          {c.name} <span className="tabular-nums">{c.cards}</span>
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+function Lane(props: {
+  column: BoardColumn;
+  cards: Card[];
+  compact: boolean;
+  first: boolean;
+  last: boolean;
+  now: number;
+  projectId: string;
+  columns: BoardColumn[];
+  onEdit(c: Card): void;
+  onMove(c: Card, column: string, position?: number): void;
+  onCardAction(c: Card, action: "start" | "remove"): void;
+  onColumn(body: { name?: string; position?: number } | "delete"): void;
+  onStep(): void;
+}) {
+  const { column, cards, compact } = props;
+  const drop = useDroppable({ id: column.id });
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const commit = () => {
+    const name = renaming?.trim() ?? "";
+    setRenaming(null);
+    if (name && name !== column.name) props.onColumn({ name });
+  };
+  return (
+    <section
+      id={`column-${column.id}`}
+      role="listitem"
+      aria-label={column.name}
+      className={cn(
+        "flex min-h-0 shrink-0 flex-col",
+        compact ? "w-full snap-start px-3 pt-3" : "w-72 rounded-xl bg-muted/40 p-2",
+        drop.isOver && !compact && "ring-2 ring-ring/40",
+      )}
+    >
+      <header className="flex h-8 items-center gap-2 px-1.5">
+        {renaming !== null ? (
+          <input
+            autoFocus
+            aria-label="Column name"
+            value={renaming}
+            onChange={(e) => setRenaming(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commit();
+              if (e.key === "Escape") setRenaming(null);
+            }}
+            onBlur={commit}
+            className="min-w-0 flex-1 rounded-sm bg-background px-1 text-sm outline-none ring-1 ring-ring"
+          />
+        ) : (
+          <h2 className="min-w-0 truncate text-sm font-medium" onDoubleClick={() => setRenaming(column.name)}>
+            {column.name}
+          </h2>
+        )}
+        <span className="text-xs tabular-nums text-muted-foreground">{column.cards}</span>
+        {column.step && (
+          <button
+            type="button"
+            onClick={props.onStep}
+            title={column.step.prompt}
+            className="flex items-center gap-1 rounded-md px-1 text-xs text-info-foreground hover:bg-accent"
+          >
+            <SparklesIcon className="size-3" />
+            {column.step.model ?? "Step"}
+            {column.step.advance === "when_done" && <MoveRightIcon aria-label="then the next column" className="size-3" />}
+          </button>
+        )}
+        <Menu>
+          <MenuTrigger render={<Button size="icon-micro" variant="ghost-muted" className="ms-auto" aria-label={`${column.name} actions`} />}>
+            <EllipsisIcon />
+          </MenuTrigger>
+          <MenuPopup align="end">
+            <MenuItem onClick={() => setRenaming(column.name)}>
+              <PencilIcon /> Rename column
+            </MenuItem>
+            <MenuItem onClick={props.onStep}>
+              <SparklesIcon /> {column.step ? "Edit step" : "Add step"}
+            </MenuItem>
+            {!props.first && (
+              <MenuItem onClick={() => props.onColumn({ position: column.position - 1 })}>
+                <ArrowLeftIcon /> Move left
+              </MenuItem>
+            )}
+            {!props.last && (
+              <MenuItem onClick={() => props.onColumn({ position: column.position + 1 })}>
+                <ArrowRightIcon /> Move right
+              </MenuItem>
+            )}
+            <MenuSeparator />
+            <MenuItem variant="destructive" disabled={cards.length > 0} onClick={() => props.onColumn("delete")}>
+              <Trash2Icon /> Delete column
+            </MenuItem>
+          </MenuPopup>
+        </Menu>
+      </header>
+      <SortableContext items={cards.map((c) => c.id)} strategy={verticalListSortingStrategy}>
+        <ul ref={drop.setNodeRef} aria-label={`${column.name} cards`} className="flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto p-0.5 pb-4">
+          {cards.map((c) => (
+            <SortableCard key={c.id} {...props} card={c} />
+          ))}
+          {cards.length === 0 && <li className="list-none rounded-lg border border-dashed px-3 py-4 text-center text-xs text-muted-foreground">No cards</li>}
+        </ul>
+      </SortableContext>
+    </section>
+  );
+}
+
+function SortableCard(props: Parameters<typeof Lane>[0] & { card: Card }) {
+  const { card } = props;
+  const sortable = useSortable({ id: card.id });
+  const navigate = useNavigate();
+  const open = () => {
+    if (card.thread) void navigate({ to: "/projects/$projectId/threads/$threadId", params: { projectId: props.projectId, threadId: card.thread.id } });
+    else props.onEdit(card);
+  };
+  return (
+    <li
+      ref={sortable.setNodeRef}
+      {...sortable.attributes}
+      {...sortable.listeners}
+      style={{ transform: CSS.Translate.toString(sortable.transform), transition: sortable.transition }}
+      className={cn("group/card relative list-none outline-none", sortable.isDragging && "opacity-40")}
+      onKeyDown={(e) => {
+        sortable.listeners?.onKeyDown?.(e);
+        if (e.key === "Enter" && !e.defaultPrevented) open();
+      }}
+    >
+      <div role="button" tabIndex={-1} onClick={open} className="cursor-pointer">
+        <CardBody card={card} column={props.column} now={props.now} />
+      </div>
+      <span className="absolute top-1.5 right-1.5 opacity-0 group-hover/card:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
+        <Menu>
+          <MenuTrigger
+            render={<Button size="icon-micro" variant="ghost-muted" aria-label={`${card.title} actions`} onPointerDown={(e) => e.stopPropagation()} />}
+          >
+            <EllipsisIcon />
+          </MenuTrigger>
+          <MenuPopup align="end">
+            {card.thread && (
+              <MenuItem onClick={open}>
+                <ExternalLinkIcon /> Open thread
+              </MenuItem>
+            )}
+            <MenuItem onClick={() => props.onEdit(card)}>
+              <PencilIcon /> Edit card
+            </MenuItem>
+            {!card.thread && (
+              <MenuItem onClick={() => props.onCardAction(card, "start")}>
+                <PlayIcon /> Start
+              </MenuItem>
+            )}
+            <MenuSub>
+              <MenuSubTrigger>
+                <MoveRightIcon /> Move to
+              </MenuSubTrigger>
+              <MenuSubPopup>
+                {props.columns
+                  .filter((c) => c.id !== card.column)
+                  .map((c) => (
+                    <MenuItem key={c.id} onClick={() => props.onMove(card, c.id)}>
+                      {c.name}
+                    </MenuItem>
+                  ))}
+              </MenuSubPopup>
+            </MenuSub>
+            <MenuSeparator />
+            <MenuItem variant="destructive" onClick={() => props.onCardAction(card, "remove")}>
+              <XIcon /> Remove from board
+            </MenuItem>
+          </MenuPopup>
+        </Menu>
+      </span>
+    </li>
+  );
+}
+
+function CardBody({ card, column, now, lifted }: { card: Card; column: BoardColumn | undefined; now: number; lifted?: boolean }) {
+  const status = cardStatus(card, now);
+  const step = stepLabel(card, column);
+  const t = card.thread;
+  return (
+    <article
+      aria-label={card.title}
+      className={cn(
+        "rounded-lg border bg-card px-3 py-2.5 text-sm shadow-xs/5 transition-colors hover:border-ring/40",
+        lifted && "rotate-1 shadow-lg",
+        t?.status === "archived" && "opacity-60",
+      )}
+    >
+      <div className="flex items-start gap-1.5 pe-6">
+        {t?.unread && <span aria-label="Unread" className="mt-1.5 size-1.5 shrink-0 rounded-full bg-info" />}
+        <h3 className="min-w-0 flex-1 font-medium leading-snug break-words">{card.title}</h3>
+      </div>
+      {!t && card.description && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{card.description}</p>}
+      <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        {status && <span className={cn("font-medium", status.tone)}>{status.label}</span>}
+        {step && <span className="text-info-foreground">{step}</span>}
+        {t?.status === "archived" && <span>Archived</span>}
+        {t?.model && (
+          <span className="truncate font-mono">
+            {t.model}
+            {t.effort ? ` · ${t.effort}` : ""}
+          </span>
+        )}
+        {(card.pull_requests ?? []).map((pr) => (
+          <span key={`${pr.repo}#${pr.number}`} title={pr.repo} className="flex items-center gap-0.5">
+            <GitPullRequestIcon className="size-3" />#{pr.number}
+          </span>
+        ))}
+        {t && <span className="ms-auto tabular-nums">{shortAgo(t.last_activity_at, now)}</span>}
+      </div>
+    </article>
+  );
+}
+
+function CardDialog({
+  p,
+  card,
+  columns,
+  onClose,
+  onDone,
+}: {
+  p: Path;
+  card: Card | "new" | null;
+  columns: BoardColumn[];
+  onClose(): void;
+  onDone(): void;
+}) {
+  const existing = card && card !== "new" ? card : null;
+  const [title, setTitle] = useState(existing?.title ?? "");
+  const [description, setDescription] = useState(existing?.description ?? "");
+  const [column, setColumn] = useState(existing?.column ?? columns[0]?.id ?? "");
+  const save = useMutation({
+    mutationFn: async (start: boolean) => {
+      const body = { title: title.trim(), description };
+      if (!existing) {
+        const made = await call(api.POST("/v1/projects/{project}/boards/{board}/cards", { ...path(p), body: { ...body, column } }));
+        if (made.step_error) notify(`Added, but the column's step wasn't sent: ${made.step_error}`);
+        if (start && !made.card.thread)
+          await call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/start", { params: { path: { ...p, card: made.card.id } } }));
+        return;
+      }
+      await call(api.PATCH("/v1/projects/{project}/boards/{board}/cards/{card}", { params: { path: { ...p, card: existing.id } }, body }));
+      if (start) await call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/start", { params: { path: { ...p, card: existing.id } } }));
+    },
+    onSuccess: () => onClose(),
+    onSettled: onDone,
+  });
+  const ready = title.trim().length > 0;
+  const stepped = columns.find((c) => c.id === column)?.step;
+  return (
+    <Dialog open={card !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogPopup className="max-w-lg">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (ready) save.mutate(false);
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{existing ? "Edit card" : "Add card"}</DialogTitle>
+            <DialogDescription>
+              {existing?.thread
+                ? "Its thread keeps its own title."
+                : stepped
+                  ? "A draft entering a column with a step starts its thread with the step's prompt."
+                  : "A draft until it starts: then a thread, its first message the title and description."}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel className="flex flex-col gap-3">
+            <Input autoFocus aria-label="Title" placeholder="What needs doing" value={title} onChange={(e) => setTitle(e.target.value)} />
+            <Textarea aria-label="Description" placeholder="Details, in Markdown" rows={6} value={description} onChange={(e) => setDescription(e.target.value)} />
+            {!existing && columns.length > 1 && (
+              <Choice label="Column" value={column} options={columns.map((c) => [c.id, c.name] as const)} onChange={setColumn} />
+            )}
+            {save.isError && <p className="text-xs text-destructive-foreground">{errorMessage(save.error)}</p>}
+          </DialogPanel>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            {!existing?.thread && !(stepped && !existing) && (
+              <Button type="button" variant="outline" disabled={!ready || save.isPending} onClick={() => save.mutate(true)}>
+                <PlayIcon /> {existing ? "Save and start" : "Add and start"}
+              </Button>
+            )}
+            <Button type="submit" disabled={!ready || save.isPending}>
+              {existing ? "Save" : "Add card"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+const EFFORTS = [
+  ["default", "Thread's effort"],
+  ["low", "Low"],
+  ["medium", "Medium"],
+  ["high", "High"],
+  ["xhigh", "Extra high"],
+  ["max", "Max"],
+] as const;
+
+function StepDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColumn | null; onClose(): void; onDone(): void }) {
+  const s = column?.step;
+  const [prompt, setPrompt] = useState(s?.prompt ?? "");
+  const [model, setModel] = useState(s?.model ?? "");
+  const [effort, setEffort] = useState<string>(s?.effort ?? "default");
+  const [access, setAccess] = useState<string>(s?.access ?? "default");
+  const [advance, setAdvance] = useState<string>(s?.advance ?? "manual");
+  const save = useMutation({
+    mutationFn: (step: Step | null) =>
+      call(api.PATCH("/v1/projects/{project}/boards/{board}/columns/{column}", { params: { path: { ...p, column: column!.id } }, body: { step } })),
+    onSuccess: () => onClose(),
+    onSettled: onDone,
+  });
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const step = (): Step => ({
+    prompt: prompt.trim(),
+    model: model.trim() || undefined,
+    effort: effort === "default" ? undefined : (effort as Step["effort"]),
+    access: access === "default" ? undefined : (access as Step["access"]),
+    advance: advance as Step["advance"],
+  });
+  return (
+    <Dialog open={column !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogPopup className="max-w-lg">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (prompt.trim()) save.mutate(step());
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{column?.name} step</DialogTitle>
+            <DialogDescription>Each card entering the column gets this prompt in its thread. A draft starts its thread with it.</DialogDescription>
+          </DialogHeader>
+          <DialogPanel className="flex flex-col gap-3">
+            <Textarea ref={ref} autoFocus aria-label="Prompt" rows={7} placeholder="Plan this work…" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+            <Input aria-label="Model" placeholder="Model (the thread's by default)" value={model} onChange={(e) => setModel(e.target.value)} />
+            <div className="flex flex-wrap gap-2">
+              <Choice label="Effort" value={effort} options={EFFORTS} onChange={setEffort} />
+              <Choice
+                label="Access"
+                value={access}
+                options={[
+                  ["default", "Default access"],
+                  ["supervised", "Supervised"],
+                  ["full", "Full access"],
+                ]}
+                onChange={setAccess}
+              />
+              <Choice
+                label="When done"
+                value={advance}
+                options={[
+                  ["manual", "Stay until moved"],
+                  ["when_done", "Move to next column"],
+                ]}
+                onChange={setAdvance}
+              />
+            </div>
+            {save.isError && <p className="text-xs text-destructive-foreground">{errorMessage(save.error)}</p>}
+          </DialogPanel>
+          <DialogFooter>
+            {s && (
+              <Button type="button" variant="ghost-destructive" className="me-auto" disabled={save.isPending} onClick={() => save.mutate(null)}>
+                Remove step
+              </Button>
+            )}
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={!prompt.trim() || save.isPending}>
+              Save step
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function AddColumnDialog({ p, open, onOpenChange, onDone }: { p: Path; open: boolean; onOpenChange(o: boolean): void; onDone(): void }) {
+  const [name, setName] = useState("");
+  const add = useMutation({
+    mutationFn: () => call(api.POST("/v1/projects/{project}/boards/{board}/columns", { ...path(p), body: { name: name.trim() } })),
+    onSuccess: () => {
+      setName("");
+      onOpenChange(false);
+    },
+    onSettled: onDone,
+  });
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="max-w-sm">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (name.trim()) add.mutate();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Add column</DialogTitle>
+          </DialogHeader>
+          <DialogPanel>
+            <Input autoFocus aria-label="Column name" placeholder="QA" value={name} onChange={(e) => setName(e.target.value)} />
+            {add.isError && <p className="mt-2 text-xs text-destructive-foreground">{errorMessage(add.error)}</p>}
+          </DialogPanel>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={!name.trim() || add.isPending}>
+              Add column
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}

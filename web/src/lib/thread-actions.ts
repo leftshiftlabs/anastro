@@ -33,6 +33,7 @@ export type ThreadActionId =
   | "copy-id"
   | "copy-reference"
   | "fork"
+  | "add-to-board"
   | "archive"
   | "delete";
 
@@ -130,6 +131,7 @@ export function threadActionItems({ thread: t, now, days, canFind, shortcuts, re
       ],
     },
     ...(canFork && !archived ? [{ id: "fork" as const, label: "Fork thread" }] : []),
+    ...(archived || t.side_of || t.spawned_by ? [] : [{ id: "add-to-board" as const, label: "Add to board…" }]),
     ...(archived
       ? []
       : [{ id: "archive" as const, label: "Archive thread", separatorBefore: true, disabled: t.status === "running" || t.status === "waiting" }]),

@@ -14,6 +14,8 @@ import { undoLatest, useThreadSelection } from "@/lib/thread-actions";
 import { settled } from "@/lib/thread-list";
 import { cn } from "@/lib/utils";
 import { AddProjectHost } from "./add-project";
+import { NewBoardHost } from "./new-board";
+import { AddToBoardHost } from "./add-to-board";
 import { NewOrgHost } from "./new-org";
 import { CommandPalette } from "./command-palette";
 import { FileSearch } from "./file-search";
@@ -155,6 +157,8 @@ export function Shell() {
           <CommandPalette />
           <FileSearch />
           <AddProjectHost />
+          <NewBoardHost />
+          <AddToBoardHost />
           <NewOrgHost />
           <CustomSnoozeHost />
           <ThreadNotifications />

@@ -351,3 +351,19 @@ export const gitSettingsQuery = (org: string) =>
     queryFn: () => call(api.GET("/v1/orgs/{org}/git", { params: { path: { org } } })),
     retry: false,
   });
+
+/** A project's boards (docs/boards.md), each with its columns. */
+export const boardsQuery = (project: string) =>
+  queryOptions({
+    queryKey: ["boards", project],
+    queryFn: () => call(api.GET("/v1/projects/{project}/boards", { params: { path: { project } } })),
+    refetchInterval: 15_000,
+  });
+
+/** A board and its cards; refetched often while it's open, as people share it. */
+export const boardQuery = (project: string, board: string) =>
+  queryOptions({
+    queryKey: ["boards", project, board],
+    queryFn: () => call(api.GET("/v1/projects/{project}/boards/{board}", { params: { path: { project, board } } })),
+    refetchInterval: 5_000,
+  });
