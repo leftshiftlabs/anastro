@@ -3589,6 +3589,194 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/threads/{id}/board": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The project's boards and their columns, with steps, and the cards this
+         *     thread is.
+         */
+        get: operations["agent_boards"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/boards/{board}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A board's cards, each with its thread's status and step. */
+        get: operations["agent_board"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * File a card: a draft, or with `start` a thread. A column with a step
+         *     starts what enters it, so a card goes there only with `start`.
+         */
+        post: operations["agent_add_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Edit a card's title or description. */
+        patch: operations["agent_edit_card"];
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/message": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a message to a card's thread: queued after its run, or
+         *     interrupting it.
+         */
+        post: operations["agent_message_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move any of the project's cards to a column of its board, running that
+         *     column's step.
+         */
+        post: operations["agent_move_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A card and what its thread said last: its latest answer and the last
+         *     messages.
+         */
+        get: operations["agent_read_card"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start a draft: its thread, with its column's step if it has one. */
+        post: operations["agent_start_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/cards/{card}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop a card's thread, as its Stop button does. Its card doesn't move on. */
+        post: operations["agent_stop_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/threads/{id}/board/step-done": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Say this thread's step is done (or blocked): it acts on the cards whose
+         *     step this thread is working on. A turn ending without it counts as done.
+         */
+        post: operations["agent_step_done"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/threads/{id}/clear": {
         parameters: {
             query?: never;
@@ -4497,6 +4685,44 @@ export interface components {
          * @enum {string}
          */
         Advance: "manual" | "when_done";
+        /** @description `board_add`: a card on one of the project's boards. */
+        AgentAddCard: {
+            /** @description The board's ID or name. */
+            board: string;
+            /** @description A column's ID or name; the first column by default. */
+            column?: string | null;
+            description?: string | null;
+            /** @description Start it at once, rather than leave a draft. */
+            start?: boolean;
+            title: string;
+        };
+        /** @description The project's boards, for a thread's agent (`board_list`). */
+        AgentBoards: {
+            boards: components["schemas"]["Board"][];
+            /** @description The cards this thread is. */
+            cards: components["schemas"]["ThreadCard"][];
+        };
+        /** @description `board_update`. */
+        AgentEditCard: {
+            description?: string | null;
+            title?: string | null;
+        };
+        /** @description `board_message`. */
+        AgentMessage: {
+            /** @description Interrupt its run rather than queue after it. */
+            interrupt?: boolean;
+            message: string;
+        };
+        /** @description `board_move`. */
+        AgentMoveCard: {
+            /** @description A column's ID or name on the card's board. */
+            column: string;
+            /**
+             * Format: int32
+             * @description 0 first; the end by default.
+             */
+            position?: number | null;
+        };
         /** @description Answers to a pending question, or its dismissal. */
         AnswerQuestion: {
             /**
@@ -4941,6 +5167,8 @@ export interface components {
             tool: string;
         };
         Card: {
+            /** @description Why its agent said it can't finish its step. */
+            blocked?: string | null;
             /** Format: uuid */
             column: string;
             /** Format: date-time */
@@ -4956,6 +5184,8 @@ export interface components {
             position: number;
             pull_requests?: components["schemas"]["CardPullRequest"][];
             step?: components["schemas"]["StepState"] | null;
+            /** @description What its agent said when it finished the last step. */
+            step_summary?: string | null;
             thread?: components["schemas"]["Thread"] | null;
             title: string;
             /** Format: date-time */
@@ -4967,12 +5197,26 @@ export interface components {
             /** @description Why the column's step couldn't be sent; the card moved all the same. */
             step_error?: string | null;
         };
+        /** @description One message of a card's thread, as `board_read` gives it. */
+        CardMessage: {
+            /** @description `user` or `assistant`. */
+            role: string;
+            text: string;
+        };
         /** @description A pull request linked to a card's thread (§19.1). */
         CardPullRequest: {
             /** Format: int64 */
             number: number;
             /** @description `owner/name`. */
             repo: string;
+        };
+        /** @description `board_read`: a card and what its thread said last. */
+        CardRead: {
+            /** @description Its thread's latest answer. */
+            answer?: string | null;
+            card: components["schemas"]["Card"];
+            /** @description The last messages, oldest first. */
+            messages: components["schemas"]["CardMessage"][];
         };
         /** @enum {string} */
         CheckState: "pending" | "success" | "failure" | "neutral" | "skipped";
@@ -7626,11 +7870,26 @@ export interface components {
             /** @description At most 16 KiB. */
             prompt: string;
         };
+        /** @description `board_step_done`. */
+        StepDone: {
+            /** @description At most 4 KiB. */
+            summary: string;
+            verdict?: components["schemas"]["StepVerdict"];
+        };
+        /** @description The cards a `board_step_done` acted on. */
+        StepDoneResult: {
+            cards: components["schemas"]["Card"][];
+        };
         /**
          * @description Where the turn a card's step started stands.
          * @enum {string}
          */
         StepState: "sent" | "running" | "done";
+        /**
+         * @description What `board_step_done` says of a step.
+         * @enum {string}
+         */
+        StepVerdict: "done" | "blocked" | "approve" | "request_changes";
         /** @description One check of `POST /v1/storage/{store}/test`. */
         StoreCheck: {
             detail?: string | null;
@@ -7821,6 +8080,19 @@ export interface components {
         };
         /** @enum {string} */
         ThreadAccess: "supervised" | "full";
+        /** @description A card a thread is, as its agent's board tools see it. */
+        ThreadCard: {
+            /** Format: uuid */
+            board: string;
+            board_name: string;
+            /** Format: uuid */
+            card: string;
+            /** Format: uuid */
+            column: string;
+            column_name: string;
+            step?: components["schemas"]["StepState"] | null;
+            title: string;
+        };
         /** @description What a new thread gets unless it asks otherwise. */
         ThreadDefaults: {
             /** @description `[threads] default_access`. */
@@ -17381,6 +17653,482 @@ export interface operations {
                 };
             };
             /** @description An assistant's chat */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_boards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentBoards"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Boards are off for the project */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_board: {
+        parameters: {
+            query?: {
+                /** @description Only this column's cards (its ID or name). */
+                column?: string | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_add_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentAddCard"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_edit_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentEditCard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_message_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentMessage"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_move_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentMoveCard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_read_card: {
+        parameters: {
+            query?: {
+                /** @description How many of the last messages (default 5, at most 50). */
+                last?: number | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardRead"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_start_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_stop_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                /** @description Its ID, or the end of it */
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Card"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    agent_step_done: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StepDone"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StepDoneResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No step of this thread's is under way */
             409: {
                 headers: {
                     [name: string]: unknown;

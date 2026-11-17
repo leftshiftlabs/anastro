@@ -288,6 +288,9 @@ impl Boards<'_> {
             println!("\n{} ({}){step}", c.name, c.cards);
             for k in d.cards.iter().filter(|k| k.column == c.id) {
                 println!("  {}", card_line(k));
+                if let Some(why) = &k.blocked {
+                    println!("      blocked: {why}");
+                }
             }
         }
         Ok(())
@@ -598,6 +601,9 @@ fn card_line(c: &Card) -> String {
         Some(StepState::Sent | StepState::Running) => tags.push("step running".into()),
         Some(StepState::Done) => tags.push("step done".into()),
         None => {}
+    }
+    if c.blocked.is_some() {
+        tags.push("blocked".into());
     }
     for p in &c.pull_requests {
         tags.push(format!("{}#{}", p.repo, p.number));

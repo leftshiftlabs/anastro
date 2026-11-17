@@ -101,6 +101,12 @@ pub struct Card {
     pub step: Option<StepState>,
     #[serde(default)]
     pub pull_requests: Vec<CardPullRequest>,
+    /// What its agent said when it finished the last step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_summary: Option<String>,
+    /// Why its agent said it can't finish its step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     #[schema(value_type = String, format = DateTime)]
     pub created_at: OffsetDateTime,
@@ -220,4 +226,118 @@ pub struct CardChanged {
     /// Why the column's step couldn't be sent; the card moved all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_error: Option<String>,
+}
+
+/// A card a thread is, as its agent's board tools see it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ThreadCard {
+    pub board: Uuid,
+    pub board_name: String,
+    pub card: Uuid,
+    pub title: String,
+    pub column: Uuid,
+    pub column_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepState>,
+}
+
+/// The project's boards, for a thread's agent (`board_list`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AgentBoards {
+    pub boards: Vec<Board>,
+    /// The cards this thread is.
+    pub cards: Vec<ThreadCard>,
+}
+
+/// `board_add`: a card on one of the project's boards.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AgentAddCard {
+    /// The board's ID or name.
+    pub board: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// A column's ID or name; the first column by default.
+    #[serde(default)]
+    pub column: Option<String>,
+    /// Start it at once, rather than leave a draft.
+    #[serde(default)]
+    pub start: bool,
+}
+
+/// `board_update`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AgentEditCard {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// `board_move`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AgentMoveCard {
+    /// A column's ID or name on the card's board.
+    pub column: String,
+    /// 0 first; the end by default.
+    #[serde(default)]
+    pub position: Option<i32>,
+}
+
+/// `board_message`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AgentMessage {
+    pub message: String,
+    /// Interrupt its run rather than queue after it.
+    #[serde(default)]
+    pub interrupt: bool,
+}
+
+/// One message of a card's thread, as `board_read` gives it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CardMessage {
+    /// `user` or `assistant`.
+    pub role: String,
+    pub text: String,
+}
+
+/// `board_read`: a card and what its thread said last.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CardRead {
+    pub card: Card,
+    /// Its thread's latest answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The last messages, oldest first.
+    pub messages: Vec<CardMessage>,
+}
+
+/// What `board_step_done` says of a step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepVerdict {
+    /// The step is done: the card moves on, or its gate asks for review.
+    #[default]
+    Done,
+    /// The agent can't finish: the step is cleared and the card marked blocked.
+    Blocked,
+    /// A gate's agent reviewer approves.
+    Approve,
+    /// A gate's agent reviewer asks for changes.
+    RequestChanges,
+}
+
+/// `board_step_done`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StepDone {
+    /// At most 4 KiB.
+    pub summary: String,
+    #[serde(default)]
+    pub verdict: StepVerdict,
+}
+
+/// The cards a `board_step_done` acted on.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StepDoneResult {
+    pub cards: Vec<Card>,
 }

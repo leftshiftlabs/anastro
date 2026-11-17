@@ -50,6 +50,7 @@ import { BROWSER_PROMPT, Browsers, browserTools } from "./browser";
 import { HTML_PROMPT, htmlTools } from "./html";
 import type { Socket } from "./cdp";
 import { pullRequestTools } from "./pulls";
+import { boardsState, boardTools, type BoardsState } from "./boards";
 import { notesState, notesTools, type NotesState } from "./notes";
 import { subagentTools, SUBAGENTS_PROMPT } from "./subagents";
 import { configureAssistant, type ThreadKind } from "./assistant";
@@ -237,6 +238,7 @@ class OpenSession {
   /** Each project's GitHub repositories, refreshed with the MCP tools. */
   repos = new Map<string, { repo: string; write: boolean }[]>();
   notes = new Map<string, NotesState | undefined>();
+  boards = new Map<string, BoardsState | undefined>();
 
   constructor(
     readonly id: string,
@@ -401,6 +403,7 @@ export class Host {
     registry.install(pullRequestTools(deps));
     registry.install(subagentTools(deps));
     registry.install(notesTools(deps, (project) => session.notes.get(project)));
+    registry.install(boardTools(deps, (project) => session.boards.get(project)));
     registry.install(
       defineExtension({
         name: "anastro",
@@ -491,11 +494,14 @@ export class Host {
         order by r.repo`;
     session.repos = new Map(projects.map((p) => [p, repos.filter((r) => r.project_id === p).map(({ repo, write }) => ({ repo, write }))]));
     // Read as one of the project's threads: a thread's token is what notes turned off for agents refuse.
-    const [notes, list] = await Promise.all([
-      Promise.all(projects.map(async (p) => [p, await notesState(session.deps, threads.find((r) => r.project_id === p)!.thread_id, p)] as const)),
+    const first = (p: string) => threads.find((r) => r.project_id === p)!.thread_id;
+    const [notes, boards, list] = await Promise.all([
+      Promise.all(projects.map(async (p) => [p, await notesState(session.deps, first(p), p)] as const)),
+      Promise.all(projects.map(async (p) => [p, await boardsState(session.deps, first(p))] as const)),
       listTools(threads.map((r) => ({ thread: r.thread_id, cluster: this.opts.cluster(r.thread_id) }))),
     ]);
     session.notes = new Map(notes);
+    session.boards = new Map(boards);
     const key = toolsKey(list);
     if (key === session.mcpKey) return;
     session.mcpKey = key;

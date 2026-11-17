@@ -13723,6 +13723,788 @@
         ]
       }
     },
+    "/v1/threads/{id}/board": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "The project's boards and their columns, with steps, and the cards this\nthread is.",
+        "operationId": "agent_boards",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentBoards"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Boards are off for the project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/boards/{board}": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A board's cards, each with its thread's status and step.",
+        "operationId": "agent_board",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "board",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "column",
+            "in": "query",
+            "description": "Only this column's cards (its ID or name).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "File a card: a draft, or with `start` a thread. A column with a step\nstarts what enters it, so a card goes there only with `start`.",
+        "operationId": "agent_add_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentAddCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}": {
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Edit a card's title or description.",
+        "operationId": "agent_edit_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentEditCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/message": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Send a message to a card's thread: queued after its run, or\ninterrupting it.",
+        "operationId": "agent_message_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/move": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Move any of the project's cards to a column of its board, running that\ncolumn's step.",
+        "operationId": "agent_move_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentMoveCard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/read": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A card and what its thread said last: its latest answer and the last\nmessages.",
+        "operationId": "agent_read_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "last",
+            "in": "query",
+            "description": "How many of the last messages (default 5, at most 50).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardRead"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/start": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Start a draft: its thread, with its column's step if it has one.",
+        "operationId": "agent_start_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardChanged"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/cards/{card}/stop": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Stop a card's thread, as its Stop button does. Its card doesn't move on.",
+        "operationId": "agent_stop_card",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "description": "Its ID, or the end of it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
+    "/v1/threads/{id}/board/step-done": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Say this thread's step is done (or blocked): it acts on the cards whose\nstep this thread is working on. A turn ending without it counts as done.",
+        "operationId": "agent_step_done",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StepDone"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StepDoneResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No step of this thread's is under way",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "thread",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:editor",
+          "thread"
+        ]
+      }
+    },
     "/v1/threads/{id}/clear": {
       "post": {
         "tags": [
@@ -17145,6 +17927,118 @@
           "when_done"
         ]
       },
+      "AgentAddCard": {
+        "type": "object",
+        "description": "`board_add`: a card on one of the project's boards.",
+        "required": [
+          "board",
+          "title"
+        ],
+        "properties": {
+          "board": {
+            "type": "string",
+            "description": "The board's ID or name."
+          },
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A column's ID or name; the first column by default."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start": {
+            "type": "boolean",
+            "description": "Start it at once, rather than leave a draft."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "AgentBoards": {
+        "type": "object",
+        "description": "The project's boards, for a thread's agent (`board_list`).",
+        "required": [
+          "boards",
+          "cards"
+        ],
+        "properties": {
+          "boards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Board"
+            }
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThreadCard"
+            },
+            "description": "The cards this thread is."
+          }
+        }
+      },
+      "AgentEditCard": {
+        "type": "object",
+        "description": "`board_update`.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AgentMessage": {
+        "type": "object",
+        "description": "`board_message`.",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "interrupt": {
+            "type": "boolean",
+            "description": "Interrupt its run rather than queue after it."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "AgentMoveCard": {
+        "type": "object",
+        "description": "`board_move`.",
+        "required": [
+          "column"
+        ],
+        "properties": {
+          "column": {
+            "type": "string",
+            "description": "A column's ID or name on the card's board."
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "0 first; the end by default."
+          }
+        }
+      },
       "AnswerQuestion": {
         "type": "object",
         "description": "Answers to a pending question, or its dismissal.",
@@ -18283,6 +19177,13 @@
           "updated_at"
         ],
         "properties": {
+          "blocked": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why its agent said it can't finish its step."
+          },
           "column": {
             "type": "string",
             "format": "uuid"
@@ -18319,6 +19220,13 @@
                 "type": "null"
               }
             ]
+          },
+          "step_summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What its agent said when it finished the last step."
           },
           "thread": {
             "oneOf": [
@@ -18359,6 +19267,23 @@
           }
         }
       },
+      "CardMessage": {
+        "type": "object",
+        "description": "One message of a card's thread, as `board_read` gives it.",
+        "required": [
+          "role",
+          "text"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "description": "`user` or `assistant`."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "CardPullRequest": {
         "type": "object",
         "description": "A pull request linked to a card's thread (§19.1).",
@@ -18374,6 +19299,33 @@
           "repo": {
             "type": "string",
             "description": "`owner/name`."
+          }
+        }
+      },
+      "CardRead": {
+        "type": "object",
+        "description": "`board_read`: a card and what its thread said last.",
+        "required": [
+          "card",
+          "messages"
+        ],
+        "properties": {
+          "answer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its thread's latest answer."
+          },
+          "card": {
+            "$ref": "#/components/schemas/Card"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CardMessage"
+            },
+            "description": "The last messages, oldest first."
           }
         }
       },
@@ -25902,6 +26854,37 @@
           }
         }
       },
+      "StepDone": {
+        "type": "object",
+        "description": "`board_step_done`.",
+        "required": [
+          "summary"
+        ],
+        "properties": {
+          "summary": {
+            "type": "string",
+            "description": "At most 4 KiB."
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/StepVerdict"
+          }
+        }
+      },
+      "StepDoneResult": {
+        "type": "object",
+        "description": "The cards a `board_step_done` acted on.",
+        "required": [
+          "cards"
+        ],
+        "properties": {
+          "cards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Card"
+            }
+          }
+        }
+      },
       "StepState": {
         "type": "string",
         "description": "Where the turn a card's step started stands.",
@@ -25909,6 +26892,16 @@
           "sent",
           "running",
           "done"
+        ]
+      },
+      "StepVerdict": {
+        "type": "string",
+        "description": "What `board_step_done` says of a step.",
+        "enum": [
+          "done",
+          "blocked",
+          "approve",
+          "request_changes"
         ]
       },
       "StoreCheck": {
@@ -26418,6 +27411,51 @@
           "supervised",
           "full"
         ]
+      },
+      "ThreadCard": {
+        "type": "object",
+        "description": "A card a thread is, as its agent's board tools see it.",
+        "required": [
+          "board",
+          "board_name",
+          "card",
+          "title",
+          "column",
+          "column_name"
+        ],
+        "properties": {
+          "board": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "board_name": {
+            "type": "string"
+          },
+          "card": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "column": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "column_name": {
+            "type": "string"
+          },
+          "step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StepState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        }
       },
       "ThreadDefaults": {
         "type": "object",

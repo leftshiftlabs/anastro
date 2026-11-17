@@ -6,6 +6,7 @@ mod assistant_delivery;
 mod assistant_follow;
 pub(crate) mod assistant_gate;
 mod auth;
+mod board_tools;
 pub mod boards;
 pub mod live;
 mod browse;
@@ -80,6 +81,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(machines::router())
         .merge(threads::router())
         .merge(boards::router())
+        .merge(board_tools::router())
         .merge(live::router())
         .merge(subagents::router())
         .merge(assistant::router())

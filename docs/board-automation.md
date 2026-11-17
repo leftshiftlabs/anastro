@@ -150,63 +150,98 @@ reopens it, refetching, when it's back.
 
 ## 3. Board tools for agents
 
+Status: built, except `board_depend` (with dependencies, §6).
+`crates/api/src/cluster/board_tools.rs`, `agents/src/boards.ts`, migration
+`0108_board_tools.sql`.
+
 ### 3.1 How they reach `apid`
 
 The sidecar gives every thread's agent these tools. They call
-`/v1/threads/{id}/board/…` with the thread token. `apid` acts as the
-thread's acting-as user, with that person's role on the project, so an agent
-can never do more on a board than its person can. They reach the thread's
-project's boards only. The routes mirror the board API (`docs/boards.md`
-§4); people keep using the project routes.
+`/v1/threads/{id}/board/…` with the thread token, and only that thread's
+token may call its own. `apid` acts as the thread's acting-as user, with
+that person's role on the project (a thread token needs an editor), so an
+agent can never do more on a board than its person can. They reach the
+thread's project's boards only. People keep using the project routes
+(`docs/boards.md` §4), which are also the MCP tools for `anastroctl mcp
+serve`; these routes take only thread tokens.
+
+| Route | Tool |
+|---|---|
+| `GET /v1/threads/{id}/board` | `board_list` |
+| `GET …/board/boards/{board}?column=` | `board_get` |
+| `POST …/board/cards` | `board_add` |
+| `PATCH …/board/cards/{card}` | `board_update` |
+| `POST …/board/cards/{card}/move` | `board_move` |
+| `POST …/board/cards/{card}/start` | `board_start` |
+| `POST …/board/cards/{card}/message` | `board_message` |
+| `POST …/board/cards/{card}/stop` | `board_stop` |
+| `GET …/board/cards/{card}/read?last=` | `board_read` |
+| `POST …/board/step-done` | `board_step_done` |
+
+Boards and columns are named by ID or name (exactly, else in any case);
+cards by ID, or its end of at least six characters when only one card of
+the project's ends that way.
 
 ### 3.2 The tools
 
 | Tool | Does | Supervised asks |
 |---|---|---|
-| `board_list()` | The project's boards and columns, with steps and gates | no |
-| `board_get({board, column?})` | A board's cards with status, step state, gate state, dependencies and issue | no |
-| `board_add({board, title, description?, column?, depends_on?, start?})` | Files a draft, or with `start` starts it | only with `start` |
+| `board_list()` | The project's boards and columns, with steps, and the cards this thread is | no |
+| `board_get({board, column?})` | A board's cards with ID, title, status, step, blocked reason and pull requests | no |
+| `board_add({board, title, description?, column?, start?})` | Files a draft, or with `start` starts it | only with `start` |
 | `board_update({card, title?, description?})` | Edits a card | no |
 | `board_move({card, column, position?})` | Moves any card in the project, running the column's step | yes |
 | `board_start({card})` | Starts a draft | yes |
 | `board_message({card, message, interrupt?})` | Sends a message to a card's thread, queued unless `interrupt` | yes |
 | `board_stop({card})` | Stops a card's thread, as `abort` does | yes |
-| `board_read({card, last?})` | A card's thread: its latest answer and the last `last` messages (default 5) | no |
-| `board_depend({card, on, remove?})` | Adds or removes dependencies | no |
+| `board_read({card, last?})` | A card's thread: its latest answer and the last `last` messages (default 5, at most 50) | no |
+| `board_depend({card, on, remove?})` | Adds or removes dependencies (§6) | no |
 | `board_step_done({summary, verdict?})` | Says its step is done (§4) | no |
 
 - "Supervised asks" means the call waits for a person's approval in a
-  supervised thread, as a command does (spec §14.6), with the card and column in
-  the approval. Full-access threads never ask.
+  supervised thread, as a command does (spec §14.6), naming the card and
+  column. Full-access threads never ask, and a project's always-allow rules
+  apply as they do to other tools.
+- A column with a step starts every card entering it, so `board_add` files
+  a card there only with `start` (409 otherwise), which is what asks.
 - Gates hold agents as they hold people (§5): a move out of a gated column
   that isn't approved is refused, and the tool says why.
 - `board_message` and `board_stop` don't reach the agent's own thread, its
-  parents or its sub-agents. Sub-agents have their own tools (spec §14.16).
-- Every write is limited to 100 per thread per hour (429 after), so a
-  looping agent can't flood a board.
-- The tools exist only in projects with boards on, and the system prompt
-  describes them only when the project has a board.
-- Like the board routes, they are MCP tools for `anastroctl mcp serve`.
+  parents or its sub-agents (409). Sub-agents have their own tools (spec
+  §14.16), and are never cards.
+- Every write is limited to 100 per thread per hour (429 after), counted in
+  `boards.agent_writes`, so a looping agent can't flood a board.
+- Every thread has the tools. In a project with boards off they answer that
+  boards are off, and the system prompt describes boards only when the
+  project's are on and it has one: their names and columns, which columns
+  have steps, and when to call `board_step_done`. The sidecar refreshes
+  that with the MCP tools, at most once a minute.
 
 ## 4. Step done
+
+Status: built for `done` and `blocked`; `approve` and `request_changes` come
+with gates (§5) and are refused until then.
 
 A step is done when its agent says so, or when its turn ends without saying.
 
 `board_step_done({summary, verdict})` acts on the cards whose step this
-thread is working on (`sent` or `running`):
+thread is working on (`sent` or `running`), and is refused (409) when there
+are none:
 
-- `summary` (at most 4 KiB) is kept on the card (`cards.step_summary`). It
-  shows on the card and in the card's history, and in a gate's request.
+- `summary` (at most 4 KiB) is kept on the card (`cards.step_summary`). The
+  card shows it, and a gate's request will.
 - `verdict` is one of:
-  - `done` (the default): the step is done, as the turn ending makes it
-    today. The worker moves the card on, or the gate asks for review.
-  - `blocked`: the agent can't finish and says why in the summary. The step
-    is cleared, the card is marked Blocked with the reason, and whoever moved
-    it there is told (§7).
+  - `done` (the default): the step is done, as the turn ending makes it,
+    and the worker is woken. It moves the card on at once, even while the
+    turn goes on, and the next column's step is queued behind it.
+  - `blocked`: the agent can't finish and says why in the summary (which it
+    must). The step is cleared and the card marked Blocked with the reason
+    (`cards.blocked_reason`) until it moves or its step runs again; whoever
+    moved it there is told (§7).
   - `approve` and `request_changes`: an agent reviewer's verdict (§5.4).
 - Further output after the call doesn't change anything. The turn ending
   later doesn't count twice: the card's step state is no longer `running`.
-- A turn that ends without the call counts as `done`, as now.
+- A turn that ends without the call counts as `done`, as before.
 
 ## 5. Review gates
 

@@ -62,6 +62,10 @@ export class FakeAnastrod {
   readonly answers = new Map<string, string>();
   /** The project's notes, and whether agents may read them. */
   notes = { text: "", agent_access: false };
+  /** The project's boards as its threads see them; undefined when boards are off. */
+  boards: { id: string; name: string; columns: { id: string; name: string; position: number; cards: number; step?: { prompt: string; advance: string } }[] }[] | undefined;
+  /** The cards on them. */
+  cards: { id: string; column: string; position: number; title: string; description: string; pull_requests: []; created_at: string; updated_at: string; step?: string; thread?: unknown }[] = [];
   /** The models `GET /v1/inference/models` lists. */
   models = [{ id: "claude-opus-4-6", account_kind: "anthropic" }, { id: "gpt-5-codex", account_kind: "openai" }];
   private seq = 0;
@@ -140,6 +144,27 @@ export class FakeAnastrod {
     if (parts[1] === "projects" && parts[3] === "notes") {
       if (!this.notes.agent_access) return this.json(403, { detail: "the project's notes are off for agents" });
       return this.json(200, { ...this.notes, can_edit: false, updated_by: "frank" });
+    }
+    if (parts[1] === "threads" && parts[3] === "board") {
+      if (this.boards === undefined) return this.json(409, { type: "urn:anastro:problem:boards-off", detail: "boards are off for this project" });
+      const card = (key: string) => this.cards.find((c) => c.id === key);
+      if (parts[4] === undefined) return this.json(200, { boards: this.boards, cards: [] });
+      if (parts[4] === "boards") {
+        const b = this.boards.find((x) => x.id === parts[5] || x.name === decodeURIComponent(parts[5]!));
+        return b ? this.json(200, { board: b, cards: this.cards }) : this.json(404, { detail: "no such board" });
+      }
+      if (parts[4] === "step-done") return this.json(200, { cards: this.cards.filter((c) => c.step === "running").map((c) => ({ ...c, step: "done" })) });
+      if (parts[4] === "cards" && parts[5] === undefined) {
+        const b = body as { title: string; description?: string; start?: boolean };
+        const c = { id: crypto.randomUUID(), column: this.boards[0]!.columns[0]!.id, position: 0, title: b.title, description: b.description ?? "", pull_requests: [] as [], created_at: "2026-11-17T00:00:00Z", updated_at: "2026-11-17T00:00:00Z" };
+        this.cards.push(c);
+        return this.json(201, { card: c });
+      }
+      const c = card(parts[5]!);
+      if (c === undefined) return this.json(404, { detail: "no such card" });
+      if (parts[6] === "move" || parts[6] === "start" || parts[6] === undefined) return this.json(200, parts[6] === undefined ? c : { card: c });
+      if (parts[6] === "read") return this.json(200, { card: c, answer: "Done.", messages: [{ role: "assistant", text: "Done." }] });
+      return this.json(200, c);
     }
     if (parts[1] === "inference" && parts[2] === "models") {
       return this.json(200, { object: "list", data: this.models.map((m) => ({ ...m, object: "model", owned_by: m.account_kind, account: crypto.randomUUID() })) });

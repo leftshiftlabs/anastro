@@ -79,6 +79,19 @@ test("a board shows its columns, steps and cards, and the sidebar lists it", asy
   expect(within(rows).getByRole("link", { name: /Release/ })).toHaveAttribute("href", "/projects/p1/boards/b1");
 });
 
+test("a card shows what its agent said: blocked and why, or the step's summary", async () => {
+  const d = detail();
+  d.cards[0] = { ...d.cards[0]!, blocked: "The repo needs a token I don't have.", step_summary: "The repo needs a token I don't have." };
+  d.cards[1] = { ...d.cards[1]!, step: undefined, step_summary: "Planned: three steps." };
+  setup({ "GET /v1/projects/:project/boards/:board": d });
+  renderApp("/projects/p1/boards/b1");
+  const blocked = await screen.findByRole("article", { name: "Dark mode" });
+  expect(within(blocked).getByText("Blocked:")).toBeInTheDocument();
+  expect(blocked).toHaveTextContent("The repo needs a token I don't have.");
+  const planned = screen.getByRole("article", { name: "Fix flaky auth test" });
+  expect(within(planned).getByTitle("Planned: three steps.")).toBeInTheDocument();
+});
+
 test("Move to moves a card, and says when the column's step wasn't sent", async () => {
   const api = setup({
     "PATCH /v1/projects/:project/boards/:board/cards/:card": { card: card({ column: "c3" }), step_error: "the agents sidecar is unavailable" },

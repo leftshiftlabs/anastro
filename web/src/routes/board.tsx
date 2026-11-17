@@ -541,9 +541,23 @@ function CardBody({ card, column, now, lifted }: { card: Card; column: BoardColu
         <h3 className="min-w-0 flex-1 font-medium leading-snug break-words">{card.title}</h3>
       </div>
       {!t && card.description && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{card.description}</p>}
+      {card.blocked && (
+        <p className="mt-1 line-clamp-3 text-xs text-warning-foreground">
+          <span className="font-medium">Blocked:</span> {card.blocked}
+        </p>
+      )}
       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
         {status && <span className={cn("font-medium", status.tone)}>{status.label}</span>}
-        {step && <span className="text-info-foreground">{step}</span>}
+        {step && (
+          <span className="text-info-foreground" title={card.step_summary ?? undefined}>
+            {step}
+          </span>
+        )}
+        {!step && card.step_summary && !card.blocked && (
+          <span className="truncate" title={card.step_summary}>
+            {card.step_summary}
+          </span>
+        )}
         {t?.status === "archived" && <span>Archived</span>}
         {t?.model && (
           <span className="truncate font-mono">

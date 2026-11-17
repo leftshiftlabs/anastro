@@ -27,6 +27,86 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("admit_host:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"admit_host", resource);
 
+@id("agent_add_card:project:editor")
+permit (principal, action == Action::"agent_add_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("agent_add_card:thread:project:editor")
+permit (principal is Thread, action == Action::"agent_add_card", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("agent_board:project:viewer")
+permit (principal, action == Action::"agent_board", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("agent_board:thread:project:viewer")
+permit (principal is Thread, action == Action::"agent_board", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("agent_boards:project:viewer")
+permit (principal, action == Action::"agent_boards", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("agent_boards:thread:project:viewer")
+permit (principal is Thread, action == Action::"agent_boards", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("agent_edit_card:project:editor")
+permit (principal, action == Action::"agent_edit_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("agent_edit_card:thread:project:editor")
+permit (principal is Thread, action == Action::"agent_edit_card", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("agent_message_card:project:editor")
+permit (principal, action == Action::"agent_message_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("agent_message_card:thread:project:editor")
+permit (principal is Thread, action == Action::"agent_message_card", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("agent_move_card:project:editor")
+permit (principal, action == Action::"agent_move_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("agent_move_card:thread:project:editor")
+permit (principal is Thread, action == Action::"agent_move_card", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("agent_read_card:project:viewer")
+permit (principal, action == Action::"agent_read_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("agent_read_card:thread:project:viewer")
+permit (principal is Thread, action == Action::"agent_read_card", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("agent_start_card:project:editor")
+permit (principal, action == Action::"agent_start_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("agent_start_card:thread:project:editor")
+permit (principal is Thread, action == Action::"agent_start_card", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("agent_step_done:project:editor")
+permit (principal, action == Action::"agent_step_done", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("agent_step_done:thread:project:editor")
+permit (principal is Thread, action == Action::"agent_step_done", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
+@id("agent_stop_card:project:editor")
+permit (principal, action == Action::"agent_stop_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("agent_stop_card:thread:project:editor")
+permit (principal is Thread, action == Action::"agent_stop_card", resource)
+when { resource has project_editor && principal in resource.project_editor };
+
 @id("answer_question:project:editor")
 permit (principal, action == Action::"answer_question", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

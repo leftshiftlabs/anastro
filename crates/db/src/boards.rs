@@ -44,6 +44,8 @@ pub struct Card {
     pub thread_id: Option<Uuid>,
     pub step: Option<String>,
     pub moved_by: Option<Uuid>,
+    pub step_summary: Option<String>,
+    pub blocked_reason: Option<String>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
@@ -83,7 +85,7 @@ pub enum Removed {
 }
 
 pub enum Added {
-    Added(Card),
+    Added(Box<Card>),
     /// The thread is on the board already, as this card.
     OnBoard(Uuid),
     /// No such column on the board, or thread in the project.
@@ -93,9 +95,10 @@ pub enum Added {
 const BOARD: &str = "select id, project_id, name, created_at, updated_at from boards.boards";
 const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, \
      (select count(*) from boards.cards k where k.column_id = c.id) as cards from boards.columns c";
-const CARD_COLUMNS: &str = "id, board_id, column_id, position, title, description, thread_id, step, moved_by, created_at, updated_at";
-const CARD: &str = "select id, board_id, column_id, position, title, description, thread_id, step, moved_by, created_at, updated_at \
-     from boards.cards";
+const CARD_COLUMNS: &str = "id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
+     step_summary, blocked_reason, created_at, updated_at";
+const CARD: &str = "select id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
+     step_summary, blocked_reason, created_at, updated_at from boards.cards";
 
 fn unique_violation(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))
@@ -112,7 +115,7 @@ pub async fn list(db: &Db, project: Uuid) -> Result<Vec<Board>, sqlx::Error> {
     .await
 }
 
-/// The project's board, by ID or name.
+/// The project's board, by ID or name: exactly, else in any case.
 pub async fn find(db: &Db, project: Uuid, key: &str) -> Result<Option<Board>, sqlx::Error> {
     let mut conn = db.read().await?;
     match key.parse::<Uuid>() {
@@ -127,7 +130,7 @@ pub async fn find(db: &Db, project: Uuid, key: &str) -> Result<Option<Board>, sq
         }
         Err(_) => {
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "{BOARD} where project_id = $1 and name = $2"
+                "{BOARD} where project_id = $1 and lower(name) = lower($2) order by name = $2 desc limit 1"
             )))
             .bind(project)
             .bind(key)
@@ -537,7 +540,7 @@ pub async fn add_card(db: &Db, board: Uuid, new: NewCard<'_>) -> Result<Added, s
         .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Added::Added(card))
+    Ok(Added::Added(Box::new(card)))
 }
 
 /// Set a card's title or description.
@@ -592,6 +595,7 @@ pub async fn move_card(
     }
     sqlx::query(
         "update boards.cards set column_id = $2, step = case when $2 = column_id then step end, \
+         blocked_reason = case when $2 = column_id then blocked_reason end, \
          moved_by = $3, updated_at = now() where id = $1",
     )
     .bind(card)
@@ -633,7 +637,7 @@ pub async fn set_thread(db: &Db, card: Uuid, thread: Uuid) -> Result<bool, sqlx:
 pub async fn step_sent(db: &Db, card: Uuid) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
     sqlx::query(
-        "update boards.cards c set updated_at = now(), step = \
+        "update boards.cards c set updated_at = now(), blocked_reason = null, step = \
            case when exists (select from pi.threads p where p.thread_id = c.thread_id \
                               and p.status in ('running', 'waiting')) then 'running' else 'sent' end \
          where c.id = $1",
@@ -647,7 +651,9 @@ pub async fn step_sent(db: &Db, card: Uuid) -> Result<(), sqlx::Error> {
 /// Record that a card's new thread is working on its step.
 pub async fn step_running(db: &Db, card: Uuid) -> Result<(), sqlx::Error> {
     let mut conn = db.write().await?;
-    sqlx::query("update boards.cards set step = 'running', updated_at = now() where id = $1")
+    sqlx::query(
+        "update boards.cards set step = 'running', blocked_reason = null, updated_at = now() where id = $1",
+    )
         .bind(card)
         .execute(&mut *conn)
         .await?;
@@ -746,4 +752,145 @@ pub async fn project_of(db: &Db, board: Uuid) -> Result<Option<Uuid>, sqlx::Erro
         .fetch_optional(&mut *conn)
         .await?;
     Ok(row.map(|r| r.0))
+}
+
+/// A card of any of the project's boards, by its ID or the end of it (at
+/// least 6 characters, as `anastroctl board show` prints them). None if
+/// there's none, or more than one ends that way.
+pub async fn find_card(db: &Db, project: Uuid, key: &str) -> Result<Option<Card>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    if let Ok(id) = key.parse::<Uuid>() {
+        return sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{CARD} where id = $1 and board_id in (select id from boards.boards where project_id = $2)"
+        )))
+        .bind(id)
+        .bind(project)
+        .fetch_optional(&mut *conn)
+        .await;
+    }
+    let key = key.trim().to_ascii_lowercase();
+    if key.len() < 6 || !key.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Ok(None);
+    }
+    let mut found: Vec<Card> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{CARD} where id::text like '%' || $1 \
+           and board_id in (select id from boards.boards where project_id = $2) limit 2"
+    )))
+    .bind(&key)
+    .bind(project)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(if found.len() == 1 { found.pop() } else { None })
+}
+
+/// The cards a thread is, with their board's and column's names.
+pub async fn thread_cards(
+    db: &Db,
+    thread: Uuid,
+) -> Result<Vec<(Card, String, String)>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    let cards: Vec<Card> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{CARD} where thread_id = $1 order by created_at"
+    )))
+    .bind(thread)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::new();
+    for c in cards {
+        let names: (String, String) = sqlx::query_as(
+            "select b.name, k.name from boards.boards b join boards.columns k on k.board_id = b.id \
+             where b.id = $1 and k.id = $2",
+        )
+        .bind(c.board_id)
+        .bind(c.column_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        out.push((c, names.0, names.1));
+    }
+    Ok(out)
+}
+
+/// A thread's agent said its step is done: its cards whose step is under
+/// way are `done`, with the summary, and the step worker is woken.
+pub async fn step_done(db: &Db, thread: Uuid, summary: &str) -> Result<Vec<Card>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let cards: Vec<Card> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update boards.cards set step = 'done', step_summary = $2, updated_at = now() \
+         where thread_id = $1 and step in ('sent', 'running') returning {CARD_COLUMNS}"
+    )))
+    .bind(thread)
+    .bind(summary)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !cards.is_empty() {
+        sqlx::query("select pg_notify('anastro_boards', '')")
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(cards)
+}
+
+/// A thread's agent said it can't finish its step: the step is dropped and
+/// its cards marked blocked with the reason.
+pub async fn step_blocked(db: &Db, thread: Uuid, reason: &str) -> Result<Vec<Card>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update boards.cards set step = null, step_summary = $2, blocked_reason = $2, updated_at = now() \
+         where thread_id = $1 and step in ('sent', 'running') returning {CARD_COLUMNS}"
+    )))
+    .bind(thread)
+    .bind(reason)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Count one of a thread's agent's board writes: false, and not counted,
+/// once it has made `limit` in the last hour.
+pub async fn agent_write(db: &Db, thread: Uuid, limit: i64) -> Result<bool, sqlx::Error> {
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    // One thread's writes in turn, so two at once can't both take the last.
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 7))")
+        .bind(thread)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "delete from boards.agent_writes where thread_id = $1 and at < now() - interval '1 hour'",
+    )
+    .bind(thread)
+    .execute(&mut *tx)
+    .await?;
+    let (made,): (i64,) =
+        sqlx::query_as("select count(*) from boards.agent_writes where thread_id = $1")
+            .bind(thread)
+            .fetch_one(&mut *tx)
+            .await?;
+    if made >= limit {
+        return Ok(false);
+    }
+    sqlx::query("insert into boards.agent_writes (thread_id) values ($1)")
+        .bind(thread)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// A thread's ancestors through `spawned_by` (its parent, theirs, …) and
+/// its descendants (its sub-agents, theirs, …).
+pub async fn thread_family(db: &Db, thread: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
+        "with recursive up(id) as ( \
+             select spawned_by from threads.threads where id = $1 and spawned_by is not null \
+             union select t.spawned_by from threads.threads t join up on t.id = up.id where t.spawned_by is not null), \
+         down(id) as ( \
+             select id from threads.threads where spawned_by = $1 \
+             union select t.id from threads.threads t join down on t.spawned_by = down.id) \
+         select id from up union select id from down",
+    )
+    .bind(thread)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
 }

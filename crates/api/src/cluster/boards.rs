@@ -39,25 +39,25 @@ pub fn router() -> OpenApiRouter<AppState> {
 
 const NAME_MAX: usize = 80;
 const COLUMN_MAX: usize = 40;
-const TITLE_MAX: usize = 200;
+pub(super) const TITLE_MAX: usize = 200;
 const DESCRIPTION_MAX: usize = 64 << 10;
 const PROMPT_MAX: usize = 16 << 10;
 const COLUMNS_MAX: usize = 20;
 
-fn bad(detail: impl Into<String>) -> ApiError {
+pub(super) fn bad(detail: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, detail)
 }
 
-fn not_found(what: &str) -> ApiError {
+pub(super) fn not_found(what: &str) -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, format!("no such {what}"))
 }
 
-fn conflict(detail: impl Into<String>) -> ApiError {
+pub(super) fn conflict(detail: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, detail)
 }
 
 /// One line of at most `max` characters, trimmed.
-fn line(what: &str, s: &str, max: usize) -> Result<String, ApiError> {
+pub(super) fn line(what: &str, s: &str, max: usize) -> Result<String, ApiError> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > max || s.contains(['\n', '\r']) {
         return Err(bad(format!("{what} is one line of 1 to {max} characters")));
@@ -65,7 +65,7 @@ fn line(what: &str, s: &str, max: usize) -> Result<String, ApiError> {
     Ok(s.to_owned())
 }
 
-fn description(s: Option<String>) -> Result<Option<String>, ApiError> {
+pub(super) fn description(s: Option<String>) -> Result<Option<String>, ApiError> {
     match s {
         Some(d) if d.len() > DESCRIPTION_MAX => Err(bad("a description is at most 64 KiB")),
         d => Ok(d),
@@ -179,7 +179,7 @@ fn column_body(c: &db_boards::Column) -> BoardColumn {
     }
 }
 
-fn board_body(b: &db_boards::Board, columns: &[db_boards::Column]) -> Board {
+pub(super) fn board_body(b: &db_boards::Board, columns: &[db_boards::Column]) -> Board {
     Board {
         id: b.id,
         project: b.project_id,
@@ -194,7 +194,7 @@ fn board_body(b: &db_boards::Board, columns: &[db_boards::Column]) -> Board {
     }
 }
 
-fn step_state(s: Option<&str>) -> Option<StepState> {
+pub(super) fn step_state(s: Option<&str>) -> Option<StepState> {
     match s {
         Some("sent") => Some(StepState::Sent),
         Some("running") => Some(StepState::Running),
@@ -204,7 +204,7 @@ fn step_state(s: Option<&str>) -> Option<StepState> {
 }
 
 /// Cards as `user` sees them: each with its thread as their list has it.
-async fn card_bodies(
+pub(super) async fn card_bodies(
     state: &AppState,
     user: Uuid,
     cards: &[db_boards::Card],
@@ -248,13 +248,15 @@ async fn card_bodies(
                 .thread_id
                 .and_then(|t| pulls.remove(&t))
                 .unwrap_or_default(),
+            step_summary: c.step_summary.clone(),
+            blocked: c.blocked_reason.clone(),
             created_at: c.created_at,
             updated_at: c.updated_at,
         })
         .collect())
 }
 
-async fn card_body(
+pub(super) async fn card_body(
     state: &AppState,
     user: Uuid,
     board: Uuid,
@@ -270,7 +272,7 @@ async fn card_body(
 pub const BOARDS_OFF: &str = "urn:anastro:problem:boards-off";
 
 /// Refuse board calls in a project whose boards are off (docs/boards.md §2).
-async fn boards_on(state: &AppState, project: Uuid) -> Result<(), ApiError> {
+pub(super) async fn boards_on(state: &AppState, project: Uuid) -> Result<(), ApiError> {
     if anastro_db::orgs::project_boards(db(state)?, project).await? {
         return Ok(());
     }
@@ -295,7 +297,7 @@ async fn board_of(
         .ok_or_else(|| not_found("board"))
 }
 
-async fn detail(
+pub(super) async fn detail(
     state: &AppState,
     user: Uuid,
     b: &db_boards::Board,
@@ -333,7 +335,7 @@ fn first_message(card: &db_boards::Card, prompt: Option<&str>) -> String {
 
 /// Start a draft: a thread in the board's project, as `user`, with the
 /// column's step if it has one.
-async fn start_draft(
+pub(super) async fn start_draft(
     state: &AppState,
     project: Uuid,
     card: &db_boards::Card,
@@ -374,7 +376,7 @@ async fn start_draft(
 }
 
 /// Run `column`'s step for a card that just entered it, as `user`.
-async fn run_step(
+pub(super) async fn run_step(
     state: &AppState,
     project: Uuid,
     card: &db_boards::Card,
@@ -417,7 +419,36 @@ async fn run_step(
     Ok(())
 }
 
-fn step_error(e: ApiError) -> String {
+/// Move a card to a column of its board (and a place in it), as `user`,
+/// running that column's step when it's another column: the card as it is
+/// now, and why its step couldn't be sent. Every move goes through here:
+/// people's, agents' and the step worker's.
+pub(super) async fn move_to(
+    state: &AppState,
+    project: Uuid,
+    card: &db_boards::Card,
+    to: Uuid,
+    position: Option<i32>,
+    user: Uuid,
+) -> Result<(db_boards::Card, Option<String>), ApiError> {
+    let db = db(state)?;
+    let moved = db_boards::move_card(db, card.board_id, card.id, to, position, user)
+        .await?
+        .ok_or_else(|| not_found("column"))?;
+    if to == card.column_id {
+        return Ok((moved, None));
+    }
+    let column = db_boards::column(db, card.board_id, to)
+        .await?
+        .ok_or_else(|| not_found("column"))?;
+    let err = run_step(state, project, &moved, &column, user)
+        .await
+        .err()
+        .map(step_error);
+    Ok((moved, err))
+}
+
+pub(super) fn step_error(e: ApiError) -> String {
     e.detail
         .unwrap_or_else(|| e.status.canonical_reason().unwrap_or("failed").to_owned())
 }
@@ -794,7 +825,7 @@ async fn add_card(
     )
     .await?
     {
-        Added::Added(c) => c,
+        Added::Added(c) => *c,
         Added::OnBoard(_) => return Err(conflict("the thread is on the board already")),
         Added::NotFound => return Err(not_found("thread")),
     };
@@ -860,18 +891,9 @@ async fn update_card(
     let mut step_err = None;
     if req.column.is_some() || req.position.is_some() {
         let to = req.column.unwrap_or(before.column_id);
-        let moved = db_boards::move_card(db, b.id, card, to, req.position, user)
+        step_err = move_to(&state, resource.id, &before, to, req.position, user)
             .await?
-            .ok_or_else(|| not_found("column"))?;
-        if to != before.column_id {
-            let column = db_boards::column(db, b.id, to)
-                .await?
-                .ok_or_else(|| not_found("column"))?;
-            step_err = run_step(&state, resource.id, &moved, &column, user)
-                .await
-                .err()
-                .map(step_error);
-        }
+            .1;
     }
     Ok(Json(CardChanged {
         card: card_body(&state, user, b.id, card).await?,
@@ -991,13 +1013,10 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
         {
             continue;
         }
-        let Some(moved) =
-            db_boards::move_card(db, card.board_id, card.id, next.id, None, by).await?
-        else {
-            continue;
-        };
-        if let Err(e) = run_step(state, project, &moved, next, by).await {
-            tracing::warn!(card = %card.id, error = ?e.detail, "running a board step");
+        match move_to(state, project, &card, next.id, None, by).await {
+            Ok((_, Some(e))) => tracing::warn!(card = %card.id, error = e, "running a board step"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(card = %card.id, error = ?e.detail, "moving a card on"),
         }
     }
     Ok(())
