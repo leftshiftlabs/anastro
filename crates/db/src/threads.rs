@@ -249,6 +249,17 @@ pub async fn list(
     .await
 }
 
+/// These threads, as `list` has them, in no order.
+pub async fn get_many(db: &Db, ids: &[Uuid]) -> Result<Vec<Thread>, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{SELECT} where t.id = any($1)"
+    )))
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+}
+
 /// A thread's side chats (§14.14), newest first.
 pub async fn side_chats(db: &Db, parent: Uuid) -> Result<Vec<Thread>, sqlx::Error> {
     let mut conn = db.read().await?;

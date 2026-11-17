@@ -2842,6 +2842,132 @@ export interface paths {
         patch: operations["rename_project"];
         trace?: never;
     };
+    "/v1/projects/{project}/boards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The project's boards, by name, each with its columns. */
+        get: operations["list_boards"];
+        put?: never;
+        /** Make a board, with a template's columns or the ones given. */
+        post: operations["create_board"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A board: its columns, and its cards with their threads. */
+        get: operations["get_board"];
+        put?: never;
+        post?: never;
+        /** Delete a board and its cards; their threads stay. */
+        delete: operations["delete_board"];
+        options?: never;
+        head?: never;
+        patch: operations["rename_board"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add a card: a draft, or one of the project's threads. It runs its
+         *     column's step.
+         */
+        post: operations["add_board_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a card; its thread stays. */
+        delete: operations["delete_board_card"];
+        options?: never;
+        head?: never;
+        /** Edit a card, or move it: a new `column` runs that column's step. */
+        patch: operations["update_board_card"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/cards/{card}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start a draft: its thread, with its column's step if it has one. */
+        post: operations["start_board_card"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/columns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add a column, at the end unless `position` says otherwise. */
+        post: operations["add_board_column"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/boards/{board}/columns/{column}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an empty column. */
+        delete: operations["delete_board_column"];
+        options?: never;
+        head?: never;
+        /** Rename, move, or set or remove the step of a column. */
+        patch: operations["update_board_column"];
+        trace?: never;
+    };
     "/v1/projects/{project}/inference": {
         parameters: {
             query?: never;
@@ -4269,6 +4395,32 @@ export interface components {
          * @enum {string}
          */
         ActionClass: "read" | "self" | "delegate" | "outward" | "destructive";
+        AddCard: {
+            /**
+             * Format: uuid
+             * @description The first column without one.
+             */
+            column?: string | null;
+            /** @description Markdown, at most 64 KiB. */
+            description?: string | null;
+            /**
+             * Format: uuid
+             * @description A thread of the project to put on the board; a draft without one.
+             */
+            thread?: string | null;
+            /** @description One line, at most 200 characters; the thread's title by default. */
+            title?: string | null;
+        };
+        AddColumn: {
+            /** @description At most 40 characters, unique on the board. */
+            name: string;
+            /**
+             * Format: int32
+             * @description 0-based; the end without one.
+             */
+            position?: number | null;
+            step?: components["schemas"]["Step"] | null;
+        };
         /** @description `POST /v1/orgs/{org}/mcp-servers`. */
         AddMcpServer: {
             /**
@@ -4296,6 +4448,11 @@ export interface components {
             repo: string;
             write?: boolean;
         };
+        /**
+         * @description What a step does once its turn ends.
+         * @enum {string}
+         */
+        Advance: "manual" | "when_done";
         /** @description Answers to a pending question, or its dismissal. */
         AnswerQuestion: {
             /**
@@ -4685,6 +4842,45 @@ export interface components {
         };
         /** @enum {string} */
         BindingApproval: "none" | "first-use" | "every-use";
+        Board: {
+            /** @description In order. */
+            columns: components["schemas"]["BoardColumn"][];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** Format: uuid */
+            project: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        BoardColumn: {
+            /**
+             * Format: int64
+             * @description How many cards it has.
+             */
+            cards: number;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /**
+             * Format: int32
+             * @description 0 first.
+             */
+            position: number;
+            step?: components["schemas"]["Step"] | null;
+        };
+        BoardDetail: {
+            board: components["schemas"]["Board"];
+            /** @description Each column's in order. */
+            cards: components["schemas"]["Card"][];
+        };
+        /**
+         * @description The columns a new board starts with.
+         * @enum {string}
+         */
+        BoardTemplate: "simple" | "pipeline";
         Branch: {
             /** Format: int64 */
             conversation_id: number;
@@ -4699,6 +4895,40 @@ export interface components {
             arguments?: unknown;
             server: string;
             tool: string;
+        };
+        Card: {
+            /** Format: uuid */
+            column: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Markdown. */
+            description: string;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: int32
+             * @description 0 first, in its column.
+             */
+            position: number;
+            pull_requests?: components["schemas"]["CardPullRequest"][];
+            step?: components["schemas"]["StepState"] | null;
+            thread?: components["schemas"]["Thread"] | null;
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description A card after a change that may have run its column's step. */
+        CardChanged: {
+            card: components["schemas"]["Card"];
+            /** @description Why the column's step couldn't be sent; the card moved all the same. */
+            step_error?: string | null;
+        };
+        /** @description A pull request linked to a card's thread (§19.1). */
+        CardPullRequest: {
+            /** Format: int64 */
+            number: number;
+            /** @description `owner/name`. */
+            repo: string;
         };
         /** @enum {string} */
         CheckState: "pending" | "success" | "failure" | "neutral" | "skipped";
@@ -4869,6 +5099,13 @@ export interface components {
              * @description How long it lasts, at most `[auth] api_key_max_ttl` (90 days by default).
              */
             ttl_seconds: number;
+        };
+        CreateBoard: {
+            /** @description The columns, in order, in place of a template's. */
+            columns?: components["schemas"]["NewColumn"][] | null;
+            /** @description One line, at most 80 characters, unique in the project. */
+            name: string;
+            template?: components["schemas"]["BoardTemplate"] | null;
         };
         CreateInvite: {
             email: string;
@@ -6328,6 +6565,10 @@ export interface components {
              */
             selector?: string | null;
         };
+        NewColumn: {
+            name: string;
+            step?: components["schemas"]["Step"] | null;
+        };
         NicFacts: {
             driver?: string | null;
             name: string;
@@ -6932,6 +7173,9 @@ export interface components {
         RemoveHost: {
             detach_stopped?: boolean;
         };
+        RenameBoard: {
+            name: string;
+        };
         RenameOrg: {
             name: string;
         };
@@ -7321,6 +7565,21 @@ export interface components {
         };
         /** @enum {string} */
         SteerMode: "next_round" | "interrupt" | "queue";
+        /** @description A column's step: a prompt each card entering it gets in its thread. */
+        Step: {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            advance?: components["schemas"]["Advance"];
+            effort?: components["schemas"]["Effort"] | null;
+            /** @description The model the step's message asks for; the thread's otherwise. */
+            model?: string | null;
+            /** @description At most 16 KiB. */
+            prompt: string;
+        };
+        /**
+         * @description Where the turn a card's step started stands.
+         * @enum {string}
+         */
+        StepState: "sent" | "running" | "done";
         /** @description One check of `POST /v1/storage/{store}/test`. */
         StoreCheck: {
             detail?: string | null;
@@ -7759,6 +8018,25 @@ export interface components {
             } | null;
             working_days?: string | null;
             working_hours?: string | null;
+        };
+        /** @description What a card change sets; what's left out stays. A new `column` is a move. */
+        UpdateCard: {
+            /** Format: uuid */
+            column?: string | null;
+            description?: string | null;
+            /**
+             * Format: int32
+             * @description 0-based, in the column it ends up in; the end without one.
+             */
+            position?: number | null;
+            title?: string | null;
+        };
+        /** @description What a column change sets; what's left out stays. */
+        UpdateColumn: {
+            name?: string | null;
+            /** Format: int32 */
+            position?: number | null;
+            step?: components["schemas"]["Step"] | null;
         };
         UpdateConnection: {
             label?: string | null;
@@ -15035,6 +15313,517 @@ export interface operations {
                 };
             };
             /** @description The org has a project by that name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_boards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Board"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_board: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateBoard"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A board or column name in use */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_board: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_board: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rename_board: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameBoard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddCard"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such board, column or thread */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The thread is on the board already */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateCard"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such board, card or column */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    start_board_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                card: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardChanged"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It has a thread */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    add_board_column: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddColumn"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A column of that name */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_board_column: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                column: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description It has cards */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_board_column: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                board: string;
+                column: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateColumn"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardDetail"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A column of that name */
             409: {
                 headers: {
                     [name: string]: unknown;

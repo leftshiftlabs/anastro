@@ -208,7 +208,7 @@ fn attachments(list: Vec<Attachment>) -> Result<Option<Vec<agents::Attachment>>,
 }
 
 /// A model name for the gateway; whether it serves it is the gateway's to say.
-fn model_name(model: Option<String>) -> Result<Option<String>, ApiError> {
+pub(super) fn model_name(model: Option<String>) -> Result<Option<String>, ApiError> {
     let Some(model) = model else { return Ok(None) };
     let model = model.trim();
     if model.is_empty() || model.len() > 200 || model.chars().any(char::is_whitespace) {
@@ -231,7 +231,7 @@ fn agents_effort(e: Effort) -> agents::Effort {
     }
 }
 
-fn effort(s: &str) -> Option<Effort> {
+pub(super) fn effort(s: &str) -> Option<Effort> {
     serde_json::from_value(serde_json::Value::String(s.to_owned())).ok()
 }
 
@@ -314,7 +314,7 @@ pub(super) fn from_agents(e: agents::Error) -> ApiError {
 }
 
 /// Threads are steered by people: thread tokens and machine principals can't.
-fn person(principal: &Principal) -> Result<Uuid, ApiError> {
+pub(super) fn person(principal: &Principal) -> Result<Uuid, ApiError> {
     match principal {
         Principal::User { id, .. } => Ok(*id),
         _ => Err(ApiError::new(
@@ -2421,6 +2421,8 @@ async fn abort_thread(
 ) -> Result<Json<ThreadDetail>, ApiError> {
     let (t, ..) = thread_for(&state, &principal, id).await?;
     anastro_db::limit_recovery::cancel(db(&state)?, id).await?;
+    // Stopping an agent never moves its card on (docs/boards.md §3).
+    anastro_db::boards::clear_thread_steps(db(&state)?, id).await?;
     let s = sidecar(&state)?
         .client
         .abort(&id)

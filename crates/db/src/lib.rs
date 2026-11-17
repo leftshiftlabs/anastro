@@ -2,6 +2,7 @@
 
 pub mod api_keys;
 pub mod auth;
+pub mod boards;
 pub mod control;
 pub mod enrollments;
 pub mod hardware;

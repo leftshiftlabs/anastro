@@ -1,0 +1,1013 @@
+//! A project's boards (docs/boards.md): `/v1/projects/{project}/boards`.
+//! Columns and cards are shared by the project's members; a column's step
+//! sends each card entering it to its thread's agent, and the step worker
+//! moves a card on once its thread finishes a `when_done` step.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anastro_api_types::Problem;
+use anastro_api_types::boards::{
+    AddCard, AddColumn, Advance, Board, BoardColumn, BoardDetail, BoardTemplate, Card, CardChanged,
+    CardPullRequest, CreateBoard, NewColumn, RenameBoard, Step, StepState, UpdateCard,
+    UpdateColumn,
+};
+use anastro_api_types::threads::{CreateThread, SteerMode, ThreadAccess};
+use anastro_db::boards::{self as db_boards, Added, Changed, Created, Removed};
+use anastro_db::threads::{self as db_threads, ProjectRole};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use utoipa_axum::{router::OpenApiRouter, routes};
+use uuid::Uuid;
+
+use super::db;
+use super::threads::{self, Message};
+use crate::auth::{Principal, Resource};
+use crate::{ApiError, AppState};
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(list_boards, create_board))
+        .routes(routes!(get_board, rename_board, delete_board))
+        .routes(routes!(add_column))
+        .routes(routes!(update_column, delete_column))
+        .routes(routes!(add_card))
+        .routes(routes!(update_card, delete_card))
+        .routes(routes!(start_card))
+}
+
+const NAME_MAX: usize = 80;
+const COLUMN_MAX: usize = 40;
+const TITLE_MAX: usize = 200;
+const DESCRIPTION_MAX: usize = 64 << 10;
+const PROMPT_MAX: usize = 16 << 10;
+const COLUMNS_MAX: usize = 20;
+
+fn bad(detail: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, detail)
+}
+
+fn not_found(what: &str) -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, format!("no such {what}"))
+}
+
+fn conflict(detail: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, detail)
+}
+
+/// One line of at most `max` characters, trimmed.
+fn line(what: &str, s: &str, max: usize) -> Result<String, ApiError> {
+    let s = s.trim();
+    if s.is_empty() || s.chars().count() > max || s.contains(['\n', '\r']) {
+        return Err(bad(format!("{what} is one line of 1 to {max} characters")));
+    }
+    Ok(s.to_owned())
+}
+
+fn description(s: Option<String>) -> Result<Option<String>, ApiError> {
+    match s {
+        Some(d) if d.len() > DESCRIPTION_MAX => Err(bad("a description is at most 64 KiB")),
+        d => Ok(d),
+    }
+}
+
+fn effort_name(e: anastro_api_types::inference::Effort) -> String {
+    serde_json::to_value(e)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn advance_name(a: Advance) -> &'static str {
+    match a {
+        Advance::Manual => "manual",
+        Advance::WhenDone => "when_done",
+    }
+}
+
+fn access_name(a: ThreadAccess) -> &'static str {
+    match a {
+        ThreadAccess::Full => "full",
+        ThreadAccess::Supervised => "supervised",
+    }
+}
+
+/// A step as it's stored, checked.
+fn stored_step(s: Step) -> Result<db_boards::Step, ApiError> {
+    let prompt = s.prompt.trim();
+    if prompt.is_empty() || prompt.len() > PROMPT_MAX {
+        return Err(bad("a step's prompt is 1 byte to 16 KiB"));
+    }
+    Ok(db_boards::Step {
+        prompt: prompt.to_owned(),
+        model: threads::model_name(s.model)?,
+        effort: s.effort.map(effort_name),
+        access: s.access.map(|a| access_name(a).to_owned()),
+        advance: advance_name(s.advance).to_owned(),
+    })
+}
+
+fn new_column(c: NewColumn) -> Result<db_boards::NewColumn, ApiError> {
+    Ok(db_boards::NewColumn {
+        name: line("a column's name", &c.name, COLUMN_MAX)?,
+        step: c.step.map(stored_step).transpose()?,
+    })
+}
+
+const PLAN: &str = "Plan this work. Investigate the code and anything else it touches, then write a \
+plan: what to change and where, in what order, how to test it, and what's still unclear. Don't \
+change any files yet. End with the plan.";
+const BUILD: &str = "Carry out the plan above. Make the changes, run the tests and fix what fails, \
+then commit and push a branch, and open a pull request if the project has a repository. End with \
+what you changed and how you checked it.";
+const REVIEW: &str = "Review the change on this branch as a careful reviewer would: read the whole \
+diff, look for bugs, missed cases, and tests that don't test what they claim. Fix what you find \
+and push. End with what you found and what you changed.";
+
+fn template(t: BoardTemplate) -> Vec<db_boards::NewColumn> {
+    let plain = |name: &str| db_boards::NewColumn {
+        name: name.to_owned(),
+        step: None,
+    };
+    let step = |name: &str, prompt: &str, advance: &str| db_boards::NewColumn {
+        name: name.to_owned(),
+        step: Some(db_boards::Step {
+            prompt: prompt.to_owned(),
+            advance: advance.to_owned(),
+            ..Default::default()
+        }),
+    };
+    match t {
+        BoardTemplate::Simple => ["Backlog", "In progress", "Review", "Done"]
+            .into_iter()
+            .map(plain)
+            .collect(),
+        BoardTemplate::Pipeline => vec![
+            plain("Backlog"),
+            step("Plan", PLAN, "when_done"),
+            step("Build", BUILD, "when_done"),
+            step("Review", REVIEW, "manual"),
+            plain("Done"),
+        ],
+    }
+}
+
+fn column_body(c: &db_boards::Column) -> BoardColumn {
+    BoardColumn {
+        id: c.id,
+        name: c.name.clone(),
+        position: c.position,
+        cards: c.cards,
+        step: c.prompt.as_ref().map(|prompt| Step {
+            prompt: prompt.clone(),
+            model: c.model.clone(),
+            effort: c.effort.as_deref().and_then(threads::effort),
+            access: c.access.as_deref().map(|a| {
+                if a == "full" {
+                    ThreadAccess::Full
+                } else {
+                    ThreadAccess::Supervised
+                }
+            }),
+            advance: if c.advance == "when_done" {
+                Advance::WhenDone
+            } else {
+                Advance::Manual
+            },
+        }),
+    }
+}
+
+fn board_body(b: &db_boards::Board, columns: &[db_boards::Column]) -> Board {
+    Board {
+        id: b.id,
+        project: b.project_id,
+        name: b.name.clone(),
+        columns: columns
+            .iter()
+            .filter(|c| c.board_id == b.id)
+            .map(column_body)
+            .collect(),
+        created_at: b.created_at,
+        updated_at: b.updated_at,
+    }
+}
+
+fn step_state(s: Option<&str>) -> Option<StepState> {
+    match s {
+        Some("sent") => Some(StepState::Sent),
+        Some("running") => Some(StepState::Running),
+        Some("done") => Some(StepState::Done),
+        _ => None,
+    }
+}
+
+/// Cards as `user` sees them: each with its thread as their list has it.
+async fn card_bodies(
+    state: &AppState,
+    user: Uuid,
+    cards: &[db_boards::Card],
+) -> Result<Vec<Card>, ApiError> {
+    let db = db(state)?;
+    let ids: Vec<Uuid> = cards.iter().filter_map(|c| c.thread_id).collect();
+    let mut found: HashMap<Uuid, anastro_api_types::threads::Thread> = HashMap::new();
+    if !ids.is_empty() {
+        let states: HashMap<Uuid, db_threads::UserState> = db_threads::user_states(db, user, &ids)
+            .await?
+            .into_iter()
+            .map(|s| (s.thread_id, s))
+            .collect();
+        for t in db_threads::get_many(db, &ids).await? {
+            let body = threads::thread(&t, None);
+            let body = match states.get(&t.id) {
+                Some(s) => threads::with_state(body, s),
+                None => body,
+            };
+            found.insert(t.id, body);
+        }
+    }
+    let mut pulls: HashMap<Uuid, Vec<CardPullRequest>> = HashMap::new();
+    for (thread, repo, number) in db_boards::pull_requests(db, &ids).await? {
+        pulls
+            .entry(thread)
+            .or_default()
+            .push(CardPullRequest { repo, number });
+    }
+    Ok(cards
+        .iter()
+        .map(|c| Card {
+            id: c.id,
+            column: c.column_id,
+            position: c.position,
+            title: c.title.clone(),
+            description: c.description.clone(),
+            thread: c.thread_id.and_then(|t| found.get(&t).cloned()),
+            step: step_state(c.step.as_deref()),
+            pull_requests: c
+                .thread_id
+                .and_then(|t| pulls.remove(&t))
+                .unwrap_or_default(),
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        })
+        .collect())
+}
+
+async fn card_body(
+    state: &AppState,
+    user: Uuid,
+    board: Uuid,
+    card: Uuid,
+) -> Result<Card, ApiError> {
+    let c = db_boards::card(db(state)?, board, card)
+        .await?
+        .ok_or_else(|| not_found("card"))?;
+    Ok(card_bodies(state, user, &[c]).await?.remove(0))
+}
+
+/// The project's board named by the path.
+async fn board_of(
+    state: &AppState,
+    resource: &Resource,
+    board: &str,
+) -> Result<db_boards::Board, ApiError> {
+    db_boards::find(db(state)?, resource.id, board)
+        .await?
+        .ok_or_else(|| not_found("board"))
+}
+
+async fn detail(
+    state: &AppState,
+    user: Uuid,
+    b: &db_boards::Board,
+) -> Result<BoardDetail, ApiError> {
+    let db = db(state)?;
+    let columns = db_boards::columns(db, &[b.id]).await?;
+    let cards = db_boards::cards(db, b.id).await?;
+    let mut cards = card_bodies(state, user, &cards).await?;
+    let order: HashMap<Uuid, i32> = columns.iter().map(|c| (c.id, c.position)).collect();
+    cards.sort_by_key(|c| {
+        (
+            order.get(&c.column).copied().unwrap_or(i32::MAX),
+            c.position,
+        )
+    });
+    Ok(BoardDetail {
+        board: board_body(b, &columns),
+        cards,
+    })
+}
+
+/// A card's first message: its title and description, then the step's prompt.
+fn first_message(card: &db_boards::Card, prompt: Option<&str>) -> String {
+    let mut m = format!("# {}", card.title);
+    if !card.description.trim().is_empty() {
+        m.push_str("\n\n");
+        m.push_str(card.description.trim());
+    }
+    if let Some(p) = prompt {
+        m.push_str("\n\n---\n\n");
+        m.push_str(p);
+    }
+    m
+}
+
+/// Start a draft: a thread in the board's project, as `user`, with the
+/// column's step if it has one.
+async fn start_draft(
+    state: &AppState,
+    project: Uuid,
+    card: &db_boards::Card,
+    column: &db_boards::Column,
+    user: Uuid,
+) -> Result<(), ApiError> {
+    let db = db(state)?;
+    let detail = threads::start(
+        state,
+        user,
+        CreateThread {
+            project,
+            title: card.title.clone(),
+            message: Some(first_message(card, column.prompt.as_deref())),
+            attachments: vec![],
+            model: column.model.clone(),
+            effort: column.effort.as_deref().and_then(threads::effort),
+            fast: None,
+            access: column.access.as_deref().map(|a| {
+                if a == "full" {
+                    ThreadAccess::Full
+                } else {
+                    ThreadAccess::Supervised
+                }
+            }),
+        },
+        None,
+    )
+    .await?;
+    let thread = detail.thread.id;
+    if !db_boards::set_thread(db, card.id, thread).await? {
+        return Err(conflict("the card was started meanwhile"));
+    }
+    if column.prompt.is_some() {
+        db_boards::step_running(db, card.id).await?;
+    }
+    Ok(())
+}
+
+/// Run `column`'s step for a card that just entered it, as `user`.
+async fn run_step(
+    state: &AppState,
+    project: Uuid,
+    card: &db_boards::Card,
+    column: &db_boards::Column,
+    user: Uuid,
+) -> Result<(), ApiError> {
+    let Some(prompt) = &column.prompt else {
+        return Ok(());
+    };
+    let Some(thread) = card.thread_id else {
+        return start_draft(state, project, card, column, user).await;
+    };
+    let db = db(state)?;
+    db_boards::step_sent(db, card.id).await?;
+    let sent = threads::submit(
+        state,
+        thread,
+        Message {
+            text: prompt.clone(),
+            attachments: None,
+            model: column.model.clone(),
+            effort: column.effort.as_deref().and_then(threads::effort),
+            fast: None,
+            compact: false,
+            request_id: Some(format!(
+                "board:{}:{}:{}",
+                card.id,
+                column.id,
+                Uuid::now_v7()
+            )),
+            sent_by: format!("user:{user}"),
+        },
+        SteerMode::Queue,
+    )
+    .await;
+    if let Err(e) = sent {
+        db_boards::clear_step(db, card.id).await?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn step_error(e: ApiError) -> String {
+    e.detail
+        .unwrap_or_else(|| e.status.canonical_reason().unwrap_or("failed").to_owned())
+}
+
+/// The project's boards, by name, each with its columns.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{project}/boards",
+    tag = "boards",
+    operation_id = "list_boards",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = Uuid, Path)),
+    responses((status = 200, body = Vec<Board>), (status = 404, body = Problem))
+)]
+async fn list_boards(
+    State(state): State<AppState>,
+    Extension(resource): Extension<Resource>,
+) -> Result<Json<Vec<Board>>, ApiError> {
+    let db = db(&state)?;
+    let boards = db_boards::list(db, resource.id).await?;
+    let ids: Vec<Uuid> = boards.iter().map(|b| b.id).collect();
+    let columns = db_boards::columns(db, &ids).await?;
+    Ok(Json(
+        boards.iter().map(|b| board_body(b, &columns)).collect(),
+    ))
+}
+
+/// Make a board, with a template's columns or the ones given.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{project}/boards",
+    tag = "boards",
+    operation_id = "create_board",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = Uuid, Path)),
+    request_body = CreateBoard,
+    responses(
+        (status = 201, body = BoardDetail),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "A board or column name in use", body = Problem),
+    )
+)]
+async fn create_board(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Json(req): Json<CreateBoard>,
+) -> Result<(StatusCode, Json<BoardDetail>), ApiError> {
+    let user = threads::person(&principal)?;
+    let name = line("a board's name", &req.name, NAME_MAX)?;
+    let columns = match req.columns {
+        Some(c) if c.is_empty() || c.len() > COLUMNS_MAX => {
+            return Err(bad("a board has 1 to 20 columns"));
+        }
+        Some(c) => c.into_iter().map(new_column).collect::<Result<_, _>>()?,
+        None => template(req.template.unwrap_or_default()),
+    };
+    let db = db(&state)?;
+    match db_boards::create(db, resource.id, &name, &columns, user).await? {
+        Created::Created(b) => Ok((StatusCode::CREATED, Json(detail(&state, user, &b).await?))),
+        Created::NameTaken => Err(conflict(
+            "the project has a board of that name, or two columns share one",
+        )),
+    }
+}
+
+/// A board: its columns, and its cards with their threads.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{project}/boards/{board}",
+    tag = "boards",
+    operation_id = "get_board",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:viewer"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = Uuid, Path), ("board" = String, Path, description = "Its ID or name")),
+    responses((status = 200, body = BoardDetail), (status = 404, body = Problem))
+)]
+async fn get_board(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board)): Path<(Uuid, String)>,
+) -> Result<Json<BoardDetail>, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    Ok(Json(detail(&state, user, &b).await?))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/v1/projects/{project}/boards/{board}",
+    tag = "boards",
+    operation_id = "rename_board",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = Uuid, Path), ("board" = String, Path, description = "Its ID or name")),
+    request_body = RenameBoard,
+    responses(
+        (status = 200, body = BoardDetail),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, body = Problem),
+    )
+)]
+async fn rename_board(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board)): Path<(Uuid, String)>,
+    Json(req): Json<RenameBoard>,
+) -> Result<Json<BoardDetail>, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    let name = line("a board's name", &req.name, NAME_MAX)?;
+    match db_boards::rename(db(&state)?, resource.id, b.id, &name).await? {
+        Changed::Changed(()) => {}
+        Changed::NameTaken => return Err(conflict("the project has a board of that name")),
+        Changed::NotFound => return Err(not_found("board")),
+    }
+    let b = board_of(&state, &resource, &b.id.to_string()).await?;
+    Ok(Json(detail(&state, user, &b).await?))
+}
+
+/// Delete a board and its cards; their threads stay.
+#[utoipa::path(
+    delete,
+    path = "/v1/projects/{project}/boards/{board}",
+    tag = "boards",
+    operation_id = "delete_board",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = Uuid, Path), ("board" = String, Path, description = "Its ID or name")),
+    responses((status = 204), (status = 404, body = Problem))
+)]
+async fn delete_board(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board)): Path<(Uuid, String)>,
+) -> Result<StatusCode, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    if !db_boards::delete(db(&state)?, resource.id, b.id, user).await? {
+        return Err(not_found("board"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Add a column, at the end unless `position` says otherwise.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{project}/boards/{board}/columns",
+    tag = "boards",
+    operation_id = "add_board_column",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = Uuid, Path), ("board" = String, Path, description = "Its ID or name")),
+    request_body = AddColumn,
+    responses(
+        (status = 201, body = BoardDetail),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "A column of that name", body = Problem),
+    )
+)]
+async fn add_column(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board)): Path<(Uuid, String)>,
+    Json(req): Json<AddColumn>,
+) -> Result<(StatusCode, Json<BoardDetail>), ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    let db = db(&state)?;
+    if db_boards::columns(db, &[b.id]).await?.len() >= COLUMNS_MAX {
+        return Err(bad("a board has at most 20 columns"));
+    }
+    let c = new_column(NewColumn {
+        name: req.name,
+        step: req.step,
+    })?;
+    match db_boards::add_column(db, b.id, &c, req.position).await? {
+        Changed::Changed(_) => {}
+        Changed::NameTaken => return Err(conflict("the board has a column of that name")),
+        Changed::NotFound => return Err(not_found("board")),
+    }
+    Ok((StatusCode::CREATED, Json(detail(&state, user, &b).await?)))
+}
+
+/// Rename, move, or set or remove the step of a column.
+#[utoipa::path(
+    patch,
+    path = "/v1/projects/{project}/boards/{board}/columns/{column}",
+    tag = "boards",
+    operation_id = "update_board_column",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(
+        ("project" = Uuid, Path),
+        ("board" = String, Path, description = "Its ID or name"),
+        ("column" = Uuid, Path),
+    ),
+    request_body = UpdateColumn,
+    responses(
+        (status = 200, body = BoardDetail),
+        (status = 400, body = Problem),
+        (status = 404, body = Problem),
+        (status = 409, description = "A column of that name", body = Problem),
+    )
+)]
+async fn update_column(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board, column)): Path<(Uuid, String, Uuid)>,
+    Json(req): Json<UpdateColumn>,
+) -> Result<Json<BoardDetail>, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    let change = db_boards::ColumnChange {
+        name: req
+            .name
+            .map(|n| line("a column's name", &n, COLUMN_MAX))
+            .transpose()?,
+        position: req.position,
+        step: req
+            .step
+            .map(|s| s.map(stored_step).transpose())
+            .transpose()?,
+    };
+    match db_boards::update_column(db(&state)?, b.id, column, &change).await? {
+        Changed::Changed(()) => {}
+        Changed::NameTaken => return Err(conflict("the board has a column of that name")),
+        Changed::NotFound => return Err(not_found("column")),
+    }
+    Ok(Json(detail(&state, user, &b).await?))
+}
+
+/// Delete an empty column.
+#[utoipa::path(
+    delete,
+    path = "/v1/projects/{project}/boards/{board}/columns/{column}",
+    tag = "boards",
+    operation_id = "delete_board_column",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(
+        ("project" = Uuid, Path),
+        ("board" = String, Path, description = "Its ID or name"),
+        ("column" = Uuid, Path),
+    ),
+    responses(
+        (status = 204),
+        (status = 404, body = Problem),
+        (status = 409, description = "It has cards", body = Problem),
+    )
+)]
+async fn delete_column(
+    State(state): State<AppState>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board, column)): Path<(Uuid, String, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let b = board_of(&state, &resource, &board).await?;
+    match db_boards::delete_column(db(&state)?, b.id, column).await? {
+        Removed::Removed => Ok(StatusCode::NO_CONTENT),
+        Removed::HasCards => Err(conflict("the column has cards; move them first")),
+        Removed::NotFound => Err(not_found("column")),
+    }
+}
+
+/// Add a card: a draft, or one of the project's threads. It runs its
+/// column's step.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{project}/boards/{board}/cards",
+    tag = "boards",
+    operation_id = "add_board_card",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(("project" = Uuid, Path), ("board" = String, Path, description = "Its ID or name")),
+    request_body = AddCard,
+    responses(
+        (status = 201, body = CardChanged),
+        (status = 400, body = Problem),
+        (status = 404, description = "No such board, column or thread", body = Problem),
+        (status = 409, description = "The thread is on the board already", body = Problem),
+    )
+)]
+async fn add_card(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board)): Path<(Uuid, String)>,
+    Json(req): Json<AddCard>,
+) -> Result<(StatusCode, Json<CardChanged>), ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    let db = db(&state)?;
+    let title = match (&req.title, req.thread) {
+        (Some(t), _) => line("a card's title", t, TITLE_MAX)?,
+        (None, Some(thread)) => db_threads::get(db, thread)
+            .await?
+            .filter(|t| t.project_id == resource.id)
+            .ok_or_else(|| not_found("thread"))?
+            .title
+            .chars()
+            .take(TITLE_MAX)
+            .collect::<String>(),
+        (None, None) => return Err(bad("a draft needs a title")),
+    };
+    let title = if title.trim().is_empty() {
+        "Untitled".to_owned()
+    } else {
+        title
+    };
+    let description = description(req.description)?.unwrap_or_default();
+    let columns = db_boards::columns(db, &[b.id]).await?;
+    let column = match req.column {
+        Some(id) => columns.iter().find(|c| c.id == id),
+        None => columns.first(),
+    }
+    .cloned()
+    .ok_or_else(|| not_found("column"))?;
+    let card = match db_boards::add_card(
+        db,
+        b.id,
+        db_boards::NewCard {
+            column: column.id,
+            position: None,
+            title: &title,
+            description: &description,
+            thread: req.thread,
+            by: user,
+        },
+    )
+    .await?
+    {
+        Added::Added(c) => c,
+        Added::OnBoard(_) => return Err(conflict("the thread is on the board already")),
+        Added::NotFound => return Err(not_found("thread")),
+    };
+    let step_error = run_step(&state, resource.id, &card, &column, user)
+        .await
+        .err()
+        .map(step_error);
+    Ok((
+        StatusCode::CREATED,
+        Json(CardChanged {
+            card: card_body(&state, user, b.id, card.id).await?,
+            step_error,
+        }),
+    ))
+}
+
+/// Edit a card, or move it: a new `column` runs that column's step.
+#[utoipa::path(
+    patch,
+    path = "/v1/projects/{project}/boards/{board}/cards/{card}",
+    tag = "boards",
+    operation_id = "update_board_card",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(
+        ("project" = Uuid, Path),
+        ("board" = String, Path, description = "Its ID or name"),
+        ("card" = Uuid, Path),
+    ),
+    request_body = UpdateCard,
+    responses(
+        (status = 200, body = CardChanged),
+        (status = 400, body = Problem),
+        (status = 404, description = "No such board, card or column", body = Problem),
+    )
+)]
+async fn update_card(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board, card)): Path<(Uuid, String, Uuid)>,
+    Json(req): Json<UpdateCard>,
+) -> Result<Json<CardChanged>, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    let db = db(&state)?;
+    let before = db_boards::card(db, b.id, card)
+        .await?
+        .ok_or_else(|| not_found("card"))?;
+    let title = req
+        .title
+        .map(|t| line("a card's title", &t, TITLE_MAX))
+        .transpose()?;
+    let description = description(req.description)?;
+    if (title.is_some() || description.is_some())
+        && !db_boards::edit_card(db, b.id, card, title.as_deref(), description.as_deref()).await?
+    {
+        return Err(not_found("card"));
+    }
+    let mut step_err = None;
+    if req.column.is_some() || req.position.is_some() {
+        let to = req.column.unwrap_or(before.column_id);
+        let moved = db_boards::move_card(db, b.id, card, to, req.position, user)
+            .await?
+            .ok_or_else(|| not_found("column"))?;
+        if to != before.column_id {
+            let column = db_boards::column(db, b.id, to)
+                .await?
+                .ok_or_else(|| not_found("column"))?;
+            step_err = run_step(&state, resource.id, &moved, &column, user)
+                .await
+                .err()
+                .map(step_error);
+        }
+    }
+    Ok(Json(CardChanged {
+        card: card_body(&state, user, b.id, card).await?,
+        step_error: step_err,
+    }))
+}
+
+/// Start a draft: its thread, with its column's step if it has one.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{project}/boards/{board}/cards/{card}/start",
+    tag = "boards",
+    operation_id = "start_board_card",
+    extensions(
+        ("x-mcp" = json!(true)),
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(
+        ("project" = Uuid, Path),
+        ("board" = String, Path, description = "Its ID or name"),
+        ("card" = Uuid, Path),
+    ),
+    responses(
+        (status = 200, body = CardChanged),
+        (status = 404, body = Problem),
+        (status = 409, description = "It has a thread", body = Problem),
+        (status = 503, body = Problem),
+    )
+)]
+async fn start_card(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board, card)): Path<(Uuid, String, Uuid)>,
+) -> Result<Json<CardChanged>, ApiError> {
+    let user = threads::person(&principal)?;
+    let b = board_of(&state, &resource, &board).await?;
+    let db = db(&state)?;
+    let c = db_boards::card(db, b.id, card)
+        .await?
+        .ok_or_else(|| not_found("card"))?;
+    if c.thread_id.is_some() {
+        return Err(conflict("the card has a thread already"));
+    }
+    let column = db_boards::column(db, b.id, c.column_id)
+        .await?
+        .ok_or_else(|| not_found("column"))?;
+    start_draft(&state, resource.id, &c, &column, user).await?;
+    Ok(Json(CardChanged {
+        card: card_body(&state, user, b.id, card).await?,
+        step_error: None,
+    }))
+}
+
+/// Remove a card; its thread stays.
+#[utoipa::path(
+    delete,
+    path = "/v1/projects/{project}/boards/{board}/cards/{card}",
+    tag = "boards",
+    operation_id = "delete_board_card",
+    extensions(
+        ("x-roles" = json!(["project:editor"])),
+        ("x-resource" = json!({ "kind": "project", "path": "project" })),
+    ),
+    params(
+        ("project" = Uuid, Path),
+        ("board" = String, Path, description = "Its ID or name"),
+        ("card" = Uuid, Path),
+    ),
+    responses((status = 204), (status = 404, body = Problem))
+)]
+async fn delete_card(
+    State(state): State<AppState>,
+    Extension(resource): Extension<Resource>,
+    Path((_project, board, card)): Path<(Uuid, String, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let b = board_of(&state, &resource, &board).await?;
+    if !db_boards::delete_card(db(&state)?, b.id, card).await? {
+        return Err(not_found("card"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// How often the step worker looks without being woken.
+const POLL: Duration = Duration::from_secs(30);
+
+/// Move on every card whose `when_done` step finished: to the next column,
+/// as whoever moved it last, running that column's step.
+pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
+    let db = db(state)?;
+    db_boards::sweep(db).await?;
+    for id in db_boards::done_steps(db, 100).await? {
+        let Some(card) = db_boards::claim_done(db, id).await? else {
+            continue;
+        };
+        let Some(project) = db_boards::project_of(db, card.board_id).await? else {
+            continue;
+        };
+        let columns = db_boards::columns(db, &[card.board_id]).await?;
+        let Some(at) = columns.iter().position(|c| c.id == card.column_id) else {
+            continue;
+        };
+        if columns[at].advance != "when_done" || columns[at].prompt.is_none() {
+            continue;
+        }
+        let Some(next) = columns.get(at + 1) else {
+            continue;
+        };
+        let Some(by) = card.moved_by else {
+            continue;
+        };
+        // Only as someone who may still move it.
+        if db_threads::project_role(db, by, project)
+            .await?
+            .is_none_or(|r| r < ProjectRole::Editor)
+        {
+            continue;
+        }
+        let Some(moved) =
+            db_boards::move_card(db, card.board_id, card.id, next.id, None, by).await?
+        else {
+            continue;
+        };
+        if let Err(e) = run_step(state, project, &moved, next, by).await {
+            tracing::warn!(card = %card.id, error = ?e.detail, "running a board step");
+        }
+    }
+    Ok(())
+}
+
+/// Watch for finished steps and move their cards on (docs/boards.md §5).
+pub fn spawn(state: AppState) {
+    let Some(db) = state.db.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut doorbell = None;
+        loop {
+            if doorbell.is_none() {
+                doorbell = listen(&db).await;
+            }
+            if let Err(e) = advance_done(&state).await {
+                tracing::warn!(error = ?e.detail, "moving board cards on");
+            }
+            match doorbell.as_mut() {
+                Some(l) => match tokio::time::timeout(POLL, l.recv()).await {
+                    Ok(Ok(_)) | Err(_) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, "boards doorbell");
+                        doorbell = None;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                },
+                None => tokio::time::sleep(POLL).await,
+            }
+        }
+    });
+}
+
+async fn listen(db: &anastro_db::Db) -> Option<sqlx::postgres::PgListener> {
+    let mut l = sqlx::postgres::PgListener::connect_with(db.pool())
+        .await
+        .ok()?;
+    l.listen("anastro_boards").await.ok()?;
+    Some(l)
+}

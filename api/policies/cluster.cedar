@@ -8,6 +8,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"act_on_pull_request", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("add_board_card:project:editor")
+permit (principal, action == Action::"add_board_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("add_board_column:project:editor")
+permit (principal, action == Action::"add_board_column", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("add_mcp_server:org:admin")
 permit (principal, action == Action::"add_mcp_server", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
@@ -159,6 +167,10 @@ permit (principal in Role::"cluster:operator", action == Action::"cordon_host", 
 permit (principal, action == Action::"create_api_key", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("create_board:project:editor")
+permit (principal, action == Action::"create_board", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("create_inference_token:authenticated")
 permit (principal, action == Action::"create_inference_token", resource)
 when { principal is User || principal is ServiceAccount };
@@ -243,6 +255,18 @@ when { principal is User || principal is ServiceAccount };
 
 @id("delete_assistant_memory:thread")
 permit (principal in Role::"thread", action == Action::"delete_assistant_memory", resource);
+
+@id("delete_board:project:editor")
+permit (principal, action == Action::"delete_board", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("delete_board_card:project:editor")
+permit (principal, action == Action::"delete_board_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("delete_board_column:project:editor")
+permit (principal, action == Action::"delete_board_column", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("delete_org:org:owner")
 permit (principal, action == Action::"delete_org", resource)
@@ -344,6 +368,10 @@ when { principal is User || principal is ServiceAccount };
 
 @id("get_assistant:thread")
 permit (principal in Role::"thread", action == Action::"get_assistant", resource);
+
+@id("get_board:project:viewer")
+permit (principal, action == Action::"get_board", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("get_git_settings:org:viewer")
 permit (principal, action == Action::"get_git_settings", resource)
@@ -566,6 +594,10 @@ permit (principal in Role::"thread", action == Action::"list_assistant_watches",
 @id("list_available_repos:project:owner")
 permit (principal, action == Action::"list_available_repos", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("list_boards:project:viewer")
+permit (principal, action == Action::"list_boards", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_cluster_secrets:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"list_cluster_secrets", resource);
@@ -952,6 +984,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"remove_project_repo", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
 
+@id("rename_board:project:editor")
+permit (principal, action == Action::"rename_board", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("rename_org:org:owner")
 permit (principal, action == Action::"rename_org", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_owner && principal in resource.org_owner };
@@ -1138,6 +1174,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"spin_down_machine", resource)
 when { resource has project_editor && principal in resource.project_editor };
 
+@id("start_board_card:project:editor")
+permit (principal, action == Action::"start_board_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("start_github_app_manifest:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"start_github_app_manifest", resource);
 
@@ -1238,6 +1278,14 @@ when { principal is User || principal is ServiceAccount };
 
 @id("update_assistant_timer:thread")
 permit (principal in Role::"thread", action == Action::"update_assistant_timer", resource);
+
+@id("update_board_card:project:editor")
+permit (principal, action == Action::"update_board_card", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("update_board_column:project:editor")
+permit (principal, action == Action::"update_board_column", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("update_device_info:authenticated")
 permit (principal, action == Action::"update_device_info", resource)
