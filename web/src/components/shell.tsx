@@ -19,6 +19,7 @@ import { CommandPalette } from "./command-palette";
 import { FileSearch } from "./file-search";
 import { CustomSnoozeHost } from "./custom-snooze";
 import { DesktopLinks } from "./desktop-links";
+import { AssistantEvents } from "./assistant-events";
 import { Inspector, useInspectorShortcuts } from "./inspector";
 import { Notices } from "./notices";
 import { Sidebar } from "./sidebar";
@@ -157,6 +158,7 @@ export function Shell() {
           <NewOrgHost />
           <CustomSnoozeHost />
           <ThreadNotifications />
+          <AssistantEvents />
           <DesktopLinks />
         </div>
       </ToastProvider>

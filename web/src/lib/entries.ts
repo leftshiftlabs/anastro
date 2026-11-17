@@ -227,11 +227,20 @@ function images(content: Message["content"] | undefined): string[] {
  * Your message and what it attached: the text first, then a text part per
  * file (its name on the first line, then the file fenced), then the images.
  */
+/**
+ * A message to the assistant's chat without what `apid` put before it: the notices its assistant sent since its
+ * last turn, which the chat shows already (docs/assistant.md §7.4).
+ */
+export function withoutNotices(text: string): string {
+  const m = /^<assistant-notices>[\s\S]*?<\/assistant-notices>\s*/.exec(text);
+  return m ? text.slice(m[0].length) : text;
+}
+
 function user(content: Message["content"] | undefined): { text: string; images: string[]; files: AttachedFile[] } {
-  if (content === undefined || typeof content === "string") return { text: content ?? "", images: [], files: [] };
+  if (content === undefined || typeof content === "string") return { text: withoutNotices(content ?? ""), images: [], files: [] };
   const texts = content.filter((c): c is { type: "text"; text: string } => c.type === "text");
   return {
-    text: texts[0]?.text ?? "",
+    text: withoutNotices(texts[0]?.text ?? ""),
     files: texts.slice(1).map((c) => unfence(c.text)),
     images: images(content),
   };

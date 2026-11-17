@@ -666,7 +666,15 @@ export function ThreadView({
             onStop={() => control.mutate("abort")}
             history={history}
             onPageScroll={(key) => timeline.current?.page(key)}
-            footer={<AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />}
+            footer={
+              t.kind === "assistant_home" ? (
+                <Link to="/settings/assistant" className="px-2 text-xs text-muted-foreground hover:text-foreground" title="What it may do without asking">
+                  Its rules
+                </Link>
+              ) : (
+                <AccessPicker access={t.access} onAccess={(access) => access !== t.access && update.mutate({ access })} />
+              )
+            }
             mentions={{ project: projectId, thread: threadId, machines: attached }}
             onNewThread={() => void navigate({ to: "/projects/$projectId", params: { projectId } })}
             sideChat={{ disabledReason: sideChatDisabledReason(d, raw.length > 0) }}

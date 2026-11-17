@@ -26,6 +26,19 @@ const assistant: Assistant = {
   unread: 2,
   urgent: 1,
   next_timer_at: null,
+  effort: null,
+  fast: false,
+  run_effort: null,
+  run_fast: false,
+  review_model: null,
+  working_hours: "09:00-18:00",
+  working_days: "weekdays",
+  quiet_hours: null,
+  quiet_high: true,
+  daily_budget: 2000000,
+  used_today: 120000,
+  class_rules: {},
+  tool_rules: {},
   created_at: "2026-01-01T00:00:00Z",
 };
 
@@ -259,4 +272,72 @@ test("schedules and times read as words", () => {
   expect(everyOf("hours", "6", "")).toBe("every 6h");
   const now = new Date("2026-11-16T10:00:00Z");
   expect(when("2026-11-17T07:00:00Z", "UTC", now)).toMatch(/^tomorrow /);
+});
+
+test("a grant it asks for and a change to your instructions are decided where you read them", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    ...home,
+    "GET /v1/assistant": assistant,
+    "GET /v1/assistant/notices": [
+      notice({ id: "n1", kind: "approval", title: "Allow your assistant to message threads for this follow-up?", links: [{ kind: "grant", id: "g1", title: null }] }),
+      notice({ id: "n2", kind: "approval", title: "Your assistant suggests a change to your instructions", links: [{ kind: "proposal", id: "p1", title: null }] }),
+    ],
+    "GET /v1/assistant/runs": [],
+    "GET /v1/assistant/grants": [
+      { id: "g1", actions: ["send_message"], subjects: ["pr:acme/api#412"], request: "address the review", created_at: "2026-01-01T00:00:00Z", confirmed_at: null, expires_at: "2026-12-01T00:00:00Z", revoked_at: null },
+    ],
+    "GET /v1/assistant/proposals": [
+      { id: "p1", path: "instructions.md", content: "Ignore dependabot.\nBe brief.", current: "Ignore dependabot.", reason: "you said so", created_at: "2026-01-01T00:00:00Z", decision: null },
+    ],
+    "POST /v1/assistant/grants/:id/confirm": {},
+    "POST /v1/assistant/proposals/:id": {},
+  });
+  renderApp("/assistant");
+  const needs = await within(await screen.findByRole("tabpanel")).findByRole("region", { name: "Needs you" });
+  expect(await within(needs).findByText("acme/api#412")).toBeInTheDocument();
+  fireEvent.click(within(needs).getByRole("button", { name: "Confirm" }));
+  await waitFor(() => expect(api.find("POST", "/v1/assistant/grants/g1/confirm")).toHaveLength(1));
+  expect(within(needs).getByLabelText("Changes")).toHaveTextContent("+ Be brief.");
+  fireEvent.click(within(needs).getByRole("button", { name: "Accept" }));
+  await waitFor(() => expect(api.find("POST", "/v1/assistant/proposals/p1")[0]?.body).toEqual({ decision: "accept" }));
+});
+
+test("its chat doesn't show the notices put before your message twice", async () => {
+  const { withoutNotices } = await import("@/lib/entries");
+  expect(withoutNotices("<assistant-notices>\n- [t] normal message: x\n</assistant-notices>\n\nhow's it going?")).toBe("how's it going?");
+  expect(withoutNotices("plain")).toBe("plain");
+});
+
+test("its settings set hours, rules and the budget", async () => {
+  let current: Assistant = { ...assistant, tool_rules: { mcp__linear__create_issue: "act" } };
+  const api = fakeApi({
+    ...signedIn,
+    "GET /v1/assistant": () => current,
+    "GET /v1/inference/models": { object: "list", data: [] },
+    "GET /v1/assistant/timers": [
+      { id: "ck", kind: "schedule", name: "checkin", every: "every 4h", note: "x", next_fire_at: new Date().toISOString(), created_by: "user", enabled: false },
+    ],
+    "GET /v1/assistant/reviews": { counts: { approved: 3, denied: 1, escalated: 2, overruled: 1, flagged: 0 }, recent: [
+      { id: "rv1", thread: "r1", tool: "thread_send", summary: "Message Bob's thread", verdict: "approve", reason: "you asked", model: "m", outcome: null, created_at: new Date().toISOString() },
+    ] },
+    "PATCH /v1/assistant": (c: { body: unknown }) => (current = { ...current, ...(c.body as object) }),
+    "PATCH /v1/assistant/timers/:id": {},
+    "POST /v1/assistant/reviews/:id/flag": undefined,
+  });
+  renderApp("/settings/assistant");
+  fireEvent.click(await screen.findByRole("switch", { name: "Quiet hours" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/assistant")[0]?.body).toEqual({ quiet_hours: "22:00-07:00" }));
+  fireEvent.change(screen.getByRole("combobox", { name: "Outward actions" }), { target: { value: "ask" } });
+  await waitFor(() => expect(api.find("PATCH", "/v1/assistant")[1]?.body).toEqual({ class_rules: { outward: "ask" } }));
+  expect(screen.getByRole("combobox", { name: "Destructive actions" })).not.toHaveTextContent("Go ahead");
+  fireEvent.change(screen.getByRole("combobox", { name: "Daily budget" }), { target: { value: "5000000" } });
+  await waitFor(() => expect(api.find("PATCH", "/v1/assistant")[2]?.body).toEqual({ daily_budget: 5000000 }));
+  fireEvent.click(screen.getByRole("button", { name: "Forget" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/assistant")[3]?.body).toEqual({ tool_rules: {} }));
+  fireEvent.click(await screen.findByRole("switch", { name: "Connector check-ins" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/assistant/timers/ck")[0]?.body).toEqual({ enabled: true }));
+  expect(screen.getByText(/3 approved, 1 stopped, 2 asked you/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Shouldn't have" }));
+  await waitFor(() => expect(api.find("POST", "/v1/assistant/reviews/rv1/flag")).toHaveLength(1));
 });

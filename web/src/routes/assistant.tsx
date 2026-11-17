@@ -81,6 +81,26 @@ const memoryQuery = (org: string) =>
     refetchInterval: 30_000,
   });
 
+const grantsQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["assistant", org, "grants"],
+    queryFn: () => call(api.GET("/v1/assistant/grants", { params: { query: { org } } })),
+    refetchInterval: 30_000,
+  });
+
+const watchesQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["assistant", org, "watches"],
+    queryFn: () => call(api.GET("/v1/assistant/watches", { params: { query: { org } } })),
+    refetchInterval: 30_000,
+  });
+
+const proposalsQuery = (org: string) =>
+  queryOptions({
+    queryKey: ["assistant", org, "proposals"],
+    queryFn: () => call(api.GET("/v1/assistant/proposals", { params: { query: { org } } })),
+  });
+
 const timersQuery = (org: string) =>
   queryOptions({
     queryKey: ["assistant", org, "timers"],
@@ -396,6 +416,18 @@ function StatusBadge({ assistant: a, className }: { assistant: Assistant; classN
         <Spinner className="size-3" /> Working
       </Badge>
     );
+  if (a.status === "over_budget")
+    return (
+      <Badge variant="warning" className={className} title="Background runs wait for tomorrow; its chat still works">
+        Over today's budget
+      </Badge>
+    );
+  if (a.status === "model_unavailable")
+    return (
+      <Badge variant="error" className={className} title="Pick another model in its settings">
+        Model unavailable
+      </Badge>
+    );
   if (a.status === "paused") {
     const forever = !a.paused_until || new Date(a.paused_until).getTime() - Date.now() > 180 * 86_400_000;
     return (
@@ -676,6 +708,192 @@ function Pending({ threadId, onResolved }: { threadId: string; onResolved(): voi
   return <p className="mt-1.5 flex items-center gap-1 text-xs text-muted-foreground"><CheckIcon className="size-3" /> Taken care of</p>;
 }
 
+const ACTION_WORDS: Record<string, string> = {
+  create_thread: "start threads",
+  send_message: "message threads",
+  steer_thread: "steer threads",
+};
+
+/** A grant it asked for: confirm it, or decline (§6.4). */
+function GrantDecision({ org, id }: { org: string; id: string }) {
+  const qc = useQueryClient();
+  const grants = useQuery(grantsQuery(org));
+  const g = grants.data?.find((x) => x.id === id);
+  const decide = useMutation({
+    mutationFn: async (confirm: boolean) => {
+      if (confirm) await call(api.POST("/v1/assistant/grants/{id}/confirm", { params: { path: { id }, query: { org } } }));
+      else await call(api.DELETE("/v1/assistant/grants/{id}", { params: { path: { id }, query: { org } }, parseAs: "text" }));
+    },
+    onSuccess: (_, confirm) => {
+      notify(confirm ? "Confirmed: it may act on that follow-up." : "Declined.");
+      void qc.invalidateQueries({ queryKey: ["assistant", org] });
+    },
+    onError: (e) => notify(friendly(e)),
+  });
+  if (!g) return null;
+  if (g.revoked_at) return <p className="mt-1.5 text-xs text-muted-foreground">Declined</p>;
+  if (g.confirmed_at) return <p className="mt-1.5 flex items-center gap-1 text-xs text-muted-foreground"><CheckIcon className="size-3" /> Confirmed until {ago(g.expires_at)}</p>;
+  return (
+    <div className="mt-2 space-y-2 rounded-lg bg-muted/50 p-2 text-xs">
+      <p>
+        It may {g.actions.map((a) => ACTION_WORDS[a] ?? a).join(" and ")} on{" "}
+        {g.subjects.map((sub, i) => (
+          <span key={sub}>
+            {i > 0 && ", "}
+            <SubjectLink subject={sub} />
+          </span>
+        ))}
+        , only for this follow-up.
+      </p>
+      <div className="flex gap-1.5">
+        <Button size="xs" onClick={() => decide.mutate(true)} disabled={decide.isPending}>
+          Confirm
+        </Button>
+        <Button size="xs" variant="outline" onClick={() => decide.mutate(false)} disabled={decide.isPending}>
+          Decline
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** `thread:<id>` as a link to it; `pr:` and `project:` as words. */
+function SubjectLink({ subject }: { subject: string }) {
+  const [kind, value] = subject.split(/:(.*)/s);
+  if (kind === "thread") return <ThreadLink id={value}>a thread</ThreadLink>;
+  if (kind === "pr") return <code>{value}</code>;
+  return <span>{kind === "project" ? "a project" : subject}</span>;
+}
+
+/** Lines removed and added, from `before` to `after`. */
+function LineDiff({ before, after }: { before: string; after: string }) {
+  const a = before.split("\n");
+  const b = after.split("\n");
+  // Longest common subsequence of lines: small files, so the table is fine.
+  const lcs = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--) lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+  const rows: { sign: " " | "-" | "+"; line: string }[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      rows.push({ sign: " ", line: a[i++] });
+      j++;
+    } else if (j < b.length && (i >= a.length || lcs[i][j + 1] >= lcs[i + 1][j])) rows.push({ sign: "+", line: b[j++] });
+    else rows.push({ sign: "-", line: a[i++] });
+  }
+  return (
+    <pre className="max-h-48 overflow-auto rounded-md border bg-background p-1.5 font-mono text-[0.6875rem] leading-snug" aria-label="Changes">
+      {rows.map((r, k) => (
+        <div key={k} className={cn(r.sign === "+" && "bg-success/10 text-success-foreground", r.sign === "-" && "bg-destructive/10 text-destructive-foreground")}>
+          {r.sign} {r.line}
+        </div>
+      ))}
+    </pre>
+  );
+}
+
+/** A change it proposes to your instructions (D4): accept or reject it. */
+function ProposalDecision({ org, id }: { org: string; id: string }) {
+  const qc = useQueryClient();
+  const proposals = useQuery(proposalsQuery(org));
+  const p = proposals.data?.find((x) => x.id === id);
+  const decide = useMutation({
+    mutationFn: (decision: "accept" | "reject") =>
+      call(api.POST("/v1/assistant/proposals/{id}", { params: { path: { id }, query: { org } }, body: { decision } })),
+    onSuccess: (_, d) => {
+      notify(d === "accept" ? "Your instructions are updated." : "Rejected.");
+      void qc.invalidateQueries({ queryKey: ["assistant", org] });
+    },
+    onError: (e) => notify(friendly(e)),
+  });
+  if (!p) return null;
+  if (p.decision) return <p className="mt-1.5 text-xs text-muted-foreground">{p.decision === "accepted" ? "Accepted" : "Rejected"}</p>;
+  return (
+    <div className="mt-2 space-y-2 text-xs">
+      <LineDiff before={p.current} after={p.content} />
+      <div className="flex gap-1.5">
+        <Button size="xs" onClick={() => decide.mutate("accept")} disabled={decide.isPending}>
+          Accept
+        </Button>
+        <Button size="xs" variant="outline" onClick={() => decide.mutate("reject")} disabled={decide.isPending}>
+          Reject
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** What it's waiting for besides the time: watches, and the grants they may act on. */
+function FollowUps({ org }: { org: string }) {
+  const qc = useQueryClient();
+  const watches = useQuery(watchesQuery(org));
+  const grants = useQuery(grantsQuery(org));
+  const refresh = () => void qc.invalidateQueries({ queryKey: ["assistant", org] });
+  const cancel = useMutation({
+    mutationFn: (id: string) => call(api.DELETE("/v1/assistant/watches/{id}", { params: { path: { id }, query: { org } }, parseAs: "text" })),
+    onSuccess: refresh,
+  });
+  const revoke = useMutation({
+    mutationFn: (id: string) => call(api.DELETE("/v1/assistant/grants/{id}", { params: { path: { id }, query: { org } }, parseAs: "text" })),
+    onSuccess: refresh,
+  });
+  const live = (grants.data ?? []).filter((g) => g.confirmed_at && !g.revoked_at && new Date(g.expires_at).getTime() > Date.now());
+  if ((watches.data ?? []).length === 0 && live.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      {(watches.data ?? []).length > 0 && (
+        <Section title="Watching">
+          {watches.data!.map((w) => (
+            <div key={w.id} className="rounded-lg border px-2.5 py-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="min-w-0 flex-1">
+                  When <SubjectLink subject={w.subject} /> {w.events.length ? w.events.join(" or ") : "changes"}
+                </span>
+                <Confirm
+                  trigger={
+                    <Button size="icon-xs" variant="ghost-muted" aria-label="Stop watching">
+                      <Trash2Icon />
+                    </Button>
+                  }
+                  title="Stop watching?"
+                  description="It won't wake when this happens."
+                  action="Stop"
+                  onConfirm={() => cancel.mutate(w.id)}
+                />
+              </div>
+              <p className="mt-1 line-clamp-2">{w.note}</p>
+              <p className="mt-0.5 text-muted-foreground">
+                until {ago(w.until)}
+                {w.grant ? " · may act" : ""}
+                {w.deadline ? " · with a deadline" : ""}
+              </p>
+            </div>
+          ))}
+        </Section>
+      )}
+      {live.length > 0 && (
+        <Section title="May act on">
+          {live.map((g) => (
+            <div key={g.id} className="rounded-lg border px-2.5 py-2 text-xs">
+              <div className="flex items-start gap-2">
+                <span className="min-w-0 flex-1">“{g.request}”</span>
+                <Button size="xs" variant="ghost-muted" onClick={() => revoke.mutate(g.id)}>
+                  Revoke
+                </Button>
+              </div>
+              <p className="mt-0.5 text-muted-foreground">
+                {g.actions.map((a) => ACTION_WORDS[a] ?? a).join(", ")} · ends {ago(g.expires_at)}
+              </p>
+            </div>
+          ))}
+        </Section>
+      )}
+    </div>
+  );
+}
+
 function NoticeCard({ org, notice: n, compact }: { org: string; notice: Notice; compact?: boolean }) {
   const qc = useQueryClient();
   const ref = useSeen(org, n);
@@ -695,7 +913,9 @@ function NoticeCard({ org, notice: n, compact }: { org: string; notice: Notice; 
       ),
     onSuccess: refresh,
   });
-  const subject = n.links.find((l) => l.kind === "thread");
+  const subject = n.links.find((l) => l.kind === "thread" || l.kind === "run");
+  const grant = n.links.find((l) => l.kind === "grant");
+  const proposal = n.links.find((l) => l.kind === "proposal");
   const unread = !n.read_at;
   const { mutate: markAs } = mark;
   const resolve = useCallback(() => {
@@ -722,7 +942,13 @@ function NoticeCard({ org, notice: n, compact }: { org: string; notice: Notice; 
           <Markdown text={n.body} />
         </div>
       )}
-      {n.kind !== "message" && subject && <Pending threadId={subject.id} onResolved={resolve} />}
+      {grant ? (
+        <GrantDecision org={org} id={grant.id} />
+      ) : proposal ? (
+        <ProposalDecision org={org} id={proposal.id} />
+      ) : (
+        n.kind !== "message" && subject && <Pending threadId={subject.id} onResolved={resolve} />
+      )}
       {!compact && (n.links.length > 0 || n.run) && (
         <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs">
           {n.links
@@ -1218,6 +1444,7 @@ function Timers({ org, assistant }: { org: string; assistant: Assistant }) {
   const timers = list.data ?? [];
   return (
     <div className="flex flex-col gap-2">
+      <FollowUps org={org} />
       {list.isPending ? (
         <Rows n={2} />
       ) : timers.length === 0 ? (

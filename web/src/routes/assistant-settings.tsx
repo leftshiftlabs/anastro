@@ -13,8 +13,10 @@ import { SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useCurrent } from "@/lib/org";
+import { cn } from "@/lib/utils";
 import { SettingsPage } from "./settings";
 import { assistantQuery, TimezoneInput, when } from "./assistant";
+import { ago } from "@/lib/format";
 
 type Assistant = components["schemas"]["Assistant"];
 type Update = components["schemas"]["UpdateAssistant"];
@@ -28,6 +30,61 @@ const NUDGES = [
 ] as const;
 
 const select = "h-8 rounded-md border bg-background px-2 text-sm";
+
+const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const CLASSES: [string, string, string][] = [
+  ["read", "Read", "Reading threads, pull requests, and connectors' read-only tools"],
+  ["self", "Its own", "Its memory, timers, watches and notices"],
+  ["delegate", "Delegate", "Starting threads, and messaging or steering your own"],
+  ["outward", "Outward", "Connectors' tools that change things, and messaging a teammate's thread"],
+  ["destructive", "Destructive", "Connectors' tools marked destructive"],
+];
+const DEFAULT_RULE: Record<string, string> = { read: "act", self: "act", delegate: "act", outward: "review", destructive: "ask" };
+const RULE_WORDS: Record<string, string> = { act: "Go ahead", review: "Review first", ask: "Ask me" };
+
+/** `HH:MM-HH:MM` as its two ends. */
+const ends = (w: string | null | undefined): [string, string] => {
+  const [a, b] = (w ?? "").split("-");
+  return [a || "22:00", b || "07:00"];
+};
+
+function Window({ label, value, onChange }: { label: string; value: string; onChange(v: string): void }) {
+  const [from, to] = ends(value);
+  return (
+    <div className="flex items-center gap-1.5">
+      <input type="time" aria-label={`${label} from`} className={select} value={from} onChange={(e) => onChange(`${e.target.value}-${to}`)} />
+      <span className="text-muted-foreground">to</span>
+      <input type="time" aria-label={`${label} to`} className={select} value={to} onChange={(e) => onChange(`${from}-${e.target.value}`)} />
+    </div>
+  );
+}
+
+function ModelSelect({ label, value, ids, none, onChange }: { label: string; value: string | null | undefined; ids: string[]; none: string; onChange(v: string): void }) {
+  return (
+    <select aria-label={label} className={select} value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
+      <option value="">{none}</option>
+      {ids.map((id) => (
+        <option key={id} value={id}>
+          {id}
+        </option>
+      ))}
+      {value && !ids.includes(value) && <option value={value}>{value}</option>}
+    </select>
+  );
+}
+
+function EffortSelect({ label, value, onChange }: { label: string; value: string | null | undefined; onChange(v: string): void }) {
+  return (
+    <select aria-label={label} className={select} value={value ?? ""} onChange={(e) => onChange(e.target.value)}>
+      <option value="">Default effort</option>
+      {EFFORTS.map((e) => (
+        <option key={e} value={e}>
+          {e}
+        </option>
+      ))}
+    </select>
+  );
+}
 
 export function AssistantSettings() {
   const { org } = useCurrent();
@@ -152,8 +209,56 @@ function Form({ org, orgName, assistant: a }: { org: string; orgName: string; as
             </div>
           }
         />
+        <SettingsRow
+          title="Quiet hours"
+          description="Timers, check-ins and notices wait them out. Approvals and questions wait too."
+          control={
+            <div className="flex flex-wrap items-center gap-2">
+              {a.quiet_hours && <Window label="Quiet hours" value={a.quiet_hours} onChange={(quiet_hours) => update.mutate({ quiet_hours })} />}
+              <Switch
+                aria-label="Quiet hours"
+                checked={!!a.quiet_hours}
+                onCheckedChange={(on) => update.mutate({ quiet_hours: on ? "22:00-07:00" : "" })}
+              />
+            </div>
+          }
+        />
+        {a.quiet_hours && (
+          <SettingsRow
+            title="Urgent notices break quiet hours"
+            description="Only what it marks urgent, such as a production problem."
+            control={<Switch aria-label="Urgent notices break quiet hours" checked={a.quiet_high} onCheckedChange={(quiet_high) => update.mutate({ quiet_high })} />}
+          />
+        )}
+        <SettingsRow
+          title="Working hours"
+          description="Connector check-ins run only then."
+          control={
+            <div className="flex flex-wrap items-center gap-2">
+              <Window label="Working hours" value={a.working_hours} onChange={(working_hours) => update.mutate({ working_hours })} />
+              <select aria-label="Working days" className={select} value={a.working_days} onChange={(e) => update.mutate({ working_days: e.target.value })}>
+                <option value="weekdays">Weekdays</option>
+                <option value="daily">Every day</option>
+              </select>
+            </div>
+          }
+        />
+        <CheckinRow org={org} />
       </SettingsSection>
       <SettingsSection title="Model">
+        <SettingsRow
+          title="Its chat"
+          description="Also set from the chat's model picker."
+          control={
+            <div className="flex flex-wrap items-center gap-2">
+              <ModelSelect label="Model for its chat" value={a.model} ids={ids} none="The project's default" onChange={(model) => update.mutate({ model })} />
+              <EffortSelect label="Effort for its chat" value={a.effort} onChange={(effort) => update.mutate({ effort })} />
+              <label className="flex items-center gap-1.5 text-xs">
+                <Switch aria-label="Fast mode for its chat" checked={a.fast} onCheckedChange={(fast) => update.mutate({ fast })} /> Fast
+              </label>
+            </div>
+          }
+        />
         <SettingsRow
           title="Background runs"
           description="Its chat uses the model picked in the chat's composer. Background runs can use a cheaper one."
@@ -176,7 +281,103 @@ function Form({ org, orgName, assistant: a }: { org: string; orgName: string; as
           }
           status={models.isError ? "No model accounts are linked, so there's nothing to pick from yet." : undefined}
         />
+        <SettingsRow
+          title="Background runs' effort"
+          control={
+            <div className="flex flex-wrap items-center gap-2">
+              <EffortSelect label="Effort for background runs" value={a.run_effort} onChange={(run_effort) => update.mutate({ run_effort })} />
+              <label className="flex items-center gap-1.5 text-xs">
+                <Switch aria-label="Fast mode for background runs" checked={a.run_fast} onCheckedChange={(run_fast) => update.mutate({ run_fast })} /> Fast
+              </label>
+            </div>
+          }
+        />
+        <SettingsRow
+          title="Reviewer"
+          description="The model that checks the actions you set to review. A small one is enough."
+          control={<ModelSelect label="Reviewer model" value={a.review_model} ids={ids} none="The org's default" onChange={(review_model) => update.mutate({ review_model })} />}
+        />
       </SettingsSection>
+      <SettingsSection title="Budget">
+        <SettingsRow
+          title="Tokens a day"
+          description={`Across its chat and background runs. At 80% it tells you; at 100% background runs wait for tomorrow and its chat keeps working. Used today: ${a.used_today.toLocaleString()}.`}
+          control={
+            <select
+              aria-label="Daily budget"
+              className={select}
+              value={a.daily_budget}
+              onChange={(e) => update.mutate({ daily_budget: Number(e.target.value) })}
+            >
+              {[250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000].map((b) => (
+                <option key={b} value={b}>
+                  {b >= 1_000_000 ? `${b / 1_000_000}M` : `${b / 1000}k`} tokens
+                </option>
+              ))}
+              {![250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000].includes(a.daily_budget) && (
+                <option value={a.daily_budget}>{a.daily_budget.toLocaleString()} tokens</option>
+              )}
+            </select>
+          }
+        >
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden>
+            <div
+              className={cn("h-full rounded-full", a.used_today >= a.daily_budget ? "bg-destructive" : a.used_today * 5 >= a.daily_budget * 4 ? "bg-warning" : "bg-primary")}
+              style={{ width: `${Math.min(100, (100 * a.used_today) / a.daily_budget)}%` }}
+            />
+          </div>
+        </SettingsRow>
+      </SettingsSection>
+      <SettingsSection
+        title="What it may do"
+        description="In its chat, by what an action does. Background runs only read and ask for the rest, unless you confirmed a grant for a follow-up."
+      >
+        {CLASSES.map(([cls, title, desc]) => {
+          const rule = a.class_rules[cls] ?? DEFAULT_RULE[cls];
+          return (
+            <SettingsRow
+              key={cls}
+              title={title}
+              description={desc}
+              control={
+                <select
+                  aria-label={`${title} actions`}
+                  className={select}
+                  value={rule}
+                  onChange={(e) => update.mutate({ class_rules: { ...a.class_rules, [cls]: e.target.value as "act" | "review" | "ask" } })}
+                >
+                  {(cls === "destructive" ? ["review", "ask"] : ["act", "review", "ask"]).map((r) => (
+                    <option key={r} value={r}>
+                      {RULE_WORDS[r]}
+                    </option>
+                  ))}
+                </select>
+              }
+            />
+          );
+        })}
+        {Object.entries(a.tool_rules).map(([tool, rule]) => (
+          <SettingsRow
+            key={tool}
+            title={<code className="text-xs">{tool}</code>}
+            description={`${RULE_WORDS[rule]}, from "always allow" on an approval.`}
+            control={
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  const rest = { ...a.tool_rules };
+                  delete rest[tool];
+                  update.mutate({ tool_rules: rest });
+                }}
+              >
+                Forget
+              </Button>
+            }
+          />
+        ))}
+      </SettingsSection>
+      <ReviewSection org={org} />
       <SettingsSection title="Pause and turn off">
         <SettingsRow
           title={paused ? "Background runs are paused" : "Pause background runs"}
@@ -222,5 +423,90 @@ function Form({ org, orgName, assistant: a }: { org: string; orgName: string; as
         />
       </SettingsSection>
     </>
+  );
+}
+
+/** The connector check-in (§8.3): off until you turn it on. */
+function CheckinRow({ org }: { org: string }) {
+  const qc = useQueryClient();
+  const timers = useQuery({
+    queryKey: ["assistant", org, "timers"],
+    queryFn: () => call(api.GET("/v1/assistant/timers", { params: { query: { org } } })),
+  });
+  const t = timers.data?.find((x) => x.name === "checkin");
+  const set = useMutation({
+    mutationFn: (body: components["schemas"]["UpdateTimer"]) =>
+      call(api.PATCH("/v1/assistant/timers/{id}", { params: { path: { id: t!.id }, query: { org } }, body })),
+    onSuccess: () => {
+      notify("Saved.");
+      void qc.invalidateQueries({ queryKey: ["assistant", org] });
+    },
+    onError: (e) => notify(`Saving: ${errorMessage(e)}`),
+  });
+  if (!t) return null;
+  return (
+    <SettingsRow
+      title="Connector check-ins"
+      description="It looks at your connected apps with read-only tools, in working hours, and tells you only what's new and needs you. Your instructions can say which and what for."
+      control={
+        <div className="flex flex-wrap items-center gap-2">
+          {t.enabled && (
+            <select aria-label="Check-in schedule" className={select} value={t.every ?? "every 4h"} onChange={(e) => set.mutate({ every: e.target.value })}>
+              {["every 1h", "every 2h", "every 4h", "every 8h", "daily 09:00"].map((e) => (
+                <option key={e} value={e}>
+                  {e.replace("every 1h", "every hour").replace(/every (\d+)h/, "every $1 hours").replace("daily 09:00", "daily at 09:00")}
+                </option>
+              ))}
+              {!["every 1h", "every 2h", "every 4h", "every 8h", "daily 09:00"].includes(t.every ?? "") && <option value={t.every ?? ""}>{t.every}</option>}
+            </select>
+          )}
+          <Switch aria-label="Connector check-ins" checked={t.enabled} onCheckedChange={(enabled) => set.mutate({ enabled })} />
+        </div>
+      }
+    />
+  );
+}
+
+/** What auto-review decided lately (§6.3), and "shouldn't have" on its approvals. */
+function ReviewSection({ org }: { org: string }) {
+  const qc = useQueryClient();
+  const reviews = useQuery({
+    queryKey: ["assistant", org, "reviews"],
+    queryFn: () => call(api.GET("/v1/assistant/reviews", { params: { query: { org } } })),
+  });
+  const flag = useMutation({
+    mutationFn: (id: string) => call(api.POST("/v1/assistant/reviews/{id}/flag", { params: { path: { id }, query: { org } }, parseAs: "text" })),
+    onSuccess: () => {
+      notify("Noted: it'll ask about that kind of thing.");
+      void qc.invalidateQueries({ queryKey: ["assistant", org, "reviews"] });
+    },
+  });
+  const r = reviews.data;
+  if (!r) return null;
+  const c = r.counts;
+  return (
+    <SettingsSection
+      title="Auto-review"
+      description={`The last 30 days: ${c.approved} approved, ${c.denied} stopped, ${c.escalated} asked you${c.overruled ? ` (you approved ${c.overruled} of those)` : ""}${c.flagged ? `, ${c.flagged} you said it shouldn't have approved` : ""}.`}
+    >
+      {r.recent.length === 0 ? (
+        <SettingsEmpty>Nothing reviewed yet.</SettingsEmpty>
+      ) : (
+        r.recent.slice(0, 10).map((v) => (
+          <SettingsRow
+            key={v.id}
+            title={<span className="font-normal">{v.summary}</span>}
+            description={`${v.verdict === "approve" ? "Approved" : v.verdict === "deny" ? "Stopped" : "Asked you"} ${ago(v.created_at)}${v.reason ? `: ${v.reason}` : ""}${v.outcome === "flagged" ? " · you flagged it" : v.outcome === "overruled" ? " · you approved it" : ""}`}
+            control={
+              v.verdict === "approve" && !v.outcome ? (
+                <Button size="sm" variant="ghost" onClick={() => flag.mutate(v.id)}>
+                  Shouldn't have
+                </Button>
+              ) : undefined
+            }
+          />
+        ))
+      )}
+    </SettingsSection>
   );
 }
