@@ -384,7 +384,7 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
     );
     assert_eq!(m["manifest"]["default_permissions"]["contents"], "write");
     // GitHub drops `issue_comment` from an app without Issues.
-    assert_eq!(m["manifest"]["default_permissions"]["issues"], "read");
+    assert_eq!(m["manifest"]["default_permissions"]["issues"], "write");
     for event in [
         "pull_request_review",
         "pull_request_review_comment",
@@ -587,15 +587,17 @@ async fn the_github_app_and_git_credentials(pool: PgPool) {
     assert_eq!(c.credential("acme/api").await.0, StatusCode::OK);
     assert_eq!(c.github.minted()[1].permissions["contents"], "read");
 
-    // Once the installation accepts Issues: read, tokens carry it for `gh issue`.
+    // Git needs only contents: `gh` goes through apid, which keeps the
+    // tokens it uses for issues and pull requests.
     sqlx::query(
-        "update integrations.github_installations set permissions = permissions || '{\"issues\": \"read\"}'",
+        "update integrations.github_installations set permissions = permissions || '{\"issues\": \"write\"}'",
     )
     .execute(&c.pool)
     .await
     .unwrap();
     assert_eq!(c.credential("acme/api").await.0, StatusCode::OK);
-    assert_eq!(c.github.minted()[2].permissions["issues"], "read");
+    assert_eq!(c.github.minted()[2].permissions.get("issues"), None);
+    assert_eq!(c.github.minted()[2].permissions.get("pull_requests"), None);
 
     // Git identity: the bot, until the acting-as user links GitHub.
     let boot = Uuid::now_v7();
@@ -2318,8 +2320,13 @@ async fn brokered_commits_and_read_only_guest_credentials(pool: PgPool) {
         "read"
     );
     assert_eq!(
-        c.github.minted().last().unwrap().permissions["pull_requests"],
-        "write"
+        c.github
+            .minted()
+            .last()
+            .unwrap()
+            .permissions
+            .get("pull_requests"),
+        None
     );
     let mut policy = c.ok(Method::GET, "/v1/orgs/acme/git", c.alice, None).await;
     policy["trailers"] = json!(["Machine: {machine.name}"]);
@@ -2562,4 +2569,161 @@ async fn github_requests_are_checked_against_github(pool: PgPool) {
         body.contains("anastroctl github installation add"),
         "{body}"
     );
+}
+
+impl Cluster {
+    /// `gh` in the machine, through the host agent's gateway: `repo` is what
+    /// the gateway names from the placeholder token.
+    async fn gh(
+        &self,
+        method: Method,
+        path: &str,
+        repo: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("/v1/agent/machines/{}/github/{path}", self.machine))
+            .header("content-type", "application/json");
+        if let Some(r) = repo {
+            req = req.header(integrations::GH_REPO_HEADER, r);
+        }
+        let mut req = req
+            .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        req.extensions_mut().insert(Peer(self.host));
+        let res = self.agent.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn gh_reaches_github_through_apid_with_a_token_the_machine_never_sees(pool: PgPool) {
+    let c = Cluster::new(pool).await;
+    c.app_installed().await;
+    c.ok(
+        Method::POST,
+        &format!("/v1/projects/{}/repos", c.project),
+        c.alice,
+        Some(json!({"repo":"acme/api","write":true})),
+    )
+    .await;
+    sqlx::query(
+        "update integrations.github_installations set permissions = permissions || '{\"issues\": \"write\"}'",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+
+    let (status, v) = c
+        .gh(
+            Method::POST,
+            "repos/acme/api/issues",
+            None,
+            Some(json!({"title":"Flaky test"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let minted = c.github.minted();
+    let token = minted.last().unwrap();
+    assert_eq!(token.repositories, ["api"]);
+    assert_eq!(token.permissions["issues"], "write");
+    assert_eq!(token.permissions["pull_requests"], "write");
+    assert_eq!(token.permissions["contents"], "read");
+    let sent = c.github.other();
+    assert_eq!(sent[0].method, "POST");
+    assert_eq!(sent[0].path, "/repos/acme/api/issues");
+    assert_eq!(sent[0].authorization, format!("token {}", token.token));
+    assert_eq!(sent[0].body["title"], "Flaky test");
+    assert_eq!(c.events("github.api_write").await, 1);
+
+    // The token stays in apid for the next request, reads included.
+    let (status, _) = c
+        .gh(Method::GET, "repos/acme/api/issues?state=open", None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        c.github.other()[1].path,
+        "/repos/acme/api/issues?state=open"
+    );
+    assert_eq!(c.github.minted().len(), minted.len());
+    assert_eq!(c.events("github.api_write").await, 1);
+
+    // Merging, approving and closing pull requests are left to people.
+    let (status, v) = c
+        .gh(
+            Method::PUT,
+            "repos/acme/api/pulls/3/merge",
+            None,
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        v["message"].as_str().unwrap().contains("left to people"),
+        "{v}"
+    );
+    let merge = json!({"query": "mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }"});
+    let (status, _) = c
+        .gh(Method::POST, "graphql", Some("acme/api"), Some(merge))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(c.github.other().len(), 2);
+
+    // Only the project's repositories, and GraphQL needs to be told which.
+    let (status, v) = c.gh(Method::GET, "repos/acme/web/issues", None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("isn't one of project"),
+        "{v}"
+    );
+    let (status, _) = c
+        .gh(
+            Method::POST,
+            "graphql",
+            None,
+            Some(json!({"query": "{ viewer { login } }"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = c
+        .gh(Method::GET, "repos/acme/api/../web/issues", None, None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A viewer acting-as user reads, with a read-only token of its own.
+    sqlx::query("update auth.project_members set role = 'viewer' where user_id = $1")
+        .bind(c.bob.0)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let (status, _) = c
+        .gh(Method::GET, "repos/acme/api/issues/5", None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = c.github.minted().last().unwrap().clone();
+    assert_eq!(token.permissions["issues"], "read");
+    assert_eq!(token.permissions["pull_requests"], "read");
+
+    // Only registered hosts, and only the one the machine is on.
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/v1/agent/machines/{}/github/repos/acme/api",
+            c.machine
+        ))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(Peer(SecretKey::generate().public()));
+    let res = c.agent.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }

@@ -42,6 +42,16 @@ pub const GATEWAY_PORT: u32 = 1026;
 /// over IP (§2.3).
 pub const GATEWAY_LISTEN: &str = "127.0.0.1:7446";
 
+/// GitHub's API host. A request to the gateway for it (the guest's `gh`
+/// sends its requests to the gateway with this `Host`) goes on to `apid`'s
+/// GitHub proxy, `/v1/agent/machines/{id}/github/...`, which adds the token.
+pub const GITHUB_API_HOST: &str = "api.github.com";
+
+/// Which repository a GitHub request without one in its path is for (a
+/// GraphQL query): the gateway sets it from the placeholder token the guest's
+/// `gh` wrapper gives `gh`, `owner/name`.
+pub const GITHUB_REPO_HEADER: &str = "x-anastro-github-repo";
+
 /// `OPENAI_BASE_URL` in a machine with a machine token.
 pub const OPENAI_BASE_URL: &str = "http://127.0.0.1:7446/v1/inference";
 

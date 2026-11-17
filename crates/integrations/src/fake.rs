@@ -71,6 +71,17 @@ pub struct GithubState {
     pub user_installations: Option<Vec<u64>>,
     /// Answer `/user/installations` with a server error.
     pub user_installations_fail: bool,
+    /// Requests to anything else, which the fake answers `{"ok": true}`.
+    pub other: Vec<Other>,
+}
+
+/// A request the fake has no route for, as it arrived.
+#[derive(Debug, Clone)]
+pub struct Other {
+    pub method: String,
+    pub path: String,
+    pub authorization: String,
+    pub body: Value,
 }
 
 /// A pull request and what GitHub lists of it.
@@ -158,6 +169,7 @@ impl FakeGithub {
             .route("/user", get(user))
             .route("/user/emails", get(user_emails))
             .route("/user/installations", get(user_installations))
+            .fallback(other)
             .with_state(state.clone());
         Self {
             url: serve(router).await,
@@ -215,6 +227,10 @@ impl FakeGithub {
 
     pub fn minted(&self) -> Vec<Minted> {
         self.state.lock().unwrap().minted.clone()
+    }
+
+    pub fn other(&self) -> Vec<Other> {
+        self.state.lock().unwrap().other.clone()
     }
 
     pub fn revoked(&self) -> Vec<String> {
@@ -943,6 +959,26 @@ async fn create_pull(
     (StatusCode::CREATED, Json(pr)).into_response()
 }
 
+async fn other(
+    State(s): Gs,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    h: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    s.lock().unwrap().other.push(Other {
+        method: method.to_string(),
+        path: uri.to_string(),
+        authorization: h
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned(),
+        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+    });
+    Json(json!({ "ok": true })).into_response()
+}
+
 fn graphql_error(message: &str) -> Response {
     Json(json!({ "data": null, "errors": [{ "message": message }] })).into_response()
 }
@@ -964,7 +1000,7 @@ async fn graphql(State(s): Gs, h: HeaderMap, Json(body): Json<Value>) -> Respons
             .as_str()
             .unwrap_or("")
             .to_owned();
-        if let Err(error) = token_actor(&st, &h, &repo, true) {
+        if let Err(error) = token_actor(&st, &h, &repo, false) {
             return error;
         }
         if !user

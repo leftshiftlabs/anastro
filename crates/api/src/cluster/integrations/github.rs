@@ -1599,6 +1599,19 @@ async fn fresh_user_token(
     Ok(Some(token.access_token))
 }
 
+/// Who holds a token [`mint`] makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Holder {
+    /// The machine, through its git credential helper: contents only, and
+    /// read-only while the branch prefix is enforced.
+    Guest,
+    /// `apid`'s git broker, pushing or committing for the machine.
+    Broker,
+    /// `apid`'s GitHub API proxy, for the machine's `gh`: pull requests and
+    /// issues as far as the installation allows, contents read-only.
+    Api,
+}
+
 /// An installation token for the machine, for one repository of its project
 /// (§19.3): read-write when the project grants write and the acting-as user
 /// is at least an editor, else read-only.
@@ -1608,7 +1621,7 @@ pub(super) async fn mint(
     m: &MachineContext,
     host: &str,
     path: Option<&str>,
-    broker_write: bool,
+    holder: Holder,
 ) -> Result<anastro_agent_proto::secrets::GitCredential, ApiError> {
     let settings = i.github()?;
     if i.enforce_branch_prefix {
@@ -1663,18 +1676,26 @@ pub(super) async fn mint(
         }
     }
     // Raw credentials cannot bypass the host's push policy. The broker keeps
-    // contents-write tokens outside the guest when enforcement is on.
-    let contents = if i.enforce_branch_prefix && !broker_write {
-        "read"
-    } else {
-        access.as_str()
+    // contents-write tokens outside the guest when enforcement is on, and the
+    // API proxy never needs them: pushes go through git.
+    let contents = match holder {
+        Holder::Guest if i.enforce_branch_prefix => "read",
+        Holder::Api => "read",
+        _ => access.as_str(),
     };
-    let mut permissions =
-        serde_json::json!({"contents":contents,"pull_requests":access.as_str(),"metadata":"read"});
-    // So `gh issue` works; only once the installation has accepted it, as
-    // asking for more than it has fails the whole token.
-    if store::installation_grants(db, repo.installation_id, "issues").await? {
-        permissions["issues"] = serde_json::json!("read");
+    let mut permissions = serde_json::json!({"contents":contents,"metadata":"read"});
+    if holder == Holder::Api {
+        permissions["pull_requests"] = serde_json::json!(access.as_str());
+        // Asking for more than the installation has accepted fails the whole
+        // token, so issues only as far as it has.
+        match store::installation_permission(db, repo.installation_id, "issues")
+            .await?
+            .as_deref()
+        {
+            Some("write") if access == Access::Write => permissions["issues"] = "write".into(),
+            Some(_) => permissions["issues"] = "read".into(),
+            None => {}
+        }
     }
     let token = settings
         .api
@@ -1693,7 +1714,7 @@ pub(super) async fn mint(
             acting_as: m.acting_as,
             repo: full.clone(),
             write: access == Access::Write,
-            guest_write: contents == "write" && !broker_write,
+            guest_write: contents == "write" && holder == Holder::Guest,
             installation: repo.installation_id,
             sealed: i.seal(&format!("git_token:{id}"), &token.token),
             expires_at: token.expires_at,

@@ -32,6 +32,11 @@ pub fn router() -> Router<AppState> {
                 .post(super::git::proxy)
                 .layer(axum::extract::DefaultBodyLimit::max(64 << 20)),
         )
+        .route(
+            "/v1/agent/machines/{id}/github/{*path}",
+            axum::routing::any(super::gh::proxy)
+                .layer(axum::extract::DefaultBodyLimit::max(8 << 20)),
+        )
         .route("/v1/agent/machines/{id}/secrets", post(machine_secrets))
         .route("/v1/agent/machines/{id}/secrets/save", post(save_secret))
 }
@@ -73,7 +78,16 @@ async fn git_credential(
             "only https remotes get credentials",
         ));
     }
-    match github::mint(i, db, &m, &req.host, req.path.as_deref(), false).await {
+    match github::mint(
+        i,
+        db,
+        &m,
+        &req.host,
+        req.path.as_deref(),
+        github::Holder::Guest,
+    )
+    .await
+    {
         Ok(c) => Ok(Json(c)),
         Err(e) => {
             tracing::info!(machine = %m.id, host = req.host, path = ?req.path, error = %e, "refused a git credential");

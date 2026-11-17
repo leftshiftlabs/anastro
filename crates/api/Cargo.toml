@@ -26,6 +26,8 @@ humantime = "2"
 cedar-policy.workspace = true
 data-encoding = "2"
 futures = "0.3"
+# What a machine's `gh` asks GitHub's GraphQL API to change (src/cluster/integrations/gh.rs).
+graphql-parser = "0.4"
 http-body-util = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json", "rustls-no-provider", "stream"] }
 # The APNs provider token (src/push.rs).
@@ -53,6 +55,8 @@ anastro-integrations = { workspace = true, features = ["fake"] }
 tower.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures = "0.3"
+# What a machine's `gh` asks GitHub's GraphQL API to change (src/cluster/integrations/gh.rs).
+graphql-parser = "0.4"
 anastro-fakehost.workspace = true
 anastro-scheduler.workspace = true
 anastro-dwfs-engine.workspace = true

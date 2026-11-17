@@ -9,6 +9,7 @@
 //! endpoints answer 503.
 
 mod agent;
+mod gh;
 mod git;
 pub(crate) mod github;
 pub mod mcp;
@@ -35,6 +36,7 @@ use crate::{ApiError, AppState};
 
 pub(crate) use agent::placed;
 pub use agent::router as agent_router;
+pub use gh::REPO_HEADER as GH_REPO_HEADER;
 
 /// `integrations/kek`'s HKDF purpose.
 pub const PURPOSE: &str = "anastro-integrations/1";
@@ -61,6 +63,9 @@ pub struct Integrations {
     /// Installation tokens `apid` reads and acts on pull requests with, by
     /// installation, repository and write; never a machine's.
     pr_tokens: pulls::TokenCache,
+    /// Installation tokens the API proxy uses for machines' `gh`, never
+    /// given to them.
+    gh_tokens: gh::TokenCache,
     enforce_branch_prefix: bool,
 }
 
@@ -111,6 +116,7 @@ impl Integrations {
             app: Mutex::default(),
             mcp: mcp::Mcp::new(false, Reach::public(Vec::new())),
             pr_tokens: Default::default(),
+            gh_tokens: Default::default(),
             enforce_branch_prefix: false,
         }
     }
@@ -201,6 +207,7 @@ impl Integrations {
     fn forget_app(&self) {
         *self.app.lock().expect("app cache") = None;
         self.pr_tokens.lock().expect("token cache").clear();
+        self.gh_tokens.lock().expect("token cache").clear();
     }
 
     /// The cluster's app, if one is registered.

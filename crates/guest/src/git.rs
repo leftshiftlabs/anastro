@@ -1,9 +1,6 @@
 //! Commands used by the guest's Git hook, branch/commit aliases and gh wrapper.
-//! Tokens are handed only to the gh child environment, never to disk.
-use crate::{
-    agent_proto::secrets::{GitCredentialRequest, HostReply, HostRequest},
-    host,
-};
+//! `gh` gets no token: it reaches GitHub through the host agent's gateway,
+//! and `apid` adds one there (§19.3).
 use anastro_agent_proto::git::{CommitRequest, FileAddition, branch_allowed, with_trailers};
 use anyhow::{Context, bail};
 use std::process::{Command, Stdio};
@@ -79,53 +76,84 @@ pub async fn run(op: &str, args: &[String]) -> anyhow::Result<()> {
             println!("{branch}");
         }
         "commit" => commit(args).await?,
-        "gh" => {
-            let executable = args.first().context("missing gh executable")?;
-            let args = &args[1..];
-            let mut repo = std::env::var("GH_REPO").ok();
-            for (index, arg) in args.iter().enumerate() {
-                if arg == "--repo" || arg == "-R" {
-                    repo = args.get(index + 1).cloned();
-                } else if let Some(value) = arg
-                    .strip_prefix("--repo=")
-                    .or_else(|| arg.strip_prefix("-R").filter(|v| !v.is_empty()))
-                {
-                    repo = Some(value.to_owned());
-                }
-            }
-            let remote = repo
-                .unwrap_or(git_text(&["config", "--get", "remote.origin.url"]).unwrap_or_default());
-            if remote.trim().is_empty() {
-                bail!(
-                    "gh needs a repository to get credentials for: run it inside a clone of one of the project's repositories, or pass --repo owner/name"
-                );
-            }
-            let repo = repository(&remote)?;
-            let request = GitCredentialRequest {
-                protocol: "https".into(),
-                host: "github.com".into(),
-                path: Some(repo.clone()),
-            };
-            let response = host::ask(&HostRequest::GitCredential(request.clone())).await?;
-            let HostReply::GitCredential(credential) = response else {
-                bail!("GitHub credential broker refused the request: {response:?}");
-            };
-            let status = Command::new(executable)
-                .args(args)
-                .env_remove("GITHUB_TOKEN")
-                .env("GH_TOKEN", &credential.password)
-                .env("GH_HOST", "github.com")
-                .env("GH_REPO", repo)
-                .status()?;
-            if !status.success() {
-                // A failed command is never replayed: it may have published already.
-                let _ = host::ask(&HostRequest::GitReject(request)).await;
-                bail!(
-                    "gh exited with {status}; the cached credential was discarded for the next command"
-                );
-            }
-        }
+        "gh" => gh(args).await?,
         _ => bail!("unknown git workflow {op}"),
+    }
+    Ok(())
+}
+
+/// `gh` with its requests sent, over a socket only this run can reach, to the
+/// gateway, which passes them to `apid`'s GitHub proxy. `GH_TOKEN` names the
+/// repository, for requests whose path doesn't (GraphQL); it's no secret.
+async fn gh(args: &[String]) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let executable = args.first().context("missing gh executable")?;
+    let args = &args[1..];
+    let mut repo = std::env::var("GH_REPO").ok();
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--repo" || arg == "-R" {
+            repo = args.get(index + 1).cloned();
+        } else if let Some(value) = arg
+            .strip_prefix("--repo=")
+            .or_else(|| arg.strip_prefix("-R").filter(|v| !v.is_empty()))
+        {
+            repo = Some(value.to_owned());
+        }
+    }
+    let remote =
+        repo.unwrap_or(git_text(&["config", "--get", "remote.origin.url"]).unwrap_or_default());
+    if remote.trim().is_empty() {
+        bail!(
+            "gh needs one of the project's repositories: run it inside a clone of one, or pass --repo owner/name"
+        );
+    }
+    let repo = repository(&remote)?;
+    let gateway = std::env::var("ANASTRO_GATEWAY")
+        .unwrap_or_else(|_| anastro_agent_proto::secrets::GATEWAY_LISTEN.into());
+    let dir = std::env::temp_dir().join(format!(
+        "anastro-gh-{}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .context("creating gh's directory")?;
+    let socket = dir.join("github.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).context("listening for gh")?;
+    std::fs::write(
+        dir.join("config.yml"),
+        format!("http_unix_socket: {}\n", socket.display()),
+    )?;
+    let relay = tokio::spawn(async move {
+        while let Ok((mut local, _)) = listener.accept().await {
+            let gateway = gateway.clone();
+            tokio::spawn(async move {
+                if let Ok(mut host) = tokio::net::TcpStream::connect(&gateway).await {
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut host).await;
+                }
+            });
+        }
+    });
+    let status = tokio::process::Command::new(executable)
+        .args(args)
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GITHUB_ENTERPRISE_TOKEN")
+        .env("GH_TOKEN", &repo)
+        .env("GH_HOST", "github.com")
+        .env("GH_REPO", &repo)
+        .env("GH_CONFIG_DIR", &dir)
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .status()
+        .await;
+    relay.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    let status = status.context("running gh")?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
 }

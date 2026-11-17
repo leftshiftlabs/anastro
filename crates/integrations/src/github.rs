@@ -246,7 +246,7 @@ pub fn manifest(
         "metadata": "read",
         "checks": "read",
         "statuses": "read",
-        "issues": "read",
+        "issues": "write",
         "emails": "read",
     });
     if administration {

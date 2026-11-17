@@ -8,13 +8,16 @@
 //! takes nothing but a machine token for this machine. Nothing else of the
 //! control plane is reachable from a machine this way.
 //!
+//! Requests for GitHub's API (`Host: api.github.com`, from the guest's `gh`)
+//! go to `apid`'s GitHub proxy, which adds a token the machine never holds.
+//!
 //! A process that started with an older token of this boot (the host agent
 //! renews them before they expire) has the current one swapped in.
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use anastro_agent_proto::secrets::gateway_path;
+use anastro_agent_proto::secrets::{GITHUB_API_HOST, GITHUB_REPO_HEADER, gateway_path};
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
@@ -61,6 +64,14 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (parts, body) = req.into_parts();
+    let host = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| h.split(':').next().unwrap_or(h));
+    if host.is_some_and(|h| h.eq_ignore_ascii_case(GITHUB_API_HOST)) {
+        return github(delivery, m, parts, body).await;
+    }
     let path = parts
         .uri
         .path_and_query()
@@ -183,6 +194,78 @@ where
             }
         }
         return resp;
+    }
+}
+
+/// Headers of `gh`'s requests that GitHub reads; never its `Authorization`,
+/// which holds only the repository it's for.
+const GITHUB_HEADERS: &[&str] = &[
+    "accept",
+    "content-type",
+    "graphql-features",
+    "if-modified-since",
+    "if-none-match",
+    "user-agent",
+    "x-github-api-version",
+];
+
+/// A request for GitHub's API, to `apid`'s proxy for this machine.
+async fn github<B>(
+    delivery: &Delivery,
+    m: &Machine,
+    parts: hyper::http::request::Parts,
+    body: B,
+) -> Response<GatewayBody>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let body = match Limited::new(body, MAX_REQUEST).collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => {
+            return local(
+                StatusCode::BAD_REQUEST,
+                &format!("reading the request: {e}"),
+            );
+        }
+    };
+    let mut builder = Request::builder()
+        .method(parts.method)
+        .uri(format!(
+            "/v1/agent/machines/{}/github/{}",
+            m.id,
+            path.trim_start_matches('/')
+        ))
+        .header(header::HOST, "anastro");
+    for name in GITHUB_HEADERS {
+        if let Some(v) = parts.headers.get(*name) {
+            builder = builder.header(*name, v);
+        }
+    }
+    let repo = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .map(|(_, r)| r.trim());
+    if let Some(r) = repo.filter(|r| !r.is_empty()) {
+        builder = builder.header(GITHUB_REPO_HEADER, r);
+    }
+    let Ok(request) = builder.body(Full::new(body)) else {
+        return local(StatusCode::BAD_REQUEST, "unsupported GitHub request");
+    };
+    m.touch();
+    match delivery.source().gateway(m.id, request).await {
+        Ok(response) => response,
+        Err(error) => local(
+            StatusCode::BAD_GATEWAY,
+            &format!("reaching Anastro's GitHub proxy: {error:#}"),
+        ),
     }
 }
 

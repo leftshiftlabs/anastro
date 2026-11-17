@@ -54,7 +54,8 @@ pub(super) async fn proxy(
         ));
     }
     let full = format!("{owner}/{repo}");
-    let credential = github::mint(i, db, &m, "github.com", Some(&full), true).await?;
+    let credential =
+        github::mint(i, db, &m, "github.com", Some(&full), github::Holder::Broker).await?;
     let (owner, repo) =
         anastro_integrations::github::parse_repo(&full).ok_or_else(|| bad("invalid repository"))?;
     let suffix = if advertisement {
@@ -161,7 +162,15 @@ pub(super) async fn commit(
     );
     // The mutation signs as the authenticated identity. Never expose the app key
     // or a user's OAuth token to the machine to produce a verified commit.
-    let credential = github::mint(i, db, &m, "github.com", Some(&repo.repo), true).await?;
+    let credential = github::mint(
+        i,
+        db,
+        &m,
+        "github.com",
+        Some(&repo.repo),
+        github::Holder::Broker,
+    )
+    .await?;
     let app = i.app(db).await?;
     let api = &i.github()?.api;
     let (token, login) = match github::user_token_and_login(i, db, &app, m.acting_as).await? {

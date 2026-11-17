@@ -468,9 +468,16 @@ export function reposPrompt(repos: { repo: string; write: boolean }[] | undefine
   const list = repos.map((r) => `${r.repo} (${r.write ? "read and write" : "read only"})`).join(", ");
   return (
     `This project's GitHub repositories: ${list}. When a request is about the project's code, use these rather than ` +
-    "asking for a URL. Clone into a machine with `git clone https://github.com/<owner>/<name>.git`: git and gh get " +
-    "credentials for these repositories on their own, so don't look for or ask for a token. Run gh inside a clone, " +
-    "or pass `--repo <owner>/<name>`. ANASTRO_GIT_SLUG is the default branch slug, not a repository."
+    "asking for a URL. Clone into a machine with `git clone https://github.com/<owner>/<name>.git`: git and gh are " +
+    "already authorized for these repositories, so don't look for, ask for or set a token (gh's token is a " +
+    "placeholder; Anastro adds the real one outside the machine). Run gh inside a clone, or pass " +
+    "`--repo <owner>/<name>`; it works for these repositories only. With gh you can read anything in them, and where " +
+    "you can write, create, edit, label and comment on issues and pull requests, and review with comments or " +
+    "requested changes. Merging, approving and closing pull requests are left to people, so don't try. Open pull " +
+    "requests with pull_request_open, which links them to this thread, and link any you open otherwise with " +
+    "pull_request_link. If GitHub answers \"Resource not accessible by integration\" for issues, the project's GitHub " +
+    "App installation hasn't been granted them: say so rather than retrying. ANASTRO_GIT_SLUG is the default " +
+    "branch slug, not a repository."
   );
 }
 

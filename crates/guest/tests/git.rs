@@ -7,9 +7,12 @@ use std::{
 struct Repo(PathBuf);
 impl Repo {
     fn new() -> Self {
+        // The clock alone can repeat between tests running at once.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
-            "anastro-git-{}-{}",
+            "anastro-git-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -117,44 +120,48 @@ fn prefixed_branches_and_automatic_trailers_without_network() {
 }
 
 #[tokio::test]
-async fn gh_gets_one_repository_token_in_its_child_environment() {
-    use anastro_agent_proto::{
-        guest::{read_frame, write_frame},
-        secrets::{GitCredential, HostReply, HostRequest},
-    };
+async fn gh_reaches_github_through_the_gateway_without_a_token() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let repo = Repo::new();
-    let socket = repo.0.join("host.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let broker = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let Some(HostRequest::GitCredential(request)) = read_frame(&mut stream).await.unwrap()
-        else {
-            panic!("credential request")
-        };
-        assert_eq!(request.host, "github.com");
-        assert_eq!(request.path.as_deref(), Some("acme/api"));
-        write_frame(
-            &mut stream,
-            &HostReply::GitCredential(GitCredential {
-                username: "x-access-token".into(),
-                password: "short-lived-test-token".into(),
-                expires_at: time::OffsetDateTime::now_utc() + time::Duration::hours(1),
-            }),
-        )
+    let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = gateway.local_addr().unwrap().to_string();
+    let host = tokio::spawn(async move {
+        let (mut stream, _) = gateway.accept().await.unwrap();
+        let mut request = vec![0; 4096];
+        let n = stream.read(&mut request).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&request[..n]).into_owned()
+    });
+    // sh stands in for gh: it checks what gh would be given, and sends a
+    // request through the socket gh's config names, as gh does.
+    let script = r#"test "$GH_TOKEN" = acme/api && test "$GH_REPO" = acme/api && test "$GH_HOST" = github.com && test -z "$GITHUB_TOKEN" && socket=$(sed -n 's/^http_unix_socket: //p' "$GH_CONFIG_DIR/config.yml") && test -S "$socket" && curl -sS --unix-socket "$socket" -H "Authorization: token $GH_TOKEN" http://api.github.com/repos/acme/api"#;
+    let result = tokio::process::Command::new(helper())
+        .args(["gh", "/bin/sh", "-c", script])
+        .env("ANASTRO_GATEWAY", &address)
+        .env("GH_REPO", "acme/api")
+        .env("GITHUB_TOKEN", "leaked")
+        .current_dir(&repo.0)
+        .output()
         .await
         .unwrap();
-    });
-    // sh stands in for gh and asserts the environment without printing its token.
-    let result = tokio::process::Command::new(helper()).args(["gh","/bin/sh","-c","test \"$GH_TOKEN\" = short-lived-test-token && test \"$GH_REPO\" = acme/api && test \"$GH_HOST\" = github.com"])
-        .env("ANASTRO_HOST_SOCKET",&socket).env("GH_REPO","acme/api").env("GH_TOKEN","old").current_dir(&repo.0).output().await.unwrap();
-    broker.await.unwrap();
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(result.stdout.is_empty());
-    assert!(!repo.0.join("hosts.yml").exists());
+    assert_eq!(result.stdout, b"ok");
+    let request = host.await.unwrap();
+    assert!(
+        request.starts_with("GET /repos/acme/api HTTP/1.1"),
+        "{request}"
+    );
+    assert!(
+        request.contains("Authorization: token acme/api"),
+        "{request}"
+    );
 }
 
 #[test]

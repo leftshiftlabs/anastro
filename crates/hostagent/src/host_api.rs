@@ -1478,6 +1478,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn github_api_requests_go_to_apids_proxy_without_the_guests_authorization() {
+        let h = host().await;
+        let id = Uuid::new_v4();
+        let source = Arc::new(FakeSource::default());
+        let delivery =
+            crate::secrets::Delivery::new(source.clone(), h.manager.settings().workspaces.clone());
+        h.manager.set_secrets(delivery.clone());
+        let run = [desired(id, 1, DesiredState::Running, spec("box"))];
+        until(&h.manager, &run, |s| s[0].state == ObservedState::Running).await;
+        let m = h.manager.get(id).unwrap();
+        let request = hyper::Request::builder()
+            .method(Method::POST)
+            .uri("/repos/acme/api/issues?x=1")
+            .header(header::HOST, "api.github.com")
+            .header(header::AUTHORIZATION, "token acme/api")
+            .body(http_body_util::Full::new(Bytes::from("{}")))
+            .unwrap();
+        let response = crate::gateway::forward(&delivery, &m, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let seen = source.gateway.lock().unwrap();
+        assert_eq!(
+            seen.as_slice(),
+            [(
+                format!("/v1/agent/machines/{id}/github/repos/acme/api/issues?x=1"),
+                String::new()
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn machine_tokens_reach_commands_and_the_gateway_only() {
         let h = host().await;
         let id = Uuid::new_v4();
