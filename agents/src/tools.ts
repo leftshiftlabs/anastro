@@ -199,15 +199,28 @@ export async function gate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionA
   return text(`denied by ${decision.decidedBy ?? "a person"}: ${g.summary}${why}`, true);
 }
 
+/** Auto-review's verdict on a call, as the thread's log shows it. */
+export type AutoReview = {
+  review: string;
+  callId: string;
+  tool: string;
+  verdict: "approve" | "deny";
+  reason: string;
+  model: string | null;
+};
+
 /**
  * The assistant's rules for a call (§6.3, §6.4): act, ask its person first, or don't, as `apid` says after its
  * person's rules, what woke a run, and auto-review. When `apid` can't say, it asks.
  */
 async function assistantGate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionApi, context: Context, g: Gate) {
-  let verdict: { verdict: "act" | "ask" | "deny"; reason?: string | null; reviewed: boolean } | undefined;
+  let verdict:
+    | { verdict: "act" | "ask" | "deny"; reason?: string | null; reviewed: boolean; review?: string | null; model?: string | null }
+    | undefined;
   try {
     const res = await deps.cluster(info.thread).POST("/v1/assistant/gate", {
       body: {
+        call: headers(info, api)["idempotency-key"],
         tool: g.tool,
         summary: g.summary,
         args: g.args as Record<string, never>,
@@ -222,6 +235,20 @@ async function assistantGate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutio
     if (res.data) verdict = res.data;
   } catch {
     verdict = undefined;
+  }
+  // What the reviewer decided goes in the thread's log beside the call (§6.3).
+  if (verdict?.review && verdict.verdict !== "ask") {
+    const review: AutoReview = {
+      review: verdict.review,
+      callId: api.callId,
+      tool: g.tool,
+      verdict: verdict.verdict === "act" ? "approve" : "deny",
+      reason: verdict.reason ?? "",
+      model: verdict.model ?? null,
+    };
+    await api.commit(async (tx) => {
+      await tx.appendEntry(api.conversationId, { kind: "anastro.auto-review", data: review as unknown as JsonValue });
+    }, context);
   }
   if (verdict?.verdict === "act") return undefined;
   if (verdict?.verdict === "deny") return text(`the reviewer stopped this: ${verdict.reason ?? "it didn't match what your person asked for"}`, true);

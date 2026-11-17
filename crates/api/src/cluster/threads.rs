@@ -245,13 +245,19 @@ fn context_window(model: Option<&str>) -> Option<i64> {
 /// Where a thread's model calls go (§17.3): the project's org account that
 /// serves `model`, or with no model the org's default and its first model.
 /// None when inference is off or no account does; the gateway then decides.
-async fn serving(state: &AppState, project: Uuid, model: Option<&str>) -> Option<Serving> {
+/// An assistant's threads keep to the account its person pinned (`pin`).
+async fn serving(
+    state: &AppState,
+    project: Uuid,
+    model: Option<&str>,
+    pin: Option<Uuid>,
+) -> Option<Serving> {
     let (inf, db) = (state.inference.as_ref()?, state.db.as_ref()?);
     let found = async {
         let Some(p) = anastro_db::orgs::get_project(db, project).await? else {
             return Ok(None);
         };
-        super::inference::serving(inf, db, p.org_id, model).await
+        super::inference::serving_pinned(inf, db, p.org_id, model, pin).await
     };
     match found.await {
         Ok(s) => s,
@@ -744,8 +750,16 @@ pub(super) async fn start_kind(
     let sidecar = sidecar(state)?;
     let access = req.access.unwrap_or(sidecar.default_access);
     let model = model_name(req.model)?;
+    let pin = match (kind, spawned_by) {
+        ("assistant_run", Some((home, _))) => super::assistant::pin_of_home(db, home).await?,
+        ("assistant_home", _) => super::assistant::pin_of_person(db, user, req.project).await?,
+        _ => None,
+    };
     // Without a model, the org's default account's first.
-    let serves = serving(state, req.project, model.as_deref()).await;
+    let serves = serving(state, req.project, model.as_deref(), pin).await;
+    if pin.is_some() && serves.is_none() && state.inference.is_some() {
+        return Err(unpinned(model.as_deref()));
+    }
     let model = model.or_else(|| serves.as_ref().map(|s| s.model.clone()));
     let t = db_threads::create(
         db,
@@ -1328,18 +1342,27 @@ async fn archive_thread(
 ) -> Result<Json<ThreadDetail>, ApiError> {
     let (t, user) = thread_for(&state, &principal, id).await?;
     refuse(&t, "archive")?;
-    anastro_db::limit_recovery::cancel(db(&state)?, id).await?;
-    let db = db(&state)?;
-    db_threads::archive(db, id, user).await?;
-    let live = sidecar(&state)?
-        .client
-        .archive(&id)
-        .await
-        .map_err(from_agents)?;
-    let t = db_threads::get(db, id)
+    let live = archive_as(&state, id, user).await?;
+    let t = db_threads::get(db(&state)?, id)
         .await?
         .expect("archived, not deleted");
     Ok(Json(detail(&t, Some(live))))
+}
+
+/// Archive a thread as `user`: its work stops and its tokens are revoked.
+pub(super) async fn archive_as(
+    state: &AppState,
+    id: Uuid,
+    user: Uuid,
+) -> Result<agents::ThreadState, ApiError> {
+    let db = db(state)?;
+    anastro_db::limit_recovery::cancel(db, id).await?;
+    db_threads::archive(db, id, user).await?;
+    sidecar(state)?
+        .client
+        .archive(&id)
+        .await
+        .map_err(from_agents)
 }
 
 /// Archive the threads everyone has had settled `[threads]
@@ -1644,12 +1667,32 @@ async fn settings(
         && let Some(t) = db_threads::get(db(state)?, id).await?
     {
         let current = model.clone().or(t.model);
-        serves = serving(state, t.project_id, current.as_deref()).await;
+        let pin = if t.kind.starts_with("assistant_") {
+            super::assistant::pin_of_thread(db(state)?, id).await?
+        } else {
+            None
+        };
+        serves = serving(state, t.project_id, current.as_deref(), pin).await;
+        if pin.is_some() && serves.is_none() {
+            return Err(unpinned(current.as_deref()));
+        }
         if current.is_none() {
             model = serves.as_ref().map(|s| s.model.clone());
         }
     }
     Ok((model, serves))
+}
+
+/// An assistant's thread whose pinned account doesn't serve its model; it
+/// never moves to another account on its own (§6.8).
+fn unpinned(model: Option<&str>) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        format!(
+            "the inference account your assistant is pinned to doesn't serve {}: pick another account or model in its settings",
+            model.unwrap_or("a model")
+        ),
+    )
 }
 
 /// A message as checked for the sidecar.

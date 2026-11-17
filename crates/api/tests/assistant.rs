@@ -76,6 +76,13 @@ async fn sidecar(fake: Fake) -> String {
                 Json(json!({ "submission_id": 7 }))
             }),
         )
+        .route(
+            "/threads/{id}/archive",
+            post(|State(f): State<Fake>, Path(id): Path<Uuid>| async move {
+                f.calls.lock().unwrap().push(("archive".into(), json!(id)));
+                Json(state_of(id))
+            }),
+        )
         .with_state(fake);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1638,4 +1645,173 @@ async fn an_event_committed_late_is_not_skipped(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(events, vec!["done", "failed"]);
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn notices_name_their_memory_reviews_undo_and_an_account_pins(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (org, project) = org(&pool, &[(alice_id, "member")]).await;
+    let path = format!("/v1/assistant?org={org}");
+    let (_, a) = api
+        .call(
+            Method::POST,
+            &path,
+            &alice,
+            Some(json!({ "timezone": "UTC" })),
+        )
+        .await;
+    let assistant = a["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    let home = a["home_thread"].as_str().unwrap().to_owned();
+    let home_token = api.token(&home).await;
+    api.call(
+        Method::PATCH,
+        &path,
+        &alice,
+        Some(json!({ "projects": [project] })),
+    )
+    .await;
+
+    // A notice names the memory it relied on: files it has, and only those.
+    api.call(
+        Method::PUT,
+        "/v1/assistant/memory/file?path=user.md",
+        &home_token,
+        Some(json!({ "content": "On call from Monday." })),
+    )
+    .await;
+    api.call(
+        Method::POST,
+        &format!("/v1/assistant/wake?org={org}"),
+        &alice,
+        None,
+    )
+    .await;
+    api.sweep().await;
+    let run = run_threads(&pool, &home).await[0].0;
+    let token = api.token(&run.to_string()).await;
+    let (status, _) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/notices",
+            &token,
+            Some(json!({ "title": "x", "urgency": "normal", "memory": ["tasks/nothing.md"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, n) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/notices",
+            &token,
+            Some(
+                json!({ "title": "Your on-call week starts Monday", "urgency": "normal",
+                "memory": ["user.md", "memory:user.md"] }),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{n}");
+    assert_eq!(n["memory"], json!(["user.md"]));
+
+    // What a review let through shows as undoable when it started a thread,
+    // and undoing it archives that thread, once.
+    let (status, started) = api
+        .call(
+            Method::POST,
+            "/v1/assistant/threads",
+            &home_token,
+            Some(json!({ "project": project, "title": "Bump deps", "message": "bump" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let started = started["thread"]["id"].as_str().unwrap().to_owned();
+    let call: String =
+        sqlx::query_scalar("select call from assistant.started_threads where assistant_id = $1")
+            .bind(assistant)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (undoable, kept) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, tool, call) in [
+        (undoable, "thread_start", Some(call.as_str())),
+        (kept, "thread_send", None),
+    ] {
+        sqlx::query(
+            "insert into assistant.reviews (id, assistant_id, thread_id, tool, summary, verdict, reason, call) \
+             values ($1, $2, $3::uuid, $4, 'x', 'approve', 'asked for', $5)",
+        )
+        .bind(id)
+        .bind(assistant)
+        .bind(&home)
+        .bind(tool)
+        .bind(call)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let reviews = format!("/v1/assistant/reviews?org={org}");
+    let (_, r) = api.call(Method::GET, &reviews, &alice, None).await;
+    let undoable_of = |r: &Value, id: Uuid| {
+        r["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == id.to_string())
+            .map(|v| (v["undoable"].as_bool(), v["undone_at"].is_string()))
+    };
+    assert_eq!(undoable_of(&r, undoable), Some((Some(true), false)));
+    assert_eq!(undoable_of(&r, kept), Some((Some(false), false)));
+    let undo = |id: Uuid| format!("/v1/assistant/reviews/{id}/undo?org={org}");
+    let (status, body) = api.call(Method::POST, &undo(kept), &alice, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    for _ in 0..2 {
+        let (status, body) = api.call(Method::POST, &undo(undoable), &alice, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let archived: Option<time::OffsetDateTime> =
+        sqlx::query_scalar("select archived_at from threads.threads where id = $1::uuid")
+            .bind(&started)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(archived.is_some());
+    let (_, r) = api.call(Method::GET, &reviews, &alice, None).await;
+    assert_eq!(undoable_of(&r, undoable), Some((Some(true), true)));
+
+    // When several accounts serve the org, one can be pinned: only the org's own.
+    let (mine, elsewhere) = (Uuid::now_v7(), Uuid::now_v7());
+    let (other_org, _) = self::org(&pool, &[(alice_id, "member")]).await;
+    for (id, o) in [(mine, org), (elsewhere, other_org)] {
+        sqlx::query(
+            "insert into inference.accounts (id, org_id, kind, label) values ($1, $2, 'openai-api-key', 'k')",
+        )
+        .bind(id)
+        .bind(o)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let (status, _) = api
+        .call(
+            Method::PATCH,
+            &path,
+            &alice,
+            Some(json!({ "account": elsewhere.to_string() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, a) = api
+        .call(
+            Method::PATCH,
+            &path,
+            &alice,
+            Some(json!({ "account": mine.to_string() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{a}");
+    assert_eq!(a["account"], mine.to_string());
+    let (_, a) = api
+        .call(Method::PATCH, &path, &alice, Some(json!({ "account": "" })))
+        .await;
+    assert!(a["account"].is_null());
 }

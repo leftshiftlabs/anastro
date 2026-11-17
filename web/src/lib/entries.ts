@@ -7,7 +7,8 @@
 // its task lists `anastro.todos`, and the plans an older thread's agent
 // proposed `anastro.plan` (§14.11); what a person did to one of the thread's
 // machines from outside it is `anastro.activity` (§14.5), and what the agent was
-// told of it `anastro.activity-told`, which the log doesn't show.
+// told of it `anastro.activity-told`, which the log doesn't show; an
+// assistant's call auto-review decided carries `anastro.auto-review` (§6.3).
 import { fmt } from "./inference";
 import { modelErrorText } from "./model-errors";
 
@@ -71,6 +72,17 @@ export type ToolCall = {
   result?: { entry: number; isError: boolean; text: string; details?: unknown; at?: number; images?: string[] };
   /** Output so far, while it runs. */
   live?: { status: string; output?: string };
+  /** What auto-review decided about it, in an assistant's thread. */
+  review?: AutoReviewData;
+};
+
+export type AutoReviewData = {
+  review: string;
+  callId: string;
+  tool: string;
+  verdict: "approve" | "deny";
+  reason: string;
+  model: string | null;
 };
 
 export type ApprovalData = {
@@ -358,6 +370,12 @@ export function items(entries: RawEntry[], live?: Live): Item[] {
       case "anastro.todos":
         out.push({ kind: "todos", id: e.id, todos: e.data as TodosData });
         break;
+      case "anastro.auto-review": {
+        const review = e.data as AutoReviewData;
+        const call = byCall.get(review.callId);
+        if (call) call.review = review;
+        break;
+      }
       case "anastro.activity":
         out.push({ kind: "activity", id: e.id, activity: e.data as ActivityData, at: (e.data as ActivityData).at });
         break;

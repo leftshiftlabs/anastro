@@ -5,7 +5,7 @@ import { Link } from "@tanstack/react-router";
 import { useId, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import type { components } from "@/api/cluster";
-import { projectsQuery } from "@/api/queries";
+import { inferenceAccountsQuery, projectsQuery } from "@/api/queries";
 import { modelsQuery } from "@/components/chat/model-picker";
 import { Confirm } from "@/components/confirm";
 import { notify } from "@/components/notices";
@@ -119,6 +119,7 @@ function Form({ org, orgName, assistant: a }: { org: string; orgName: string; as
   const projects = (useQuery(projectsQuery).data ?? []).filter((p) => p.org_id === org && !p.one_off_for);
   const models = useQuery(modelsQuery);
   const ids = [...new Set((models.data?.data ?? []).map((m) => m.id))];
+  const accounts = useQuery(inferenceAccountsQuery(org)).data ?? [];
   const [timezone, setTimezone] = useState(a.timezone);
   const update = useMutation({
     mutationFn: (body: Update) => call(api.PATCH("/v1/assistant", { params: { query: { org } }, body })),
@@ -297,6 +298,23 @@ function Form({ org, orgName, assistant: a }: { org: string; orgName: string; as
           description="The model that checks the actions you set to review. A small one is enough."
           control={<ModelSelect label="Reviewer model" value={a.review_model} ids={ids} none="The org's default" onChange={(review_model) => update.mutate({ review_model })} />}
         />
+        {(accounts.length > 1 || a.account) && (
+          <SettingsRow
+            title="Account"
+            description="When more than one of the org's accounts serves its models, the one its chat, runs and reviews use. If that account stops serving a model, it waits for you rather than moving to another."
+            control={
+              <select aria-label="Inference account" className={select} value={a.account ?? ""} onChange={(e) => update.mutate({ account: e.target.value })}>
+                <option value="">The org's choice</option>
+                {accounts.map((x) => (
+                  <option key={x.id} value={x.id}>
+                    {x.label}
+                  </option>
+                ))}
+                {a.account && !accounts.some((x) => x.id === a.account) && <option value={a.account}>An account that's gone</option>}
+              </select>
+            }
+          />
+        )}
       </SettingsSection>
       <SettingsSection title="Budget">
         <SettingsRow
@@ -481,6 +499,13 @@ function ReviewSection({ org }: { org: string }) {
       void qc.invalidateQueries({ queryKey: ["assistant", org, "reviews"] });
     },
   });
+  const undo = useMutation({
+    mutationFn: (id: string) => call(api.POST("/v1/assistant/reviews/{id}/undo", { params: { path: { id }, query: { org } }, parseAs: "text" })),
+    onSuccess: () => {
+      notify("Undone: the thread it started is archived.");
+      void qc.invalidateQueries({ queryKey: ["assistant", org, "reviews"] });
+    },
+  });
   const r = reviews.data;
   if (!r) return null;
   const c = r.counts;
@@ -496,12 +521,21 @@ function ReviewSection({ org }: { org: string }) {
           <SettingsRow
             key={v.id}
             title={<span className="font-normal">{v.summary}</span>}
-            description={`${v.verdict === "approve" ? "Approved" : v.verdict === "deny" ? "Stopped" : "Asked you"} ${ago(v.created_at)}${v.reason ? `: ${v.reason}` : ""}${v.outcome === "flagged" ? " · you flagged it" : v.outcome === "overruled" ? " · you approved it" : ""}`}
+            description={`${v.verdict === "approve" ? "Approved" : v.verdict === "deny" ? "Stopped" : "Asked you"} ${ago(v.created_at)}${v.reason ? `: ${v.reason}` : ""}${v.outcome === "flagged" ? " · you flagged it" : v.outcome === "overruled" ? " · you approved it" : ""}${v.undone_at ? " · undone" : ""}`}
             control={
-              v.verdict === "approve" && !v.outcome ? (
-                <Button size="sm" variant="ghost" onClick={() => flag.mutate(v.id)}>
-                  Shouldn't have
-                </Button>
+              v.verdict === "approve" && (!v.outcome || (v.undoable && !v.undone_at)) ? (
+                <div className="flex gap-1">
+                  {v.undoable && !v.undone_at && (
+                    <Button size="sm" variant="ghost" onClick={() => undo.mutate(v.id)}>
+                      Undo
+                    </Button>
+                  )}
+                  {!v.outcome && (
+                    <Button size="sm" variant="ghost" onClick={() => flag.mutate(v.id)}>
+                      Shouldn't have
+                    </Button>
+                  )}
+                </div>
               ) : undefined
             }
           />

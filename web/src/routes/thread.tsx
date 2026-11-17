@@ -365,6 +365,28 @@ export function ThreadView({
     onSuccess: refresh,
     onError: failed("Compacting"),
   });
+  // What auto-review let through in an assistant's thread, and undoing it (§6.3).
+  const { org: currentOrg } = useCurrent();
+  const assistantThread = kind === "assistant_home" || kind === "assistant_run";
+  const reviewOrg = currentOrg?.id ?? "";
+  const reviews = useQuery({
+    queryKey: ["assistant", reviewOrg, "reviews"],
+    enabled: assistantThread && !!currentOrg,
+    queryFn: () => call(api.GET("/v1/assistant/reviews", { params: { query: { org: reviewOrg } } })),
+  });
+  const undoReview = useMutation({
+    mutationFn: (id: string) =>
+      call(api.POST("/v1/assistant/reviews/{id}/undo", { params: { path: { id }, query: { org: reviewOrg } }, parseAs: "text" })),
+    onSuccess: () => {
+      notify("Undone: the thread it started is archived.");
+      void qc.invalidateQueries({ queryKey: ["assistant", reviewOrg, "reviews"] });
+    },
+    onError: failed("Undoing"),
+  });
+  const reviewState = (id: string) => {
+    const r = reviews.data?.recent.find((v) => v.id === id);
+    return r && { undoable: r.undoable, undone: !!r.undone_at };
+  };
   // `/clear` (§14.13): the next message starts a fresh session, until you keep the current one.
   const clear = useMutation({
     mutationFn: (op: "clear" | "undo") =>
@@ -489,9 +511,11 @@ export function ThreadView({
   };
   const linkTo = (text: string) => promptLink(window.location.origin, text, projectId);
   // An archived thread, or the assistant's read-only run: nothing to roll back, edit or fork.
+  const reviewing = assistantThread ? { review: reviewState, undoReview: (id: string) => undoReview.mutate(id) } : {};
   const actions = archived || run
-    ? { openDiff, openTurnDiff, callChange, promptLink: linkTo }
+    ? { openDiff, openTurnDiff, callChange, promptLink: linkTo, ...reviewing }
     : {
+        ...reviewing,
         openTurnDiff,
         callChange,
         promptLink: linkTo,

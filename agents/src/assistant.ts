@@ -439,7 +439,8 @@ function runTools(deps: ToolDeps): Extension {
       name: "notify",
       description:
         "Tell your person something: a title (one line) and a short body, with links to the threads, PRs or runs it's " +
-        "about. At most 3 a run; one is usually right. Not calling it is the right end of most runs.",
+        "about, and the memory files it relies on (`memory`: their paths), so your person can check what you went on. " +
+        "At most 3 a run; one is usually right. Not calling it is the right end of most runs.",
       parameters: obj({
         title: str({ minLength: 1, maxLength: 200 }),
         body: opt(str({ maxLength: 4000 })),
@@ -454,6 +455,7 @@ function runTools(deps: ToolDeps): Extension {
             { maxItems: 10 },
           ),
         ),
+        memory: opt(arr(str(), { maxItems: 10 })),
       }),
       replay: "safe",
       execute: run(async (a, info, cluster, api, context) => {
@@ -464,6 +466,7 @@ function runTools(deps: ToolDeps): Extension {
               body: a.body ?? "",
               urgency: a.urgency,
               links: (a.links ?? []).map((l) => ({ kind: l.kind, id: l.id.replace(/^thread:/, ""), title: l.title ?? null })),
+              memory: a.memory ?? [],
             },
             headers: headers(info, api),
             signal: context.abortSignal,

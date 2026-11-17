@@ -128,6 +128,7 @@ pub(super) struct Row {
     pub(super) run_effort: Option<String>,
     pub(super) run_fast: bool,
     pub(super) review_model: Option<String>,
+    pub(super) account: Option<Uuid>,
     pub(super) working_hours: String,
     pub(super) working_days: String,
     pub(super) quiet_hours: Option<String>,
@@ -149,7 +150,7 @@ pub(super) const SELECT: &str = "select a.id, a.org_id, a.user_id, a.timezone, a
      (select count(*) from assistant.outbox o where o.assistant_id = a.id and o.read_at is null \
        and (o.urgency = 'high' or o.kind <> 'message')) as urgent, \
      (select min(t.next_fire_at) from assistant.timers t where t.assistant_id = a.id and t.enabled) as next_timer_at, \
-     a.effort, a.fast, a.run_effort, a.run_fast, a.review_model, a.working_hours, a.working_days, \
+     a.effort, a.fast, a.run_effort, a.run_fast, a.review_model, a.account, a.working_hours, a.working_days, \
      a.quiet_hours, a.quiet_high, a.daily_budget, a.run_blocked, a.class_rules, a.tool_rules, \
      (select coalesce(sum(u.input_tokens + u.output_tokens), 0)::bigint from inference.usage u \
        where u.thread_id in (select t.id from threads.threads t where t.id = a.home_thread_id \
@@ -190,6 +191,7 @@ pub(super) fn view(a: &Row) -> Assistant {
         run_effort: a.run_effort.clone(),
         run_fast: a.run_fast,
         review_model: a.review_model.clone(),
+        account: a.account,
         working_hours: a.working_hours.clone(),
         working_days: a.working_days.clone(),
         quiet_hours: a.quiet_hours.clone(),
@@ -651,7 +653,31 @@ async fn update_assistant(
             }
         }
     }
-    let models_changed = req.model.is_some() || req.run_model.is_some();
+    let account = match req.account.as_deref() {
+        None => None,
+        Some("") => Some(None),
+        Some(id) => {
+            let id: Uuid = id
+                .parse()
+                .map_err(|_| bad("account: an inference account ID"))?;
+            let live: bool = {
+                let mut conn = db.read().await?;
+                sqlx::query_scalar(
+                    "select exists (select from inference.accounts where id = $1 and org_id = $2 \
+                       and removed_at is null)",
+                )
+                .bind(id)
+                .bind(a.org_id)
+                .fetch_one(&mut *conn)
+                .await?
+            };
+            if !live {
+                return Err(bad("account: not one of this org's inference accounts"));
+            }
+            Some(Some(id))
+        }
+    };
+    let models_changed = req.model.is_some() || req.run_model.is_some() || account.is_some();
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
     sqlx::query(
@@ -663,7 +689,8 @@ async fn update_assistant(
            quiet_hours = case when $12 then $13 else quiet_hours end, quiet_high = coalesce($14, quiet_high), \
            daily_budget = coalesce($15, daily_budget), \
            class_rules = coalesce($16, class_rules), tool_rules = coalesce($17, tool_rules), \
-           run_blocked = case when $18 then null else run_blocked end \
+           run_blocked = case when $18 then null else run_blocked end, \
+           account = case when $19 then $20 else account end \
          where id = $1",
     )
     .bind(a.id)
@@ -684,6 +711,8 @@ async fn update_assistant(
     .bind(req.class_rules.as_ref().map(|r| serde_json::to_value(r).unwrap_or_default()))
     .bind(req.tool_rules.as_ref().map(|r| serde_json::to_value(r).unwrap_or_default()))
     .bind(models_changed)
+    .bind(account.is_some())
+    .bind(account.flatten())
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -897,7 +926,7 @@ pub(super) async fn notices(
 ) -> Result<Vec<Notice>, ApiError> {
     let mut conn = db(state)?.read().await?;
     let rows = sqlx::query(
-        "select id, kind, urgency, title, body, links, run_thread_id, created_at, read_at, feedback \
+        "select id, kind, urgency, title, body, links, memory, run_thread_id, created_at, read_at, feedback \
          from assistant.outbox where assistant_id = $1 order by created_at desc limit $2",
     )
     .bind(assistant)
@@ -921,6 +950,7 @@ pub(super) async fn notices(
             title: r.get("title"),
             body: r.get("body"),
             links: serde_json::from_value(r.get("links")).unwrap_or_default(),
+            memory: r.get("memory"),
             run: r.get("run_thread_id"),
             created_at: r.get("created_at"),
             read_at: r.get("read_at"),
@@ -1000,6 +1030,29 @@ async fn notify(
     if req.body.len() > 4000 {
         return Err(bad("body: at most 4000 bytes"));
     }
+    let mut memory: Vec<String> = Vec::new();
+    for m in &req.memory {
+        let m = m.trim().trim_start_matches("memory:").to_owned();
+        if !memory.contains(&m) {
+            memory.push(m);
+        }
+    }
+    if memory.len() > 10 {
+        return Err(bad("memory: at most 10 files"));
+    }
+    if !memory.is_empty() {
+        let mut conn = db(&state)?.read().await?;
+        let known: Vec<String> = sqlx::query_scalar(
+            "select path from assistant.memory where assistant_id = $1 and path = any($2)",
+        )
+        .bind(a.id)
+        .bind(&memory)
+        .fetch_all(&mut *conn)
+        .await?;
+        if let Some(m) = memory.iter().find(|m| !known.contains(m)) {
+            return Err(bad(format!("memory: no file {m} (memory_list lists them)")));
+        }
+    }
     let key = headers
         .get(IDEMPOTENCY_KEY)
         .and_then(|v| v.to_str().ok())
@@ -1040,8 +1093,8 @@ async fn notify(
     }
     let id = Uuid::now_v7();
     sqlx::query(
-        "insert into assistant.outbox (id, assistant_id, run_thread_id, kind, urgency, title, body, links, dedupe_key) \
-         values ($1, $2, $3, 'message', $4, $5, $6, $7, $8)",
+        "insert into assistant.outbox (id, assistant_id, run_thread_id, kind, urgency, title, body, links, dedupe_key, memory) \
+         values ($1, $2, $3, 'message', $4, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(a.id)
@@ -1051,6 +1104,7 @@ async fn notify(
     .bind(req.body.trim())
     .bind(serde_json::to_value(&req.links).unwrap_or_default())
     .bind(&key)
+    .bind(&memory)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1060,6 +1114,54 @@ async fn notify(
         StatusCode::CREATED,
         Json(n.into_iter().next().expect("just sent")),
     ))
+}
+
+/// The account its person pinned (§6.8) for the assistant whose home thread
+/// is `home`.
+pub(super) async fn pin_of_home(db: &anastro_db::Db, home: Uuid) -> Result<Option<Uuid>, ApiError> {
+    let mut conn = db.read().await?;
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(
+        "select account from assistant.assistants where home_thread_id = $1",
+    )
+    .bind(home)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten())
+}
+
+/// The pinned account of `user`'s assistant in `project`'s org.
+pub(super) async fn pin_of_person(
+    db: &anastro_db::Db,
+    user: Uuid,
+    project: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    let mut conn = db.read().await?;
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(
+        "select a.account from assistant.assistants a join auth.projects p on p.org_id = a.org_id \
+         where a.user_id = $1 and p.id = $2",
+    )
+    .bind(user)
+    .bind(project)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten())
+}
+
+/// The pinned account of the assistant `thread` (its home thread or a run) is of.
+pub(super) async fn pin_of_thread(
+    db: &anastro_db::Db,
+    thread: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    let mut conn = db.read().await?;
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(
+        "select a.account from assistant.assistants a join threads.threads t \
+           on a.home_thread_id = t.id or (t.kind = 'assistant_run' and a.home_thread_id = t.spawned_by) \
+         where t.id = $1",
+    )
+    .bind(thread)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten())
 }
 
 fn urgency_name(u: Urgency) -> &'static str {
@@ -2918,7 +3020,7 @@ pub async fn start_runs(state: &AppState) -> Result<(), ApiError> {
             _ => a.run_model.clone().or(a.model.clone()),
         };
         if let (Some(inf), Some(m)) = (state.inference.as_ref(), model.as_deref())
-            && super::inference::serving(inf, db(state)?, a.org_id, Some(m))
+            && super::inference::serving_pinned(inf, db(state)?, a.org_id, Some(m), a.account)
                 .await?
                 .is_none_or(|s| s.model != m)
         {

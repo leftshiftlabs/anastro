@@ -1200,6 +1200,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("uncordon_host:cluster:operator")
 permit (principal in Role::"cluster:operator", action == Action::"uncordon_host", resource);
 
+@id("undo_assistant_review:authenticated")
+permit (principal, action == Action::"undo_assistant_review", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("undo_clear:project:editor")
 permit (principal, action == Action::"undo_clear", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

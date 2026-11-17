@@ -1413,6 +1413,60 @@
         ]
       }
     },
+    "/v1/assistant/reviews/{id}/undo": {
+      "post": {
+        "tags": [
+          "assistant"
+        ],
+        "summary": "Undo what auto-review let through, where it can be undone: a thread it\nstarted is archived, which stops its work (§6.3).",
+        "operationId": "undo_assistant_review",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Your assistant in this org; a thread token's own assistant without it.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/assistant/runs": {
       "get": {
         "tags": [
@@ -16254,6 +16308,14 @@
           "created_at"
         ],
         "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The inference account its chat, runs and reviews use, when several of\nthe org's serve their models; the org's choice when unset."
+          },
           "active_run": {
             "type": [
               "string",
@@ -18904,12 +18966,26 @@
           "class": {
             "$ref": "#/components/schemas/ActionClass"
           },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "reason": {
             "type": [
               "string",
               "null"
             ],
             "description": "The reviewer's, or why it asks."
+          },
+          "review": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The reviewer's verdict, when it gave one."
           },
           "reviewed": {
             "type": "boolean",
@@ -18931,6 +19007,13 @@
         "properties": {
           "args": {
             "type": "object"
+          },
+          "call": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The call (`<thread>/<task>`), as its idempotency key names it."
           },
           "class": {
             "oneOf": [
@@ -21681,6 +21764,7 @@
           "title",
           "body",
           "links",
+          "memory",
           "created_at"
         ],
         "properties": {
@@ -21713,6 +21797,13 @@
             "items": {
               "$ref": "#/components/schemas/NoticeLink"
             }
+          },
+          "memory": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The memory files it relied on."
           },
           "read_at": {
             "type": [
@@ -21800,6 +21891,13 @@
             "items": {
               "$ref": "#/components/schemas/NoticeLink"
             }
+          },
+          "memory": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The memory files it relies on, so its person can check them."
           },
           "title": {
             "type": "string",
@@ -23451,6 +23549,7 @@
           "summary",
           "verdict",
           "reason",
+          "undoable",
           "created_at"
         ],
         "properties": {
@@ -23490,6 +23589,17 @@
           },
           "tool": {
             "type": "string"
+          },
+          "undoable": {
+            "type": "boolean",
+            "description": "Whether what it let through can be undone (a thread it started)."
+          },
+          "undone_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           },
           "verdict": {
             "type": "string",
@@ -25536,6 +25646,13 @@
         "type": "object",
         "description": "What `PATCH /v1/assistant` changes; what's left out stays as it is.",
         "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An account ID; empty to clear."
+          },
           "batch_window_secs": {
             "type": [
               "integer",

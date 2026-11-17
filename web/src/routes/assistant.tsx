@@ -18,7 +18,7 @@ import {
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { createContext, type KeyboardEvent, type ReactNode, useCallback, useContext, useEffect, useId, useRef, useState } from "react";
 import { ApiError, api, call, errorMessage } from "@/api/client";
 import type { components } from "@/api/cluster";
 import { threadQuery } from "@/api/queries";
@@ -323,9 +323,13 @@ function TabList<T extends string>({
   );
 }
 
+/** Open one of its memory files in the Memory tab: what a notice says it relied on (§5.5). */
+const OpenMemory = createContext<((path: string) => void) | undefined>(undefined);
+
 function Home({ org, assistant }: { org: string; assistant: Assistant }) {
   const qc = useQueryClient();
   const [tab, setTab] = useState<Tab>("activity");
+  const [memoryFile, setMemoryFile] = useState<{ path: string }>();
   // On a narrow screen one thing at a time: the chat, or one of the panel's tabs.
   const [view, setView] = useState<View>("chat");
   const idBase = useId();
@@ -346,62 +350,90 @@ function Home({ org, assistant }: { org: string; assistant: Assistant }) {
     setView(v);
     if (v !== "chat") setTab(v);
   };
+  const openMemory = useCallback((path: string) => {
+    setMemoryFile({ path });
+    setView("memory");
+    setTab("memory");
+  }, []);
   const chat = {
     intro: <Welcome threadId={home ?? ""} />,
     after: <ChatNotices org={org} onOpen={() => pick("activity")} />,
     header: <StatusBadge assistant={assistant} className="lg:hidden" />,
   };
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <TabList
-        label="Assistant"
-        idBase={`${idBase}-narrow`}
-        tabs={[["chat", "Chat"], ...TABS] as const}
-        value={view}
-        onChange={pick}
-        badge={badge}
-        className="border-b px-2 py-1.5 lg:hidden"
-      />
-      <div className="flex min-h-0 flex-1">
-        <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", view !== "chat" && "max-lg:hidden")}>
-          {home && homeProject ? (
-            <ThreadView key={home} projectId={homeProject} threadId={home} assistant={chat} />
-          ) : (
-            <div className="m-auto max-w-sm space-y-3 p-6 text-center">
-              <p className="text-muted-foreground">Its chat is gone: the project that held it was deleted. Its memory and timers are still here.</p>
-              <Button onClick={() => restart.mutate()} disabled={restart.isPending}>
-                Start a new chat
-              </Button>
+    <OpenMemory.Provider value={openMemory}>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <TabList
+          label="Assistant"
+          idBase={`${idBase}-narrow`}
+          tabs={[["chat", "Chat"], ...TABS] as const}
+          value={view}
+          onChange={pick}
+          badge={badge}
+          className="border-b px-2 py-1.5 lg:hidden"
+        />
+        <div className="flex min-h-0 flex-1">
+          <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", view !== "chat" && "max-lg:hidden")}>
+            {home && homeProject ? (
+              <ThreadView key={home} projectId={homeProject} threadId={home} assistant={chat} />
+            ) : (
+              <div className="m-auto max-w-sm space-y-3 p-6 text-center">
+                <p className="text-muted-foreground">Its chat is gone: the project that held it was deleted. Its memory and timers are still here.</p>
+                <Button onClick={() => restart.mutate()} disabled={restart.isPending}>
+                  Start a new chat
+                </Button>
+              </div>
+            )}
+          </div>
+          <aside className={cn("flex w-[24rem] shrink-0 flex-col border-l max-lg:w-full max-lg:border-l-0", view === "chat" && "max-lg:hidden")} aria-label="Assistant">
+            <div className="flex items-center gap-2 border-b px-3 py-2 max-lg:hidden">
+              <BotIcon className="size-4" />
+              <span className="font-medium">Assistant</span>
+              <StatusBadge assistant={assistant} />
+              <div className="ml-auto flex items-center gap-1">
+                <WakeButton org={org} assistant={assistant} />
+                <SettingsLink />
+              </div>
             </div>
-          )}
+            <div className="flex items-center gap-2 border-b px-3 py-2 lg:hidden">
+              <NavToggle />
+              <StatusBadge assistant={assistant} />
+              <div className="ml-auto flex items-center gap-1">
+                <WakeButton org={org} assistant={assistant} />
+                <SettingsLink />
+              </div>
+            </div>
+            <TabList label="Assistant panel" idBase={idBase} tabs={TABS} value={tab} onChange={pick} badge={badge} className="border-b px-2 py-1.5 max-lg:hidden" />
+            <div role="tabpanel" id={`${idBase}-panel-${tab}`} aria-labelledby={`${idBase}-tab-${tab}`} className="min-h-0 flex-1 overflow-y-auto p-3">
+              {tab === "activity" && <Activity org={org} />}
+              {tab === "memory" && <Memory org={org} focus={memoryFile} />}
+              {tab === "timers" && <Timers org={org} assistant={assistant} />}
+            </div>
+          </aside>
         </div>
-        <aside className={cn("flex w-[24rem] shrink-0 flex-col border-l max-lg:w-full max-lg:border-l-0", view === "chat" && "max-lg:hidden")} aria-label="Assistant">
-          <div className="flex items-center gap-2 border-b px-3 py-2 max-lg:hidden">
-            <BotIcon className="size-4" />
-            <span className="font-medium">Assistant</span>
-            <StatusBadge assistant={assistant} />
-            <div className="ml-auto flex items-center gap-1">
-              <WakeButton org={org} assistant={assistant} />
-              <SettingsLink />
-            </div>
-          </div>
-          <div className="flex items-center gap-2 border-b px-3 py-2 lg:hidden">
-            <NavToggle />
-            <StatusBadge assistant={assistant} />
-            <div className="ml-auto flex items-center gap-1">
-              <WakeButton org={org} assistant={assistant} />
-              <SettingsLink />
-            </div>
-          </div>
-          <TabList label="Assistant panel" idBase={idBase} tabs={TABS} value={tab} onChange={pick} badge={badge} className="border-b px-2 py-1.5 max-lg:hidden" />
-          <div role="tabpanel" id={`${idBase}-panel-${tab}`} aria-labelledby={`${idBase}-tab-${tab}`} className="min-h-0 flex-1 overflow-y-auto p-3">
-            {tab === "activity" && <Activity org={org} />}
-            {tab === "memory" && <Memory org={org} />}
-            {tab === "timers" && <Timers org={org} assistant={assistant} />}
-          </div>
-        </aside>
       </div>
-    </div>
+    </OpenMemory.Provider>
+  );
+}
+
+/** The memory a notice says it relied on, each opening in the Memory tab. */
+function ReliedOn({ paths }: { paths: string[] }) {
+  const open = useContext(OpenMemory);
+  return (
+    <p className="mt-1.5 flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground">
+      <span>From its memory:</span>
+      {paths.map((p) =>
+        open ? (
+          <button key={p} type="button" className="font-mono text-foreground underline-offset-4 hover:underline" onClick={() => open(p)}>
+            {p}
+          </button>
+        ) : (
+          <span key={p} className="font-mono">
+            {p}
+          </span>
+        ),
+      )}
+    </p>
   );
 }
 
@@ -954,6 +986,7 @@ function NoticeCard({ org, notice: n, compact }: { org: string; notice: Notice; 
       ) : (
         n.kind !== "message" && subject && <Pending threadId={subject.id} onResolved={resolve} />
       )}
+      {!compact && n.memory.length > 0 && <ReliedOn paths={n.memory} />}
       {!compact && (n.links.length > 0 || n.run) && (
         <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs">
           {n.links
@@ -1135,10 +1168,13 @@ const GROUPS: [string, (p: string) => boolean][] = [
 const fileLabel = (path: string) =>
   path === "instructions.md" ? "Your instructions" : path === "user.md" ? "About you" : path.replace(/^(tasks|notes)\//, "").replace(/\.md$/, "").replace(/-/g, " ");
 
-function Memory({ org }: { org: string }) {
+function Memory({ org, focus }: { org: string; focus?: { path: string } }) {
   const qc = useQueryClient();
   const list = useQuery(memoryQuery(org));
-  const [open, setOpen] = useState<string>();
+  const [open, setOpen] = useState<string | undefined>(focus?.path);
+  useEffect(() => {
+    if (focus) setOpen(focus.path);
+  }, [focus]);
   const [name, setName] = useState("");
   const { look, changed } = useSeenVersions(org, list.data);
   const files = list.data ?? [];

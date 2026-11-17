@@ -31,6 +31,7 @@ const assistant: Assistant = {
   run_effort: null,
   run_fast: false,
   review_model: null,
+  account: null,
   working_hours: "09:00-18:00",
   working_days: "weekdays",
   quiet_hours: null,
@@ -49,6 +50,7 @@ const notice = (over: Partial<Notice>): Notice => ({
   title: "A notice",
   body: "",
   links: [],
+  memory: [],
   run: null,
   created_at: new Date().toISOString(),
   read_at: null,
@@ -321,11 +323,17 @@ test("its settings set hours, rules and the budget", async () => {
       { id: "ck", kind: "schedule", name: "checkin", every: "every 4h", note: "x", next_fire_at: new Date().toISOString(), created_by: "user", enabled: false },
     ],
     "GET /v1/assistant/reviews": { counts: { approved: 3, denied: 1, escalated: 2, overruled: 1, flagged: 0 }, recent: [
-      { id: "rv1", thread: "r1", tool: "thread_send", summary: "Message Bob's thread", verdict: "approve", reason: "you asked", model: "m", outcome: null, created_at: new Date().toISOString() },
+      { id: "rv1", thread: "r1", tool: "thread_send", summary: "Message Bob's thread", verdict: "approve", reason: "you asked", model: "m", outcome: null, undoable: false, undone_at: null, created_at: new Date().toISOString() },
+      { id: "rv2", thread: "r1", tool: "thread_start", summary: "Start a thread", verdict: "approve", reason: "you asked", model: "m", outcome: "flagged", undoable: true, undone_at: null, created_at: new Date().toISOString() },
     ] },
+    "GET /v1/inference/accounts": [
+      { id: "acc1", label: "Work Claude", kind: "claude-code", status: "active" },
+      { id: "acc2", label: "Personal Codex", kind: "codex-oauth", status: "active" },
+    ],
     "PATCH /v1/assistant": (c: { body: unknown }) => (current = { ...current, ...(c.body as object) }),
     "PATCH /v1/assistant/timers/:id": {},
     "POST /v1/assistant/reviews/:id/flag": undefined,
+    "POST /v1/assistant/reviews/:id/undo": undefined,
   });
   renderApp("/settings/assistant");
   fireEvent.click(await screen.findByRole("switch", { name: "Quiet hours" }));
@@ -342,4 +350,54 @@ test("its settings set hours, rules and the budget", async () => {
   expect(screen.getByText(/3 approved, 1 stopped, 2 asked you/)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Shouldn't have" }));
   await waitFor(() => expect(api.find("POST", "/v1/assistant/reviews/rv1/flag")).toHaveLength(1));
+  // A thread a review let it start can be undone; and with two accounts, one can be pinned.
+  fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+  await waitFor(() => expect(api.find("POST", "/v1/assistant/reviews/rv2/undo")).toHaveLength(1));
+  fireEvent.change(await screen.findByRole("combobox", { name: "Inference account" }), { target: { value: "acc2" } });
+  await waitFor(() => expect(api.find("PATCH", "/v1/assistant").at(-1)?.body).toEqual({ account: "acc2" }));
+});
+
+test("a notice says which memory it relied on, and what a review let through shows beside the call, with Undo", async () => {
+  const api = fakeApi({
+    ...signedIn,
+    ...home,
+    "GET /v1/threads/:id/entries": (_: unknown, p: Record<string, string>) =>
+      p.id === "home"
+        ? {
+            entries: [
+              { id: 5, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "Started it." }] }] },
+              { id: 4, kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: "c1", toolName: "thread_start", content: [{ type: "text", text: "started" }] }] },
+              { id: 3, kind: "anastro.auto-review", data: { review: "rv9", callId: "c1", tool: "thread_start", verdict: "approve", reason: "you asked for it", model: "small" } },
+              {
+                id: 2,
+                kind: "pi.assistant",
+                model: [{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "thread_start", arguments: { project: "p1", title: "Bump deps", message: "bump" } }] }],
+              },
+              { id: 1, kind: "pi.user", model: [{ role: "user", content: "start a thread to bump deps" }] },
+            ].map((entry) => ({ conversation_id: 1, entry })),
+            next_before: null,
+          }
+        : { entries: [] },
+    "GET /v1/assistant": assistant,
+    "GET /v1/assistant/notices": [notice({ id: "n5", title: "Your on-call week starts Monday", memory: ["user.md"] })],
+    "GET /v1/assistant/runs": [],
+    "GET /v1/assistant/reviews": { counts: { approved: 1, denied: 0, escalated: 0, overruled: 0, flagged: 0 }, recent: [
+      { id: "rv9", thread: "home", tool: "thread_start", summary: "Start a thread", verdict: "approve", reason: "you asked for it", model: "small", outcome: null, undoable: true, undone_at: null, created_at: new Date().toISOString() },
+    ] },
+    "POST /v1/assistant/reviews/:id/undo": undefined,
+    "GET /v1/assistant/memory": [{ path: "user.md", summary: "Frank: backend, on call Fridays", bytes: 31, version: 2, updated_at: "2026-01-01T00:00:00Z" }],
+    "GET /v1/assistant/memory/file": { path: "user.md", content: "# Frank\non call from Monday", version: 2, updated_by: "thread:r1", updated_at: "2026-01-01T00:00:00Z" },
+  });
+  renderApp("/assistant");
+  // The finished turn folds its work, the reviewed call with it.
+  fireEvent.click(await screen.findByRole("button", { name: /Worked/ }));
+  const mark = await screen.findByText("Approved by review");
+  expect(mark).toHaveAttribute("title", "you asked for it · Reviewed by small");
+  fireEvent.click(screen.getAllByRole("button", { name: "Undo" }).at(-1)!);
+  await waitFor(() => expect(api.find("POST", "/v1/assistant/reviews/rv9/undo")).toHaveLength(1));
+
+  const panel = await screen.findByRole("tabpanel");
+  expect(await within(panel).findByText("From its memory:")).toBeInTheDocument();
+  fireEvent.click(within(panel).getByRole("button", { name: "user.md" }));
+  expect(await screen.findByRole("textbox", { name: "About you" })).toHaveValue("# Frank\non call from Monday");
 });

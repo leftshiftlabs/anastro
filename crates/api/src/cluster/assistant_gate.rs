@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use time::OffsetDateTime;
+
 use anastro_api_types::Problem;
 use anastro_api_types::assistant::{
     ActionClass, Gate, GateRequest, GateVerdict, Review, ReviewCounts, Reviews, Rule,
@@ -30,6 +32,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(gate_call))
         .routes(routes!(list_reviews))
         .routes(routes!(flag_review))
+        .routes(routes!(undo_review))
 }
 
 /// The defaults of §6.3, in the home thread.
@@ -235,6 +238,8 @@ async fn gate_call(
             class,
             reason: None,
             reviewed: false,
+            review: None,
+            model: None,
         },
         Rule::Ask => Gate {
             verdict: GateVerdict::Ask,
@@ -244,15 +249,18 @@ async fn gate_call(
                 _ => format!("your rule for {} actions is to ask", class_name(class)),
             }),
             reviewed: false,
+            review: None,
+            model: None,
         },
         Rule::Review => {
             let (verdict, reason, model) = review(&state, &a, thread, &req, grant.as_ref()).await;
             let mut conn = db(&state)?.write().await?;
+            let id = Uuid::now_v7();
             sqlx::query(
-                "insert into assistant.reviews (id, assistant_id, thread_id, tool, summary, verdict, reason, model) \
-                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
+                "insert into assistant.reviews (id, assistant_id, thread_id, tool, summary, verdict, reason, model, call) \
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             )
-            .bind(Uuid::now_v7())
+            .bind(id)
             .bind(a.id)
             .bind(thread)
             .bind(&req.tool)
@@ -260,26 +268,34 @@ async fn gate_call(
             .bind(verdict)
             .bind(&reason)
             .bind(&model)
+            .bind(&req.call)
             .execute(&mut *conn)
             .await?;
+            let review = Some(id);
             match verdict {
                 "approve" => Gate {
                     verdict: GateVerdict::Act,
                     class,
                     reason: Some(reason),
                     reviewed: true,
+                    review,
+                    model: model.clone(),
                 },
                 "deny" => Gate {
                     verdict: GateVerdict::Deny,
                     class,
                     reason: Some(reason),
                     reviewed: true,
+                    review,
+                    model: model.clone(),
                 },
                 _ => Gate {
                     verdict: GateVerdict::Ask,
                     class,
                     reason: Some(format!("The reviewer wasn't sure: {reason}")),
                     reviewed: true,
+                    review,
+                    model: model.clone(),
                 },
             }
         }
@@ -358,6 +374,7 @@ async fn review(
         db,
         on,
         a.review_model.as_deref(),
+        a.account,
         REVIEW_PROMPT,
         &prompt,
         400,
@@ -452,8 +469,10 @@ async fn list_reviews(
     .fetch_one(&mut *conn)
     .await?;
     let rows = sqlx::query(
-        "select id, thread_id, tool, summary, verdict, reason, model, outcome, created_at \
-         from assistant.reviews where assistant_id = $1 order by created_at desc limit 30",
+        "select r.id, r.thread_id, r.tool, r.summary, r.verdict, r.reason, r.model, r.outcome, r.created_at, \
+           r.undone_at, (r.verdict = 'approve' and exists (select from assistant.started_threads s \
+             where s.assistant_id = r.assistant_id and s.call = r.call)) as undoable \
+         from assistant.reviews r where r.assistant_id = $1 order by r.created_at desc limit 30",
     )
     .bind(a.id)
     .fetch_all(&mut *conn)
@@ -477,6 +496,8 @@ async fn list_reviews(
                 reason: r.get("reason"),
                 model: r.get("model"),
                 outcome: r.get("outcome"),
+                undoable: r.get("undoable"),
+                undone_at: r.get("undone_at"),
                 created_at: r.get("created_at"),
             })
             .collect(),
@@ -525,6 +546,63 @@ async fn flag_review(
         json!({ "notice": format!("the action \"{summary}\""), "feedback": "not_useful",
         "note": "you shouldn't have done that without asking" }),
     )
+    .execute(&mut *conn)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Undo what auto-review let through, where it can be undone: a thread it
+/// started is archived, which stops its work (§6.3).
+#[utoipa::path(
+    post, path = "/v1/assistant/reviews/{id}/undo", tag = "assistant", operation_id = "undo_assistant_review",
+    extensions(("x-roles" = json!(["authenticated"]))),
+    params(("id" = Uuid, Path), OrgQuery),
+    responses((status = 204), (status = 404, body = Problem), (status = 409, body = Problem))
+)]
+async fn undo_review(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<OrgQuery>,
+) -> Result<StatusCode, ApiError> {
+    let user = person_of(&principal)?;
+    let (a, _) = resolve(&state, &principal, q.org).await?;
+    let found: Option<(Option<OffsetDateTime>, Option<Uuid>)> = {
+        let mut conn = db(&state)?.read().await?;
+        sqlx::query_as(
+            "select r.undone_at, s.thread_id from assistant.reviews r \
+             left join assistant.started_threads s on s.assistant_id = r.assistant_id and s.call = r.call \
+             where r.assistant_id = $1 and r.id = $2 and r.verdict = 'approve'",
+        )
+        .bind(a.id)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+    };
+    let Some((undone, started)) = found else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no such approval by review",
+        ));
+    };
+    if undone.is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let Some(started) = started else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "that can't be undone: only a thread it started can be",
+        ));
+    };
+    threads::archive_as(&state, started, user).await?;
+    let mut conn = db(&state)?.write().await?;
+    sqlx::query(
+        "update assistant.reviews set undone_at = now(), undone_by = $3 \
+         where assistant_id = $1 and id = $2 and undone_at is null",
+    )
+    .bind(a.id)
+    .bind(id)
+    .bind(format!("user:{user}"))
     .execute(&mut *conn)
     .await?;
     Ok(StatusCode::NO_CONTENT)

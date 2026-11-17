@@ -377,6 +377,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/assistant/reviews/{id}/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Undo what auto-review let through, where it can be undone: a thread it
+         *     started is archived, which stops its work (§6.3).
+         */
+        post: operations["undo_assistant_review"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/assistant/runs": {
         parameters: {
             query?: never;
@@ -4359,6 +4379,12 @@ export interface components {
         Assistant: {
             /**
              * Format: uuid
+             * @description The inference account its chat, runs and reviews use, when several of
+             *     the org's serve their models; the org's choice when unset.
+             */
+            account?: string | null;
+            /**
+             * Format: uuid
              * @description The run at work, if any.
              */
             active_run?: string | null;
@@ -5347,8 +5373,14 @@ export interface components {
         };
         Gate: {
             class: components["schemas"]["ActionClass"];
+            model?: string | null;
             /** @description The reviewer's, or why it asks. */
             reason?: string | null;
+            /**
+             * Format: uuid
+             * @description The reviewer's verdict, when it gave one.
+             */
+            review?: string | null;
             /** @description Whether the reviewer approved it. */
             reviewed: boolean;
             verdict: components["schemas"]["GateVerdict"];
@@ -5356,6 +5388,8 @@ export interface components {
         /** @description What a tool call of the assistant's may do, and why (§6.3, §6.4). */
         GateRequest: {
             args: Record<string, never>;
+            /** @description The call (`<thread>/<task>`), as its idempotency key names it. */
+            call?: string | null;
             class?: components["schemas"]["ActionClass"] | null;
             /** @description Its description, for the reviewer. */
             description?: string;
@@ -6350,6 +6384,8 @@ export interface components {
             id: string;
             kind: components["schemas"]["NoticeKind"];
             links: components["schemas"]["NoticeLink"][];
+            /** @description The memory files it relied on. */
+            memory: string[];
             /** Format: date-time */
             read_at?: string | null;
             /**
@@ -6376,6 +6412,8 @@ export interface components {
         Notify: {
             body?: string;
             links?: components["schemas"]["NoticeLink"][];
+            /** @description The memory files it relies on, so its person can check them. */
+            memory?: string[];
             /** @description One line. */
             title: string;
             urgency: components["schemas"]["Urgency"];
@@ -6946,6 +6984,10 @@ export interface components {
             /** Format: uuid */
             thread?: string | null;
             tool: string;
+            /** @description Whether what it let through can be undone (a thread it started). */
+            undoable: boolean;
+            /** Format: date-time */
+            undone_at?: string | null;
             /** @description `approve`, `deny` or `escalate`. */
             verdict: string;
         };
@@ -7676,6 +7718,8 @@ export interface components {
         };
         /** @description What `PATCH /v1/assistant` changes; what's left out stays as it is. */
         UpdateAssistant: {
+            /** @description An account ID; empty to clear. */
+            account?: string | null;
             /** Format: int64 */
             batch_window_secs?: number | null;
             /** @description The whole map: a class's rule, `destructive` never `act`. */
@@ -8971,6 +9015,44 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    undo_assistant_review: {
+        parameters: {
+            query?: {
+                /** @description Your assistant in this org; a thread token's own assistant without it. */
+                org?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -77,6 +77,9 @@ pub struct Assistant {
     pub run_fast: bool,
     /// Auto-review's model; the org's default when unset.
     pub review_model: Option<String>,
+    /// The inference account its chat, runs and reviews use, when several of
+    /// the org's serve their models; the org's choice when unset.
+    pub account: Option<Uuid>,
     /// `HH:MM-HH:MM` in its timezone: when connector check-ins run.
     pub working_hours: String,
     /// `weekdays` or `daily`.
@@ -143,6 +146,8 @@ pub struct UpdateAssistant {
     pub run_fast: Option<bool>,
     /// Empty to clear.
     pub review_model: Option<String>,
+    /// An account ID; empty to clear.
+    pub account: Option<String>,
     pub working_hours: Option<String>,
     pub working_days: Option<String>,
     /// Empty to clear.
@@ -188,6 +193,8 @@ pub struct Notice {
     pub title: String,
     pub body: String,
     pub links: Vec<NoticeLink>,
+    /// The memory files it relied on.
+    pub memory: Vec<String>,
     /// The run that sent it.
     pub run: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
@@ -220,6 +227,9 @@ pub struct Notify {
     pub urgency: Urgency,
     #[serde(default)]
     pub links: Vec<NoticeLink>,
+    /// The memory files it relies on, so its person can check them.
+    #[serde(default)]
+    pub memory: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -519,6 +529,9 @@ pub struct GateRequest {
     pub destructive: bool,
     /// Not an MCP tool but one of the assistant's own: its class.
     pub class: Option<ActionClass>,
+    /// The call (`<thread>/<task>`), as its idempotency key names it.
+    #[serde(default)]
+    pub call: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -540,6 +553,9 @@ pub struct Gate {
     pub reason: Option<String>,
     /// Whether the reviewer approved it.
     pub reviewed: bool,
+    /// The reviewer's verdict, when it gave one.
+    pub review: Option<Uuid>,
+    pub model: Option<String>,
 }
 
 /// One of auto-review's verdicts.
@@ -555,6 +571,10 @@ pub struct Review {
     pub model: Option<String>,
     /// `overruled` or `flagged`, if the person disagreed.
     pub outcome: Option<String>,
+    /// Whether what it let through can be undone (a thread it started).
+    pub undoable: bool,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub undone_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }

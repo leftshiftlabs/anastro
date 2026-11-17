@@ -47,7 +47,7 @@ import remarkGfm from "remark-gfm";
 import type { Approval, Question } from "@/api/types";
 import type { PageKey } from "@/lib/composer";
 import type { TurnChange } from "@/lib/diff-scopes";
-import { type ActivityData, activityLabel, type AttachedFile, bashDetails, type Handoff, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
+import { type ActivityData, activityLabel, type AttachedFile, type AutoReviewData, bashDetails, type Handoff, type QuestionData, type Steer, type TodosData, type ToolCall } from "@/lib/entries";
 import { progress } from "@/lib/plans";
 import { clearFind, FIND_FOLD, FIND_TEXT, findRanges, foldsHiding, paintFind, scrollToRange } from "@/lib/find";
 import { formatDuration, fullStamp, stamp, upcoming } from "@/lib/format";
@@ -94,6 +94,9 @@ export type EntryActions = {
   runInTerminal?(command: string): void;
   /** A link that opens a new thread with this prompt in its composer, if it can carry it (T3 Code's Copy prompt link). */
   promptLink?(text: string): string | null;
+  /** In an assistant's thread: whether what auto-review let through can be undone, or was. */
+  review?(id: string): { undoable: boolean; undone: boolean } | undefined;
+  undoReview?(id: string): void;
 };
 
 type Props = EntryActions & {
@@ -1092,6 +1095,7 @@ function WorkEntryRow({ entry, live, actions }: { entry: WorkEntry; live: boolea
             </Button>
           )}
           {bad && !bash && <XIcon className="size-3 text-tool-error-icon" aria-label="failed" />}
+          {call.review && <ReviewMark review={call.review} actions={actions} />}
           <RowStamp at={call.at} />
         </span>
       }
@@ -1102,6 +1106,36 @@ function WorkEntryRow({ entry, live, actions }: { entry: WorkEntry; live: boolea
         </WorkLogDetails>
       )}
     </WorkLogRow>
+  );
+}
+
+/** What auto-review decided about an assistant's call (§6.3), and Undo where what it let through can be undone. */
+function ReviewMark({ review, actions }: { review: AutoReviewData; actions: EntryActions }) {
+  const state = actions.review?.(review.review);
+  const why = [review.reason, review.model && `Reviewed by ${review.model}`].filter(Boolean).join(" · ");
+  return (
+    <>
+      <span title={why || undefined} className={cn(review.verdict === "deny" && "text-destructive-foreground")}>
+        {review.verdict === "approve" ? "Approved by review" : "Stopped by review"}
+      </span>
+      {state?.undone ? (
+        <span>Undone</span>
+      ) : (
+        state?.undoable &&
+        actions.undoReview && (
+          <Button
+            variant="ghost-muted"
+            size="micro"
+            onClick={(e) => {
+              e.stopPropagation();
+              actions.undoReview?.(review.review);
+            }}
+          >
+            <Undo2Icon /> Undo
+          </Button>
+        )
+      )}
+    </>
   );
 }
 

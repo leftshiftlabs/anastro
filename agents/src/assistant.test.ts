@@ -56,7 +56,7 @@ describe("assistantPrompt", () => {
       index: [{ path: "tasks/auth.md", summary: "Auth refactor", bytes: 40, version: 2, updated_at: "2026-11-15T10:00:00Z" }],
       notices: [
         {
-          id: "n1", kind: "message", urgency: "normal", title: "Bump deps failed", body: "", links: [], run: null,
+          id: "n1", kind: "message", urgency: "normal", title: "Bump deps failed", body: "", links: [], memory: [], run: null,
           created_at: "2026-11-15T09:00:00Z", read_at: null, feedback: "not_useful",
         },
       ],
@@ -101,5 +101,24 @@ describe("the assistant's gate", () => {
     const r = await gate(d, info, {} as never, {} as never, call);
     expect(r?.isError).toBe(true);
     expect(JSON.stringify(r)).toContain("they didn't ask for this");
+  });
+
+  it("puts what the reviewer approved in the log beside the call, and names the call to apid", async () => {
+    const { d, asked } = withVerdict({ verdict: "act", class: "outward", reason: "they asked for it", reviewed: true, review: "r1", model: "small" });
+    const entries: unknown[] = [];
+    const api = {
+      conversationId: "c1",
+      callId: "call-7",
+      taskId: "task-3",
+      commit: async (fn: (tx: unknown) => Promise<void>) => fn({ appendEntry: async (_c: string, e: unknown) => void entries.push(e) }),
+    };
+    expect(await gate(d, info, api as never, {} as never, call)).toBeUndefined();
+    expect(asked[0]).toEqual(["/v1/assistant/gate", expect.objectContaining({ call: "t1/task-3" })]);
+    expect(entries).toEqual([
+      {
+        kind: "anastro.auto-review",
+        data: { review: "r1", callId: "call-7", tool: "thread_send", verdict: "approve", reason: "they asked for it", model: "small" },
+      },
+    ]);
   });
 });

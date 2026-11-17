@@ -548,6 +548,40 @@ pub(crate) async fn serving(
     Ok(None)
 }
 
+/// `serving`, on the one account `pin` when given: `model` if it lists it
+/// (its first without one), else none. It never falls back to another.
+pub(crate) async fn serving_pinned(
+    inf: &Inference,
+    db: &Db,
+    org: Uuid,
+    model: Option<&str>,
+    pin: Option<Uuid>,
+) -> Result<Option<Serving>, sqlx::Error> {
+    let Some(pin) = pin else {
+        return serving(inf, db, org, model).await;
+    };
+    let accounts = store::list_accounts(db, &[org]).await?;
+    let Some(a) = accounts.iter().find(|a| a.id == pin) else {
+        return Ok(None);
+    };
+    let listed = match models_of(inf, db, a).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(account = %a.id, error = %e, "listing models");
+            return Ok(None);
+        }
+    };
+    let found = match model {
+        Some(m) => listed.iter().find(|(id, _)| id == m),
+        None => listed.first(),
+    };
+    Ok(found.map(|(id, _)| Serving {
+        account: a.id,
+        dialect: dialect_of(a),
+        model: id.clone(),
+    }))
+}
+
 /// The endpoint an account takes as it is: Responses for OpenAI's own API,
 /// Chat Completions for the OpenAI-compatible ones a base URL names.
 fn dialect_of(a: &Account) -> Dialect {
@@ -1045,26 +1079,31 @@ pub(crate) async fn sample(
     prompt: &str,
     max_tokens: u64,
 ) -> Result<(String, String), Refused> {
-    sample_with(inf, db, on, None, system, prompt, max_tokens).await
+    sample_with(inf, db, on, None, None, system, prompt, max_tokens).await
 }
 
-/// `sample`, on `model` when given (and the org serves it), else the org's default.
+/// `sample`, on `model` when given (and the org serves it), else the org's
+/// default; on the account `pin` alone when given.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sample_with(
     inf: &Inference,
     db: &Db,
     on: OnBehalf,
     model: Option<&str>,
+    pin: Option<Uuid>,
     system: &str,
     prompt: &str,
     max_tokens: u64,
 ) -> Result<(String, String), Refused> {
-    let s = serving(inf, db, on.org, model).await?.ok_or_else(|| {
-        Refused::new(
-            StatusCode::NOT_FOUND,
-            "no_account",
-            "the org has no inference account with a model to ask",
-        )
-    })?;
+    let s = serving_pinned(inf, db, on.org, model, pin)
+        .await?
+        .ok_or_else(|| {
+            Refused::new(
+                StatusCode::NOT_FOUND,
+                "no_account",
+                "the org has no inference account with a model to ask",
+            )
+        })?;
     let account = store::get_account(db, s.account)
         .await?
         .ok_or_else(|| Refused::new(StatusCode::NOT_FOUND, "no_account", "the account is gone"))?;
