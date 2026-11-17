@@ -344,12 +344,9 @@ API's answer on all of them.
 
 ## 9. Later
 
-- Cards from GitHub issues, and an issue's card moving to Done when the pull
-  request that closes it merges.
-- Live pull request and check state on cards.
-- Board tools for agents (`board_add`, `board_move`): an agent that plans
-  can file the follow-up work as drafts.
+`docs/board-automation.md` specifies the next part: live updates, board
+tools for agents, review gates, dependencies and pull request rules, GitHub
+and Linear issue sources, triggers, and notifications. Still later:
+
 - Column limits (work in progress), filters by person, model or status, and
   swimlanes by repository.
-- Pushing board changes over SSE in place of polling.
-- Scheduled cards: a draft that starts on a schedule or a webhook.
