@@ -2,6 +2,7 @@
 
 mod assistant;
 mod auth;
+mod boards;
 mod bootstrap;
 mod config;
 mod connector;
@@ -210,6 +211,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: threads::ThreadCmd,
     },
+    /// Boards: a project's shared columns of threads and drafts (docs/boards.md).
+    Board(boards::BoardArgs),
     /// Machines: sandboxes with their own workspace (§14.8).
     #[command(alias = "machines")]
     Machine {
@@ -1109,6 +1112,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result
         }
+        Cmd::Board(args) => {
+            let session = ctx.session().await?;
+            let result = boards::run(&session, ctx.org(), args).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
         Cmd::Machine { cmd } => {
             let session = ctx.session().await?;
             let result = match cmd {
@@ -1776,7 +1785,7 @@ mod tests {
     #[test]
     fn the_command_tree_is_sound() {
         super::command().debug_assert();
-        assert_eq!(super::command().get_subcommands().count(), 16);
+        assert_eq!(super::command().get_subcommands().count(), 17);
     }
 
     #[test]

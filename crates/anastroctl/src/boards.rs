@@ -1,0 +1,660 @@
+//! `anastroctl board`: a project's boards (docs/boards.md): their columns
+//! and steps, and cards moved through them.
+
+use std::path::PathBuf;
+
+use anastro_api_types::boards::{Board, BoardDetail, Card, CardChanged, StepState};
+use anastro_api_types::threads::{ThreadStatus, WaitingOn};
+use anastro_iroh_transport::Method;
+use anyhow::{Context as _, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::orgs::ProjectScope;
+use crate::remote::Session;
+
+#[derive(Args)]
+pub struct BoardArgs {
+    #[command(flatten)]
+    project: ProjectScope,
+    /// Print the API's answer as JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: BoardCmd,
+}
+
+#[derive(Subcommand)]
+pub enum BoardCmd {
+    /// The project's boards.
+    #[command(alias = "ls")]
+    List,
+    /// Make a board, with a template's columns.
+    Create {
+        name: String,
+        #[arg(long, value_enum, default_value = "simple")]
+        template: Template,
+    },
+    /// A board's columns and their cards.
+    #[command(alias = "get")]
+    Show {
+        board: String,
+    },
+    Rename {
+        board: String,
+        name: String,
+    },
+    /// Delete a board; its threads stay.
+    #[command(alias = "delete")]
+    Rm {
+        board: String,
+    },
+    /// A board's columns and their steps.
+    Column {
+        #[command(subcommand)]
+        cmd: ColumnCmd,
+    },
+    /// Cards: drafts and threads on a board.
+    Card {
+        #[command(subcommand)]
+        cmd: CardCmd,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Template {
+    Simple,
+    Pipeline,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Access {
+    Full,
+    Supervised,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Advance {
+    Manual,
+    WhenDone,
+}
+
+#[derive(Subcommand)]
+pub enum ColumnCmd {
+    /// Add a column, at the end unless `--position` says otherwise.
+    Add {
+        board: String,
+        name: String,
+        #[arg(long)]
+        position: Option<i32>,
+    },
+    /// Rename or move a column, or set or remove its step.
+    Edit {
+        board: String,
+        column: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        position: Option<i32>,
+        /// The step's prompt: each card entering the column gets it in its thread.
+        #[arg(long, conflicts_with_all = ["prompt_file", "no_step"])]
+        prompt: Option<String>,
+        #[arg(long, conflicts_with = "no_step")]
+        prompt_file: Option<PathBuf>,
+        /// Remove the step.
+        #[arg(long)]
+        no_step: bool,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        /// For threads the step starts.
+        #[arg(long, value_enum)]
+        access: Option<Access>,
+        #[arg(long, value_enum)]
+        advance: Option<Advance>,
+    },
+    /// Delete an empty column.
+    #[command(alias = "delete")]
+    Rm { board: String, column: String },
+}
+
+#[derive(Subcommand)]
+pub enum CardCmd {
+    /// Add a draft, or put a thread on the board with `--thread`.
+    Add {
+        board: String,
+        title: Option<String>,
+        #[arg(long, conflicts_with = "description_file")]
+        description: Option<String>,
+        #[arg(long)]
+        description_file: Option<PathBuf>,
+        /// The first column without one.
+        #[arg(long)]
+        column: Option<String>,
+        #[arg(long)]
+        thread: Option<Uuid>,
+    },
+    /// Move a card, running the column's step.
+    #[command(alias = "mv")]
+    Move {
+        board: String,
+        card: String,
+        column: String,
+        #[arg(long)]
+        position: Option<i32>,
+    },
+    /// Start a draft's thread.
+    Start { board: String, card: String },
+    Edit {
+        board: String,
+        card: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Remove a card; its thread stays.
+    #[command(alias = "delete")]
+    Rm { board: String, card: String },
+}
+
+pub async fn run(session: &Session, org: Option<&str>, args: BoardArgs) -> anyhow::Result<()> {
+    let project = crate::orgs::project_id(session, org, args.project.name(session)?).await?;
+    let base = format!("/v1/projects/{project}/boards");
+    let b = Boards {
+        session,
+        base: &base,
+        json: args.json,
+    };
+    match args.cmd {
+        BoardCmd::List => {
+            let list: Vec<Board> = session.call(None, Method::GET, &base, None).await?;
+            if b.json {
+                return print_json(&list);
+            }
+            for board in list {
+                let cols: Vec<String> = board
+                    .columns
+                    .iter()
+                    .map(|c| format!("{} {}", c.name, c.cards))
+                    .collect();
+                println!("{}  {}  {}", board.id, board.name, cols.join(" · "));
+            }
+        }
+        BoardCmd::Create { name, template } => {
+            let d: BoardDetail = session
+                .call(
+                    None,
+                    Method::POST,
+                    &base,
+                    Some(&json!({ "name": name, "template": match template {
+                        Template::Simple => "simple",
+                        Template::Pipeline => "pipeline",
+                    } })),
+                )
+                .await?;
+            b.show(&d)?;
+        }
+        BoardCmd::Show { board } => {
+            let d = b.detail(&board).await?;
+            b.show(&d)?;
+        }
+        BoardCmd::Rename { board, name } => {
+            let id = b.id(&board).await?;
+            let d: BoardDetail = session
+                .call(
+                    None,
+                    Method::PATCH,
+                    &format!("{base}/{id}"),
+                    Some(&json!({ "name": name })),
+                )
+                .await?;
+            b.show(&d)?;
+        }
+        BoardCmd::Rm { board } => {
+            let id = b.id(&board).await?;
+            let _: () = session
+                .call(None, Method::DELETE, &format!("{base}/{id}"), None)
+                .await?;
+            println!("deleted {board}");
+        }
+        BoardCmd::Column { cmd } => b.column(cmd).await?,
+        BoardCmd::Card { cmd } => b.card(cmd).await?,
+    }
+    Ok(())
+}
+
+struct Boards<'a> {
+    session: &'a Session,
+    base: &'a str,
+    json: bool,
+}
+
+impl Boards<'_> {
+    /// A board's ID, by its ID or name.
+    async fn id(&self, key: &str) -> anyhow::Result<Uuid> {
+        if let Ok(id) = key.parse() {
+            return Ok(id);
+        }
+        let list: Vec<Board> = self
+            .session
+            .call(None, Method::GET, self.base, None)
+            .await?;
+        list.iter()
+            .find(|b| b.name == key)
+            .or_else(|| {
+                let mut found = list.iter().filter(|b| b.name.eq_ignore_ascii_case(key));
+                found.next().filter(|_| found.next().is_none())
+            })
+            .map(|b| b.id)
+            .with_context(|| format!("no board {key:?} in the project"))
+    }
+
+    async fn detail(&self, key: &str) -> anyhow::Result<BoardDetail> {
+        let id = self.id(key).await?;
+        self.session
+            .call(None, Method::GET, &format!("{}/{id}", self.base), None)
+            .await
+    }
+
+    fn show(&self, d: &BoardDetail) -> anyhow::Result<()> {
+        if self.json {
+            return print_json(d);
+        }
+        println!("{}  {}", d.board.name, d.board.id);
+        for c in &d.board.columns {
+            let step = c.step.as_ref().map_or(String::new(), |s| {
+                let mut tags = vec!["step".to_owned()];
+                if let Some(m) = &s.model {
+                    tags.push(m.clone());
+                }
+                if s.advance == anastro_api_types::boards::Advance::WhenDone {
+                    tags.push("then next".into());
+                }
+                format!("  [{}]", tags.join(", "))
+            });
+            println!("\n{} ({}){step}", c.name, c.cards);
+            for k in d.cards.iter().filter(|k| k.column == c.id) {
+                println!("  {}", card_line(k));
+            }
+        }
+        Ok(())
+    }
+
+    fn changed(&self, c: &CardChanged) -> anyhow::Result<()> {
+        if self.json {
+            return print_json(c);
+        }
+        println!("{}", card_line(&c.card));
+        if let Some(e) = &c.step_error {
+            eprintln!("the column's step wasn't sent: {e}");
+        }
+        Ok(())
+    }
+
+    async fn column(&self, cmd: ColumnCmd) -> anyhow::Result<()> {
+        match cmd {
+            ColumnCmd::Add {
+                board,
+                name,
+                position,
+            } => {
+                let id = self.id(&board).await?;
+                let d: BoardDetail = self
+                    .session
+                    .call(
+                        None,
+                        Method::POST,
+                        &format!("{}/{id}/columns", self.base),
+                        Some(&json!({ "name": name, "position": position })),
+                    )
+                    .await?;
+                self.show(&d)
+            }
+            ColumnCmd::Edit {
+                board,
+                column,
+                name,
+                position,
+                prompt,
+                prompt_file,
+                no_step,
+                model,
+                effort,
+                access,
+                advance,
+            } => {
+                let d = self.detail(&board).await?;
+                let col = column_of(&d, &column)?;
+                let prompt = match prompt_file {
+                    Some(f) => Some(
+                        std::fs::read_to_string(&f)
+                            .with_context(|| format!("reading {}", f.display()))?,
+                    ),
+                    None => prompt,
+                };
+                let mut body = json!({ "name": name, "position": position });
+                if no_step {
+                    body["step"] = Value::Null;
+                } else if prompt.is_some()
+                    || model.is_some()
+                    || effort.is_some()
+                    || access.is_some()
+                    || advance.is_some()
+                {
+                    let current = d
+                        .board
+                        .columns
+                        .iter()
+                        .find(|c| c.id == col)
+                        .and_then(|c| c.step.clone());
+                    let mut step = match current {
+                        Some(s) => serde_json::to_value(s)?,
+                        None => json!({}),
+                    };
+                    if let Some(p) = prompt {
+                        step["prompt"] = json!(p);
+                    }
+                    if step.get("prompt").is_none() {
+                        bail!("a column without a step needs --prompt or --prompt-file");
+                    }
+                    if let Some(m) = model {
+                        step["model"] = json!(m);
+                    }
+                    if let Some(e) = effort {
+                        step["effort"] = json!(e);
+                    }
+                    if let Some(a) = access {
+                        step["access"] = json!(match a {
+                            Access::Full => "full",
+                            Access::Supervised => "supervised",
+                        });
+                    }
+                    if let Some(a) = advance {
+                        step["advance"] = json!(match a {
+                            Advance::Manual => "manual",
+                            Advance::WhenDone => "when_done",
+                        });
+                    }
+                    body["step"] = step;
+                }
+                let d: BoardDetail = self
+                    .session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("{}/{}/columns/{col}", self.base, d.board.id),
+                        Some(&strip_nulls(body)),
+                    )
+                    .await?;
+                self.show(&d)
+            }
+            ColumnCmd::Rm { board, column } => {
+                let d = self.detail(&board).await?;
+                let col = column_of(&d, &column)?;
+                let _: () = self
+                    .session
+                    .call(
+                        None,
+                        Method::DELETE,
+                        &format!("{}/{}/columns/{col}", self.base, d.board.id),
+                        None,
+                    )
+                    .await?;
+                println!("deleted {column}");
+                Ok(())
+            }
+        }
+    }
+
+    async fn card(&self, cmd: CardCmd) -> anyhow::Result<()> {
+        match cmd {
+            CardCmd::Add {
+                board,
+                title,
+                description,
+                description_file,
+                column,
+                thread,
+            } => {
+                let d = self.detail(&board).await?;
+                let column = column.map(|c| column_of(&d, &c)).transpose()?;
+                let description = match description_file {
+                    Some(f) => Some(
+                        std::fs::read_to_string(&f)
+                            .with_context(|| format!("reading {}", f.display()))?,
+                    ),
+                    None => description,
+                };
+                let c: CardChanged = self
+                    .session
+                    .call(
+                        None,
+                        Method::POST,
+                        &format!("{}/{}/cards", self.base, d.board.id),
+                        Some(&strip_nulls(json!({
+                            "title": title,
+                            "description": description,
+                            "column": column,
+                            "thread": thread,
+                        }))),
+                    )
+                    .await?;
+                self.changed(&c)
+            }
+            CardCmd::Move {
+                board,
+                card,
+                column,
+                position,
+            } => {
+                let d = self.detail(&board).await?;
+                let k = card_of(&d, &card)?;
+                let col = column_of(&d, &column)?;
+                let c: CardChanged = self
+                    .session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("{}/{}/cards/{k}", self.base, d.board.id),
+                        Some(&strip_nulls(json!({ "column": col, "position": position }))),
+                    )
+                    .await?;
+                self.changed(&c)
+            }
+            CardCmd::Start { board, card } => {
+                let d = self.detail(&board).await?;
+                let k = card_of(&d, &card)?;
+                let c: CardChanged = self
+                    .session
+                    .call(
+                        None,
+                        Method::POST,
+                        &format!("{}/{}/cards/{k}/start", self.base, d.board.id),
+                        None,
+                    )
+                    .await?;
+                self.changed(&c)
+            }
+            CardCmd::Edit {
+                board,
+                card,
+                title,
+                description,
+            } => {
+                let d = self.detail(&board).await?;
+                let k = card_of(&d, &card)?;
+                let c: CardChanged = self
+                    .session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("{}/{}/cards/{k}", self.base, d.board.id),
+                        Some(&strip_nulls(
+                            json!({ "title": title, "description": description }),
+                        )),
+                    )
+                    .await?;
+                self.changed(&c)
+            }
+            CardCmd::Rm { board, card } => {
+                let d = self.detail(&board).await?;
+                let k = card_of(&d, &card)?;
+                let _: () = self
+                    .session
+                    .call(
+                        None,
+                        Method::DELETE,
+                        &format!("{}/{}/cards/{k}", self.base, d.board.id),
+                        None,
+                    )
+                    .await?;
+                println!("removed {card}");
+                Ok(())
+            }
+        }
+    }
+}
+
+fn print_json<T: serde::Serialize>(v: &T) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+fn strip_nulls(mut v: Value) -> Value {
+    if let Value::Object(m) = &mut v {
+        m.retain(|_, v| !v.is_null());
+    }
+    v
+}
+
+/// A column by its ID or name (case doesn't matter).
+pub fn column_of(d: &BoardDetail, key: &str) -> anyhow::Result<Uuid> {
+    d.board
+        .columns
+        .iter()
+        .find(|c| c.id.to_string() == key || c.name.eq_ignore_ascii_case(key))
+        .map(|c| c.id)
+        .with_context(|| {
+            let names: Vec<&str> = d.board.columns.iter().map(|c| c.name.as_str()).collect();
+            format!("no column {key:?}; the board has {}", names.join(", "))
+        })
+}
+
+/// A card by its ID, a unique start or end of it (`show` prints the last
+/// eight characters: a v7 ID's first ones are its time), or its exact title.
+pub fn card_of(d: &BoardDetail, key: &str) -> anyhow::Result<Uuid> {
+    if let Some(c) = d.cards.iter().find(|c| c.id.to_string() == key) {
+        return Ok(c.id);
+    }
+    let by_prefix: Vec<&Card> = d
+        .cards
+        .iter()
+        .filter(|c| {
+            let id = c.id.to_string();
+            key.len() >= 4 && (id.starts_with(key) || id.ends_with(key))
+        })
+        .collect();
+    let by_title: Vec<&Card> = d.cards.iter().filter(|c| c.title == key).collect();
+    match (by_prefix.as_slice(), by_title.as_slice()) {
+        ([one], _) | ([], [one]) => Ok(one.id),
+        ([], []) => bail!("no card {key:?} on the board"),
+        _ => bail!("{key:?} names more than one card; use its ID"),
+    }
+}
+
+/// `<last 8 of id>  <title>  (<status>)`, as `show` lists a card.
+fn card_line(c: &Card) -> String {
+    let mut tags = vec![];
+    match &c.thread {
+        None => tags.push("draft".to_owned()),
+        Some(t) => {
+            let s = match (t.status, t.waiting_on) {
+                (ThreadStatus::Waiting, Some(WaitingOn::Approval)) => "approval",
+                (ThreadStatus::Waiting, Some(WaitingOn::Question)) => "input",
+                (ThreadStatus::Starting, _) => "starting",
+                (ThreadStatus::Idle, _) => "idle",
+                (ThreadStatus::Running, _) => "working",
+                (ThreadStatus::Waiting, _) => "waiting",
+                (ThreadStatus::Failed, _) => "failed",
+                (ThreadStatus::Archived, _) => "archived",
+            };
+            tags.push(s.to_owned());
+        }
+    }
+    match c.step {
+        Some(StepState::Sent | StepState::Running) => tags.push("step running".into()),
+        Some(StepState::Done) => tags.push("step done".into()),
+        None => {}
+    }
+    for p in &c.pull_requests {
+        tags.push(format!("{}#{}", p.repo, p.number));
+    }
+    let id = c.id.to_string();
+    let thread = c
+        .thread
+        .as_ref()
+        .map_or(String::new(), |t| format!("  thread {}", t.id));
+    format!(
+        "{}  {}  ({}){thread}",
+        &id[id.len() - 8..],
+        c.title,
+        tags.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detail() -> BoardDetail {
+        serde_json::from_value(json!({
+            "board": {
+                "id": "0196f000-0000-7000-8000-000000000001",
+                "project": "0196f000-0000-7000-8000-000000000002",
+                "name": "Work",
+                "columns": [
+                    { "id": "0196f000-0000-7000-8000-0000000000c1", "name": "Backlog", "position": 0, "cards": 2 },
+                    { "id": "0196f000-0000-7000-8000-0000000000c2", "name": "In progress", "position": 1, "cards": 0 },
+                ],
+                "created_at": "2026-11-16T00:00:00Z",
+                "updated_at": "2026-11-16T00:00:00Z",
+            },
+            "cards": [
+                { "id": "0196f000-0000-7000-8000-00000000aaa1", "column": "0196f000-0000-7000-8000-0000000000c1",
+                  "position": 0, "title": "Docs", "description": "", "created_at": "2026-11-16T00:00:00Z", "updated_at": "2026-11-16T00:00:00Z" },
+                { "id": "0196f000-0000-7000-8000-00000000bbb2", "column": "0196f000-0000-7000-8000-0000000000c1",
+                  "position": 1, "title": "Docs", "description": "", "created_at": "2026-11-16T00:00:00Z", "updated_at": "2026-11-16T00:00:00Z" },
+            ],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn columns_by_name_any_case_or_id() {
+        let d = detail();
+        let doing: Uuid = "0196f000-0000-7000-8000-0000000000c2".parse().unwrap();
+        assert_eq!(column_of(&d, "in progress").unwrap(), doing);
+        assert_eq!(column_of(&d, &doing.to_string()).unwrap(), doing);
+        assert!(
+            column_of(&d, "Done")
+                .unwrap_err()
+                .to_string()
+                .contains("Backlog, In progress")
+        );
+    }
+
+    #[test]
+    fn cards_by_id_its_ends_or_a_unique_title() {
+        let d = detail();
+        let a: Uuid = "0196f000-0000-7000-8000-00000000aaa1".parse().unwrap();
+        assert_eq!(card_of(&d, "0000aaa1").unwrap(), a);
+        assert_eq!(card_of(&d, &a.to_string()).unwrap(), a);
+        // Both start alike (a v7 ID's time), and share a title.
+        assert!(card_of(&d, "0196f000").is_err());
+        assert!(card_of(&d, "Docs").is_err());
+        assert!(card_of(&d, "nothing").is_err());
+    }
+}
