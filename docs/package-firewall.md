@@ -8,7 +8,7 @@ a real machine. **Remaining work:**
   firewall on, and the proxy's cost and what happens to machines'
   connections when it restarts.
 - **macOS workers** (phase 3, §7). Not started.
-- **Allowlists and more ecosystems** (phase 4, §7). Not started.
+- **Allowlists** (phase 4, §7). Not started.
 
 Machines install packages from the public registries, and nothing used to
 check what they fetched. An agent that runs `npm install` or `uv add` can
@@ -23,8 +23,9 @@ The machines don't need to be configured for it: they reach
 
 ### Goals
 
-- Every machine's npm and PyPI traffic is checked by default, with nothing
-  to configure in the machine and nothing to pay for.
+- Every machine's npm, PyPI, crates.io, Go, RubyGems and Maven Central
+  traffic is checked by default, with nothing to configure in the machine
+  and nothing to pay for.
 - It can't be skipped from inside the machine by setting a registry URL,
   editing `/etc/hosts`, using another resolver, or dialing a registry's
   address directly. Lockfiles (`package-lock.json`, `uv.lock`) and tools
@@ -125,6 +126,11 @@ The registry hosts are fixed in code, not configured:
 | `registry.npmjs.org`, `registry.npmjs.com`, `registry.yarnpkg.com` | npm (Yarn classic's default included) |
 | `pypi.org` | PyPI index |
 | `files.pythonhosted.org` | PyPI files |
+| `index.crates.io` | crates.io's sparse index |
+| `static.crates.io` | crates.io downloads |
+| `proxy.golang.org` | Go's module proxy |
+| `rubygems.org`, `index.rubygems.org` | RubyGems (compact index and gems) |
+| `repo.maven.apache.org`, `repo1.maven.org` | Maven Central (`/maven2/`) |
 
 ## 3. The machine's CA
 
@@ -132,8 +138,13 @@ The registry hosts are fixed in code, not configured:
   first time the machine boots with the firewall on. It is kept in the
   machine's record (`Record.egress_ca`) and carried in a live move's `Hello`,
   so the target's proxy goes on with the same one.
-- The CA is **name-constrained** to the five registry hosts. It can't vouch
+- The CA is **name-constrained** to the registry hosts. It can't vouch
   for any other name, even to the machine that trusts it.
+- **A registry added later:** a CA made before it can't vouch for it. The
+  proxy reads each CA's constraints and passes those hosts through
+  unchecked for that machine (logged `unchecked: the machine's CA predates
+  this registry`). The host agent gives the machine a new CA the next time
+  it boots (not on a live move), and from then on it's checked.
 - A machine trusts only its own CA. Since a CA can only fool the one machine
   that trusts it, its key reaching the guest would be no worse than the root
   the guest already has.
@@ -198,7 +209,11 @@ Other rules:
 - A version is left out of metadata if it was published less than
   `cooldown` ago:
   - npm: by `time[version]`;
-  - PyPI: by the earliest `upload-time` of its files.
+  - PyPI: by the earliest `upload-time` of its files;
+  - crates.io: by the index entry's `pubtime`;
+  - Go: by `/@v/{version}.info`'s `Time`;
+  - RubyGems: by the compact index's `created_at`;
+  - Maven: by the version's POM's `Last-Modified`.
 - Names in `cooldown_exempt` aren't held back; a trailing `*` matches any
   rest.
 - The cooldown applies to metadata only, never to downloads. A lockfile that
@@ -250,7 +265,63 @@ Other rules:
 - **Other `pypi.org` paths** (the JSON API, `/simple/`): passed to
   `pypi.org`, or to the upstream index for `/simple/`. They aren't filtered.
 
-### 4.5 Upstream requests
+### 4.5 crates.io
+
+- **Index files** (`index.crates.io/{prefix}/{name}`, JSON lines):
+  malware versions are removed. Versions under the cooldown are marked
+  `"yanked": true` instead: a new resolution skips them as if they were
+  gone, but a `Cargo.lock` that already has one still builds. An index file
+  the firewall didn't change is passed on as it came, with its ETag.
+- **Downloads** (`static.crates.io/crates/{name}/{name}-{version}.crate`):
+  malware gets `403` with a text body. `config.json` is passed on: its
+  `dl` is already `static.crates.io`.
+- The git index on GitHub isn't checked; Cargo uses the sparse index by
+  default since 1.70. Downloads are checked either way.
+
+### 4.6 Go
+
+- **`/{module}/@v/list`:** malware versions are removed. For the cooldown,
+  the newest versions' `.info` documents are fetched (up to 20, newest
+  first, until one is older than the cooldown) and those inside it removed.
+  `.info` times are cached.
+- **`/@v/{version}.info`, `.mod`, `.zip`:** malware gets `403`.
+- **`/@latest`** (asked for when a module has no tagged release): `403` if
+  it's malware or inside the cooldown.
+- **Never `404` or `410`:** with the default
+  `GOPROXY=https://proxy.golang.org,direct`, those make Go fetch the module
+  from its repository, around the firewall. A `403` stops it.
+- Module paths are case-decoded (`!x`) for OSV, and versions passed to OSV
+  without the `v`.
+- `sum.golang.org` isn't touched: checksums are of the real modules.
+
+### 4.7 RubyGems
+
+- **`/info/{gem}`** (the compact index Bundler reads, on either host):
+  lines of malware versions and of versions under the cooldown are
+  removed, every platform's. The changed file no longer matches the
+  checksum `/versions` gives for it, so Bundler fetches it whole each time;
+  its `ETag`, `Digest` and `Repr-Digest` are dropped. A file that isn't
+  changed is passed on as it came, ranges and all.
+- **Downloads** (`/gems/{name}-{version}[-{platform}].gem`): malware gets
+  `403`. The name is what comes before the first `-` followed by a version
+  (a digit, then digits, letters and dots, with a dot).
+- `/versions`, the dependency API and `/quick/` are passed on unchecked.
+
+### 4.8 Maven Central
+
+- **`{group}/{artifact}/maven-metadata.xml`:** malware versions and those
+  under the cooldown are removed from `<versions>`, and `<latest>` and
+  `<release>` move to the last left. The cooldown looks at the newest
+  versions' POMs (up to 20, newest first) for their `Last-Modified`.
+- **Its checksums** (`.sha1`, `.sha256`, `.sha512`) are of the filtered
+  document. `.md5` of a filtered one is `404`: Maven and Gradle use the
+  others.
+- **A version's files** (`{group}/{artifact}/{version}/{artifact}-{version}*`):
+  malware gets `403`, the POM included, so resolution stops there.
+- OSV names are `{group}:{artifact}`. Paths outside `/maven2/` are passed
+  on.
+
+### 4.9 Upstream requests
 
 - The request headers are passed on, except hop-by-hop headers, `host` and
   `cookie`. That includes `authorization`, so a private package's token
@@ -277,6 +348,11 @@ fail_open = false           # OSV unreachable: 503 (false) or allow and log (tru
 npm = "https://registry.npmjs.org/"
 pypi = "https://pypi.org/simple/"
 pypi_files = "https://files.pythonhosted.org/"
+crates_index = "https://index.crates.io/"
+crates = "https://static.crates.io/"
+go = "https://proxy.golang.org/"
+rubygems = "https://rubygems.org/"
+maven = "https://repo.maven.apache.org/maven2/"
 ```
 
 - Validation (`crates/config/src/validate.rs`) checks that `cooldown` is a
@@ -296,6 +372,11 @@ pypi_files = "https://files.pythonhosted.org/"
 | `upstream.npm` | `ANASTRO_NPM_UPSTREAM` |
 | `upstream.pypi` | `ANASTRO_PYPI_UPSTREAM` |
 | `upstream.pypi_files` | `ANASTRO_PYPI_FILES_UPSTREAM` |
+| `upstream.crates_index` | `ANASTRO_CRATES_INDEX_UPSTREAM` |
+| `upstream.crates` | `ANASTRO_CRATES_UPSTREAM` |
+| `upstream.go` | `ANASTRO_GO_UPSTREAM` |
+| `upstream.rubygems` | `ANASTRO_RUBYGEMS_UPSTREAM` |
+| `upstream.maven` | `ANASTRO_MAVEN_UPSTREAM` |
 
 Vendor credentials for an upstream aren't supported yet (§10).
 
@@ -319,7 +400,7 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
 - **Anything with its own CA bundle, on the registry hosts only.** Docker
   containers inside a machine (`RUN npm install` in a Dockerfile) and Nix's
   `fetchurl`, which uses the bundle shipped in nixpkgs, fail with certificate
-  errors on those five hosts. The fix is adding
+  errors on those hosts. The fix is adding
   `/etc/ssl/certs/ca-certificates.crt` to the container.
 - **QUIC to the registries** is dropped; clients fall back to TCP. One that
   only speaks QUIC can't reach them.
@@ -327,8 +408,12 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   open TCP web connections, and QUIC handshakes in progress fall back to
   TCP. Open QUIC connections carry on. A host agent restart doesn't touch
   either.
-- **Confusing errors:** a `403` that appears to come from npm. The body says
-  the package firewall refused the package and why.
+- **Confusing errors:** a `403` that appears to come from the registry. The
+  body says the package firewall refused the package and why.
+- **Bundler refetches filtered `/info` files** on every install, since they
+  no longer match `/versions`' checksums.
+- **Other Maven repositories** (Google's, the Gradle plugin portal, JitPack)
+  and other Go proxies (`GOPROXY=goproxy.io`) aren't checked.
 
 ## 7. Phases
 
@@ -343,9 +428,10 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
    the original destination from pf (`DIOCNATLOOK`). None of that has been
    checked against Softnet yet. Until then macOS machines are unchecked and
    reach the registries directly.
-4. **Allowlists and more ecosystems. Not done.** Per-machine or per-project
-   egress allowlists on top of phase 1's hostname log, and Cargo, Go,
-   RubyGems and Maven.
+4. **More ecosystems. Built.** crates.io, Go, RubyGems and Maven Central
+   (§4.5 to §4.8).
+5. **Allowlists. Not done.** Per-machine or per-project egress allowlists on
+   top of phase 1's hostname log.
 
 ## 8. Testing
 
@@ -358,13 +444,19 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   - npm paths, filtering, the `latest` move, tarball rewriting and the
     abbreviated trim;
   - PyPI names, file versions, filtering, URL rewriting, HTML both ways;
+  - crates.io index paths, download names, yanking and removal; Go path
+    decoding, version order and `.info` times; RubyGems download names and
+    `/info` filtering; Maven paths, metadata filtering and checksums;
+  - a CA from before a registry was added isn't current, and says which
+    names it covers;
   - QUIC: RFC 9001's and RFC 9369's client Initials, a ClientHello over
     several Initials in any order, later Initials to the server's ID, and
     what's dropped (other versions, bad decryption, contradicting data,
     the hold timeout, the per-machine limit).
 - **Firewall tests** against a fake registry and a fake OSV on loopback
   (`crates/egress/src/firewall/tests.rs`): metadata filtering, cooldown
-  exemptions, refusals, both `fail_open` settings, PyPI JSON and HTML.
+  exemptions, refusals, both `fail_open` settings, PyPI JSON and HTML, and
+  each of crates.io, Go, RubyGems and Maven's metadata and downloads.
 - **Rules** (`crates/hostagent/src/net.rs`): the redirect, the accept for
   redirected connections, the QUIC queue.
 - **On Linux** (`crates/hostagent/tests/egress.rs`, run with
@@ -381,7 +473,10 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
 - **Config** (`crates/config/tests/examples.rs`) and `machined`'s plan
   (`crates/api/src/node/services.rs`).
 - **Still to do on the KVM cluster:**
-  - a real `npm install`, `uv add` and `pip install` in a machine;
+  - a real `npm install`, `uv add`, `pip install`, `cargo build`, `go mod
+    download`, `bundle install` and `mvn`/`gradle` build in a machine;
+  - a machine with a CA from before the new registries: unchecked until it
+    restarts, then checked;
   - a live move with the firewall on, and a reboot restore;
   - the proxy's cost: added latency per connection, and CPU and memory
     under a large install;
@@ -393,11 +488,9 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
 
 ## 9. Later
 
-- **macOS** (phase 3) and **allowlists** (phase 4), above.
-- **Cargo:** the sparse index plus a `config.json` `dl` rewrite. Whether
-  index entries carry a publish time for the cooldown is still to be
-  checked; if not, it comes from the crates.io API.
-- **Go:** `proxy.golang.org`, with the time from `/@v/{version}.info`.
+- **macOS** (phase 3) and **allowlists** (phase 5), above.
+- **More registries:** Google's Maven, the Gradle plugin portal, NuGet,
+  Packagist, Hex.
 - **Datadog's malicious-software-packages dataset** (Apache-2.0) as a second
   feed alongside OSV.
 - **The PyPI JSON API** (`/pypi/{project}/json`, which Poetry reads) and

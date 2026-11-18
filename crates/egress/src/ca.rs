@@ -19,6 +19,10 @@ use time::{Duration, OffsetDateTime};
 const CN: &str = "Anastro package firewall";
 
 fn ca_params() -> CertificateParams {
+    ca_params_for(crate::REGISTRY_HOSTS)
+}
+
+fn ca_params_for(names: &[&str]) -> CertificateParams {
     let mut p = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, CN);
@@ -26,7 +30,7 @@ fn ca_params() -> CertificateParams {
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     p.name_constraints = Some(NameConstraints {
-        permitted_subtrees: crate::REGISTRY_HOSTS
+        permitted_subtrees: names
             .iter()
             .map(|h| GeneralSubtree::DnsName((*h).to_owned()))
             .collect(),
@@ -37,8 +41,12 @@ fn ca_params() -> CertificateParams {
 
 /// A new CA: its certificate, then its key, PEM.
 pub fn generate() -> anyhow::Result<String> {
+    generate_for(crate::REGISTRY_HOSTS)
+}
+
+fn generate_for(names: &[&str]) -> anyhow::Result<String> {
     let key = KeyPair::generate()?;
-    let mut p = ca_params();
+    let mut p = ca_params_for(names);
     let now = OffsetDateTime::now_utc();
     p.not_before = now - Duration::days(1);
     p.not_after = now + Duration::days(3650);
@@ -69,6 +77,39 @@ pub fn certificate(pem: &str) -> anyhow::Result<Vec<u8>> {
         .collect();
     use base64::Engine;
     Ok(base64::engine::general_purpose::STANDARD.decode(b64)?)
+}
+
+/// The names a CA (PEM) may vouch for: its permitted DNS subtrees.
+pub fn names(pem: &str) -> anyhow::Result<Vec<String>> {
+    let der = certificate(pem)?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&der)
+        .map_err(|e| anyhow::anyhow!("the CA's certificate: {e}"))?;
+    let Some(nc) = cert
+        .name_constraints()
+        .map_err(|e| anyhow::anyhow!("its name constraints: {e}"))?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(nc
+        .value
+        .permitted_subtrees
+        .iter()
+        .flatten()
+        .filter_map(|s| match s.base {
+            x509_parser::extensions::GeneralName::DNSName(n) => Some(n.to_owned()),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Whether a CA (PEM) may vouch for every registry host: one made before a
+/// registry was added can't, and is made again when its machine next boots.
+pub fn current(pem: &str) -> bool {
+    names(pem).is_ok_and(|n| {
+        crate::REGISTRY_HOSTS
+            .iter()
+            .all(|h| n.iter().any(|c| c == h))
+    })
 }
 
 /// A machine's CA, ready to sign leaves.
@@ -123,6 +164,16 @@ mod tests {
     use rustls::client::danger::ServerCertVerifier;
 
     use super::*;
+
+    #[test]
+    fn a_ca_from_before_a_registry_was_added_isnt_current() {
+        let old = generate_for(&crate::REGISTRY_HOSTS[..5]).unwrap();
+        assert!(!current(&old));
+        assert_eq!(names(&old).unwrap(), crate::REGISTRY_HOSTS[..5]);
+        // It still signs for what it covers.
+        let ca = Ca::from_pem(&old).unwrap();
+        assert!(ca.leaf("pypi.org", &KeyPair::generate().unwrap()).is_ok());
+    }
 
     #[test]
     fn a_leaf_chains_to_its_machines_ca_only() {
@@ -180,5 +231,7 @@ mod tests {
         );
         // It fits on a kernel command line.
         assert!(der.len() < 700, "{} bytes", der.len());
+        assert!(current(&pem));
+        assert_eq!(names(&pem).unwrap(), crate::REGISTRY_HOSTS);
     }
 }

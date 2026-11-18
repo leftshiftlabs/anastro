@@ -33,6 +33,10 @@ struct Known {
     id: Uuid,
     pem: Option<String>,
     ca: Option<Ca>,
+    /// The names its CA may vouch for: one made before a registry was added
+    /// can't for that one, which passes unchecked until the machine boots
+    /// with a new CA.
+    names: Vec<String>,
     configs: Mutex<HashMap<&'static str, (Instant, Arc<rustls::ServerConfig>)>>,
 }
 
@@ -101,10 +105,16 @@ impl Registry {
                         None
                     }
                 });
+                let names = m
+                    .ca
+                    .as_deref()
+                    .and_then(|pem| crate::ca::names(pem).ok())
+                    .unwrap_or_default();
                 Arc::new(Known {
                     id: m.id,
                     pem: m.ca.clone(),
                     ca,
+                    names,
                     configs: Mutex::default(),
                 })
             });
@@ -396,7 +406,7 @@ async fn conn(st: &State, mut stream: TcpStream, peer: SocketAddr) -> anyhow::Re
                 tracing::warn!(%ip, host = registry, %dst, "refused: a registry connection from no known machine");
                 return Ok(());
             }
-            Some(m) if m.ca.is_some() => {
+            Some(m) if m.ca.is_some() && m.names.iter().any(|n| n == registry) => {
                 let tls = dst.port() == 443;
                 tracing::info!(machine = %m.id, host = registry, %dst, "checked");
                 return serve(
@@ -411,6 +421,9 @@ async fn conn(st: &State, mut stream: TcpStream, peer: SocketAddr) -> anyhow::Re
                     tls,
                 )
                 .await;
+            }
+            Some(m) if m.ca.is_some() => {
+                tracing::info!(machine = %m.id, host = registry, %dst, "unchecked: the machine's CA predates this registry; it's checked once the machine restarts");
             }
             Some(_) => {}
         }

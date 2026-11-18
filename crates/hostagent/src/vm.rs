@@ -1889,7 +1889,8 @@ impl Manager {
     }
 
     /// Whether the VM about to boot trusts its CA: with the egress proxy on,
-    /// it does, and gets one if it has none.
+    /// it does, and gets one if it has none, or a new one if its CA can't
+    /// vouch for every registry (one made before a registry was added).
     pub(crate) fn trust_egress(&self, m: &Machine) -> anyhow::Result<()> {
         let on = self
             .settings
@@ -1898,6 +1899,10 @@ impl Manager {
             .is_some_and(|n| n.egress.is_some());
         let ca = match (on, m.record().egress_ca) {
             (true, None) => Some(anastro_egress::ca::generate().context("its egress CA")?),
+            (true, Some(ca)) if !anastro_egress::ca::current(&ca) => {
+                tracing::info!(machine = %m.id, "a new egress CA, for registries its old one predates");
+                Some(anastro_egress::ca::generate().context("its egress CA")?)
+            }
             (_, ca) => ca,
         };
         m.update(|r| {

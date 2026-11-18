@@ -32,8 +32,9 @@ has the long-term list, and each spec section ends with what's built so far.
   validation notes. See [Hosts](/operate/hosts/#dedicated-worker-capabilities).
 - **Mac and device-backed machines cannot live-move or save VM memory.** GPU requests need a
   Nix image with drivers; USB assigns whole isolated PCI controllers, not individual host paths.
-- **The package firewall covers npm and PyPI on Linux workers only.** macOS machines, and other
-  ecosystems (Cargo, Go, RubyGems, Maven), reach their registries unchecked. It catches malware
+- **The package firewall covers npm, PyPI, crates.io, Go, RubyGems and Maven Central on Linux
+  workers only.** macOS machines, and other registries (NuGet, Packagist, Google's Maven, the
+  Gradle plugin portal), reach theirs unchecked. It catches malware
   OSV knows about; the cooldown narrows the gap for the rest, without closing it. Programs with
   their own certificate list, such as Docker builds inside a machine, fail TLS on the registry
   hosts. See [Package firewall](/operate/package-firewall/#what-can-break).

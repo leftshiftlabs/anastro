@@ -93,7 +93,7 @@ host. It can't reach other machines, its host, private and link-local ranges, th
 network the host routes to other than by its default route.
 
 Its web connections (TCP 80 and 443) go through the host's egress proxy, `anastro-egress`, which
-checks npm and PyPI packages and logs every connection's hostname. QUIC (UDP 443) goes out
+checks npm, PyPI, crates.io, Go, RubyGems and Maven packages and logs every connection's hostname. QUIC (UDP 443) goes out
 directly once the proxy has read its hostname, except to the registries, where clients fall back
 to TCP. Other TCP and UDP ports go out as they are. See
 [Package firewall](/operate/package-firewall/).

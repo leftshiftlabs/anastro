@@ -1,6 +1,6 @@
 ---
 title: Package firewall
-description: How Linux workers check the npm and PyPI packages machines install, how to configure it, turn it off, and read what it did.
+description: How Linux workers check the npm, PyPI, crates.io, Go, RubyGems and Maven packages machines install, how to configure it, turn it off, and read what it did.
 sidebar:
   order: 11
 ---
@@ -9,15 +9,14 @@ Agents install packages by name, often names they read somewhere, so a typosquat
 release reaches a machine as easily as a real one. The package firewall sits between each Linux
 machine and the internet, on its host. It leaves out package versions known to be malware and
 versions newer than a cooldown, and refuses to download malware. Machines need no setup: they
-reach `registry.npmjs.org` and `pypi.org` as before.
+reach `registry.npmjs.org`, `pypi.org`, `index.crates.io` and the rest as before.
 
 It's on by default, and only the cluster config can turn it off. This page covers what it checks,
 its settings, turning it off, reading its log, and what can break.
 
 :::note[Not yet]
-macOS workers aren't covered: their machines reach the registries directly. Allowlists, and
-ecosystems other than npm and PyPI (Cargo, Go, RubyGems, Maven), aren't built either. The firewall
-hasn't been run on real worker hardware yet.
+macOS workers aren't covered: their machines reach the registries directly. Allowlists aren't
+built either. The firewall hasn't been run on real worker hardware yet.
 :::
 
 ## What it checks
@@ -29,11 +28,15 @@ service on its host. What happens next depends on the hostname:
 |---|---|
 | `registry.npmjs.org`, `registry.npmjs.com`, `registry.yarnpkg.com` | Checked (npm) |
 | `pypi.org`, `files.pythonhosted.org` | Checked (PyPI) |
+| `index.crates.io`, `static.crates.io` | Checked (crates.io) |
+| `proxy.golang.org` | Checked (Go) |
+| `rubygems.org`, `index.rubygems.org` | Checked (RubyGems) |
+| `repo.maven.apache.org`, `repo1.maven.org` | Checked (Maven Central) |
 | `cloudflare-ech.com` (Encrypted Client Hello, which hides the real name) | Refused |
 | Anything else | Passed on untouched, and logged |
 
 For the registry hosts, the firewall decrypts the connection with a certificate authority that
-belongs to that machine alone and can vouch only for those five names. Then:
+belongs to that machine alone and can vouch only for those names. Then:
 
 - **Malware:** versions [OSV](https://osv.dev) lists as malicious (a `MAL-` advisory, or
   CWE-506) are left out of the package's version list, and downloading one gets `403`.
@@ -41,11 +44,21 @@ belongs to that machine alone and can vouch only for those five names. Then:
   list, so a new release waits a day before machines can install it. They can still be
   downloaded by exact URL.
 - **Vulnerable versions** (known CVEs, not malware) are served and logged.
-- npm's `latest` tag moves to the newest version left in, so `npm install <pkg>` still works
-  when the newest release is held back.
+- npm's `latest` tag, and Maven's `<latest>` and `<release>`, move to the newest version left
+  in, so an install still works when the newest release is held back.
+- **crates.io:** a version inside the cooldown is marked yanked rather than left out, so a
+  `Cargo.lock` that already has it still builds.
+- **Go:** refusals are `403`, never `404`, which would make Go fetch the module from its
+  repository instead. `@latest` for a module with no tagged release is refused while it's
+  inside the cooldown.
 
-Git dependencies, wheels from GitHub releases and other sources that aren't one of these
-hostnames pass through unchecked.
+Git dependencies, wheels from GitHub releases, other Maven repositories (Google's, the Gradle plugin
+portal, JitPack), other Go proxies and other sources that aren't one of these hostnames pass
+through unchecked.
+
+A machine started before a registry was added to this list passes that registry through
+unchecked, since its certificate authority can't vouch for the name. It gets a new one, and is
+checked, the next time it starts.
 
 QUIC (HTTP/3, UDP 443) works for every other host. The firewall reads the hostname from the
 start of each QUIC handshake and drops the handshake when it's for one of these hosts, so the
@@ -82,6 +95,11 @@ fail_open = false                      # what to do when OSV can't be reached
 npm = "https://registry.npmjs.org/"
 pypi = "https://pypi.org/simple/"
 pypi_files = "https://files.pythonhosted.org/"
+crates_index = "https://index.crates.io/"
+crates = "https://static.crates.io/"
+go = "https://proxy.golang.org/"
+rubygems = "https://rubygems.org/"
+maven = "https://repo.maven.apache.org/maven2/"
 ```
 
 | Setting | Default | Effect |
@@ -90,7 +108,7 @@ pypi_files = "https://files.pythonhosted.org/"
 | `cooldown` | `"1d"` | How old a version must be before machines see it, as a duration (`12h`, `2d`). `"0s"` turns it off. |
 | `cooldown_exempt` | `[]` | Packages the cooldown skips: exact names, or prefixes ending in `*` (`@acme/*`). Use it for your own packages, which you want the minute you publish them. Malware is still checked. |
 | `fail_open` | `false` | When OSV can't be reached: `false` refuses with `503`; `true` serves the package unchecked and logs a warning. |
-| `upstream.npm`, `upstream.pypi`, `upstream.pypi_files` | The public registries | Fetch from another registry, such as a mirror or a vendor's scanning proxy. Each must be an `http(s)` URL ending in `/`. |
+| `upstream.npm`, `upstream.pypi`, `upstream.pypi_files`, `upstream.crates_index`, `upstream.crates`, `upstream.go`, `upstream.rubygems`, `upstream.maven` | The public registries | Fetch from another registry, such as a mirror or a vendor's scanning proxy. Each must be an `http(s)` URL ending in `/`. |
 
 Machines still use the public hostnames; only the firewall talks to the upstream. Credentials for
 an upstream aren't supported yet.
@@ -124,6 +142,7 @@ anastroctl node logs -n w1 egress -f
 |---|---|
 | `connection` | A connection passed through, with the machine, `host`, destination, bytes `sent` and `received`, and `secs` |
 | `checked` | A registry connection from a machine it checks |
+| `unchecked: the machine's CA predates this registry; it's checked once the machine restarts` | A machine started before this registry was added |
 | `quic` | A QUIC handshake passed, with the machine, `host` and destination |
 | `refused: QUIC to a registry or hidden, so it falls back to TCP` | A QUIC handshake for a registry host or `cloudflare-ech.com`, dropped |
 | `left out` | A version hidden from a version list, with `reason`: `cooldown` or `malware: <ids>` |
@@ -144,9 +163,10 @@ Machines are named by ID: match it with `anastroctl machine list`.
 | Certificate errors on the registry hosts only, from a Docker build inside a machine or a Nix download | The program uses its own certificate list, not the machine's | Mount or copy `/etc/ssl/certs/ca-certificates.crt` into the container |
 | A release you published minutes ago can't be installed | The cooldown | Add the package to `cooldown_exempt`, or pin its exact URL |
 | Open web connections drop on every machine on a worker | `anastro-egress` restarted (an upgrade, or `anastroctl node restart -n <node> egress`) | Clients that retry recover. Open QUIC connections aren't affected, and a host agent restart doesn't drop any |
-| A client that only speaks QUIC can't reach npm or PyPI | QUIC to the registries is dropped, so clients use TCP | Use TCP for the registries |
+| A client that only speaks QUIC can't reach the registries | QUIC to the registries is dropped, so clients use TCP | Use TCP for the registries |
 | A machine started before the firewall came on isn't checked | It doesn't trust its certificate authority yet | Restart it |
 | Installs fail with `503` and "couldn't reach OSV" | The worker can't reach `api.osv.dev` | Let workers reach it ([Ports](/reference/ports/)), or set `fail_open = true` |
+| `bundle install` downloads the same `/info` files every time | Their versions were filtered, so they don't match RubyGems' checksums | Expected; only filtered gems are fetched again |
 | Poetry installs a version that's inside the cooldown | Poetry reads PyPI's JSON API, which isn't filtered yet | None yet. Its downloads are still checked for malware |
 
 Inside a machine, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` all point at

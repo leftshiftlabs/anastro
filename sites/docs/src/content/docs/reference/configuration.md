@@ -269,7 +269,7 @@ Where host agents fetch machines' Nix environments from. Hosts build nothing: an
 
 ## [machines.package_firewall]
 
-The package firewall (`docs/package-firewall.md`): on Linux workers, machines' web connections go through each host's egress proxy, which decrypts and checks those to the public npm and PyPI registries. Versions OSV reports as malware are left out of metadata and refused as downloads, and versions newer than `cooldown` are left out of metadata. `enabled` is the only way to turn it off: machines can't opt out.
+The package firewall (`docs/package-firewall.md`): on Linux workers, machines' web connections go through each host's egress proxy, which decrypts and checks those to the public npm, PyPI, crates.io, Go, RubyGems and Maven Central registries. Versions OSV reports as malware are left out of metadata and refused as downloads, and versions newer than `cooldown` are left out of metadata. `enabled` is the only way to turn it off: machines can't opt out.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -287,6 +287,11 @@ Where the firewall fetches from: the public registries, or a commercial or self-
 | `npm` | string | `"https://registry.npmjs.org/"` |  |
 | `pypi` | string | `"https://pypi.org/simple/"` | The simple index (PEP 503). |
 | `pypi_files` | string | `"https://files.pythonhosted.org/"` | Where the index's files are. |
+| `crates_index` | string | `"https://index.crates.io/"` | crates.io's sparse index. |
+| `crates` | string | `"https://static.crates.io/"` | Where crates.io's downloads are. |
+| `go` | string | `"https://proxy.golang.org/"` | A Go module proxy. |
+| `rubygems` | string | `"https://rubygems.org/"` | RubyGems' compact index and gems. |
+| `maven` | string | `"https://repo.maven.apache.org/maven2/"` | A Maven repository's root. |
 
 ## [inference]
 

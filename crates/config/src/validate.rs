@@ -497,6 +497,14 @@ pub fn validate(cfg: &Config) -> Vec<Issue> {
             "machines.package_firewall.upstream.pypi_files",
             &up.pypi_files,
         ),
+        (
+            "machines.package_firewall.upstream.crates_index",
+            &up.crates_index,
+        ),
+        ("machines.package_firewall.upstream.crates", &up.crates),
+        ("machines.package_firewall.upstream.go", &up.go),
+        ("machines.package_firewall.upstream.rubygems", &up.rubygems),
+        ("machines.package_firewall.upstream.maven", &up.maven),
     ] {
         let host = url
             .strip_prefix("https://")

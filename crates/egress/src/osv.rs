@@ -21,6 +21,10 @@ use tokio::sync::OnceCell;
 pub enum Ecosystem {
     Npm,
     PyPI,
+    Crates,
+    Go,
+    RubyGems,
+    Maven,
 }
 
 impl Ecosystem {
@@ -28,6 +32,20 @@ impl Ecosystem {
         match self {
             Self::Npm => "npm",
             Self::PyPI => "PyPI",
+            Self::Crates => "crates.io",
+            Self::Go => "Go",
+            Self::RubyGems => "RubyGems",
+            Self::Maven => "Maven",
+        }
+    }
+
+    /// A name as compared: PyPI's normalized, crates.io's case and `-`/`_`
+    /// folded, the rest as they are.
+    pub fn normalize(self, name: &str) -> String {
+        match self {
+            Self::PyPI => crate::pypi::normalize(name),
+            Self::Crates => name.to_ascii_lowercase().replace('_', "-"),
+            _ => name.to_owned(),
         }
     }
 }
@@ -163,10 +181,7 @@ impl Report {
 }
 
 fn same_name(eco: Ecosystem, a: &str, b: &str) -> bool {
-    match eco {
-        Ecosystem::Npm => a == b,
-        Ecosystem::PyPI => crate::pypi::normalize(a) == crate::pypi::normalize(b),
-    }
+    eco.normalize(a) == eco.normalize(b)
 }
 
 type Key = (Ecosystem, String);

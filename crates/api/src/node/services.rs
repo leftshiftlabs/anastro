@@ -1456,6 +1456,14 @@ fn worker(
                 "ANASTRO_PYPI_FILES_UPSTREAM",
                 pf.upstream.pypi_files.clone(),
             ),
+            (
+                "ANASTRO_CRATES_INDEX_UPSTREAM",
+                pf.upstream.crates_index.clone(),
+            ),
+            ("ANASTRO_CRATES_UPSTREAM", pf.upstream.crates.clone()),
+            ("ANASTRO_GO_UPSTREAM", pf.upstream.go.clone()),
+            ("ANASTRO_RUBYGEMS_UPSTREAM", pf.upstream.rubygems.clone()),
+            ("ANASTRO_MAVEN_UPSTREAM", pf.upstream.maven.clone()),
         ];
         files.push(File {
             path: layout.run_dir.join("egress.env"),
@@ -3427,7 +3435,10 @@ mod tests {
             file(&plan, "egress.env").content,
             "ANASTRO_PACKAGE_COOLDOWN=\"1d\"\nANASTRO_PACKAGE_COOLDOWN_EXEMPT=\"\"\nANASTRO_PACKAGE_FAIL_OPEN=\"false\"\n\
              ANASTRO_NPM_UPSTREAM=\"https://registry.npmjs.org/\"\nANASTRO_PYPI_UPSTREAM=\"https://pypi.org/simple/\"\n\
-             ANASTRO_PYPI_FILES_UPSTREAM=\"https://files.pythonhosted.org/\"\n"
+             ANASTRO_PYPI_FILES_UPSTREAM=\"https://files.pythonhosted.org/\"\n\
+             ANASTRO_CRATES_INDEX_UPSTREAM=\"https://index.crates.io/\"\nANASTRO_CRATES_UPSTREAM=\"https://static.crates.io/\"\n\
+             ANASTRO_GO_UPSTREAM=\"https://proxy.golang.org/\"\nANASTRO_RUBYGEMS_UPSTREAM=\"https://rubygems.org/\"\n\
+             ANASTRO_MAVEN_UPSTREAM=\"https://repo.maven.apache.org/maven2/\"\n"
         );
         assert!(!plan.services.iter().any(|(_, u)| u == DWFSD));
         // Off, or an image without the proxy: machines go straight out.

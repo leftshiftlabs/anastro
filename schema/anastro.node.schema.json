@@ -162,7 +162,12 @@
           "upstream": {
             "npm": "https://registry.npmjs.org/",
             "pypi": "https://pypi.org/simple/",
-            "pypi_files": "https://files.pythonhosted.org/"
+            "pypi_files": "https://files.pythonhosted.org/",
+            "crates_index": "https://index.crates.io/",
+            "crates": "https://static.crates.io/",
+            "go": "https://proxy.golang.org/",
+            "rubygems": "https://rubygems.org/",
+            "maven": "https://repo.maven.apache.org/maven2/"
           }
         }
       }
@@ -1065,7 +1070,12 @@
             "upstream": {
               "npm": "https://registry.npmjs.org/",
               "pypi": "https://pypi.org/simple/",
-              "pypi_files": "https://files.pythonhosted.org/"
+              "pypi_files": "https://files.pythonhosted.org/",
+              "crates_index": "https://index.crates.io/",
+              "crates": "https://static.crates.io/",
+              "go": "https://proxy.golang.org/",
+              "rubygems": "https://rubygems.org/",
+              "maven": "https://repo.maven.apache.org/maven2/"
             }
           }
         }
@@ -1148,7 +1158,7 @@
       "additionalProperties": false
     },
     "PackageFirewall": {
-      "description": "The package firewall (`docs/package-firewall.md`): on Linux workers,\nmachines' web connections go through each host's egress proxy, which\ndecrypts and checks those to the public npm and PyPI registries. Versions\nOSV reports as malware are left out of metadata and refused as downloads,\nand versions newer than `cooldown` are left out of metadata. `enabled` is\nthe only way to turn it off: machines can't opt out.",
+      "description": "The package firewall (`docs/package-firewall.md`): on Linux workers,\nmachines' web connections go through each host's egress proxy, which\ndecrypts and checks those to the public npm, PyPI, crates.io, Go, RubyGems\nand Maven Central registries. Versions\nOSV reports as malware are left out of metadata and refused as downloads,\nand versions newer than `cooldown` are left out of metadata. `enabled` is\nthe only way to turn it off: machines can't opt out.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -1178,7 +1188,12 @@
           "default": {
             "npm": "https://registry.npmjs.org/",
             "pypi": "https://pypi.org/simple/",
-            "pypi_files": "https://files.pythonhosted.org/"
+            "pypi_files": "https://files.pythonhosted.org/",
+            "crates_index": "https://index.crates.io/",
+            "crates": "https://static.crates.io/",
+            "go": "https://proxy.golang.org/",
+            "rubygems": "https://rubygems.org/",
+            "maven": "https://repo.maven.apache.org/maven2/"
           }
         }
       },
@@ -1201,6 +1216,31 @@
           "description": "Where the index's files are.",
           "type": "string",
           "default": "https://files.pythonhosted.org/"
+        },
+        "crates_index": {
+          "description": "crates.io's sparse index.",
+          "type": "string",
+          "default": "https://index.crates.io/"
+        },
+        "crates": {
+          "description": "Where crates.io's downloads are.",
+          "type": "string",
+          "default": "https://static.crates.io/"
+        },
+        "go": {
+          "description": "A Go module proxy.",
+          "type": "string",
+          "default": "https://proxy.golang.org/"
+        },
+        "rubygems": {
+          "description": "RubyGems' compact index and gems.",
+          "type": "string",
+          "default": "https://rubygems.org/"
+        },
+        "maven": {
+          "description": "A Maven repository's root.",
+          "type": "string",
+          "default": "https://repo.maven.apache.org/maven2/"
         }
       },
       "additionalProperties": false

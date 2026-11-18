@@ -269,6 +269,11 @@ async fn machines_web_connections_go_through_the_proxy() {
             npm_upstream: format!("http://{WEB_IP}:8080/npm/"),
             pypi_upstream: format!("http://{WEB_IP}:8080/simple/"),
             pypi_files_upstream: format!("http://{WEB_IP}:8080/files/"),
+            crates_index_upstream: "https://index.crates.io/".into(),
+            crates_upstream: "https://static.crates.io/".into(),
+            go_upstream: "https://proxy.golang.org/".into(),
+            rubygems_upstream: "https://rubygems.org/".into(),
+            maven_upstream: "https://repo.maven.apache.org/maven2/".into(),
             osv: format!("http://{WEB_IP}:8080/osv/"),
         },
     };

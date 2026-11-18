@@ -6,7 +6,7 @@
 //! reads the hostname the client asks for (the TLS ClientHello's SNI, or the
 //! HTTP `Host`), logs it for the machine, and passes the connection on to
 //! where it was going, byte for byte, without decrypting it. For the public
-//! npm and PyPI registries' hostnames ([`REGISTRY_HOSTS`]) it terminates TLS
+//! package registries' hostnames ([`REGISTRY_HOSTS`]) it terminates TLS
 //! instead, with a certificate from the machine's own CA ([`ca`]), and serves
 //! the request itself: versions OSV reports as malware and versions newer
 //! than the cooldown are left out of metadata, and malware downloads are
@@ -18,7 +18,11 @@
 //! the rest go out as they came.
 
 pub mod ca;
+mod cargo;
 pub mod firewall;
+mod gems;
+mod golang;
+mod maven;
 mod npm;
 mod osv;
 mod pypi;
@@ -35,13 +39,22 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// The registries' hostnames whose connections are decrypted and checked.
-/// Fixed here, not configured: a machine's CA is constrained to these names.
+/// Fixed here, not configured: a machine's CA is constrained to these names
+/// ([`ca`]). One whose CA predates a name passes that name unchecked until
+/// it boots again, with a new CA.
 pub const REGISTRY_HOSTS: &[&str] = &[
     "registry.npmjs.org",
     "registry.npmjs.com",
     "registry.yarnpkg.com",
     "pypi.org",
     "files.pythonhosted.org",
+    "index.crates.io",
+    "static.crates.io",
+    "proxy.golang.org",
+    "rubygems.org",
+    "index.rubygems.org",
+    "repo.maven.apache.org",
+    "repo1.maven.org",
 ];
 
 /// Outer SNI names of Encrypted Client Hello providers. A connection naming
