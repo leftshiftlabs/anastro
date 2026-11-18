@@ -656,7 +656,7 @@ in
       requires = [ "anastro-op-sdk.socket" ];
       unitConfig.StartLimitIntervalSec = 0;
       environment = {
-        ANASTRO_VERSION = cfg.package.version;
+        ANASTRO_VERSION = cfg.package.version or "dev";
         NODE_ENV = "production";
       };
       serviceConfig = (builtins.removeAttrs hardening [ "MemoryDenyWriteExecute" ]) // {
