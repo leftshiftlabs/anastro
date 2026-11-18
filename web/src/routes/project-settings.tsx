@@ -15,6 +15,7 @@ import { notify } from "@/components/notices";
 import { SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { ErrorAlert } from "@/components/error-alert";
 import { TriggerList } from "@/components/triggers";
+import { ProjectLinearTeams } from "./linear";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -61,6 +62,7 @@ export function ProjectSettings({ project }: { project: Project }) {
             <Boards project={project} owner={owner} />
             {project.boards && <Triggers project={project} canEdit={owner || members.data?.some((m) => m.user_id === myId && m.role === "editor") === true} />}
             <Repositories project={project} owner={owner} />
+            {project.boards && <ProjectLinearTeams project={project} owner={owner} />}
             <ProjectSecrets org={org} project={project} />
             <MachineTokens project={project} />
             <MachineDefaults project={project.id} canEdit={owner} />

@@ -180,6 +180,13 @@ pub enum ProjectCmd {
         #[command(subcommand)]
         cmd: Option<crate::integrations::ReposCmd>,
     },
+    /// The Linear teams a project's boards take issues from.
+    LinearTeam {
+        #[command(flatten)]
+        project: ProjectScope,
+        #[command(subcommand)]
+        cmd: Option<crate::linear::LinearTeamCmd>,
+    },
     /// A project's secrets from 1Password: bindings, approvals and agents'
     /// saves (§19.5–§19.7).
     #[command(alias = "secrets")]
@@ -621,6 +628,9 @@ pub async fn project_cmd(
         ProjectCmd::Notes { project, cmd } => {
             return crate::notes::notes(session, flag, project.name(session)?, cmd).await;
         }
+        ProjectCmd::LinearTeam { project, cmd } => {
+            return crate::linear::teams(session, flag, project.name(session)?, cmd).await;
+        }
         ProjectCmd::Secret { project, cmd } => {
             return crate::integrations::secrets(session, flag, project.name(session)?, cmd).await;
         }
@@ -653,6 +663,7 @@ pub async fn project_cmd(
     let org = org(session, flag).await?;
     match cmd {
         ProjectCmd::Repo { .. }
+        | ProjectCmd::LinearTeam { .. }
         | ProjectCmd::Notes { .. }
         | ProjectCmd::Secret { .. }
         | ProjectCmd::Boards { .. } => {

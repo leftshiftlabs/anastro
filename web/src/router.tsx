@@ -33,6 +33,7 @@ import {
   KeySettings,
 } from "./routes/settings";
 import { AboutSettings, AppearanceSettings, DefaultsSettings, DiffSettings, KeybindingSettings, NotificationSettings } from "./routes/preferences";
+import { LinearSettings } from "./routes/linear";
 import { SecretSettings } from "./routes/secrets";
 import { SignIn } from "./routes/sign-in";
 import { UsageSettings } from "./routes/usage";
@@ -180,6 +181,7 @@ const settingsPages = [
   createRoute({ getParentRoute: () => settingsRoute, path: "/usage", component: UsageSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/about", component: AboutSettings }),
   createRoute({ getParentRoute: () => settingsRoute, path: "/secrets", component: SecretSettings }),
+  createRoute({ getParentRoute: () => settingsRoute, path: "/linear", component: LinearSettings }),
   // Where GitHub sends the browser back to (§19.1): the manifest flow's and
   // an account link's code, or an install's installation.
   createRoute({

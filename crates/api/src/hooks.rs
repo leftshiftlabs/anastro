@@ -1,9 +1,9 @@
 //! The hooks listener (§11.5): everything the Cloudflare tunnel's hooks
 //! hostname reaches, on a loopback port of its own. Not the API router: a
-//! request here gets GitHub's webhook and setup redirect, triggers' webhooks
-//! (`/hooks/triggers/{id}`), the redirect store's landing page, the signed
-//! `/.well-known/anastro`, and `/healthz`, and nothing else, whatever its
-//! path.
+//! request here gets GitHub's webhook and setup redirect, triggers' and
+//! Linear's webhooks (`/hooks/triggers/{id}`, `/hooks/linear`), the redirect
+//! store's landing page, the signed `/.well-known/anastro`, and `/healthz`,
+//! and nothing else, whatever its path.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use crate::AppState;
-use crate::cluster::integrations::{github, redirects};
+use crate::cluster::integrations::{github, linear, redirects};
 use crate::cluster::triggers;
 
 /// GitHub's webhooks are the largest thing that comes in here.
@@ -44,6 +44,7 @@ pub fn app(state: AppState, node_config: Option<PathBuf>) -> Router {
         )
         .route("/v1/integrations/github/setup", get(github::github_setup))
         .route("/hooks/triggers/{id}", post(triggers::webhook))
+        .route("/hooks/linear", post(linear::webhook))
         .route("/v1/redirects/{flow}", get(redirects::land))
         .with_state(state)
         .route(

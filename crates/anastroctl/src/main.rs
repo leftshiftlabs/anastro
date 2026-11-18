@@ -14,6 +14,7 @@ mod hardware;
 mod inference;
 mod init;
 mod integrations;
+mod linear;
 mod machines;
 mod mcp;
 mod node;
@@ -249,6 +250,11 @@ enum Cmd {
     Github {
         #[command(subcommand)]
         cmd: integrations::GithubCmd,
+    },
+    /// The org's Linear workspaces, connected through their Linear apps.
+    Linear {
+        #[command(subcommand)]
+        cmd: linear::LinearCmd,
     },
     /// Anastro as an MCP server for a client on this device (§18.2).
     Mcp {
@@ -1204,6 +1210,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
+        Cmd::Linear { cmd } => {
+            let session = ctx.session().await?;
+            let result = linear::run(&session, ctx.org(), cmd).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
         Cmd::Mcp { cmd } => {
             let session = ctx.session().await?;
             let result = mcp::run(&session, cmd).await;
@@ -1795,7 +1807,7 @@ mod tests {
     #[test]
     fn the_command_tree_is_sound() {
         super::command().debug_assert();
-        assert_eq!(super::command().get_subcommands().count(), 18);
+        assert_eq!(super::command().get_subcommands().count(), 19);
     }
 
     #[test]

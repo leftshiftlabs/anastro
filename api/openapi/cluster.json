@@ -9275,6 +9275,293 @@
         ]
       }
     },
+    "/v1/orgs/{org}/linear": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The org's connected Linear workspaces.",
+        "operationId": "list_linear_workspaces",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinearWorkspace"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Connect a Linear workspace through its Linear app (client credentials):\nthe app registers its webhook when it has `admin` and the tunnel is on.\nConnecting it again takes new credentials. Recorded.",
+        "operationId": "connect_linear",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectLinear"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinearWorkspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/linear/{workspace}": {
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Disconnect a workspace: its webhook goes, and projects' teams of it.\nCards and sources stay, and stop syncing. Recorded.",
+        "operationId": "disconnect_linear",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/linear/{workspace}/teams": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "A workspace's teams, as Linear has them now, for projects to add.",
+        "operationId": "list_linear_workspace_teams",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinearTeam"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:member"
+        ]
+      }
+    },
+    "/v1/orgs/{org}/linear/{workspace}/webhook": {
+      "put": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "A webhook added in Linear by hand (the app lacked `admin`): its signing secret.",
+        "operationId": "set_linear_webhook_secret",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Org ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workspace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinearWebhookSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinearWorkspace"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "org",
+          "path": "org"
+        },
+        "x-roles": [
+          "org:admin"
+        ]
+      }
+    },
     "/v1/orgs/{org}/mcp-servers": {
       "get": {
         "tags": [
@@ -12136,6 +12423,217 @@
           }
         },
         "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
+    "/v1/projects/{project}/linear-teams": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "The Linear teams the project uses: its sources and Add from an issue offer only these.",
+        "operationId": "list_project_linear_teams",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinearTeam"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "Add one of a connected workspace's teams to the project.",
+        "operationId": "add_project_linear_team",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddLinearTeam"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinearTeam"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/linear-teams/{team}": {
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "remove_project_linear_team",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "team",
+            "in": "path",
+            "description": "Its ID or key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:owner"
+        ]
+      }
+    },
+    "/v1/projects/{project}/linear-teams/{team}/states": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "A project team's workflow states, in order: for a card's Issue state and a column's Linear states.",
+        "operationId": "list_linear_team_states",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "team",
+            "in": "path",
+            "description": "Its ID or key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinearState"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
         "x-resource": {
           "kind": "project",
           "path": "project"
@@ -19290,6 +19788,23 @@
           }
         }
       },
+      "AddLinearTeam": {
+        "type": "object",
+        "required": [
+          "workspace",
+          "team"
+        ],
+        "properties": {
+          "team": {
+            "type": "string",
+            "description": "Its ID or key."
+          },
+          "workspace": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "AddMcpServer": {
         "type": "object",
         "description": "`POST /v1/orgs/{org}/mcp-servers`.",
@@ -20587,6 +21102,16 @@
             "type": "string",
             "format": "uuid"
           },
+          "linear_states": {
+            "type": "object",
+            "description": "The Linear state a Linear card's issue moves to as it enters, by team ID.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "name": {
             "type": "string"
           },
@@ -21286,6 +21811,22 @@
           "down",
           "disabled"
         ]
+      },
+      "ConnectLinear": {
+        "type": "object",
+        "description": "Connect a workspace through a Linear OAuth app made for it, with client\ncredentials turned on: the app acts as itself, never as a person.",
+        "required": [
+          "client_id",
+          "client_secret"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "type": "string"
+          }
+        }
       },
       "ConnectMcpServer": {
         "type": "object",
@@ -24390,6 +24931,25 @@
                 "type": "string"
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "Its ID or identifier (`ENG-42`).",
+            "required": [
+              "issue",
+              "kind"
+            ],
+            "properties": {
+              "issue": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "linear"
+                ]
+              }
+            }
           }
         ],
         "description": "An issue, by where it lives."
@@ -24466,6 +25026,119 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "LinearState": {
+        "type": "object",
+        "description": "A team's workflow state.",
+        "required": [
+          "id",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`triage`, `backlog`, `unstarted`, `started`, `completed` or `canceled`."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "LinearTeam": {
+        "type": "object",
+        "required": [
+          "id",
+          "key",
+          "name",
+          "workspace"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string",
+            "description": "`ENG`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "LinearWebhook": {
+        "type": "string",
+        "description": "How a workspace's issue changes reach the cluster.",
+        "enum": [
+          "registered",
+          "manual",
+          "none"
+        ]
+      },
+      "LinearWebhookSecret": {
+        "type": "object",
+        "description": "A webhook added in Linear by hand: its signing secret.",
+        "required": [
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": "string"
+          }
+        }
+      },
+      "LinearWorkspace": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "url_key",
+          "client_id",
+          "webhook",
+          "connected_at"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "connected_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "connected_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url_key": {
+            "type": "string"
+          },
+          "webhook": {
+            "$ref": "#/components/schemas/LinearWebhook"
+          },
+          "webhook_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where Linear sends webhooks, with the tunnel on: to add by hand\nwhen the app couldn't register one."
           }
         }
       },
@@ -28493,12 +29166,20 @@
       "SetIssueState": {
         "type": "object",
         "description": "`POST …/cards/{card}/issue`: close or reopen its issue.",
-        "required": [
-          "open"
-        ],
         "properties": {
           "open": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "A GitHub issue: open or closed."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A Linear issue: its team's workflow state's ID."
           }
         }
       },
@@ -28803,6 +29484,39 @@
               "repo": {
                 "type": "string",
                 "description": "`owner/name`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "One of the project's Linear teams' open issues with all these labels.",
+            "required": [
+              "team",
+              "kind"
+            ],
+            "properties": {
+              "assignee": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "An assignee's email."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "linear"
+                ]
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "team": {
+                "type": "string",
+                "description": "The team's ID."
               }
             }
           }
@@ -30822,6 +31536,19 @@
                 "type": "null"
               }
             ]
+          },
+          "linear_states": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Replaces the column's Linear states: {team ID: state ID}; `{}` clears them.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "name": {
             "type": [

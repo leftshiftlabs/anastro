@@ -24,6 +24,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"add_mcp_server", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("add_project_linear_team:project:owner")
+permit (principal, action == Action::"add_project_linear_team", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("add_project_repo:project:owner")
 permit (principal, action == Action::"add_project_repo", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
@@ -241,6 +245,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"confirm_assistant_grant", resource)
 when { principal is User || principal is ServiceAccount };
 
+@id("connect_linear:org:admin")
+permit (principal, action == Action::"connect_linear", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
+
 @id("connect_mcp_server:authenticated")
 permit (principal, action == Action::"connect_mcp_server", resource)
 when { principal is User || principal is ServiceAccount };
@@ -415,6 +423,10 @@ when { resource has project_editor && principal in resource.project_editor };
 @id("disable_assistant:authenticated")
 permit (principal, action == Action::"disable_assistant", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("disconnect_linear:org:admin")
+permit (principal, action == Action::"disconnect_linear", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("disconnect_mcp_server:authenticated")
 permit (principal, action == Action::"disconnect_mcp_server", resource)
@@ -744,6 +756,18 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"list_invites", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("list_linear_team_states:project:viewer")
+permit (principal, action == Action::"list_linear_team_states", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("list_linear_workspace_teams:org:member")
+permit (principal, action == Action::"list_linear_workspace_teams", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_member && principal in resource.org_member };
+
+@id("list_linear_workspaces:org:viewer")
+permit (principal, action == Action::"list_linear_workspaces", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
+
 @id("list_machines:authenticated")
 permit (principal, action == Action::"list_machines", resource)
 when { principal is User || principal is ServiceAccount };
@@ -792,6 +816,10 @@ when { (principal is User || principal is ServiceAccount) && resource has org_ad
 @id("list_orgs:authenticated")
 permit (principal, action == Action::"list_orgs", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("list_project_linear_teams:project:viewer")
+permit (principal, action == Action::"list_project_linear_teams", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_project_machines:project:viewer")
 permit (principal, action == Action::"list_project_machines", resource)
@@ -1108,6 +1136,10 @@ when { principal is User || principal is ServiceAccount };
 permit (principal, action == Action::"remove_org_member", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
+@id("remove_project_linear_team:project:owner")
+permit (principal, action == Action::"remove_project_linear_team", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
 @id("remove_project_member:project:owner")
 permit (principal, action == Action::"remove_project_member", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
@@ -1265,6 +1297,10 @@ permit (principal in Role::"cluster:admin", action == Action::"set_cluster_secre
 @id("set_default_inference_account:authenticated")
 permit (principal, action == Action::"set_default_inference_account", resource)
 when { principal is User || principal is ServiceAccount };
+
+@id("set_linear_webhook_secret:org:admin")
+permit (principal, action == Action::"set_linear_webhook_secret", resource)
+when { (principal is User || principal is ServiceAccount) && resource has org_admin && principal in resource.org_admin };
 
 @id("set_machine_defaults:project:owner")
 permit (principal, action == Action::"set_machine_defaults", resource)

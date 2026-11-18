@@ -401,8 +401,8 @@ Settings → Notifications.
 
 ## 8. Issue sources
 
-Status: built for GitHub; Linear comes with its app (§10.2). Notices of a
-failing source are §7's. `crates/api/src/cluster/board_sources.rs`,
+Status: built, for GitHub and Linear (§10.2). Notices of a failing source
+are §7's. `crates/api/src/cluster/board_sources.rs`,
 `crates/db/src/sources.rs`, migration `0111_issue_sources.sql`.
 
 ### 8.1 A source
@@ -412,7 +412,7 @@ A board may have **sources** (`boards.sources`, `/v1/projects/{p}/boards/{b}/sou
 
 | Field | |
 |---|---|
-| `filter` | `{"kind": "github", "repo", "labels", "assignee", "milestone"}`: one of the project's repositories, plus labels (all of them), optionally an assignee (a login) and a milestone (its number). Open issues only. Linear: §10.2. |
+| `filter` | `{"kind": "github", "repo", "labels", "assignee", "milestone"}`: one of the project's repositories, plus labels (all of them), optionally an assignee (a login) and a milestone (its number). Or `{"kind": "linear", "team", "labels", "assignee"}`: one of the project's Linear teams (kept by ID), labels (all of them) and an assignee's email. Open issues only (Linear: not done or canceled). |
 | `column` | Where new cards go: the board's first column by default |
 | `max_in_flight` | For a column with a step: how many of this source's cards may be at work at once (default 3, at most 50) |
 | `access` | For threads it starts: `supervised` by default, since issue text comes from outside |
@@ -477,12 +477,13 @@ already on the board is refused (409).
 ### 8.5 Linear state
 
 - A card from Linear has an **Issue state** picker in its menu: the issue's
-  team's states. GitHub cards have **Close issue** and **Reopen issue**
-  (`POST …/cards/{card}/issue {open}`, `anastroctl board card issue BOARD
-  CARD close|reopen`), as the app.
+  team's states (`POST …/cards/{card}/issue {state}`). GitHub cards have
+  **Close issue** and **Reopen issue** (`{open}`), as the app. Both are
+  `anastroctl board card issue BOARD CARD close|reopen|STATE`.
 - A column may map to a Linear state per team (`linear_states:
-  {team: state}`). When a Linear card enters the column, its issue moves to
-  that state.
+  {team: state}`, Linear states in the column's menu, `anastroctl board
+  column linear-state BOARD COLUMN TEAM STATE|none`). When a Linear card
+  enters the column, its issue moves to that state, off the mover's path.
 - State goes one way, from the board to Linear: a state changed in Linear
   doesn't move the card. Two-way sync would loop through webhooks and fight
   people's drags. It can come later as a per-board choice.
@@ -668,27 +669,42 @@ does, sources and comments on its repositories say they're waiting for it.
 
 ### 10.2 Linear app
 
-An org owner or admin connects a Linear workspace at Settings → Integrations
-→ Linear. Linear has no manifest flow like GitHub's, so the admin:
+Status: built. `crates/api/src/cluster/integrations/linear.rs`,
+`crates/integrations/src/linear.rs` (and a fake Linear for tests),
+`crates/db/src/linear.rs`, migration `0113_linear.sql`, Settings → Linear,
+the project's Linear teams in its settings, and `anastroctl linear` and
+`anastroctl project linear-team`.
 
-1. Creates an OAuth application in Linear with the redirect URL the page
-   shows: `apid`'s `/v1/integrations/linear/callback`, or the hooks
-   hostname's redirect store (spec §11.5).
+An org owner or admin connects a Linear workspace at Settings → Linear.
+Linear has no manifest flow like GitHub's, so the admin:
+
+1. Creates an OAuth application in Linear (Settings → API) and turns on
+   client credentials. No redirect URL is needed.
 2. Pastes its client ID and secret.
-3. Authorizes with `actor=application`, so comments and state changes show
-   as the app, not as a person. The scopes are `read`, `write`, and `admin`
-   to register the webhook. Without `admin`, the page shows the webhook URL
-   and secret to add in Linear by hand.
 
-- Tokens and the webhook secret are sealed with `integrations/kek` (spec §19.1)
-  and refreshed as connectors' are (spec §19.9).
+`apid` takes the app's token with the client credentials grant, which acts as
+the app itself: comments and state changes show as the app, never as a
+person, and no one's browser has to come back to the cluster. The scopes are
+`read`, `write`, and `admin` to register the webhook. Without `admin` (or
+without the tunnel), the page shows the webhook URL to add in Linear by hand,
+for Issues, and takes the signing secret Linear gives it
+(`PUT /v1/orgs/{org}/linear/{workspace}/webhook`).
+
+- The client secret, the token and the webhook secret are sealed with
+  `integrations/kek` (spec §19.1). A token within a day of expiring is taken
+  again before it's used.
 - Webhooks arrive at `/hooks/linear` and are checked by `Linear-Signature`
-  (HMAC-SHA256 of the body) and a `webhookTimestamp` within a minute.
+  (HMAC-SHA256 of the body) against each workspace connected to the payload's
+  organization, and a `webhookTimestamp` within a minute. Like GitHub's,
+  they're hints: an `Issue` event makes the sources reading its team sync now.
 - An org may connect several Linear workspaces. A project lists the Linear
-  teams it uses, as it lists its repositories, and sources and Add from an
-  issue offer only those.
-- `anastroctl integration linear connect | status | disconnect`, and
-  `anastroctl project linear-team add | rm | list`.
+  teams it uses (owners add them), as it lists its repositories, and sources
+  and Add from an issue offer only those.
+- Connecting and disconnecting are the `org.linear_connected` and
+  `org.linear_disconnected` audit events. Disconnecting removes the app's
+  webhook and the projects' teams of the workspace; cards and sources stay.
+- `anastroctl linear connect | status | teams | webhook-secret | disconnect`,
+  and `anastroctl project linear-team list | add | rm | states`.
 
 ## 11. Storage
 

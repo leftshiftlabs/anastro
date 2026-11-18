@@ -420,6 +420,8 @@ pub struct WriteBack {
     pub card_id: Uuid,
     pub project_id: Uuid,
     pub external_id: String,
+    /// `acme/api#12`, `ENG-42`.
+    pub key: String,
     pub thread_id: Option<Uuid>,
     pub thread_title: Option<String>,
     pub column_name: String,
@@ -432,7 +434,7 @@ pub struct WriteBack {
 pub async fn write_backs(db: &Db, kind: &str) -> Result<Vec<WriteBack>, sqlx::Error> {
     let mut conn = db.read().await?;
     sqlx::query_as(
-        "select c.id as card_id, b.project_id, i.external_id, c.thread_id, t.title as thread_title, \
+        "select c.id as card_id, b.project_id, i.external_id, i.key, c.thread_id, t.title as thread_title, \
            k.name as column_name, c.review, c.review_round, \
            k.id = (select k2.id from boards.columns k2 where k2.board_id = c.board_id order by k2.position desc limit 1) as last_column, \
            coalesce((select array_agg(p.repo || '#' || p.number order by p.repo, p.number) \

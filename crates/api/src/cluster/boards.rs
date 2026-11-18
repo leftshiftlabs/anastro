@@ -183,6 +183,7 @@ fn column_body(c: &db_boards::Column) -> BoardColumn {
         gate: super::gates::gate_of(c),
         on_merged: c.on_merged,
         on_closed: c.on_closed,
+        linear_states: serde_json::from_value(c.linear_states.clone()).unwrap_or_default(),
     }
 }
 
@@ -588,6 +589,7 @@ pub(super) async fn entered(
     column: &db_boards::Column,
     user: Uuid,
 ) -> Option<String> {
+    super::board_sources::linear_on_enter(state, project, card, column);
     if column.prompt.is_some() {
         // A blocked card's step waits until what it depends on is done.
         let db = match db(state) {
@@ -883,6 +885,10 @@ async fn update_column(
             .transpose()?,
         on_merged: req.on_merged,
         on_closed: req.on_closed,
+        linear_states: match &req.linear_states {
+            Some(m) => Some(super::board_sources::linear_states(&state, resource.id, m).await?),
+            None => None,
+        },
         gate: match req.gate {
             None => None,
             Some(None) => Some(None),

@@ -31,6 +31,7 @@ struct Cluster {
     api: Router,
     agent: Router,
     github: FakeGithub,
+    linear: anastro_integrations::fake_linear::FakeLinear,
     connect: FakeConnect,
     org: Uuid,
     project: Uuid,
@@ -136,6 +137,7 @@ impl Cluster {
         .unwrap();
 
         let github = FakeGithub::start().await;
+        let linear = anastro_integrations::fake_linear::FakeLinear::start().await;
         let connect = FakeConnect::start().await;
         let opd = server::router(Arc::new(server::Opd {
             kek: Kek::generate(server::PURPOSE),
@@ -146,6 +148,7 @@ impl Cluster {
             integrations: Some(Arc::new(
                 Integrations::new(Kek::generate(PURPOSE))
                     .with_github(Github::new(&github.url, &github.url), false)
+                    .with_linear(anastro_integrations::linear::Linear::new(&linear.url))
                     .with_opd(OpdClient::InProcess(opd))
                     .with_public_url(Some("https://anastro.example.com".into())),
             )),
@@ -157,6 +160,7 @@ impl Cluster {
             state,
             pool,
             github,
+            linear,
             connect,
             org,
             project,
@@ -3899,4 +3903,316 @@ async fn github_triggers_poll_and_hear_webhooks(pool: PgPool) {
         created["message"],
         "Check https://github.com/acme/api/compare/a...b"
     );
+}
+
+/// Linear (docs/board-automation.md §10.2, §8): an org admin connects a
+/// workspace through its app, which registers its webhook; a project adds a
+/// team; a source files its labelled issues as cards that follow them; a
+/// column moves its cards' issues to a state; cards comment and set state
+/// as the app; signed webhooks make sources sync at once.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn linear_workspaces_teams_sources_and_states(pool: PgPool) {
+    use anastro_integrations::fake_linear::{
+        CLIENT_ID, CLIENT_SECRET, ORG_ID, TEAM, WEBHOOK_SECRET,
+    };
+    let mut c = Cluster::new(pool.clone()).await;
+    let _calls = c.with_boards().await;
+    let worker = || anastro_api::cluster::boards::advance_done(&c.state);
+    let linear = format!("/v1/orgs/{}/linear", c.org);
+    let creds = json!({"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET});
+    let (status, _) = c
+        .call(Method::POST, &linear, c.bob.1, Some(creds.clone()))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "org admins connect");
+    let (status, v) = c
+        .call(
+            Method::POST,
+            &linear,
+            c.alice,
+            Some(json!({"client_id": CLIENT_ID, "client_secret": "nope"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let ws = c.ok(Method::POST, &linear, c.alice, Some(creds)).await;
+    assert_eq!(ws["name"], "Acme");
+    assert_eq!(ws["webhook"], "registered");
+    assert_eq!(
+        ws["webhook_url"],
+        "https://anastro.example.com/hooks/linear"
+    );
+    assert_eq!(
+        c.linear.state.lock().unwrap().webhooks,
+        vec!["https://anastro.example.com/hooks/linear".to_owned()]
+    );
+    assert_eq!(c.events("org.linear_connected").await, 1);
+    let wid = ws["id"].as_str().unwrap().to_owned();
+    let teams = c
+        .ok(Method::GET, &format!("{linear}/{wid}/teams"), c.bob.1, None)
+        .await;
+    assert_eq!(teams.as_array().unwrap().len(), 2);
+
+    // A project's teams: owners add them.
+    let project_teams = format!("/v1/projects/{}/linear-teams", c.project);
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &project_teams,
+            c.bob.1,
+            Some(json!({"workspace": wid, "team": "ENG"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let eng = c
+        .ok(
+            Method::POST,
+            &project_teams,
+            c.alice,
+            Some(json!({"workspace": wid, "team": "eng"})),
+        )
+        .await;
+    assert_eq!(
+        (eng["id"].as_str(), eng["key"].as_str()),
+        (Some(TEAM), Some("ENG"))
+    );
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &project_teams,
+            c.alice,
+            Some(json!({"workspace": wid, "team": "ENG"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let states = c
+        .ok(
+            Method::GET,
+            &format!("{project_teams}/ENG/states"),
+            c.carol,
+            None,
+        )
+        .await;
+    assert_eq!(states[2]["name"], "In Progress");
+
+    // A source of the team's bug issues: drafts in Backlog.
+    let boards = format!("/v1/projects/{}/boards", c.project);
+    c.ok(
+        Method::POST,
+        &boards,
+        c.bob.1,
+        Some(json!({"name": "Eng", "template": "pipeline"})),
+    )
+    .await;
+    c.linear
+        .issue("ENG-1", "Login broken", "Steps: sign in.", &["Bug"]);
+    c.linear.issue("ENG-2", "Write docs", "", &[]);
+    c.linear.issue("ENG-3", "Dark mode", "", &[]);
+    c.linear.issue("ENG-4", "Crash on save", "", &["bug"]);
+    let sources = format!("{boards}/Eng/sources");
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &sources,
+            c.bob.1,
+            Some(json!({"filter": {"kind": "linear", "team": "OPS"}})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "not one of the project's teams"
+    );
+    let src = c
+        .ok(
+            Method::POST,
+            &sources,
+            c.bob.1,
+            Some(json!({"filter": {"kind": "linear", "team": "ENG", "labels": ["bug"]}})),
+        )
+        .await;
+    assert_eq!(src["filter"]["team"], TEAM, "kept by ID");
+    worker().await.unwrap();
+    let board = c
+        .ok(Method::GET, &format!("{boards}/Eng"), c.carol, None)
+        .await;
+    let mut keys: Vec<&str> = board["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["issue"]["key"].as_str().unwrap())
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["ENG-1", "ENG-4"], "{board}");
+    let login = board["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["issue"]["key"] == "ENG-1")
+        .unwrap()
+        .clone();
+    assert_eq!(login["issue"]["state"], "Todo");
+    assert_eq!(login["issue"]["kind"], "linear");
+    assert_eq!(
+        login["description"],
+        "Steps: sign in.\n\n[ENG-1](https://linear.app/acme/issue/ENG-1)"
+    );
+
+    // Webhooks: signed, recent, and a hint to sync now.
+    c.linear
+        .with_issue("ENG-1", |i| i["title"] = json!("Login broken on Safari"));
+    c.linear.move_issue("ENG-4", "Done");
+    let hook = |at: i64| {
+        json!({"type": "Issue", "action": "update", "organizationId": ORG_ID,
+               "data": {"id": "issue-eng-1", "teamId": TEAM}, "webhookTimestamp": at})
+        .to_string()
+    };
+    let deliver = |body: String, sig: String| {
+        let hooks = anastro_api::hooks::app(c.state.clone(), None);
+        async move {
+            hooks
+                .oneshot(
+                    Request::post("/hooks/linear")
+                        .header("linear-signature", sig)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let body = hook(now);
+    assert_eq!(
+        deliver(body.clone(), "00".into()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let stale = hook(now - 300_000);
+    let sig = anastro_integrations::linear::sign_webhook(WEBHOOK_SECRET, stale.as_bytes());
+    assert_eq!(
+        deliver(stale, sig).await,
+        StatusCode::UNAUTHORIZED,
+        "too old"
+    );
+    let sig = anastro_integrations::linear::sign_webhook(WEBHOOK_SECRET, body.as_bytes());
+    assert_eq!(deliver(body, sig).await, StatusCode::OK);
+    worker().await.unwrap();
+    let board = c
+        .ok(Method::GET, &format!("{boards}/Eng"), c.carol, None)
+        .await;
+    let cards = board["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1, "the done draft went: {board}");
+    assert_eq!(cards[0]["title"], "Login broken on Safari");
+
+    // Plan moves its Linear cards' issues to In Progress; its step starts the card, which comments.
+    let plan = board["board"]["columns"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = c
+        .call(
+            Method::PATCH,
+            &format!("{boards}/Eng/columns/{plan}"),
+            c.bob.1,
+            Some(json!({"linear_states": {"ENG": "Nowhere"}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let d = c
+        .ok(
+            Method::PATCH,
+            &format!("{boards}/Eng/columns/{plan}"),
+            c.bob.1,
+            Some(json!({"linear_states": {"ENG": "In Progress"}})),
+        )
+        .await;
+    assert_eq!(
+        d["board"]["columns"][1]["linear_states"],
+        json!({ TEAM: "st-progress" })
+    );
+    let card = cards[0]["id"].as_str().unwrap().to_owned();
+    c.ok(
+        Method::PATCH,
+        &format!("{boards}/Eng/cards/{card}"),
+        c.bob.1,
+        Some(json!({"column": plan, "position": 0})),
+    )
+    .await;
+    for _ in 0..100 {
+        if !c.linear.state.lock().unwrap().state_changes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        c.linear.state.lock().unwrap().state_changes,
+        vec![("issue-eng-1".to_owned(), "st-progress".to_owned())]
+    );
+    worker().await.unwrap();
+    let comments = c.linear.state.lock().unwrap().comments.clone();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert_eq!(comments[0].0, "issue-eng-1");
+    assert!(
+        comments[0].1.starts_with("Anastro is working on this: **"),
+        "{comments:?}"
+    );
+    worker().await.unwrap();
+    assert_eq!(c.linear.state.lock().unwrap().comments.len(), 1, "once");
+
+    // The card's Issue state, as the app; GitHub's open/close doesn't apply.
+    let (status, _) = c
+        .call(
+            Method::POST,
+            &format!("{boards}/Eng/cards/{card}/issue"),
+            c.bob.1,
+            Some(json!({"open": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let set = c
+        .ok(
+            Method::POST,
+            &format!("{boards}/Eng/cards/{card}/issue"),
+            c.bob.1,
+            Some(json!({"state": "st-review"})),
+        )
+        .await;
+    assert_eq!(set["issue"]["state"], "In Review");
+
+    // Added by hand from a search.
+    let hits = c
+        .ok(
+            Method::GET,
+            &format!("/v1/projects/{}/issues?q=dark", c.project),
+            c.carol,
+            None,
+        )
+        .await;
+    assert_eq!(hits.as_array().unwrap().len(), 1, "{hits}");
+    assert_eq!(hits[0]["key"], "ENG-3");
+    let made = c
+        .ok(
+            Method::POST,
+            &format!("{boards}/Eng/cards"),
+            c.bob.1,
+            Some(json!({"issue": hits[0]["issue"]})),
+        )
+        .await;
+    assert_eq!(made["card"]["issue"]["key"], "ENG-3");
+    assert_eq!(made["card"]["title"], "Dark mode");
+
+    // Disconnected: its webhook goes, and so do the project's teams.
+    let (status, _) = c
+        .call(Method::DELETE, &format!("{linear}/{wid}"), c.alice, None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        c.linear.state.lock().unwrap().deleted_webhooks,
+        vec!["hook-1".to_owned()]
+    );
+    assert_eq!(
+        c.ok(Method::GET, &project_teams, c.carol, None).await,
+        json!([])
+    );
+    assert_eq!(c.events("org.linear_disconnected").await, 1);
 }

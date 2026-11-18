@@ -13,6 +13,7 @@ mod gh;
 mod git;
 pub(crate) mod github;
 pub(super) mod issues;
+pub(crate) mod linear;
 pub mod mcp;
 pub(super) mod pulls;
 pub(crate) mod redirects;
@@ -49,12 +50,15 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(secrets::router())
         .merge(mcp::router())
         .merge(redirects::router())
+        .merge(linear::router())
 }
 
 /// What `apid` needs for §19; one per process, any node serves any request.
 pub struct Integrations {
     kek: Kek,
     github: Option<GithubSettings>,
+    /// Linear's API, for orgs' Linear apps (docs/board-automation.md §10.2).
+    linear: anastro_integrations::linear::Linear,
     opd: Option<OpdClient>,
     /// `https://<api.public_hostname>`: webhooks and GitHub's redirects.
     public_url: Option<String>,
@@ -112,6 +116,7 @@ impl Integrations {
         Self {
             kek,
             github: None,
+            linear: Default::default(),
             opd: None,
             public_url: None,
             app: Mutex::default(),
@@ -140,6 +145,12 @@ impl Integrations {
             api,
             require_user_access,
         });
+        self
+    }
+
+    /// Linear's API somewhere else (a fake, in tests).
+    pub fn with_linear(mut self, linear: anastro_integrations::linear::Linear) -> Self {
+        self.linear = linear;
         self
     }
 

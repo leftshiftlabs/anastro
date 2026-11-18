@@ -7,6 +7,7 @@ pub mod dwfs;
 pub mod hardware;
 pub mod inference;
 pub mod integrations;
+pub mod linear;
 pub mod machines;
 pub mod mcp;
 pub mod orgs;

@@ -2,6 +2,8 @@
 //! thread or a draft of one, and columns with steps that hand each card
 //! entering them to its thread's agent.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -68,6 +70,9 @@ pub struct BoardColumn {
     /// Where they go when they close unmerged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_closed: Option<Uuid>,
+    /// The Linear state a Linear card's issue moves to as it enters, by team ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub linear_states: BTreeMap<String, String>,
 }
 
 /// A column's gate (docs/board-automation.md §5): its cards stay until
@@ -379,6 +384,9 @@ pub struct UpdateColumn {
     )]
     #[schema(value_type = Option<Uuid>)]
     pub on_closed: Option<Option<Uuid>>,
+    /// Replaces the column's Linear states: {team ID: state ID}; `{}` clears them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_states: Option<BTreeMap<String, String>>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -580,6 +588,16 @@ pub enum SourceFilter {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         milestone: Option<u64>,
     },
+    /// One of the project's Linear teams' open issues with all these labels.
+    Linear {
+        /// The team's ID.
+        team: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+        /// An assignee's email.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee: Option<String>,
+    },
 }
 
 /// A board's source of cards.
@@ -645,7 +663,14 @@ pub struct UpdateSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssueRef {
-    Github { repo: String, number: u64 },
+    Github {
+        repo: String,
+        number: u64,
+    },
+    /// Its ID or identifier (`ENG-42`).
+    Linear {
+        issue: String,
+    },
 }
 
 /// A card's issue, as last read.
@@ -679,5 +704,10 @@ pub struct IssueHit {
 /// `POST …/cards/{card}/issue`: close or reopen its issue.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SetIssueState {
-    pub open: bool,
+    /// A GitHub issue: open or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<bool>,
+    /// A Linear issue: its team's workflow state's ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }

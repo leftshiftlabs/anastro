@@ -74,16 +74,21 @@ pub enum SourceCmd {
     /// A board's sources, with when each last synced.
     #[command(alias = "ls")]
     List { board: String },
-    /// Add a source: a repository's open issues with all these labels.
+    /// Add a source: a repository's, or a Linear team's, open issues with all these labels.
     Add {
         board: String,
         /// `owner/name`, one of the project's repositories.
-        repo: String,
+        #[arg(required_unless_present = "linear", conflicts_with = "linear")]
+        repo: Option<String>,
+        /// One of the project's Linear teams, by key or ID, instead.
+        #[arg(long)]
+        linear: Option<String>,
         #[arg(long, value_delimiter = ',')]
         labels: Vec<String>,
+        /// A GitHub login, or a Linear assignee's email.
         #[arg(long)]
         assignee: Option<String>,
-        /// Its number.
+        /// Its number (GitHub).
         #[arg(long)]
         milestone: Option<u64>,
         /// Where its cards go; the first column by default.
@@ -110,12 +115,6 @@ pub enum SourceCmd {
     /// Remove a source; its cards stay.
     #[command(alias = "delete")]
     Rm { board: String, source: Uuid },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub enum IssueState {
-    Close,
-    Reopen,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -205,6 +204,15 @@ pub enum ColumnCmd {
         #[arg(long)]
         on_closed: Option<String>,
     },
+    /// The Linear state a column moves its Linear cards' issues to, per team.
+    LinearState {
+        board: String,
+        column: String,
+        /// One of the project's Linear teams, by key or ID.
+        team: String,
+        /// A state of the team, by name; `none` for none.
+        state: String,
+    },
     /// Delete an empty column.
     #[command(alias = "delete")]
     Rm { board: String, column: String },
@@ -225,16 +233,17 @@ pub enum CardCmd {
         column: Option<String>,
         #[arg(long, conflicts_with = "issue")]
         thread: Option<Uuid>,
-        /// A GitHub issue to make it from: `owner/name#12`.
+        /// An issue to make it from: `owner/name#12`, or Linear's `ENG-42`.
         #[arg(long)]
         issue: Option<String>,
     },
-    /// Close or reopen a card's GitHub issue, as the app.
+    /// Close or reopen a card's GitHub issue, or move its Linear issue to a
+    /// state (by name), as the app.
     Issue {
         board: String,
         card: String,
-        #[arg(value_enum)]
-        to: IssueState,
+        /// `close` or `reopen`, or a Linear state.
+        to: String,
     },
     /// Move a card, running the column's step.
     #[command(alias = "mv")]
@@ -673,6 +682,51 @@ impl Boards<'_> {
                     .await?;
                 self.show(&d)
             }
+            ColumnCmd::LinearState {
+                board,
+                column,
+                team,
+                state,
+            } => {
+                let d = self.detail(&board).await?;
+                let col = column_of(&d, &column)?;
+                let current = d
+                    .board
+                    .columns
+                    .iter()
+                    .find(|c| c.id == col)
+                    .map(|c| c.linear_states.clone())
+                    .unwrap_or_default();
+                let teams: Vec<anastro_api_types::linear::LinearTeam> = self
+                    .session
+                    .call(
+                        None,
+                        Method::GET,
+                        &format!("{}/linear-teams", self.project()),
+                        None,
+                    )
+                    .await?;
+                let t = teams
+                    .iter()
+                    .find(|t| t.id == team || t.key.eq_ignore_ascii_case(&team))
+                    .with_context(|| format!("{team} isn't one of the project's Linear teams"))?;
+                let mut states = current;
+                if state == "none" {
+                    states.remove(&t.id);
+                } else {
+                    states.insert(t.id.clone(), state);
+                }
+                let d: BoardDetail = self
+                    .session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("{}/{}/columns/{col}", self.base, d.board.id),
+                        Some(&json!({ "linear_states": states })),
+                    )
+                    .await?;
+                self.show(&d)
+            }
             ColumnCmd::Rm { board, column } => {
                 let d = self.detail(&board).await?;
                 let col = column_of(&d, &column)?;
@@ -704,11 +758,12 @@ impl Boards<'_> {
             } => {
                 let d = self.detail(&board).await?;
                 let issue = issue
-                    .map(|i| {
-                        let (repo, n) = i.rsplit_once('#').context("an issue is owner/name#12")?;
-                        anyhow::Ok(
+                    .map(|i| match i.rsplit_once('#') {
+                        Some((repo, n)) => anyhow::Ok(
                             json!({ "kind": "github", "repo": repo, "number": n.parse::<u64>()? }),
-                        )
+                        ),
+                        None if i.contains('-') => Ok(json!({ "kind": "linear", "issue": i })),
+                        None => bail!("an issue is owner/name#12, or a Linear issue's ENG-42"),
                     })
                     .transpose()?;
                 let column = column.map(|c| column_of(&d, &c)).transpose()?;
@@ -817,13 +872,47 @@ impl Boards<'_> {
             CardCmd::Issue { board, card, to } => {
                 let d = self.detail(&board).await?;
                 let k = card_of(&d, &card)?;
+                let linear = d
+                    .cards
+                    .iter()
+                    .find(|c| c.id == k)
+                    .and_then(|c| c.issue.as_ref())
+                    .filter(|i| i.kind == "linear");
+                let body = match linear {
+                    Some(i) => {
+                        let team = i.key.rsplit_once('-').map_or(i.key.as_str(), |(t, _)| t);
+                        let states: Vec<anastro_api_types::linear::LinearState> = self
+                            .session
+                            .call(
+                                None,
+                                Method::GET,
+                                &format!("{}/linear-teams/{team}/states", self.project()),
+                                None,
+                            )
+                            .await?;
+                        let st = states
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case(&to) || s.id == to)
+                            .with_context(|| {
+                                let names: Vec<&str> =
+                                    states.iter().map(|s| s.name.as_str()).collect();
+                                format!("{team} has no state {to:?}: {}", names.join(", "))
+                            })?;
+                        json!({ "state": st.id })
+                    }
+                    None => match to.as_str() {
+                        "close" => json!({ "open": false }),
+                        "reopen" => json!({ "open": true }),
+                        _ => bail!("a GitHub issue goes `close` or `reopen`"),
+                    },
+                };
                 let c: Card = self
                     .session
                     .call(
                         None,
                         Method::POST,
                         &format!("{}/{}/cards/{k}/issue", self.base, d.board.id),
-                        Some(&json!({ "open": matches!(to, IssueState::Reopen) })),
+                        Some(&body),
                     )
                     .await?;
                 if self.json {
@@ -907,6 +996,7 @@ impl Boards<'_> {
             SourceCmd::Add {
                 board,
                 repo,
+                linear,
                 labels,
                 assignee,
                 milestone,
@@ -916,11 +1006,17 @@ impl Boards<'_> {
             } => {
                 let d = self.detail(&board).await?;
                 let column = column.map(|c| column_of(&d, &c)).transpose()?;
-                let body = strip_nulls(json!({
-                    "filter": strip_nulls(json!({
+                let filter = match linear {
+                    Some(team) => strip_nulls(json!({
+                        "kind": "linear", "team": team, "labels": labels, "assignee": assignee,
+                    })),
+                    None => strip_nulls(json!({
                         "kind": "github", "repo": repo, "labels": labels,
                         "assignee": assignee, "milestone": milestone,
                     })),
+                };
+                let body = strip_nulls(json!({
+                    "filter": filter,
                     "column": column,
                     "max_in_flight": max_in_flight,
                     "access": access.map(|a| match a { Access::Full => "full", Access::Supervised => "supervised" }),
@@ -992,7 +1088,10 @@ impl Boards<'_> {
 }
 
 fn print_source(s: &Source) {
-    let SourceFilter::Github { repo, labels, .. } = &s.filter;
+    let (what, labels) = match &s.filter {
+        SourceFilter::Github { repo, labels, .. } => (format!("github {repo}"), labels),
+        SourceFilter::Linear { team, labels, .. } => (format!("linear {team}"), labels),
+    };
     let labels = if labels.is_empty() {
         String::new()
     } else {
@@ -1006,7 +1105,7 @@ fn print_source(s: &Source) {
             .map_or("not synced yet".into(), |t| format!("synced {t}")),
     };
     println!(
-        "{}  github {repo}{labels}  at most {} at once  {state}",
+        "{}  {what}{labels}  at most {} at once  {state}",
         s.id, s.max_in_flight
     );
 }

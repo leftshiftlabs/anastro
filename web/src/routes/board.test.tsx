@@ -430,3 +430,36 @@ test("the board's Triggers list those putting cards on it, make one, and show a 
     max_running: 1,
   });
 });
+
+test("a Linear card's Issue state moves its issue, and a column's Linear states are set from its menu", async () => {
+  const d = detail();
+  d.cards[0] = { ...d.cards[0]!, issue: { kind: "linear", key: "ENG-42", url: "https://linear.app/acme/issue/ENG-42", title: "Dark mode", state: "Todo", closed: false } };
+  const states = [
+    { id: "st-todo", name: "Todo", kind: "unstarted" },
+    { id: "st-progress", name: "In Progress", kind: "started" },
+  ];
+  const api = setup({
+    "GET /v1/projects/:project/boards/:board": d,
+    "GET /v1/projects/:project/linear-teams": [{ id: "team-eng", key: "ENG", name: "Engineering", workspace: "w1" }],
+    "GET /v1/projects/:project/linear-teams/:team/states": states,
+    "POST /v1/projects/:project/boards/:board/cards/:card/issue": d.cards[0],
+    "PATCH /v1/projects/:project/boards/:board/columns/:column": d,
+  });
+  renderApp("/projects/p1/boards/b1");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Dark mode actions" }));
+  expect(screen.queryByRole("menuitem", { name: /Close issue/ })).toBeNull();
+  await user.click(await screen.findByRole("menuitem", { name: "Issue state" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "In Progress" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k1/issue")).toHaveLength(1));
+  expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k1/issue")[0].body).toEqual({ state: "st-progress" });
+
+  await user.click(screen.getByRole("button", { name: "Plan actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Linear states" }));
+  const dialog = await screen.findByRole("dialog", { name: "Plan Linear states" });
+  await user.click(within(dialog).getByRole("combobox", { name: "ENG state" }));
+  await user.click(await screen.findByRole("option", { name: "ENG: In Progress" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save states" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")[0].body).toEqual({ linear_states: { "team-eng": "st-progress" } });
+});

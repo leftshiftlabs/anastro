@@ -2639,6 +2639,82 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/orgs/{org}/linear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The org's connected Linear workspaces. */
+        get: operations["list_linear_workspaces"];
+        put?: never;
+        /**
+         * Connect a Linear workspace through its Linear app (client credentials):
+         *     the app registers its webhook when it has `admin` and the tunnel is on.
+         *     Connecting it again takes new credentials. Recorded.
+         */
+        post: operations["connect_linear"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/linear/{workspace}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Disconnect a workspace: its webhook goes, and projects' teams of it.
+         *     Cards and sources stay, and stop syncing. Recorded.
+         */
+        delete: operations["disconnect_linear"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/linear/{workspace}/teams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A workspace's teams, as Linear has them now, for projects to add. */
+        get: operations["list_linear_workspace_teams"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/orgs/{org}/linear/{workspace}/webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** A webhook added in Linear by hand (the app lacked `admin`): its signing secret. */
+        put: operations["set_linear_webhook_secret"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/orgs/{org}/mcp-servers": {
         parameters: {
             query?: never;
@@ -3155,6 +3231,57 @@ export interface paths {
         };
         /** Open issues of the project's repositories, to add one as a card. */
         get: operations["search_project_issues"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/linear-teams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The Linear teams the project uses: its sources and Add from an issue offer only these. */
+        get: operations["list_project_linear_teams"];
+        put?: never;
+        /** Add one of a connected workspace's teams to the project. */
+        post: operations["add_project_linear_team"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/linear-teams/{team}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["remove_project_linear_team"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/linear-teams/{team}/states": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A project team's workflow states, in order: for a card's Issue state and a column's Linear states. */
+        get: operations["list_linear_team_states"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4939,6 +5066,12 @@ export interface components {
              */
             on: string;
         };
+        AddLinearTeam: {
+            /** @description Its ID or key. */
+            team: string;
+            /** Format: uuid */
+            workspace: string;
+        };
         /** @description `POST /v1/orgs/{org}/mcp-servers`. */
         AddMcpServer: {
             /**
@@ -5436,6 +5569,10 @@ export interface components {
             gate?: components["schemas"]["ColumnGate"] | null;
             /** Format: uuid */
             id: string;
+            /** @description The Linear state a Linear card's issue moves to as it enters, by team ID. */
+            linear_states?: {
+                [key: string]: string;
+            };
             name: string;
             /**
              * Format: uuid
@@ -5691,6 +5828,14 @@ export interface components {
         };
         /** @enum {string} */
         ComponentStatus: "ok" | "down" | "disabled";
+        /**
+         * @description Connect a workspace through a Linear OAuth app made for it, with client
+         *     credentials turned on: the app acts as itself, never as a person.
+         */
+        ConnectLinear: {
+            client_id: string;
+            client_secret: string;
+        };
         /** @description `POST /v1/mcp-servers/{id}/connect`. */
         ConnectMcpServer: {
             client?: components["schemas"]["ClientKind"] | null;
@@ -6773,6 +6918,10 @@ export interface components {
             /** Format: int64 */
             number: number;
             repo: string;
+        } | {
+            issue: string;
+            /** @enum {string} */
+            kind: "linear";
         };
         IssuedToken: {
             /** Format: date-time */
@@ -6802,6 +6951,46 @@ export interface components {
              */
             pause_ms?: number | null;
             to?: string | null;
+        };
+        /** @description A team's workflow state. */
+        LinearState: {
+            id: string;
+            /** @description `triage`, `backlog`, `unstarted`, `started`, `completed` or `canceled`. */
+            kind: string;
+            name: string;
+        };
+        LinearTeam: {
+            id: string;
+            /** @description `ENG`. */
+            key: string;
+            name: string;
+            /** Format: uuid */
+            workspace: string;
+        };
+        /**
+         * @description How a workspace's issue changes reach the cluster.
+         * @enum {string}
+         */
+        LinearWebhook: "registered" | "manual" | "none";
+        /** @description A webhook added in Linear by hand: its signing secret. */
+        LinearWebhookSecret: {
+            secret: string;
+        };
+        LinearWorkspace: {
+            client_id: string;
+            /** Format: date-time */
+            connected_at: string;
+            connected_by?: string | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            url_key: string;
+            webhook: components["schemas"]["LinearWebhook"];
+            /**
+             * @description Where Linear sends webhooks, with the tunnel on: to add by hand
+             *     when the app couldn't register one.
+             */
+            webhook_url?: string | null;
         };
         /**
          * @description `POST /v1/inference/accounts`. API-key kinds need `api_key`; `codex-oauth`
@@ -8229,7 +8418,10 @@ export interface components {
         };
         /** @description `POST …/cards/{card}/issue`: close or reopen its issue. */
         SetIssueState: {
-            open: boolean;
+            /** @description A GitHub issue: open or closed. */
+            open?: boolean | null;
+            /** @description A Linear issue: its team's workflow state's ID. */
+            state?: string | null;
         };
         SetOrgRole: {
             role: components["schemas"]["OrgRole"];
@@ -8338,6 +8530,14 @@ export interface components {
             milestone?: number | null;
             /** @description `owner/name`. */
             repo: string;
+        } | {
+            /** @description An assignee's email. */
+            assignee?: string | null;
+            /** @enum {string} */
+            kind: "linear";
+            labels?: string[];
+            /** @description The team's ID. */
+            team: string;
         };
         /** @description `POST /v1/threads/{id}/subagents`: start a sub-agent of the thread. */
         SpawnSubagent: {
@@ -9003,6 +9203,10 @@ export interface components {
         /** @description What a column change sets; what's left out stays. */
         UpdateColumn: {
             gate?: components["schemas"]["ColumnGate"] | null;
+            /** @description Replaces the column's Linear states: {team ID: state ID}; `{}` clears them. */
+            linear_states?: {
+                [key: string]: string;
+            } | null;
             name?: string | null;
             /** Format: uuid */
             on_closed?: string | null;
@@ -15670,6 +15874,173 @@ export interface operations {
             };
         };
     };
+    list_linear_workspaces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearWorkspace"][];
+                };
+            };
+        };
+    };
+    connect_linear: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectLinear"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearWorkspace"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    disconnect_linear: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_linear_workspace_teams: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearTeam"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_linear_webhook_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Org ID or name */
+                org: string;
+                workspace: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinearWebhookSecret"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearWorkspace"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_mcp_servers: {
         parameters: {
             query?: never;
@@ -17341,6 +17712,128 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_project_linear_teams: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearTeam"][];
+                };
+            };
+        };
+    };
+    add_project_linear_team: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddLinearTeam"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearTeam"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    remove_project_linear_team: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or key */
+                team: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_linear_team_states: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or key */
+                team: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinearState"][];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

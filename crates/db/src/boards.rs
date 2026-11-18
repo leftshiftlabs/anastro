@@ -33,6 +33,8 @@ pub struct Column {
     pub gate: Option<serde_json::Value>,
     pub on_merged: Option<Uuid>,
     pub on_closed: Option<Uuid>,
+    /// {Linear team ID: state ID} (migration 0113).
+    pub linear_states: serde_json::Value,
     /// How many cards it has.
     pub cards: i64,
 }
@@ -106,7 +108,7 @@ pub enum Added {
 }
 
 const BOARD: &str = "select id, project_id, name, created_at, updated_at from boards.boards";
-const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, c.gate, c.on_merged, c.on_closed, \
+const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, c.gate, c.on_merged, c.on_closed, c.linear_states, \
      (select count(*) from boards.cards k where k.column_id = c.id) as cards from boards.columns c";
 const CARD_COLUMNS: &str = "id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
      step_summary, blocked_reason, review, review_round, reviewer_thread, entered_by, forced_by, created_by, \
@@ -419,6 +421,8 @@ pub struct ColumnChange {
     /// `Some(None)` removes the rule.
     pub on_merged: Option<Option<Uuid>>,
     pub on_closed: Option<Option<Uuid>>,
+    /// Replaces its Linear states.
+    pub linear_states: Option<serde_json::Value>,
 }
 
 pub async fn update_column(
@@ -462,6 +466,13 @@ pub async fn update_column(
         .bind(step.map(|s| s.advance.as_str()))
         .execute(&mut *tx)
         .await?;
+    }
+    if let Some(states) = &change.linear_states {
+        sqlx::query("update boards.columns set linear_states = $2 where id = $1")
+            .bind(column)
+            .bind(states)
+            .execute(&mut *tx)
+            .await?;
     }
     if let Some(gate) = &change.gate {
         sqlx::query("update boards.columns set gate = $2 where id = $1")

@@ -43,7 +43,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { boardQuery, boardsQuery, projectMembersQuery, projectsQuery } from "@/api/queries";
-import type { BoardColumn, BoardDetail, Card, ColumnGate, IssueHit, Source, Step } from "@/api/types";
+import type { BoardColumn, BoardDetail, Card, ColumnGate, IssueHit, LinearTeam, Source, Step } from "@/api/types";
 import { ChangesDialog } from "@/components/card-gate";
 import { TriggerList } from "@/components/triggers";
 import { ConfirmDialog } from "@/components/confirm";
@@ -82,6 +82,8 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
   const [stepping, setStepping] = useState<BoardColumn | null>(null);
   const [gating, setGating] = useState<BoardColumn | null>(null);
   const [ruling, setRuling] = useState<BoardColumn | null>(null);
+  const [linearing, setLinearing] = useState<BoardColumn | null>(null);
+  const linearTeams = useQuery(linearTeamsQuery(projectId)).data ?? [];
   const [depending, setDepending] = useState<Card | null>(null);
   const [sourcing, setSourcing] = useState(false);
   const [triggering, setTriggering] = useState(false);
@@ -145,8 +147,8 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
     onSettled: refresh,
   });
   const issueState = useMutation({
-    mutationFn: ({ card, open }: { card: string; open: boolean }) =>
-      call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/issue", { params: { path: { ...p, card } }, body: { open } })),
+    mutationFn: ({ card, to }: { card: string; to: { open: boolean } | { state: string } }) =>
+      call(api.POST("/v1/projects/{project}/boards/{board}/cards/{card}/issue", { params: { path: { ...p, card } }, body: to })),
     onError: (e) => notify(`Failed to change the issue: ${errorMessage(e)}`),
     onSettled: refresh,
   });
@@ -343,7 +345,8 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
               onGate={() => setGating(column)}
               onRules={() => setRuling(column)}
               onDepend={(card) => setDepending(card)}
-              onIssue={(card, open) => issueState.mutate({ card: card.id, open })}
+              onIssue={(card, to) => issueState.mutate({ card: card.id, to })}
+              onLinear={linearTeams.length > 0 ? () => setLinearing(column) : undefined}
               onReview={(card, decision) => (decision === "approve" ? review.mutate({ card: card.id, decision }) : setAsking(card))}
             />
           ))}
@@ -367,6 +370,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
       />
       <StepDialog key={stepping?.id ?? "none"} p={p} column={stepping} onClose={() => setStepping(null)} onDone={refresh} />
       <GateDialog key={gating?.id ?? "no-gate"} p={p} column={gating} onClose={() => setGating(null)} onDone={refresh} />
+      <LinearStatesDialog key={linearing?.id ?? "no-linear"} p={p} column={linearing} teams={linearTeams} onClose={() => setLinearing(null)} onDone={refresh} />
       <RulesDialog key={ruling?.id ?? "no-rules"} p={p} column={ruling} columns={columns.map((l) => l.column)} onClose={() => setRuling(null)} onDone={refresh} />
       <DependenciesDialog
         key={depending?.id ?? "no-deps"}
@@ -443,7 +447,8 @@ function Lane(props: {
   onGate(): void;
   onRules(): void;
   onDepend(c: Card): void;
-  onIssue(c: Card, open: boolean): void;
+  onIssue(c: Card, to: { open: boolean } | { state: string }): void;
+  onLinear?(): void;
   onReview(c: Card, decision: "approve" | "request_changes"): void;
 }) {
   const { column, cards, compact } = props;
@@ -526,6 +531,11 @@ function Lane(props: {
             <MenuItem onClick={props.onRules}>
               <GitMergeIcon /> Pull request rules
             </MenuItem>
+            {props.onLinear && (
+              <MenuItem onClick={props.onLinear}>
+                <CircleDotIcon /> Linear states
+              </MenuItem>
+            )}
             {!props.first && (
               <MenuItem onClick={() => props.onColumn({ position: column.position - 1 })}>
                 <ArrowLeftIcon /> Move left
@@ -634,9 +644,19 @@ function SortableCard(props: Parameters<typeof Lane>[0] & { card: Card }) {
               </MenuItem>
             )}
             {card.issue?.kind === "github" && (
-              <MenuItem onClick={() => props.onIssue(card, card.issue!.state === "closed")}>
+              <MenuItem onClick={() => props.onIssue(card, { open: card.issue!.state === "closed" })}>
                 <CircleDotIcon /> {card.issue.state === "closed" ? "Reopen issue" : "Close issue"}
               </MenuItem>
+            )}
+            {card.issue?.kind === "linear" && (
+              <MenuSub>
+                <MenuSubTrigger>
+                  <CircleDotIcon /> Issue state
+                </MenuSubTrigger>
+                <MenuSubPopup>
+                  <LinearStateItems project={props.projectId} issueKey={card.issue.key} current={card.issue.state} onPick={(state) => props.onIssue(card, { state })} />
+                </MenuSubPopup>
+              </MenuSub>
             )}
             <MenuSub>
               <MenuSubTrigger>
@@ -1129,6 +1149,92 @@ function RulesDialog({ p, column, columns, onClose, onDone }: { p: Path; column:
   );
 }
 
+const linearTeamsQuery = (project: string) => ({
+  queryKey: ["projects", project, "linear-teams"],
+  queryFn: () => call(api.GET("/v1/projects/{project}/linear-teams", { params: { path: { project } } })),
+  staleTime: 60_000,
+});
+
+const linearStatesQuery = (project: string, team: string) => ({
+  queryKey: ["projects", project, "linear-teams", team, "states"],
+  queryFn: () => call(api.GET("/v1/projects/{project}/linear-teams/{team}/states", { params: { path: { project, team } } })),
+  staleTime: 60_000,
+});
+
+/** A Linear card's team's states, to move its issue to one. */
+function LinearStateItems({ project, issueKey, current, onPick }: { project: string; issueKey: string; current: string; onPick(state: string): void }) {
+  const team = issueKey.includes("-") ? issueKey.slice(0, issueKey.lastIndexOf("-")) : issueKey;
+  const states = useQuery(linearStatesQuery(project, team));
+  if (states.isPending) return <MenuItem disabled>Loading…</MenuItem>;
+  return (
+    <>
+      {(states.data ?? []).map((st) => (
+        <MenuItem key={st.id} disabled={st.name === current} onClick={() => onPick(st.id)}>
+          {st.name === current && <CheckIcon />} {st.name}
+        </MenuItem>
+      ))}
+    </>
+  );
+}
+
+/** Where a column moves its Linear cards' issues, per team. */
+function LinearStatesDialog({ p, column, teams, onClose, onDone }: { p: Path; column: BoardColumn | null; teams: LinearTeam[]; onClose(): void; onDone(): void }) {
+  const [chosen, setChosen] = useState<Record<string, string>>(() => ({ ...(column?.linear_states ?? {}) }));
+  const save = useMutation({
+    mutationFn: () => {
+      const linear_states = Object.fromEntries(Object.entries(chosen).filter(([, v]) => v && v !== "none"));
+      return call(api.PATCH("/v1/projects/{project}/boards/{board}/columns/{column}", { params: { path: { ...p, column: column!.id } }, body: { linear_states } }));
+    },
+    onSuccess: () => onClose(),
+    onSettled: onDone,
+  });
+  return (
+    <Dialog open={column !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogPopup className="max-w-md">
+        <form
+          className="contents"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{column?.name} Linear states</DialogTitle>
+            <DialogDescription>When a card from a Linear issue enters this column, its issue moves to this state, as the app. A state changed in Linear doesn't move the card.</DialogDescription>
+          </DialogHeader>
+          <DialogPanel className="flex flex-col gap-3">
+            {teams.map((t) => (
+              <TeamState key={t.id} project={p.project} team={t} value={chosen[t.id] ?? "none"} onChange={(v) => setChosen({ ...chosen, [t.id]: v })} />
+            ))}
+            {save.isError && <p className="text-xs text-destructive-foreground">{errorMessage(save.error)}</p>}
+          </DialogPanel>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={save.isPending}>
+              Save states
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+function TeamState({ project, team, value, onChange }: { project: string; team: LinearTeam; value: string; onChange(v: string): void }) {
+  const states = useQuery(linearStatesQuery(project, team.id)).data ?? [];
+  return (
+    <Choice
+      label={`${team.key} state`}
+      value={value}
+      options={[["none", `${team.key}: leave as it is`], ...states.map((st): [string, string] => [st.id, `${team.key}: ${st.name}`])]}
+      onChange={onChange}
+      className="w-full"
+    />
+  );
+}
+
 function DependenciesDialog({ p, card, cards, onClose, onDone }: { p: Path; card: Card | null; cards: Card[]; onClose(): void; onDone(): void }) {
   const [adding, setAdding] = useState("");
   const deps = card?.depends_on ?? [];
@@ -1215,7 +1321,23 @@ function SourcesDialog({
     queryFn: () => call(api.GET("/v1/projects/{project}/repos", { params: { path: { project: p.project } } })),
     enabled: open,
   }).data ?? [];
+  const teams =
+    useQuery({
+      queryKey: ["projects", p.project, "linear-teams"],
+      queryFn: () => call(api.GET("/v1/projects/{project}/linear-teams", { params: { path: { project: p.project } } })),
+      enabled: open,
+    }).data ?? [];
+  const froms: [string, string][] = [
+    ...repos.map((r): [string, string] => [`github:${r.repo}`, r.repo]),
+    ...teams.map((t): [string, string] => [`linear:${t.id}`, `${t.key} · ${t.name} (Linear)`]),
+  ];
   const [repo, setRepo] = useState("");
+  const from = repo || froms[0]?.[0] || "";
+  const sourceName = (s: Source) => {
+    const f = s.filter;
+    if (f.kind === "github") return f.repo;
+    return teams.find((t) => t.id === f.team)?.key ?? f.team;
+  };
   const [labels, setLabels] = useState("");
   const [column, setColumn] = useState("first");
   const [most, setMost] = useState("3");
@@ -1229,7 +1351,9 @@ function SourcesDialog({
         api.POST("/v1/projects/{project}/boards/{board}/sources", {
           ...path(p),
           body: {
-            filter: { kind: "github", repo: repo || repos[0]!.repo, labels: labels.split(",").map((l) => l.trim()).filter(Boolean) },
+            filter: from.startsWith("linear:")
+              ? { kind: "linear", team: from.slice("linear:".length), labels: labels.split(",").map((l) => l.trim()).filter(Boolean) }
+              : { kind: "github", repo: from.slice("github:".length), labels: labels.split(",").map((l) => l.trim()).filter(Boolean) },
             ...(column === "first" ? {} : { column }),
             max_in_flight: Number.parseInt(most, 10) || 3,
           },
@@ -1255,7 +1379,7 @@ function SourcesDialog({
         <DialogHeader>
           <DialogTitle>Sources</DialogTitle>
           <DialogDescription>
-            GitHub issues that become this board's cards, as you: drafts, or started in a column with a step, a few at a time. Their threads are supervised, since issue
+            GitHub or Linear issues that become this board's cards, as you: drafts, or started in a column with a step, a few at a time. Their threads are supervised, since issue
             text comes from outside.
           </DialogDescription>
         </DialogHeader>
@@ -1263,17 +1387,17 @@ function SourcesDialog({
           {(list.data ?? []).length > 0 && (
             <ul aria-label="Board sources" className="flex flex-col gap-2">
               {(list.data ?? []).map((s) => (
-                <li key={s.id} aria-label={s.filter.repo} className="flex flex-col gap-1 rounded-md border px-2.5 py-2 text-sm">
+                <li key={s.id} aria-label={sourceName(s)} className="flex flex-col gap-1 rounded-md border px-2.5 py-2 text-sm">
                   <div className="flex items-center gap-2">
                     <span className="min-w-0 flex-1 truncate font-medium">
-                      {s.filter.repo}
+                      {sourceName(s)}
                       {(s.filter.labels ?? []).length > 0 && <span className="font-normal text-muted-foreground"> · {(s.filter.labels ?? []).join(", ")}</span>}
                     </span>
-                    <Switch size="sm" aria-label={`${s.filter.repo} on`} checked={s.enabled} onCheckedChange={() => act.mutate({ source: s, what: "toggle" })} />
+                    <Switch size="sm" aria-label={`${sourceName(s)} on`} checked={s.enabled} onCheckedChange={() => act.mutate({ source: s, what: "toggle" })} />
                     <Button size="xs" variant="ghost" onClick={() => act.mutate({ source: s, what: "sync" })}>
                       Sync now
                     </Button>
-                    <Button size="xs" variant="ghost" aria-label={`Remove ${s.filter.repo}`} onClick={() => act.mutate({ source: s, what: "remove" })}>
+                    <Button size="xs" variant="ghost" aria-label={`Remove ${sourceName(s)}`} onClick={() => act.mutate({ source: s, what: "remove" })}>
                       <XIcon />
                     </Button>
                   </div>
@@ -1286,8 +1410,8 @@ function SourcesDialog({
               ))}
             </ul>
           )}
-          {repos.length === 0 ? (
-            <p className="text-xs text-muted-foreground">Add a GitHub repository to the project in its settings first.</p>
+          {froms.length === 0 ? (
+            <p className="text-xs text-muted-foreground">Add a GitHub repository or a Linear team to the project in its settings first.</p>
           ) : (
             <form
               className="flex flex-col gap-2"
@@ -1296,7 +1420,7 @@ function SourcesDialog({
                 add.mutate();
               }}
             >
-              <Choice label="Repository" value={repo || repos[0]!.repo} options={repos.map((r): [string, string] => [r.repo, r.repo])} onChange={setRepo} className="w-full" />
+              <Choice label="From" value={from} options={froms} onChange={setRepo} className="w-full" />
               <Input aria-label="Labels" placeholder="Labels, all of them (comma-separated)" value={labels} onChange={(e) => setLabels(e.target.value)} />
               <div className="flex gap-2">
                 <Choice

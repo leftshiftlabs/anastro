@@ -131,3 +131,27 @@ test("a project editor sees the settings but can't change them", async () => {
   expect(await screen.findByRole("textbox", { name: "Default capabilities" })).toBeDisabled();
   expect(screen.queryByRole("button", { name: "Save defaults" })).toBeNull();
 });
+
+test("with boards on, the project's owners add Linear teams and see its triggers", async () => {
+  const fake = fakeApi({
+    ...routes,
+    "GET /v1/projects": [{ ...ios, boards: true }],
+    "GET /v1/projects/:project/linear-teams": [{ id: "team-ops", key: "OPS", name: "Operations", workspace: "w1" }],
+    "GET /v1/orgs/:org/linear": [
+      { id: "w1", name: "Acme", url_key: "acme", client_id: "c", webhook: "registered", connected_at: "2026-01-01T00:00:00Z" },
+    ],
+    "GET /v1/orgs/:org/linear/:workspace/teams": [
+      { id: "team-ops", key: "OPS", name: "Operations", workspace: "w1" },
+      { id: "team-eng", key: "ENG", name: "Engineering", workspace: "w1" },
+    ],
+    "POST /v1/projects/:project/linear-teams": { id: "team-eng", key: "ENG", name: "Engineering", workspace: "w1" },
+    "GET /v1/projects/:project/triggers": [],
+    "GET /v1/projects/:project/boards": [],
+  });
+  renderApp(`/projects/${ios.id}/settings`);
+  expect(await screen.findByText("Operations")).toBeInTheDocument();
+  expect(await screen.findByText("No triggers yet.")).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: /Add team/ }));
+  await waitFor(() => expect(fake.find("POST", `/v1/projects/${ios.id}/linear-teams`)).toHaveLength(1));
+  expect(fake.find("POST", `/v1/projects/${ios.id}/linear-teams`)[0].body).toEqual({ workspace: "w1", team: "team-eng" });
+});
