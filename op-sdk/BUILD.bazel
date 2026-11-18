@@ -1,0 +1,50 @@
+load("@bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
+load("@npm//:defs.bzl", "npm_link_all_packages")
+load("//bazel/js:defs.bzl", "npm_script_build", "npm_script_test")
+
+# opd's 1Password SDK helper under Bazel (docs/bazel.md): its package.json
+# scripts, with packages from the workspace's pnpm-lock.yaml.
+
+npm_link_all_packages(name = "node_modules")
+
+copy_to_bin(
+    name = "files",
+    srcs = glob(["src/**"]) + [
+        "package.json",
+        "build.mjs",
+        "tsconfig.json",
+    ],
+)
+
+# pnpm build: dist/main.cjs and the SDK core's WebAssembly beside it, as
+# nix/op-sdk.nix builds them.
+npm_script_build(
+    name = "dist",
+    srcs = [
+        ":files",
+        ":node_modules",
+    ],
+    out_dirs = ["dist"],
+    script = "build",
+    visibility = ["//visibility:public"],
+)
+
+# pnpm typecheck
+npm_script_test(
+    name = "typecheck",
+    data = [
+        ":files",
+        ":node_modules",
+    ],
+    script = "typecheck",
+)
+
+# pnpm test
+npm_script_test(
+    name = "unit",
+    data = [
+        ":files",
+        ":node_modules",
+    ],
+    script = "test",
+)

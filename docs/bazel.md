@@ -1,10 +1,10 @@
 # Building with Bazel
 
-Bazel builds and tests the Rust workspace, the web UI and the agents sidecar,
-and cross-builds the nodes' binaries, from one cache that every worktree
-shares. Cargo, pnpm and Nix stay the source of truth and keep working on their
-own: Bazel's view of the workspace is derived from `Cargo.toml`, `Cargo.lock`
-and `pnpm-lock.yaml`, and checked.
+Bazel builds and tests the Rust workspace, the web UI, the agents sidecar and
+opd's 1Password SDK helper, and cross-builds the nodes' binaries, from one
+cache that every worktree shares. Cargo, pnpm and Nix stay the source of truth
+and keep working on their own: Bazel's view of the workspace is derived from
+`Cargo.toml`, `Cargo.lock` and `pnpm-lock.yaml`, and checked.
 
 What Bazel speeds up:
 
@@ -42,6 +42,7 @@ toolchain, Node and zig by checksum.
 | `cargo fmt --check`, `cargo clippy -- -D warnings` | `bazelisk build --config=fmt --config=clippy //...` |
 | `pnpm build`, `pnpm typecheck`, `pnpm test` in `web/` | `bazelisk build //web:dist`, `bazelisk test //web:typecheck //web:unit` |
 | The same in `agents/` | `bazelisk build //agents:dist`, `bazelisk test //agents:typecheck //agents:unit` |
+| The same in `op-sdk/` | `bazelisk build //op-sdk:dist`, `bazelisk test //op-sdk:typecheck //op-sdk:unit` |
 | `cargo zigbuild -p anastrod --target aarch64-unknown-linux-musl` | `bazelisk build --config=linux_aarch64 //crates/anastrod` |
 | `just check` | `just bazel-check` |
 

@@ -387,6 +387,7 @@ class RunCommandScanner
     %w[cargo test --workspace],
     %w[pnpm install --frozen-lockfile --filter @anastro/web],
     %w[pnpm install --frozen-lockfile --filter @anastro/agents],
+    %w[pnpm install --frozen-lockfile --filter @anastro/op-sdk],
     ["pnpm", "install", "--frozen-lockfile", "--filter", "./sites/*"],
     %w[pnpm codegen],
     %w[pnpm typecheck],
@@ -1633,7 +1634,7 @@ class WorkflowSecurityChecker
   # These are repository directories used by the live workflows. Each entry is
   # also required to be a directory in the pinned commit, so a symlink cannot
   # redirect a run step outside GITHUB_WORKSPACE.
-  APPROVED_WORKING_DIRECTORIES = %w[. agents web].freeze
+  APPROVED_WORKING_DIRECTORIES = %w[. agents op-sdk web].freeze
   ENVIRONMENT_NAME = /\A[A-Za-z_][A-Za-z0-9_]*\z/
   TOP_LEVEL_PERMISSIONS = { "contents" => "read" }.freeze
   PERMISSION_LEVELS = { "none" => 0, "read" => 1, "write" => 2 }.freeze

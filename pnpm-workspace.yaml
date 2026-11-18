@@ -1,10 +1,11 @@
 # One workspace and one lockfile for every JavaScript project: the web UI
-# (embedded in anastrod), the agents sidecar and the public sites. Nix builds
-# web/ and agents/ from this lockfile (nix/web.nix, nix/agents.nix), Bazel
-# too (docs/bazel.md).
+# (embedded in anastrod), the agents sidecar, opd's 1Password SDK helper and
+# the public sites. Nix builds web/, agents/ and op-sdk/ from this lockfile
+# (nix/web.nix, nix/agents.nix, nix/op-sdk.nix), Bazel too (docs/bazel.md).
 packages:
   - web
   - agents
+  - op-sdk
   - sites/*
 
 # remark-math and Mermaid still accept only older KaTeX ranges. Keep every

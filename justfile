@@ -229,6 +229,7 @@ check: db-up
     cargo test --workspace
     cd web && pnpm typecheck && pnpm test
     cd agents && pnpm typecheck && pnpm test
+    cd op-sdk && pnpm typecheck && pnpm test
 
 fmt:
     cargo fmt --all
