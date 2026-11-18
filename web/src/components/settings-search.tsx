@@ -4,7 +4,8 @@
 import { useNavigate } from "@tanstack/react-router";
 import { SearchIcon, XIcon } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { SETTINGS_SECTION_LABELS, type SettingsSearchItem, searchSettings } from "@/lib/settings-search";
+import { useOnePassword } from "@/lib/org";
+import { SETTINGS_SEARCH_ITEMS, SETTINGS_SECTION_LABELS, type SettingsSearchItem, searchSettings } from "@/lib/settings-search";
 import { cn } from "@/lib/utils";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
@@ -27,7 +28,8 @@ export function SettingsSearch({ children }: { children: ReactNode }) {
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const results = searchSettings(query);
+  const onePassword = useOnePassword();
+  const results = searchSettings(query, onePassword ? SETTINGS_SEARCH_ITEMS : SETTINGS_SEARCH_ITEMS.filter((item) => item.to !== "/settings/secrets"));
   const searching = query.trim().length > 0;
   const at = Math.min(active, Math.max(results.length - 1, 0));
 

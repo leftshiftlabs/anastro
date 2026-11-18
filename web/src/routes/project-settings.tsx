@@ -28,6 +28,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { ago } from "@/lib/format";
+import { useOnePassword } from "@/lib/org";
 import { MachineTokens } from "./inference";
 import { ProjectSecrets } from "./secrets";
 import { report } from "./settings";
@@ -41,6 +42,7 @@ const roles: readonly (readonly [ProjectRole, string])[] = [
 export function ProjectSettings({ project }: { project: Project }) {
   const org = useQuery(orgsQuery).data?.find((o) => o.id === project.org_id);
   const me = useQuery(whoamiQuery).data;
+  const onePassword = useOnePassword();
   const members = useQuery(projectMembersQuery(project.id));
   const myId = me?.kind === "user" ? me.id : undefined;
   // An org's owners and admins own its projects.
@@ -57,7 +59,7 @@ export function ProjectSettings({ project }: { project: Project }) {
           <>
             <Members org={org} project={project} owner={owner} myId={myId} />
             <Repositories project={project} owner={owner} />
-            <ProjectSecrets org={org} project={project} />
+            {onePassword && <ProjectSecrets org={org} project={project} />}
             <MachineTokens project={project} />
             <MachineDefaults project={project.id} canEdit={owner} />
           </>

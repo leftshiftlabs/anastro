@@ -9,6 +9,12 @@ import { useUi } from "./store";
  * The org you're working in (§18.8): the one you picked, else your personal
  * org; following the project in the URL when it belongs to another.
  */
+/** Whether 1Password is on in this cluster (§19.4); off, secrets aren't shown. */
+export function useOnePassword(): boolean {
+  const me = useQuery(whoamiQuery).data;
+  return me?.kind === "user" && me.onepassword === true;
+}
+
 /** Remember the project on screen, for the pages outside any (the shell keeps it, sidebar or not). */
 export function useTrackLastProject() {
   const { project } = useCurrent();

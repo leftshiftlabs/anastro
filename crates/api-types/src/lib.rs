@@ -92,6 +92,10 @@ pub enum WhoAmI {
         /// Endpoint ID of the device key this request came from, or
         /// `key:<endpoint ID>` for an API key (§18.4).
         device: String,
+        /// Whether 1Password is on in this cluster (`[integrations.onepassword]`,
+        /// §19.4); off, clients hide secrets.
+        #[serde(default)]
+        onepassword: bool,
     },
     /// A service account, by one of its tokens (§18.4).
     ServiceAccount {

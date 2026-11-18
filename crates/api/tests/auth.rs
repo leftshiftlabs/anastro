@@ -104,6 +104,7 @@ async fn callers_get_what_their_roles_allow(pool: PgPool) {
     assert_eq!(body["kind"], "user");
     assert_eq!(body["cluster_id"], "c_test");
     assert_eq!(body["cluster_role"], "cluster:admin");
+    assert_eq!(body["onepassword"], false, "1Password is off without opd");
     let (status, body) = api.get("/v1/cluster/nodes", Some(admin)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body[0]["name"], "cp1");

@@ -1310,6 +1310,10 @@ async fn commit_names(pool: PgPool) {
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]
 async fn secrets_from_1password(pool: PgPool) {
     let c = Cluster::new(pool).await;
+    assert_eq!(
+        c.ok(Method::GET, "/v1/auth/whoami", c.alice, None).await["onepassword"],
+        true
+    );
     let conns = format!("/v1/orgs/{}/secrets/connections", c.org);
     let (status, _) = c
         .call(

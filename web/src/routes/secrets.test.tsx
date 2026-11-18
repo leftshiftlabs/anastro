@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { OpConnection, ProjectSecrets, SecretSave } from "@/api/types";
 import { useUi } from "@/lib/store";
-import { acme, api, type Call, choose, fakeApi, ios, problem, renderApp, signedIn } from "@/test/fake-api";
+import { acme, api, type Call, choose, fakeApi, ios, me, problem, renderApp, signedIn } from "@/test/fake-api";
 
 beforeEach(() => useUi.setState({ org: "o2" }));
 afterEach(() => vi.unstubAllGlobals());
@@ -59,6 +59,7 @@ const forIos = <T,>(body: T, otherwise: unknown) => (_: Call, p: Record<string, 
 
 const routes = {
   ...signedIn,
+  "GET /v1/auth/whoami": { ...me, onepassword: true },
   "GET /v1/orgs/:org/secrets/connections": (_: Call, p: Record<string, string>) =>
     p.org === acme.id
       ? [connection(), connection({ id: "c2", label: "Mine", user: "u1", status: "broken", status_detail: "invalid token", write_vault: null })]
@@ -190,4 +191,22 @@ test("a connect 1Password refuses says why in the dialog", async () => {
   fireEvent.change(screen.getByLabelText("Service account token"), { target: { value: "ops_bad" } });
   fireEvent.click(screen.getByRole("button", { name: "Connect" }));
   expect(await screen.findByText("1Password refused the token")).toBeInTheDocument();
+});
+
+test("with 1Password off, settings don't show secrets", async () => {
+  fakeApi({ ...routes, "GET /v1/auth/whoami": me });
+  renderApp(`/projects/${ios.id}/settings`);
+  await screen.findByRole("region", { name: "Members" });
+  expect(screen.queryByRole("region", { name: "Secrets" })).not.toBeInTheDocument();
+});
+
+test("with 1Password off, Settings has no Secrets page and says how to turn it on", async () => {
+  fakeApi({ ...routes, "GET /v1/auth/whoami": me });
+  renderApp("/settings/secrets");
+  expect(await screen.findByTestId("onepassword-disabled")).toHaveTextContent("This cluster has 1Password turned off");
+  const nav = screen.getByRole("navigation", { name: "Settings sections" });
+  expect(within(nav).getByRole("link", { name: "Connectors" })).toBeInTheDocument();
+  expect(within(nav).queryByRole("link", { name: "Secrets" })).not.toBeInTheDocument();
+  fireEvent.change(within(nav).getByLabelText("Search settings"), { target: { value: "1password" } });
+  expect(within(nav).queryByText("1Password connections")).not.toBeInTheDocument();
 });

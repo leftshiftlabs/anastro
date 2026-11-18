@@ -8005,6 +8005,11 @@ export interface components {
             /** @enum {string} */
             kind: "user";
             name: string;
+            /**
+             * @description Whether 1Password is on in this cluster (`[integrations.onepassword]`,
+             *     §19.4); off, clients hide secrets.
+             */
+            onepassword?: boolean;
         } | {
             /** Format: uuid */
             id: string;

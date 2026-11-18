@@ -4,7 +4,7 @@
 // machines asked for that aren't bound, the machines waiting for a binding's
 // approval, and what agents saved (§19.7) are in its settings. Never values.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { KeyRound, Link2, Pencil, Plus, Trash2 } from "lucide-react";
+import { KeyRound, Link2, Pencil, Plus, Power, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { opConnectionsQuery, opItemQuery, opItemsQuery } from "@/api/queries";
@@ -21,7 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { ago, short } from "@/lib/format";
-import { useCurrent } from "@/lib/org";
+import { useCurrent, useOnePassword } from "@/lib/org";
 import { report, SettingsPage } from "./settings";
 
 const manages = (org: Org) => org.role === "owner" || org.role === "admin";
@@ -37,6 +37,25 @@ const NO_VAULT = "-";
 
 export function SecretSettings() {
   const { org } = useCurrent();
+  const onePassword = useOnePassword();
+  if (!onePassword) {
+    return (
+      <SettingsPage title="Secrets">
+        <SettingsSection title="1Password isn't available" icon={<Power className="size-4 text-muted-foreground" />}>
+          <SettingsRow title="This cluster has 1Password turned off" data-testid="onepassword-disabled">
+            <div className="mt-3 space-y-2 text-xs text-muted-foreground">
+              <p>
+                Turn it on in <code className="text-foreground">anastro.toml</code>, with the{" "}
+                <code className="text-foreground">onepassword/kek</code> secret that{" "}
+                <code className="text-foreground">anastroctl cluster bundle init</code> generates:
+              </p>
+              <CodeBox>{"[integrations.onepassword]\nenabled = true"}</CodeBox>
+            </div>
+          </SettingsRow>
+        </SettingsSection>
+      </SettingsPage>
+    );
+  }
   return (
     <SettingsPage title="Secrets">
       {org ? (

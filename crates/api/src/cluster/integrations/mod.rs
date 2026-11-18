@@ -193,6 +193,11 @@ impl Integrations {
         })
     }
 
+    /// Whether 1Password is on: `opd` runs only with `[integrations.onepassword]`.
+    pub fn onepassword(&self) -> bool {
+        self.opd.is_some()
+    }
+
     fn opd(&self) -> Result<&OpdClient, ApiError> {
         self.opd.as_ref().ok_or_else(|| {
             ApiError::new(

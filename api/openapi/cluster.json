@@ -26492,6 +26492,10 @@
               },
               "name": {
                 "type": "string"
+              },
+              "onepassword": {
+                "type": "boolean",
+                "description": "Whether 1Password is on in this cluster (`[integrations.onepassword]`,\n§19.4); off, clients hide secrets."
               }
             }
           },
