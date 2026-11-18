@@ -134,7 +134,14 @@ impl FakeGithub {
             .route("/installation/token", delete(revoke))
             .route("/installation/repositories", get(installation_repos))
             .route("/users/{login}", get(bot))
-            .route("/repos/{owner}/{repo}/pulls", post(create_pull))
+            .route(
+                "/repos/{owner}/{repo}/pulls",
+                get(list_pulls).post(create_pull),
+            )
+            .route(
+                "/repos/{owner}/{repo}/pulls/comments",
+                get(repo_review_comments),
+            )
             .route(
                 "/repos/{owner}/{repo}/pulls/{number}",
                 get(get_pull).patch(patch_pull),
@@ -803,6 +810,62 @@ async fn review_comments(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Respo
 
 async fn issue_comments(State(s): Gs, Path(p): PullPath, h: HeaderMap) -> Response {
     read_pull(&State(s), &h, p, |pull| json!(pull.issue_comments))
+}
+
+/// A repository's open pull requests, newest first.
+async fn list_pulls(
+    State(s): Gs,
+    Path((owner, repo)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    let s = s.lock().unwrap();
+    let repo = format!("{owner}/{repo}").to_ascii_lowercase();
+    if let Err(r) = token_actor(&s, &h, &repo, false) {
+        return r;
+    }
+    let mut open: Vec<&Value> = s
+        .pulls
+        .iter()
+        .filter(|((r, _), p)| *r == repo && p.pr["state"] == "open")
+        .map(|(_, p)| &p.pr)
+        .collect();
+    open.sort_by_key(|p| std::cmp::Reverse(p["number"].as_u64()));
+    Json(json!(open)).into_response()
+}
+
+/// Review comments across a repository's pull requests, each with its pull request's URL.
+async fn repo_review_comments(
+    State(s): Gs,
+    Path((owner, repo)): Path<(String, String)>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    h: HeaderMap,
+) -> Response {
+    let s = s.lock().unwrap();
+    let repo = format!("{owner}/{repo}").to_ascii_lowercase();
+    if let Err(r) = token_actor(&s, &h, &repo, false) {
+        return r;
+    }
+    let since = q.get("since").cloned().unwrap_or_default();
+    let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+    if page > 1 {
+        return Json(json!([])).into_response();
+    }
+    let mut out = Vec::new();
+    for ((r, n), p) in &s.pulls {
+        if *r != repo {
+            continue;
+        }
+        for c in &p.review_comments {
+            if c["created_at"].as_str().unwrap_or("") >= since.as_str() {
+                let mut c = c.clone();
+                c["pull_request_url"] =
+                    json!(format!("https://api.github.com/repos/{r}/pulls/{n}"));
+                out.push(c);
+            }
+        }
+    }
+    out.sort_by_key(|c| c["created_at"].as_str().unwrap_or("").to_owned());
+    Json(json!(out)).into_response()
 }
 
 /// A repository's issues; a repository the fake holds none of is anyone's

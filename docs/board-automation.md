@@ -505,6 +505,31 @@ GitHub refuses it, to try again.
 
 ## 9. Triggers
 
+Status: built, apart from the notices (§7). `crates/api/src/cluster/triggers.rs`
+(the routes, the ingress, firing and GitHub polling), `schedule.rs` (cron and
+`every`), migration `0112_triggers.sql`, `anastroctl trigger`, and Settings →
+Triggers and the board menu's Triggers on the web. Details:
+
+- GitHub triggers always read GitHub: a webhook only makes them poll at once
+  (their next poll is thirty minutes off with webhooks, two without). `push`
+  fires from its payload, which has nothing to poll. Each repository's poll
+  keeps what it saw in `seen`, and the first poll only notes what's there.
+- `check_failed` looks at the head commit's checks of the ten newest open
+  pull requests (twenty of the project's threads' for a message to the
+  pull request's thread), and fires once per commit. Reviews are read on the
+  pull requests the project's threads have; review comments repository-wide.
+  Several on one pull request in a poll make one firing.
+- A draft pull request skipped for `drafts: false` fires when it's ready.
+- Values fenced in prompts and card descriptions go in `<external>` tags
+  with a note; `trigger.name`, `run.at`, `github.repo`, numbers, URLs and
+  commit IDs aren't fenced. Titles are one plain line.
+- A card a trigger makes runs its column's step supervised, whatever the
+  column says.
+- A webhook delivery fires after the 202, off the request; a manual run
+  answers with what it did.
+- A take-over is the `board.trigger_taken_over` audit event; forced moves'
+  `board.card_forced` is in the audit log too now.
+
 ### 9.1 A trigger
 
 Triggers belong to a project. Settings → Triggers lists them, the boards

@@ -323,6 +323,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal, action == Action::"create_thread", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
+@id("create_trigger:project:editor")
+permit (principal, action == Action::"create_trigger", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("decide_approval:project:editor")
 permit (principal, action == Action::"decide_approval", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -386,6 +390,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 
 @id("delete_thread:project:editor")
 permit (principal, action == Action::"delete_thread", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("delete_trigger:project:editor")
+permit (principal, action == Action::"delete_trigger", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("destroy_machine:project:editor")
@@ -572,6 +580,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("get_thread_pull_request:thread:project:viewer")
 permit (principal is Thread, action == Action::"get_thread_pull_request", resource)
 when { resource has project_viewer && principal in resource.project_viewer };
+
+@id("get_trigger:project:viewer")
+permit (principal, action == Action::"get_trigger", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("github_setup:public")
 permit (principal, action == Action::"github_setup", resource);
@@ -859,6 +871,14 @@ when { resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_threads:project:viewer")
 permit (principal, action == Action::"list_threads", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("list_trigger_runs:project:viewer")
+permit (principal, action == Action::"list_trigger_runs", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("list_triggers:project:viewer")
+permit (principal, action == Action::"list_triggers", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
 @id("list_watched_threads:thread")
@@ -1197,6 +1217,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("rotate_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"rotate_cluster_secret", resource);
 
+@id("rotate_trigger_secret:project:editor")
+permit (principal, action == Action::"rotate_trigger_secret", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("run_trigger:project:editor")
+permit (principal, action == Action::"run_trigger", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
 @id("save_machine_file:project:editor")
 permit (principal, action == Action::"save_machine_file", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
@@ -1466,6 +1494,10 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 @id("update_thread_state:project:viewer")
 permit (principal, action == Action::"update_thread_state", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("update_trigger:project:editor")
+permit (principal, action == Action::"update_trigger", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
 
 @id("version:public")
 permit (principal, action == Action::"version", resource);

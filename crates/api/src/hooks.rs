@@ -1,8 +1,9 @@
 //! The hooks listener (§11.5): everything the Cloudflare tunnel's hooks
 //! hostname reaches, on a loopback port of its own. Not the API router: a
-//! request here gets GitHub's webhook and setup redirect, the redirect store's
-//! landing page, the signed `/.well-known/anastro`, and `/healthz`, and
-//! nothing else, whatever its path.
+//! request here gets GitHub's webhook and setup redirect, triggers' webhooks
+//! (`/hooks/triggers/{id}`), the redirect store's landing page, the signed
+//! `/.well-known/anastro`, and `/healthz`, and nothing else, whatever its
+//! path.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use axum::routing::{get, post};
 
 use crate::AppState;
 use crate::cluster::integrations::{github, redirects};
+use crate::cluster::triggers;
 
 /// GitHub's webhooks are the largest thing that comes in here.
 const MAX_BODY: usize = 5 << 20;
@@ -41,6 +43,7 @@ pub fn app(state: AppState, node_config: Option<PathBuf>) -> Router {
             post(github::github_webhook),
         )
         .route("/v1/integrations/github/setup", get(github::github_setup))
+        .route("/hooks/triggers/{id}", post(triggers::webhook))
         .route("/v1/redirects/{flow}", get(redirects::land))
         .with_state(state)
         .route(

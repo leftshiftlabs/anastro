@@ -3,7 +3,6 @@
 pub mod api_keys;
 pub mod auth;
 pub mod boards;
-pub mod sources;
 pub mod control;
 pub mod enrollments;
 pub mod hardware;
@@ -20,7 +19,9 @@ mod pause;
 pub mod pull_requests;
 pub mod push;
 pub mod secrets;
+pub mod sources;
 pub mod threads;
+pub mod triggers;
 
 use std::time::Duration;
 

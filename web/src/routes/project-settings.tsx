@@ -14,6 +14,7 @@ import { Choice, PageBody, PageHeader } from "@/components/page";
 import { notify } from "@/components/notices";
 import { SettingsEmpty, SettingsLoading, SettingsRow, SettingsSection } from "@/components/settings-layout";
 import { ErrorAlert } from "@/components/error-alert";
+import { TriggerList } from "@/components/triggers";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -58,6 +59,7 @@ export function ProjectSettings({ project }: { project: Project }) {
           <>
             <Members org={org} project={project} owner={owner} myId={myId} />
             <Boards project={project} owner={owner} />
+            {project.boards && <Triggers project={project} canEdit={owner || members.data?.some((m) => m.user_id === myId && m.role === "editor") === true} />}
             <Repositories project={project} owner={owner} />
             <ProjectSecrets org={org} project={project} />
             <MachineTokens project={project} />
@@ -88,6 +90,20 @@ function Boards({ project, owner }: { project: Project; owner: boolean }) {
         description={`Shared columns of cards for this project's work, with steps that hand cards to agents. Turned off, its boards are kept but hidden and still.${owner ? "" : " The project's owners turn them on."}`}
         control={<Switch aria-label="Boards" checked={on} disabled={!owner || set.isPending} onCheckedChange={(v) => set.mutate(v)} />}
       />
+    </SettingsSection>
+  );
+}
+
+/** Triggers (docs/board-automation.md §9): schedules, webhooks and GitHub events that do the project's work. */
+function Triggers({ project, canEdit }: { project: Project; canEdit: boolean }) {
+  return (
+    <SettingsSection
+      title="Triggers"
+      description="Schedules, webhooks and GitHub events that make cards, message threads or run threads, as whoever made them."
+    >
+      <div className="px-3 py-3 sm:px-4">
+        <TriggerList project={project.id} canEdit={canEdit} />
+      </div>
     </SettingsSection>
   );
 }

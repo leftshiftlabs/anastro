@@ -828,6 +828,10 @@ pub(crate) async fn github_webhook(
         }
         _ => {}
     }
+    // Triggers on GitHub events (docs/board-automation.md §9.2).
+    if let Err(e) = crate::cluster::triggers::github_event(&state, event, &v).await {
+        tracing::warn!(event, error = ?e.detail, "GitHub triggers");
+    }
     store::record_delivery(db, &digest).await?;
     Ok(StatusCode::NO_CONTENT)
 }

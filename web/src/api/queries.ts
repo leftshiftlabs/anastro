@@ -362,6 +362,14 @@ export const boardsQuery = (project: string) =>
     refetchInterval: pollUnlessLive(15_000),
   });
 
+/** A project's triggers (docs/board-automation.md §9); live hints refresh them. */
+export const triggersQuery = (project: string) =>
+  queryOptions({
+    queryKey: ["triggers", project],
+    queryFn: () => call(api.GET("/v1/projects/{project}/triggers", { params: { path: { project } } })),
+    refetchInterval: pollUnlessLive(30_000),
+  });
+
 /** A board and its cards: live hints refresh it, and while the stream is down it's polled often. */
 export const boardQuery = (project: string, board: string) =>
   queryOptions({

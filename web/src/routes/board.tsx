@@ -38,12 +38,14 @@ import {
   SparklesIcon,
   Trash2Icon,
   XIcon,
+  ZapIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { boardQuery, boardsQuery, projectMembersQuery, projectsQuery } from "@/api/queries";
 import type { BoardColumn, BoardDetail, Card, ColumnGate, IssueHit, Source, Step } from "@/api/types";
 import { ChangesDialog } from "@/components/card-gate";
+import { TriggerList } from "@/components/triggers";
 import { ConfirmDialog } from "@/components/confirm";
 import { notify } from "@/components/notices";
 import { Choice, PageHeader } from "@/components/page";
@@ -82,6 +84,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
   const [ruling, setRuling] = useState<BoardColumn | null>(null);
   const [depending, setDepending] = useState<Card | null>(null);
   const [sourcing, setSourcing] = useState(false);
+  const [triggering, setTriggering] = useState(false);
   const [asking, setAsking] = useState<Card | null>(null);
   const [adding, setAdding] = useState(false);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -301,6 +304,9 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
             <MenuItem onClick={() => setSourcing(true)}>
               <CircleDotIcon /> Sources
             </MenuItem>
+            <MenuItem onClick={() => setTriggering(true)}>
+              <ZapIcon /> Triggers
+            </MenuItem>
             <MenuSeparator />
             <MenuItem variant="destructive" onClick={() => setDeleting(true)}>
               <Trash2Icon /> Delete board
@@ -379,6 +385,17 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
       />
       <AddColumnDialog p={p} open={adding} onOpenChange={setAdding} onDone={refresh} />
       <SourcesDialog p={p} open={sourcing} columns={columns.map((l) => l.column)} onOpenChange={setSourcing} onDone={refresh} />
+      <Dialog open={triggering} onOpenChange={setTriggering}>
+        <DialogPopup className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Triggers</DialogTitle>
+            <DialogDescription>Schedules, webhooks and GitHub events that put cards on this board. Settings lists all the project's.</DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <TriggerList project={p.project} board={d.board} canEdit />
+          </DialogPanel>
+        </DialogPopup>
+      </Dialog>
       <ConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}

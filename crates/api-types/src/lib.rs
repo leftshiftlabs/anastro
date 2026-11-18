@@ -15,6 +15,7 @@ pub mod redirect;
 pub mod secrets;
 pub mod storage;
 pub mod threads;
+pub mod triggers;
 
 use std::collections::BTreeMap;
 

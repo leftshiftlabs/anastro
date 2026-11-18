@@ -24,6 +24,7 @@ mod secrets;
 mod storage;
 mod terminal;
 mod threads;
+mod triggers;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -213,6 +214,9 @@ enum Cmd {
     },
     /// Boards: a project's shared columns of threads and drafts (docs/boards.md).
     Board(boards::BoardArgs),
+    /// Triggers: schedules, webhooks and GitHub events that make cards and
+    /// run threads.
+    Trigger(Box<triggers::TriggerArgs>),
     /// Machines: sandboxes with their own workspace (§14.8).
     #[command(alias = "machines")]
     Machine {
@@ -1118,6 +1122,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             session.close().await;
             result.map(|()| ExitCode::SUCCESS)
         }
+        Cmd::Trigger(args) => {
+            let session = ctx.session().await?;
+            let result = triggers::run(&session, ctx.org(), *args).await;
+            session.close().await;
+            result.map(|()| ExitCode::SUCCESS)
+        }
         Cmd::Machine { cmd } => {
             let session = ctx.session().await?;
             let result = match cmd {
@@ -1785,7 +1795,7 @@ mod tests {
     #[test]
     fn the_command_tree_is_sound() {
         super::command().debug_assert();
-        assert_eq!(super::command().get_subcommands().count(), 17);
+        assert_eq!(super::command().get_subcommands().count(), 18);
     }
 
     #[test]

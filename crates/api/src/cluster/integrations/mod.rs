@@ -12,8 +12,8 @@ mod agent;
 mod gh;
 mod git;
 pub(crate) mod github;
-pub mod mcp;
 pub(super) mod issues;
+pub mod mcp;
 pub(super) mod pulls;
 pub(crate) mod redirects;
 mod secrets;
@@ -158,9 +158,37 @@ impl Integrations {
         self.public_url.is_some()
     }
 
+    /// The hooks hostname's URL, where webhooks come in.
+    pub fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
+
     pub fn with_public_url(mut self, url: Option<String>) -> Self {
         self.public_url = url.map(|u| u.trim_end_matches('/').to_owned());
         self
+    }
+
+    /// Seal bytes with `integrations/kek` under `context`: the wrapped key and the ciphertext.
+    pub(crate) fn seal_bytes(&self, context: &str, plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let s = self.kek.seal(context, plain);
+        (s.wrapped_dek, s.ciphertext)
+    }
+
+    pub(crate) fn open_bytes(
+        &self,
+        context: &str,
+        dek: &[u8],
+        ciphertext: &[u8],
+    ) -> Option<Vec<u8>> {
+        self.kek
+            .open(
+                context,
+                &Sealed {
+                    wrapped_dek: dek.to_vec(),
+                    ciphertext: ciphertext.to_vec(),
+                },
+            )
+            .ok()
     }
 
     fn seal<T: Serialize>(&self, context: &str, value: &T) -> SealedRow {

@@ -1403,6 +1403,7 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
     super::gates::silent_reviewers(state).await?;
     super::board_rules::run(state).await?;
     super::board_sources::run(state).await?;
+    super::triggers::run(state).await?;
     // Steps that waited for their cards' dependencies.
     for card in db_boards::unblocked(db).await? {
         let (Some(project), Some(by)) = (

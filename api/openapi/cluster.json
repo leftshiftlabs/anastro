@@ -13435,6 +13435,517 @@
         ]
       }
     },
+    "/v1/projects/{project}/triggers": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "The project's triggers, by name.",
+        "operationId": "list_triggers",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Trigger"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Make a trigger; it acts as you. A webhook trigger's secret is in the\nanswer, this once.",
+        "operationId": "create_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewTrigger"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers/{trigger}": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "operationId": "get_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Trigger"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      },
+      "delete": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Remove a trigger; what it made stays.",
+        "operationId": "delete_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Change a trigger. Its creator stays unless `take_over` makes it you,\nwhich is recorded. One that becomes a webhook gets a secret, shown this once.",
+        "operationId": "update_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTrigger"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers/{trigger}/run": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Fire a trigger by hand, with a test body for a webhook's filters and\ntemplates. What it did.",
+        "operationId": "run_trigger",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunTrigger"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerRun"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers/{trigger}/runs": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "A trigger's runs of the last 30 days, newest first.",
+        "operationId": "list_trigger_runs",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TriggerRun"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-mcp": true,
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:viewer"
+        ]
+      }
+    },
+    "/v1/projects/{project}/triggers/{trigger}/secret": {
+      "post": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Give a webhook trigger a new secret, shown this once; the old one stops working.",
+        "operationId": "rotate_trigger_secret",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "trigger",
+            "in": "path",
+            "description": "Its ID or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerSecret"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "project",
+          "path": "project"
+        },
+        "x-roles": [
+          "project:editor"
+        ]
+      }
+    },
     "/v1/redirects/claim": {
       "post": {
         "tags": [
@@ -20139,6 +20650,23 @@
           "pipeline"
         ]
       },
+      "BodyFilter": {
+        "type": "object",
+        "description": "A condition on a webhook's body: the value at `path` (dotted: `a.b.0`).",
+        "required": [
+          "path",
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "$ref": "#/components/schemas/FilterOp"
+          },
+          "path": {
+            "type": "string"
+          },
+          "value": {}
+        }
+      },
       "Branch": {
         "type": "object",
         "required": [
@@ -22102,6 +22630,16 @@
           "not_useful"
         ]
       },
+      "FilterOp": {
+        "type": "string",
+        "enum": [
+          "eq",
+          "ne",
+          "in",
+          "exists",
+          "contains"
+        ]
+      },
       "Fork": {
         "type": "object",
         "properties": {
@@ -22765,6 +23303,16 @@
             "description": "The account's primary email on GitHub."
           }
         }
+      },
+      "GithubEvent": {
+        "type": "string",
+        "description": "A GitHub event on the project's repositories.",
+        "enum": [
+          "pull_request_opened",
+          "check_failed",
+          "review_comment",
+          "push"
+        ]
       },
       "GithubInstallation": {
         "type": "object",
@@ -25228,6 +25776,33 @@
           }
         }
       },
+      "NewTrigger": {
+        "type": "object",
+        "required": [
+          "name",
+          "on",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/TriggerAction"
+          },
+          "max_running": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "1 by default."
+          },
+          "name": {
+            "type": "string"
+          },
+          "on": {
+            "$ref": "#/components/schemas/TriggerOn"
+          }
+        }
+      },
       "NicFacts": {
         "type": "object",
         "required": [
@@ -27496,6 +28071,22 @@
           }
         }
       },
+      "RunOutcome": {
+        "type": "string",
+        "enum": [
+          "started",
+          "skipped",
+          "filtered",
+          "failed"
+        ]
+      },
+      "RunTrigger": {
+        "type": "object",
+        "description": "`POST …/triggers/{id}/run`: fire it by hand, with a test body for a webhook.",
+        "properties": {
+          "body": {}
+        }
+      },
       "SaveApproval": {
         "type": "string",
         "enum": [
@@ -29593,6 +30184,394 @@
           }
         }
       },
+      "Trigger": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "on",
+          "action",
+          "max_running",
+          "enabled",
+          "created_at"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/TriggerAction"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whom its threads act as."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "max_running": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "next_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "For a schedule: its next run."
+          },
+          "on": {
+            "$ref": "#/components/schemas/TriggerOn"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a webhook: where to send it."
+          }
+        }
+      },
+      "TriggerAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A card on a board: its column's step runs, or it waits as a draft.",
+            "required": [
+              "board",
+              "title",
+              "kind"
+            ],
+            "properties": {
+              "board": {
+                "type": "string",
+                "description": "The board's ID or name."
+              },
+              "column": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "A column's ID or name; the first column by default."
+              },
+              "description": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "card"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A prompt queued to one thread, or to the pull request's thread.",
+            "required": [
+              "prompt",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "message"
+                ]
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "pull_request_thread": {
+                "type": "boolean",
+                "description": "For GitHub pull request events: the thread the pull request is linked to."
+              },
+              "thread": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A thread of the project, off the board.",
+            "required": [
+              "title",
+              "prompt",
+              "kind"
+            ],
+            "properties": {
+              "access": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadAccess",
+                    "description": "Supervised by default, since what fires it comes from outside."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "effort": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Effort"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "run"
+                ]
+              },
+              "model": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "What a trigger does. Titles, descriptions and prompts are templates\nwith `{{…}}` paths; values from outside go into prompts fenced as data."
+      },
+      "TriggerCreated": {
+        "type": "object",
+        "description": "A trigger made, with a webhook's secret: shown this once.",
+        "required": [
+          "trigger"
+        ],
+        "properties": {
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/Trigger"
+          }
+        }
+      },
+      "TriggerOn": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A five-field cron expression, or `every 15m`.",
+            "required": [
+              "schedule",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "schedule"
+                ]
+              },
+              "schedule": {
+                "type": "string"
+              },
+              "tz": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "An IANA time zone; UTC by default."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "`POST https://<hooks hostname>/hooks/triggers/{id}`.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "auth": {
+                "$ref": "#/components/schemas/WebhookAuth"
+              },
+              "delivery": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "A body path holding a delivery ID; `X-Anastro-Delivery` otherwise."
+              },
+              "filters": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/BodyFilter"
+                }
+              },
+              "header": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The header with the secret or signature: `X-Anastro-Secret` or\n`X-Anastro-Signature` by default."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "webhook"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "event",
+              "kind"
+            ],
+            "properties": {
+              "author": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "By this GitHub login."
+              },
+              "base": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Pull requests into this base branch."
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "For `push`: branches matching this (`*` any characters)."
+              },
+              "checks": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "For `check_failed`: only these checks."
+              },
+              "drafts": {
+                "type": "boolean",
+                "description": "Draft pull requests too."
+              },
+              "event": {
+                "$ref": "#/components/schemas/GithubEvent"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "github"
+                ]
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Pull requests with all these labels."
+              },
+              "repo": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "One of the project's repositories; all of them without one."
+              }
+            }
+          }
+        ],
+        "description": "What fires a trigger."
+      },
+      "TriggerRun": {
+        "type": "object",
+        "description": "One firing.",
+        "required": [
+          "id",
+          "at",
+          "fired_by",
+          "outcome"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "card": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fired_by": {
+            "type": "string",
+            "description": "`schedule`, `webhook`, `github` or `manual`."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/RunOutcome"
+          },
+          "thread": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "TriggerSecret": {
+        "type": "object",
+        "required": [
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": "string"
+          }
+        }
+      },
       "Unmovable": {
         "type": "object",
         "required": [
@@ -30164,6 +31143,54 @@
           }
         }
       },
+      "UpdateTrigger": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TriggerAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_running": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TriggerOn"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "take_over": {
+            "type": "boolean",
+            "description": "Make its threads act as you from now on; recorded."
+          }
+        }
+      },
       "Urgency": {
         "type": "string",
         "enum": [
@@ -30567,6 +31594,14 @@
             "description": "`approval` or `question`, when waiting."
           }
         }
+      },
+      "WebhookAuth": {
+        "type": "string",
+        "description": "How a webhook's sender proves it.",
+        "enum": [
+          "secret",
+          "hmac"
+        ]
       },
       "WhoAmI": {
         "oneOf": [

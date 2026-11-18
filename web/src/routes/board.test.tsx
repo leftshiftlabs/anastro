@@ -376,3 +376,57 @@ test("a thread whose card waits on you has Approve in its header", async () => {
   fireEvent.click(within(gate).getByRole("button", { name: /Approve/ }));
   await waitFor(() => expect(api.find("POST", "/v1/projects/p1/boards/b1/cards/k2/review")).toHaveLength(1));
 });
+
+test("the board's Triggers list those putting cards on it, make one, and show a new secret once", async () => {
+  const trigger = (over: Record<string, unknown>) => ({
+    id: "t1",
+    name: "alerts",
+    on: { kind: "webhook", auth: "secret" },
+    action: { kind: "card", board: "b1", column: "c2", title: "Alert", description: "" },
+    max_running: 1,
+    enabled: true,
+    created_by: "bob",
+    url: "https://hooks.example.com/hooks/triggers/t1",
+    created_at: AT,
+    ...over,
+  });
+  const api = setup({
+    "GET /v1/projects/:project/triggers": [
+      trigger({}),
+      trigger({ id: "t2", name: "elsewhere", on: { kind: "schedule", schedule: "every 1h" }, action: { kind: "run", title: "x", prompt: "y" }, url: null }),
+    ],
+    "POST /v1/projects/:project/triggers": { trigger: trigger({ id: "t3", name: "nightly", on: { kind: "schedule", schedule: "0 9 * * 1-5" }, url: null }) },
+    "POST /v1/projects/:project/triggers/:trigger/secret": { secret: "f00d" },
+    "GET /v1/projects/:project/triggers/:trigger/runs": [{ id: "r1", at: AT, fired_by: "webhook", outcome: "filtered", error: "action eq didn't match" }],
+  });
+  renderApp("/projects/p1/boards/b1");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Board actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Triggers" }));
+  const dialog = await screen.findByRole("dialog", { name: "Triggers" });
+  const alerts = await within(dialog).findByRole("listitem", { name: "alerts" });
+  expect(alerts).toHaveTextContent("Webhook → a card on Release in Plan, as bob");
+  expect(alerts).toHaveTextContent("POST https://hooks.example.com/hooks/triggers/t1");
+  expect(within(dialog).queryByRole("listitem", { name: "elsewhere" })).toBeNull();
+  fireEvent.click(within(alerts).getByRole("button", { name: "Runs" }));
+  expect(await within(alerts).findByText("action eq didn't match")).toBeInTheDocument();
+
+  fireEvent.click(within(alerts).getByRole("button", { name: "New secret" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/triggers/t1/secret")).toHaveLength(1));
+  expect(await screen.findByRole("dialog", { name: "alerts's secret" })).toHaveTextContent("f00d");
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "New trigger" }));
+  const form = await screen.findByRole("dialog", { name: "New trigger" });
+  fireEvent.change(within(form).getByRole("textbox", { name: "Name" }), { target: { value: "nightly" } });
+  fireEvent.change(within(form).getByRole("textbox", { name: "Time zone" }), { target: { value: "UTC" } });
+  fireEvent.change(within(form).getByRole("textbox", { name: "Title" }), { target: { value: "Triage {{run.at}}" } });
+  fireEvent.click(within(form).getByRole("button", { name: "Make trigger" }));
+  await waitFor(() => expect(api.find("POST", "/v1/projects/p1/triggers")).toHaveLength(1));
+  expect(api.find("POST", "/v1/projects/p1/triggers")[0].body).toEqual({
+    name: "nightly",
+    on: { kind: "schedule", schedule: "0 9 * * 1-5" },
+    action: { kind: "card", board: "b1", title: "Triage {{run.at}}", description: "" },
+    max_running: 1,
+  });
+});

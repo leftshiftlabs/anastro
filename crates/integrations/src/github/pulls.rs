@@ -47,6 +47,8 @@ pub struct PullRequest {
     #[serde(default)]
     pub merged: bool,
     #[serde(default)]
+    pub labels: Vec<super::issues::Label>,
+    #[serde(default)]
     pub user: Option<Actor>,
     pub head: Branch,
     pub base: Branch,
@@ -140,6 +142,9 @@ pub struct Review {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Comment {
     pub id: u64,
+    /// On repository-wide lists: the pull request's API URL, ending in its number.
+    #[serde(default)]
+    pub pull_request_url: Option<String>,
     #[serde(default)]
     pub user: Option<Actor>,
     #[serde(default)]
@@ -371,6 +376,40 @@ impl Github {
     ) -> Result<Vec<Comment>> {
         let path = format!("{}/issues/{number}/comments", pr_path(owner, repo)?);
         self.list(&path, token, 5).await
+    }
+
+    /// A repository's open pull requests, newest first (one page of 50).
+    pub async fn open_pulls(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Vec<PullRequest>> {
+        let path = format!(
+            "{}/pulls?state=open&sort=created&direction=desc&per_page=50",
+            pr_path(owner, repo)?
+        );
+        self.get(&path, Auth::Token(token)).await
+    }
+
+    /// Review comments across a repository's pull requests since `since`, oldest first.
+    pub async fn review_comments_since(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        since: OffsetDateTime,
+    ) -> Result<Vec<Comment>> {
+        let at = since
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default()
+            .replace(':', "%3A")
+            .replace('+', "%2B");
+        let path = format!(
+            "{}/pulls/comments?sort=created&direction=asc&since={at}",
+            pr_path(owner, repo)?
+        );
+        self.list(&path, token, 3).await
     }
 
     pub async fn check_runs(

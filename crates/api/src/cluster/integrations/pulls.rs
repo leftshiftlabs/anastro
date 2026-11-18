@@ -65,7 +65,12 @@ pub(super) struct Target {
     pub(super) repo: Repo,
 }
 
-pub(super) async fn target(db: &Db, project: Uuid, owner: &str, name: &str) -> Result<Target, ApiError> {
+pub(super) async fn target(
+    db: &Db,
+    project: Uuid,
+    owner: &str,
+    name: &str,
+) -> Result<Target, ApiError> {
     let (owner, name) = anastro_integrations::github::parse_repo(&format!("{owner}/{name}"))
         .ok_or_else(|| bad("not a repository"))?;
     let full = format!("{owner}/{name}");
@@ -1470,4 +1475,89 @@ pub(crate) async fn card_pull_state(
         ChecksState::Pending => "pending",
     });
     Ok((st, checks))
+}
+
+/// A project's repository's open pull requests, newest first, as the app,
+/// and the app's own login (`<slug>[bot]`), for triggers' polling (§9.2).
+pub(crate) async fn repo_pulls(
+    state: &AppState,
+    project: Uuid,
+    repo: &str,
+) -> Result<(Vec<gh::PullRequest>, String), ApiError> {
+    let (i, db) = integrations(state)?;
+    let app = i.app(db).await?;
+    let (owner, name) =
+        anastro_integrations::github::parse_repo(repo).ok_or_else(|| bad("not a repository"))?;
+    let t = target(db, project, &owner, &name).await?;
+    let token = i.repo_token(&app, &t, false).await?;
+    let pulls = i
+        .github()?
+        .api
+        .open_pulls(&token, &t.owner, &t.name)
+        .await
+        .map_err(github_error)?;
+    Ok((pulls, app.bot()))
+}
+
+/// Review comments on a project's repository's pull requests since `since`, as the app.
+pub(crate) async fn repo_review_comments(
+    state: &AppState,
+    project: Uuid,
+    repo: &str,
+    since: OffsetDateTime,
+) -> Result<(Vec<gh::Comment>, String), ApiError> {
+    let (i, db) = integrations(state)?;
+    let app = i.app(db).await?;
+    let (owner, name) =
+        anastro_integrations::github::parse_repo(repo).ok_or_else(|| bad("not a repository"))?;
+    let t = target(db, project, &owner, &name).await?;
+    let token = i.repo_token(&app, &t, false).await?;
+    let comments = i
+        .github()?
+        .api
+        .review_comments_since(&token, &t.owner, &t.name, since)
+        .await
+        .map_err(github_error)?;
+    Ok((comments, app.bot()))
+}
+
+/// A commit's failing checks' names and links, as the app.
+pub(crate) async fn failing_checks(
+    state: &AppState,
+    project: Uuid,
+    repo: &str,
+    sha: &str,
+) -> Result<Vec<(String, Option<String>)>, ApiError> {
+    let (i, db) = integrations(state)?;
+    let app = i.app(db).await?;
+    let (owner, name) =
+        anastro_integrations::github::parse_repo(repo).ok_or_else(|| bad("not a repository"))?;
+    let t = target(db, project, &owner, &name).await?;
+    let token = i.repo_token(&app, &t, false).await?;
+    Ok(read_checks(&i.github()?.api, &token, &t, sha)
+        .await
+        .into_iter()
+        .filter(|c| c.state == CheckState::Failure)
+        .map(|c| (c.name, c.url))
+        .collect())
+}
+
+/// A pull request's reviews, as the app.
+pub(crate) async fn reviews_of(
+    state: &AppState,
+    project: Uuid,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<gh::Review>, ApiError> {
+    let (i, db) = integrations(state)?;
+    let app = i.app(db).await?;
+    let (owner, name) =
+        anastro_integrations::github::parse_repo(repo).ok_or_else(|| bad("not a repository"))?;
+    let t = target(db, project, &owner, &name).await?;
+    let token = i.repo_token(&app, &t, false).await?;
+    i.github()?
+        .api
+        .pull_reviews(&token, &t.owner, &t.name, number)
+        .await
+        .map_err(github_error)
 }

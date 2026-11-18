@@ -1030,16 +1030,17 @@ pub async fn decide(
     .await?;
     let forced = if decision == "force" { user } else { None };
     if forced.is_some() {
-        let (project,): (Uuid,) =
-            sqlx::query_as("select project_id from boards.boards where id = $1")
-                .bind(card.board_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let (project, org): (Uuid, Uuid) = sqlx::query_as(
+            "select b.project_id, p.org_id from boards.boards b join auth.projects p on p.id = b.project_id where b.id = $1",
+        )
+        .bind(card.board_id)
+        .fetch_one(&mut *tx)
+        .await?;
         crate::emit_event(
             &mut *tx,
             "board.card_forced",
             &format!("project:{project}"),
-            serde_json::json!({ "project": project, "board": card.board_id, "card": card.id, "column": card.column_id, "by": user }),
+            serde_json::json!({ "org": org, "project": project, "board": card.board_id, "card": card.id, "column": card.column_id, "by": user }),
         )
         .await?;
     }

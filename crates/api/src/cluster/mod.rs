@@ -11,19 +11,19 @@ mod board_rules;
 mod board_sources;
 mod board_tools;
 pub mod boards;
-mod gates;
-pub mod live;
 mod browse;
 mod browser;
 mod enrollments;
 mod exec;
 mod fs;
+mod gates;
 mod hardware;
 mod hosts;
 pub mod inference;
 pub mod integrations;
 mod keys;
 pub mod limit_recovery;
+pub mod live;
 mod machines;
 mod nodes;
 mod notes_doc;
@@ -31,11 +31,13 @@ pub mod notes_live;
 mod operations;
 mod orgs;
 mod save;
+pub mod schedule;
 mod secret_store;
 mod subagents;
 mod system;
 mod terminal;
 pub mod threads;
+pub(crate) mod triggers;
 
 use anastro_db::Db;
 use axum::http::StatusCode;
@@ -87,6 +89,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(boards::router())
         .merge(board_tools::router())
         .merge(board_sources::router())
+        .merge(triggers::router())
         .merge(live::router())
         .merge(subagents::router())
         .merge(assistant::router())

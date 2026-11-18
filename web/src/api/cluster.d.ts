@@ -3502,6 +3502,102 @@ export interface paths {
         patch: operations["update_project_settings"];
         trace?: never;
     };
+    "/v1/projects/{project}/triggers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The project's triggers, by name. */
+        get: operations["list_triggers"];
+        put?: never;
+        /**
+         * Make a trigger; it acts as you. A webhook trigger's secret is in the
+         *     answer, this once.
+         */
+        post: operations["create_trigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers/{trigger}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_trigger"];
+        put?: never;
+        post?: never;
+        /** Remove a trigger; what it made stays. */
+        delete: operations["delete_trigger"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a trigger. Its creator stays unless `take_over` makes it you,
+         *     which is recorded. One that becomes a webhook gets a secret, shown this once.
+         */
+        patch: operations["update_trigger"];
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers/{trigger}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fire a trigger by hand, with a test body for a webhook's filters and
+         *     templates. What it did.
+         */
+        post: operations["run_trigger"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers/{trigger}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A trigger's runs of the last 30 days, newest first. */
+        get: operations["list_trigger_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/projects/{project}/triggers/{trigger}/secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Give a webhook trigger a new secret, shown this once; the old one stops working. */
+        post: operations["rotate_trigger_secret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/redirects/claim": {
         parameters: {
             query?: never;
@@ -5368,6 +5464,12 @@ export interface components {
          * @enum {string}
          */
         BoardTemplate: "simple" | "pipeline";
+        /** @description A condition on a webhook's body: the value at `path` (dotted: `a.b.0`). */
+        BodyFilter: {
+            op: components["schemas"]["FilterOp"];
+            path: string;
+            value?: unknown;
+        };
         Branch: {
             /** Format: int64 */
             conversation_id: number;
@@ -6061,6 +6163,8 @@ export interface components {
         };
         /** @enum {string} */
         Feedback: "useful" | "not_useful";
+        /** @enum {string} */
+        FilterOp: "eq" | "ne" | "in" | "exists" | "contains";
         Fork: {
             /**
              * Format: int64
@@ -6301,6 +6405,11 @@ export interface components {
             /** @description The account's primary email on GitHub. */
             primary: boolean;
         };
+        /**
+         * @description A GitHub event on the project's repositories.
+         * @enum {string}
+         */
+        GithubEvent: "pull_request_opened" | "check_failed" | "review_comment" | "push";
         GithubInstallation: {
             account: string;
             /** @description `Organization` or `User`. */
@@ -7185,6 +7294,16 @@ export interface components {
              */
             max_in_flight?: number | null;
         };
+        NewTrigger: {
+            action: components["schemas"]["TriggerAction"];
+            /**
+             * Format: int32
+             * @description 1 by default.
+             */
+            max_running?: number | null;
+            name: string;
+            on: components["schemas"]["TriggerOn"];
+        };
         NicFacts: {
             driver?: string | null;
             name: string;
@@ -7962,6 +8081,12 @@ export interface components {
             woke_on: components["schemas"]["InboxItem"][];
         };
         /** @enum {string} */
+        RunOutcome: "started" | "skipped" | "filtered" | "failed";
+        /** @description `POST …/triggers/{id}/run`: fire it by hand, with a test body for a webhook. */
+        RunTrigger: {
+            body?: unknown;
+        };
+        /** @enum {string} */
         SaveApproval: "always" | "none";
         SaveFile: {
             /** @description The file's new contents, base64. */
@@ -8687,6 +8812,118 @@ export interface components {
              */
             updated_at: number;
         };
+        Trigger: {
+            action: components["schemas"]["TriggerAction"];
+            /** Format: date-time */
+            created_at: string;
+            /** @description Whom its threads act as. */
+            created_by?: string | null;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            /** Format: int32 */
+            max_running: number;
+            name: string;
+            /**
+             * Format: date-time
+             * @description For a schedule: its next run.
+             */
+            next_at?: string | null;
+            on: components["schemas"]["TriggerOn"];
+            /** @description For a webhook: where to send it. */
+            url?: string | null;
+        };
+        /**
+         * @description What a trigger does. Titles, descriptions and prompts are templates
+         *     with `{{…}}` paths; values from outside go into prompts fenced as data.
+         */
+        TriggerAction: {
+            /** @description The board's ID or name. */
+            board: string;
+            /** @description A column's ID or name; the first column by default. */
+            column?: string | null;
+            description?: string;
+            /** @enum {string} */
+            kind: "card";
+            title: string;
+        } | {
+            /** @enum {string} */
+            kind: "message";
+            prompt: string;
+            /** @description For GitHub pull request events: the thread the pull request is linked to. */
+            pull_request_thread?: boolean;
+            /** Format: uuid */
+            thread?: string | null;
+        } | {
+            access?: components["schemas"]["ThreadAccess"] | null;
+            effort?: components["schemas"]["Effort"] | null;
+            /** @enum {string} */
+            kind: "run";
+            model?: string | null;
+            prompt: string;
+            title: string;
+        };
+        /** @description A trigger made, with a webhook's secret: shown this once. */
+        TriggerCreated: {
+            secret?: string | null;
+            trigger: components["schemas"]["Trigger"];
+        };
+        /** @description What fires a trigger. */
+        TriggerOn: {
+            /** @enum {string} */
+            kind: "schedule";
+            schedule: string;
+            /** @description An IANA time zone; UTC by default. */
+            tz?: string | null;
+        } | {
+            auth?: components["schemas"]["WebhookAuth"];
+            /** @description A body path holding a delivery ID; `X-Anastro-Delivery` otherwise. */
+            delivery?: string | null;
+            filters?: components["schemas"]["BodyFilter"][];
+            /**
+             * @description The header with the secret or signature: `X-Anastro-Secret` or
+             *     `X-Anastro-Signature` by default.
+             */
+            header?: string | null;
+            /** @enum {string} */
+            kind: "webhook";
+        } | {
+            /** @description By this GitHub login. */
+            author?: string | null;
+            /** @description Pull requests into this base branch. */
+            base?: string | null;
+            /** @description For `push`: branches matching this (`*` any characters). */
+            branch?: string | null;
+            /** @description For `check_failed`: only these checks. */
+            checks?: string[];
+            /** @description Draft pull requests too. */
+            drafts?: boolean;
+            event: components["schemas"]["GithubEvent"];
+            /** @enum {string} */
+            kind: "github";
+            /** @description Pull requests with all these labels. */
+            labels?: string[];
+            /** @description One of the project's repositories; all of them without one. */
+            repo?: string | null;
+        };
+        /** @description One firing. */
+        TriggerRun: {
+            /** Format: date-time */
+            at: string;
+            /** Format: uuid */
+            card?: string | null;
+            error?: string | null;
+            /** @description `schedule`, `webhook`, `github` or `manual`. */
+            fired_by: string;
+            /** Format: uuid */
+            id: string;
+            outcome: components["schemas"]["RunOutcome"];
+            /** Format: uuid */
+            thread?: string | null;
+        };
+        TriggerSecret: {
+            secret: string;
+        };
         Unmovable: {
             /** Format: uuid */
             machine: string;
@@ -8871,6 +9108,16 @@ export interface components {
             every?: string | null;
             note?: string | null;
         };
+        UpdateTrigger: {
+            action?: components["schemas"]["TriggerAction"] | null;
+            enabled?: boolean | null;
+            /** Format: int32 */
+            max_running?: number | null;
+            name?: string | null;
+            on?: components["schemas"]["TriggerOn"] | null;
+            /** @description Make its threads act as you from now on; recorded. */
+            take_over?: boolean;
+        };
         /** @enum {string} */
         Urgency: "low" | "normal" | "high";
         UsageEntry: {
@@ -9014,6 +9261,11 @@ export interface components {
             /** @description `approval` or `question`, when waiting. */
             waiting_on?: string | null;
         };
+        /**
+         * @description How a webhook's sender proves it.
+         * @enum {string}
+         */
+        WebhookAuth: "secret" | "hmac";
         /** @description The caller as the API sees it. */
         WhoAmI: {
             /** @enum {string} */
@@ -17810,6 +18062,308 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_triggers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Trigger"][];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewTrigger"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerCreated"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Trigger"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTrigger"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerCreated"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    run_trigger: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunTrigger"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerRun"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_trigger_runs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerRun"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rotate_trigger_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project: string;
+                /** @description Its ID or name */
+                trigger: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriggerSecret"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
