@@ -526,6 +526,8 @@
   body {
     @apply bg-background text-foreground font-sans antialiased;
     font-size: 16px;
+    /* The app shell fills the viewport; stop WebKit rubber-banding the whole page. */
+    overscroll-behavior: none;
   }
   * {
     scrollbar-width: thin;
