@@ -47,8 +47,9 @@ belongs to that machine alone and can vouch only for those five names. Then:
 Git dependencies, wheels from GitHub releases and other sources that aren't one of these
 hostnames pass through unchecked.
 
-QUIC (UDP 443) is dropped for every destination so clients fall back to TCP, where the firewall
-can see them. Browsers and HTTP/3 clients do this on their own.
+QUIC (HTTP/3, UDP 443) works for every other host. The firewall reads the hostname from the
+start of each QUIC handshake and drops the handshake when it's for one of these hosts, so the
+client falls back to TCP, where it's checked. npm, pip, uv and the browsers do this on their own.
 
 ## What agents and people see
 
@@ -123,12 +124,15 @@ anastroctl node logs -n w1 egress -f
 |---|---|
 | `connection` | A connection passed through, with the machine, `host`, destination, bytes `sent` and `received`, and `secs` |
 | `checked` | A registry connection from a machine it checks |
+| `quic` | A QUIC handshake passed, with the machine, `host` and destination |
+| `refused: QUIC to a registry or hidden, so it falls back to TCP` | A QUIC handshake for a registry host or `cloudflare-ech.com`, dropped |
 | `left out` | A version hidden from a version list, with `reason`: `cooldown` or `malware: <ids>` |
 | `refused` | A malware download (`403`), or one refused because OSV couldn't be reached (`503`) |
 | `served with known vulnerabilities` | A download with known CVEs, and their IDs |
 | `OSV unavailable: allowed unchecked` | OSV couldn't be reached, and `fail_open` is on |
 | `refused: encrypted client hello` | A connection that hid its hostname |
 | `refused: a registry connection from no known machine` | A registry connection from an address the host agent hadn't listed |
+| `the QUIC queue: machines' QUIC is dropped until it's back` | The proxy couldn't read the QUIC queue; machines use TCP until it can |
 | `TLS with the machine failed: does the client trust the machine's CA?` | A program in the machine that doesn't use the system certificates (below) |
 
 Machines are named by ID: match it with `anastroctl machine list`.
@@ -139,7 +143,8 @@ Machines are named by ID: match it with `anastroctl machine list`.
 |---|---|---|
 | Certificate errors on the registry hosts only, from a Docker build inside a machine or a Nix download | The program uses its own certificate list, not the machine's | Mount or copy `/etc/ssl/certs/ca-certificates.crt` into the container |
 | A release you published minutes ago can't be installed | The cooldown | Add the package to `cooldown_exempt`, or pin its exact URL |
-| Open web connections drop on every machine on a worker | `anastro-egress` restarted (an upgrade, or `anastroctl node restart -n <node> egress`) | Clients that retry recover. A host agent restart doesn't drop them |
+| Open web connections drop on every machine on a worker | `anastro-egress` restarted (an upgrade, or `anastroctl node restart -n <node> egress`) | Clients that retry recover. Open QUIC connections aren't affected, and a host agent restart doesn't drop any |
+| A client that only speaks QUIC can't reach npm or PyPI | QUIC to the registries is dropped, so clients use TCP | Use TCP for the registries |
 | A machine started before the firewall came on isn't checked | It doesn't trust its certificate authority yet | Restart it |
 | Installs fail with `503` and "couldn't reach OSV" | The worker can't reach `api.osv.dev` | Let workers reach it ([Ports](/reference/ports/)), or set `fail_open = true` |
 | Poetry installs a version that's inside the cooldown | Poetry reads PyPI's JSON API, which isn't filtered yet | None yet. Its downloads are still checked for malware |

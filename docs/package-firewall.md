@@ -69,8 +69,8 @@ machine ──TCP :80/:443──▶ host nftables (prerouting: redirect)
   left out of the redirect, so the existing forward and input rules still
   drop them. The input chain accepts the proxy's port only for redirected
   connections (`ct status dnat`), so a machine can't dial the proxy directly.
-  UDP 443 is dropped so QUIC clients fall back to TCP rather than going
-  around the proxy. IPv6 was already dropped.
+  QUIC's handshake packets go to a netfilter queue (below). IPv6 was
+  already dropped.
 - **The proxy** (`crates/egress`, `anastrod egress`, unit `anastro-egress`)
   is its own service, so a host agent restart doesn't cut machines'
   connections. It gets each connection's original destination
@@ -88,9 +88,34 @@ machine ──TCP :80/:443──▶ host nftables (prerouting: redirect)
     that waits for the server): connected to the original destination,
     the bytes read so far replayed, then copied both ways. It never dials
     the host itself or a private range, whatever got past the rules.
+- **QUIC** (UDP 443, `crates/egress/src/quic.rs`) isn't proxied. Only
+  long-header packets (the first byte's top two bits set), which carry the
+  handshake, are queued to the proxy (`queue num 7449`). The connection's
+  data after the handshake is short-header and never leaves the kernel.
+  - A client's Initial packets are encrypted with keys derived from the
+    packet's own connection ID (RFC 9001 §5.2), so the proxy decrypts them
+    and reads the ClientHello's SNI. QUIC v1 and v2 are read.
+  - A flow's Initials are held until its whole ClientHello is in, then all
+    passed or all dropped. A server never gets part of a ClientHello the
+    proxy hasn't read, in any order the packets come.
+  - A registry host or `cloudflare-ech.com` is dropped, so the client falls
+    back to TCP and is checked there. Anything else goes out as it came,
+    and is logged with the machine and the hostname.
+  - Dropped, also falling back to TCP: other QUIC versions, Initials that
+    don't decrypt or carry frames an Initial can't, CRYPTO data that
+    contradicts itself, a ClientHello not whole within 2 s, and a machine's
+    flows past 4,096 at once.
+  - Later Initials to the server's connection ID still use the first one's
+    keys, so the proxy keeps each flow by client, server and that first ID,
+    for 5 minutes after its last Initial. An Initial that matches no flow
+    and doesn't decrypt as a new one is dropped.
+  - The unit has `CAP_NET_ADMIN` and netlink for the queue. If the proxy
+    isn't reading it, the kernel drops the queued packets: QUIC handshakes
+    fail and clients use TCP.
 - **Logging:** every passed connection is logged with the machine, the
-  hostname, the destination, the bytes each way and the duration. That is
-  the per-machine hostname log of phase 1.
+  hostname, the destination, the bytes each way and the duration, and
+  every QUIC handshake with the machine and the hostname. That is the
+  per-machine hostname log of phase 1.
 - **Limits:** 4,096 open connections per machine. `LimitNOFILE` is 1M.
 
 The registry hosts are fixed in code, not configured:
@@ -296,18 +321,20 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   `fetchurl`, which uses the bundle shipped in nixpkgs, fail with certificate
   errors on those five hosts. The fix is adding
   `/etc/ssl/certs/ca-certificates.crt` to the container.
-- **QUIC** is dropped everywhere, not only for registries. Browsers and
-  HTTP/3 clients fall back to TCP.
+- **QUIC to the registries** is dropped; clients fall back to TCP. One that
+  only speaks QUIC can't reach them.
 - **Restarts:** a restart of `anastro-egress` (a deploy) resets the machines'
-  open web connections. A host agent restart doesn't.
+  open TCP web connections, and QUIC handshakes in progress fall back to
+  TCP. Open QUIC connections carry on. A host agent restart doesn't touch
+  either.
 - **Confusing errors:** a `403` that appears to come from npm. The body says
   the package firewall refused the package and why.
 
 ## 7. Phases
 
 1. **Redirect and pass through. Built.** The proxy as its own unit, the
-   redirect rules, the UDP 443 drop, refusing Encrypted Client Hello, and
-   per-machine hostname logging.
+   redirect rules, reading QUIC's handshake from a netfilter queue,
+   refusing Encrypted Client Hello, and per-machine hostname logging.
 2. **Decrypt and check the registry hosts. Built.** The per-machine CA and
    its delivery to the guest, the malware check, the cooldown, vendor
    upstreams.
@@ -330,12 +357,16 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
     packages, whole-package ranges);
   - npm paths, filtering, the `latest` move, tarball rewriting and the
     abbreviated trim;
-  - PyPI names, file versions, filtering, URL rewriting, HTML both ways.
+  - PyPI names, file versions, filtering, URL rewriting, HTML both ways;
+  - QUIC: RFC 9001's and RFC 9369's client Initials, a ClientHello over
+    several Initials in any order, later Initials to the server's ID, and
+    what's dropped (other versions, bad decryption, contradicting data,
+    the hold timeout, the per-machine limit).
 - **Firewall tests** against a fake registry and a fake OSV on loopback
   (`crates/egress/src/firewall/tests.rs`): metadata filtering, cooldown
   exemptions, refusals, both `fail_open` settings, PyPI JSON and HTML.
 - **Rules** (`crates/hostagent/src/net.rs`): the redirect, the accept for
-  redirected connections, the QUIC drop.
+  redirected connections, the QUIC queue.
 - **On Linux** (`crates/hostagent/tests/egress.rs`, run with
   `nix/kvm-e2e/linux-test.sh -p anastro-hostagent --test egress`): a machine
   network namespace and an internet namespace behind the host agent's real
@@ -343,7 +374,9 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   - registry traffic is decrypted with the machine's CA and filtered;
   - malware tarballs get `403`;
   - other HTTPS and plain HTTP reach their real destination untouched;
-  - an opted-out machine passes through;
+  - QUIC Initials for another host reach it, after the handshake is
+    read; those for a registry don't;
+  - a machine booted before the firewall passes through;
   - an unknown address is refused.
 - **Config** (`crates/config/tests/examples.rs`) and `machined`'s plan
   (`crates/api/src/node/services.rs`).
@@ -353,7 +386,10 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   - the proxy's cost: added latency per connection, and CPU and memory
     under a large install;
   - restarting `anastro-egress`: spliced connections drop, so check that
-    clients retry and that new connections work once it's back.
+    clients retry and that new connections work once it's back;
+  - a real HTTP/3 client (`curl --http3`, Chrome) in a machine, to a site
+    and to a registry, with `nfnetlink_queue` loaded and the unit's
+    sandbox in place.
 
 ## 9. Later
 
@@ -372,6 +408,3 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
 ## 10. Open questions
 
 1. **Cooldown default:** `1d` (as built) or `2d` (Aikido Safe Chain's)?
-2. **OSV down:** allow and log (as built), or refuse?
-3. **QUIC:** dropped for every destination (as built), or only once the
-   proxy can read QUIC's SNI too?

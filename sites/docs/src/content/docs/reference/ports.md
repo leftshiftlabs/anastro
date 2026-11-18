@@ -65,7 +65,7 @@ runs Postgres alone.
 | `apid`, `schedd`, `dwfsd` | The workspaces store; the Cloudflare API, to mint R2 temporary credentials for runners. |
 | `apid`, `opd` | GitHub, 1Password, model providers, remote MCP servers. |
 | Host agents | The Nix caches in `[machines.nix] substituters`. |
-| Machines | The internet, through NAT on their host. TCP 80 and 443 go through `anastro-egress`; UDP 443 is dropped. |
+| Machines | The internet, through NAT on their host, over TCP and UDP. With the package firewall on, TCP 80 and 443 go through `anastro-egress`, and QUIC handshakes (UDP 443) are read by it on their way out. |
 | `anastro-egress`, on Linux workers | Machines' web destinations; the npm and PyPI registries (or `[machines.package_firewall.upstream]`); OSV (`api.osv.dev`). |
 
 :::note[Not yet]

@@ -75,7 +75,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn parse_hello(body: &[u8]) -> Option<Option<String>> {
+pub(crate) fn parse_hello(body: &[u8]) -> Option<Option<String>> {
     let mut r = Reader(body);
     r.take(2 + 32)?;
     let n = r.u8()?;

@@ -188,6 +188,12 @@ pub async fn run(args: crate::Args) -> anyhow::Result<()> {
     st.machines.reload();
     {
         let st = st.clone();
+        std::thread::Builder::new()
+            .name("quic".into())
+            .spawn(move || quic(&st))?;
+    }
+    {
+        let st = st.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -226,6 +232,89 @@ pub async fn run(args: crate::Args) -> anyhow::Result<()> {
             }
         });
     }
+}
+
+/// The machines' QUIC handshakes, from the host agent's queue. Until it's
+/// bound, the kernel drops them, and clients fall back to TCP.
+fn quic(st: &State) {
+    loop {
+        if let Err(e) = quic_queue(st) {
+            tracing::error!(
+                queue = crate::QUIC_QUEUE,
+                error = format!("{e:#}"),
+                "the QUIC queue: machines' QUIC is dropped until it's back"
+            );
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+fn quic_queue(st: &State) -> anyhow::Result<()> {
+    use std::os::fd::AsFd;
+
+    use nfq::Verdict;
+    use nix::poll::{PollFd, PollFlags, PollTimeout};
+
+    let n = crate::QUIC_QUEUE;
+    let mut q = nfq::Queue::open().context("opening a netfilter queue socket")?;
+    q.bind(n).context("binding it")?;
+    q.set_queue_max_len(n, 4096)?;
+    q.set_nonblocking(true);
+    tracing::info!(queue = n, "reading machines' QUIC handshakes");
+    let mut inspector = crate::quic::Inspector::default();
+    loop {
+        {
+            let mut fds = [PollFd::new(q.as_fd(), PollFlags::POLLIN)];
+            nix::poll::poll(&mut fds, PollTimeout::from(250u16))?;
+        }
+        loop {
+            let mut msg = match q.recv() {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            };
+            let Some((src, dst, d)) = udp(msg.get_payload()) else {
+                msg.set_verdict(Verdict::Drop);
+                q.verdict(msg)?;
+                continue;
+            };
+            let d = d.to_vec();
+            let decision = inspector.datagram(Instant::now(), src, dst, &d, msg);
+            if let Some(h) = decision.hello {
+                let ip = *src.ip();
+                let id = st.machines.get(ip).map(|m| m.id);
+                let host = h.host.as_deref().unwrap_or("");
+                if h.allowed {
+                    tracing::info!(machine = ?id, %ip, host, %dst, "quic");
+                } else {
+                    tracing::info!(machine = ?id, %ip, host, %dst, "refused: QUIC to a registry or hidden, so it falls back to TCP");
+                }
+            }
+            for (mut m, pass) in decision.verdicts {
+                m.set_verdict(if pass { Verdict::Accept } else { Verdict::Drop });
+                q.verdict(m)?;
+            }
+        }
+        for mut m in inspector.expire(Instant::now()) {
+            m.set_verdict(Verdict::Drop);
+            q.verdict(m)?;
+        }
+    }
+}
+
+/// An IPv4 UDP packet's addresses and payload.
+fn udp(p: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, &[u8])> {
+    if p.first()? >> 4 != 4 || *p.get(9)? != 17 {
+        return None;
+    }
+    let ihl = usize::from(p[0] & 0x0f) * 4;
+    let total = usize::from(u16::from_be_bytes([*p.get(2)?, *p.get(3)?]));
+    let ip = |at: usize| Some(Ipv4Addr::new(*p.get(at)?, p[at + 1], p[at + 2], p[at + 3]));
+    let port = |at: usize| Some(u16::from_be_bytes([*p.get(at)?, *p.get(at + 1)?]));
+    let src = SocketAddrV4::new(ip(12)?, port(ihl)?);
+    let dst = SocketAddrV4::new(ip(16)?, port(ihl + 2)?);
+    let body = p.get(ihl + 8..total.min(p.len()))?;
+    Some((src, dst, body))
 }
 
 fn original_dst(s: &TcpStream) -> io::Result<SocketAddrV4> {

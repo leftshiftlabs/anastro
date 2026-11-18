@@ -179,6 +179,37 @@ fn internet(heard: Heard) {
     });
 }
 
+/// What the internet's UDP 443 heard: each datagram.
+type Datagrams = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn udp_internet(heard: Datagrams) {
+    std::thread::spawn(move || {
+        let ns = std::fs::File::open(format!("/run/netns/{WEB}")).unwrap();
+        nix::sched::setns(ns, nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+        let s = std::net::UdpSocket::bind((WEB_IP, 443)).unwrap();
+        let mut buf = [0u8; 65536];
+        loop {
+            let (n, _) = s.recv_from(&mut buf).unwrap();
+            heard.lock().unwrap().push(buf[..n].to_vec());
+        }
+    });
+}
+
+/// Datagrams from the machine, from one port, to the internet's UDP 443.
+fn send_from_machine(datagrams: Vec<Vec<u8>>) {
+    std::thread::spawn(move || {
+        let ns = std::fs::File::open(format!("/run/netns/{MACHINE}")).unwrap();
+        nix::sched::setns(ns, nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        s.connect((WEB_IP, 443)).unwrap();
+        for d in datagrams {
+            s.send(&d).unwrap();
+        }
+    })
+    .join()
+    .unwrap();
+}
+
 fn in_machine(curl: &str) -> (bool, String) {
     sh(&format!(
         "ip netns exec {MACHINE} curl -sS --max-time 10 {curl}"
@@ -300,6 +331,38 @@ async fn machines_web_connections_go_through_the_proxy() {
     let (ok, out) = curl(format!("http://{WEB_IP}/")).await;
     assert!(ok && out == "direct", "{out}");
     assert_eq!(*heard.lock().unwrap(), [Some("example.com".to_owned())]);
+
+    // QUIC: its handshake read, then out as it was, but not to the
+    // registries, which fall back to TCP.
+    use anastro_egress::quic::testing::{Version, client_hello, initials};
+    let quic: Datagrams = Arc::default();
+    udp_internet(quic.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let id = b"anastro1";
+    let mut out = initials(Version::V1, id, id, &client_hello("example.org"), 60);
+    assert!(out.len() > 1, "a ClientHello over several Initials");
+    // The connection's data, short-header: never queued.
+    out.push(vec![0x40, 1, 2, 3]);
+    send_from_machine(out.clone());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The data first: the handshake was held until it could be read.
+    let mut got = quic.lock().unwrap().clone();
+    assert_eq!(got.remove(0), out.pop().unwrap());
+    assert_eq!(got, out);
+    let id = b"anastro2";
+    send_from_machine(initials(
+        Version::V1,
+        id,
+        id,
+        &client_hello("registry.npmjs.org"),
+        60,
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        quic.lock().unwrap().len(),
+        out.len() + 1,
+        "the registry's dropped"
+    );
 
     // A machine booted before the firewall came on, which doesn't trust a
     // CA yet: its registry connections pass too.

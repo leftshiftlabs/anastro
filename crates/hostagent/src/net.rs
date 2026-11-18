@@ -15,8 +15,9 @@
 //! With the egress proxy on (`anastrod egress`, `docs/package-firewall.md`),
 //! every new TCP connection a machine opens to port 80 or 443 on the
 //! internet goes to it, on the host's address on the bridge, and it passes
-//! the connection on (or checks it, for the package registries). QUIC
-//! (UDP 443) is dropped, so clients fall back to TCP rather than around it.
+//! the connection on (or checks it, for the package registries). QUIC's
+//! handshake packets (UDP 443, long-header) go to its netfilter queue, which
+//! reads their hostname and drops the registries', so those fall back to TCP.
 
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -249,12 +250,18 @@ impl Network {
                 deny.join(", ")
             );
         }
-        if self.egress.is_some() {
-            s += &format!("    iifname \"{br}\" udp dport 443 drop\n");
-        }
         s += &format!(
-            "    iifname \"{br}\" ip saddr != {cidr} drop\n    iifname \"{br}\" meta nfproto ipv6 drop\n  }}\n"
+            "    iifname \"{br}\" ip saddr != {cidr} drop\n    iifname \"{br}\" meta nfproto ipv6 drop\n"
         );
+        // QUIC's handshake (long-header packets) to the proxy, which reads
+        // where it's for; the connection's data after it stays here.
+        if self.egress.is_some() {
+            s += &format!(
+                "    iifname \"{br}\" udp dport 443 @th,64,8 & 0xc0 == 0xc0 queue num {}\n",
+                anastro_egress::QUIC_QUEUE
+            );
+        }
+        s += "  }\n";
         // To the proxy: web connections to the internet, not to the host
         // (which input drops) nor where machines may never go (which forward
         // drops).
@@ -518,7 +525,7 @@ mod tests {
         let mut n = network();
         let port = n.port(1, Uuid::nil(), Some("antap1")).unwrap();
         let off = n.ruleset(std::slice::from_ref(&port), &[]);
-        assert!(!off.contains("prerouting") && !off.contains("udp dport 443"));
+        assert!(!off.contains("prerouting") && !off.contains("queue"));
         n.egress = Some(Egress {
             port: 7449,
             machines: "/x".into(),
@@ -526,7 +533,7 @@ mod tests {
         let rules = n.ruleset(std::slice::from_ref(&port), &["203.0.113.0/24".to_owned()]);
         for line in [
             "iifname \"anbr0\" ct state established,related accept\n    iifname \"anbr0\" tcp dport 7449 ct status dnat accept\n    iifname \"anbr0\" drop",
-            "iifname \"anbr0\" udp dport 443 drop",
+            "iifname \"anbr0\" meta nfproto ipv6 drop\n    iifname \"anbr0\" udp dport 443 @th,64,8 & 0xc0 == 0xc0 queue num 7449\n  }",
             "type nat hook prerouting priority dstnat; policy accept;\n    iifname \"anbr0\" fib daddr type local return",
             "iifname \"anbr0\" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, \
              192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } return",

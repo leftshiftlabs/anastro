@@ -11,12 +11,18 @@
 //! the request itself: versions OSV reports as malware and versions newer
 //! than the cooldown are left out of metadata, and malware downloads are
 //! refused ([`firewall`]).
+//!
+//! QUIC (UDP 443) isn't proxied: the rules queue only its handshake packets
+//! here, to read the hostname from the first ([`quic`]). Those for the
+//! registries are dropped, so the client falls back to TCP and is checked;
+//! the rest go out as they came.
 
 pub mod ca;
 pub mod firewall;
 mod npm;
 mod osv;
 mod pypi;
+pub mod quic;
 pub mod sniff;
 
 #[cfg(target_os = "linux")]
@@ -44,6 +50,10 @@ pub const ECH_PUBLIC_NAMES: &[&str] = &["cloudflare-ech.com"];
 
 /// The port the host agent's rules redirect to, on the bridge's address.
 pub const PORT: u16 = 7449;
+
+/// The netfilter queue the host agent's rules send machines' QUIC
+/// handshakes to ([`quic`]).
+pub const QUIC_QUEUE: u16 = 7449;
 
 /// What the host agent writes for the proxy: the machines on the bridge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

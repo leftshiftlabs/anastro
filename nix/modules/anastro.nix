@@ -441,10 +441,13 @@ in
     ];
 
     # Patroni stops Postgres if it can't keep the watchdog fed (§6.1); dwfsd
-    # mounts workspaces with FUSE (§13.15).
+    # mounts workspaces with FUSE (§13.15); the egress proxy reads machines'
+    # QUIC handshakes from a netfilter queue, from a unit that can't load
+    # modules itself.
     boot.kernelModules = [
       "softdog"
       "fuse"
+      "nfnetlink_queue"
       "vfio-pci"
       "vfio_iommu_type1"
     ];
@@ -977,10 +980,10 @@ in
     # The machines' egress proxy and package firewall (docs/package-firewall.md),
     # beside the host agent on a worker with [machines.package_firewall] on
     # (machined starts it). Its own unit, so a host agent restart leaves
-    # machines' connections be. Root without capabilities: it reads what the
-    # host agent writes in its state directory (the machines and their CAs,
-    # root's alone) and listens on the bridge's address, which the host agent
-    # makes.
+    # machines' connections be. Root, for what the host agent writes in its
+    # state directory (the machines and their CAs, root's alone); it listens
+    # on the bridge's address, which the host agent makes. CAP_NET_ADMIN and
+    # netlink alone, for the netfilter queue of machines' QUIC handshakes.
     systemd.services.anastro-egress = {
       description = "Anastro egress proxy";
       wants = [ "network-online.target" ];
@@ -989,6 +992,7 @@ in
       environment.RUST_LOG = "info";
       serviceConfig = hardening // {
         ExecStart = "${anastrod} egress";
+        CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
         EnvironmentFile = "${runDir}/egress.env";
         Restart = "always";
         RestartSec = 2;
@@ -999,6 +1003,7 @@ in
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
+          "AF_NETLINK"
           "AF_UNIX"
         ];
         SystemCallFilter = [
