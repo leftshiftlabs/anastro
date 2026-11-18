@@ -1,5 +1,5 @@
-//! Recorded GitHub and 1Password Connect APIs on a local port, for tests
-//! (§16.3): the answers are the real APIs' shapes, trimmed to the fields
+//! Recorded GitHub and 1Password Connect APIs on a local port, and
+//! `anastro-op-sdk` on a Unix socket, for tests (§16.3): the answers are the real APIs' shapes, trimmed to the fields
 //! Anastro reads.
 
 #![allow(clippy::result_large_err)]
@@ -1259,4 +1259,182 @@ async fn c_replace(
     };
     *slot = item.clone();
     Json(item).into_response()
+}
+
+/// `anastro-op-sdk`, 1Password's SDK as `opd` reaches it, with the recorded
+/// vaults and items: its protocol on a Unix socket, answering in its shapes.
+#[derive(Debug, Default)]
+pub struct SdkState {
+    pub vaults: Vec<Value>,
+    /// Item JSON by vault ID, as Connect records them.
+    pub items: BTreeMap<String, Vec<Value>>,
+    /// Each request's operation and body, without its token.
+    pub requests: Vec<(String, Value)>,
+    pub rate_limited: bool,
+}
+
+pub const SDK_TOKEN: &str = "ops_eyJzaWduSW5BZGRyZXNzIjoibXkuMXBhc3N3b3JkLmNvbSJ9";
+
+#[derive(Clone)]
+pub struct FakeOpSdk {
+    pub state: Arc<Mutex<SdkState>>,
+}
+
+impl FakeOpSdk {
+    /// Serve at `socket`.
+    pub async fn start(socket: &std::path::Path) -> Self {
+        let fixture = |s: &str| -> Value { serde_json::from_str(s).unwrap() };
+        let vaults = fixture(include_str!("../tests/fixtures/op/vault-list.json"));
+        let vault = vaults[0]["id"].as_str().unwrap().to_owned();
+        let items = vec![
+            fixture(include_str!("../tests/fixtures/op/item-get-stripe.json")),
+            fixture(include_str!("../tests/fixtures/op/item-get-env.json")),
+        ];
+        let state = Arc::new(Mutex::new(SdkState {
+            vaults: vaults.as_array().unwrap().clone(),
+            items: [(vault, items)].into(),
+            ..Default::default()
+        }));
+        let router = Router::new()
+            .route("/v1/{op}", post(sdk_op))
+            .with_state(state.clone());
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self { state }
+    }
+}
+
+fn sdk_error(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
+/// An item in the helper's shape: each field's section by its label.
+fn sdk_item(item: &Value) -> Value {
+    let labels: BTreeMap<&str, &str> = item["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| Some((s["id"].as_str()?, s["label"].as_str()?)))
+        .collect();
+    let fields: Vec<Value> = item["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["value"].is_string())
+        .map(|f| {
+            let mut out = json!({ "id": f["id"], "label": f["label"], "value": f["value"] });
+            if let Some(label) = f["section"]["id"].as_str().and_then(|s| labels.get(s)) {
+                out["section"] = json!({ "id": f["section"]["id"], "label": label });
+            }
+            out
+        })
+        .collect();
+    json!({ "id": item["id"], "title": item["title"], "category": item["category"], "fields": fields })
+}
+
+fn sdk_find<'a>(s: &'a SdkState, vault: &str, item: &str) -> Option<&'a Value> {
+    let vault = s
+        .vaults
+        .iter()
+        .find(|v| v["id"] == vault || v["name"] == vault)?;
+    let items = s.items.get(vault["id"].as_str()?)?;
+    items
+        .iter()
+        .find(|i| i["id"] == item)
+        .or_else(|| items.iter().find(|i| i["title"] == item))
+}
+
+async fn sdk_op(
+    State(s): State<Arc<Mutex<SdkState>>>,
+    Path(op): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    let mut s = s.lock().unwrap();
+    let token = body
+        .as_object_mut()
+        .and_then(|b| b.remove("token"))
+        .unwrap_or_default();
+    s.requests.push((op.clone(), body.clone()));
+    if token != SDK_TOKEN {
+        return sdk_error(
+            StatusCode::FORBIDDEN,
+            json!({ "code": "auth", "detail": "invalid service account token, please make sure you provide a valid service account token as parameter" }),
+        );
+    }
+    if s.rate_limited {
+        return sdk_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "code": "rate_limited", "retry_after": 60 }),
+        );
+    }
+    let vault_id = body["vault"]["id"].as_str().unwrap_or("").to_owned();
+    match op.as_str() {
+        "vaults" => Json(
+            s.vaults
+                .iter()
+                .map(|v| json!({ "id": v["id"], "name": v["name"] }))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        "items" => Json(
+            s.items
+                .get(&vault_id)
+                .into_iter()
+                .flatten()
+                .map(|i| json!({ "id": i["id"], "title": i["title"], "category": i["category"], "tags": i["tags"].as_array().cloned().unwrap_or_default() }))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        "item" => match sdk_find(&s, &vault_id, body["item"].as_str().unwrap_or("")) {
+            Some(i) => Json(sdk_item(i)).into_response(),
+            None => sdk_error(
+                StatusCode::NOT_FOUND,
+                json!({ "code": "not_found", "detail": format!("no item {} in vault {}", body["item"], body["vault"]["name"]) }),
+            ),
+        },
+        "resolve" => {
+            let mut values = BTreeMap::new();
+            let mut errors = BTreeMap::new();
+            for r in body["references"].as_array().into_iter().flatten() {
+                let text = r.as_str().unwrap_or("");
+                let parts: Vec<&str> = text.trim_start_matches("op://").split('/').collect();
+                let (section, field) = match parts[..] {
+                    [_, _, f] => (None, f),
+                    [_, _, sec, f] => (Some(sec), f),
+                    _ => (None, ""),
+                };
+                let value = sdk_find(&s, parts[0], parts.get(1).copied().unwrap_or(""))
+                    .map(sdk_item)
+                    .and_then(|i| {
+                        i["fields"].as_array()?.iter().find_map(|f| {
+                            let named = f["id"] == field || f["label"] == field;
+                            let placed = section.is_none_or(|sec| f["section"]["label"] == sec);
+                            (named && placed).then(|| f["value"].as_str().map(str::to_owned))?
+                        })
+                    });
+                match value {
+                    Some(v) => values.insert(text.to_owned(), v),
+                    None => errors.insert(text.to_owned(), "parsing: no field matched".to_owned()),
+                };
+            }
+            Json(json!({ "values": values, "errors": errors })).into_response()
+        }
+        "save" => {
+            let id = body["replace"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("created{:04}", s.requests.len()));
+            Json(json!({
+                "id": id,
+                "title": body["title"],
+                "category": "API_CREDENTIAL",
+                "fields": [{ "id": "credential", "label": "credential", "value": body["value"] }],
+            }))
+            .into_response()
+        }
+        _ => sdk_error(
+            StatusCode::NOT_FOUND,
+            json!({ "code": "not_found", "detail": format!("no operation {op:?}") }),
+        ),
+    }
 }

@@ -14,7 +14,9 @@ see them, and they're never in a snapshot.
 
 An org owner or admin connects a 1Password **service account**, which can read only the vaults you
 give it. Service accounts can't read personal vaults, so make a vault for Anastro and put in it what
-agents may use.
+agents may use. Make the service account in the **Developer** section of 1Password.com (Teams and Business
+accounts have service accounts), giving it that vault, or with the `op` CLI as below.
+Your cluster's operator has to have [turned 1Password on](/operate/secrets/#1password).
 
 In **Settings → Secrets**, **Connect 1Password** takes the service account's token (from a device, never an
 API token), then shows the vaults the token can see: tick the ones the org may use and

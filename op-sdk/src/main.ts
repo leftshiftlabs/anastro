@@ -60,12 +60,17 @@ async function serve(req: IncomingMessage, res: ServerResponse) {
   console.log(JSON.stringify({ op, status, ms: Date.now() - started }));
 }
 
-mkdirSync(dirname(socket), { recursive: true });
-rmSync(socket, { force: true });
 const server = createServer((req, res) => void serve(req, res));
-server.listen(socket, () => {
-  // The directory's group decides who reaches it.
-  chmodSync(socket, 0o660);
-  console.log(JSON.stringify({ msg: "1Password SDK helper listening", socket, version }));
-});
+// Socket-activated in the image: systemd owns the socket (opd's alone) and
+// starts this on its first connection. Otherwise (development) bind the path.
+if (process.env.LISTEN_FDS === "1" && process.env.LISTEN_PID === String(process.pid)) {
+  server.listen({ fd: 3 }, () => console.log(JSON.stringify({ msg: "1Password SDK helper listening", socket: "systemd", version })));
+} else {
+  mkdirSync(dirname(socket), { recursive: true });
+  rmSync(socket, { force: true });
+  server.listen(socket, () => {
+    chmodSync(socket, 0o600);
+    console.log(JSON.stringify({ msg: "1Password SDK helper listening", socket, version }));
+  });
+}
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => server.close(() => process.exit(0)));

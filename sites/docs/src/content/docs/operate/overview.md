@@ -73,6 +73,7 @@ and a provisioned guest image instead.
 | `secretd` | Control plane, with the cluster secret store | Holds the key that encrypts stored secrets |
 | `keyd` | Control plane, with `[filesystem] enabled` | Releases workspace keys to hosts |
 | `opd` | Control plane, with 1Password on | Reads project secrets from 1Password |
+| `op-sdk` | Control plane, with 1Password on and no Connect server | 1Password's SDK for `opd`, started on first use |
 | `relay` | Control plane, with `iroh.run_relay` | The node's iroh relay |
 | `hostagent` | Nodes with the `worker` role | Runs machines as Cloud Hypervisor microVMs |
 | `dwfsd` | Nodes with the `worker` role and the filesystem on | Mounts machines' workspaces |
