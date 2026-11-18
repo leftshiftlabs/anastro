@@ -227,13 +227,15 @@ impl Network {
         let mut s =
             format!("table inet {TABLE}\ndelete table inet {TABLE}\ntable inet {TABLE} {{\n");
         // The proxy: only what the rule below sent it, not a machine dialing
-        // the host's address itself.
+        // the host's address itself. The node's own firewall drops what it
+        // wasn't told about, and accepts this mark (`PRIVATE_MARK` in
+        // anastro-api, `extraInputRules` in nix/modules/anastro.nix).
         let proxy = self
             .egress
             .as_ref()
             .map(|e| {
                 format!(
-                    "    iifname \"{br}\" tcp dport {} ct status dnat accept\n",
+                    "    iifname \"{br}\" tcp dport {} ct status dnat meta mark set 0x414e accept\n",
                     e.port
                 )
             })
@@ -532,7 +534,7 @@ mod tests {
         });
         let rules = n.ruleset(std::slice::from_ref(&port), &["203.0.113.0/24".to_owned()]);
         for line in [
-            "iifname \"anbr0\" ct state established,related accept\n    iifname \"anbr0\" tcp dport 7449 ct status dnat accept\n    iifname \"anbr0\" drop",
+            "iifname \"anbr0\" ct state established,related accept\n    iifname \"anbr0\" tcp dport 7449 ct status dnat meta mark set 0x414e accept\n    iifname \"anbr0\" drop",
             "iifname \"anbr0\" meta nfproto ipv6 drop\n    iifname \"anbr0\" udp dport 443 @th,64,8 & 0xc0 == 0xc0 queue num 7449\n  }",
             "type nat hook prerouting priority dstnat; policy accept;\n    iifname \"anbr0\" fib daddr type local return",
             "iifname \"anbr0\" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, \
