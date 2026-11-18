@@ -388,6 +388,7 @@ dependencies = [
 name = "anastro-egress"
 version = "0.1.0"
 dependencies = [
+ "anastro-agent-proto",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -408,6 +409,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "time",
  "tokio",
  "tokio-rustls",

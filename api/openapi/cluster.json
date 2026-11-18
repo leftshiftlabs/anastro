@@ -7012,6 +7012,67 @@
         ]
       }
     },
+    "/v1/machines/{id}/package-refusals": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "summary": "What the package firewall refused for the machine, newest first: malware\ndownloads, malware versions left out of a package's metadata, and what\ncouldn't be checked because OSV was down.",
+        "operationId": "machine_package_refusals",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Default 50, at most 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PackageRefusal"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-resource": {
+          "kind": "machine",
+          "path": "id"
+        },
+        "x-roles": [
+          "project:viewer",
+          "thread"
+        ]
+      }
+    },
     "/v1/machines/{id}/pins": {
       "get": {
         "tags": [
@@ -22204,6 +22265,52 @@
           "stdout",
           "stderr"
         ]
+      },
+      "PackageRefusal": {
+        "type": "object",
+        "description": "Something the package firewall turned away for the machine\n(`docs/package-firewall.md`), newest first.",
+        "required": [
+          "ecosystem",
+          "package",
+          "action",
+          "reason",
+          "ids",
+          "at"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`refused` (a download, or the package's metadata, turned away) or\n`left_out` (a version left out of the package's metadata)."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ecosystem": {
+            "type": "string",
+            "description": "OSV's name for it: `npm`, `PyPI`, `crates.io`, `Go`, `RubyGems`,\n`Maven`."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The malware's OSV IDs."
+          },
+          "package": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "`malware`, or `unchecked` (OSV couldn't be reached)."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "PgUpgradePhase": {
         "type": "string",

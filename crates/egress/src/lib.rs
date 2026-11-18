@@ -27,6 +27,7 @@ mod npm;
 mod osv;
 mod pypi;
 pub mod quic;
+pub mod report;
 pub mod sniff;
 
 #[cfg(target_os = "linux")]
@@ -102,6 +103,14 @@ pub struct Args {
         default_value = "/var/lib/anastro-hostagent/egress.json"
     )]
     pub machines: PathBuf,
+
+    /// The host agent's socket for what the firewall refused ([`report`]).
+    #[arg(
+        long,
+        env = "ANASTRO_EGRESS_REPORT",
+        default_value = "/var/lib/anastro-hostagent/egress-report.sock"
+    )]
+    pub report: PathBuf,
 
     #[command(flatten)]
     pub firewall: firewall::Args,

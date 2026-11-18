@@ -368,10 +368,6 @@ impl Firewall {
                     }
                     npm::Path::Tarball { name, version } if read => {
                         let versions: Vec<&str> = version.as_deref().into_iter().collect();
-                        let what = match &version {
-                            Some(v) => format!("{name}@{v}"),
-                            None => name.clone(),
-                        };
                         match self
                             .malware(machine, Ecosystem::Npm, &name, &versions)
                             .await
@@ -382,10 +378,15 @@ impl Firewall {
                                     .and_then(|v| m.get(v).cloned())
                                     .or_else(|| (!every.is_empty()).then_some(every));
                                 if let Some(ids) = ids {
-                                    return refuse_npm(machine, &what, Refusal::Malware(ids));
+                                    return refuse_npm(
+                                        machine,
+                                        &name,
+                                        version.as_deref(),
+                                        Refusal::Malware(ids),
+                                    );
                                 }
                             }
-                            Err(r) => return refuse_npm(machine, &what, r),
+                            Err(r) => return refuse_npm(machine, &name, version.as_deref(), r),
                         }
                         if let Some(v) = &version {
                             self.log_vulns(machine, Ecosystem::Npm, &name, v).await;
@@ -425,12 +426,13 @@ impl Firewall {
                             if let Some(ids) = ids {
                                 return refuse_pypi(
                                     machine,
-                                    &format!("{project} {version}"),
+                                    &project,
+                                    Some(&version),
                                     Refusal::Malware(ids),
                                 );
                             }
                         }
-                        Err(r) => return refuse_pypi(machine, &format!("{project} {version}"), r),
+                        Err(r) => return refuse_pypi(machine, &project, Some(&version), r),
                     }
                     self.log_vulns(machine, Ecosystem::PyPI, &project, &version)
                         .await;
@@ -452,12 +454,7 @@ impl Firewall {
                         .download(machine, Ecosystem::Crates, &name, &version)
                         .await
                 {
-                    return refuse_text(
-                        machine,
-                        Ecosystem::Crates,
-                        &format!("{name} {version}"),
-                        r,
-                    );
+                    return refuse_text(machine, Ecosystem::Crates, &name, Some(&version), r);
                 }
                 self.forward(req, &url).await
             }
@@ -477,12 +474,7 @@ impl Firewall {
                             )
                             .await
                         {
-                            return refuse_text(
-                                machine,
-                                Ecosystem::Go,
-                                &format!("{module}@{version}"),
-                                r,
-                            );
+                            return refuse_text(machine, Ecosystem::Go, &module, Some(&version), r);
                         }
                         self.forward(req, &url).await
                     }
@@ -503,12 +495,7 @@ impl Firewall {
                         .download(machine, Ecosystem::RubyGems, &name, &version)
                         .await
                 {
-                    return refuse_text(
-                        machine,
-                        Ecosystem::RubyGems,
-                        &format!("{name} {version}"),
-                        r,
-                    );
+                    return refuse_text(machine, Ecosystem::RubyGems, &name, Some(&version), r);
                 }
                 self.forward(req, &url).await
             }
@@ -541,7 +528,8 @@ impl Firewall {
                             return refuse_text(
                                 machine,
                                 Ecosystem::Maven,
-                                &format!("{name}:{version}"),
+                                &name,
+                                Some(&version),
                                 r,
                             );
                         }
@@ -580,7 +568,7 @@ impl Firewall {
             .await
         {
             Ok(m) => m,
-            Err(r) => return refuse_text(machine, Ecosystem::Crates, &name, r),
+            Err(r) => return refuse_text(machine, Ecosystem::Crates, &name, None, r),
         };
         let cutoff = self.cutoff(Ecosystem::Crates, &name);
         let (out, changed) = cargo::filter(&text, &malware, cutoff);
@@ -588,7 +576,7 @@ impl Firewall {
             return self.forward(req, url).await;
         }
         for (v, reason) in &changed {
-            tracing::info!(%machine, ecosystem = "crates.io", package = name, version = v, reason, "left out");
+            left_out(machine, Ecosystem::Crates, &name, v, reason);
         }
         filtered(&req, &headers, out, "text/plain; charset=utf-8")
     }
@@ -614,7 +602,7 @@ impl Firewall {
             .collect();
         let found = match self.malware_of(machine, Ecosystem::Go, module, &osv).await {
             Ok(m) => m,
-            Err(r) => return refuse_text(machine, Ecosystem::Go, module, r),
+            Err(r) => return refuse_text(machine, Ecosystem::Go, module, None, r),
         };
         let mut removed: Vec<(String, String)> = versions
             .iter()
@@ -642,7 +630,7 @@ impl Firewall {
             removed.extend(held.into_iter().map(|v| (v, "cooldown".to_owned())));
         }
         for (v, reason) in &removed {
-            tracing::info!(%machine, ecosystem = "Go", package = module, version = v, reason, "left out");
+            left_out(machine, Ecosystem::Go, module, v, reason);
         }
         let gone: HashSet<&String> = removed.iter().map(|(v, _)| v).collect();
         let out: String = versions
@@ -683,7 +671,7 @@ impl Firewall {
             )
             .await
         {
-            return refuse_text(machine, Ecosystem::Go, &what, r);
+            return refuse_text(machine, Ecosystem::Go, module, Some(&version), r);
         }
         if let (Some(cutoff), Some(t)) =
             (self.cutoff(Ecosystem::Go, module), golang::info_time(&body))
@@ -723,7 +711,7 @@ impl Firewall {
             .await
         {
             Ok(m) => m,
-            Err(r) => return refuse_text(machine, Ecosystem::RubyGems, name, r),
+            Err(r) => return refuse_text(machine, Ecosystem::RubyGems, name, None, r),
         };
         let cutoff = self.cutoff(Ecosystem::RubyGems, name);
         // Unchanged, it's passed on as it is: its checksum, ETag and ranges
@@ -732,7 +720,7 @@ impl Firewall {
             return self.forward(req, url).await;
         };
         for (v, reason) in &removed {
-            tracing::info!(%machine, ecosystem = "RubyGems", package = name, version = v, reason, "left out");
+            left_out(machine, Ecosystem::RubyGems, name, v, reason);
         }
         filtered(&req, &headers, out, "text/plain; charset=utf-8")
     }
@@ -772,7 +760,7 @@ impl Firewall {
             .await
         {
             Ok(m) => m,
-            Err(r) => return refuse_text(machine, Ecosystem::Maven, &name, r),
+            Err(r) => return refuse_text(machine, Ecosystem::Maven, &name, None, r),
         };
         let mut removed: Vec<(String, String)> = versions
             .iter()
@@ -797,7 +785,7 @@ impl Firewall {
         }
         if checksum.is_none() {
             for (v, reason) in &removed {
-                tracing::info!(%machine, ecosystem = "Maven", package = name, version = v, reason, "left out");
+                left_out(machine, Ecosystem::Maven, &name, v, reason);
             }
         }
         let gone: HashSet<String> = removed.into_iter().map(|(v, _)| v).collect();
@@ -859,7 +847,7 @@ impl Firewall {
         let refs: Vec<&str> = versions.iter().map(String::as_str).collect();
         let (malware, every) = match self.malware(machine, Ecosystem::Npm, name, &refs).await {
             Ok(m) => m,
-            Err(r) => return refuse_npm(machine, name, r),
+            Err(r) => return refuse_npm(machine, name, None, r),
         };
         let malware = if every.is_empty() {
             malware
@@ -871,7 +859,7 @@ impl Firewall {
         };
         let removed = npm::filter(&mut doc, &malware, cutoff);
         for (v, reason) in &removed {
-            tracing::info!(%machine, ecosystem = "npm", package = name, version = v, reason, "left out");
+            left_out(machine, Ecosystem::Npm, name, v, reason);
         }
         if !removed.is_empty()
             && doc
@@ -937,7 +925,7 @@ impl Firewall {
         let name = pypi::normalize(project);
         let (malware, every) = match self.malware(machine, Ecosystem::PyPI, &name, &refs).await {
             Ok(m) => m,
-            Err(r) => return refuse_pypi(machine, &name, r),
+            Err(r) => return refuse_pypi(machine, &name, None, r),
         };
         let cutoff = self.cutoff(Ecosystem::PyPI, &name);
         if html && cutoff.is_some() {
@@ -945,7 +933,7 @@ impl Firewall {
         }
         let removed = pypi::filter(&mut doc, &malware, &every, cutoff);
         for (v, reason) in &removed {
-            tracing::info!(%machine, ecosystem = "PyPI", package = name, version = v, reason, "left out");
+            left_out(machine, Ecosystem::PyPI, &name, v, reason);
         }
         if let Ok(base) = url::Url::parse(url) {
             pypi::rewrite_urls(
@@ -1110,18 +1098,84 @@ fn upstream_error(e: anyhow::Error) -> Response<Body> {
     text(StatusCode::BAD_GATEWAY, &format!("upstream: {e:#}"))
 }
 
-fn refusal(machine: Uuid, eco: &str, what: &str, r: Refusal) -> (StatusCode, String) {
+/// A package and version as its ecosystem writes them.
+fn what(eco: Ecosystem, name: &str, version: Option<&str>) -> String {
+    match (eco, version) {
+        (_, None) => name.to_owned(),
+        (Ecosystem::Npm | Ecosystem::Go, Some(v)) => format!("{name}@{v}"),
+        (Ecosystem::Maven, Some(v)) => format!("{name}:{v}"),
+        (_, Some(v)) => format!("{name} {v}"),
+    }
+}
+
+fn report(
+    machine: Uuid,
+    eco: Ecosystem,
+    name: &str,
+    version: Option<&str>,
+    action: &str,
+    reason: &str,
+    ids: Vec<String>,
+) {
+    crate::report::send(crate::report::PackageRefusal {
+        machine,
+        ecosystem: eco.osv().to_owned(),
+        package: name.to_owned(),
+        version: version.map(str::to_owned),
+        action: action.to_owned(),
+        reason: reason.to_owned(),
+        ids,
+        at: OffsetDateTime::now_utc(),
+    });
+}
+
+/// A version left out of metadata: logged, and told the host agent if it's
+/// malware (the cooldown's are routine).
+fn left_out(machine: Uuid, eco: Ecosystem, name: &str, version: &str, reason: &str) {
+    tracing::info!(%machine, ecosystem = eco.osv(), package = name, version, reason, "left out");
+    if let Some(ids) = reason.strip_prefix("malware: ") {
+        let ids = ids.split(", ").map(str::to_owned).collect();
+        report(
+            machine,
+            eco,
+            name,
+            Some(version),
+            "left_out",
+            "malware",
+            ids,
+        );
+    }
+}
+
+fn refusal(
+    machine: Uuid,
+    eco: Ecosystem,
+    name: &str,
+    version: Option<&str>,
+    r: Refusal,
+) -> (StatusCode, String) {
+    let what = what(eco, name, version);
     match r {
         Refusal::Malware(ids) => {
-            let ids = ids.join(", ");
-            tracing::warn!(%machine, ecosystem = eco, package = what, reason = format!("malware: {ids}"), "refused");
+            let joined = ids.join(", ");
+            tracing::warn!(%machine, ecosystem = eco.osv(), package = what, reason = format!("malware: {joined}"), "refused");
+            report(machine, eco, name, version, "refused", "malware", ids);
             (
                 StatusCode::FORBIDDEN,
-                format!("{what} is malware ({ids}); the package firewall refused it"),
+                format!("{what} is malware ({joined}); the package firewall refused it"),
             )
         }
         Refusal::Unchecked(e) => {
-            tracing::warn!(%machine, ecosystem = eco, package = what, reason = "osv unavailable", error = e, "refused");
+            tracing::warn!(%machine, ecosystem = eco.osv(), package = what, reason = "osv unavailable", error = e, "refused");
+            report(
+                machine,
+                eco,
+                name,
+                version,
+                "refused",
+                "unchecked",
+                Vec::new(),
+            );
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("{what}: the package firewall couldn't reach OSV to check it ({e})"),
@@ -1130,13 +1184,19 @@ fn refusal(machine: Uuid, eco: &str, what: &str, r: Refusal) -> (StatusCode, Str
     }
 }
 
-fn refuse_npm(machine: Uuid, what: &str, r: Refusal) -> Response<Body> {
-    let (status, msg) = refusal(machine, "npm", what, r);
+fn refuse_npm(machine: Uuid, name: &str, version: Option<&str>, r: Refusal) -> Response<Body> {
+    let (status, msg) = refusal(machine, Ecosystem::Npm, name, version, r);
     json_response(status, &json!({ "error": msg }))
 }
 
-fn refuse_text(machine: Uuid, eco: Ecosystem, what: &str, r: Refusal) -> Response<Body> {
-    let (status, msg) = refusal(machine, eco.osv(), what, r);
+fn refuse_text(
+    machine: Uuid,
+    eco: Ecosystem,
+    name: &str,
+    version: Option<&str>,
+    r: Refusal,
+) -> Response<Body> {
+    let (status, msg) = refusal(machine, eco, name, version, r);
     text(status, &msg)
 }
 
@@ -1156,9 +1216,8 @@ fn filtered<B>(
     head_only(req, r)
 }
 
-fn refuse_pypi(machine: Uuid, what: &str, r: Refusal) -> Response<Body> {
-    let (status, msg) = refusal(machine, "PyPI", what, r);
-    text(status, &msg)
+fn refuse_pypi(machine: Uuid, name: &str, version: Option<&str>, r: Refusal) -> Response<Body> {
+    refuse_text(machine, Ecosystem::PyPI, name, version, r)
 }
 
 #[cfg(test)]

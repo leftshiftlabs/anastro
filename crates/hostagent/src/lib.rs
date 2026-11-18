@@ -26,6 +26,7 @@ pub mod mac_upstream;
 pub mod migrate;
 pub mod net;
 pub mod proof;
+pub mod refusals;
 pub mod scrub;
 pub mod secrets;
 #[cfg(target_os = "linux")]
@@ -575,6 +576,9 @@ mod runtime {
         tracing::info!(?inventory, "inventory");
         // §19: git credentials and secrets, through the agent's session.
         let link = Arc::new(secrets::ControlLink::default());
+        if args.package_firewall && args.tart_image.is_none() {
+            refusals::serve(&args.state_dir.join("egress-report.sock"), link.clone())?;
+        }
         let delivery = secrets::Delivery::new(link.clone(), manager.settings().workspaces.clone());
         manager.set_secrets(delivery.clone());
         let owner = args

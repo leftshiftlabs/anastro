@@ -2041,6 +2041,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/machines/{id}/package-refusals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the package firewall refused for the machine, newest first: malware
+         *     downloads, malware versions left out of a package's metadata, and what
+         *     couldn't be checked because OSV was down.
+         */
+        get: operations["machine_package_refusals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/machines/{id}/pins": {
         parameters: {
             query?: never;
@@ -6521,6 +6542,30 @@ export interface components {
         OrgRole: "owner" | "admin" | "member" | "viewer";
         /** @enum {string} */
         OutputStream: "stdout" | "stderr";
+        /**
+         * @description Something the package firewall turned away for the machine
+         *     (`docs/package-firewall.md`), newest first.
+         */
+        PackageRefusal: {
+            /**
+             * @description `refused` (a download, or the package's metadata, turned away) or
+             *     `left_out` (a version left out of the package's metadata).
+             */
+            action: string;
+            /** Format: date-time */
+            at: string;
+            /**
+             * @description OSV's name for it: `npm`, `PyPI`, `crates.io`, `Go`, `RubyGems`,
+             *     `Maven`.
+             */
+            ecosystem: string;
+            /** @description The malware's OSV IDs. */
+            ids: string[];
+            package: string;
+            /** @description `malware`, or `unchecked` (OSV couldn't be reached). */
+            reason: string;
+            version?: string | null;
+        };
         /**
          * @description Where a Postgres major upgrade is (§6.5).
          * @enum {string}
@@ -12939,6 +12984,38 @@ export interface operations {
             };
             /** @description Not running, no workspace (its files are only on its host), or already on that host */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    machine_package_refusals: {
+        parameters: {
+            query?: {
+                /** @description Default 50, at most 500. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PackageRefusal"][];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

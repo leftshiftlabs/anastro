@@ -1014,3 +1014,22 @@ test("a machine without a workspace has nothing to diff", async () => {
   renderInspector();
   expect(await screen.findByText(/keeps its files on its host/)).toBeInTheDocument();
 });
+
+test("the machine tab lists what the package firewall refused for it", async () => {
+  fakeApi({
+    "GET /v1/machines/:id": m,
+    "GET /v1/machines/:id/history": history,
+    "GET /v1/machines/:id/package-refusals": [
+      { ecosystem: "npm", package: "evil", version: "1.0.0", action: "refused", reason: "malware", ids: ["MAL-2025-1"], at: new Date().toISOString() },
+      { ecosystem: "Maven", package: "com.evil:lib", version: "2.0", action: "left_out", reason: "malware", ids: ["MAL-2025-2"], at: new Date().toISOString() },
+      { ecosystem: "PyPI", package: "requests", version: null, action: "refused", reason: "unchecked", ids: [], at: new Date().toISOString() },
+    ],
+  });
+  useUi.setState({ tabs: [{ id: "machine", kind: "machine" }], inspector: { tab: "machine", machine: "m1" } });
+  renderInspector();
+  const group = await screen.findByRole("region", { name: "Package firewall" });
+  const rows = within(group).getAllByRole("listitem").map((li) => li.textContent);
+  expect(rows[0]).toContain("evil@1.0.0 malware (MAL-2025-1), download refused");
+  expect(rows[1]).toContain("com.evil:lib:2.0 malware (MAL-2025-2), left out of its versions");
+  expect(rows[2]).toContain("requests refused: OSV couldn't be reached to check it");
+});

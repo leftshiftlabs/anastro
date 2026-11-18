@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { ChevronDown, FileDiff, Hexagon, PanelRight, Pause, Pin, PinOff, Play, SquareTerminal, Trash2, Unlink } from "lucide-react";
+import { ChevronDown, FileDiff, Hexagon, PanelRight, Pause, Pin, PinOff, Play, ShieldAlert, SquareTerminal, Trash2, Unlink } from "lucide-react";
 import { useMachineAction } from "@/api/machines";
 import { api, call, errorMessage } from "@/api/client";
 import { notify } from "./notices";
-import { machineHistoryQuery } from "@/api/queries";
-import type { Machine } from "@/api/types";
+import { machineHistoryQuery, machinePackageRefusalsQuery } from "@/api/queries";
+import type { Machine, PackageRefusal } from "@/api/types";
 import { bytes, duration, ago, short } from "@/lib/format";
 import { useUi } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -238,6 +238,46 @@ function Snapshots({ machine: m }: { machine: Machine }) {
   );
 }
 
+/** What a refusal was for, and why. */
+export function refusalText(r: PackageRefusal): { what: string; why: string } {
+  const sep = r.ecosystem === "npm" || r.ecosystem === "Go" ? "@" : r.ecosystem === "Maven" ? ":" : " ";
+  const what = r.version ? `${r.package}${sep}${r.version}` : r.package;
+  const ids = r.ids.length ? ` (${r.ids.join(", ")})` : "";
+  const why =
+    r.reason === "unchecked"
+      ? "refused: OSV couldn't be reached to check it"
+      : r.action === "left_out"
+        ? `malware${ids}, left out of its versions`
+        : `malware${ids}, download refused`;
+  return { what, why };
+}
+
+/** What the package firewall turned away for it, newest first (`docs/package-firewall.md`). */
+function PackageRefusals({ machine: m }: { machine: Machine }) {
+  const refusals = useQuery(machinePackageRefusalsQuery(m.id));
+  const list = (refusals.data ?? []).slice(0, 8);
+  if (list.length === 0) return null;
+  return (
+    <Group title="Package firewall" list>
+      {list.map((r, i) => {
+        const { what, why } = refusalText(r);
+        return (
+          <li key={`${r.at}-${i}`} className="flex min-h-9 items-center gap-2 px-3 py-2 text-xs" title={`${r.ecosystem} ${what}: ${why}`}>
+            <ShieldAlert className="size-3.5 shrink-0 text-destructive-foreground" />
+            <Badge variant="outline" size="sm">
+              {r.ecosystem}
+            </Badge>
+            <span className="min-w-0 flex-1 truncate">
+              <span className="font-mono text-2xs">{what}</span> <span className="text-muted-foreground">{why}</span>
+            </span>
+            <span className="shrink-0 tabular-nums text-muted-foreground">{ago(r.at)}</span>
+          </li>
+        );
+      })}
+    </Group>
+  );
+}
+
 /** The Machine tab: what a machine is and where it runs, with its actions (§15.3). */
 export function MachineDetails({ machine: m, names }: { machine: Machine; names?: Map<string, string> }) {
   const who = (id: string) => names?.get(id) ?? short(id);
@@ -273,6 +313,7 @@ export function MachineDetails({ machine: m, names }: { machine: Machine; names?
           {m.created_by.kind.replace("_", " ")} {m.created_by.kind === "user" ? who(m.created_by.id) : short(m.created_by.id)}
         </Row>
       </Group>
+      <PackageRefusals machine={m} />
       <Snapshots machine={m} />
       <Group title="Identifiers">
         <Row label="ID" mono>

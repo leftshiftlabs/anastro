@@ -196,6 +196,7 @@ pub async fn run(args: crate::Args) -> anyhow::Result<()> {
         open: Mutex::default(),
     });
     st.machines.reload();
+    crate::report::start(args.report.clone());
     {
         let st = st.clone();
         std::thread::Builder::new()

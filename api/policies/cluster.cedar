@@ -783,6 +783,14 @@ when { (principal is User || principal is ServiceAccount) && resource has projec
 permit (principal is Thread, action == Action::"machine_history", resource)
 when { resource has project_viewer && principal in resource.project_viewer };
 
+@id("machine_package_refusals:project:viewer")
+permit (principal, action == Action::"machine_package_refusals", resource)
+when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
+
+@id("machine_package_refusals:thread:project:viewer")
+permit (principal is Thread, action == Action::"machine_package_refusals", resource)
+when { resource has project_viewer && principal in resource.project_viewer };
+
 @id("machine_terminal:project:editor")
 permit (principal, action == Action::"machine_terminal", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };

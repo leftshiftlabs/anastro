@@ -132,7 +132,13 @@ until they next start, since they weren't booted trusting their certificate auth
 
 ## Read what it did
 
-The firewall logs to its service's journal on each worker:
+What it refused for a machine shows in the machine's panel, under **Package firewall**: malware
+downloads refused, malware versions left out of a package's list, and requests refused because
+OSV couldn't be reached, newest first. Anyone who can see the machine sees them, and
+`GET /v1/machines/{id}/package-refusals` returns the same list. Versions held back by the cooldown
+aren't listed there; the log has them.
+
+The firewall logs everything to its service's journal on each worker:
 
 ```sh
 anastroctl node logs -n w1 egress -f

@@ -262,6 +262,7 @@ async fn machines_web_connections_go_through_the_proxy() {
         machine_network: "10.213.0.0/16".into(),
         port: anastro_egress::PORT,
         machines: machines.clone(),
+        report: dir.path().join("report.sock"),
         firewall: anastro_egress::firewall::Args {
             cooldown: "1d".into(),
             cooldown_exempt: Vec::new(),

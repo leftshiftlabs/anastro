@@ -21,6 +21,7 @@
 
 pub mod dwfs_key;
 pub mod dwfsd;
+pub mod firewall;
 pub mod guest;
 pub mod lease;
 #[cfg(target_os = "linux")]

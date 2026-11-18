@@ -57,6 +57,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(super::terminal::router())
         .merge(super::browser::router())
         .merge(super::hosts::router())
+        .merge(super::firewall::router())
 }
 
 pub(super) fn machine(m: db::Machine) -> Machine {

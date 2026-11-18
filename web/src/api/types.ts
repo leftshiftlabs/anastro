@@ -21,6 +21,7 @@ export type Machine = S["Machine"];
 export type MachineState = S["MachineState"];
 export type Host = S["Host"];
 export type MachineSnapshot = S["MachineSnapshot"];
+export type PackageRefusal = S["PackageRefusal"];
 export type FsDiff = S["FsDiff"];
 export type FsChange = S["FsChange"];
 export type FsEntry = S["FsEntry"];

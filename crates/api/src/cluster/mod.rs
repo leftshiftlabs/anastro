@@ -10,6 +10,7 @@ mod browse;
 mod browser;
 mod enrollments;
 mod exec;
+pub mod firewall;
 mod fs;
 mod hardware;
 mod hosts;

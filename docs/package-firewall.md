@@ -117,6 +117,19 @@ machine ──TCP :80/:443──▶ host nftables (prerouting: redirect)
   hostname, the destination, the bytes each way and the duration, and
   every QUIC handshake with the machine and the hostname. That is the
   per-machine hostname log of phase 1.
+- **Refusals in the UI:** a malware download refused, a malware version
+  left out of metadata, and a request refused because OSV couldn't be
+  reached are also sent to the host agent, a JSON line each on its socket
+  (`/var/lib/anastro-hostagent/egress-report.sock`, root's alone;
+  `crates/egress/src/report.rs`), at most once per machine, package,
+  version and reason in 10 minutes. The host agent passes each to `apid`
+  (`POST /v1/agent/machines/{id}/package-refusals`, from the machine's own
+  host only), which keeps it as the machine's `machine.package_refused`
+  event. `GET /v1/machines/{id}/package-refusals` lists them for the
+  machine's viewers, and the machine panel's **Package firewall** section
+  shows the latest. Cooldown left-outs aren't sent: they're routine. Best
+  effort: up to 1,000 are held while the host agent or `apid` is away, and
+  the proxy's log has every one.
 - **Limits:** 4,096 open connections per machine. `LimitNOFILE` is 1M.
 
 The registry hosts are fixed in code, not configured:
@@ -453,6 +466,12 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
     several Initials in any order, later Initials to the server's ID, and
     what's dropped (other versions, bad decryption, contradicting data,
     the hold timeout, the per-machine limit).
+- **Refusal reports:** the proxy's lines on the socket, sent once in 10
+  minutes (`crates/egress/src/report.rs`); the host agent passing them on,
+  retrying when `apid` fails (`crates/hostagent/src/refusals.rs`); `apid`
+  taking them only from the machine's host, and listing them for its
+  viewers (`crates/api/tests/integrations.rs`); the machine panel's section
+  (`web/src/components/inspector.test.tsx`).
 - **Firewall tests** against a fake registry and a fake OSV on loopback
   (`crates/egress/src/firewall/tests.rs`): metadata filtering, cooldown
   exemptions, refusals, both `fail_open` settings, PyPI JSON and HTML, and
@@ -495,7 +514,8 @@ User-facing docs: `sites/docs/src/content/docs/operate/package-firewall.md`.
   feed alongside OSV.
 - **The PyPI JSON API** (`/pypi/{project}/json`, which Poetry reads) and
   npm's per-version documents, filtered as the index is.
-- **Visibility:** refusals in the machine's activity and in the UI.
+- **Refusals in a thread's activity**, so the agent working in the machine
+  is told as well as the people watching it.
 - **Upstream credentials:** a secret reference for a vendor token.
 
 ## 10. Open questions

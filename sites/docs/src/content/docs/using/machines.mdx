@@ -238,6 +238,7 @@ On Linux workers, npm, PyPI, Cargo, Go, RubyGems and Maven installs go through t
 - Versions published in the last day (your operator can change this) aren't offered yet. Asking
   for one fails as a missing version would, such as npm's `No matching version found`.
 - Nothing else changes: the registries' usual hostnames work, with no proxy settings.
+- What it refused shows in the machine's panel, under **Package firewall**.
 
 It can't be turned off for one machine. A Docker build inside a machine uses its own certificate
 list, so give its container `/etc/ssl/certs/ca-certificates.crt` for installs to work.

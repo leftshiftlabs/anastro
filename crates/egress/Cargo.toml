@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anastro-agent-proto.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -37,6 +38,7 @@ nfq = "0.2"
 nix = { version = "0.31", features = ["net", "poll", "socket"] }
 
 [dev-dependencies]
+tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
