@@ -6,6 +6,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { notify } from "@/components/notices";
+import { desktop } from "@/lib/desktop";
 
 type Result = { isFinal: boolean; 0: { transcript: string } };
 type Recognition = {
@@ -56,7 +57,9 @@ export function insertDictation(text: string, start: number, end: number, spoken
 }
 
 const ERRORS: Record<string, string> = {
-  "not-allowed": "Microphone access was denied. Allow it in the browser's site settings to dictate.",
+  "not-allowed": desktop
+    ? "Microphone access was denied. Allow Anastro under Microphone and Speech Recognition in System Settings → Privacy & Security to dictate."
+    : "Microphone access was denied. Allow it in the browser's site settings to dictate.",
   "service-not-allowed": "This browser doesn't allow speech recognition here.",
   "audio-capture": "No microphone was found.",
   network: "Speech recognition needs a network connection.",
