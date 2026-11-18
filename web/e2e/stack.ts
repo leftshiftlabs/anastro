@@ -46,13 +46,8 @@ export async function signIn(page: Page, welcome = true) {
     child.stderr!.on("data", (b: Buffer) => process.env.E2E_VERBOSE && process.stderr.write(`[ui] ${b}`));
     child.once("exit", (code) => reject(new Error(`anastroctl ui exited (${code}): ${out}`)));
   });
+  // It sets the session cookie and goes on to the UI.
   await page.goto(link);
-  // The browser keeps the link's credential for the origin: go on without it in
-  // the URL, which a relative fetch can't be built from.
-  const bare = new URL(page.url());
-  bare.username = "";
-  bare.password = "";
-  await page.goto(bare.href);
   await expect(page).toHaveURL(welcome ? /\/$/ : /\/(welcome)?$/, { timeout: 15_000 });
 }
 

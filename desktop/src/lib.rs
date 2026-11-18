@@ -11,8 +11,6 @@ pub fn cluster(app: &AppHandle) -> Arc<Cluster> {
 }
 mod enroll;
 mod github_app;
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-mod http_auth;
 #[cfg(target_os = "ios")]
 mod keychain;
 #[cfg(target_os = "ios")]
@@ -318,13 +316,9 @@ fn window(app: &AppHandle, cluster: &Arc<Cluster>) -> tauri::Result<()> {
             }
         })
         .build()?;
-    // WebKit won't navigate to a URL carrying HTTP credentials: the
-    // proxy's sign-in link is answered from native memory instead.
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
-    http_auth::install(&window)?;
     #[cfg(target_os = "ios")]
     safe_area::install(&window)?;
-    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    #[cfg(not(target_os = "ios"))]
     let _ = window;
     Ok(())
 }
@@ -334,17 +328,7 @@ fn is_app(url: &Url) -> bool {
 }
 
 fn is_internal_navigation(url: &Url, origin: &str) -> bool {
-    // The proxy's sign-in URL includes HTTP credentials. Compare parsed
-    // origins so those URLs stay in the app too.
     is_app(url) || url.origin().ascii_serialization() == origin
-}
-
-pub fn navigate(window: &tauri::WebviewWindow, mut url: Url) -> tauri::Result<()> {
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
-    http_auth::prepare(window, &mut url)?;
-    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-    let _ = &mut url;
-    window.navigate(url)
 }
 
 /// Open a link from the UI in the system browser. A link with
@@ -455,7 +439,7 @@ pub fn show_start_page(app: &AppHandle) {
         return;
     }
     if let Ok(url) = app_url(app, "index.html") {
-        let _ = navigate(&window, url);
+        let _ = window.navigate(url);
     }
 }
 
@@ -735,7 +719,7 @@ mod tests {
     fn proxy_sign_in_and_pages_stay_in_the_app() {
         let origin = "http://0123456789abcdef0123456789abcdef.anastro.localhost:12345";
         for url in [
-            "http://anastro:credential@0123456789abcdef0123456789abcdef.anastro.localhost:12345/.anastroctl/sign-in",
+            "http://0123456789abcdef0123456789abcdef.anastro.localhost:12345/.anastroctl/sign-in?code=00",
             "http://0123456789abcdef0123456789abcdef.anastro.localhost:12345/",
             "http://0123456789abcdef0123456789abcdef.anastro.localhost:12345/projects/p1/threads/t1",
             "tauri://localhost/index.html",
