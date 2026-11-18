@@ -303,7 +303,6 @@ export const availableReposQuery = (project: string) =>
     queryKey: ["project", project, "repos", "available"],
     queryFn: () => call(api.GET("/v1/projects/{project}/repos/available", { params: { path: { project } } })),
     retry: false,
-    staleTime: 60_000,
   });
 
 export const projectMembersQuery = (project: string) =>
