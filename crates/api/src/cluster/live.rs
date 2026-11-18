@@ -138,10 +138,13 @@ async fn org_events(
         loop {
             match rx.recv().await {
                 Ok(h) => {
-                    if h.kind == "thread-state" && (me.is_none() || h.user != me) {
+                    // A person's own hints: their thread state and their board notices.
+                    let own = matches!(h.kind.as_str(), "thread-state" | "notices");
+                    if own && (me.is_none() || h.user != me) {
                         continue;
                     }
-                    if !viewer.sees(h.project).await {
+                    // A notice may be about a project they can't see any more (a trigger of theirs).
+                    if h.kind != "notices" && !viewer.sees(h.project).await {
                         continue;
                     }
                     let data = serde_json::json!({ "project": h.project, "ids": h.ids });

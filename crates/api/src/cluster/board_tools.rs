@@ -687,7 +687,11 @@ async fn agent_step_done(
             if summary.is_empty() {
                 return Err(bad("say why it's blocked in the summary"));
             }
-            db_boards::step_blocked(db, id, summary).await?
+            let blocked = db_boards::step_blocked(db, id, summary).await?;
+            for c in &blocked {
+                super::board_notices::card_blocked(&state, c, summary).await;
+            }
+            blocked
         }
         StepVerdict::Approve | StepVerdict::RequestChanges => {
             let reviewing = db_boards::reviewing(db, id).await?;

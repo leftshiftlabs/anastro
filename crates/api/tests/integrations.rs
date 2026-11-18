@@ -4216,3 +4216,214 @@ async fn linear_workspaces_teams_sources_and_states(pool: PgPool) {
     );
     assert_eq!(c.events("org.linear_disconnected").await, 1);
 }
+
+/// Board notices (docs/board-automation.md §7): a named approver hears of a
+/// review waiting, the mover of changes asked for; editors hear of reviews
+/// any editor may do only if they asked; each kind can be turned off; a
+/// trigger's creator hears it failing, and the project's owners that it
+/// turned off.
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn board_notices_reach_the_right_people(pool: PgPool) {
+    let mut c = Cluster::new(pool.clone()).await;
+    let _calls = c.with_boards().await;
+    let worker = || anastro_api::cluster::boards::advance_done(&c.state);
+    let (carol_id,): (Uuid,) = sqlx::query_as("select id from auth.users where name = 'carol'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update auth.project_members set role = 'editor' where user_id = $1")
+        .bind(carol_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let notices = |who| {
+        let c = &c;
+        async move { c.ok(Method::GET, "/v1/board-notices", who, None).await }
+    };
+    let boards = format!("/v1/projects/{}/boards", c.project);
+    let d = c
+        .ok(
+            Method::POST,
+            &boards,
+            c.bob.1,
+            Some(json!({"name": "Ship"})),
+        )
+        .await;
+    let cols: Vec<String> = d["board"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["id"].as_str().unwrap().to_owned())
+        .collect();
+    // Review names carol; In progress any editor may pass.
+    c.ok(
+        Method::PATCH,
+        &format!("{boards}/Ship/columns/{}", cols[2]),
+        c.bob.1,
+        Some(json!({"gate": {"approvers": [carol_id]}})),
+    )
+    .await;
+    c.ok(
+        Method::PATCH,
+        &format!("{boards}/Ship/columns/{}", cols[1]),
+        c.bob.1,
+        Some(json!({"gate": {}})),
+    )
+    .await;
+    let card = c
+        .ok(
+            Method::POST,
+            &format!("{boards}/Ship/cards"),
+            c.bob.1,
+            Some(json!({"title": "Release notes"})),
+        )
+        .await["card"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mv = |to: &str| json!({"column": to, "position": 0});
+    c.ok(
+        Method::PATCH,
+        &format!("{boards}/Ship/cards/{card}"),
+        c.bob.1,
+        Some(mv(&cols[2])),
+    )
+    .await;
+    worker().await.unwrap();
+    worker().await.unwrap();
+    let theirs = notices(c.carol).await;
+    assert_eq!(theirs.as_array().unwrap().len(), 1, "once: {theirs}");
+    assert_eq!(theirs[0]["kind"], "review");
+    assert_eq!(theirs[0]["title"], "Review waiting: Release notes");
+    assert_eq!(theirs[0]["body"], "Ship · Review");
+    assert_eq!(theirs[0]["card"], json!(card));
+    assert_eq!(notices(c.bob.1).await, json!([]), "not the mover");
+
+    // Changes requested: bob, who moved it in, hears.
+    c.ok(
+        Method::POST,
+        &format!("{boards}/Ship/cards/{card}/review"),
+        c.carol,
+        Some(json!({"decision": "request_changes", "comment": "Add the date."})),
+    )
+    .await;
+    worker().await.unwrap();
+    let bobs = notices(c.bob.1).await;
+    assert_eq!(bobs[0]["kind"], "changes", "{bobs}");
+    assert_eq!(bobs[0]["title"], "Changes requested: Release notes");
+
+    // Any editor's gate: only those who asked hear. Bob turns changes off, carol asks for any review.
+    let settings = c
+        .ok(Method::GET, "/v1/board-notices/settings", c.bob.1, None)
+        .await;
+    assert_eq!(
+        settings,
+        json!({"review": true, "review_any": false, "changes": true, "step": true, "trigger": true, "source": true})
+    );
+    c.ok(
+        Method::PATCH,
+        "/v1/board-notices/settings",
+        c.bob.1,
+        Some(json!({"changes": false})),
+    )
+    .await;
+    c.ok(
+        Method::PATCH,
+        "/v1/board-notices/settings",
+        c.carol,
+        Some(json!({"review_any": true})),
+    )
+    .await;
+    let other = c
+        .ok(
+            Method::POST,
+            &format!("{boards}/Ship/cards"),
+            c.bob.1,
+            Some(json!({"title": "Changelog"})),
+        )
+        .await["card"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.ok(
+        Method::PATCH,
+        &format!("{boards}/Ship/cards/{other}"),
+        c.bob.1,
+        Some(mv(&cols[1])),
+    )
+    .await;
+    worker().await.unwrap();
+    let theirs = notices(c.carol).await;
+    assert_eq!(theirs.as_array().unwrap().len(), 2, "{theirs}");
+    assert_eq!(theirs[0]["title"], "Review waiting: Changelog");
+    c.ok(
+        Method::POST,
+        &format!("{boards}/Ship/cards/{other}/review"),
+        c.carol,
+        Some(json!({"decision": "request_changes", "comment": "Shorter."})),
+    )
+    .await;
+    worker().await.unwrap();
+    assert_eq!(
+        notices(c.bob.1).await.as_array().unwrap().len(),
+        1,
+        "changes are off for bob"
+    );
+
+    // A trigger whose creator can't edit any more: its first failure, then its owners hear it's off.
+    let triggers = format!("/v1/projects/{}/triggers", c.project);
+    c.ok(
+        Method::POST,
+        &triggers,
+        c.bob.1,
+        Some(
+            json!({"name": "nightly", "on": {"kind": "schedule", "schedule": "every 1h"},
+                    "action": {"kind": "run", "title": "t", "prompt": "p"}}),
+        ),
+    )
+    .await;
+    sqlx::query("update auth.project_members set role = 'viewer' where user_id = $1")
+        .bind(c.bob.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        c.ok(
+            Method::POST,
+            &format!("{triggers}/nightly/run"),
+            c.alice,
+            Some(json!({})),
+        )
+        .await;
+    }
+    let bobs = notices(c.bob.1).await;
+    let kinds: Vec<&str> = bobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["trigger_disabled", "trigger_failed", "changes"],
+        "{bobs}"
+    );
+    let alices = notices(c.alice).await;
+    assert_eq!(
+        alices[0]["kind"], "trigger_disabled",
+        "an org owner: {alices}"
+    );
+    assert_eq!(
+        alices[0]["link"],
+        format!("/projects/{}/settings", c.project)
+    );
+    let org_only = c
+        .ok(
+            Method::GET,
+            &format!("/v1/board-notices?org={}", Uuid::now_v7()),
+            c.alice,
+            None,
+        )
+        .await;
+    assert_eq!(org_only, json!([]));
+}

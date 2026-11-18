@@ -775,6 +775,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/board-notices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your board notices of the last 30 days, newest first. */
+        get: operations["list_board_notices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/board-notices/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Which board notices you hear. */
+        get: operations["get_board_notice_settings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["set_board_notice_settings"];
+        trace?: never;
+    };
     "/v1/cluster/audit": {
         parameters: {
             query?: never;
@@ -5595,6 +5629,41 @@ export interface components {
             board: components["schemas"]["Board"];
             /** @description Each column's in order. */
             cards: components["schemas"]["Card"][];
+        };
+        /** @description Something about a board for you (docs/board-automation.md §7). */
+        BoardNotice: {
+            body: string;
+            /** Format: uuid */
+            card?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            /**
+             * @description `review`, `changes`, `step_failed`, `blocked`, `trigger_failed`,
+             *     `trigger_skipped`, `trigger_disabled` or `source_failed`.
+             */
+            kind: string;
+            /** @description A path in the app. */
+            link: string;
+            /** Format: uuid */
+            project: string;
+            title: string;
+        };
+        /** @description Which board notices you hear; what's left out of a change stays. */
+        BoardNoticeSettings: {
+            /** @description Changes requested on cards you moved in. */
+            changes?: boolean | null;
+            /** @description Reviews waiting on you at gates that name you. */
+            review?: boolean | null;
+            /** @description Reviews waiting at gates any editor may pass (off by default). */
+            review_any?: boolean | null;
+            /** @description Your sources failing to sync. */
+            source?: boolean | null;
+            /** @description Steps of cards you moved in failing, or their agents saying they're blocked. */
+            step?: boolean | null;
+            /** @description Your triggers failing, skipped five times, or turned off. */
+            trigger?: boolean | null;
         };
         /**
          * @description The columns a new board starts with.
@@ -11489,6 +11558,94 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WhoAmI"];
+                };
+            };
+        };
+    };
+    list_board_notices: {
+        parameters: {
+            query?: {
+                /** @description Only this org's. */
+                org?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardNotice"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_board_notice_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardNoticeSettings"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    set_board_notice_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BoardNoticeSettings"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoardNoticeSettings"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

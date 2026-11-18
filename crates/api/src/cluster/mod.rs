@@ -90,6 +90,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .merge(board_tools::router())
         .merge(board_sources::router())
         .merge(triggers::router())
+        .merge(board_notices::router())
         .merge(live::router())
         .merge(subagents::router())
         .merge(assistant::router())

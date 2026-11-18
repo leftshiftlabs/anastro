@@ -53,10 +53,13 @@ export function apply(qc: QueryClient, kind: string, h: Hint) {
     case "triggers":
       void qc.invalidateQueries({ queryKey: ["triggers", h.project] });
       return;
+    case "notices":
+      void qc.invalidateQueries({ queryKey: ["board-notices"] });
+      return;
   }
 }
 
-const KINDS = ["board", "boards", "threads", "thread-state", "pull-requests", "triggers"];
+const KINDS = ["board", "boards", "threads", "thread-state", "pull-requests", "triggers", "notices"];
 
 /**
  * Open the org's stream, and keep it open while the page is visible. Every

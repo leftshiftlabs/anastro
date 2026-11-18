@@ -256,6 +256,29 @@ async fn hints_reach_people_who_can_view_the_project_on_any_node(pool: PgPool) {
         (name.as_str(), &data["project"], &data["ids"]),
         ("threads", &json!(web), &json!([w]))
     );
+
+    // A board notice is its person's alone, even about a project they can't view.
+    let n = Uuid::now_v7();
+    sqlx::query(
+        "insert into boards.notices (id, user_id, project_id, kind, title, link, dedupe) \
+         values ($1, $2, $3, 'trigger_failed', 'Trigger nightly failed', '/x', 'd1')",
+    )
+    .bind(n)
+    .bind(vic_id)
+    .bind(api)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (name, data) = v.next().await.expect("vic's notice");
+    assert_eq!((name.as_str(), &data["ids"]), ("notices", &json!([n])));
+    let t2 = thread(&pool, api, alice_id).await;
+    loop {
+        let (name, data) = a.next().await.expect("alice's hints");
+        assert_ne!(name, "notices", "{data}");
+        if name == "threads" && data["ids"] == json!([t2]) {
+            break;
+        }
+    }
 }
 
 #[sqlx::test(migrator = "anastro_db::MIGRATOR")]

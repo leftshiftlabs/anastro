@@ -2774,6 +2774,127 @@
         ]
       }
     },
+    "/v1/board-notices": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Your board notices of the last 30 days, newest first.",
+        "operationId": "list_board_notices",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "query",
+            "description": "Only this org's.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BoardNotice"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
+    "/v1/board-notices/settings": {
+      "get": {
+        "tags": [
+          "boards"
+        ],
+        "summary": "Which board notices you hear.",
+        "operationId": "get_board_notice_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardNoticeSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      },
+      "patch": {
+        "tags": [
+          "boards"
+        ],
+        "operationId": "set_board_notice_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardNoticeSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardNoticeSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-roles": [
+          "authenticated"
+        ]
+      }
+    },
     "/v1/cluster/audit": {
       "get": {
         "tags": [
@@ -21164,6 +21285,102 @@
               "$ref": "#/components/schemas/Card"
             },
             "description": "Each column's in order."
+          }
+        }
+      },
+      "BoardNotice": {
+        "type": "object",
+        "description": "Something about a board for you (docs/board-automation.md §7).",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "body",
+          "link",
+          "project",
+          "created_at"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "card": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`review`, `changes`, `step_failed`, `blocked`, `trigger_failed`,\n`trigger_skipped`, `trigger_disabled` or `source_failed`."
+          },
+          "link": {
+            "type": "string",
+            "description": "A path in the app."
+          },
+          "project": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "BoardNoticeSettings": {
+        "type": "object",
+        "description": "Which board notices you hear; what's left out of a change stays.",
+        "properties": {
+          "changes": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Changes requested on cards you moved in."
+          },
+          "review": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Reviews waiting on you at gates that name you."
+          },
+          "review_any": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Reviews waiting at gates any editor may pass (off by default)."
+          },
+          "source": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Your sources failing to sync."
+          },
+          "step": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Steps of cards you moved in failing, or their agents saying they're blocked."
+          },
+          "trigger": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Your triggers failing, skipped five times, or turned off."
           }
         }
       },

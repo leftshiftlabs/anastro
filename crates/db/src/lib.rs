@@ -14,6 +14,7 @@ pub mod linear;
 pub mod machines;
 pub mod mcp;
 pub mod notes;
+pub mod notices;
 pub mod object_quota;
 pub mod orgs;
 mod pause;

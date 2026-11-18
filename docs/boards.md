@@ -35,16 +35,10 @@ a pipeline: one step plans, the next implements, the next reviews.
 
 ### Non-goals (this version)
 
-- Importing issues from GitHub (or anywhere else) as cards. The GitHub App
-  can read issues now, so this is the natural next step (§9).
-- Live pull request state on cards. A card shows its thread's linked pull
-  requests by number; their state is read from GitHub only in the thread's
-  Pull requests tab, as now (§19.1).
-- Agents moving cards or making them from inside a thread (§9).
-- Review gates that need a named person's approval to leave a column.
-  Supervised access (§14.6) already gates what an agent does; a column
-  without `advance` already waits for a person to move the card.
 - Per-person boards. A board belongs to its project.
+
+Issue sources, live pull request state, agents' board tools and review
+gates were non-goals here; `docs/board-automation.md` adds them (§9).
 
 ## 2. Concepts
 
@@ -368,7 +362,7 @@ API's answer on all of them.
 
 ## 9. Later
 
-`docs/board-automation.md` specifies the next part: live updates, board
+`docs/board-automation.md` adds the next part, built: live updates, board
 tools for agents, review gates, dependencies and pull request rules, GitHub
 and Linear issue sources, triggers, and notifications. Still later:
 

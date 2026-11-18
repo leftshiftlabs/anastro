@@ -711,3 +711,45 @@ pub struct SetIssueState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }
+
+/// Something about a board for you (docs/board-automation.md §7).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BoardNotice {
+    pub id: Uuid,
+    /// `review`, `changes`, `step_failed`, `blocked`, `trigger_failed`,
+    /// `trigger_skipped`, `trigger_disabled` or `source_failed`.
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    /// A path in the app.
+    pub link: String,
+    pub project: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Uuid>,
+    #[serde(with = "time::serde::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: OffsetDateTime,
+}
+
+/// Which board notices you hear; what's left out of a change stays.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct BoardNoticeSettings {
+    /// Reviews waiting on you at gates that name you.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<bool>,
+    /// Reviews waiting at gates any editor may pass (off by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_any: Option<bool>,
+    /// Changes requested on cards you moved in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<bool>,
+    /// Steps of cards you moved in failing, or their agents saying they're blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<bool>,
+    /// Your triggers failing, skipped five times, or turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<bool>,
+    /// Your sources failing to sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<bool>,
+}

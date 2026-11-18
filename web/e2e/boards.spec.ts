@@ -95,3 +95,42 @@ test("a board: made from a project's menu, drafts added and dragged, the CLI see
 
   expect(errors).toEqual([]);
 });
+
+test("a trigger makes a card that its column's gate holds, until an owner forces it on", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await signIn(page);
+  const org = await post(page, "/v1/orgs", { name: "triggers" });
+  const project = await post(page, "/v1/projects", { org, name: "ops" });
+  ctl("project", "boards", "-p", project, "on");
+  ctl("board", "-p", project, "create", "Ops");
+  ctl("board", "-p", project, "column", "gate", "Ops", "Review");
+
+  // Made, then fired by hand: a card in Review, waiting for its review.
+  const made = ctl("trigger", "-p", project, "create", "nightly", "--schedule", "0 9 * * 1-5", "--tz", "UTC", "--card", "Ops/Review", "--title", "Nightly check {{trigger.name}}");
+  expect(made).toMatch(/nightly {2}schedule 0 9 \* \* 1-5 \(UTC\) → card on Ops\/Review: Nightly check/);
+  expect(ctl("trigger", "-p", project, "run", "nightly")).toMatch(/manual {2}started {2}card /);
+  const boards = JSON.parse(ctl("board", "-p", project, "list", "--json")) as { id: string }[];
+  await page.goto(at(page, `/projects/${project}/boards/${boards[0]!.id}`));
+  const columns = page.getByRole("list", { name: "Columns" });
+  const review = columns.getByRole("listitem", { name: "Review" });
+  const card = review.getByRole("article", { name: "Nightly check nightly" });
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("Review 0/1");
+
+  // The gate holds it; an owner forces it on, recorded, and the page shows it moved, live.
+  expect(() => ctl("board", "-p", project, "card", "move", "Ops", "Nightly check nightly", "done")).toThrow(/holds its cards until they.re approved/);
+  ctl("board", "-p", project, "card", "move", "Ops", "Nightly check nightly", "done", "--force");
+  await expect(columns.getByRole("listitem", { name: "Done" }).getByRole("article", { name: "Nightly check nightly" })).toBeVisible({ timeout: 3_000 });
+
+  // The board's menu lists the trigger, with its runs.
+  await page.getByRole("button", { name: "Board actions" }).click();
+  await page.getByRole("menuitem", { name: "Triggers" }).click();
+  const nightly = page.getByRole("dialog", { name: "Triggers" }).getByRole("listitem", { name: "nightly" });
+  await expect(nightly).toContainText("cron 0 9 * * 1-5 (UTC) → a card on Ops in Review");
+  await nightly.getByRole("button", { name: "Runs" }).click();
+  await expect(nightly.getByRole("list", { name: "nightly runs" })).toContainText("started");
+  await page.screenshot({ path: "test-results/board-triggers.png" });
+
+  expect(errors).toEqual([]);
+});

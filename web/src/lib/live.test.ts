@@ -54,6 +54,10 @@ test("hints invalidate what they name, and boards poll only while the stream is 
 
   events.emit("pull-requests", { project: "p1", ids: ["t1"] });
   expect(invalidate.mock.calls).toEqual([[{ queryKey: ["thread", "t1", "pull-requests"] }], [{ queryKey: ["boards", "p1"] }]]);
+  invalidate.mockClear();
+
+  events.emit("notices", { project: "p1", ids: ["n1"] });
+  expect(invalidate.mock.calls).toEqual([[{ queryKey: ["board-notices"] }]]);
 
   events.onerror!();
   expect(liveUp()).toBe(false);

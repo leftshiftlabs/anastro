@@ -1,7 +1,7 @@
 # Board automation
 
-Status: being built, in the order of §15; each section says whether it
-is. It builds on boards
+Status: built, in the order of §15; each section says how. It builds on
+boards
 (`docs/boards.md`) and takes kandev's ideas as its starting point, not its
 code.
 
@@ -244,7 +244,7 @@ are none:
 
 ## 5. Review gates
 
-Status: built, apart from the notices (§7).
+Status: built, with its notices (§7).
 `crates/api/src/cluster/gates.rs`, migration `0109_gates.sql`.
 
 ### 5.1 A gate
@@ -387,6 +387,26 @@ Status: built. `crates/api/src/cluster/board_rules.rs`, migration
 
 ## 7. Notifications
 
+Status: built. `crates/api/src/cluster/board_notices.rs`,
+`crates/db/src/notices.rs`, migration `0114_board_notices.sql`,
+`web/src/components/board-notices.tsx` and Settings → Notifications → Boards.
+
+- Each notice is kept in `boards.notices`, once per person and what it's
+  about (a review round, a failed run of a step, a failing streak), for 30
+  days: `GET /v1/board-notices`.
+- The board worker makes those boards' state calls for (reviews waiting,
+  changes requested, steps whose thread failed); a blocked step and
+  triggers and sources make theirs as it happens.
+- The live stream carries a `notices` hint to its person only, which the
+  UI shows as a toast, or as a desktop notification while it's away, as it
+  does thread notices. The board worker pushes each to its person's phones
+  within the hour, with the app's badge.
+- A trigger tells its creator of the first failure of a streak; turned off,
+  it tells the project's owners (and the org's owners and admins) too.
+- Settings are per kind and per person, on the server so phones follow
+  them: `GET`/`PATCH /v1/board-notices/settings`. Reviews at gates any
+  editor may pass (`review_any`) are off until turned on.
+
 Board events reach people the way thread notices do (spec §15.7): in the UI, as
 desktop notifications, and as phone pushes. Each kind can be turned off in
 Settings → Notifications.
@@ -401,8 +421,8 @@ Settings → Notifications.
 
 ## 8. Issue sources
 
-Status: built, for GitHub and Linear (§10.2). Notices of a failing source
-are §7's. `crates/api/src/cluster/board_sources.rs`,
+Status: built, for GitHub and Linear (§10.2), with the notices of a
+failing source (§7). `crates/api/src/cluster/board_sources.rs`,
 `crates/db/src/sources.rs`, migration `0111_issue_sources.sql`.
 
 ### 8.1 A source
@@ -506,7 +526,7 @@ GitHub refuses it, to try again.
 
 ## 9. Triggers
 
-Status: built, apart from the notices (§7). `crates/api/src/cluster/triggers.rs`
+Status: built, with its notices (§7). `crates/api/src/cluster/triggers.rs`
 (the routes, the ingress, firing and GitHub polling), `schedule.rs` (cron and
 `every`), migration `0112_triggers.sql`, `anastroctl trigger`, and Settings →
 Triggers and the board menu's Triggers on the web. Details:
@@ -792,9 +812,9 @@ claimed per row, so every `apid` can run it.
   triggers forms, and the phone layout; e2e on the local stack for a webhook
   trigger making a card that a gate holds until approved.
 
-## 15. Build order (for later)
+## 15. Build order
 
-Not decided yet. A suggested order, each part usable on its own:
+Built in this order, each part usable on its own:
 
 1. Live updates.
 2. Agent board tools and step done.

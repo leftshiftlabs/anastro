@@ -493,6 +493,10 @@ permit (principal in Role::"thread", action == Action::"get_assistant", resource
 permit (principal, action == Action::"get_board", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_viewer && principal in resource.project_viewer };
 
+@id("get_board_notice_settings:authenticated")
+permit (principal, action == Action::"get_board_notice_settings", resource)
+when { principal is User || principal is ServiceAccount };
+
 @id("get_git_settings:org:viewer")
 permit (principal, action == Action::"get_git_settings", resource)
 when { (principal is User || principal is ServiceAccount) && resource has org_viewer && principal in resource.org_viewer };
@@ -718,6 +722,10 @@ permit (principal in Role::"thread", action == Action::"list_assistant_watches",
 @id("list_available_repos:project:owner")
 permit (principal, action == Action::"list_available_repos", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_owner && principal in resource.project_owner };
+
+@id("list_board_notices:authenticated")
+permit (principal, action == Action::"list_board_notices", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("list_board_sources:project:viewer")
 permit (principal, action == Action::"list_board_sources", resource)
@@ -1290,6 +1298,10 @@ permit (principal in Role::"thread", action == Action::"set_assistant_watch", re
 @id("set_board_card_issue_state:project:editor")
 permit (principal, action == Action::"set_board_card_issue_state", resource)
 when { (principal is User || principal is ServiceAccount) && resource has project_editor && principal in resource.project_editor };
+
+@id("set_board_notice_settings:authenticated")
+permit (principal, action == Action::"set_board_notice_settings", resource)
+when { principal is User || principal is ServiceAccount };
 
 @id("set_cluster_secret:cluster:admin")
 permit (principal in Role::"cluster:admin", action == Action::"set_cluster_secret", resource);
