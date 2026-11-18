@@ -1,20 +1,99 @@
 // What a failed model call says, for people: Pi records the gateway's answer
-// as `<status> <problem JSON>` (§17.3), and a run's failure as a reason code.
+// as `<status> <problem JSON>` (§17.3), or a provider's error the gateway passed
+// on, behind its own `<provider> API error (<status>): `; a run's failure is a
+// reason code.
 import { upcoming } from "./format";
 
-/** The readable part of a model call's error: the problem's `detail`, else its title, else the text. */
-export function modelErrorText(message: string): string {
-  const json = message.indexOf("{");
-  if (json >= 0) {
-    try {
-      const p = JSON.parse(message.slice(json)) as { detail?: unknown; title?: unknown };
-      if (typeof p.detail === "string" && p.detail) return p.detail;
-      if (typeof p.title === "string" && p.title) return p.title;
-    } catch {
-      // Not a problem document: the text as it is.
-    }
+/** Reason phrases for the statuses a model call gets back. */
+const REASONS: Record<number, string> = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  408: "Request Timeout",
+  413: "Content Too Large",
+  429: "Too Many Requests",
+  500: "Internal Server Error",
+  502: "Bad Gateway",
+  503: "Service Unavailable",
+  504: "Gateway Timeout",
+  529: "Overloaded",
+};
+
+/** `503 Service Unavailable`, or `503` for a status without a phrase here. */
+const statusLabel = (status: number) => (REASONS[status] ? `${status} ${REASONS[status]}` : String(status));
+
+/**
+ * A model call's status and what came with it. Pi writes `<provider> API error (<status>): <message>`, and the
+ * SDK's message often repeats the status (`503 upstream connect error…`, `503: …`): both come off.
+ */
+function parts(message: string): { status?: number; body: string } {
+  let body = message.trim();
+  let status: number | undefined;
+  const pi = /^\S+ API error \((\d{3})\):\s*/.exec(body);
+  if (pi) {
+    status = Number(pi[1]);
+    body = body.slice(pi[0].length);
   }
-  return message.trim();
+  const lead = /^([45]\d\d)(?::\s*|\s+|$)/.exec(body);
+  if (lead && (status === undefined || Number(lead[1]) === status)) {
+    status = Number(lead[1]);
+    body = body.slice(lead[0].length);
+  }
+  body = providerMessage(body.trim());
+  // A message that only names the status again (`Overloaded`, `Service Unavailable: …`).
+  const phrase = status === undefined ? undefined : REASONS[status];
+  if (phrase && body.startsWith(phrase)) body = body.slice(phrase.length).replace(/^:\s*/, "");
+  return { status, body: body.trim() };
+}
+
+/** A provider's JSON error (`{"error":{"message":…}}`, OpenAI's and Anthropic's shape) as its message. */
+function providerMessage(body: string): string {
+  if (!body.startsWith("{")) return body;
+  try {
+    const e = (JSON.parse(body) as { error?: { message?: unknown } }).error;
+    return typeof e?.message === "string" && e.message ? e.message : body;
+  } catch {
+    return body;
+  }
+}
+
+/** The gateway's own refusals are problem documents (§17.3): the problem, when `body` is one. */
+function problem(body: string): { detail?: unknown; title?: unknown } | null {
+  const json = body.indexOf("{");
+  if (json < 0) return null;
+  try {
+    const p = JSON.parse(body.slice(json)) as unknown;
+    return p && typeof p === "object" && ("detail" in p || "title" in p) ? (p as { detail?: unknown; title?: unknown }) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The readable part of a model call's error: the gateway problem's `detail`, else its title; otherwise the status
+ * and what the provider said (`503 Service Unavailable: upstream connect error…`), else the text.
+ */
+export function modelErrorText(message: string): string {
+  const { status, body } = parts(message);
+  const p = problem(body);
+  if (p) {
+    if (typeof p.detail === "string" && p.detail) return p.detail;
+    if (typeof p.title === "string" && p.title) return p.title;
+  }
+  if (status === undefined) return body;
+  return body ? `${statusLabel(status)}: ${body}` : statusLabel(status);
+}
+
+/**
+ * A model call the provider itself failed: a 5xx the gateway passed on as the provider sent it (§17.3). Anything
+ * the gateway or apid refuses on its own is a problem document, so this is the provider's trouble, not the
+ * cluster's. Takes a raw error or its [`modelErrorText`].
+ */
+export function providerFailure(message: string): { label: string; detail: string } | null {
+  const { status, body } = parts(message);
+  if (status === undefined || status < 500 || problem(body)) return null;
+  return { label: statusLabel(status), detail: body };
 }
 
 /**
@@ -24,7 +103,7 @@ export function modelErrorText(message: string): string {
  */
 export function usageLimit(message: string): { resetAt?: number } | null {
   const detail = modelErrorText(message);
-  if (!/^429\b/.test(message.trim()) && !/\b(?:usage|rate) limit|limit reached|usage_limit/i.test(detail)) return null;
+  if (parts(message).status !== 429 && !/\b(?:usage|rate) limit|limit reached|usage_limit/i.test(detail)) return null;
   const at = /resets at (\S+)/i.exec(detail)?.[1];
   const resetAt = at ? Date.parse(at) : Number.NaN;
   return Number.isNaN(resetAt) ? {} : { resetAt };
@@ -62,6 +141,13 @@ export function runFailureText(reason: string, error?: string): string {
   if (error && isNoServingAccount(error)) return `None of this org's model accounts can serve this request (${error}).`;
   const limit = error ? usageLimit(error) : null;
   if (limit) return usageLimitText(limit, upcoming);
+  const provider = error ? providerFailure(error) : null;
+  if (provider) return `${providerFailureText(provider)}${provider.detail ? ` ${provider.detail}` : ""}`;
   const why = reasons[reason] ?? `The last run ended without an answer: ${reason}`;
   return error ? `${why} ${error}` : why;
+}
+
+/** "The model provider answered 503 Service Unavailable. That's trouble on the provider's side, not in Anastro." */
+export function providerFailureText(f: { label: string }): string {
+  return `The model provider answered ${f.label}. That's trouble on the provider's side, not in Anastro.`;
 }
