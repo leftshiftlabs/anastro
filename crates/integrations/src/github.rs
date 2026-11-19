@@ -281,7 +281,7 @@ pub fn manifest(
     } else {
         m["hook_attributes"] = json!({ "url": "https://example.invalid/", "active": false });
     }
-    // `anastroctl github account link` and `anastroctl ui` listen on a
+    // `anastroctl apps github account link` and `anastroctl ui` listen on a
     // loopback port: GitHub takes any port for a loopback callback. The
     // desktop and phone apps come back through their deep link.
     let mut callbacks = vec![

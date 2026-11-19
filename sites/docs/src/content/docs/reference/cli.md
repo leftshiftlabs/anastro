@@ -34,13 +34,16 @@ These work with every command. Each command's own options are listed under it.
 | [`login`](#anastroctl-login) | Ask the cluster to approve this device, and wait until a signed-in device does. Sign this device in. |
 | [`whoami`](#anastroctl-whoami) | Who the cluster thinks this device is. |
 | [`ui`](#anastroctl-ui) | Open the web UI in your browser, signed in as you. |
+| [`assistant`](#anastroctl-assistant) | Your assistant: it watches your threads, remembers, and tells you what matters. |
 | [`thread`](#anastroctl-thread) | Threads: conversations with an agent that works on machines. |
+| [`board`](#anastroctl-board) | Boards: a project's shared columns of threads and drafts (docs/boards.md). |
+| [`trigger`](#anastroctl-trigger) | Triggers: schedules, webhooks and GitHub events that make cards and run threads. |
 | [`machine`](#anastroctl-machine) | Machines: sandboxes with their own workspace. |
 | [`project`](#anastroctl-project) | Projects in the current org: members, repositories, secrets, notes. |
 | [`org`](#anastroctl-org) | Orgs you belong to, and the current one: members, invites, service accounts. |
 | [`account`](#anastroctl-account) | Your devices and API keys. |
 | [`inference`](#anastroctl-inference) | Inference accounts, gateway tokens and the local gateway proxy. |
-| [`github`](#anastroctl-github) | The cluster's GitHub App, its installations, and your linked account. |
+| [`apps`](#anastroctl-apps) | Apps connected to other services: GitHub and Linear. |
 | [`mcp`](#anastroctl-mcp) | Anastro as an MCP server for a client on this device. |
 | [`connector`](#anastroctl-connector) | The org's connectors: remote MCP servers threads use as tools, and your connection to each. |
 | [`cluster`](#anastroctl-cluster) | Run a cluster from its config repo: configs, secrets, upgrades, the database, hosts. |
@@ -91,6 +94,245 @@ anastroctl ui [OPTIONS]
 | `--listen <LISTEN>` | Where to serve it (loopback, with port 0). Defaults to 127.0.0.1:0. |
 | `--no-open` | Print the link instead of opening a browser. |
 | `--dev-url <DEV_URL>` | Serve UI pages and HMR from this loopback Vite origin, with the API from the cluster. |
+
+## anastroctl assistant
+
+Your assistant: it watches your threads, remembers, and tells you what matters.
+
+```sh
+anastroctl assistant [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`on`](#anastroctl-assistant-on) | Turn it on: its home thread and its built-in timers. |
+| [`off`](#anastroctl-assistant-off) | Turn it off, deleting its memory, timers and notices. Its threads stay. |
+| [`status`](#anastroctl-assistant-status) | Whether it's on, what it's doing, and its settings. |
+| [`model`](#anastroctl-assistant-model) | Its model for chat, and for background runs; shown without arguments. |
+| [`say`](#anastroctl-assistant-say) | Send it a message on its home thread. |
+| [`notices`](#anastroctl-assistant-notices) | What it told you, newest first. Their read state stays as it is. |
+| [`memory`](#anastroctl-assistant-memory) | What it remembers: files you and it both edit. |
+| [`timers`](#anastroctl-assistant-timers) | When it wakes: follow-ups and schedules. |
+| [`runs`](#anastroctl-assistant-runs) | Its background runs, newest first: what woke each and how it went. |
+
+## anastroctl assistant on
+
+Turn it on: its home thread and its built-in timers.
+
+```sh
+anastroctl assistant on [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--timezone <TIMEZONE>` | An IANA name, such as `Europe/Berlin` (default: this computer's). |
+| `--brief <HH:MM>` | A weekday morning brief at this local time. |
+
+## anastroctl assistant off
+
+Turn it off, deleting its memory, timers and notices. Its threads stay.
+
+```sh
+anastroctl assistant off [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-y, --yes` | Don't ask first. |
+
+## anastroctl assistant status
+
+Whether it's on, what it's doing, and its settings.
+
+```sh
+anastroctl assistant status [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--json` |  |
+
+## anastroctl assistant model
+
+Its model for chat, and for background runs; shown without arguments.
+
+```sh
+anastroctl assistant model [OPTIONS] [MODEL]
+```
+
+| Argument | Description |
+| --- | --- |
+| `[MODEL]` | The home thread's model; `""` for the project's default. |
+
+| Option | Description |
+| --- | --- |
+| `--runs <MODEL>` | Background runs' model; `""` for the chat's. |
+| `--effort <EFFORT>` | Reasoning effort for its chat: off, minimal, low, medium, high, xhigh or max; `""` to clear. |
+| `--fast <FAST>` | Fast mode for its chat. One of `true`, `false`. |
+| `--runs-effort <EFFORT>` | Reasoning effort for background runs; `""` to clear. |
+| `--runs-fast <BOOL>` | Fast mode for background runs. One of `true`, `false`. |
+
+## anastroctl assistant say
+
+Send it a message on its home thread.
+
+```sh
+anastroctl assistant say [OPTIONS] <MESSAGE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<MESSAGE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--wait` | Wait for its answer, and print it. |
+| `--timeout <TIMEOUT>` | Seconds, with --wait. Default: `300`. |
+
+## anastroctl assistant notices
+
+What it told you, newest first. Their read state stays as it is.
+
+```sh
+anastroctl assistant notices [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--unread` | Only the ones you haven't read. |
+| `--limit <LIMIT>` |  |
+| `--json` |  |
+
+## anastroctl assistant memory
+
+What it remembers: files you and it both edit.
+
+```sh
+anastroctl assistant memory [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`ls`](#anastroctl-assistant-memory-ls) | Its files, with their first lines. |
+| [`cat`](#anastroctl-assistant-memory-cat) | Print a file. |
+| [`edit`](#anastroctl-assistant-memory-edit) | Edit a file in $EDITOR, or start one. |
+| [`rm`](#anastroctl-assistant-memory-rm) | Delete a file. |
+
+## anastroctl assistant memory ls
+
+Its files, with their first lines.
+
+```sh
+anastroctl assistant memory ls [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--json` |  |
+
+## anastroctl assistant memory cat
+
+Print a file.
+
+```sh
+anastroctl assistant memory cat [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+## anastroctl assistant memory edit
+
+Edit a file in $EDITOR, or start one.
+
+It's saved only if no one changed it meanwhile.
+
+```sh
+anastroctl assistant memory edit [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+## anastroctl assistant memory rm
+
+Delete a file.
+
+```sh
+anastroctl assistant memory rm [OPTIONS] <PATH>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<PATH>` |  |
+
+## anastroctl assistant timers
+
+When it wakes: follow-ups and schedules.
+
+```sh
+anastroctl assistant timers [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`ls`](#anastroctl-assistant-timers-ls) |  |
+| [`add`](#anastroctl-assistant-timers-add) | Set one: once (--at, --in) or on a schedule (--every). |
+| [`rm`](#anastroctl-assistant-timers-rm) |  |
+
+## anastroctl assistant timers ls
+
+```sh
+anastroctl assistant timers ls [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--json` |  |
+
+## anastroctl assistant timers add
+
+Set one: once (--at, --in) or on a schedule (--every).
+
+```sh
+anastroctl assistant timers add [OPTIONS] <--at <AT>|--in <DURATION>|--every <EVERY>> <NOTE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NOTE>` | What to do when it fires. |
+
+| Option | Description |
+| --- | --- |
+| `--at <AT>` | Once, at this time (RFC 3339). |
+| `--in <DURATION>` | Once, after this long, e.g. `2h` or `3days`. |
+| `--every <EVERY>` | `every 4h`, `every 30m`, `daily 08:00` or `weekdays 08:00`, in its timezone. |
+| `--name <NAME>` | A schedule's name; setting one that exists replaces it. |
+
+## anastroctl assistant timers rm
+
+```sh
+anastroctl assistant timers rm [OPTIONS] <ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<ID>` |  |
+
+## anastroctl assistant runs
+
+Its background runs, newest first: what woke each and how it went.
+
+```sh
+anastroctl assistant runs [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `--limit <LIMIT>` |  |
+| `--json` |  |
 
 ## anastroctl thread
 
@@ -419,6 +661,802 @@ anastroctl thread unarchive [OPTIONS] <THREAD>
 | Argument | Description |
 | --- | --- |
 | `<THREAD>` |  |
+
+## anastroctl board
+
+Boards: a project's shared columns of threads and drafts (docs/boards.md).
+
+```sh
+anastroctl board [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-board-list) | The project's boards. |
+| [`create`](#anastroctl-board-create) | Make a board, with a template's columns. |
+| [`show`](#anastroctl-board-show) | A board's columns and their cards. |
+| [`rename`](#anastroctl-board-rename) |  |
+| [`rm`](#anastroctl-board-rm) | Delete a board; its threads stay. |
+| [`column`](#anastroctl-board-column) | A board's columns and their steps. |
+| [`card`](#anastroctl-board-card) | Cards: drafts and threads on a board. |
+| [`source`](#anastroctl-board-source) | Sources: GitHub issues that become a board's cards. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board list
+
+The project's boards.
+
+```sh
+anastroctl board list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board create
+
+Make a board, with a template's columns.
+
+```sh
+anastroctl board create [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--template <TEMPLATE>` | One of `simple`, `pipeline`. Default: `simple`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board show
+
+A board's columns and their cards.
+
+```sh
+anastroctl board show [OPTIONS] <BOARD>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board rename
+
+```sh
+anastroctl board rename [OPTIONS] <BOARD> <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board rm
+
+Delete a board; its threads stay.
+
+```sh
+anastroctl board rm [OPTIONS] <BOARD>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board column
+
+A board's columns and their steps.
+
+```sh
+anastroctl board column [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`add`](#anastroctl-board-column-add) | Add a column, at the end unless `--position` says otherwise. |
+| [`edit`](#anastroctl-board-column-edit) | Rename or move a column, or set or remove its step. |
+| [`gate`](#anastroctl-board-column-gate) | Set or remove a column's gate: its cards stay until approved. |
+| [`rules`](#anastroctl-board-column-rules) | Where a column's cards go when their thread's pull requests merge or close. |
+| [`linear-state`](#anastroctl-board-column-linear-state) | The Linear state a column moves its Linear cards' issues to, per team. |
+| [`rm`](#anastroctl-board-column-rm) | Delete an empty column. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board column add
+
+Add a column, at the end unless `--position` says otherwise.
+
+```sh
+anastroctl board column add [OPTIONS] <BOARD> <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--position <POSITION>` |  |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board column edit
+
+Rename or move a column, or set or remove its step.
+
+```sh
+anastroctl board column edit [OPTIONS] <BOARD> <COLUMN>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<COLUMN>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--name <NAME>` |  |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+| `--position <POSITION>` |  |
+| `--prompt <PROMPT>` | The step's prompt: each card entering the column gets it in its thread. |
+| `--prompt-file <PROMPT_FILE>` |  |
+| `--no-step` | Remove the step. |
+| `--model <MODEL>` |  |
+| `--effort <EFFORT>` |  |
+| `--access <ACCESS>` | For threads the step starts. One of `full`, `supervised`. |
+| `--advance <ADVANCE>` | One of `manual`, `when-done`. |
+
+## anastroctl board column gate
+
+Set or remove a column's gate: its cards stay until approved.
+
+```sh
+anastroctl board column gate [OPTIONS] <BOARD> <COLUMN>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<COLUMN>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--approvers <APPROVERS>` | Who may approve, by name, comma-separated; any editor without it. |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+| `--required <REQUIRED>` | How many approvals it takes (default 1). |
+| `--agent-prompt <AGENT_PROMPT>` | An agent review that runs first, with this prompt. |
+| `--agent-prompt-file <AGENT_PROMPT_FILE>` |  |
+| `--agent-model <AGENT_MODEL>` |  |
+| `--agent-effort <AGENT_EFFORT>` |  |
+| `--off` | Remove the gate. |
+
+## anastroctl board column rules
+
+Where a column's cards go when their thread's pull requests merge or close.
+
+```sh
+anastroctl board column rules [OPTIONS] <BOARD> <COLUMN>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<COLUMN>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--on-merged <ON_MERGED>` | A column of the board, or `none`. |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+| `--on-closed <ON_CLOSED>` | A column of the board, or `none`. |
+
+## anastroctl board column linear-state
+
+The Linear state a column moves its Linear cards' issues to, per team.
+
+```sh
+anastroctl board column linear-state [OPTIONS] <BOARD> <COLUMN> <TEAM> <STATE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<COLUMN>` |  |
+| `<TEAM>` | One of the project's Linear teams, by key or ID. |
+| `<STATE>` | A state of the team, by name; `none` for none. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board column rm
+
+Delete an empty column.
+
+```sh
+anastroctl board column rm [OPTIONS] <BOARD> <COLUMN>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<COLUMN>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board card
+
+Cards: drafts and threads on a board.
+
+```sh
+anastroctl board card [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`add`](#anastroctl-board-card-add) | Add a draft, or put a thread on the board with `--thread`. |
+| [`issue`](#anastroctl-board-card-issue) | Close or reopen a card's GitHub issue, or move its Linear issue to a state (by name), as the app. |
+| [`move`](#anastroctl-board-card-move) | Move a card, running the column's step. |
+| [`review`](#anastroctl-board-card-review) | Approve a card at its column's gate, or ask for changes. |
+| [`depend`](#anastroctl-board-card-depend) | Make a card wait for another card of the project's (`--remove` to stop). |
+| [`start`](#anastroctl-board-card-start) | Start a draft's thread. |
+| [`edit`](#anastroctl-board-card-edit) |  |
+| [`rm`](#anastroctl-board-card-rm) | Remove a card; its thread stays. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board card add
+
+Add a draft, or put a thread on the board with `--thread`.
+
+```sh
+anastroctl board card add [OPTIONS] <BOARD> [TITLE]
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `[TITLE]` |  |
+
+| Option | Description |
+| --- | --- |
+| `--description <DESCRIPTION>` |  |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--description-file <DESCRIPTION_FILE>` |  |
+| `--json` | Print the API's answer as JSON. |
+| `--column <COLUMN>` | The first column without one. |
+| `--thread <THREAD>` |  |
+| `--issue <ISSUE>` | An issue to make it from: `owner/name#12`, or Linear's `ENG-42`. |
+
+## anastroctl board card issue
+
+Close or reopen a card's GitHub issue, or move its Linear issue to a state (by name), as the app.
+
+```sh
+anastroctl board card issue [OPTIONS] <BOARD> <CARD> <TO>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<CARD>` |  |
+| `<TO>` | `close` or `reopen`, or a Linear state. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board card move
+
+Move a card, running the column's step.
+
+```sh
+anastroctl board card move [OPTIONS] <BOARD> <CARD> <COLUMN>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<CARD>` |  |
+| `<COLUMN>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--position <POSITION>` |  |
+| `--force` | Past a gate it isn't approved at: project owners only, recorded. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board card review
+
+Approve a card at its column's gate, or ask for changes.
+
+```sh
+anastroctl board card review [OPTIONS] <BOARD> <CARD>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<CARD>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--approve` |  |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+| `--request-changes` | With `-m`: what should change, sent to the card's thread. |
+| `-m, --message <MESSAGE>` |  |
+
+## anastroctl board card depend
+
+Make a card wait for another card of the project's (`--remove` to stop).
+
+```sh
+anastroctl board card depend [OPTIONS] <BOARD> <CARD> <ON>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<CARD>` |  |
+| `<ON>` | The card it waits for, on this board, or any card's ID. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--remove` |  |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board card start
+
+Start a draft's thread.
+
+```sh
+anastroctl board card start [OPTIONS] <BOARD> <CARD>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<CARD>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board card edit
+
+```sh
+anastroctl board card edit [OPTIONS] <BOARD> <CARD>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<CARD>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--title <TITLE>` |  |
+| `--description <DESCRIPTION>` |  |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board card rm
+
+Remove a card; its thread stays.
+
+```sh
+anastroctl board card rm [OPTIONS] <BOARD> <CARD>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<CARD>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board source
+
+Sources: GitHub issues that become a board's cards.
+
+```sh
+anastroctl board source [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-board-source-list) | A board's sources, with when each last synced. |
+| [`add`](#anastroctl-board-source-add) | Add a source: a repository's, or a Linear team's, open issues with all these labels. |
+| [`edit`](#anastroctl-board-source-edit) | Turn a source on or off, or change how many it runs at once. |
+| [`sync`](#anastroctl-board-source-sync) | Sync a source now. |
+| [`rm`](#anastroctl-board-source-rm) | Remove a source; its cards stay. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board source list
+
+A board's sources, with when each last synced.
+
+```sh
+anastroctl board source list [OPTIONS] <BOARD>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board source add
+
+Add a source: a repository's, or a Linear team's, open issues with all these labels.
+
+```sh
+anastroctl board source add [OPTIONS] <BOARD> [REPO]
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `[REPO]` | `owner/name`, one of the project's repositories. |
+
+| Option | Description |
+| --- | --- |
+| `--linear <LINEAR>` | One of the project's Linear teams, by key or ID, instead. |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+| `--labels <LABELS>` |  |
+| `--assignee <ASSIGNEE>` | A GitHub login, or a Linear assignee's email. |
+| `--milestone <MILESTONE>` | Its number (GitHub). |
+| `--column <COLUMN>` | Where its cards go; the first column by default. |
+| `--max-in-flight <MAX_IN_FLIGHT>` | At most this many at work at once, in a column with a step (default 3). |
+| `--access <ACCESS>` | For the threads it starts (supervised by default). One of `full`, `supervised`. |
+
+## anastroctl board source edit
+
+Turn a source on or off, or change how many it runs at once.
+
+```sh
+anastroctl board source edit [OPTIONS] <BOARD> <SOURCE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<SOURCE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--enabled <ENABLED>` | One of `true`, `false`. |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+| `--max-in-flight <MAX_IN_FLIGHT>` |  |
+
+## anastroctl board source sync
+
+Sync a source now.
+
+```sh
+anastroctl board source sync [OPTIONS] <BOARD> <SOURCE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<SOURCE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl board source rm
+
+Remove a source; its cards stay.
+
+```sh
+anastroctl board source rm [OPTIONS] <BOARD> <SOURCE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<BOARD>` |  |
+| `<SOURCE>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger
+
+Triggers: schedules, webhooks and GitHub events that make cards and run threads.
+
+```sh
+anastroctl trigger [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-trigger-list) | The project's triggers. |
+| [`show`](#anastroctl-trigger-show) | A trigger, and where to send its webhook. |
+| [`create`](#anastroctl-trigger-create) | Make a trigger, acting as you: what fires it, and what it does. |
+| [`edit`](#anastroctl-trigger-edit) | Change a trigger: flags for what fires it or what it does replace that part. |
+| [`enable`](#anastroctl-trigger-enable) |  |
+| [`disable`](#anastroctl-trigger-disable) |  |
+| [`run`](#anastroctl-trigger-run) | Fire it now, with a test body for a webhook (JSON, or @file). |
+| [`runs`](#anastroctl-trigger-runs) | Its runs of the last 30 days. |
+| [`secret`](#anastroctl-trigger-secret) | Give a webhook trigger a new secret, shown once. |
+| [`rm`](#anastroctl-trigger-rm) |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger list
+
+The project's triggers.
+
+```sh
+anastroctl trigger list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger show
+
+A trigger, and where to send its webhook.
+
+```sh
+anastroctl trigger show [OPTIONS] <TRIGGER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TRIGGER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger create
+
+Make a trigger, acting as you: what fires it, and what it does.
+
+```sh
+anastroctl trigger create [OPTIONS] <NAME>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<NAME>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--schedule <SCHEDULE>` | A cron expression (`0 9 * * 1-5`) or `every 15m`. |
+| `--json` | Print the API's answer as JSON. |
+| `--tz <TZ>` | An IANA time zone for the schedule (UTC by default). |
+| `--webhook` | Fired by `POST https://<hooks hostname>/hooks/triggers/{id}`. |
+| `--hmac` | Senders sign the body (`sha256=<hex>`) instead of sending the secret. |
+| `--header <HEADER>` | The header with the secret or signature. |
+| `--delivery <DELIVERY>` | A body path holding a delivery ID, to drop repeats. |
+| `--filter <FILTERS>` | Body conditions: `path=value`, `path!=value`, `path~value` (contains), `path=a\|b` (one of), `path?` (exists). Values are JSON or text. |
+| `--github <GITHUB>` | A GitHub event on the project's repositories. One of `pull-request-opened`, `check-failed`, `review-comment`, `push`. |
+| `--repo <REPO>` | One repository (`owner/name`); all of the project's otherwise. |
+| `--base <BASE>` | Pull requests into this base branch. |
+| `--label <LABELS>` | Pull requests with all these labels. |
+| `--author <AUTHOR>` | By this GitHub login. |
+| `--drafts` | Draft pull requests too. |
+| `--check <CHECKS>` | For check-failed: only these checks. |
+| `--branch <BRANCH>` | For push: branches matching this (`*` any characters). |
+| `--card <CARD>` | Make a card: `BOARD` or `BOARD/COLUMN` (the first column by default). |
+| `--message <MESSAGE>` | Message a thread (its ID), or `pr` for the pull request's thread. |
+| `--run` | Run a thread off the board. |
+| `--title <TITLE>` | A template: `{{github.pr.title}}`, `{{webhook.body.x}}`, …. |
+| `--description <DESCRIPTION>` |  |
+| `--prompt <PROMPT>` |  |
+| `--model <MODEL>` |  |
+| `--effort <EFFORT>` |  |
+| `--access <ACCESS>` | For a run's thread (supervised by default). One of `full`, `supervised`. |
+| `--max-running <MAX_RUNNING>` | Runs at once; firings past it are skipped (1 by default). |
+
+## anastroctl trigger edit
+
+Change a trigger: flags for what fires it or what it does replace that part.
+
+```sh
+anastroctl trigger edit [OPTIONS] <TRIGGER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TRIGGER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--rename <RENAME>` |  |
+| `--json` | Print the API's answer as JSON. |
+| `--take-over` | Make its threads act as you from now on (recorded). |
+| `--schedule <SCHEDULE>` | A cron expression (`0 9 * * 1-5`) or `every 15m`. |
+| `--tz <TZ>` | An IANA time zone for the schedule (UTC by default). |
+| `--webhook` | Fired by `POST https://<hooks hostname>/hooks/triggers/{id}`. |
+| `--hmac` | Senders sign the body (`sha256=<hex>`) instead of sending the secret. |
+| `--header <HEADER>` | The header with the secret or signature. |
+| `--delivery <DELIVERY>` | A body path holding a delivery ID, to drop repeats. |
+| `--filter <FILTERS>` | Body conditions: `path=value`, `path!=value`, `path~value` (contains), `path=a\|b` (one of), `path?` (exists). Values are JSON or text. |
+| `--github <GITHUB>` | A GitHub event on the project's repositories. One of `pull-request-opened`, `check-failed`, `review-comment`, `push`. |
+| `--repo <REPO>` | One repository (`owner/name`); all of the project's otherwise. |
+| `--base <BASE>` | Pull requests into this base branch. |
+| `--label <LABELS>` | Pull requests with all these labels. |
+| `--author <AUTHOR>` | By this GitHub login. |
+| `--drafts` | Draft pull requests too. |
+| `--check <CHECKS>` | For check-failed: only these checks. |
+| `--branch <BRANCH>` | For push: branches matching this (`*` any characters). |
+| `--card <CARD>` | Make a card: `BOARD` or `BOARD/COLUMN` (the first column by default). |
+| `--message <MESSAGE>` | Message a thread (its ID), or `pr` for the pull request's thread. |
+| `--run` | Run a thread off the board. |
+| `--title <TITLE>` | A template: `{{github.pr.title}}`, `{{webhook.body.x}}`, …. |
+| `--description <DESCRIPTION>` |  |
+| `--prompt <PROMPT>` |  |
+| `--model <MODEL>` |  |
+| `--effort <EFFORT>` |  |
+| `--access <ACCESS>` | For a run's thread (supervised by default). One of `full`, `supervised`. |
+| `--max-running <MAX_RUNNING>` | Runs at once; firings past it are skipped (1 by default). |
+
+## anastroctl trigger enable
+
+```sh
+anastroctl trigger enable [OPTIONS] <TRIGGER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TRIGGER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger disable
+
+```sh
+anastroctl trigger disable [OPTIONS] <TRIGGER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TRIGGER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger run
+
+Fire it now, with a test body for a webhook (JSON, or @file).
+
+```sh
+anastroctl trigger run [OPTIONS] <TRIGGER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TRIGGER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--body <BODY>` |  |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger runs
+
+Its runs of the last 30 days.
+
+```sh
+anastroctl trigger runs [OPTIONS] <TRIGGER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TRIGGER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger secret
+
+Give a webhook trigger a new secret, shown once.
+
+```sh
+anastroctl trigger secret [OPTIONS] <TRIGGER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TRIGGER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
+
+## anastroctl trigger rm
+
+```sh
+anastroctl trigger rm [OPTIONS] <TRIGGER>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TRIGGER>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--json` | Print the API's answer as JSON. |
 
 ## anastroctl machine
 
@@ -813,8 +1851,10 @@ anastroctl project [OPTIONS] <COMMAND>
 | [`set`](#anastroctl-project-set) | A project's settings; with flags, change them. |
 | [`member`](#anastroctl-project-member) | A project's members. |
 | [`repo`](#anastroctl-project-repo) | The GitHub repositories a project uses. |
+| [`linear-team`](#anastroctl-project-linear-team) | The Linear teams a project's boards take issues from. |
 | [`secret`](#anastroctl-project-secret) | A project's secrets from 1Password: bindings, approvals and agents' saves. |
 | [`notes`](#anastroctl-project-notes) | A project's shared notes. |
+| [`boards`](#anastroctl-project-boards) | Turn the project's boards on or off (docs/boards.md), or say which they are. Owners turn them on; they're off by default. |
 
 ## anastroctl project machine-defaults
 
@@ -1056,6 +2096,84 @@ anastroctl project repo remove [OPTIONS] <REPO>
 | --- | --- |
 | `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
 
+## anastroctl project linear-team
+
+The Linear teams a project's boards take issues from.
+
+```sh
+anastroctl project linear-team [OPTIONS] [COMMAND]
+```
+
+| Command | Description |
+| --- | --- |
+| [`list`](#anastroctl-project-linear-team-list) | The project's Linear teams (the default). |
+| [`add`](#anastroctl-project-linear-team-add) | Add a team (its key or ID) of one of the org's workspaces. Project owners. |
+| [`rm`](#anastroctl-project-linear-team-rm) |  |
+| [`states`](#anastroctl-project-linear-team-states) | A team's workflow states. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project linear-team list
+
+The project's Linear teams (the default).
+
+```sh
+anastroctl project linear-team list [OPTIONS]
+```
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project linear-team add
+
+Add a team (its key or ID) of one of the org's workspaces. Project owners.
+
+```sh
+anastroctl project linear-team add [OPTIONS] <TEAM>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TEAM>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+| `--workspace <WORKSPACE>` | Its workspace, by name or ID; the only one by default. |
+
+## anastroctl project linear-team rm
+
+```sh
+anastroctl project linear-team rm [OPTIONS] <TEAM>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TEAM>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project linear-team states
+
+A team's workflow states.
+
+```sh
+anastroctl project linear-team states [OPTIONS] <TEAM>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<TEAM>` |  |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
 ## anastroctl project secret
 
 A project's secrets from 1Password: bindings, approvals and agents' saves.
@@ -1244,6 +2362,22 @@ anastroctl project notes agents [OPTIONS] <TO>
 | Argument | Description |
 | --- | --- |
 | `<TO>` | One of `on`, `off`. |
+
+| Option | Description |
+| --- | --- |
+| `-p, --project <PROJECT>` | The project, by name or ID (default: the context's project). Env: `ANASTRO_PROJECT`. |
+
+## anastroctl project boards
+
+Turn the project's boards on or off (docs/boards.md), or say which they are. Owners turn them on; they're off by default.
+
+```sh
+anastroctl project boards [OPTIONS] [TO]
+```
+
+| Argument | Description |
+| --- | --- |
+| `[TO]` | One of `on`, `off`. |
 
 | Option | Description |
 | --- | --- |
@@ -2066,43 +3200,56 @@ anastroctl inference proxy [OPTIONS]
 | `--listen <LISTEN>` | Default: `127.0.0.1:4141`. |
 | `--credential-file <CREDENTIAL_FILE>` | Write the one-run API credential here (default: a private temporary file). |
 
-## anastroctl github
+## anastroctl apps
+
+Apps connected to other services: GitHub and Linear.
+
+```sh
+anastroctl apps [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`github`](#anastroctl-apps-github) | The cluster's GitHub App, its installations, and your linked account. |
+| [`linear`](#anastroctl-apps-linear) | The org's Linear workspaces, connected through their Linear apps. |
+
+## anastroctl apps github
 
 The cluster's GitHub App, its installations, and your linked account.
 
 ```sh
-anastroctl github [OPTIONS] <COMMAND>
+anastroctl apps github [OPTIONS] <COMMAND>
 ```
 
 | Command | Description |
 | --- | --- |
-| [`app`](#anastroctl-github-app) | The cluster's GitHub App (cluster admins). |
-| [`installation`](#anastroctl-github-installation) | The app's installations on GitHub accounts, linked to the org. |
-| [`account`](#anastroctl-github-account) | Your linked GitHub account, and the email your commits use. |
+| [`setup`](#anastroctl-apps-github-setup) | The cluster's GitHub App (cluster admins). |
+| [`installation`](#anastroctl-apps-github-installation) | The app's installations on GitHub accounts, linked to the org. |
+| [`account`](#anastroctl-apps-github-account) | Your linked GitHub account, and the email your commits use. |
 
-## anastroctl github app
+## anastroctl apps github setup
 
 The cluster's GitHub App (cluster admins).
 
 ```sh
-anastroctl github app [OPTIONS] <COMMAND>
+anastroctl apps github setup [OPTIONS] <COMMAND>
 ```
 
 | Command | Description |
 | --- | --- |
-| [`create`](#anastroctl-github-app-create) | Register the app with GitHub's manifest flow. |
-| [`import`](#anastroctl-github-app-import) | Register an app made by hand. |
-| [`status`](#anastroctl-github-app-status) | The app, its bot, and whether webhooks are on. |
-| [`remove`](#anastroctl-github-app-remove) | Forget the app, after deleting it on GitHub or to make another. |
+| [`create`](#anastroctl-apps-github-setup-create) | Register the app with GitHub's manifest flow. |
+| [`import`](#anastroctl-apps-github-setup-import) | Register an app made by hand. |
+| [`status`](#anastroctl-apps-github-setup-status) | The app, its bot, and whether webhooks are on. |
+| [`remove`](#anastroctl-apps-github-setup-remove) | Forget the app, after deleting it on GitHub or to make another. |
 
-## anastroctl github app create
+## anastroctl apps github setup create
 
 Register the app with GitHub's manifest flow.
 
 Opens a page on this machine that posts the manifest to GitHub, and finishes when GitHub sends the browser back.
 
 ```sh
-anastroctl github app create [OPTIONS]
+anastroctl apps github setup create [OPTIONS]
 ```
 
 | Option | Description |
@@ -2112,12 +3259,12 @@ anastroctl github app create [OPTIONS]
 | `--administration` | Ask for administration: write, for branch rulesets. |
 | `--public` | Let other GitHub accounts install it, such as your organizations when the app is yours. |
 
-## anastroctl github app import
+## anastroctl apps github setup import
 
 Register an app made by hand.
 
 ```sh
-anastroctl github app import [OPTIONS] --app-id <APP_ID> --private-key <PRIVATE_KEY>
+anastroctl apps github setup import [OPTIONS] --app-id <APP_ID> --private-key <PRIVATE_KEY>
 ```
 
 | Option | Description |
@@ -2128,129 +3275,129 @@ anastroctl github app import [OPTIONS] --app-id <APP_ID> --private-key <PRIVATE_
 | `--client-secret <CLIENT_SECRET>` | Files holding the client and webhook secrets. |
 | `--webhook-secret <WEBHOOK_SECRET>` |  |
 
-## anastroctl github app status
+## anastroctl apps github setup status
 
 The app, its bot, and whether webhooks are on.
 
 ```sh
-anastroctl github app status [OPTIONS]
+anastroctl apps github setup status [OPTIONS]
 ```
 
-## anastroctl github app remove
+## anastroctl apps github setup remove
 
 Forget the app, after deleting it on GitHub or to make another.
 
 Its installations, the repositories projects have through them, linked accounts and minted tokens go with it.
 
 ```sh
-anastroctl github app remove [OPTIONS]
+anastroctl apps github setup remove [OPTIONS]
 ```
 
 | Option | Description |
 | --- | --- |
 | `--yes` |  |
 
-## anastroctl github installation
+## anastroctl apps github installation
 
 The app's installations on GitHub accounts, linked to the org.
 
 ```sh
-anastroctl github installation [OPTIONS] <COMMAND>
+anastroctl apps github installation [OPTIONS] <COMMAND>
 ```
 
 | Command | Description |
 | --- | --- |
-| [`list`](#anastroctl-github-installation-list) | The org's installations; with --all, every installation of the app. |
-| [`add`](#anastroctl-github-installation-add) | Install the app on a GitHub account for this org. |
-| [`link`](#anastroctl-github-installation-link) | Link an installation to the org by its ID (cluster admins). |
-| [`unlink`](#anastroctl-github-installation-unlink) | Unlink an installation: the org's projects lose its repositories. |
+| [`list`](#anastroctl-apps-github-installation-list) | The org's installations; with --all, every installation of the app. |
+| [`add`](#anastroctl-apps-github-installation-add) | Install the app on a GitHub account for this org. |
+| [`link`](#anastroctl-apps-github-installation-link) | Link an installation to the org by its ID (cluster admins). |
+| [`unlink`](#anastroctl-apps-github-installation-unlink) | Unlink an installation: the org's projects lose its repositories. |
 
-## anastroctl github installation list
+## anastroctl apps github installation list
 
 The org's installations; with --all, every installation of the app.
 
 ```sh
-anastroctl github installation list [OPTIONS]
+anastroctl apps github installation list [OPTIONS]
 ```
 
 | Option | Description |
 | --- | --- |
 | `--all` |  |
 
-## anastroctl github installation add
+## anastroctl apps github installation add
 
 Install the app on a GitHub account for this org.
 
 Opens the link, and links the installation once GitHub has it, vouched for by your linked GitHub account.
 
 ```sh
-anastroctl github installation add [OPTIONS]
+anastroctl apps github installation add [OPTIONS]
 ```
 
-## anastroctl github installation link
+## anastroctl apps github installation link
 
 Link an installation to the org by its ID (cluster admins).
 
 ```sh
-anastroctl github installation link [OPTIONS] <INSTALLATION>
+anastroctl apps github installation link [OPTIONS] <INSTALLATION>
 ```
 
 | Argument | Description |
 | --- | --- |
 | `<INSTALLATION>` |  |
 
-## anastroctl github installation unlink
+## anastroctl apps github installation unlink
 
 Unlink an installation: the org's projects lose its repositories.
 
 ```sh
-anastroctl github installation unlink [OPTIONS] <INSTALLATION>
+anastroctl apps github installation unlink [OPTIONS] <INSTALLATION>
 ```
 
 | Argument | Description |
 | --- | --- |
 | `<INSTALLATION>` |  |
 
-## anastroctl github account
+## anastroctl apps github account
 
 Your linked GitHub account, and the email your commits use.
 
 ```sh
-anastroctl github account [OPTIONS] <COMMAND>
+anastroctl apps github account [OPTIONS] <COMMAND>
 ```
 
 | Command | Description |
 | --- | --- |
-| [`link`](#anastroctl-github-account-link) | Link your GitHub account through the app, in a browser on this machine. |
-| [`status`](#anastroctl-github-account-status) | The linked account, and the name and email commits use. |
-| [`email`](#anastroctl-github-account-email) | The emails commits can use, the current one marked. |
-| [`name`](#anastroctl-github-account-name) | The name commits use. |
-| [`unlink`](#anastroctl-github-account-unlink) | Unlink your GitHub account. |
+| [`link`](#anastroctl-apps-github-account-link) | Link your GitHub account through the app, in a browser on this machine. |
+| [`status`](#anastroctl-apps-github-account-status) | The linked account, and the name and email commits use. |
+| [`email`](#anastroctl-apps-github-account-email) | The emails commits can use, the current one marked. |
+| [`name`](#anastroctl-apps-github-account-name) | The name commits use. |
+| [`unlink`](#anastroctl-apps-github-account-unlink) | Unlink your GitHub account. |
 
-## anastroctl github account link
+## anastroctl apps github account link
 
 Link your GitHub account through the app, in a browser on this machine.
 
 ```sh
-anastroctl github account link [OPTIONS]
+anastroctl apps github account link [OPTIONS]
 ```
 
-## anastroctl github account status
+## anastroctl apps github account status
 
 The linked account, and the name and email commits use.
 
 ```sh
-anastroctl github account status [OPTIONS]
+anastroctl apps github account status [OPTIONS]
 ```
 
-## anastroctl github account email
+## anastroctl apps github account email
 
 The emails commits can use, the current one marked.
 
 With an address, use it (one of your verified GitHub emails).
 
 ```sh
-anastroctl github account email [OPTIONS] [ADDRESS]
+anastroctl apps github account email [OPTIONS] [ADDRESS]
 ```
 
 | Argument | Description |
@@ -2261,14 +3408,14 @@ anastroctl github account email [OPTIONS] [ADDRESS]
 | --- | --- |
 | `--noreply` | Go back to the account's no-reply address. |
 
-## anastroctl github account name
+## anastroctl apps github account name
 
 The name commits use.
 
 With a name, use it instead of your GitHub profile's.
 
 ```sh
-anastroctl github account name [OPTIONS] [NAME]
+anastroctl apps github account name [OPTIONS] [NAME]
 ```
 
 | Argument | Description |
@@ -2279,13 +3426,89 @@ anastroctl github account name [OPTIONS] [NAME]
 | --- | --- |
 | `--profile` | Go back to your GitHub profile's name. |
 
-## anastroctl github account unlink
+## anastroctl apps github account unlink
 
 Unlink your GitHub account.
 
 ```sh
-anastroctl github account unlink [OPTIONS]
+anastroctl apps github account unlink [OPTIONS]
 ```
+
+## anastroctl apps linear
+
+The org's Linear workspaces, connected through their Linear apps.
+
+```sh
+anastroctl apps linear [OPTIONS] <COMMAND>
+```
+
+| Command | Description |
+| --- | --- |
+| [`connect`](#anastroctl-apps-linear-connect) | Connect a workspace through a Linear OAuth app made for it, with client credentials turned on. Org admins. |
+| [`status`](#anastroctl-apps-linear-status) | The org's workspaces, and how their changes reach the cluster. |
+| [`teams`](#anastroctl-apps-linear-teams) | A workspace's teams, to add to projects. |
+| [`webhook-secret`](#anastroctl-apps-linear-webhook-secret) | A webhook added in Linear by hand: its signing secret (asked for). |
+| [`disconnect`](#anastroctl-apps-linear-disconnect) | Disconnect a workspace; its cards and sources stay, and stop syncing. |
+
+## anastroctl apps linear connect
+
+Connect a workspace through a Linear OAuth app made for it, with client credentials turned on. Org admins.
+
+```sh
+anastroctl apps linear connect [OPTIONS] <CLIENT_ID>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<CLIENT_ID>` |  |
+
+| Option | Description |
+| --- | --- |
+| `--client-secret <CLIENT_SECRET>` | Its client secret; asked for without it. Env: `ANASTRO_LINEAR_CLIENT_SECRET`. |
+
+## anastroctl apps linear status
+
+The org's workspaces, and how their changes reach the cluster.
+
+```sh
+anastroctl apps linear status [OPTIONS]
+```
+
+## anastroctl apps linear teams
+
+A workspace's teams, to add to projects.
+
+```sh
+anastroctl apps linear teams [OPTIONS] <WORKSPACE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<WORKSPACE>` |  |
+
+## anastroctl apps linear webhook-secret
+
+A webhook added in Linear by hand: its signing secret (asked for).
+
+```sh
+anastroctl apps linear webhook-secret [OPTIONS] <WORKSPACE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<WORKSPACE>` |  |
+
+## anastroctl apps linear disconnect
+
+Disconnect a workspace; its cards and sources stay, and stop syncing.
+
+```sh
+anastroctl apps linear disconnect [OPTIONS] <WORKSPACE>
+```
+
+| Argument | Description |
+| --- | --- |
+| `<WORKSPACE>` |  |
 
 ## anastroctl mcp
 

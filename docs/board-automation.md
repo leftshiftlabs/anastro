@@ -692,7 +692,7 @@ does, sources and comments on its repositories say they're waiting for it.
 Status: built. `crates/api/src/cluster/integrations/linear.rs`,
 `crates/integrations/src/linear.rs` (and a fake Linear for tests),
 `crates/db/src/linear.rs`, migration `0113_linear.sql`, Settings → Linear,
-the project's Linear teams in its settings, and `anastroctl linear` and
+the project's Linear teams in its settings, and `anastroctl apps linear` and
 `anastroctl project linear-team`.
 
 An org owner or admin connects a Linear workspace at Settings → Linear.
@@ -723,7 +723,7 @@ for Issues, and takes the signing secret Linear gives it
 - Connecting and disconnecting are the `org.linear_connected` and
   `org.linear_disconnected` audit events. Disconnecting removes the app's
   webhook and the projects' teams of the workspace; cards and sources stay.
-- `anastroctl linear connect | status | teams | webhook-secret | disconnect`,
+- `anastroctl apps linear connect | status | teams | webhook-secret | disconnect`,
   and `anastroctl project linear-team list | add | rm | states`.
 
 ## 11. Storage

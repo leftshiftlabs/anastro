@@ -5282,7 +5282,7 @@
         "tags": [
           "integrations"
         ],
-        "summary": "GitHub's setup redirect after an install, carrying the state the install\nstarted with: that state says which org it's for, and the installing\nuser's GitHub account must reach the installation the redirect names.\nWithout a linked account the state keeps, for `anastroctl github\ninstallation add` once they've linked one.",
+        "summary": "GitHub's setup redirect after an install, carrying the state the install\nstarted with: that state says which org it's for, and the installing\nuser's GitHub account must reach the installation the redirect names.\nWithout a linked account the state keeps, for `anastroctl apps github\ninstallation add` once they've linked one.",
         "operationId": "github_setup",
         "parameters": [
           {

@@ -11,7 +11,7 @@ at a time, minted when git asks and gone within the hour. No long-lived GitHub c
 a machine.
 
 The app and its installations are in the web UI under **Settings → GitHub**, and each project's
-repositories are in its own settings; both are also in `anastroctl github` and `anastroctl project repo`.
+repositories are in its own settings; both are also in `anastroctl apps github` and `anastroctl project repo`.
 
 ## Register the app
 
@@ -21,19 +21,19 @@ Name it, optionally pick the GitHub organization that owns it, confirm on GitHub
 back with the app registered. From a terminal:
 
 ```sh
-anastroctl github app create [--github-org acme] [--administration]
-anastroctl github app status
+anastroctl apps github setup create [--github-org acme] [--administration]
+anastroctl apps github setup status
 ```
 
 An app you made by hand on GitHub works too: **Use an existing app** (or
-`anastroctl github app import`) takes its ID and private key, and for account links and webhooks
+`anastroctl apps github setup import`) takes its ID and private key, and for account links and webhooks
 its client ID, client secret and webhook secret. Give it the callback URL the dialog shows.
 
 To replace an app, including one you already deleted on GitHub, a cluster admin clicks **Remove**
 beside the app in **Settings → GitHub**, or runs:
 
 ```sh
-anastroctl github app remove --yes
+anastroctl apps github setup remove --yes
 ```
 
 This clears the app from Anastro, including its installations, project repository connections,
@@ -48,21 +48,21 @@ or account and its repositories, and GitHub sends them back with the installatio
 org. Or from a terminal:
 
 ```sh
-anastroctl github installation add
+anastroctl apps github installation add
 ```
 
 It prints the app's install link. On GitHub, pick the organization or account and the repositories;
 GitHub then sends you back and the installation is linked to your org.
 
 ```sh
-anastroctl github installation list         # the org's installations
-anastroctl github installation unlink <installation> # the org's projects lose its repositories
+anastroctl apps github installation list         # the org's installations
+anastroctl apps github installation unlink <installation> # the org's projects lose its repositories
 ```
 
 GitHub sends you back to the cluster's public address, or to the web UI when the app was created
 from it. When it can't (no public address, and the app was made with `anastroctl`), a cluster admin
 links the installation: **Settings → GitHub** lists installations no org has, each with a
-**Link to** button, or `anastroctl github installation link <installation>`.
+**Link to** button, or `anastroctl apps github installation link <installation>`.
 
 ## Give a project its repositories
 
@@ -110,19 +110,19 @@ process environment and acts as the app. It does not save login credentials to t
 Linking is optional but recommended. **Link GitHub account** in **Settings → Account**, or:
 
 ```sh
-anastroctl github account link      # opens GitHub in a browser on this computer
-anastroctl github account status    # the linked account and the name and email commits use
-anastroctl github account email     # the emails commits can use, the current one marked
-anastroctl github account email you@example.com   # use one of your verified GitHub emails
-anastroctl github account email --noreply         # back to the no-reply address
-anastroctl github account name "Your Name"        # a commit name other than your GitHub profile's
-anastroctl github account name --profile          # back to your GitHub profile's name
-anastroctl github account unlink
+anastroctl apps github account link      # opens GitHub in a browser on this computer
+anastroctl apps github account status    # the linked account and the name and email commits use
+anastroctl apps github account email     # the emails commits can use, the current one marked
+anastroctl apps github account email you@example.com   # use one of your verified GitHub emails
+anastroctl apps github account email --noreply         # back to the no-reply address
+anastroctl apps github account name "Your Name"        # a commit name other than your GitHub profile's
+anastroctl apps github account name --profile          # back to your GitHub profile's name
+anastroctl apps github account unlink
 ```
 
 With your account linked, commits from your threads' machines carry your GitHub name, or one you
 choose, and its no-reply email, or one of your verified GitHub emails if you pick one (in
-**Settings → Account**, or with `github account name` and `github account email`). Verified
+**Settings → Account**, or with `anastroctl apps github account name` and `anastroctl apps github account email`). Verified
 commits are made by GitHub as your account, so they show your GitHub profile instead. Pull
 request actions from the UI are done as you, with your own GitHub permissions. If
 your operator turned on checking each person's own access, machines acting for you get only what
@@ -193,7 +193,7 @@ Signed GitHub webhooks refresh open PR panels. They arrive on the
 [Cloudflare Tunnel](/operate/networking/#cloudflare-tunnel)'s hooks hostname, which the app
 created with the tunnel on registers for webhooks; without them, panels refresh once per minute.
 With the tunnel on, linking your GitHub account also comes back through that hostname, from any
-browser: `anastroctl github account link` and the apps pick the result up over iroh.
+browser: `anastroctl apps github account link` and the apps pick the result up over iroh.
 Existing GitHub Apps must also subscribe to pull request reviews, pull request review comments,
 and issue comments in their webhook settings to refresh conversations as those events arrive.
 In **Code**, select a line in the gutter and choose **Post on GitHub**. Replies are available in

@@ -282,7 +282,7 @@ impl Integrations {
         self.try_app(db).await?.ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
-                "this cluster has no GitHub App yet: `anastroctl github app create`",
+                "this cluster has no GitHub App yet: `anastroctl apps github setup create`",
             )
         })
     }

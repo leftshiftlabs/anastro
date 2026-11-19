@@ -1,4 +1,4 @@
-//! `anastroctl linear`: the org's Linear workspaces, each connected through
+//! `anastroctl apps linear`: the org's Linear workspaces, each connected through
 //! a Linear app of its own; and `anastroctl project linear-team`: the teams
 //! a project uses.
 
@@ -66,7 +66,7 @@ async fn workspace(
     match key {
         None if list.len() == 1 => Ok(list.into_iter().next().unwrap()),
         None if list.is_empty() => {
-            bail!("the org has no Linear workspace: `anastroctl linear connect`")
+            bail!("the org has no Linear workspace: `anastroctl apps linear connect`")
         }
         None => bail!("which workspace? Pass --workspace"),
         Some(k) => list
@@ -109,7 +109,7 @@ pub async fn run(session: &Session, flag: Option<&str>, cmd: LinearCmd) -> anyho
         LinearCmd::Status => {
             let list = workspaces(session, o.id).await?;
             if list.is_empty() {
-                println!("no Linear workspaces: `anastroctl linear connect CLIENT_ID`");
+                println!("no Linear workspaces: `anastroctl apps linear connect CLIENT_ID`");
             }
             for w in &list {
                 print_workspace(w);
@@ -154,7 +154,7 @@ fn print_workspace(w: &LinearWorkspace) {
         LinearWebhook::Manual => "webhook added by hand".to_owned(),
         LinearWebhook::None => match &w.webhook_url {
             Some(u) => format!(
-                "no webhook: polled; add one in Linear for Issues at {u}, then `anastroctl linear webhook-secret {}`",
+                "no webhook: polled; add one in Linear for Issues at {u}, then `anastroctl apps linear webhook-secret {}`",
                 w.url_key
             ),
             None => "no webhook: polled".to_owned(),

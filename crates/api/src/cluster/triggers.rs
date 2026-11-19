@@ -181,7 +181,7 @@ async fn check(
         TriggerOn::Github { event, repo, .. } => {
             if state.integrations.is_none() {
                 return Err(conflict(
-                    "GitHub triggers need the GitHub App (`anastroctl github app create`)",
+                    "GitHub triggers need the GitHub App (`anastroctl apps github setup create`)",
                 ));
             }
             if *event == GithubEvent::Push && !webhooks {

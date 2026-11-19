@@ -2570,7 +2570,7 @@ async fn github_requests_are_checked_against_github(pool: PgPool) {
     let body = body.to_string();
     assert!(!body.contains("db-7"), "{body}");
     assert!(
-        body.contains("anastroctl github installation add"),
+        body.contains("anastroctl apps github installation add"),
         "{body}"
     );
 }

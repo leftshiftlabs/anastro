@@ -1640,7 +1640,7 @@ export interface paths {
          * GitHub's setup redirect after an install, carrying the state the install
          *     started with: that state says which org it's for, and the installing
          *     user's GitHub account must reach the installation the redirect names.
-         *     Without a linked account the state keeps, for `anastroctl github
+         *     Without a linked account the state keeps, for `anastroctl apps github
          *     installation add` once they've linked one.
          */
         get: operations["github_setup"];
