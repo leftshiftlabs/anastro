@@ -135,7 +135,11 @@ const reasons: Record<string, string> = {
   turn_limit: "The run reached its turn limit.",
 };
 
-/** A run failure's reason code, with the model's own error when there is one. */
+/**
+ * A run failure's reason code, for the banner over the chat. The model's raw
+ * error is left to the conversation's error row and the banner's tooltip,
+ * except where it says what to do (no account, a limit, the provider).
+ */
 export function runFailureText(reason: string, error?: string): string {
   if (error && isNoAccount(error)) return "No model provider is linked to this org, so the agent can't answer.";
   if (error && isNoServingAccount(error)) return `None of this org's model accounts can serve this request (${error}).`;
@@ -143,8 +147,7 @@ export function runFailureText(reason: string, error?: string): string {
   if (limit) return usageLimitText(limit, upcoming);
   const provider = error ? providerFailure(error) : null;
   if (provider) return `${providerFailureText(provider)}${provider.detail ? ` ${provider.detail}` : ""}`;
-  const why = reasons[reason] ?? `The last run ended without an answer: ${reason}`;
-  return error ? `${why} ${error}` : why;
+  return reasons[reason] ?? `The last run ended without an answer: ${reason}`;
 }
 
 /** "The model provider answered 503 Service Unavailable. That's trouble on the provider's side, not in Anastro." */

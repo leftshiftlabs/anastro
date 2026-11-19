@@ -61,3 +61,8 @@ test("the gateway's own refusals aren't the provider's", () => {
   expect(providerFailure("Connection error.")).toBeNull();
   expect(modelErrorText("Connection error.")).toBe("Connection error.");
 });
+
+test("a run failure's banner gives the reason, not the provider's raw error", () => {
+  const raw = "API Error: 400 messages.1.content.0.cache_control.ttl: a ttl='1h' cache_control block must not come after a ttl='5m' cache_control block.";
+  expect(runFailureText("model_error", raw)).toBe("The model call failed.");
+});
