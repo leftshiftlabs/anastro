@@ -401,14 +401,7 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 const BOOT_COUNT_VAR: &str =
     "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
-/// `IMAGE_VERSION` from os-release.
-pub(super) fn image_version() -> Option<String> {
-    std::fs::read_to_string("/etc/os-release")
-        .ok()?
-        .lines()
-        .find_map(|l| l.strip_prefix("IMAGE_VERSION="))
-        .map(|v| v.trim_matches('"').to_owned())
-}
+pub(super) use anastro_hardware::image_version;
 
 #[cfg(test)]
 mod tests {

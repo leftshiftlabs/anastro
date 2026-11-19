@@ -47,6 +47,9 @@ pub struct Health {
 pub struct VersionInfo {
     pub version: String,
     pub git_sha: Option<String>,
+    /// The OS release of the node that answered, if it runs an image.
+    #[serde(default)]
+    pub image_version: Option<String>,
     /// What the cluster's API offers its own clients (`anastroctl ui`, the
     /// apps): raised when they come to need something an older cluster
     /// lacks, so one can say so rather than fail later. A cluster that
@@ -261,6 +264,12 @@ pub struct NodeInfo {
     pub endpoint_id: String,
     #[serde(with = "time::serde::rfc3339")]
     pub registered_at: OffsetDateTime,
+    /// The OS release it runs, from its last hardware report.
+    #[serde(default)]
+    pub image_version: Option<String>,
+    /// The Anastro commit it runs, from its last hardware report.
+    #[serde(default)]
+    pub git_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

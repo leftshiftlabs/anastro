@@ -820,7 +820,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Registered control-plane nodes and their endpoint IDs. */
+        /**
+         * Registered control-plane nodes, their endpoint IDs, and the release
+         *     each last reported running.
+         */
         get: operations["list_nodes"];
         put?: never;
         post?: never;
@@ -5618,7 +5621,11 @@ export interface components {
             facts: components["schemas"]["HardwareFacts"];
             /** @description What identifies this hardware: CPU, memory modules and disks. */
             fingerprint: string;
+            /** @description The Anastro commit the reporting service was built from. */
+            git_sha?: string | null;
             health: components["schemas"]["HardwareHealth"];
+            /** @description The OS release the node runs (`IMAGE_VERSION`), if it's an image. */
+            image_version?: string | null;
             node: string;
         };
         /** @enum {string} */
@@ -5630,9 +5637,13 @@ export interface components {
             cpu: string;
             /** @description One line per volume: `vm_disk: NVMe Samsung 990 PRO 2TB, 1.2 TiB free`. */
             disks: string[];
+            /** @description The Anastro commit the node runs, from its report. */
+            git_sha?: string | null;
             gpus?: string[];
             health: components["schemas"]["HardwareStatus"];
             health_reasons?: string[];
+            /** @description The OS release the node runs, from its report. */
+            image_version?: string | null;
             /** @description `64 GiB DDR5-5600 ECC`. */
             memory: string;
             /**
@@ -6374,6 +6385,10 @@ export interface components {
         };
         NodeInfo: {
             endpoint_id: string;
+            /** @description The Anastro commit it runs, from its last hardware report. */
+            git_sha?: string | null;
+            /** @description The OS release it runs, from its last hardware report. */
+            image_version?: string | null;
             name: string;
             /** Format: date-time */
             registered_at: string;
@@ -7935,6 +7950,8 @@ export interface components {
              */
             client_protocol?: number;
             git_sha?: string | null;
+            /** @description The OS release of the node that answered, if it runs an image. */
+            image_version?: string | null;
             version: string;
         };
         /** @enum {string} */

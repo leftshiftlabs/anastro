@@ -4,7 +4,7 @@
   makeWrapper,
   openssl,
   gitRev ? null,
-  web ? callPackage ./web.nix { },
+  web ? callPackage ./web.nix { inherit gitRev; },
 }:
 
 let

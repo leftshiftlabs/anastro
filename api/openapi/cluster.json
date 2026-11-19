@@ -2930,7 +2930,7 @@
         "tags": [
           "cluster"
         ],
-        "summary": "Registered control-plane nodes and their endpoint IDs.",
+        "summary": "Registered control-plane nodes, their endpoint IDs, and the release\neach last reported running.",
         "operationId": "list_nodes",
         "responses": {
           "200": {
@@ -19697,8 +19697,22 @@
             "type": "string",
             "description": "What identifies this hardware: CPU, memory modules and disks."
           },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Anastro commit the reporting service was built from."
+          },
           "health": {
             "$ref": "#/components/schemas/HardwareHealth"
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release the node runs (`IMAGE_VERSION`), if it's an image."
           },
           "node": {
             "type": "string"
@@ -19738,6 +19752,13 @@
             },
             "description": "One line per volume: `vm_disk: NVMe Samsung 990 PRO 2TB, 1.2 TiB free`."
           },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Anastro commit the node runs, from its report."
+          },
           "gpus": {
             "type": "array",
             "items": {
@@ -19752,6 +19773,13 @@
             "items": {
               "type": "string"
             }
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release the node runs, from its report."
           },
           "memory": {
             "type": "string",
@@ -21755,6 +21783,20 @@
         "properties": {
           "endpoint_id": {
             "type": "string"
+          },
+          "git_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Anastro commit it runs, from its last hardware report."
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release it runs, from its last hardware report."
           },
           "name": {
             "type": "string"
@@ -26269,6 +26311,13 @@
               "string",
               "null"
             ]
+          },
+          "image_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS release of the node that answered, if it runs an image."
           },
           "version": {
             "type": "string"

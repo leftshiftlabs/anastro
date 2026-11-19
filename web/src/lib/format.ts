@@ -55,6 +55,12 @@ export function fileSize(n: number): string {
   return `${+(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/** What a node or build runs: `Release 27 · efb90e2c`, either part alone, or `Unknown`. */
+export function release(image: string | null | undefined, sha: string | null | undefined): string {
+  const parts = [image && `Release ${image}`, sha?.slice(0, 8)].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "Unknown";
+}
+
 /** The first characters of an ID or snapshot, as people quote them. */
 export function short(id: string | null | undefined, n = 8): string {
   return id ? id.slice(0, n) : "—";

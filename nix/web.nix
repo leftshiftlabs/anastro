@@ -6,6 +6,8 @@
   pnpm_12,
   fetchPnpmDeps,
   pnpmConfigHook,
+  # The commit it's built from, which Settings → About shows (web/vite.config.ts).
+  gitRev ? null,
 }:
 
 let
@@ -53,6 +55,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     fetcherVersion = 5;
     hash = "sha256-YWEtwFzTaGFO1ocOwuDiOr6RX4k9AQ1ui8AoofLNww4=";
   };
+
+  env = lib.optionalAttrs (gitRev != null) { ANASTRO_GIT_SHA = gitRev; };
 
   nativeBuildInputs = [
     nodejs

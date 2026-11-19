@@ -1220,6 +1220,7 @@ mod tests {
         let v = |client_protocol, sha: Option<&str>| anastro_api_types::VersionInfo {
             version: "0.1.0".into(),
             git_sha: sha.map(Into::into),
+            image_version: None,
             client_protocol,
         };
         assert_eq!(too_old(&v(anastro_api_types::CLIENT_PROTOCOL, None)), None);

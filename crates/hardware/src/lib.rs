@@ -167,7 +167,18 @@ pub fn report(
         benchmark,
         benchmark_status: status,
         fingerprint,
+        image_version: image_version(),
+        git_sha: option_env!("ANASTRO_GIT_SHA").map(Into::into),
     }
+}
+
+/// `IMAGE_VERSION` from os-release: the OS release a node image runs.
+pub fn image_version() -> Option<String> {
+    std::fs::read_to_string("/etc/os-release")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("IMAGE_VERSION="))
+        .map(|v| v.trim_matches('"').to_owned())
 }
 
 /// A report without `machined`: a macOS worker's host agent, or a test.
@@ -352,6 +363,8 @@ pub fn summary(r: &HardwareReport, scores: BTreeMap<String, f64>) -> HardwareSum
         health_reasons: r.health.reasons.clone(),
         scores,
         benchmark_stale: r.benchmark_stale,
+        image_version: r.image_version.clone(),
+        git_sha: r.git_sha.clone(),
     }
 }
 

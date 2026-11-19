@@ -94,3 +94,11 @@ test("Usage: the period's tokens, by day and by model", async () => {
     expect(Date.now() - Date.parse(since)).toBeLessThan(8 * 86_400_000);
   });
 });
+
+test("About shows the cluster's release and this app's build commit", async () => {
+  fakeApi({ ...signedIn, "GET /v1/version": { version: "0.1.0", git_sha: "efb90e2c9844400664cbe2879d48659b76a2e8c4", image_version: "27", client_protocol: 1 } });
+  renderApp("/settings/about");
+  expect(await screen.findByRole("button", { name: "Copy version 0.1.0 · release 27 · efb90e2c9844" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /^Copy build / })).toBeInTheDocument();
+  expect(searchSettings("commit hash")[0]?.id).toBe("app-build");
+});

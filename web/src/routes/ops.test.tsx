@@ -48,6 +48,33 @@ test("lists workers with state, capacity and taints, and which control-plane nod
   expect(screen.getByTestId("node-cp2")).toHaveTextContent("Control plane only");
 });
 
+test("shows each node's release and names the nodes that differ", async () => {
+  const hardware = (image_version: string, git_sha: string) =>
+    ({ cpu: "", memory: "", disks: [], health: "ok", image_version, git_sha }) as Host["hardware"];
+  const at = (name: string, image_version: string, git_sha: string) => ({ ...node(name), image_version, git_sha });
+  fakeApi({
+    ...signedIn,
+    "GET /v1/hosts": [host({ hardware: hardware("27", "efb90e2c9844400664cbe2879d48659b76a2e8c4") })],
+    "GET /v1/cluster/nodes": [at("cp1", "27", "efb90e2c98"), at("cp2", "26", "1d0f7e926f")],
+  });
+  renderApp("/fleet");
+  expect(await screen.findByTestId("host-cp1")).toHaveTextContent("Release 27 · efb90e2c");
+  expect(await screen.findByTestId("node-cp2")).toHaveTextContent("Release 26 · 1d0f7e92");
+  expect(screen.getByTestId("fleet-release")).toHaveTextContent(
+    "Nodes run different versions: Release 27 · efb90e2c on cp1; Release 26 · 1d0f7e92 on cp2",
+  );
+});
+
+test("says when every node runs the same release", async () => {
+  fakeApi({
+    ...signedIn,
+    "GET /v1/hosts": [],
+    "GET /v1/cluster/nodes": [{ ...node("cp1"), image_version: "27", git_sha: "efb90e2c98" }, { ...node("cp2"), image_version: "27", git_sha: "efb90e2c98" }],
+  });
+  renderApp("/fleet");
+  expect(await screen.findByTestId("fleet-release")).toHaveTextContent("Every node runs Release 27 · efb90e2c");
+});
+
 test("a cluster with no workers says machines need the worker role", async () => {
   fakeApi({ ...signedIn, "GET /v1/hosts": [], "GET /v1/cluster/nodes": [node("cp1")] });
   renderApp("/fleet");
