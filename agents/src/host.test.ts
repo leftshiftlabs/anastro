@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Commands } from "./commands";
-import { HeldElsewhere, Host, type HostOptions, type ThreadState } from "./host";
+import { HeldElsewhere, Host, type HostEvent, type HostOptions, type ThreadState } from "./host";
 import { providerId } from "./models";
 import { FakeAnastrod } from "./testing/fake-anastrod";
 import { DATABASE_URL, type Scratch, scratchDatabase } from "./testing/pg";
@@ -77,6 +77,23 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     expect(await kinds(h, thread)).toEqual(["pi.user", "pi.assistant"]);
     const [status] = await db.sql<{ status: string }[]>`select status from pi.threads where thread_id = ${thread}`;
     expect(status!.status).toBe("idle");
+  });
+
+  it("leaves a thread's last activity alone when a restarted host opens it", async () => {
+    const thread = crypto.randomUUID();
+    const first = host(new FakeAnastrod(), new Map());
+    await first.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "hi" });
+    await settled(first, thread);
+    await first.stop();
+    const updated = async () =>
+      (await db.sql<{ updated_at: Date }[]>`select updated_at from pi.threads where thread_id = ${thread}`)[0]!.updated_at.getTime();
+    const before = await updated();
+    const second = host(new FakeAnastrod(), new Map());
+    const events: HostEvent[] = [];
+    const unsubscribe = await second.subscribe(thread, (e) => events.push(e));
+    unsubscribe();
+    expect(events.find((e) => e.type === "status")).toMatchObject({ data: { status: "idle" } });
+    expect(await updated()).toBe(before);
   });
 
   it("publishes interactive HTML and retains its document in the conversation log", async () => {

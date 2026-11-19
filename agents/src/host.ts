@@ -579,9 +579,13 @@ export class Host {
     if (this.statusWrites.get(thread) !== `${state.status}:${waitingOn}`) {
       this.statusWrites.set(thread, `${state.status}:${waitingOn}`);
       row.status = state.status;
+      // The cache above starts empty when this process does, so only a real
+      // change may touch `updated_at`: apid's lists show it as the thread's
+      // last activity.
       await this.opts.sql`
         update pi.threads set status = ${state.status}, waiting_on = ${waitingOn}, updated_at = now()
-        where thread_id = ${thread} and status <> 'archived'`;
+        where thread_id = ${thread} and status <> 'archived'
+          and (status, waiting_on) is distinct from (${state.status}::text, ${waitingOn}::text)`;
     }
     const queue = JSON.stringify(state.queued);
     if (this.queues.get(thread) !== queue) {
