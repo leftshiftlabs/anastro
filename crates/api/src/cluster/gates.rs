@@ -371,7 +371,11 @@ pub async fn decide(
             } else {
                 "pending"
             };
-            let c = db_boards::decide(db, card, user, reviewer, "approve", comment, next).await?;
+            let c = db_boards::decide(db, card, user, reviewer, "approve", comment, next)
+                .await?
+                .ok_or_else(|| {
+                    conflict("the card changed during review; reload it and try again")
+                })?;
             if next == "approved" {
                 advance(state, project, &c, &column, user).await;
             }
@@ -390,7 +394,8 @@ pub async fn decide(
                 comment,
                 "changes_requested",
             )
-            .await?;
+            .await?
+            .ok_or_else(|| conflict("the card changed during review; reload it and try again"))?;
             let by = match user {
                 Some(u) => db_boards::user_name(db, u)
                     .await?
@@ -505,7 +510,9 @@ pub async fn hold(
         return Ok(());
     }
     if let Pass::Rule(why) = pass {
-        db_boards::decide(db, card, None, None, "pull_request", why, "approved").await?;
+        db_boards::decide(db, card, None, None, "pull_request", why, "approved")
+            .await?
+            .ok_or_else(|| conflict("the card changed during review; reload it and try again"))?;
         return Ok(());
     }
     if let Pass::Force(by) = *pass {
@@ -518,7 +525,9 @@ pub async fn hold(
                 "only the project's owners force a card past a gate",
             ));
         }
-        db_boards::decide(db, card, Some(by), None, "force", "", "approved").await?;
+        db_boards::decide(db, card, Some(by), None, "force", "", "approved")
+            .await?
+            .ok_or_else(|| conflict("the card changed during review; reload it and try again"))?;
         return Ok(());
     }
     let waiting = review_bodies(state, Uuid::nil(), std::slice::from_ref(card))

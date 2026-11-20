@@ -1043,7 +1043,8 @@ pub async fn gate_ask(
     .await
 }
 
-/// Record a decision on a card in its round, and where its review stands now.
+/// Record a decision only while the card still matches the caller's snapshot.
+/// A stale decision returns `None` without recording a review or audit event.
 #[allow(clippy::too_many_arguments)]
 pub async fn decide(
     db: &Db,
@@ -1053,9 +1054,34 @@ pub async fn decide(
     decision: &str,
     comment: &str,
     review: &str,
-) -> Result<Card, sqlx::Error> {
+) -> Result<Option<Card>, sqlx::Error> {
     let mut conn = db.write().await?;
     let mut tx = conn.begin().await?;
+    let forced = if decision == "force" { user } else { None };
+    // Multiple control planes can observe the same stopped reviewer. Claim
+    // the decision before inserting it, and reject snapshots from an older
+    // column, round, or concurrent decision. PostgreSQL rechecks this predicate
+    // after waiting for another writer's row lock.
+    let out: Option<Card> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update boards.cards set review = $2, forced_by = coalesce($3, forced_by), \
+         reviewer_thread = case when $2 = 'agent' then reviewer_thread end, updated_at = now() \
+         where id = $1 and column_id = $4 and review_round = $5 and updated_at = $6 \
+           and review is not distinct from $7 and reviewer_thread is not distinct from $8 \
+         returning {CARD_COLUMNS}"
+    )))
+    .bind(card.id)
+    .bind(review)
+    .bind(forced)
+    .bind(card.column_id)
+    .bind(card.review_round)
+    .bind(card.updated_at)
+    .bind(&card.review)
+    .bind(card.reviewer_thread)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(out) = out else {
+        return Ok(None);
+    };
     sqlx::query(
         "insert into boards.card_reviews (card_id, column_id, round, user_id, reviewer_thread, decision, comment) \
          values ($1, $2, $3, $4, $5, $6, $7)",
@@ -1069,7 +1095,6 @@ pub async fn decide(
     .bind(comment)
     .execute(&mut *tx)
     .await?;
-    let forced = if decision == "force" { user } else { None };
     if forced.is_some() {
         let (project, org): (Uuid, Uuid) = sqlx::query_as(
             "select b.project_id, p.org_id from boards.boards b join auth.projects p on p.id = b.project_id where b.id = $1",
@@ -1085,18 +1110,8 @@ pub async fn decide(
         )
         .await?;
     }
-    let out: Card = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "update boards.cards set review = $2, forced_by = coalesce($3, forced_by), \
-         reviewer_thread = case when $2 = 'agent' then reviewer_thread end, updated_at = now() \
-         where id = $1 returning {CARD_COLUMNS}"
-    )))
-    .bind(card.id)
-    .bind(review)
-    .bind(forced)
-    .fetch_one(&mut *tx)
-    .await?;
     tx.commit().await?;
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Cards an agent reviewer is reviewing for, by its thread.
