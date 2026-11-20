@@ -12,6 +12,7 @@ import stack, { anastroctl, sql } from "./stack.ts";
 const model = process.env.E2E_LIVE_MODEL ?? "gpt-5.5";
 const requests: string[] = [];
 const modes: string[] = [];
+let providerError: unknown;
 const provider = createServer(async (req, res) => {
   try {
     if (req.url === "/models") {
@@ -26,14 +27,14 @@ const provider = createServer(async (req, res) => {
     const last = input.messages.filter((m: { role: string }) => m.role === "user").at(-1);
     const prompt = typeof last.content === "string" ? last.content : JSON.stringify(last.content);
     requests.push(prompt);
-    modes.push(sql("select plan_mode::text || ':' || access from pi.threads order by created_at desc limit 1"));
+    modes.push(sql("select plan_mode::text || ':' || access from pi.threads order by updated_at desc limit 1"));
     let answer = "WORKFLOW_OK";
     if (process.env.E2E_LIVE_PROXY) {
       // The personal Codex account takes Responses. This test adapter passes
       // only the synthetic stage prompt, without local tools or credentials.
       const upstream = await fetch(`${process.env.E2E_LIVE_PROXY}/responses`, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${readFileSync(process.env.E2E_LIVE_CREDENTIAL_FILE!, "utf8").trim()}` },
+        headers: { "content-type": "application/json", origin: new URL(process.env.E2E_LIVE_PROXY).origin, "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", authorization: `Bearer ${readFileSync(process.env.E2E_LIVE_CREDENTIAL_FILE!, "utf8").trim()}` },
         body: JSON.stringify({ model, input: [{ role: "user", content: prompt }], stream: false }),
       });
       const result = await upstream.json();
@@ -45,6 +46,7 @@ const provider = createServer(async (req, res) => {
     const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({ id: "workflow-smoke", object: "chat.completion.chunk", model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
     res.end(chunk({ role: "assistant", content: answer }, null) + chunk({}, "stop") + "data: [DONE]\n\n");
   } catch (error) {
+    providerError = error;
     res.writeHead(500, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: String(error) }));
   }
@@ -85,6 +87,7 @@ try {
   const until = async (what: string, check: () => Promise<boolean>) => {
     const end = Date.now() + 90_000;
     while (Date.now() < end) {
+      if (providerError) throw providerError;
       if (await check()) return;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
