@@ -25,6 +25,7 @@ export type ThreadInfo = {
   thread: string;
   project: string;
   access: "supervised" | "full";
+  plan_mode?: boolean;
   /** The assistant's threads go by its own rules (docs/assistant.md §6.3). */
   kind?: "thread" | "assistant_home" | "assistant_run";
 };
@@ -191,8 +192,11 @@ type Gate = {
  */
 export async function gate(deps: ToolDeps, info: ThreadInfo, api: ToolExecutionApi, context: Context, g: Gate) {
   if (info.kind === "assistant_home" || info.kind === "assistant_run") return assistantGate(deps, info, api, context, g);
-  if (info.access === "full") return undefined;
-  if (allowed(await deps.allowRules(info.project), g.tool, g.subject)) return undefined;
+  if (info.plan_mode && g.tool !== "bash") {
+    return g.readOnly ? undefined : text("Plan mode only permits read-only tools.", true);
+  }
+  if (!info.plan_mode && info.access === "full") return undefined;
+  if (!info.plan_mode && allowed(await deps.allowRules(info.project), g.tool, g.subject)) return undefined;
   const decision = await requestApproval(api, context, { tool: g.tool, summary: g.summary, args: g.args });
   if (decision.status === "approved") return undefined;
   const why = decision.reason !== undefined ? `\nThey sent this instead: ${decision.reason}` : "";

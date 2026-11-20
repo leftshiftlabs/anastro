@@ -527,6 +527,48 @@
               "$ref": "#/components/schemas/AgentsAttachment"
             }
           },
+          "workflow": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "cards": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "revision"
+                  ]
+                }
+              },
+              "plan_mode": {
+                "type": "boolean"
+              },
+              "access": {
+                "type": "string",
+                "enum": [
+                  "supervised",
+                  "full"
+                ]
+              },
+              "reset_context": {
+                "type": "boolean"
+              }
+            },
+            "description": "Board controls applied at this message's turn boundary"
+          },
           "compact": {
             "type": "boolean",
             "description": "Compact the context first; the message waits for the summary"

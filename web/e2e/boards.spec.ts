@@ -134,3 +134,37 @@ test("a trigger makes a card that its column's gate holds, until an owner forces
 
   expect(errors).toEqual([]);
 });
+
+test("workflow events persist through the editor and can be reset from the CLI", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await signIn(page);
+  const org = await post(page, "/v1/orgs", { name: "workflows" });
+  const project = await post(page, "/v1/projects", { org, name: "workflow-ui" });
+  ctl("project", "boards", "-p", project, "on");
+  ctl("board", "-p", project, "create", "Workflow");
+  const boards = JSON.parse(ctl("board", "-p", project, "list", "--json")) as { id: string }[];
+  await page.goto(at(page, `/projects/${project}/boards/${boards[0]!.id}`));
+  await page.getByRole("button", { name: "Review actions" }).click();
+  await page.getByRole("menuitem", { name: "Add step" }).click();
+  await page.getByRole("checkbox", { name: "Configure workflow events" }).check();
+  await page.getByRole("group", { name: "When a message is sent" }).getByRole("button", { name: "Add action" }).click();
+  await page.getByRole("combobox", { name: "When a message is sent action 1" }).selectOption("move_to_previous");
+  await page.getByRole("group", { name: "When a card leaves" }).getByRole("button", { name: "Add action" }).click();
+  await page.getByRole("button", { name: "Save step" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.reload();
+  await page.getByRole("button", { name: "Review actions" }).click();
+  await page.getByRole("menuitem", { name: "Edit step" }).click();
+  await expect(page.getByRole("checkbox", { name: "Configure workflow events" })).toBeChecked();
+  await expect(page.getByRole("combobox", { name: "When a message is sent action 1" })).toHaveValue("move_to_previous");
+  await expect(page.getByRole("combobox", { name: "When a card leaves action 1" })).toHaveValue("disable_plan_mode");
+  await page.screenshot({ path: "test-results/board-workflow-events.png" });
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  ctl("board", "-p", project, "column", "events", "Workflow", "Review", "--off");
+  await page.reload();
+  await page.getByRole("button", { name: "Review actions" }).click();
+  await page.getByRole("menuitem", { name: "Add step" }).click();
+  await expect(page.getByRole("checkbox", { name: "Configure workflow events" })).not.toBeChecked();
+  expect(errors).toEqual([]);
+});

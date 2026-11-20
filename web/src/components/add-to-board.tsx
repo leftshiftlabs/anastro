@@ -6,6 +6,7 @@ import { api, call, errorMessage } from "@/api/client";
 import { boardsQuery } from "@/api/queries";
 import type { Thread } from "@/api/types";
 import { registerSensitiveStateCleanup } from "@/lib/account-generation";
+import { startsOnEntry } from "@/lib/board";
 import { notify } from "./notices";
 import { openNewBoard } from "./new-board";
 import { Choice } from "./page";
@@ -63,7 +64,7 @@ function AddToBoardDialog({ thread, onClose }: { thread: Thread; onClose(): void
           <DialogHeader>
             <DialogTitle>Add to board</DialogTitle>
             <DialogDescription>
-              {into?.step ? `"${into.name}" has a step: the thread gets its prompt.` : "The thread goes on the board as a card, as it is."}
+              {startsOnEntry(into) ? `"${into?.name}" starts an agent turn.` : "The thread goes on the board as a card, as it is."}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel className="flex flex-col gap-3">

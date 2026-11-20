@@ -11,6 +11,7 @@ use anastro_api_types::boards::{
     AddCard, AddColumn, AddDependency, Advance, Board, BoardColumn, BoardDetail, BoardTemplate,
     Card, CardChanged, CardChecks, CardDependency, CardPullRequest, CardPullState, CreateBoard,
     NewColumn, RenameBoard, ReviewCard, Step, StepState, ThreadBoardCard, UpdateCard, UpdateColumn,
+    WorkflowAction, WorkflowEvents,
 };
 use anastro_api_types::threads::{CreateThread, SteerMode, ThreadAccess};
 use anastro_db::boards::{self as db_boards, Added, Changed, Created, Removed};
@@ -114,6 +115,7 @@ fn stored_step(s: Step) -> Result<db_boards::Step, ApiError> {
 
 fn new_column(c: NewColumn) -> Result<db_boards::NewColumn, ApiError> {
     Ok(db_boards::NewColumn {
+        events: c.events.map(stored_events).transpose()?,
         name: line("a column's name", &c.name, COLUMN_MAX)?,
         step: c.step.map(stored_step).transpose()?,
     })
@@ -131,10 +133,12 @@ and push. End with what you found and what you changed.";
 
 fn template(t: BoardTemplate) -> Vec<db_boards::NewColumn> {
     let plain = |name: &str| db_boards::NewColumn {
+        events: None,
         name: name.to_owned(),
         step: None,
     };
     let step = |name: &str, prompt: &str, advance: &str| db_boards::NewColumn {
+        events: None,
         name: name.to_owned(),
         step: Some(db_boards::Step {
             prompt: prompt.to_owned(),
@@ -159,6 +163,7 @@ fn template(t: BoardTemplate) -> Vec<db_boards::NewColumn> {
 
 fn column_body(c: &db_boards::Column) -> BoardColumn {
     BoardColumn {
+        events: events_of(c),
         id: c.id,
         name: c.name.clone(),
         position: c.position,
@@ -422,6 +427,7 @@ pub(super) async fn start_draft(
     user: Uuid,
 ) -> Result<(), ApiError> {
     let db = db(state)?;
+    let controlled = column.events.is_some() || db_boards::has_workflow(db, card.id).await?;
     let issue = anastro_db::sources::card_issues(db, &[card.id])
         .await?
         .pop();
@@ -431,11 +437,8 @@ pub(super) async fn start_draft(
         CreateThread {
             project,
             title: card.title.clone(),
-            message: Some(first_message(
-                card,
-                column.prompt.as_deref(),
-                issue.as_ref(),
-            )),
+            message: (!controlled)
+                .then(|| first_message(card, column.prompt.as_deref(), issue.as_ref())),
             attachments: vec![],
             model: column.model.clone(),
             effort: column.effort.as_deref().and_then(threads::effort),
@@ -455,10 +458,33 @@ pub(super) async fn start_draft(
     if !db_boards::set_thread(db, card.id, thread).await? {
         return Err(conflict("the card was started meanwhile"));
     }
-    if column.prompt.is_some() {
-        db_boards::step_running(db, card.id).await?;
+    if !controlled {
+        if column.prompt.is_some() {
+            db_boards::step_running(db, card.id).await?;
+        }
+        return Ok(());
     }
-    Ok(())
+    db_boards::step_sent(db, card.id).await?;
+    let result = threads::submit_board(
+        state,
+        thread,
+        Message {
+            text: first_message(card, column.prompt.as_deref(), issue.as_ref()),
+            attachments: None,
+            model: column.model.clone(),
+            effort: column.effort.as_deref().and_then(threads::effort),
+            fast: None,
+            compact: false,
+            request_id: Some(format!("board:start:{}", card.id)),
+            sent_by: format!("user:{user}"),
+        },
+        SteerMode::Queue,
+    )
+    .await;
+    if result.is_err() {
+        db_boards::clear_step(db, card.id).await?;
+    }
+    result.map(|_| ())
 }
 
 /// Run `column`'s step for a card that just entered it, as `user`.
@@ -469,19 +495,25 @@ pub(super) async fn run_step(
     column: &db_boards::Column,
     user: Uuid,
 ) -> Result<(), ApiError> {
-    let Some(prompt) = &column.prompt else {
-        return Ok(());
+    let prompt = match &column.prompt {
+        Some(prompt) => prompt.clone(),
+        None => {
+            let issue = anastro_db::sources::card_issues(db(state)?, &[card.id])
+                .await?
+                .pop();
+            first_message(card, None, issue.as_ref())
+        }
     };
     let Some(thread) = card.thread_id else {
         return start_draft(state, project, card, column, user).await;
     };
     let db = db(state)?;
     db_boards::step_sent(db, card.id).await?;
-    let sent = threads::submit(
+    let sent = threads::submit_board(
         state,
         thread,
         Message {
-            text: prompt.clone(),
+            text: prompt,
             attachments: None,
             model: column.model.clone(),
             effort: column.effort.as_deref().and_then(threads::effort),
@@ -517,6 +549,8 @@ pub(super) enum Pass {
     Force(Uuid),
     /// A pull request rule: its pull request merged or closed on GitHub.
     Rule(String),
+    /// A message supplies the new step's turn; do not also auto-start it.
+    Message,
 }
 
 /// The problem type of a move a card's dependencies hold.
@@ -576,7 +610,12 @@ pub(super) async fn move_to(
     let column = db_boards::column(db, card.board_id, to)
         .await?
         .ok_or_else(|| not_found("column"))?;
-    let err = entered(state, project, &moved, &column, user).await;
+    let err = if matches!(pass, Pass::Message) {
+        super::board_sources::linear_on_enter(state, project, &moved, &column);
+        None
+    } else {
+        entered(state, project, &moved, &column, user).await
+    };
     Ok((moved, err))
 }
 
@@ -590,7 +629,7 @@ pub(super) async fn entered(
     user: Uuid,
 ) -> Option<String> {
     super::board_sources::linear_on_enter(state, project, card, column);
-    if column.prompt.is_some() {
+    if auto_starts(column) {
         // A blocked card's step waits until what it depends on is done.
         let db = match db(state) {
             Ok(db) => db,
@@ -606,7 +645,18 @@ pub(super) async fn entered(
             Ok(false) => {}
             Err(e) => return Some(e.to_string()),
         }
-        return run_step(state, project, card, column, user)
+        let mut configured = column.clone();
+        if let Some(events) = events_of(column) {
+            for action in events.on_enter {
+                if let WorkflowAction::QueueRun {
+                    prompt: Some(prompt),
+                } = action
+                {
+                    configured.prompt = Some(prompt);
+                }
+            }
+        }
+        return run_step(state, project, card, &configured, user)
             .await
             .err()
             .map(step_error);
@@ -692,6 +742,21 @@ async fn create_board(
         Some(c) => c.into_iter().map(new_column).collect::<Result<_, _>>()?,
         None => template(req.template.unwrap_or_default()),
     };
+    for column in &columns {
+        if let Some(events) = &column.events
+            && ["on_turn_start", "on_turn_complete"].iter().any(|e| {
+                events[*e]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|a| a["type"] == "move_to_step")
+            })
+        {
+            return Err(bad(
+                "create the board first, then set actions targeting its column IDs",
+            ));
+        }
+    }
     let db = db(&state)?;
     match db_boards::create(db, resource.id, &name, &columns, user).await? {
         Created::Created(b) => Ok((StatusCode::CREATED, Json(detail(&state, user, &b).await?))),
@@ -831,6 +896,7 @@ async fn add_column(
     let c = new_column(NewColumn {
         name: req.name,
         step: req.step,
+        events: req.events,
     })?;
     match db_boards::add_column(db, b.id, &c, req.position).await? {
         Changed::Changed(_) => {}
@@ -874,6 +940,10 @@ async fn update_column(
     let user = threads::person(&principal)?;
     let b = board_of(&state, &resource, &board).await?;
     let change = db_boards::ColumnChange {
+        events: req
+            .events
+            .map(|e| e.map(stored_events).transpose())
+            .transpose()?,
         name: req
             .name
             .map(|n| line("a column's name", &n, COLUMN_MAX))
@@ -937,6 +1007,9 @@ async fn delete_column(
     let b = board_of(&state, &resource, &board).await?;
     match db_boards::delete_column(db(&state)?, b.id, column).await? {
         Removed::Removed => Ok(StatusCode::NO_CONTENT),
+        Removed::Referenced => Err(conflict(
+            "a workflow action targets this column; remove that action first",
+        )),
         Removed::HasCards => Err(conflict("the column has cards; move them first")),
         Removed::NotFound => Err(not_found("column")),
     }
@@ -1422,8 +1495,8 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
         let Some(column) = db_boards::column(db, card.board_id, card.column_id).await? else {
             continue;
         };
-        if let Err(e) = run_step(state, project, &card, &column, by).await {
-            tracing::warn!(card = %card.id, error = ?e.detail, "running an unblocked card's step");
+        if let Some(e) = entered(state, project, &card, &column, by).await {
+            tracing::warn!(card = %card.id, error = e, "running an unblocked card's step");
         }
     }
     for id in db_boards::done_steps(db, 100).await? {
@@ -1437,6 +1510,13 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
         let Some(at) = columns.iter().position(|c| c.id == card.column_id) else {
             continue;
         };
+        let actions = completion_actions(&columns[at]);
+        db_boards::completion_controls(
+            db,
+            card.id,
+            &serde_json::to_value(&actions).map_err(|e| bad(e.to_string()))?,
+        )
+        .await?;
         // A gate asks once the step is done, and moves it on once approved.
         if let Some(gate) = super::gates::gate_of(&columns[at]) {
             if let Err(e) = super::gates::ask(state, &card, &columns[at], &gate).await {
@@ -1444,10 +1524,7 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
             }
             continue;
         }
-        if columns[at].advance != "when_done" || columns[at].prompt.is_none() {
-            continue;
-        }
-        let Some(next) = columns.get(at + 1) else {
+        let Some(next) = action_target(&actions, &columns, at) else {
             continue;
         };
         let Some(by) = card.moved_by else {
@@ -1460,7 +1537,7 @@ pub async fn advance_done(state: &AppState) -> Result<(), ApiError> {
         {
             continue;
         }
-        match move_to(state, project, &card, next.id, None, by, Pass::Nothing).await {
+        match move_to(state, project, &card, next, None, by, Pass::Nothing).await {
             Ok((_, Some(e))) => tracing::warn!(card = %card.id, error = e, "running a board step"),
             Ok(_) => {}
             Err(e) => tracing::warn!(card = %card.id, error = ?e.detail, "moving a card on"),
@@ -1504,4 +1581,213 @@ async fn listen(db: &anastro_db::Db) -> Option<sqlx::postgres::PgListener> {
         .ok()?;
     l.listen("anastro_boards").await.ok()?;
     Some(l)
+}
+
+pub(super) fn events_of(column: &db_boards::Column) -> Option<WorkflowEvents> {
+    column
+        .events
+        .as_ref()
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+pub(super) fn auto_starts(column: &db_boards::Column) -> bool {
+    events_of(column).map_or(column.prompt.is_some(), |e| {
+        e.on_enter.iter().any(|a| {
+            matches!(
+                a,
+                WorkflowAction::AutoStartAgent | WorkflowAction::QueueRun { .. }
+            )
+        })
+    })
+}
+
+fn stored_events(events: WorkflowEvents) -> Result<serde_json::Value, ApiError> {
+    use WorkflowAction::*;
+    for (event, actions) in [
+        ("on_enter", &events.on_enter),
+        ("on_exit", &events.on_exit),
+        ("on_turn_start", &events.on_turn_start),
+        ("on_turn_complete", &events.on_turn_complete),
+    ] {
+        if actions.len() > 8 {
+            return Err(bad("at most eight actions per event"));
+        }
+        let mut moves = 0;
+        let mut runs = 0;
+        for action in actions {
+            let valid = match action {
+                AutoStartAgent | QueueRun { .. } => {
+                    runs += 1;
+                    event == "on_enter"
+                }
+                EnablePlanMode | ResetAgentContext | SetSessionMode { .. } => event == "on_enter",
+                DisablePlanMode => event == "on_exit" || event == "on_turn_complete",
+                MoveToNext | MoveToPrevious | MoveToStep { .. } => {
+                    moves += 1;
+                    event == "on_turn_start" || event == "on_turn_complete"
+                }
+            };
+            if !valid {
+                return Err(bad(format!("action is not supported for {event}")));
+            }
+            if let QueueRun {
+                prompt: Some(prompt),
+            } = action
+                && (prompt.trim().is_empty() || prompt.len() > PROMPT_MAX)
+            {
+                return Err(bad("a queued prompt is 1 byte to 16 KiB"));
+            }
+        }
+        if moves > 1 || runs > 1 {
+            return Err(bad("an event may move once or start one turn"));
+        }
+    }
+    serde_json::to_value(events).map_err(|e| bad(e.to_string()))
+}
+
+pub(super) fn completion_actions(column: &db_boards::Column) -> Vec<WorkflowAction> {
+    events_of(column)
+        .map(|e| e.on_turn_complete)
+        .unwrap_or_else(|| {
+            if column.prompt.is_some() && column.advance == "when_done" {
+                vec![WorkflowAction::MoveToNext]
+            } else {
+                vec![]
+            }
+        })
+}
+
+pub(super) fn action_target(
+    actions: &[WorkflowAction],
+    columns: &[db_boards::Column],
+    at: usize,
+) -> Option<Uuid> {
+    actions.iter().find_map(|a| match a {
+        WorkflowAction::MoveToNext => columns.get(at + 1).map(|c| c.id),
+        WorkflowAction::MoveToPrevious => {
+            at.checked_sub(1).and_then(|i| columns.get(i)).map(|c| c.id)
+        }
+        WorkflowAction::MoveToStep { column } => columns
+            .iter()
+            .find(|c| c.id == *column && c.id != columns[at].id)
+            .map(|c| c.id),
+        _ => None,
+    })
+}
+
+/// A submitted message can reopen work. Board-generated prompts never trigger this
+/// event. Keep the prepared message by request ID so a retry cannot move twice.
+pub(super) async fn before_message(
+    state: &AppState,
+    thread: Uuid,
+    message: &mut Message,
+) -> Result<(), ApiError> {
+    let Some(user) = message
+        .sent_by
+        .strip_prefix("user:")
+        .and_then(|s| s.parse::<Uuid>().ok())
+    else {
+        return Ok(());
+    };
+    let db = db(state)?;
+    let cards = db_boards::thread_cards(db, thread).await?;
+    if cards.is_empty() {
+        return Ok(());
+    }
+    let request = message
+        .request_id
+        .get_or_insert_with(|| Uuid::now_v7().to_string())
+        .clone();
+    let mut conn = db.write().await?;
+    let mut tx = conn.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("board-message:{thread}:{request}"))
+        .execute(&mut *tx)
+        .await?;
+    let saved: Option<(serde_json::Value,)> = sqlx::query_as(
+        "select message from boards.workflow_messages where thread_id=$1 and request_id=$2",
+    )
+    .bind(thread)
+    .bind(&request)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((saved,)) = saved {
+        message.text = saved["text"].as_str().unwrap_or(&message.text).to_owned();
+        message.model = saved["model"].as_str().map(str::to_owned);
+        message.effort = serde_json::from_value(saved["effort"].clone()).ok();
+        return Ok(());
+    }
+    for (card, _, _) in cards {
+        let Some(project) = db_boards::project_of(db, card.board_id).await? else {
+            continue;
+        };
+        if !anastro_db::orgs::project_boards(db, project).await? {
+            continue;
+        }
+        if db_threads::project_role(db, user, project)
+            .await?
+            .is_none_or(|r| r < ProjectRole::Editor)
+        {
+            continue;
+        }
+        let columns = db_boards::columns(db, &[card.board_id]).await?;
+        let Some(at) = columns.iter().position(|c| c.id == card.column_id) else {
+            continue;
+        };
+        let Some(events) = events_of(&columns[at]) else {
+            continue;
+        };
+        let Some(to) = action_target(&events.on_turn_start, &columns, at) else {
+            continue;
+        };
+        // One transition per incoming message, even when destination also has an on_turn_start.
+        let (moved, _) = Box::pin(move_to(
+            state,
+            project,
+            &card,
+            to,
+            None,
+            user,
+            Pass::Message,
+        ))
+        .await?;
+        let destination = columns
+            .iter()
+            .find(|c| c.id == to)
+            .expect("validated target");
+        let prompt = events_of(destination)
+            .and_then(|events| {
+                events.on_enter.into_iter().find_map(|a| {
+                    if let WorkflowAction::QueueRun {
+                        prompt: Some(prompt),
+                    } = a
+                    {
+                        Some(prompt)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| destination.prompt.clone());
+        if let Some(prompt) = prompt {
+            message.text = format!("{prompt}\n\n{}", message.text);
+        }
+        if message.model.is_none() {
+            message.model = destination.model.clone();
+        }
+        if message.effort.is_none() {
+            message.effort = destination.effort.as_deref().and_then(threads::effort);
+        }
+        db_boards::step_sent(db, moved.id).await?;
+    }
+    sqlx::query(
+        "insert into boards.workflow_messages(thread_id, request_id, message) values($1,$2,$3)",
+    )
+    .bind(thread)
+    .bind(request)
+    .bind(serde_json::json!({"text":message.text,"model":message.model,"effort":message.effort}))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }

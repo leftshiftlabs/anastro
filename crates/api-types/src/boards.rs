@@ -23,6 +23,45 @@ pub enum Advance {
     WhenDone,
 }
 
+/// Controls apply in list order before a run or transition. Moves respect dependencies and review gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkflowAction {
+    AutoStartAgent,
+    /// Queue the column's prompt, optionally replaced by this prompt.
+    QueueRun {
+        #[serde(default)]
+        prompt: Option<String>,
+    },
+    EnablePlanMode,
+    DisablePlanMode,
+    ResetAgentContext,
+    /// Anastro's permission modes, applied to existing threads too.
+    SetSessionMode {
+        mode: ThreadAccess,
+    },
+    MoveToNext,
+    MoveToPrevious,
+    MoveToStep {
+        column: Uuid,
+    },
+}
+
+/// Explicit events replace the legacy prompt-on-entry and advance behavior.
+/// An empty object disables automatic actions while retaining the step prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowEvents {
+    #[serde(default)]
+    pub on_enter: Vec<WorkflowAction>,
+    #[serde(default)]
+    pub on_exit: Vec<WorkflowAction>,
+    #[serde(default)]
+    pub on_turn_start: Vec<WorkflowAction>,
+    #[serde(default)]
+    pub on_turn_complete: Vec<WorkflowAction>,
+}
+
 /// A column's step: a prompt each card entering it gets in its thread.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Step {
@@ -54,6 +93,8 @@ pub enum StepState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BoardColumn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<WorkflowEvents>,
     pub id: Uuid,
     pub name: String,
     /// 0 first.
@@ -313,6 +354,8 @@ pub enum BoardTemplate {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NewColumn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<WorkflowEvents>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<Step>,
@@ -337,6 +380,8 @@ pub struct RenameBoard {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AddColumn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<WorkflowEvents>,
     /// At most 40 characters, unique on the board.
     pub name: String,
     /// 0-based; the end without one.
@@ -349,6 +394,14 @@ pub struct AddColumn {
 /// What a column change sets; what's left out stays.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct UpdateColumn {
+    /// `null` restores legacy step behavior; `{}` disables automatic actions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schema(value_type = Option<WorkflowEvents>)]
+    pub events: Option<Option<WorkflowEvents>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

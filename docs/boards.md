@@ -171,6 +171,67 @@ A new board gets its columns from a template, or the ones it's made with:
 
 The prompts are a starting point, edited like any other step.
 
+### 3.1 Explicit workflow events
+
+Built: a column can set `events` independently of its optional step prompt.
+The web column menu's **Edit step** has **Configure workflow events**.
+The same settings are accepted by `POST …/columns` and `PATCH …/columns/{column}`,
+and by `anastroctl board column events BOARD COLUMN --file events.json`.
+`--off`, or `"events": null`, restores the existing prompt-on-entry and
+`advance` behavior. An empty object disables automatic actions without
+removing the prompt. Existing columns keep their behavior until events are set.
+
+- `on_enter`: `auto_start_agent`, `queue_run`, `enable_plan_mode`,
+  `reset_agent_context`, `set_session_mode`.
+- `on_exit`: `disable_plan_mode`.
+- `on_turn_start`: `move_to_next`, `move_to_previous`, `move_to_step`.
+- `on_turn_complete`: the same moves, plus `disable_plan_mode`.
+
+An action is an object with `type`. `move_to_step` also takes `column`,
+a column UUID on the same board. `set_session_mode` takes `mode`, either
+`supervised` or `full`, and changes existing threads too. `queue_run` can
+supply `prompt`; otherwise it uses the column's step prompt. A run without
+either uses the card's title and description. Each event may start one
+turn or move once, and has at most eight actions. Invalid actions and
+destinations are refused; a referenced destination cannot be deleted.
+Create a board before configuring transitions that refer to its column IDs.
+
+For example, a work column can start on entry and move to Review on completion:
+
+```json
+{
+  "on_enter": [
+    { "type": "reset_agent_context" },
+    { "type": "set_session_mode", "mode": "supervised" },
+    { "type": "auto_start_agent" }
+  ],
+  "on_turn_complete": [{ "type": "move_to_next" }]
+}
+```
+
+Review can set `on_turn_start` to `[{"type":"move_to_previous"}]`.
+Sending a queued message then moves its card back and sends the destination
+prompt with the message as one turn. It does not also auto-start a second
+turn or follow a chain of message-triggered moves. Retries with the same
+request ID reuse the prepared message. Mid-turn steers do not run this event.
+Board-generated prompts and review feedback do not run it either.
+
+Entry controls are saved with the card's transition. They apply when its
+next queued turn begins, including when the previous turn is still running
+or the sidecar restarts. Context reset keeps the conversation log but
+removes earlier messages from the model's context. Plan mode instructs the
+agent to investigate and present a plan, blocks implementation tools, and
+requires approval for shell commands even with full access or a remembered
+allow rule. Read-only MCP tools, board reads, questions, and the task list
+remain available. Leaving a planning column can disable plan mode for the
+next turn. Pending controls wait while the project's boards are off.
+
+Completion actions work for any turn in an explicitly configured column,
+including one without a step prompt. Stopping or failing a turn does not
+advance its card. All moves still respect dependencies and review gates;
+a gate approval uses the configured completion destination. Shell-script
+hooks and Kandev's Office participant fan-out are not part of these events.
+
 ## 4. API
 
 Everything is under the project, so its roles decide (`x-resource` kind

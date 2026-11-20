@@ -40,10 +40,10 @@ export async function boardsState(deps: ToolDeps, thread: string, timeoutMs = 5_
 /** The prompt's section on boards: none when they're off, unknown, or the project has none. */
 export function boardsPrompt(state: BoardsState | undefined): string | undefined {
   if (state === undefined || state === "off" || state.length === 0) return undefined;
-  const list = state.map((b) => `${b.name} (${b.columns.map((c) => (c.step ? `${c.name}*` : c.name)).join(" → ")})`).join("; ");
+  const list = state.map((b) => `${b.name} (${b.columns.map((c) => (c.events || c.step ? `${c.name}*` : c.name)).join(" → ")})`).join("; ");
   return (
     `This project has boards, shared columns of cards its people and agents work through: ${list}. A column ` +
-    "marked * has a step: a prompt each card entering it gets in its thread, which starts a draft. A card is a " +
+    "marked * has workflow settings. Use board_list to read its events; an auto-start entry action starts a draft. A card is a " +
     "thread, or a draft until it starts. Use board_list and board_get to see them, board_add to file work as a " +
     "draft, and board_move, board_start, board_message and board_stop to run cards, which a person may have to " +
     "approve. board_read shows what a card's thread said, and board_depend makes a card wait for others. When this thread is a card and you've finished its " +
@@ -100,7 +100,7 @@ export function boardTools(deps: ToolDeps, state: (project: string) => BoardsSta
           (b) =>
             `${b.name} (${b.id}):\n` +
             b.columns
-              .map((c) => `  - ${c.name} (${c.cards} cards)${c.step ? `: step "${c.step.prompt.slice(0, 120)}", ${c.step.advance === "when_done" ? "then the next column" : "then stays"}` : ""}`)
+              .map((c) => `  - ${c.name} (${c.cards} cards)${c.step ? `: step "${c.step.prompt.slice(0, 120)}", ${c.events ? "explicit events below" : c.step.advance === "when_done" ? "then the next column" : "then stays"}` : ""}${c.events ? `; events ${JSON.stringify(c.events)}` : ""}`)
               .join("\n"),
         );
         for (const c of r.cards) lines.push(`This thread is the card ${c.card} "${c.title}" on ${c.board_name}, in ${c.column_name}${c.step ? `, ${STEP[c.step]}` : ""}.`);

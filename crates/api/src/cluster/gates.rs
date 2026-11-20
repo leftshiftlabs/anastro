@@ -425,7 +425,7 @@ async fn send_changes(
     let sent_by = card
         .entered_by
         .map_or_else(|| "board".to_owned(), |u| format!("user:{u}"));
-    let sent = threads::submit(
+    let sent = threads::submit_board(
         state,
         thread,
         Message {
@@ -459,9 +459,6 @@ async fn advance(
     column: &db_boards::Column,
     by: Option<Uuid>,
 ) {
-    if column.prompt.is_none() || column.advance != "when_done" {
-        return;
-    }
     let Some(by) = by.or(card.entered_by) else {
         return;
     };
@@ -474,10 +471,17 @@ async fn advance(
     let Some(at) = columns.iter().position(|c| c.id == column.id) else {
         return;
     };
-    let Some(next) = columns.get(at + 1) else {
+    let actions = super::boards::completion_actions(column);
+    if let Ok(actions_json) = serde_json::to_value(&actions)
+        && let Err(e) = db_boards::completion_controls(db, card.id, &actions_json).await
+    {
+        tracing::warn!(card = %card.id, error = %e, "applying completion controls");
+        return;
+    }
+    let Some(next) = super::boards::action_target(&actions, &columns, at) else {
         return;
     };
-    if let Err(e) = move_to(state, project, card, next.id, None, by, Pass::Nothing).await {
+    if let Err(e) = move_to(state, project, card, next, None, by, Pass::Nothing).await {
         tracing::warn!(card = %card.id, error = ?e.detail, "moving an approved card on");
     }
 }

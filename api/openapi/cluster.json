@@ -19871,6 +19871,16 @@
           "name"
         ],
         "properties": {
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowEvents"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string",
             "description": "At most 40 characters, unique on the board."
@@ -21208,6 +21218,16 @@
             "type": "integer",
             "format": "int64",
             "description": "How many cards it has."
+          },
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowEvents"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "gate": {
             "oneOf": [
@@ -26614,6 +26634,16 @@
           "name"
         ],
         "properties": {
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowEvents"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -31743,6 +31773,17 @@
         "type": "object",
         "description": "What a column change sets; what's left out stays.",
         "properties": {
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowEvents",
+                "description": "`null` restores legacy step behavior; `{}` disables automatic actions."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "gate": {
             "oneOf": [
               {
@@ -32765,6 +32806,185 @@
           }
         ],
         "description": "The caller as the API sees it."
+      },
+      "WorkflowAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "auto_start_agent"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Queue the column's prompt, optionally replaced by this prompt.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "queue_run"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "enable_plan_mode"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "disable_plan_mode"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "reset_agent_context"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Anastro's permission modes, applied to existing threads too.",
+            "required": [
+              "mode",
+              "type"
+            ],
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/ThreadAccess"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "set_session_mode"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "move_to_next"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "move_to_previous"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "column",
+              "type"
+            ],
+            "properties": {
+              "column": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "move_to_step"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Controls apply in list order before a run or transition. Moves respect dependencies and review gates."
+      },
+      "WorkflowEvents": {
+        "type": "object",
+        "description": "Explicit events replace the legacy prompt-on-entry and advance behavior.\nAn empty object disables automatic actions while retaining the step prompt.",
+        "properties": {
+          "on_enter": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowAction"
+            }
+          },
+          "on_exit": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowAction"
+            }
+          },
+          "on_turn_complete": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowAction"
+            }
+          },
+          "on_turn_start": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowAction"
+            }
+          }
+        },
+        "additionalProperties": false
       },
       "WorkstationMount": {
         "type": "object",

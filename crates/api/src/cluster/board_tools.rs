@@ -277,7 +277,7 @@ async fn agent_add_card(
             .next()
             .ok_or_else(|| not_found("column"))?,
     };
-    if column.prompt.is_some() && !req.start {
+    if super::boards::auto_starts(&column) && !req.start {
         return Err(conflict(format!(
             "{} has a step, which starts every card entering it: pass start to file and start it, or file it in another column",
             column.name
@@ -305,7 +305,7 @@ async fn agent_add_card(
         let on = card_of(&state, project, key).await?;
         depend(&state, project, card.id, on.id, user).await?;
     }
-    let step_error = if column.prompt.is_none() && req.start {
+    let step_error = if !super::boards::auto_starts(&column) && req.start {
         start_draft(&state, project, &card, &column, user)
             .await
             .err()

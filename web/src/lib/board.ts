@@ -3,6 +3,12 @@
 import type { BoardColumn, BoardDetail, Card, CardReview } from "@/api/types";
 import { type RowStatus, rowStatus } from "./thread-list";
 
+/** Explicit events replace the legacy prompt-on-entry behavior. */
+export function startsOnEntry(column: BoardColumn | undefined): boolean {
+  if (!column) return false;
+  return column.events ? (column.events.on_enter ?? []).some((a) => a.type === "auto_start_agent" || a.type === "queue_run") : !!column.step;
+}
+
 /** Each column with its cards, in order. */
 export function lanes(d: BoardDetail): { column: BoardColumn; cards: Card[] }[] {
   return [...d.board.columns]

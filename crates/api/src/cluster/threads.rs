@@ -1714,6 +1714,69 @@ pub(super) async fn submit(
     message: Message,
     mode: SteerMode,
 ) -> Result<Json<Submitted>, ApiError> {
+    submit_inner(state, id, message, mode, true).await
+}
+
+/// Board prompts already chose their destination; they must not trigger another move.
+pub(super) async fn submit_board(
+    state: &AppState,
+    id: Uuid,
+    message: Message,
+    mode: SteerMode,
+) -> Result<Json<Submitted>, ApiError> {
+    submit_inner(state, id, message, mode, false).await
+}
+
+async fn submit_inner(
+    state: &AppState,
+    id: Uuid,
+    mut message: Message,
+    mode: SteerMode,
+    events: bool,
+) -> Result<Json<Submitted>, ApiError> {
+    if events && matches!(mode, SteerMode::Queue) {
+        super::boards::before_message(state, id, &mut message).await?;
+    }
+    let controls = if matches!(mode, SteerMode::Queue) {
+        anastro_db::boards::workflow_controls(db(state)?, id).await?
+    } else {
+        vec![]
+    };
+    let mut workflow = serde_json::Map::new();
+    for (_, _, control) in &controls {
+        if let Some(fields) = control.as_object() {
+            workflow.extend(fields.clone());
+        }
+    }
+    if !controls.is_empty() {
+        workflow.insert(
+            "key".into(),
+            serde_json::json!(
+                controls
+                    .iter()
+                    .map(|(id, revision, _)| format!("{id}:{revision}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        );
+        workflow.insert(
+            "cards".into(),
+            serde_json::json!(
+                controls
+                    .iter()
+                    .map(|(id, revision, _)| serde_json::json!({"id":id,"revision":revision}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    let workflow = if workflow.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_value(serde_json::Value::Object(workflow))
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        )
+    };
     let (model, serves) = settings(state, id, message.model).await?;
     let handoff = needs_handoff(state, id, model.as_deref(), serves.as_ref()).await?;
     let recovery = anastro_db::limit_recovery::disarm(db(state)?, id).await?;
@@ -1725,6 +1788,7 @@ pub(super) async fn submit(
                 // A queued selection may run after another queued model. Let
                 // the sidecar apply the handoff at that message's boundary.
                 handoff: (handoff || matches!(mode, SteerMode::Queue)).then_some(true),
+                workflow,
                 message: message.text,
                 mode: match mode {
                     SteerMode::NextRound => agents::SubmitMode::NextRound,

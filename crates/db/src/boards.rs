@@ -20,6 +20,7 @@ pub struct Board {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Column {
+    pub events: Option<serde_json::Value>,
     pub id: Uuid,
     pub board_id: Uuid,
     pub name: String,
@@ -78,6 +79,7 @@ pub struct Step {
 
 #[derive(Debug, Clone)]
 pub struct NewColumn {
+    pub events: Option<serde_json::Value>,
     pub name: String,
     pub step: Option<Step>,
 }
@@ -96,6 +98,7 @@ pub enum Changed<T> {
 pub enum Removed {
     Removed,
     HasCards,
+    Referenced,
     NotFound,
 }
 
@@ -108,7 +111,7 @@ pub enum Added {
 }
 
 const BOARD: &str = "select id, project_id, name, created_at, updated_at from boards.boards";
-const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, c.gate, c.on_merged, c.on_closed, c.linear_states, \
+const COLUMN: &str = "select c.id, c.board_id, c.name, c.position, c.prompt, c.model, c.effort, c.access, c.advance, c.events, c.gate, c.on_merged, c.on_closed, c.linear_states, \
      (select count(*) from boards.cards k where k.column_id = c.id) as cards from boards.columns c";
 const CARD_COLUMNS: &str = "id, board_id, column_id, position, title, description, thread_id, step, moved_by, \
      step_summary, blocked_reason, review, review_round, reviewer_thread, entered_by, forced_by, created_by, \
@@ -225,8 +228,8 @@ async fn insert_column(
     let id = Uuid::now_v7();
     let step = c.step.as_ref();
     sqlx::query(
-        "insert into boards.columns (id, board_id, name, position, prompt, model, effort, access, advance) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, 'manual'))",
+        "insert into boards.columns (id, board_id, name, position, prompt, model, effort, access, advance, events) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, 'manual'), $10)",
     )
     .bind(id)
     .bind(board)
@@ -237,6 +240,7 @@ async fn insert_column(
     .bind(step.and_then(|s| s.effort.as_deref()))
     .bind(step.and_then(|s| s.access.as_deref()))
     .bind(step.map(|s| s.advance.as_str()))
+    .bind(&c.events)
     .execute(&mut **tx)
     .await?;
     Ok(id)
@@ -398,6 +402,12 @@ pub async fn add_column(
         return Ok(Changed::NotFound);
     }
     let mut ids = column_ids(&mut tx, board).await?;
+    if c.events
+        .as_ref()
+        .is_some_and(|e| !workflow_targets_valid(e, &ids, None))
+    {
+        return Ok(Changed::NotFound);
+    }
     let id = match insert_column(&mut tx, board, i32::MAX, c).await {
         Ok(id) => id,
         Err(e) if unique_violation(&e) => return Ok(Changed::NameTaken),
@@ -412,6 +422,7 @@ pub async fn add_column(
 /// What a column change sets; what's left out stays.
 #[derive(Debug, Clone, Default)]
 pub struct ColumnChange {
+    pub events: Option<Option<serde_json::Value>>,
     pub name: Option<String>,
     pub position: Option<i32>,
     /// `Some(None)` removes the step.
@@ -466,6 +477,19 @@ pub async fn update_column(
         .bind(step.map(|s| s.advance.as_str()))
         .execute(&mut *tx)
         .await?;
+    }
+    if let Some(events) = &change.events {
+        if events
+            .as_ref()
+            .is_some_and(|e| !workflow_targets_valid(e, &ids, Some(column)))
+        {
+            return Ok(Changed::NotFound);
+        }
+        sqlx::query("update boards.columns set events = $2 where id = $1")
+            .bind(column)
+            .bind(events)
+            .execute(&mut *tx)
+            .await?;
     }
     if let Some(states) = &change.linear_states {
         sqlx::query("update boards.columns set linear_states = $2 where id = $1")
@@ -530,6 +554,12 @@ pub async fn delete_column(db: &Db, board: Uuid, column: Uuid) -> Result<Removed
     }
     if !card_ids(&mut tx, column).await?.is_empty() {
         return Ok(Removed::HasCards);
+    }
+    let referenced: bool = sqlx::query_scalar(
+        "select exists(select 1 from boards.columns c, jsonb_each(coalesce(c.events, '{}'::jsonb)) e, jsonb_array_elements(e.value) a where c.board_id=$1 and a->>'column'=$2)"
+    ).bind(board).bind(column.to_string()).fetch_one(&mut *tx).await?;
+    if referenced {
+        return Ok(Removed::Referenced);
     }
     sqlx::query("delete from boards.columns where id = $1")
         .bind(column)
@@ -1397,4 +1427,49 @@ pub async fn rule_cards(db: &Db) -> Result<Vec<(Card, Uuid, &'static str)>, sqlx
         out.push((card, to, why));
     }
     Ok(out)
+}
+
+/// Pending turn controls and their revisions; acknowledgment never clears a newer entry.
+pub async fn workflow_controls(
+    db: &Db,
+    thread: Uuid,
+) -> Result<Vec<(Uuid, i64, serde_json::Value)>, sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query_as("select c.id, c.workflow_revision, c.workflow from boards.cards c join boards.boards b on b.id=c.board_id join auth.projects p on p.id=b.project_id where c.thread_id=$1 and p.boards and c.workflow <> '{}'::jsonb order by c.id")
+        .bind(thread).fetch_all(&mut *conn).await
+}
+
+pub async fn completion_controls(
+    db: &Db,
+    card: Uuid,
+    actions: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    let mut conn = db.write().await?;
+    sqlx::query("update boards.cards set workflow=workflow || boards.workflow_controls($2), workflow_revision=workflow_revision+1 where id=$1 and boards.workflow_controls($2) <> '{}'::jsonb")
+        .bind(card).bind(actions).execute(&mut *conn).await?;
+    Ok(())
+}
+
+pub async fn has_workflow(db: &Db, card: Uuid) -> Result<bool, sqlx::Error> {
+    let mut conn = db.read().await?;
+    sqlx::query_scalar("select workflow <> '{}'::jsonb from boards.cards where id=$1")
+        .bind(card)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+fn workflow_targets_valid(events: &serde_json::Value, ids: &[Uuid], source: Option<Uuid>) -> bool {
+    ["on_turn_start", "on_turn_complete"].iter().all(|event| {
+        events[*event]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|action| {
+                action["type"] != "move_to_step"
+                    || action["column"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Uuid>().ok())
+                        .is_some_and(|id| Some(id) != source && ids.contains(&id))
+            })
+    })
 }

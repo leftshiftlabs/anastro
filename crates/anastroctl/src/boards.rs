@@ -170,6 +170,16 @@ pub enum ColumnCmd {
         #[arg(long, value_enum)]
         advance: Option<Advance>,
     },
+    /// Replace a column's workflow events from JSON, or restore legacy step behavior.
+    Events {
+        board: String,
+        column: String,
+        /// A JSON object with on_enter, on_exit, on_turn_start and on_turn_complete action lists.
+        #[arg(long, required_unless_present = "off", conflicts_with = "off")]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        off: bool,
+    },
     /// Set or remove a column's gate: its cards stay until approved.
     Gate {
         board: String,
@@ -579,6 +589,36 @@ impl Boards<'_> {
                         Method::PATCH,
                         &format!("{}/{}/columns/{col}", self.base, d.board.id),
                         Some(&strip_nulls(body)),
+                    )
+                    .await?;
+                self.show(&d)
+            }
+            ColumnCmd::Events {
+                board,
+                column,
+                file,
+                off,
+            } => {
+                let d = self.detail(&board).await?;
+                let col = column_of(&d, &column)?;
+                let events = if off {
+                    Value::Null
+                } else {
+                    let file = file.context("--file is required")?;
+                    let events: anastro_api_types::boards::WorkflowEvents = serde_json::from_str(
+                        &std::fs::read_to_string(&file)
+                            .with_context(|| format!("reading {}", file.display()))?,
+                    )
+                    .context("parsing workflow events")?;
+                    serde_json::to_value(events)?
+                };
+                let d: BoardDetail = self
+                    .session
+                    .call(
+                        None,
+                        Method::PATCH,
+                        &format!("{}/{}/columns/{col}", self.base, d.board.id),
+                        Some(&json!({ "events": events })),
                     )
                     .await?;
                 self.show(&d)

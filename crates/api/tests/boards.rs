@@ -973,3 +973,309 @@ async fn finished_steps_wait_while_boards_are_off(pool: PgPool) {
     advance_done(&api.state).await.unwrap();
     assert_eq!(card(&api, &base, &alice, &id).await["column"], json!(build));
 }
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn workflow_events_start_reopen_reset_and_advance_cards(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project(&pool, &[(alice_id, "editor")]).await;
+    let b = api
+        .ok(
+            Method::POST,
+            &format!("/v1/projects/{p}/boards"),
+            &alice,
+            Some(json!({"name":"Workflow"})),
+        )
+        .await;
+    let base = format!(
+        "/v1/projects/{p}/boards/{}",
+        b["board"]["id"].as_str().unwrap()
+    );
+    let work = column(&b, "In progress");
+    let review = column(&b, "Review");
+    let done = column(&b, "Done");
+    api.ok(Method::PATCH, &format!("{base}/columns/{work}"), &alice, Some(json!({
+        "step":{"prompt":"Investigate the task."},
+        "events":{
+            "on_enter":[{"type":"enable_plan_mode"},{"type":"reset_agent_context"},{"type":"set_session_mode","mode":"supervised"},{"type":"auto_start_agent"}],
+            "on_exit":[{"type":"disable_plan_mode"}],
+            "on_turn_complete":[{"type":"move_to_step","column":review}]
+        }
+    }))).await;
+    api.ok(
+        Method::PATCH,
+        &format!("{base}/columns/{review}"),
+        &alice,
+        Some(json!({"events":{"on_turn_start":[{"type":"move_to_previous"}]}})),
+    )
+    .await;
+    let created = api
+        .ok(
+            Method::POST,
+            &format!("{base}/cards"),
+            &alice,
+            Some(json!({"title":"Investigate", "column":work})),
+        )
+        .await;
+    assert!(created.get("step_error").is_none(), "{created}");
+    let id = created["card"]["id"].as_str().unwrap();
+    let thread = created["card"]["thread"]["id"].as_str().unwrap();
+    let first = &api.calls("submit")[0];
+    assert!(api.calls("create")[0].get("message").is_none());
+    assert_eq!(first["workflow"]["plan_mode"], true);
+    assert_eq!(first["workflow"]["reset_context"], true);
+    assert_eq!(first["workflow"]["access"], "supervised");
+    // The real sidecar acknowledges controls when the queued turn starts.
+    sqlx::query("update boards.cards set workflow='{}' where id=$1::uuid")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        first["message"]
+            .as_str()
+            .unwrap()
+            .contains("Investigate the task.")
+    );
+    api.run(thread, "running").await;
+    api.run(thread, "idle").await;
+    let (a, b) = tokio::join!(advance_done(&api.state), advance_done(&api.state));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(card(&api, &base, &alice, id).await["column"], review);
+    assert_eq!(api.calls("submit").len(), 1);
+
+    // A user message supplies the turn after the move, without an extra auto-start.
+    let message = json!({"message":"Consider caching too.","request_id":"reopen-1"});
+    api.ok(
+        Method::POST,
+        &format!("/v1/threads/{thread}/messages"),
+        &alice,
+        Some(message.clone()),
+    )
+    .await;
+    assert_eq!(card(&api, &base, &alice, id).await["column"], work);
+    assert_eq!(api.calls("submit").len(), 2);
+    assert_eq!(
+        api.calls("submit")[1]["message"],
+        "Investigate the task.\n\nConsider caching too."
+    );
+    assert_eq!(api.calls("submit")[1]["workflow"]["plan_mode"], true);
+    api.ok(
+        Method::POST,
+        &format!("/v1/threads/{thread}/messages"),
+        &alice,
+        Some(message),
+    )
+    .await;
+    assert_eq!(card(&api, &base, &alice, id).await["column"], work);
+    assert_eq!(
+        api.calls("submit")[2]["message"],
+        api.calls("submit")[1]["message"]
+    );
+
+    api.ok(
+        Method::PATCH,
+        &format!("{base}/cards/{id}"),
+        &alice,
+        Some(json!({"column":done})),
+    )
+    .await;
+    api.ok(
+        Method::POST,
+        &format!("/v1/threads/{thread}/messages"),
+        &alice,
+        Some(json!({"message":"Thanks","request_id":"done-1"})),
+    )
+    .await;
+    assert_eq!(
+        api.calls("submit").last().unwrap()["workflow"]["plan_mode"],
+        false
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn workflow_configuration_is_validated_and_empty_events_disable_automatic_steps(
+    pool: PgPool,
+) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let p = project(&pool, &[(alice_id, "editor")]).await;
+    let b = api
+        .ok(
+            Method::POST,
+            &format!("/v1/projects/{p}/boards"),
+            &alice,
+            Some(json!({"name":"Workflow"})),
+        )
+        .await;
+    let base = format!(
+        "/v1/projects/{p}/boards/{}",
+        b["board"]["id"].as_str().unwrap()
+    );
+    let work = column(&b, "In progress");
+    let review = column(&b, "Review");
+    for events in [
+        json!({"on_exit":[{"type":"auto_start_agent"}]}),
+        json!({"on_turn_start":[{"type":"move_to_next"},{"type":"move_to_previous"}]}),
+        json!({"on_enter":[{"type":"auto_start_agent"},{"type":"queue_run"}]}),
+    ] {
+        assert_eq!(
+            api.call(
+                Method::PATCH,
+                &format!("{base}/columns/{work}"),
+                &alice,
+                Some(json!({"events":events}))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(api.call(Method::PATCH, &format!("{base}/columns/{work}"), &alice,
+        Some(json!({"events":{"on_turn_complete":[{"type":"move_to_step","column":Uuid::now_v7()}]}}))).await.0, StatusCode::NOT_FOUND);
+    api.ok(
+        Method::PATCH,
+        &format!("{base}/columns/{work}"),
+        &alice,
+        Some(json!({"events":{"on_turn_complete":[{"type":"move_to_step","column":review}]}})),
+    )
+    .await;
+    assert_eq!(
+        api.call(
+            Method::DELETE,
+            &format!("{base}/columns/{review}"),
+            &alice,
+            None
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    api.ok(
+        Method::PATCH,
+        &format!("{base}/columns/{work}"),
+        &alice,
+        Some(json!({"step":{"prompt":"Work"},"events":{}})),
+    )
+    .await;
+    let draft = api
+        .ok(
+            Method::POST,
+            &format!("{base}/cards"),
+            &alice,
+            Some(json!({"title":"Wait", "column":work})),
+        )
+        .await;
+    assert!(draft["card"].get("thread").is_none());
+    assert!(api.calls("create").is_empty());
+    // Null restores the existing step behavior.
+    api.ok(
+        Method::PATCH,
+        &format!("{base}/columns/{work}"),
+        &alice,
+        Some(json!({"events":null})),
+    )
+    .await;
+    api.ok(
+        Method::POST,
+        &format!("{base}/cards"),
+        &alice,
+        Some(json!({"title":"Run", "column":work})),
+    )
+    .await;
+    assert_eq!(api.calls("create").len(), 1);
+    api.ok(Method::PATCH, &format!("{base}/columns/{work}"), &alice,
+        Some(json!({"events":{"on_enter":[{"type":"queue_run","prompt":"Use this queued prompt."}]}}))).await;
+    api.ok(
+        Method::POST,
+        &format!("{base}/cards"),
+        &alice,
+        Some(json!({"title":"Queued", "column":work})),
+    )
+    .await;
+    assert!(
+        api.calls("submit").last().unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("Use this queued prompt.")
+    );
+}
+
+#[sqlx::test(migrator = "anastro_db::MIGRATOR")]
+async fn workflow_moves_respect_review_gates_and_completion_without_a_prompt(pool: PgPool) {
+    let api = Api::new(pool.clone()).await;
+    let (alice, alice_id) = person(&pool, "alice").await;
+    let (bob, bob_id) = person(&pool, "bob").await;
+    let p = project(&pool, &[(alice_id, "editor"), (bob_id, "editor")]).await;
+    let b = api
+        .ok(
+            Method::POST,
+            &format!("/v1/projects/{p}/boards"),
+            &alice,
+            Some(json!({"name":"Workflow"})),
+        )
+        .await;
+    let base = format!(
+        "/v1/projects/{p}/boards/{}",
+        b["board"]["id"].as_str().unwrap()
+    );
+    let review = column(&b, "Review");
+    let done = column(&b, "Done");
+    api.ok(Method::PATCH, &format!("{base}/columns/{review}"), &alice, Some(json!({
+        "gate":{"required":1},
+        "events":{"on_turn_start":[{"type":"move_to_previous"}],"on_turn_complete":[{"type":"move_to_step","column":done}]}
+    }))).await;
+    let draft = api
+        .ok(
+            Method::POST,
+            &format!("{base}/cards"),
+            &alice,
+            Some(json!({"title":"Review"})),
+        )
+        .await;
+    let id = draft["card"]["id"].as_str().unwrap();
+    let started = api
+        .ok(
+            Method::POST,
+            &format!("{base}/cards/{id}/start"),
+            &alice,
+            None,
+        )
+        .await;
+    let thread = started["card"]["thread"]["id"].as_str().unwrap();
+    api.ok(
+        Method::PATCH,
+        &format!("{base}/cards/{id}"),
+        &alice,
+        Some(json!({"column":review})),
+    )
+    .await;
+    assert_eq!(
+        api.call(
+            Method::POST,
+            &format!("/v1/threads/{thread}/messages"),
+            &alice,
+            Some(json!({"message":"More work","request_id":"gate-held"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert!(api.calls("submit").is_empty());
+    api.ok(
+        Method::POST,
+        &format!("{base}/cards/{id}/review"),
+        &bob,
+        Some(json!({"decision":"approve"})),
+    )
+    .await;
+    assert_eq!(card(&api, &base, &alice, id).await["column"], done);
+    // Any turn can trigger an explicit completion action, even without a step prompt.
+    api.ok(Method::PATCH, &format!("{base}/columns/{done}"), &alice,
+        Some(json!({"events":{"on_turn_complete":[{"type":"move_to_previous"},{"type":"disable_plan_mode"}]}}))).await;
+    api.run(thread, "running").await;
+    api.run(thread, "idle").await;
+    advance_done(&api.state).await.unwrap();
+    assert_eq!(card(&api, &base, &alice, id).await["column"], review);
+}

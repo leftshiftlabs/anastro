@@ -463,3 +463,45 @@ test("a Linear card's Issue state moves its issue, and a column's Linear states 
   await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")).toHaveLength(1));
   expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")[0].body).toEqual({ linear_states: { "team-eng": "st-progress" } });
 });
+
+test("workflow events can move to a chosen column and preserve an entry prompt", async () => {
+  const api = setup({ "PATCH /v1/projects/:project/boards/:board/columns/:column": detail() });
+  renderApp("/projects/p1/boards/b1");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Plan actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Edit step" }));
+  await user.click(await screen.findByRole("checkbox", { name: "Configure workflow events" }));
+  expect(screen.getByRole("combobox", { name: "When a card enters action 1" })).toHaveValue("auto_start_agent");
+  fireEvent.change(screen.getByRole("combobox", { name: "When the agent finishes action 1" }), { target: { value: "move_to_step" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "When the agent finishes destination" }), { target: { value: "c3" } });
+  const leaving = screen.getByRole("group", { name: "When a card leaves" });
+  await user.click(within(leaving).getByRole("button", { name: "Add action" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save step" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c2")[0].body).toMatchObject({
+    step: { prompt: "Plan this work." },
+    events: {
+      on_enter: [{ type: "auto_start_agent" }],
+      on_exit: [{ type: "disable_plan_mode" }],
+      on_turn_start: [],
+      on_turn_complete: [{ type: "move_to_step", column: "c3" }],
+    },
+  });
+});
+
+test("workflow events can be configured without a step prompt", async () => {
+  const api = setup({ "PATCH /v1/projects/:project/boards/:board/columns/:column": detail() });
+  renderApp("/projects/p1/boards/b1");
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Done actions" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Add step" }));
+  await user.click(await screen.findByRole("checkbox", { name: "Configure workflow events" }));
+  const sent = screen.getByRole("group", { name: "When a message is sent" });
+  await user.click(within(sent).getByRole("button", { name: "Add action" }));
+  fireEvent.change(screen.getByRole("combobox", { name: "When a message is sent action 1" }), { target: { value: "move_to_previous" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save step" }));
+  await waitFor(() => expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c3")).toHaveLength(1));
+  expect(api.find("PATCH", "/v1/projects/p1/boards/b1/columns/c3")[0].body).toMatchObject({
+    step: null, events: { on_turn_start: [{ type: "move_to_previous" }] },
+  });
+});

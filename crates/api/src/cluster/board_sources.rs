@@ -909,7 +909,7 @@ async fn track(
         db_boards::delete_card(db, s.board_id, card.id).await?;
         return Ok(());
     }
-    if column.prompt.is_some() {
+    if super::boards::auto_starts(column) {
         if db_sources::in_flight(db, s.id).await? < i64::from(s.max_in_flight) {
             if let Err(e) = run_step(state, project, &card, column, by).await {
                 tracing::warn!(card = %card.id, error = ?e.detail, "starting a source's card");

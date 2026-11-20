@@ -156,6 +156,13 @@ const Submit = z
     model: z.string().optional().openapi({ description: "Switch the thread to this model first" }),
     ...settings,
     attachments: z.array(Attachment).optional(),
+    workflow: z.object({
+      key: z.string().optional(),
+      cards: z.array(z.object({ id: z.string().uuid(), revision: z.number().int().nonnegative() })).optional(),
+      plan_mode: z.boolean().optional(),
+      access: z.enum(["supervised", "full"]).optional(),
+      reset_context: z.boolean().optional(),
+    }).optional().openapi({ description: "Board controls applied at this message's turn boundary" }),
     compact: z.boolean().optional().openapi({ description: "Compact the context first; the message waits for the summary" }),
     sent_by: z
       .string()

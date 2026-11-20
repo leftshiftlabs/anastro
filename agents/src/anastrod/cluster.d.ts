@@ -5083,6 +5083,7 @@ export interface components {
             title?: string | null;
         };
         AddColumn: {
+            events?: components["schemas"]["WorkflowEvents"] | null;
             /** @description At most 40 characters, unique on the board. */
             name: string;
             /**
@@ -5600,6 +5601,7 @@ export interface components {
              * @description How many cards it has.
              */
             cards: number;
+            events?: components["schemas"]["WorkflowEvents"] | null;
             gate?: components["schemas"]["ColumnGate"] | null;
             /** Format: uuid */
             id: string;
@@ -7538,6 +7540,7 @@ export interface components {
             selector?: string | null;
         };
         NewColumn: {
+            events?: components["schemas"]["WorkflowEvents"] | null;
             name: string;
             step?: components["schemas"]["Step"] | null;
         };
@@ -9271,6 +9274,7 @@ export interface components {
         };
         /** @description What a column change sets; what's left out stays. */
         UpdateColumn: {
+            events?: components["schemas"]["WorkflowEvents"] | null;
             gate?: components["schemas"]["ColumnGate"] | null;
             /** @description Replaces the column's Linear states: {team ID: state ID}; `{}` clears them. */
             linear_states?: {
@@ -9608,6 +9612,49 @@ export interface components {
             user: string;
             /** @description A recovery link's user's name. */
             user_name?: string | null;
+        };
+        /** @description Controls apply in list order before a run or transition. Moves respect dependencies and review gates. */
+        WorkflowAction: {
+            /** @enum {string} */
+            type: "auto_start_agent";
+        } | {
+            prompt?: string | null;
+            /** @enum {string} */
+            type: "queue_run";
+        } | {
+            /** @enum {string} */
+            type: "enable_plan_mode";
+        } | {
+            /** @enum {string} */
+            type: "disable_plan_mode";
+        } | {
+            /** @enum {string} */
+            type: "reset_agent_context";
+        } | {
+            mode: components["schemas"]["ThreadAccess"];
+            /** @enum {string} */
+            type: "set_session_mode";
+        } | {
+            /** @enum {string} */
+            type: "move_to_next";
+        } | {
+            /** @enum {string} */
+            type: "move_to_previous";
+        } | {
+            /** Format: uuid */
+            column: string;
+            /** @enum {string} */
+            type: "move_to_step";
+        };
+        /**
+         * @description Explicit events replace the legacy prompt-on-entry and advance behavior.
+         *     An empty object disables automatic actions while retaining the step prompt.
+         */
+        WorkflowEvents: {
+            on_enter?: components["schemas"]["WorkflowAction"][];
+            on_exit?: components["schemas"]["WorkflowAction"][];
+            on_turn_complete?: components["schemas"]["WorkflowAction"][];
+            on_turn_start?: components["schemas"]["WorkflowAction"][];
         };
         WorkstationMount: {
             /** Format: uuid */

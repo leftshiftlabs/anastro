@@ -1652,6 +1652,61 @@ describe.skipIf(DATABASE_URL === undefined)("Host", () => {
     }
   });
 
+  it("applies queued workflow controls at the next turn and keeps them after takeover", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const script = new Map([[thread, [
+      fauxAssistantMessage(fauxToolCall("user_ask", QUESTIONS), { stopReason: "toolUse" }),
+      fauxAssistantMessage("First turn finished"),
+      fauxAssistantMessage("Planning now"),
+      fauxAssistantMessage("Building now"),
+    ]]]);
+    const h = host(fake, script);
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full", message: "Investigate" });
+    const question = await until(async () => (await h.state(thread)).pending_questions[0], "question");
+    const request = { message: "Plan next", mode: "queue" as const, request_id: "workflow-1",
+      workflow: { key: "card:1", plan_mode: true, access: "supervised" as const, reset_context: true } };
+    const submitted = await h.submit(thread, request);
+    expect(await h.submit(thread, request)).toEqual(submitted);
+    const [before] = await db.sql`select plan_mode, access from pi.threads where thread_id=${thread}`;
+    expect(before).toMatchObject({ plan_mode: false, access: "full" });
+    await expect(h.steerQueued(thread, submitted.submission_id)).rejects.toMatchObject({ status: 409 });
+    await h.withdraw(thread, submitted.submission_id);
+    await h.submit(thread, { ...request, request_id: "workflow-replacement" });
+    await h.answer(thread, question.id, { dismiss: true, answered_by: "user:alice" });
+    await until(async () => (await kinds(h, thread)).filter((k) => k === "pi.assistant").length >= 3 ? true : undefined, "queued turn");
+    await settled(h, thread);
+    const [after] = await db.sql`select plan_mode, access from pi.threads where thread_id=${thread}`;
+    expect(after).toMatchObject({ plan_mode: true, access: "supervised" });
+    expect((await kinds(h, thread)).filter((k) => k === "pi.reset")).toHaveLength(1);
+    // Another message admitted with the same entry controls doesn't reset twice.
+    await h.submit(thread, { ...request, request_id: "workflow-repeat" });
+    await settled(h, thread);
+    expect((await kinds(h, thread)).filter((k) => k === "pi.reset")).toHaveLength(1);
+    await h.stop();
+    const reopened = host(fake, new Map());
+    await reopened.submit(thread, { message: "Implement", mode: "queue", workflow: { plan_mode: false, access: "full" } });
+    await settled(reopened, thread);
+    const [built] = await db.sql`select plan_mode, access from pi.threads where thread_id=${thread}`;
+    expect(built).toMatchObject({ plan_mode: false, access: "full" });
+  });
+
+  it("blocks implementation tools in plan mode even with full access", async () => {
+    const thread = crypto.randomUUID();
+    const fake = new FakeAnastrod();
+    const h = host(fake, new Map([[thread, [
+      fauxAssistantMessage(fauxToolCall("machine_create", { name: "should-not-exist" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Here is the plan"),
+    ]]]));
+    await h.create({ thread_id: thread, project_id: PROJECT, access: "full" });
+    await h.submit(thread, { message: "Plan it", mode: "queue", workflow: { plan_mode: true } });
+    await settled(h, thread);
+    expect(fake.machines.size).toBe(0);
+    expect(JSON.stringify(await log(h, thread))).toContain("Plan mode");
+    await h.submit(thread, { message: "Now implement", mode: "queue", workflow: { plan_mode: false } });
+    await settled(h, thread);
+  });
+
   it("compacts a thread's context on request, and before a message that asks for it", async () => {
     const thread = crypto.randomUUID();
     const h = host(

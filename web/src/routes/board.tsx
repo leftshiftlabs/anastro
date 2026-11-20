@@ -43,6 +43,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { api, call, errorMessage } from "@/api/client";
 import { boardQuery, boardsQuery, projectMembersQuery, projectsQuery } from "@/api/queries";
+import { WorkflowEventsEditor, emptyEvents, type WorkflowEvents } from "@/components/workflow-events";
 import type { BoardColumn, BoardDetail, Card, ColumnGate, IssueHit, LinearTeam, Source, Step } from "@/api/types";
 import { ChangesDialog } from "@/components/card-gate";
 import { TriggerList } from "@/components/triggers";
@@ -57,7 +58,7 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuSub, MenuSubPopup, MenuSu
 import { Rows } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { cardStatus, dropPlace, lanes, moveCard, reviewLabel, stepLabel } from "@/lib/board";
+import { cardStatus, dropPlace, lanes, moveCard, reviewLabel, startsOnEntry, stepLabel } from "@/lib/board";
 import { useCompact } from "@/lib/compact";
 import { useLiveUp } from "@/lib/live";
 import { shortAgo } from "@/lib/thread-list";
@@ -368,7 +369,7 @@ export function BoardView({ projectId, boardId }: { projectId: string; boardId: 
         onClose={() => setEditing(null)}
         onDone={refresh}
       />
-      <StepDialog key={stepping?.id ?? "none"} p={p} column={stepping} onClose={() => setStepping(null)} onDone={refresh} />
+      <StepDialog key={stepping?.id ?? "none"} p={p} column={stepping} columns={d.board.columns} onClose={() => setStepping(null)} onDone={refresh} />
       <GateDialog key={gating?.id ?? "no-gate"} p={p} column={gating} onClose={() => setGating(null)} onDone={refresh} />
       <LinearStatesDialog key={linearing?.id ?? "no-linear"} p={p} column={linearing} teams={linearTeams} onClose={() => setLinearing(null)} onDone={refresh} />
       <RulesDialog key={ruling?.id ?? "no-rules"} p={p} column={ruling} columns={columns.map((l) => l.column)} onClose={() => setRuling(null)} onDone={refresh} />
@@ -490,16 +491,16 @@ function Lane(props: {
           </h2>
         )}
         <span className="text-xs tabular-nums text-muted-foreground">{column.cards}</span>
-        {column.step && (
+        {(column.step || column.events) && (
           <button
             type="button"
             onClick={props.onStep}
-            title={column.step.prompt}
+            title={column.step?.prompt ?? "Workflow events"}
             className="flex items-center gap-1 rounded-md px-1 text-xs text-info-foreground hover:bg-accent"
           >
             <SparklesIcon className="size-3" />
-            {column.step.model ?? "Step"}
-            {column.step.advance === "when_done" && <MoveRightIcon aria-label="then the next column" className="size-3" />}
+            {column.step?.model ?? "Step"}
+            {!column.events && column.step?.advance === "when_done" && <MoveRightIcon aria-label="then the next column" className="size-3" />}
           </button>
         )}
         {column.gate && (
@@ -523,7 +524,7 @@ function Lane(props: {
               <PencilIcon /> Rename column
             </MenuItem>
             <MenuItem onClick={props.onStep}>
-              <SparklesIcon /> {column.step ? "Edit step" : "Add step"}
+              <SparklesIcon /> {column.step || column.events ? "Edit step" : "Add step"}
             </MenuItem>
             <MenuItem onClick={props.onGate}>
               <ShieldCheckIcon /> {column.gate ? "Edit gate" : "Add gate"}
@@ -820,7 +821,7 @@ function CardDialog({
     onSettled: onDone,
   });
   const ready = title.trim().length > 0 || issue !== null;
-  const stepped = columns.find((c) => c.id === column)?.step;
+  const stepped = startsOnEntry(columns.find((c) => c.id === column));
   return (
     <Dialog open={card !== null} onOpenChange={(o) => !o && onClose()}>
       <DialogPopup className="max-w-lg">
@@ -912,16 +913,17 @@ const EFFORTS = [
   ["max", "Max"],
 ] as const;
 
-function StepDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColumn | null; onClose(): void; onDone(): void }) {
+function StepDialog({ p, column, columns, onClose, onDone }: { p: Path; column: BoardColumn | null; columns: BoardColumn[]; onClose(): void; onDone(): void }) {
   const s = column?.step;
   const [prompt, setPrompt] = useState(s?.prompt ?? "");
   const [model, setModel] = useState(s?.model ?? "");
   const [effort, setEffort] = useState<string>(s?.effort ?? "default");
   const [access, setAccess] = useState<string>(s?.access ?? "default");
   const [advance, setAdvance] = useState<string>(s?.advance ?? "manual");
+  const [events, setEvents] = useState<WorkflowEvents | null>(column?.events ?? null);
   const save = useMutation({
     mutationFn: (step: Step | null) =>
-      call(api.PATCH("/v1/projects/{project}/boards/{board}/columns/{column}", { params: { path: { ...p, column: column!.id } }, body: { step } })),
+      call(api.PATCH("/v1/projects/{project}/boards/{board}/columns/{column}", { params: { path: { ...p, column: column!.id } }, body: { step, ...(events || column?.events ? { events } : {}) } })),
     onSuccess: () => onClose(),
     onSettled: onDone,
   });
@@ -940,12 +942,12 @@ function StepDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColu
           className="contents"
           onSubmit={(e) => {
             e.preventDefault();
-            if (prompt.trim()) save.mutate(step());
+            if (prompt.trim() || events || column?.events) save.mutate(prompt.trim() ? step() : null);
           }}
         >
           <DialogHeader>
             <DialogTitle>{column?.name} step</DialogTitle>
-            <DialogDescription>Each card entering the column gets this prompt in its thread. A draft starts its thread with it.</DialogDescription>
+            <DialogDescription>Set the agent prompt and the actions that move work through this column.</DialogDescription>
           </DialogHeader>
           <DialogPanel className="flex flex-col gap-3">
             <Textarea ref={ref} autoFocus aria-label="Prompt" rows={7} placeholder="Plan this work…" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
@@ -962,7 +964,7 @@ function StepDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColu
                 ]}
                 onChange={setAccess}
               />
-              <Choice
+              {!events && <Choice
                 label="When done"
                 value={advance}
                 options={[
@@ -970,20 +972,29 @@ function StepDialog({ p, column, onClose, onDone }: { p: Path; column: BoardColu
                   ["when_done", "Move to next column"],
                 ]}
                 onChange={setAdvance}
-              />
+              />}
             </div>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={events !== null} onChange={(e) => setEvents(e.target.checked ? {
+                ...emptyEvents(), on_enter: prompt.trim() ? [{ type: "auto_start_agent" }] : [],
+                on_turn_complete: advance === "when_done" ? [{ type: "move_to_next" }] : [],
+              } : null)} />
+              Configure workflow events
+            </label>
+            {events && <WorkflowEventsEditor value={events} onChange={setEvents} columns={columns} column={column!.id} />}
+            {!events && <p className="text-xs text-muted-foreground">The prompt runs whenever a card enters this column.</p>}
             {save.isError && <p className="text-xs text-destructive-foreground">{errorMessage(save.error)}</p>}
           </DialogPanel>
           <DialogFooter>
             {s && (
               <Button type="button" variant="ghost-destructive" className="me-auto" disabled={save.isPending} onClick={() => save.mutate(null)}>
-                Remove step
+                {events ? "Remove prompt" : "Remove step"}
               </Button>
             )}
             <Button type="button" variant="ghost" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" disabled={!prompt.trim() || save.isPending}>
+            <Button type="submit" disabled={(!prompt.trim() && !events && !column?.events) || save.isPending}>
               Save step
             </Button>
           </DialogFooter>
